@@ -3677,6 +3677,11 @@ branch and pull request.
     the builtin or an instance whose native `__call__` it is. It's now
     left uninitialized until an arm writes it (about five instructions a
     call, `next(iter(xs), None)` 1.26 to 1.25 times CPython).
+  - `str(obj)` of a plain class's instance asked whether it was a
+    number subclass's or an enum member's first, about 60 instructions of
+    class verdicts. A number's text needs a native payload and an enum
+    member's class a metaclass of its own, so a plain class's instance
+    (no payload, a `type` metaclass) now asks neither.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

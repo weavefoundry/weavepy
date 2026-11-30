@@ -48087,7 +48087,19 @@ impl Interpreter {
         if repr {
             return None;
         }
-        Self::num_str_payload(inst).or_else(|| Self::enum_str(inst))
+        // (A number's text needs a native payload, and an enum member's a
+        // class with a metaclass of its own (`EnumType`): a plain class's
+        // instance asks neither verdict.)
+        if inst.native.get().is_some() {
+            if let Some(v) = Self::num_str_payload(inst) {
+                return Some(v);
+            }
+        }
+        // SAFETY: a read of the class's metaclass cell that runs no code.
+        if unsafe { inst.cls_raw().metaclass.peek() }.is_some_and(Option::is_none) {
+            return None;
+        }
+        Self::enum_str(inst)
     }
 
     /// `str(inst)` of a `str` subclass's instance whose class keeps
