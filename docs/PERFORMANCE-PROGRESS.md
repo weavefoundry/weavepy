@@ -3682,6 +3682,14 @@ branch and pull request.
     class verdicts. A number's text needs a native payload and an enum
     member's class a metaclass of its own, so a plain class's instance
     (no payload, a `type` metaclass) now asks neither.
+  - A compiled `str(obj)` whose `__str__` (or the `__repr__` that
+    `object.__str__` calls) is a warm pure leaf left it to the type call's
+    frameless path, which looks the method and the leaf verdict up again,
+    and `repr(obj)` and `len(obj)` called such a leaf directly as an
+    activation. All three now evaluate it in place, as the f-string lanes
+    do, the result checked as each protocol checks it (`str(q)` 1.44 to
+    1.04 times CPython, `str()` of a repr-only class 1.46 to 1.07,
+    `repr(r)` 1.14 to 0.90, `"".join(str(q) for q in qs)` 1.42 to 1.20).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

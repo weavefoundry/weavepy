@@ -17191,6 +17191,30 @@ unsafe fn len_call(
             {
                 return None;
             }
+            // A warm pure leaf evaluates in place (see `str_call`).
+            if crate::code_is_pure_leaf(fc) && crate::pure_leaf_warm(fc) {
+                let depth = crate::recursion::current_depth();
+                if depth >= crate::recursion::recursion_limit() || !droppable(&*at.add(2)) {
+                    return None;
+                }
+                let ptrs = [at.add(2).cast_const()];
+                let v = (*s.interp).pure_leaf_call(fc, &f, &ptrs, false, depth)?;
+                let r = if repr {
+                    crate::repr_result(v)
+                } else {
+                    crate::coerce_len_result(v).map(Object::Int)
+                };
+                return Some(match r {
+                    Ok(v) => text_in_place(s, pc, start, v),
+                    Err(e) => {
+                        crate::release_operands(&*s.interp, at, 3);
+                        s.len = start;
+                        s.pc = pc + 1;
+                        s.err = Some(e);
+                        RAISED
+                    }
+                });
+            }
         }
         // `[len, NULL, obj]` becomes the method call `[f, obj]`.
         let op = if repr {
@@ -17342,9 +17366,10 @@ unsafe fn methodcaller_direct(
     }
 }
 
-/// [`len_call`]'s and [`str_call`]'s text `v` the builtin finds natively
-/// (see [`Interpreter::native_text`]): the call's three operands from
-/// `start` released and `v` in their place.
+/// [`len_call`]'s and [`str_call`]'s result `v`, a text the builtin finds
+/// natively (see [`Interpreter::native_text`]) or a pure leaf's checked
+/// result: the call's three operands from `start` released and `v` in
+/// their place.
 ///
 /// # Safety
 ///
@@ -17477,10 +17502,7 @@ unsafe fn str_call(
         {
             // SAFETY: GIL-serialized raw read of the function's code cell.
             let fc = &*f.code.as_ptr();
-            // (A warm pure leaf evaluates frameless on the type call's own
-            // path.)
-            if (crate::code_is_pure_leaf(fc) && crate::pure_leaf_warm(fc))
-                || fc.arg_count != 1
+            if fc.arg_count != 1
                 || fc.kwonly_count != 0
                 || fc.has_varargs
                 || fc.has_varkeywords
@@ -17489,6 +17511,27 @@ unsafe fn str_call(
                 || fc.is_async_generator
             {
                 return None;
+            }
+            // A warm pure leaf evaluates in place, as `dunder_call` runs
+            // one (the type call's frameless path asks for the method and
+            // the leaf again, about 200 instructions more).
+            if crate::code_is_pure_leaf(fc) && crate::pure_leaf_warm(fc) {
+                let depth = crate::recursion::current_depth();
+                if depth >= crate::recursion::recursion_limit() || !droppable(&*at.add(2)) {
+                    return None;
+                }
+                let ptrs = [at.add(2).cast_const()];
+                let v = (*s.interp).pure_leaf_call(fc, &f, &ptrs, false, depth)?;
+                return Some(match crate::str_result(v) {
+                    Ok(v) => text_in_place(s, pc, start, v),
+                    Err(e) => {
+                        crate::release_operands(&*s.interp, at, 3);
+                        s.len = start;
+                        s.pc = pc + 1;
+                        s.err = Some(e);
+                        RAISED
+                    }
+                });
             }
         }
         // `[str, NULL, obj]` becomes the method call `[f, obj]`.
