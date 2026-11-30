@@ -3715,6 +3715,10 @@ branch and pull request.
     Python reflected method directly with the operands swapped, a
     `NotImplemented` from it the operator's `TypeError` with the operands
     in written order (`1 + d` 3.20 to 1.18 times CPython).
+  - The enum-member check's plain-class test looked only for an unset
+    metaclass, but a class statement records `type` itself, so most
+    plain classes still asked the verdict. It now accepts either
+    (`"%s" % q` 1.50 to 1.41 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

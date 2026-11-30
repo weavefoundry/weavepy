@@ -48284,11 +48284,15 @@ impl Interpreter {
     pub(crate) fn enum_str(inst: &crate::types::PyInstance) -> Option<Object> {
         let cls = inst.cls_raw();
         // An enum member's class has a metaclass of its own (`EnumType`): a
-        // plain class (a `type` metaclass) asks no verdict.
+        // plain class (a `type` metaclass, unset or explicit) asks no
+        // verdict.
         // SAFETY: a read of the class's metaclass cell that runs no code.
-        if unsafe { cls.metaclass.peek() }.is_some_and(Option::is_none)
-            || crate::trace::any_observers_active()
-        {
+        let plain = match unsafe { cls.metaclass.peek() } {
+            Some(None) => true,
+            Some(Some(m)) => Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_),
+            None => false,
+        };
+        if plain || crate::trace::any_observers_active() {
             return None;
         }
         if !cls.memo_verdict(crate::types::Verdict::EnumStr, "", || {
