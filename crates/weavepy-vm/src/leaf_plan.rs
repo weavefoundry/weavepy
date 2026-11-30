@@ -1209,6 +1209,16 @@ impl Pending {
         })
     }
 
+    /// The value of the latest buffered store to `recv.name`, if any.
+    fn latest_to(&self, recv: &Object, name: u32) -> Option<&Object> {
+        (0..self.n)
+            .rev()
+            .map(|k| self.get(k))
+            // SAFETY: stable receivers (see `Store`).
+            .find(|(r, _, n, _)| *n == name && unsafe { (**r).is_same(recv) })
+            .map(|(_, _, _, v)| v)
+    }
+
     /// Whether entry `k` is the last store to its attribute.
     fn latest(&self, k: usize) -> bool {
         let (r0, _, n0, _) = self.get(k);
@@ -2236,12 +2246,7 @@ impl Interpreter {
         let recv = unsafe { &*p };
         if EFFECT && pend.n > 0 {
             // A buffered store to this attribute, the latest.
-            let hit = (0..pend.n)
-                .rev()
-                .map(|k| pend.get(k))
-                // SAFETY: stable receivers (see `Store`).
-                .find(|(r, _, n, _)| *n == name && unsafe { (**r).is_same(recv) });
-            if let Some((_, _, _, v)) = hit {
+            if let Some(v) = pend.latest_to(recv, name) {
                 return Some(norm(v));
             }
         }

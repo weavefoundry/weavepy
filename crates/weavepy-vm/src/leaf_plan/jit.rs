@@ -604,14 +604,21 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         Some(Object::Instance(inst)) => Some(inst),
         _ => None,
     };
-    // A buffered store to this very attribute answers through the general
-    // read; one to anything else leaves the instance's field current.
-    let pending = EFFECT
-        && c.pend.n > 0
-        && inst.is_some()
+    // A buffered store to this very attribute answers with its value (as
+    // the general read would); one to anything else leaves the instance's
+    // field current.
+    if EFFECT && c.pend.n > 0 && inst.is_some() {
         // SAFETY: as above.
-        && c.pend.stores_to(unsafe { &*(p as *const Object) }, pc_name >> 16);
-    if let Some(inst) = inst.filter(|_| !pending) {
+        if let Some(v) = c
+            .pend
+            .latest_to(unsafe { &*(p as *const Object) }, pc_name >> 16)
+        {
+            let v = norm(v);
+            c.put(v);
+            return 0;
+        }
+    }
+    if let Some(inst) = inst {
         let ver = inst.cls_raw().attr_version.get();
         for e in &cache.entries {
             let (v, idx) = e.get();
@@ -640,7 +647,7 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
     }
     // SAFETY: forwarded.
     let status = unsafe { h_attr::<EFFECT>(ctx, fr, t, p, pc_name) };
-    if let (0, Some(inst)) = (status, inst.filter(|_| !pending)) {
+    if let (0, Some(inst)) = (status, inst) {
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
         let ver = inst.cls_raw().attr_version.get();

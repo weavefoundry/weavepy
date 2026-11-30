@@ -3724,6 +3724,13 @@ branch and pull request.
     (or the `__repr__` `object.__str__` calls) called directly, in place
     when a warm pure leaf, its result checked as `__str__`'s (`format(q)`
     1.38 to 0.66 times CPython).
+  - An effect leaf (a method that stores attributes, run frameless with
+    its stores buffered) that read back an attribute it had just stored
+    went through the general attribute read to find the buffered value,
+    after the field read's own search of the buffer. The field read now
+    answers with the latest buffered store's value itself (`for x in
+    It()` over a class whose `__next__` does `self.i += 1`, then reads
+    `self.i`, 1.55 to 1.28 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
