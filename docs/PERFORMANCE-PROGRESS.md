@@ -3631,6 +3631,14 @@ branch and pull request.
     other container. A dict's int key now reaches its own check, so the
     frame's handler catches the miss in compiled code (`try: d[i] except
     KeyError` 1.95 to 1.40 times CPython).
+  - A tier-2 comparison of two tuples (or strings, or numbers the typed
+    lanes don't hold) went through the interpreter's rich comparison and
+    then rechecked every guard the loop depends on, since Python code
+    could have run. A comparison no Python code answers (see
+    `plain_compare`) is now settled off the borrowed operands with no
+    guard rechecked, as tier 2's leaf binary operations are, and a pair or
+    triple it builds goes into a fixed-size allocation (`(i, i) == (i,
+    i)` in a loop 1.57 to 1.19 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

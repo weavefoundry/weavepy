@@ -10841,15 +10841,25 @@ unsafe extern "C" fn wpjit_build_tuple(frame: *mut JitFrame, n: i64) -> i64 {
     }) {
         return -1;
     }
-    let tuple = if n == 0 {
-        Object::new_tuple(Vec::new())
-    } else {
-        Object::Tuple(crate::tuple_storage::TupleStorage::from_exact_iter(
-            (0..n).map(|j| {
-                let (bits, tag) = entry(j);
-                boxed_element(ctx, bits, tag).unwrap_or(Object::None)
-            }),
-        ))
+    let boxed = |j: usize| {
+        let (bits, tag) = entry(j);
+        boxed_element(ctx, bits, tag).unwrap_or(Object::None)
+    };
+    // (A pair or a triple in a fixed-size allocation.)
+    let tuple = match n {
+        0 => Object::new_tuple(Vec::new()),
+        2 => Object::Tuple(crate::tuple_storage::TupleStorage::from_array([
+            boxed(0),
+            boxed(1),
+        ])),
+        3 => Object::Tuple(crate::tuple_storage::TupleStorage::from_array([
+            boxed(0),
+            boxed(1),
+            boxed(2),
+        ])),
+        _ => Object::Tuple(crate::tuple_storage::TupleStorage::from_exact_iter(
+            (0..n).map(boxed),
+        )),
     };
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::Obj(tuple));
@@ -14329,14 +14339,32 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
     // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    // SAFETY: native code staged both operands.
-    let (a, b) = unsafe { dyn_operands(jf, ctx) };
     let arg = arg as u32;
     let to_bool = arg & weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG != 0;
     // SAFETY: `CompareKind` is `repr(u8)`; decoded as `compare_op_step`
     // decodes it.
     let kind: weavepy_compiler::CompareKind =
         unsafe { std::mem::transmute((arg & !weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG) as u8) };
+    // An answer no Python code computes (see `plain_compare`: numbers,
+    // strings, tuples of them), off the borrowed operands, as
+    // `wpjit_dyn_binop`'s leaf results: no guard can have changed, so
+    // none is rechecked.
+    // SAFETY: native code staged both operands.
+    if let Some(t) = unsafe { dyn_leaf_compare(jf, ctx, kind) } {
+        if to_bool {
+            jf.ret_bits = u64::from(t);
+            return 0;
+        }
+        // (Pin pressure, and a full table, are the general path's.)
+        if !ctx.temporary_pin_limit_reached() {
+            if let Some(bits) = pin_any(Object::Bool(t), &mut ctx.pins) {
+                jf.ret_bits = bits;
+                return 0;
+            }
+        }
+    }
+    // SAFETY: native code staged both operands.
+    let (a, b) = unsafe { dyn_operands(jf, ctx) };
     let globals = ctx.globals.clone();
     ctx.dirty = true;
     let r = interp.rich_compare_obj(&a, &b, kind, &globals);
@@ -14373,6 +14401,32 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
         }
         Ok(v) => deliver_dyn_result(jf, ctx, interp, v),
     }
+}
+
+/// `a <op> b` of the two staged operands when no Python code answers it
+/// (see [`crate::plain_compare`]). `None` leaves it to the interpreter.
+///
+/// # Safety
+///
+/// As [`dyn_operands`].
+unsafe fn dyn_leaf_compare(
+    jf: &JitFrame,
+    ctx: &CallCtx,
+    kind: weavepy_compiler::CompareKind,
+) -> Option<bool> {
+    // SAFETY: per the function contract.
+    let (a_bits, a_tag, b_bits, b_tag) = unsafe {
+        (
+            *jf.call_args,
+            *jf.call_tags,
+            *jf.call_args.add(1),
+            *jf.call_tags.add(1),
+        )
+    };
+    let (mut ta, mut tb) = (None, None);
+    let a = staged_ref(a_bits, a_tag, &ctx.pins, &mut ta)?;
+    let b = staged_ref(b_bits, b_tag, &ctx.pins, &mut tb)?;
+    crate::plain_compare(a, b, kind)
 }
 
 /// The `wpjit_build_set` helper (RFC 0076 WS8): build a fresh set from
