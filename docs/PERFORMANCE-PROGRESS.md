@@ -3719,6 +3719,11 @@ branch and pull request.
     metaclass, but a class statement records `type` itself, so most
     plain classes still asked the verdict. It now accepts either
     (`"%s" % q` 1.50 to 1.41 times CPython).
+  - `format(obj)` of a class that keeps `object.__format__` (which is
+    `str(obj)`) joins the same lane as `f"{obj}"`: the Python `__str__`
+    (or the `__repr__` `object.__str__` calls) called directly, in place
+    when a warm pure leaf, its result checked as `__str__`'s (`format(q)`
+    1.38 to 0.66 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
