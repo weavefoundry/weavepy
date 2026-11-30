@@ -3672,6 +3672,11 @@ branch and pull request.
     A deque's own `__len__` (recognized by identity, as this thread's
     `collections` module registered it) now reads the length directly
     (`append`, `len(dq)`, `popleft` in a loop 1.32 to 1.15 times CPython).
+  - A compiled call of a leaf builtin initialized a four-object scratch
+    array on every call, used only when the callee is a bound method of
+    the builtin or an instance whose native `__call__` it is. It's now
+    left uninitialized until an arm writes it (about five instructions a
+    call, `next(iter(xs), None)` 1.26 to 1.25 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

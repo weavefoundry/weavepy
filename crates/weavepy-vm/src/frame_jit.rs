@@ -17019,15 +17019,16 @@ unsafe fn call_leaf_in_place(
             matches!(&*base.add(start), Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), site.f));
         // A bound method of the builtin held in a local (`write = f.write`):
         // its receiver ahead of the arguments, as bitwise views that are
-        // never dropped.
-        let mut bound = std::mem::ManuallyDrop::new([const { Object::Unbound }; 4]);
+        // never dropped (written only where an arm uses them: the array
+        // isn't initialized for the common call).
+        let mut bound = [const { std::mem::MaybeUninit::<Object>::uninit() }; 4];
         let bound_args = match (&*base.add(start), &*base.add(start + 1)) {
             (Object::BoundMethod(bm), Object::Unbound)
                 if site.argc < bound.len()
                     && !bm.redispatch_descriptor
                     && matches!(&bm.function, Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), site.f)) =>
             {
-                let slots = bound.as_mut_ptr();
+                let slots = bound.as_mut_ptr().cast::<Object>();
                 slots.write((&raw const bm.receiver).read());
                 std::ptr::copy_nonoverlapping(base.add(start + 2), slots.add(1), site.argc);
                 Some(std::slice::from_raw_parts(
@@ -17041,7 +17042,7 @@ unsafe fn call_leaf_in_place(
             (Object::Instance(inst), Object::Unbound)
                 if site.argc < bound.len() && Interpreter::instance_calls_native(inst, site.f) =>
             {
-                let slots = bound.as_mut_ptr();
+                let slots = bound.as_mut_ptr().cast::<Object>();
                 slots.write(base.add(start).read());
                 std::ptr::copy_nonoverlapping(base.add(start + 2), slots.add(1), site.argc);
                 Some(std::slice::from_raw_parts(
