@@ -9440,6 +9440,7 @@ impl Interpreter {
             (Some(MethodOp::Format), Ok(v)) => format_result(v),
             (Some(MethodOp::Str), Ok(v)) => str_result(v),
             (Some(MethodOp::Repr), Ok(v)) => repr_result(v),
+            (Some(MethodOp::Hash), Ok(v)) => self.normalize_hash_result(v),
             (Some(MethodOp::Inplace(op, a, b)), Ok(v))
                 if v.is_same(&crate::vm_singletons::not_implemented()) =>
             {
@@ -22909,6 +22910,23 @@ impl Interpreter {
             {
                 Object::from_str(percent_format(t, args).ok()?)
             }
+            // A tuple subclass's instance (a namedtuple's `repr_fmt %
+            // self`) is the argument pack its tuple is (CPython's
+            // `PyTuple_Check`), here when its items are what
+            // `percent_leaf_args` takes. Another owner holds it, so its
+            // release frees nothing.
+            (Object::Str(t), Object::Instance(inst))
+                if kind == BinOpKind::Mod && Rc::strong_count(inst) > 1 =>
+            {
+                let args = inst
+                    .native
+                    .get()
+                    .filter(|n| matches!(n, Object::Tuple(_)))?;
+                if !percent_leaf_args(args) || percent_args_need_bridge(args) {
+                    return None;
+                }
+                Object::from_str(percent_format(t, args).ok()?)
+            }
             // A template of bare `%s` conversions over `str`, `int` or
             // `float` subclass instances that render as their payloads
             // (`"%s" % SomeStrEnum.A`): each instance is its `str()`.
@@ -36178,6 +36196,7 @@ impl Interpreter {
     }
 
     /// Which leaf builtin `b` is, if any (pointer identity).
+    #[inline]
     pub(crate) fn leaf_call_kind(&self, b: &Rc<crate::object::BuiltinFn>) -> Option<LeafKind> {
         let p = Rc::as_ptr(b) as usize;
         let gen = leaf_builtins::generation();
@@ -36193,8 +36212,26 @@ impl Interpreter {
                 }
             }
         }
-        if let Some(k) = self.leaf_fns().calls.get(&p) {
-            return Some(*k);
+        self.leaf_call_kind_lookup(b, p, gen)
+    }
+
+    /// [`Self::leaf_call_kind`] past its last answers: the tables' (out of
+    /// line, so the answers' check stays small in its callers).
+    #[inline(never)]
+    fn leaf_call_kind_lookup(
+        &self,
+        b: &Rc<crate::object::BuiltinFn>,
+        p: usize,
+        gen: u64,
+    ) -> Option<LeafKind> {
+        if let Some(&k) = self.leaf_fns().calls.get(&p) {
+            // (The table never changes: the last builtin asked for is
+            // answered without its lookup next time, as `map(abs, xs)`
+            // asks once an item.)
+            if let Ok(mut hit) = self.leaf_hit.try_borrow_mut() {
+                *hit = Some((Rc::downgrade(b), gen, k));
+            }
+            return Some(k);
         }
         let kind = |e: &leaf_builtins::Entry| match e {
             leaf_builtins::Entry::Fast(f) => LeafKind::Fast(*f),
@@ -52255,7 +52292,7 @@ impl Interpreter {
     /// Narrow a Python hash-method result without invoking integer
     /// conversion hooks. CPython preserves any value that fits the hash
     /// word, hashes larger integers, and reserves -1 for errors.
-    fn normalize_hash_result(&mut self, result: Object) -> Result<Object, RuntimeError> {
+    pub(crate) fn normalize_hash_result(&mut self, result: Object) -> Result<Object, RuntimeError> {
         // Exact integers are the common result and have no finalizers or
         // collector handles. Keep them out of the temporary-object reaper.
         if let Object::Int(value) = result {
@@ -58796,6 +58833,18 @@ impl Interpreter {
         if let Object::Str(t) = a {
             if let Some(out) = percent_render_plain_value(t, b) {
                 return Ok(Object::from_str(out));
+            }
+            // A tuple subclass's instance (a namedtuple's `repr_fmt %
+            // self`) of scalars and strings: the native engine over its
+            // tuple (an error is the general engine's to raise).
+            if let Object::Instance(inst) = b {
+                if let Some(args @ Object::Tuple(_)) = inst.native.get() {
+                    if percent_leaf_args(args) && !percent_args_need_bridge(args) {
+                        if let Ok(out) = percent_format(t, args) {
+                            return Ok(Object::from_str(out));
+                        }
+                    }
+                }
             }
             // (Plain instances first: the payloads' path takes none.)
             if let Some(out) = self.percent_bare_s(t, b, globals) {
@@ -81347,6 +81396,9 @@ pub(crate) enum MethodOp {
     /// `repr(obj)`'s Python `__repr__`: its result must be a string (see
     /// [`repr_result`]).
     Repr,
+    /// `hash(obj)`'s Python `__hash__`: its result must be an integer, and
+    /// becomes the hash (see [`Interpreter::normalize_hash_result`]).
+    Hash,
 }
 
 /// A `__str__` result `r` as `str(obj)` takes it: a string (a `str`

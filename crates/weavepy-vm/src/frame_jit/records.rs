@@ -77,6 +77,8 @@ pub(super) enum MethodOp<'a> {
     Str,
     /// `repr(obj)`'s `__repr__`: its result must be a string.
     Repr,
+    /// `hash(obj)`'s `__hash__`: its result must be an integer.
+    Hash,
 }
 
 impl MethodOp<'_> {
@@ -96,6 +98,7 @@ impl MethodOp<'_> {
             MethodOp::Format => crate::MethodOp::Format,
             MethodOp::Str => crate::MethodOp::Str,
             MethodOp::Repr => crate::MethodOp::Repr,
+            MethodOp::Hash => crate::MethodOp::Hash,
         }
     }
 }

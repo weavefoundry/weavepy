@@ -2736,6 +2736,7 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             records::MethodOp::Format => crate::format_result(v),
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
+            records::MethodOp::Hash => interp.normalize_hash_result(v),
             records::MethodOp::Contains(invert) => {
                 let globals = frame.globals.clone();
                 interp
@@ -17197,6 +17198,7 @@ unsafe fn call_leaf_in_place(
                     _ if b.name == "abs" => OneArgDunder::Abs,
                     _ if b.name == "iter" => OneArgDunder::Iter,
                     _ if b.name == "format" => OneArgDunder::Format,
+                    _ if b.name == "hash" => OneArgDunder::Hash,
                     _ => OneArgDunder::Repr,
                 };
                 return len_call(s, site, pc as usize, start, lenu, which);
@@ -17233,17 +17235,21 @@ enum OneArgDunder {
     /// `format(obj)` of a class that keeps `object.__format__`, which is
     /// `str(obj)`.
     Format,
+    /// `hash(obj)`, whose result `Interpreter::normalize_hash_result`
+    /// settles.
+    Hash,
 }
 
 /// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)`, `abs(obj)`,
-/// `iter(obj)`, `format(obj)` as `which` says; the `CALL` at `pc`, the
-/// builtin at `start` on a `lenu`-deep stack) of an instance whose class's
-/// `__len__` (`__repr__`, `__abs__`, `__iter__`, or the `__str__` that
-/// `object.__format__` calls) is a Python function: the method called
-/// directly ([`direct_call`]) on the instance, the builtin's slot taking
-/// the method, and its result taken as the builtin takes it
-/// ([`crate::coerce_len_result`], [`crate::repr_result`],
-/// [`crate::iter_result_check`], [`crate::str_result`], or as it is). As
+/// `iter(obj)`, `format(obj)`, `hash(obj)` as `which` says; the `CALL` at
+/// `pc`, the builtin at `start` on a `lenu`-deep stack) of an instance
+/// whose class's `__len__` (`__repr__`, `__abs__`, `__iter__`, the
+/// `__str__` that `object.__format__` calls, or `__hash__`) is a Python
+/// function: the method called directly ([`direct_call`]) on the instance,
+/// the builtin's slot taking the method, and its result taken as the
+/// builtin takes it ([`crate::coerce_len_result`], [`crate::repr_result`],
+/// [`crate::iter_result_check`], [`crate::str_result`],
+/// [`Interpreter::normalize_hash_result`], or as it is). As
 /// [`call_leaf_in_place`]'s, `Some(RELOAD)` too (the core loop takes a
 /// result it settles as the builtin does: see `records::MethodOp::Len`
 /// and `records::MethodOp::Repr`).
@@ -17275,6 +17281,16 @@ unsafe fn len_call(
                 return Some(text_in_place(s, pc, start, v));
             }
         }
+        // (`hash()`'s native answers first, as `do_hash_call` takes them.)
+        if which == OneArgDunder::Hash {
+            if crate::stdlib::decimal_native::is_decimal_instance(inst) {
+                return None;
+            }
+            if let Some(h) = Interpreter::enum_hash(inst) {
+                return Some(text_in_place(s, pc, start, Object::Int(h)));
+            }
+        }
+        let interp = s.interp.cast_mut();
         // (Each result as its builtin takes it.)
         let settle = |v: Object| match which {
             OneArgDunder::Repr => crate::repr_result(v),
@@ -17282,6 +17298,7 @@ unsafe fn len_call(
             OneArgDunder::Abs => Ok(v),
             OneArgDunder::Iter => crate::iter_result_check(&v).map(|()| v),
             OneArgDunder::Format => crate::str_result(v),
+            OneArgDunder::Hash => (*interp).normalize_hash_result(v),
         };
         let dunder = |key: u32, name: &str| {
             Interpreter::instance_dunder_function(inst, crate::types::AttrKey::vm(key), name)
@@ -17292,6 +17309,7 @@ unsafe fn len_call(
             OneArgDunder::Abs => dunder(crate::types::vm_key::ABS_FN, "__abs__"),
             OneArgDunder::Iter => dunder(crate::types::vm_key::ITER_FN, "__iter__"),
             OneArgDunder::Format => Interpreter::instance_format_str_function(inst),
+            OneArgDunder::Hash => dunder(crate::types::vm_key::HASH, "__hash__"),
         }?;
         {
             // SAFETY: GIL-serialized raw read of the function's code cell.
@@ -17333,6 +17351,7 @@ unsafe fn len_call(
             OneArgDunder::Abs => None,
             OneArgDunder::Iter => Some(records::MethodOp::Iter),
             OneArgDunder::Format => Some(records::MethodOp::Str),
+            OneArgDunder::Hash => Some(records::MethodOp::Hash),
         };
         let builtin = at.read();
         at.write(Object::Function(f));
@@ -27660,14 +27679,15 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        // `len(obj)`, `repr(obj)`, `abs(obj)`, `iter(obj)` and `format(obj)`
-        // call a Python `__len__`, `__repr__`, `__abs__`, `__iter__` or (for
-        // `object.__format__`) `__str__` directly (see `len_call`).
+        // `len(obj)`, `repr(obj)`, `abs(obj)`, `iter(obj)`, `format(obj)`
+        // and `hash(obj)` call a Python `__len__`, `__repr__`, `__abs__`,
+        // `__iter__`, `__str__` (for `object.__format__`) or `__hash__`
+        // directly (see `len_call`).
         let direct = if argc == 1
             && (matches!(kind, Some(LeafKind::Len))
                 || (matches!(kind, Some(LeafKind::Fast(_)))
                     && !f.binds_instance
-                    && matches!(f.name, "repr" | "abs" | "iter" | "format"))
+                    && matches!(f.name, "repr" | "abs" | "iter" | "format" | "hash"))
                 || f.name == METHODCALLER_CALL)
         {
             let d: Box<DirectSite> = Box::default();

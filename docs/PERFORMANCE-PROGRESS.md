@@ -3731,6 +3731,21 @@ branch and pull request.
     answers with the latest buffered store's value itself (`for x in
     It()` over a class whose `__next__` does `self.i += 1`, then reads
     `self.i`, 1.55 to 1.28 times CPython).
+  - `template % obj` of a tuple subclass's instance (a namedtuple's
+    `__repr__` runs `repr_fmt % self`) took the general formatter, and in
+    compiled code it left for the interpreter every time. Its tuple's
+    scalar and string items now go to the native formatter, as an exact
+    tuple's do (`repr(p)` of a namedtuple 2.37 to 0.95 times CPython,
+    `'%r' % p` 1.96 to 0.78). Compiled `hash(obj)` of an instance whose
+    class's `__hash__` is a Python function calls it directly, as `len`,
+    `repr` and `format` already did, its result settled as `hash()`
+    settles it (`hash(fd)` of a frozen dataclass 2.04 to 1.21).
+  - Asking which leaf builtin a callback is (`map(abs, xs)` asks once an
+    item) answered builtins from the interpreter's own table with a hash
+    lookup every time, since only the registry's answers refreshed the
+    one-entry cache in front of it. Those answers refresh it too now, and
+    the cache's check is in line in its callers with the lookups out of
+    line (`sum(map(abs, xs))` 1.96 to 1.85 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
