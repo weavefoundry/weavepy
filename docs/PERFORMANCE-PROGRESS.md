@@ -3666,6 +3666,12 @@ branch and pull request.
     shape and the code no leaf (verdicts that don't turn for the class's
     version). Those attempts are now skipped (`R(i)` whose `__init__` calls
     `super().__init__(x, 1)` 1.40 to 1.32 times CPython).
+  - A tier-2 `len(dq)` of a deque looked up the class's `__len__`, asked
+    the builtin's leaf verdict and called it, and the builtin then read
+    the length through the same direct operation the deque's methods use.
+    A deque's own `__len__` (recognized by identity, as this thread's
+    `collections` module registered it) now reads the length directly
+    (`append`, `len(dq)`, `popleft` in a loop 1.32 to 1.15 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

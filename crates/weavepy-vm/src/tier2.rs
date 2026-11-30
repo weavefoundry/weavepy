@@ -10033,14 +10033,43 @@ unsafe extern "C" fn wpjit_tuple_len(frame: *mut JitFrame, pin: i64) -> i64 {
         // (`deque.__len__`): its body runs no Python and has no effects,
         // so anything but a plain length deopts for the interpreter to
         // call it again.
-        Some(Pin::Obj(obj @ Object::Instance(_))) if !crate::gil::free_threading_enabled() => {
+        Some(Pin::Obj(obj @ Object::Instance(inst))) if !crate::gil::free_threading_enabled() => {
             // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
             let interp = unsafe { &*ctx.interp };
-            match interp
-                .leaf_instance_dunder(obj, "__len__")
-                .map(|b| (b.call)(std::slice::from_ref(obj)))
+            // (`Interpreter::leaf_instance_dunder`'s lookup, with a deque's
+            // own `__len__` read by its direct operation.)
+            if !crate::Interpreter::default_getattribute(inst.cls_raw())
+                || crate::object::exotic_str_keys_possible()
             {
-                Some(Ok(Object::Int(n))) if n >= 0 => n,
+                return -1;
+            }
+            let Some(b) = crate::Interpreter::instance_native_dunder(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::LEAF_LEN),
+                "__len__",
+                false,
+            ) else {
+                return -1;
+            };
+            if crate::stdlib::collections_native::is_deque_len(&b) {
+                if let Some(Object::Int(n)) = crate::stdlib::collections_native::fast_op(
+                    crate::stdlib::collections_native::OP_LEN,
+                    obj,
+                    None,
+                ) {
+                    if n >= 0 {
+                        return n;
+                    }
+                }
+            }
+            if !(b.binds_instance
+                && b.call_kw.is_none()
+                && interp.leaf_call_kind(&b) == Some(crate::LeafKind::Opaque))
+            {
+                return -1;
+            }
+            match (b.call)(std::slice::from_ref(obj)) {
+                Ok(Object::Int(n)) if n >= 0 => n,
                 _ => -1,
             }
         }

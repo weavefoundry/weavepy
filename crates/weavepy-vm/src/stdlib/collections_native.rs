@@ -268,6 +268,18 @@ pub(crate) fn op_returns_element(op: u8) -> bool {
     matches!(op, OP_POP | OP_POPLEFT | OP_GETITEM | OP_NEXT | OP_RNEXT)
 }
 
+thread_local! {
+    /// This thread's `deque.__len__` builtin (see [`is_deque_len`]).
+    static DEQUE_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `b` is this thread's `deque.__len__`, whose length
+/// [`fast_op`]'s `OP_LEN` reads straight off a deque receiver.
+#[inline]
+pub(crate) fn is_deque_len(b: &Rc<crate::object::BuiltinFn>) -> bool {
+    DEQUE_LEN.with(std::cell::Cell::get) == Rc::as_ptr(b) as usize
+}
+
 /// One deque operation's common case on `recv` (and its one argument),
 /// over the unguarded views [`fast_parts`] takes: the whole operation,
 /// or `None` with nothing touched when it needs the full body (a guarded
@@ -2668,6 +2680,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         ] {
             if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
                 crate::leaf_builtins::register_jit_method(b, op);
+                if op == OP_LEN {
+                    DEQUE_LEN.with(|c| c.set(Rc::as_ptr(b) as usize));
+                }
             }
         }
     }
