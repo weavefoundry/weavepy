@@ -3746,6 +3746,15 @@ branch and pull request.
     one-entry cache in front of it. Those answers refresh it too now, and
     the cache's check is in line in its callers with the lookups out of
     line (`sum(map(abs, xs))` 1.96 to 1.85 times CPython).
+  - A frameless leaf evaluation ran `str + str` but declined `str % args`
+    and `str * n`, so a `__str__` or `__repr__` that formats its fields
+    (`return "Q%d" % self.n`) declined every call until 64 misses revoked
+    its verdict for good, and every caller outside the frame JIT's own
+    lanes (`"%s" % q`, `"{}".format(q)`, `map(str, xs)`, tier 2's calls)
+    paid a full Python call for it. The evaluation now runs both as the
+    core loop's string arms do (`"%s" % q` 1.85 to 1.15 times CPython,
+    `"{}".format(q)` 1.78 to 1.22, `", ".join(map(str, qs))` 2.00 to
+    1.23).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

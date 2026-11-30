@@ -1912,17 +1912,56 @@ pub(crate) fn unary(v: V, kind: u8) -> Option<V> {
 /// `a + b` of two strings (what [`binary`] leaves): a new string, held
 /// by `owned`. `None` for anything else.
 fn str_add(owned: &mut Owned, a: V, b: V, kind: u8) -> Option<V> {
-    if kind != BinOpKind::Add as u8 {
-        return None;
-    }
-    let (V::R(p), V::R(q)) = (a, b) else {
+    let V::R(p) = a else {
         return None;
     };
     // SAFETY: as `norm`.
-    let (Object::Str(x), Object::Str(y)) = (unsafe { &*p }, unsafe { &*q }) else {
+    let left = unsafe { &*p };
+    let Object::Str(x) = left else {
         return None;
     };
-    owned.own(Object::Str(crate::shared_value::SharedStr::concat(&[x, y])))
+    if kind == BinOpKind::Add as u8 {
+        let V::R(q) = b else {
+            return None;
+        };
+        // SAFETY: as `norm`.
+        let Object::Str(y) = (unsafe { &*q }) else {
+            return None;
+        };
+        return owned.own(Object::Str(crate::shared_value::SharedStr::concat(&[x, y])));
+    }
+    // `str % args` over scalars and strings (or a tuple of them) and a
+    // short `str * int`, as the core loop's string arms run them (no code
+    // runs; anything else, an error included, declines): a `__str__` or
+    // `__repr__` that formats its fields (`"Q%d" % self.n`).
+    let op = match kind {
+        k if k == BinOpKind::Mod as u8 => BinOpKind::Mod,
+        k if k == BinOpKind::Mult as u8 => BinOpKind::Mult,
+        _ => return None,
+    };
+    let scalar;
+    let right: &Object = match b {
+        // SAFETY: as `norm`.
+        V::R(q) => unsafe { &*q },
+        V::I(i) => {
+            scalar = Object::Int(i);
+            &scalar
+        }
+        V::F(f) => {
+            scalar = Object::Float(f);
+            &scalar
+        }
+        V::B(t) => {
+            scalar = Object::Bool(t);
+            &scalar
+        }
+        V::N => {
+            scalar = Object::None;
+            &scalar
+        }
+        V::Fn(_) | V::Bi(_) | V::Null => return None,
+    };
+    owned.own(crate::Interpreter::core_str_binop(left, right, op)?)
 }
 
 pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {
