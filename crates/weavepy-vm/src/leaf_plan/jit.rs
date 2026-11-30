@@ -816,6 +816,32 @@ unsafe extern "C" fn h_binary(
     }
 }
 
+/// [`Op::Text`] (see [`super::text`]).
+unsafe extern "C" fn h_text(ctx: *mut Ctx<'static>, ts: u64, ps: u64) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::text(&mut c.owned, value(ts, ps)) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Append`] (see [`super::append`]).
+unsafe extern "C" fn h_append(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64, pb: u64) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::append(&mut c.owned, value(ta, pa), value(tb, pb)) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
 unsafe extern "C" fn h_new(ctx: *mut Ctx<'static>, dict: u32) -> u32 {
     // SAFETY: called by native code with its context.
     let c = unsafe { cx(ctx) };
@@ -2531,6 +2557,19 @@ impl Lower<'_> {
                 let (ta, pa) = self.get(fl, a);
                 let (tb, pb) = self.get(fl, b);
                 let st = self.call(h_subscr as *const () as usize, &[self.ctx, ta, pa, tb, pb]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Text { dst, src } => {
+                let (ts, ps) = self.get(fl, src);
+                let st = self.call(h_text as *const () as usize, &[self.ctx, ts, ps]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Append { dst, src } => {
+                let (ta, pa) = self.get(fl, dst);
+                let (tb, pb) = self.get(fl, src);
+                let st = self.call(h_append as *const () as usize, &[self.ctx, ta, pa, tb, pb]);
                 self.check(st);
                 self.set_out(fl, dst, 0);
             }

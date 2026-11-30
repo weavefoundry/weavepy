@@ -229,6 +229,19 @@ enum Op {
         a: u8,
         b: u8,
     },
+    /// `regs[dst] = format(regs[src], "")` (an f-string's plain
+    /// `FORMAT_VALUE`) for a string, an int, a float, a bool or `None` (see
+    /// [`text`]).
+    Text {
+        dst: u8,
+        src: u8,
+    },
+    /// `regs[dst] += regs[src]`: a `BUILD_STRING`'s next piece onto the
+    /// string the build made itself (see [`append`]).
+    Append {
+        dst: u8,
+        src: u8,
+    },
     /// `regs[dst]` a new tuple of the first `n` (one to three) of
     /// `regs[a]`, `regs[b]`, `regs[c]`, held by the owned scratch (see
     /// [`new_tuple`]).
@@ -344,6 +357,8 @@ impl Op {
             | Op::Binary { dst, .. }
             | Op::Contains { dst, .. }
             | Op::Subscr { dst, .. }
+            | Op::Text { dst, .. }
+            | Op::Append { dst, .. }
             | Op::Tuple { dst, .. }
             | Op::Slice { dst, .. }
             | Op::New { dst, .. }
@@ -820,6 +835,36 @@ impl Builder<'_> {
                 let a = self.pop()?;
                 let dst = self.push_new()?;
                 self.ops.push(Op::Subscr { dst, a, b });
+            }
+            // An f-string's plain conversion (no `!r`, no spec).
+            OpCode::FormatValue if arg == 0 => {
+                let src = self.pop()?;
+                let dst = self.push_new()?;
+                self.ops.push(Op::Text { dst, src });
+            }
+            // An f-string's pieces (each a string: a constant or a
+            // `FORMAT_VALUE`'s text): the first two concatenated into a
+            // new string, the rest appended to it, which nothing else
+            // names yet.
+            OpCode::BuildString if arg >= 1 => {
+                let n = arg as usize;
+                let at = self.stack.len().checked_sub(n)?;
+                let items: Vec<Opnd> = self.stack[at..].to_vec();
+                self.stack.truncate(at);
+                let dst = self.push_new()?;
+                if n == 1 {
+                    self.ops.push(Op::Text { dst, src: items[0] });
+                } else {
+                    self.ops.push(Op::Binary {
+                        dst,
+                        a: items[0],
+                        b: items[1],
+                        kind: BinOpKind::Add as u8,
+                    });
+                    for &src in &items[2..] {
+                        self.ops.push(Op::Append { dst, src });
+                    }
+                }
             }
             // (`return (x, 1)`, a key function's pair: the items are read
             // before the tuple's register, their lowest, is written.)
@@ -1568,6 +1613,8 @@ impl Interpreter {
                     invert,
                 } => set!(dst, V::B(contains(get!(item), get!(cont))? != invert)),
                 Op::Subscr { dst, a, b } => set!(dst, subscr(&mut owned, get!(a), get!(b))?),
+                Op::Text { dst, src } => set!(dst, text(&mut owned, get!(src))?),
+                Op::Append { dst, src } => set!(dst, append(&mut owned, get!(dst), get!(src))?),
                 Op::Tuple { dst, a, b, c, n } => {
                     set!(dst, new_tuple(&mut owned, [get!(a), get!(b), get!(c)], n)?)
                 }
@@ -1962,6 +2009,47 @@ fn str_add(owned: &mut Owned, a: V, b: V, kind: u8) -> Option<V> {
         V::Fn(_) | V::Bi(_) | V::Null => return None,
     };
     owned.own(crate::Interpreter::core_str_binop(left, right, op)?)
+}
+
+/// `format(v, "")` (an f-string's plain `FORMAT_VALUE`) of a string
+/// (itself), an int, a float, a bool or `None` (its `str()`); `None`
+/// (declined) for anything else, whose `__format__` or `__str__` could run
+/// code.
+fn text(owned: &mut Owned, v: V) -> Option<V> {
+    let s = match v {
+        // SAFETY: as `norm`.
+        V::R(p) => return matches!(unsafe { &*p }, Object::Str(_)).then_some(v),
+        V::I(i) => i.to_string(),
+        V::F(x) => crate::object::float_repr(x),
+        V::B(true) => "True".to_owned(),
+        V::B(false) => "False".to_owned(),
+        V::N => "None".to_owned(),
+        V::Fn(_) | V::Bi(_) | V::Null => return None,
+    };
+    owned.own(Object::from_str(s))
+}
+
+/// [`Op::Append`]: the string `acc` a `BUILD_STRING` made (held by the
+/// evaluation, and named by no other register) extended by the string
+/// `piece`, in place when nothing else shares its text.
+fn append(owned: &mut Owned, acc: V, piece: V) -> Option<V> {
+    let (V::R(p), V::R(q)) = (acc, piece) else {
+        return None;
+    };
+    // SAFETY: as `norm`.
+    let Object::Str(y) = (unsafe { &*q }) else {
+        return None;
+    };
+    if owned.holds(p) {
+        // SAFETY: a value the evaluation holds, which no other register
+        // names (see `Op::Append`); nothing reads it meanwhile.
+        if let Object::Str(x) = unsafe { &mut *p.cast_mut() } {
+            if crate::shared_value::SharedStr::try_append(x, y) {
+                return Some(acc);
+            }
+        }
+    }
+    str_add(owned, acc, piece, BinOpKind::Add as u8)
 }
 
 pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {

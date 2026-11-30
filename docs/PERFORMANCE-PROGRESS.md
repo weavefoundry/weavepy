@@ -3755,6 +3755,14 @@ branch and pull request.
     core loop's string arms do (`"%s" % q` 1.85 to 1.15 times CPython,
     `"{}".format(q)` 1.78 to 1.22, `", ".join(map(str, qs))` 2.00 to
     1.23).
+  - An f-string (`FORMAT_VALUE` and `BUILD_STRING`) made a function no
+    pure leaf, so a `__str__` or `__repr__` written as `return
+    f"P({self.x}, {self.y})"` never evaluated frameless. A plain
+    conversion of a string, int, float, bool or `None` (any other piece
+    declines) and the join now run in leaf evaluations, the join
+    appending each piece in place to the string it started (`"%s" % p`
+    of such a class 1.42 to 1.09 times CPython, `", ".join(map(str,
+    ps))` 1.68 to 1.21, `f"{p}"` 0.73).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -94060,6 +94060,14 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
         if ins.op == OpCode::BuildSlice {
             return matches!(ins.arg, 2 | 3);
         }
+        // An f-string's plain conversions and their join (a piece that
+        // isn't a string, number, bool or `None` declines the evaluation).
+        if ins.op == OpCode::FormatValue {
+            return ins.arg == 0;
+        }
+        if ins.op == OpCode::BuildString {
+            return ins.arg >= 1;
+        }
         matches!(
             ins.op,
             OpCode::Resume
