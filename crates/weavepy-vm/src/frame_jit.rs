@@ -17145,6 +17145,7 @@ unsafe fn call_leaf_in_place(
                 let which = match site.kind {
                     Some(LeafKind::Len) => OneArgDunder::Len,
                     _ if b.name == "abs" => OneArgDunder::Abs,
+                    _ if b.name == "iter" => OneArgDunder::Iter,
                     _ => OneArgDunder::Repr,
                 };
                 return len_call(s, site, pc as usize, start, lenu, which);
@@ -17177,15 +17178,17 @@ enum OneArgDunder {
     Len,
     Repr,
     Abs,
+    Iter,
 }
 
-/// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)`, `abs(obj)` as `which`
-/// says; the `CALL` at `pc`, the builtin at `start` on a `lenu`-deep stack)
-/// of an instance whose class's `__len__` (`__repr__`, `__abs__`) is a
-/// Python function: the method called directly ([`direct_call`]) on the
-/// instance, the builtin's slot taking the method, and its result taken as
-/// the builtin takes it ([`crate::coerce_len_result`],
-/// [`crate::repr_result`], or as it is). As
+/// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)`, `abs(obj)`,
+/// `iter(obj)` as `which` says; the `CALL` at `pc`, the builtin at `start`
+/// on a `lenu`-deep stack) of an instance whose class's `__len__`
+/// (`__repr__`, `__abs__`, `__iter__`) is a Python function: the method
+/// called directly ([`direct_call`]) on the instance, the builtin's slot
+/// taking the method, and its result taken as the builtin takes it
+/// ([`crate::coerce_len_result`], [`crate::repr_result`],
+/// [`crate::iter_result_check`], or as it is). As
 /// [`call_leaf_in_place`]'s, `Some(RELOAD)` too (the core loop takes a
 /// result it settles as the builtin does: see `records::MethodOp::Len`
 /// and `records::MethodOp::Repr`).
@@ -17221,12 +17224,14 @@ unsafe fn len_call(
             OneArgDunder::Repr => (crate::types::vm_key::REPR_FN, "__repr__"),
             OneArgDunder::Len => (crate::types::vm_key::LEN_FN, "__len__"),
             OneArgDunder::Abs => (crate::types::vm_key::ABS_FN, "__abs__"),
+            OneArgDunder::Iter => (crate::types::vm_key::ITER_FN, "__iter__"),
         };
         // (Each result as its builtin takes it.)
         let settle = |v: Object| match which {
             OneArgDunder::Repr => crate::repr_result(v),
             OneArgDunder::Len => crate::coerce_len_result(v).map(Object::Int),
             OneArgDunder::Abs => Ok(v),
+            OneArgDunder::Iter => crate::iter_result_check(&v).map(|()| v),
         };
         let f = Interpreter::instance_dunder_function(inst, crate::types::AttrKey::vm(key), name)?;
         {
@@ -17267,6 +17272,7 @@ unsafe fn len_call(
             OneArgDunder::Repr => Some(records::MethodOp::Repr),
             OneArgDunder::Len => Some(records::MethodOp::Len),
             OneArgDunder::Abs => None,
+            OneArgDunder::Iter => Some(records::MethodOp::Iter),
         };
         let builtin = at.read();
         at.write(Object::Function(f));
@@ -27594,13 +27600,14 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        // `len(obj)`, `repr(obj)` and `abs(obj)` call a Python `__len__`,
-        // `__repr__` or `__abs__` directly (see `len_call`).
+        // `len(obj)`, `repr(obj)`, `abs(obj)` and `iter(obj)` call a Python
+        // `__len__`, `__repr__`, `__abs__` or `__iter__` directly (see
+        // `len_call`).
         let direct = if argc == 1
             && (matches!(kind, Some(LeafKind::Len))
                 || (matches!(kind, Some(LeafKind::Fast(_)))
                     && !f.binds_instance
-                    && (f.name == "repr" || f.name == "abs"))
+                    && (f.name == "repr" || f.name == "abs" || f.name == "iter"))
                 || f.name == METHODCALLER_CALL)
         {
             let d: Box<DirectSite> = Box::default();

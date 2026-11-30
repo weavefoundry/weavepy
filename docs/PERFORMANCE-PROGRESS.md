@@ -3704,6 +3704,9 @@ branch and pull request.
     to 0.97). Set aside on 2026-11-27 after `test_multiprocessing_forkserver`
     timed out beside it; that test times out and fails as often without
     it (8 runs each, two at once).
+  - `iter(obj)` of an instance whose class's `__iter__` is a Python
+    function joins the same lane, its result checked as `iter()` checks
+    it (`iter(d)` 1.81 to 1.39 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
