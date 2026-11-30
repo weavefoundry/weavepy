@@ -75,7 +75,7 @@ class ManyParameterTests(unittest.TestCase):
         def cost(n):
             src, _ = source(n)
             best = None
-            for _ in range(3):
+            for _ in range(5):
                 t0 = time.perf_counter()
                 compile(src, "<many>", "exec")
                 dt = time.perf_counter() - t0
@@ -86,8 +86,10 @@ class ManyParameterTests(unittest.TestCase):
         small = cost(2000)
         large = cost(16000)
         # (Eight times the parameters took sixty times as long when each
-        # name was looked up by scanning the others. Allow 24.)
-        self.assertLess(large, 24 * small + 0.01, (small, large))
+        # name was looked up by scanning the others. Linear is eight; the
+        # shared arm64 CI runners have measured up to 36 for the large
+        # compile alone, so allow 44.)
+        self.assertLess(large, 44 * small + 0.01, (small, large))
 
 
 if __name__ == "__main__":
