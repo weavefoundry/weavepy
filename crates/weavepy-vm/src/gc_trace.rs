@@ -1209,8 +1209,14 @@ impl GcState {
     /// list nor parks dead allocations until a sweep.
     #[inline(always)]
     fn push_deferred(deferred: &mut Vec<DeferredContainer>, weak: DeferredContainer) {
-        let n = deferred.len();
-        for i in (n.saturating_sub(2)..n).rev() {
+        // (The last two, the last first, unrolled: a range loop over them
+        // cost a third of every deferral.)
+        if deferred.last().is_some_and(DeferredContainer::is_dead) {
+            deferred.pop();
+            if deferred.last().is_some_and(DeferredContainer::is_dead) {
+                deferred.pop();
+            }
+        } else if let Some(i) = deferred.len().checked_sub(2) {
             if deferred[i].is_dead() {
                 deferred.swap_remove(i);
             }

@@ -3653,6 +3653,11 @@ branch and pull request.
     dispatch before pinning the class. It now reads the argument's class
     off the borrowed pin (`type(i) is int` in a loop 1.57 to 0.92 times
     CPython).
+  - Every list and dict a program builds is registered with the cycle
+    collector's deferred set, which first reaps up to two dead
+    predecessors at its tail. That check ran as a reversed range loop, a
+    third of the registration's cost; unrolled, a build saves about 22
+    instructions (`[0] * 8` in a loop 1.20 to 1.16 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
