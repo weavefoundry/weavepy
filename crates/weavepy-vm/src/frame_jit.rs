@@ -13708,6 +13708,38 @@ unsafe extern "C" fn h_convert_dunder(
     }
 }
 
+/// `UNARY_OP` (the `pc`th instruction of `code`: `+`, `-` or `~`) of the
+/// value at stack slot `slot`: an instance whose class's operator method
+/// is a plain Python function, called directly ([`dunder_call`]), its
+/// result at `slot`. `0` done, `CALL_DECLINED` declined untouched,
+/// `RAISED` or `RELOAD` as [`h_call`]'s.
+unsafe extern "C" fn h_unary_dunder(
+    st: *mut State,
+    code: *const CodeObject,
+    pc: u64,
+    slot: u64,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the code passes its live state, its own code and one of its
+    // `UNARY_OP`s, the operand's slot (with room for one more above it,
+    // and nothing virtual below), and the site's cache.
+    unsafe {
+        let st = &mut *st;
+        if st.sw.is_null() {
+            return CALL_DECLINED;
+        }
+        let (pc, slot) = (pc as usize, slot as usize);
+        let kind = (&(&*code).instructions)[pc].arg;
+        let Object::Instance(inst) = &*st.stack.add(slot) else {
+            return CALL_DECLINED;
+        };
+        let Some(f) = Interpreter::unary_dunder_function(inst, kind) else {
+            return CALL_DECLINED;
+        };
+        dunder_call(st, pc, slot, 1, f, site, None)
+    }
+}
+
 /// `GET_ITER` (the `pc`th instruction of `code`) of the plain instance at
 /// stack slot `slot`, which [`h_get_iter`] declined, whose class's
 /// `__iter__` is a plain Python function: the method called directly
@@ -17110,8 +17142,12 @@ unsafe fn call_leaf_in_place(
                 return methodcaller_direct(s, site, pc as usize, start, lenu);
             }
             if r.is_none() && site.direct != 0 && hit && bound_args.is_none() {
-                let repr = !matches!(site.kind, Some(LeafKind::Len));
-                return len_call(s, site, pc as usize, start, lenu, repr);
+                let which = match site.kind {
+                    Some(LeafKind::Len) => OneArgDunder::Len,
+                    _ if b.name == "abs" => OneArgDunder::Abs,
+                    _ => OneArgDunder::Repr,
+                };
+                return len_call(s, site, pc as usize, start, lenu, which);
             }
             match r {
                 None => {}
@@ -17135,12 +17171,21 @@ unsafe fn call_leaf_in_place(
     }
 }
 
-/// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)` when `repr`; the
-/// `CALL` at `pc`, the builtin at `start` on a `lenu`-deep stack) of an
-/// instance whose class's `__len__` (`__repr__`) is a Python function: the
-/// method called directly ([`direct_call`]) on the instance, the builtin's
-/// slot taking the method, and its result taken as the builtin takes it
-/// ([`crate::coerce_len_result`], [`crate::repr_result`]). As
+/// The builtins [`len_call`] calls an instance's Python dunder for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OneArgDunder {
+    Len,
+    Repr,
+    Abs,
+}
+
+/// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)`, `abs(obj)` as `which`
+/// says; the `CALL` at `pc`, the builtin at `start` on a `lenu`-deep stack)
+/// of an instance whose class's `__len__` (`__repr__`, `__abs__`) is a
+/// Python function: the method called directly ([`direct_call`]) on the
+/// instance, the builtin's slot taking the method, and its result taken as
+/// the builtin takes it ([`crate::coerce_len_result`],
+/// [`crate::repr_result`], or as it is). As
 /// [`call_leaf_in_place`]'s, `Some(RELOAD)` too (the core loop takes a
 /// result it settles as the builtin does: see `records::MethodOp::Len`
 /// and `records::MethodOp::Repr`).
@@ -17156,7 +17201,7 @@ unsafe fn len_call(
     pc: usize,
     start: usize,
     lenu: usize,
-    repr: bool,
+    which: OneArgDunder,
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
@@ -17167,15 +17212,21 @@ unsafe fn len_call(
         let Object::Instance(inst) = &*at.add(2) else {
             return None;
         };
-        if repr {
+        if which == OneArgDunder::Repr {
             if let Some(v) = Interpreter::native_text(inst, true) {
                 return Some(text_in_place(s, pc, start, v));
             }
         }
-        let (key, name) = if repr {
-            (crate::types::vm_key::REPR_FN, "__repr__")
-        } else {
-            (crate::types::vm_key::LEN_FN, "__len__")
+        let (key, name) = match which {
+            OneArgDunder::Repr => (crate::types::vm_key::REPR_FN, "__repr__"),
+            OneArgDunder::Len => (crate::types::vm_key::LEN_FN, "__len__"),
+            OneArgDunder::Abs => (crate::types::vm_key::ABS_FN, "__abs__"),
+        };
+        // (Each result as its builtin takes it.)
+        let settle = |v: Object| match which {
+            OneArgDunder::Repr => crate::repr_result(v),
+            OneArgDunder::Len => crate::coerce_len_result(v).map(Object::Int),
+            OneArgDunder::Abs => Ok(v),
         };
         let f = Interpreter::instance_dunder_function(inst, crate::types::AttrKey::vm(key), name)?;
         {
@@ -17199,12 +17250,7 @@ unsafe fn len_call(
                 }
                 let ptrs = [at.add(2).cast_const()];
                 let v = (*s.interp).pure_leaf_call(fc, &f, &ptrs, false, depth)?;
-                let r = if repr {
-                    crate::repr_result(v)
-                } else {
-                    crate::coerce_len_result(v).map(Object::Int)
-                };
-                return Some(match r {
+                return Some(match settle(v) {
                     Ok(v) => text_in_place(s, pc, start, v),
                     Err(e) => {
                         crate::release_operands(&*s.interp, at, 3);
@@ -17217,16 +17263,16 @@ unsafe fn len_call(
             }
         }
         // `[len, NULL, obj]` becomes the method call `[f, obj]`.
-        let op = if repr {
-            records::MethodOp::Repr
-        } else {
-            records::MethodOp::Len
+        let op = match which {
+            OneArgDunder::Repr => Some(records::MethodOp::Repr),
+            OneArgDunder::Len => Some(records::MethodOp::Len),
+            OneArgDunder::Abs => None,
         };
         let builtin = at.read();
         at.write(Object::Function(f));
         at.add(1).write(at.add(2).read());
         let dsite = &mut *(site.direct as *mut DirectSite);
-        match direct_call_out(s, pc, start, start + 2, dsite, Some(op)) {
+        match direct_call_out(s, pc, start, start + 2, dsite, op) {
             None => {
                 let f = at.read();
                 at.add(2).write(at.add(1).read());
@@ -17244,12 +17290,7 @@ unsafe fn len_call(
             }
             Some(0) => {
                 drop(builtin);
-                let r = if repr {
-                    crate::repr_result(at.read())
-                } else {
-                    crate::coerce_len_result(at.read()).map(Object::Int)
-                };
-                match r {
+                match settle(at.read()) {
                     Ok(v) => {
                         at.write(v);
                         s.len = start + 1;
@@ -27553,13 +27594,13 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        // `len(obj)` and `repr(obj)` call a Python `__len__` or `__repr__`
-        // directly (see `len_call`).
+        // `len(obj)`, `repr(obj)` and `abs(obj)` call a Python `__len__`,
+        // `__repr__` or `__abs__` directly (see `len_call`).
         let direct = if argc == 1
             && (matches!(kind, Some(LeafKind::Len))
                 || (matches!(kind, Some(LeafKind::Fast(_)))
                     && !f.binds_instance
-                    && f.name == "repr")
+                    && (f.name == "repr" || f.name == "abs"))
                 || f.name == METHODCALLER_CALL)
         {
             let d: Box<DirectSite> = Box::default();
@@ -27905,10 +27946,58 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// [`Self::unary`] at a site that has run on instances, through
+    /// [`h_unary_dunder`] (anything it declines leaves for the core loop).
+    fn unary_dunder(&mut self, pc: usize, item: Item) -> bool {
+        self.flush();
+        let slot = self.depth;
+        self.materialize(item, slot);
+        let code = self.code_ptr();
+        let pcv = self.b.ins().iconst(types::I64, pc as i64);
+        let slotv = self.b.ins().iconst(types::I64, slot as i64);
+        let site: Box<DirectSite> = Box::default();
+        let site_at = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref::<DirectSite>(&site) as i64);
+        self.direct_sites.push(site);
+        let d = self
+            .call(
+                h_unary_dunder as *const () as usize,
+                &[self.st, code, pcv, slotv, site_at],
+                true,
+            )
+            .expect("returns");
+        let out = self.exit_with(pc, &[Item::Mem(slot)], INTERP);
+        let other = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(d, other, &[], done, &[]);
+        self.b.set_cold_block(other);
+        self.b.switch_to_block(other);
+        let no = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, d, i64::from(CALL_DECLINED));
+        let leave = self.b.create_block();
+        self.b.ins().brif(no, out, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.leave(d);
+        self.b.switch_to_block(done);
+        self.push(Item::Mem(slot));
+        self.set_last(pc);
+        self.check_released(pc + 1);
+        true
+    }
+
     /// `UNARY_OP` of a scalar (the leaf arm's shapes): `not` of a `bool`,
     /// `int` or `None`; `-`, `+` of an `int` or `float`; `~` of an `int`.
     fn unary(&mut self, pc: usize, arg: u32) -> bool {
         let item = self.pop();
+        // A site that has run on instances: the operand on the stack, where
+        // its operator method's direct call takes it (see `h_unary_dunder`).
+        if arg != 2 && !self.inlining() && crate::instance_site(self.ext, pc) {
+            return self.unary_dunder(pc, item);
+        }
         let Some(o) = self.operand(item) else {
             self.push(item);
             self.exit(INTERP, pc);

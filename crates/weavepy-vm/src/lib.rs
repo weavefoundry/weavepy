@@ -11056,6 +11056,39 @@ impl Interpreter {
         Some(f)
     }
 
+    /// The Python method of `(self)` a unary operator (`kind` an
+    /// `UnaryKind` other than `not`) calls on `inst`. `None` for anything
+    /// else.
+    pub(crate) fn unary_dunder_function(
+        inst: &PyInstance,
+        kind: u32,
+    ) -> Option<Rc<crate::object::PyFunction>> {
+        let name = match kind {
+            0 => "__pos__",
+            1 => "__neg__",
+            3 => "__invert__",
+            _ => return None,
+        };
+        let f = Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::UNARY_FN + kind),
+            name,
+        )?;
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let fc = unsafe { &*f.code.as_ptr() };
+        if fc.arg_count != 1
+            || fc.kwonly_count != 0
+            || fc.has_varargs
+            || fc.has_varkeywords
+            || fc.is_generator
+            || fc.is_coroutine
+            || fc.is_async_generator
+        {
+            return None;
+        }
+        Some(f)
+    }
+
     pub(crate) fn binary_dunder_function(
         inst: &PyInstance,
         key: u32,
@@ -40435,6 +40468,14 @@ impl Interpreter {
                         // pure-Python numeric types (fractions.Fraction,
                         // decimal.Decimal, user classes) participate.
                         UnaryKind::Neg | UnaryKind::Pos | UnaryKind::Invert => {
+                            // (Compiled code calls an instance's operator
+                            // method itself at a site known to see one.)
+                            if let Some(ext) = code_vm_ext_existing(&frame.code) {
+                                let pc = cache_pc as usize;
+                                if !instance_site(ext, pc) {
+                                    instance_site_note(ext, frame.code.instructions.len(), pc);
+                                }
+                            }
                             let dunder = match kind {
                                 UnaryKind::Neg => "__neg__",
                                 UnaryKind::Pos => "__pos__",

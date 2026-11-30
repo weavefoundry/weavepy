@@ -3694,6 +3694,16 @@ branch and pull request.
     general `str()` path ask it twice an operand) now skip it for a plain
     class too, the metaclass check moved into the verdict itself (`"%s" %
     q` about 70 instructions fewer).
+  - A unary operator (`-x`, `+x`, `~x`) on an instance left compiled
+    code at every run, and `abs(obj)` went through the builtin's general
+    call. The full handler now marks unary sites that see instances,
+    where the frame JIT puts the operand on the stack and calls the
+    class's Python `__neg__`, `__pos__` or `__invert__` directly, and
+    `abs()` joins the `len()` and `repr()` lane (a warm pure leaf
+    evaluated in place) (`-d` 3.23 to 0.78 times CPython, `abs(d)` 2.46
+    to 0.97). Set aside on 2026-11-27 after `test_multiprocessing_forkserver`
+    timed out beside it; that test times out and fails as often without
+    it (8 runs each, two at once).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -920,6 +920,13 @@ pub(crate) mod vm_key {
     /// `BinOpKind` from here, for compiled augmented assignments' direct
     /// calls (`IBINOP`'s keys cache whether the class lacks one).
     pub(crate) const IBINOP_FN: u32 = 160;
+    /// A class's Python unary operator methods (`__pos__`, `__neg__`, and
+    /// at `+ 3` `__invert__`), by `UnaryKind`, for compiled unary
+    /// operators' direct calls.
+    pub(crate) const UNARY_FN: u32 = 176;
+    /// A class's Python `__abs__`, for compiled `abs(obj)`'s direct call
+    /// (past `UNARY_FN`'s three).
+    pub(crate) const ABS_FN: u32 = 180;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
