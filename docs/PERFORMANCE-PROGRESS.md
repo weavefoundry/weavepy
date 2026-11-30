@@ -3639,6 +3639,15 @@ branch and pull request.
     guard rechecked, as tier 2's leaf binary operations are, and a pair or
     triple it builds goes into a fixed-size allocation (`(i, i) == (i,
     i)` in a loop 1.57 to 1.19 times CPython).
+  - A keyword call of a `**kwargs` function probed the dictionary for
+    each keyword it collected, through a borrow of the dictionary's cell,
+    and the interpreter's frameless path allocated and freed a new
+    dictionary each call. A call's keyword names are distinct (the
+    compiler rejects a repeat), so each is now appended without a probe,
+    through the one handle the call holds, and the frameless path reuses
+    the spare dictionary tier 2's keyword calls keep when the callee can't
+    let it escape (`f(a=1, b=2)` of `def f(**k)` 1.63 to 1.42 times
+    CPython, five keywords 1.48 to 1.29).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

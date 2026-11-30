@@ -10329,8 +10329,12 @@ impl Interpreter {
         for (j, v) in stack.take_from(len - kwc).enumerate() {
             let nibble = (perm >> (4 * j)) & 0xF;
             if nibble == specialize::KW_TO_VARKW {
+                // (Distinct names, appended without a probe: see
+                // `core_pure_kw_call`.)
                 if let (Some(d), Some(name)) = (varkw.as_mut(), names.get(j)) {
-                    d.insert(DictKey(name.clone()), v);
+                    let key = DictKey(name.clone());
+                    let hash = crate::dictmap::Probe::probe_hash(&key);
+                    d.insert_unique_hashed(hash, key, v);
                 }
                 continue;
             }
@@ -26524,7 +26528,19 @@ impl Interpreter {
             args[k] = o;
         }
         let kw_vals = &ops[first + eff_argc..ops.len() - 1];
-        let mut varkw: Option<DictData> = None;
+        // A `**kwargs` dictionary that can't outlive the evaluation is the
+        // spare one tier 2's keyword calls keep (see `recycle_kw_dict`).
+        let stays = code_rc.has_varkeywords && varkw_stays_local(code_rc);
+        let mut varkw = code_rc.has_varkeywords.then(|| {
+            if stays {
+                spare_kw_dict(kw_vals.len())
+            } else {
+                Rc::new(RefCell::new(DictData::with_capacity_and_hasher(
+                    kw_vals.len(),
+                    crate::fasthash::FxBuildHasher,
+                )))
+            }
+        });
         // The caller releases the operands in call order. Keywords given out
         // of their parameters' order, when one dies with the call, take the
         // activation, whose locals go in the parameters' order.
@@ -26541,16 +26557,15 @@ impl Interpreter {
         for (j, o) in kw_vals.iter().enumerate() {
             let slot = ((perm >> (4 * j)) & 0xF) as usize;
             if slot == specialize::KW_TO_VARKW as usize {
-                // Collected into a fresh dictionary, in call order (the
-                // bind check proved the callee has one).
-                varkw
-                    .get_or_insert_with(|| {
-                        DictData::with_capacity_and_hasher(
-                            kw_vals.len(),
-                            crate::fasthash::FxBuildHasher,
-                        )
-                    })
-                    .insert(DictKey(names.get(j)?.clone()), o.clone());
+                // Collected into the dictionary, in call order (the bind
+                // check proved the callee has one). A call's keyword names
+                // are distinct (the compiler rejects a repeat), so each is
+                // appended without a probe (into a dictionary only the call
+                // holds yet).
+                let d = varkw.as_mut().and_then(Rc::get_mut)?.get_mut();
+                let key = DictKey(names.get(j)?.clone());
+                let hash = crate::dictmap::Probe::probe_hash(&key);
+                d.insert_unique_hashed(hash, key, o.clone());
                 continue;
             }
             if slot >= total {
@@ -26564,15 +26579,18 @@ impl Interpreter {
             }
         }
         leaf_kwonly_defaults(f, code_rc, &mut args, covered)?;
-        let dict;
-        if code_rc.has_varkeywords {
-            dict = Object::Dict(Rc::new(RefCell::new(varkw.unwrap_or_default())));
-            if !varkw_stays_local(code_rc) {
-                gc_trace::track_built(&dict);
+        let dict = varkw.map(Object::Dict);
+        if let Some(d) = &dict {
+            if !stays {
+                gc_trace::track_built(d);
             }
-            args[total] = &raw const dict;
+            args[total] = d;
         }
-        self.pure_leaf_eval::<false, false>(code_rc, f, &args[..arity])
+        let result = self.pure_leaf_eval::<false, false>(code_rc, f, &args[..arity]);
+        if let (true, Some(Object::Dict(d))) = (stays, dict) {
+            recycle_kw_dict(d);
+        }
+        result
     }
 
     /// A tier-2 keyword call (the `CALL_KW` at `pc` of `caller`) of the warm
@@ -26643,18 +26661,17 @@ impl Interpreter {
         // The `**kwargs` dictionary is built where it lives: no move of a
         // filled table into its cell. It reuses the last call's when that
         // one didn't escape (see `recycle_kw_dict`).
-        let varkw = code_rc
-            .has_varkeywords
-            .then(|| Object::Dict(spare_kw_dict(kwc)));
+        let mut spare = code_rc.has_varkeywords.then(|| spare_kw_dict(kwc));
         for (j, o) in vals[eff_argc..].iter().enumerate() {
             let slot = ((perm >> (4 * j)) & 0xF) as usize;
             if slot == specialize::KW_TO_VARKW as usize {
-                // The bind check proved the callee collects it.
-                let Some(Object::Dict(d)) = &varkw else {
-                    return None;
-                };
-                d.borrow_mut()
-                    .insert(DictKey(names.get(j)?.clone()), o.clone());
+                // The bind check proved the callee collects it. (Distinct
+                // names, appended without a probe into a dictionary only
+                // the call holds yet: see `core_pure_kw_call`.)
+                let d = spare.as_mut().and_then(Rc::get_mut)?.get_mut();
+                let key = DictKey(names.get(j)?.clone());
+                let hash = crate::dictmap::Probe::probe_hash(&key);
+                d.insert_unique_hashed(hash, key, o.clone());
                 continue;
             }
             if slot >= total {
@@ -26668,6 +26685,7 @@ impl Interpreter {
             }
         }
         leaf_kwonly_defaults(f, code_rc, &mut args, covered)?;
+        let varkw = spare.map(Object::Dict);
         if let Some(d) = &varkw {
             args[total] = d;
         }
