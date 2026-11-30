@@ -48087,17 +48087,12 @@ impl Interpreter {
         if repr {
             return None;
         }
-        // (A number's text needs a native payload, and an enum member's a
-        // class with a metaclass of its own (`EnumType`): a plain class's
-        // instance asks neither verdict.)
+        // (A number's text needs a native payload: a plain class's instance
+        // asks no verdict for it, nor, see `enum_str`, an enum's.)
         if inst.native.get().is_some() {
             if let Some(v) = Self::num_str_payload(inst) {
                 return Some(v);
             }
-        }
-        // SAFETY: a read of the class's metaclass cell that runs no code.
-        if unsafe { inst.cls_raw().metaclass.peek() }.is_some_and(Option::is_none) {
-            return None;
         }
         Self::enum_str(inst)
     }
@@ -48216,10 +48211,15 @@ impl Interpreter {
     /// for anything else (a `_name_` that isn't an exact `str`), or while a
     /// tracer or profiler would see the method.
     pub(crate) fn enum_str(inst: &crate::types::PyInstance) -> Option<Object> {
-        if crate::trace::any_observers_active() {
+        let cls = inst.cls_raw();
+        // An enum member's class has a metaclass of its own (`EnumType`): a
+        // plain class (a `type` metaclass) asks no verdict.
+        // SAFETY: a read of the class's metaclass cell that runs no code.
+        if unsafe { cls.metaclass.peek() }.is_some_and(Option::is_none)
+            || crate::trace::any_observers_active()
+        {
             return None;
         }
-        let cls = inst.cls_raw();
         if !cls.memo_verdict(crate::types::Verdict::EnumStr, "", || {
             Self::enum_name_readable(cls)
                 // (An assigned `__name__` lives in the class dict.)
