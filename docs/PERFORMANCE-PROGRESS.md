@@ -3625,6 +3625,12 @@ branch and pull request.
     call the helper). `for t in enumerate(xs)` went from 2.09 to 0.90
     times CPython, `for kv in d.items()` 2.26 to 1.07 and `for t in
     zip(xs, ys)` 1.44 to 1.09; other loops are within a few instructions.
+  - A compiled `d[i]` of an exact dict missing an int key left compiled
+    code at every miss: the helper that raises a missing key's `KeyError`
+    in place took an int key for a sequence index and gave up on any
+    other container. A dict's int key now reaches its own check, so the
+    frame's handler catches the miss in compiled code (`try: d[i] except
+    KeyError` 1.95 to 1.40 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

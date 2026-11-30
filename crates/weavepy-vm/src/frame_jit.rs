@@ -6407,7 +6407,8 @@ unsafe fn subscr_raise_missing(st: &mut State, pc: u64, len: usize) -> Option<u6
         // An exact list's, tuple's or ASCII string's index out of range
         // (`xs[0]` of an empty list): its `IndexError`, as the core loop's
         // arm words it.
-        if let Object::Int(i) = *k {
+        // (A dict's int key is its missing key's, below.)
+        if let (&Object::Int(i), Object::List(_) | Object::Tuple(_) | Object::Str(_)) = (k, c) {
             let (n, what) = match c {
                 Object::List(l) => (l.peek()?.len(), "list index out of range"),
                 Object::Tuple(t) => (t.len(), "tuple index out of range"),
