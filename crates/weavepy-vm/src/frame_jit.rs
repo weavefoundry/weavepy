@@ -13405,6 +13405,11 @@ unsafe extern "C" fn h_binop_dunder(
             }
         }
         let Some(f) = Interpreter::binop_instance_dunder(&*at, &*at.add(1), op, inplace) else {
+            // `n <op> obj` of a plain number and an instance whose class's
+            // reflected method is a Python function.
+            if let Some(f) = Interpreter::binop_reflected_dunder(&*at, &*at.add(1), op) {
+                return reflected_call(st, pc, slot, op, inplace, f, site);
+            }
             return binop_leaf(st, pc, slot, op, inplace);
         };
         if let Some(ext) = crate::code_vm_ext(&*code) {
@@ -13429,6 +13434,51 @@ unsafe extern "C" fn h_binop_dunder(
             site,
             Some(records::MethodOp::Binary(op, inplace, &cls, &right)),
         )
+    }
+}
+
+/// [`h_binop_dunder`]'s `n <op> obj` of a plain number and an instance
+/// whose class's reflected method `f` is a Python function (see
+/// `Interpreter::binop_reflected_dunder`): the operands swapped in place,
+/// the method called directly ([`dunder_call`]) as `f(obj, n)`, its result
+/// at `slot` (a `NotImplemented` the operator's `TypeError`, the operands'
+/// classes in their written order); declined, the operands go back.
+/// Returns as `h_binop_dunder` does.
+///
+/// # Safety
+///
+/// As [`h_binop_dunder`]'s.
+#[inline(never)]
+unsafe fn reflected_call(
+    st: &mut State,
+    pc: usize,
+    slot: usize,
+    op: BinOpKind,
+    inplace: bool,
+    f: Rc<crate::object::PyFunction>,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = st.stack.add(slot);
+        let Object::Instance(b) = &*at.add(1) else {
+            return CALL_DECLINED;
+        };
+        let (left, right) = (crate::builtins::class_of(&*at), b.cls());
+        std::ptr::swap(at, at.add(1));
+        let r = dunder_call(
+            st,
+            pc,
+            slot,
+            2,
+            f,
+            site,
+            Some(records::MethodOp::Binary(op, inplace, &left, &right)),
+        );
+        if r == CALL_DECLINED {
+            std::ptr::swap(at, at.add(1));
+        }
+        r
     }
 }
 

@@ -927,6 +927,10 @@ pub(crate) mod vm_key {
     /// A class's Python `__abs__`, for compiled `abs(obj)`'s direct call
     /// (past `UNARY_FN`'s three).
     pub(crate) const ABS_FN: u32 = 180;
+    /// A class's Python reflected binary methods (`__radd__`, ...), by
+    /// `BinOpKind` from here (sixteen), for compiled `n <op> obj` of a
+    /// plain number (apart from `RBINOP`'s absence verdicts).
+    pub(crate) const RBINOP_FN: u32 = 184;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

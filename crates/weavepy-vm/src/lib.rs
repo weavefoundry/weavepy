@@ -34269,6 +34269,36 @@ impl Interpreter {
         })
     }
 
+    /// `a <op> b` (or `a <op>= b`) of a plain number `a` (an `int`,
+    /// `float` or `bool`, whose own operator answers `NotImplemented` for an
+    /// instance) and a plain instance `b` whose class's reflected method is
+    /// a Python function: that method, which CPython calls as
+    /// `method(b, a)`. `None` for anything else (`**`, a builtin subclass's
+    /// instance, a native class).
+    pub(crate) fn binop_reflected_dunder(
+        a: &Object,
+        b: &Object,
+        op: BinOpKind,
+    ) -> Option<Rc<crate::object::PyFunction>> {
+        if op == BinOpKind::Pow || !matches!(a, Object::Int(_) | Object::Float(_) | Object::Bool(_))
+        {
+            return None;
+        }
+        let Object::Instance(bi) = b else {
+            return None;
+        };
+        let cls = bi.cls_raw();
+        if bi.native.get().is_some() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        let (_, rdunder) = binop_dunders(op);
+        Self::instance_dunder_function(
+            bi,
+            crate::types::AttrKey::vm(crate::types::vm_key::RBINOP_FN + op as u32),
+            rdunder,
+        )
+    }
+
     /// The plain Python method a `BINARY_OP` of `op` (augmented when
     /// `inplace`) over `a` and `b` runs alone, as `dispatch_binary_op`'s
     /// same-class shape finds it: two plain instances of one class that

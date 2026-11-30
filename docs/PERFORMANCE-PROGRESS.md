@@ -3707,6 +3707,14 @@ branch and pull request.
   - `iter(obj)` of an instance whose class's `__iter__` is a Python
     function joins the same lane, its result checked as `iter()` checks
     it (`iter(d)` 1.81 to 1.39 times CPython).
+  - `n <op> obj` of a plain number and an instance whose class defines the
+    reflected method (`2 * v` through `__rmul__`, `1 + v` through
+    `__radd__`) left compiled code at every run: the binary-operator lane
+    took only an instance on the left. A number's own operator answers
+    `NotImplemented` for an instance, so the lane now calls the class's
+    Python reflected method directly with the operands swapped, a
+    `NotImplemented` from it the operator's `TypeError` with the operands
+    in written order (`1 + d` 3.20 to 1.18 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
