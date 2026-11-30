@@ -12694,6 +12694,21 @@ unsafe fn call_dyn_impl(
             )))
         });
     }
+    // `type(x)`: the argument's class, read off the borrowed pins (no
+    // callee clone or staged arguments), as `builtin_ctor_arms` answers it.
+    if deferred.is_none() && kwc == 0 && argc == 1 {
+        if let Some(Pin::Obj(Object::Type(t))) = ctx.pins.get(callee_pin as usize) {
+            if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_) {
+                // SAFETY: native code wrote the one entry.
+                let (bits, tag) = unsafe { (*jf.call_args, *jf.call_tags) };
+                let mut tmp = None;
+                if let Some(x) = staged_ref(bits, tag, &ctx.pins, &mut tmp) {
+                    let v = Object::Type(crate::builtins::class_of(x));
+                    return dyn_leaf_result(jf, ctx, v, int_result);
+                }
+            }
+        }
+    }
     let retry_python = if deferred.is_some() {
         false
     } else if kwc == 0 {

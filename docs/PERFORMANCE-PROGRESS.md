@@ -3648,6 +3648,11 @@ branch and pull request.
     the spare dictionary tier 2's keyword calls keep when the callee can't
     let it escape (`f(a=1, b=2)` of `def f(**k)` 1.63 to 1.42 times
     CPython, five keywords 1.48 to 1.29).
+  - A tier-2 `type(x)` cloned the pinned `type`, staged its argument in
+    an owned four-slot array and went through the native constructors'
+    dispatch before pinning the class. It now reads the argument's class
+    off the borrowed pin (`type(i) is int` in a loop 1.57 to 0.92 times
+    CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
