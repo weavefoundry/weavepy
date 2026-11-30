@@ -3614,6 +3614,17 @@ branch and pull request.
     it over the item and the stored arguments, frameless when a pure leaf
     (`mc(q)` 2.21 to 1.65 times CPython, `list(map(mc, qs))` 3.08 to
     2.60).
+  - A compiled loop that stores a pair whole (`for t in enumerate(xs)`,
+    `for kv in d.items()`, `for t in zip(xs, ys)`) built a tuple a step
+    and released the last one through the store's helper and the tuple
+    free list, about 370 instructions an item, twice CPython's. The
+    `FOR_ITER` now refills the local's previous pair in place when the
+    local holds it alone and its items release without running anything,
+    as CPython's free list would hand the same allocation back (a tuple
+    counted once checked in line first, so a list of pairs' loop doesn't
+    call the helper). `for t in enumerate(xs)` went from 2.09 to 0.90
+    times CPython, `for kv in d.items()` 2.26 to 1.07 and `for t in
+    zip(xs, ys)` 1.44 to 1.09; other loops are within a few instructions.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

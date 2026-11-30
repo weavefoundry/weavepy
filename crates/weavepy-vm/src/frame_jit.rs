@@ -5037,27 +5037,13 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                         *index += 1;
                         pair
                     }
-                    // (An items view's fused step gives the key apart; its
-                    // exhaustion, declined here, is the unfused helper's.)
-                    view @ PyIterator::DictKeys {
-                        kind: crate::object::DictViewKind::Items,
-                        ..
-                    } => match Interpreter::core_dict_next(view, true, false) {
-                        crate::DictStep::Item(v, Some(k)) => (k, v),
-                        crate::DictStep::Item(..) => unreachable!("an items view's fused step"),
-                        _ => return 3,
-                    },
-                    _ => match crate::seqiter::enumerate_pure_pair(&*it) {
+                    _ => match fresh_pair(st, it) {
                         Some(pair) => pair,
                         None => return 3,
                     },
                 }
             }
-            Object::LazyIter(l) => match crate::seqiter::lazy_pure_pair(l)
-                // `enumerate` over a native adapter (`enumerate(zip(xs,
-                // ys))`): the index and the adapter's item.
-                .or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
-            {
+            Object::LazyIter(l) => match fresh_pair(st, it) {
                 Some(pair) => pair,
                 // `enumerate(gen)`, or a `zip` with a generator among its
                 // two sources: each generator stepped by its native code.
@@ -5076,6 +5062,100 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
         out.write(pair.1);
         out.add(1).write(pair.0);
         0
+    }
+}
+
+/// The next pair of the iterator at `it` whose step builds a fresh pair
+/// and runs no code: a dict's items view, `enumerate` over a cursor, a
+/// two-source `zip`, or `enumerate` over a native adapter (`enumerate(zip(xs,
+/// ys))`). `None`, nothing consumed, for any other step (an exhausted
+/// iterator's included).
+///
+/// # Safety
+///
+/// `st` is the code's live state and `it` an initialized slot.
+unsafe fn fresh_pair(st: *mut State, it: *mut Object) -> Option<(Object, Object)> {
+    // SAFETY: the caller's contract; nothing below runs code while the
+    // iterator is borrowed.
+    unsafe {
+        match &*it {
+            Object::Iter(rc) => {
+                let iter = rc.peek_mut()?;
+                // (An items view's fused step gives the key apart; its
+                // exhaustion, declined here, is the unfused helper's.)
+                if matches!(
+                    iter,
+                    PyIterator::DictKeys {
+                        kind: crate::object::DictViewKind::Items,
+                        ..
+                    }
+                ) {
+                    return match Interpreter::core_dict_next(iter, true, false) {
+                        crate::DictStep::Item(v, Some(k)) => Some((k, v)),
+                        crate::DictStep::Item(..) => unreachable!("an items view's fused step"),
+                        _ => None,
+                    };
+                }
+                crate::seqiter::enumerate_pure_pair(&*it)
+            }
+            Object::LazyIter(l) => {
+                crate::seqiter::lazy_pure_pair(l).or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `FOR_ITER` fused with the `STORE_FAST` after it (`for t in
+/// enumerate(xs)`, `for kv in d.items()`), for an iterator at `it` whose
+/// step builds a fresh pair (see [`fresh_pair`]) while the local at `local`
+/// holds the previous step's pair alone, its items released without running
+/// anything: the new pair refilled into that tuple in place (no allocation,
+/// as CPython's free list hands the old one back, and no release through
+/// the store's helper). `0` stored; anything else declined untouched (the
+/// unfused helpers take it, the first step and exhaustion included).
+unsafe extern "C" fn h_for_iter_store(st: *mut State, it: *mut Object, local: *mut Object) -> u32 {
+    // SAFETY: the code passes its live state, an initialized iterator slot
+    // and its local's; the tuple is the local's alone, so refilling it is
+    // invisible (its cached hash reset by the mutable view).
+    unsafe {
+        let Object::Tuple(t) = &mut *local else {
+            return 3;
+        };
+        let Some(slots) = crate::shared_value::ThinArc::get_mut(t) else {
+            return 3;
+        };
+        let [a, b] = &mut slots[..] else {
+            return 3;
+        };
+        if !(plain_scalar(a) || held_elsewhere(a)) || !(plain_scalar(b) || held_elsewhere(b)) {
+            return 3;
+        }
+        let Some((x, y)) = fresh_pair(st, it) else {
+            return 3;
+        };
+        // (The old items released last first, as a tuple's release goes.)
+        let old_b = std::mem::replace(b, y);
+        let old_a = std::mem::replace(a, x);
+        drop(old_b);
+        drop(old_a);
+        0
+    }
+}
+
+/// Whether the `FOR_ITER` at `pc` of `code` stores its item straight into
+/// a local of its own (the `STORE_FAST` after it, no cell's), which
+/// [`h_for_iter_store`] fuses: that local.
+fn fused_store_at(code: &CodeObject, pc: usize) -> Option<u32> {
+    let op = |pc: usize| code.instructions.get(pc).map(|i| (i.op, i.arg));
+    match (op(pc), op(pc + 1)) {
+        (Some((OpCode::ForIter, _)), Some((OpCode::StoreFast, i)))
+            if pc + 2 < code.instructions.len()
+                && Interpreter::shared_cell_index(code, i as usize).is_none() =>
+        {
+            Some(i)
+        }
+        _ => None,
     }
 }
 
@@ -5136,6 +5216,18 @@ fn plain_scalar(x: &Object) -> bool {
         x,
         Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None | Object::Str(_)
     )
+}
+
+/// [`fused_store_at`]'s local where the `FOR_ITER`'s cache says its
+/// iterator may be one a fused step takes: an adapter no specialization
+/// covers (`enumerate`, `zip`: a cooldown, or the empty state one cycles
+/// back to), or a dict's view (`d.items()`).
+fn store_fusion_at(code: &CodeObject, pc: usize) -> Option<u32> {
+    use weavepy_compiler::InlineCache as IC;
+    match code.caches.get(pc as u32) {
+        IC::Empty | IC::Cooldown(_) | IC::ForIterDict => fused_store_at(code, pc),
+        _ => None,
+    }
 }
 
 /// Whether the `FOR_ITER` at `pc` of `code` unpacks a pair (the
@@ -20946,6 +21038,11 @@ struct Lower<'a> {
     held_codes: Vec<Rc<CodeObject>>,
     /// A fused call just lowered: the last instruction it covers.
     skip_to: Option<usize>,
+    /// A fused `FOR_ITER`'s stored path (see [`h_for_iter_store`]): the
+    /// `STORE_FAST` it skipped and the block it waits in, which the store's
+    /// own path joins once lowered (no block start past the store, which
+    /// would cost every loop of the kind a store of its last instruction).
+    store_join: Option<(usize, Block)>,
     /// The IR instructions of the callees lowered in line.
     inline_ir: usize,
     /// The stack capacity the code needs.
@@ -21172,6 +21269,7 @@ impl<'a> Lower<'a> {
             method_notes: Vec::new(),
             held_codes: Vec::new(),
             skip_to: None,
+            store_join: None,
             inline_ir: 0,
             need,
             enter_sig: None,
@@ -22163,8 +22261,24 @@ impl<'a> Lower<'a> {
                 self.sizes[start] = (self.b.func.dfg.num_insts() - before) as u32;
             }
         }
+        if let Some((at, join)) = self.store_join.take() {
+            self.close_store_join(at, join);
+        }
         self.side_exits();
         true
+    }
+
+    /// A fused `FOR_ITER`'s stored path (see [`Self::store_join`]) whose
+    /// `STORE_FAST` didn't go on in line: the core loop's past the store.
+    fn close_store_join(&mut self, at: usize, join: Block) {
+        let (depth, last) = (self.depth, self.last_pc);
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        // (The iterator alone, the item stored.)
+        self.depth = (self.depth_at(at) - 1).max(0) as usize;
+        self.last_pc = Some(at);
+        self.exit(INTERP, at + 1);
+        (self.depth, self.last_pc) = (depth, last);
     }
 
     /// Lower `blk`, from the instruction at `start` until the block ends or
@@ -22186,6 +22300,19 @@ impl<'a> Lower<'a> {
         loop {
             let before = (self.b.func.dfg.num_insts(), self.b.func.dfg.num_blocks());
             let goes_on = self.instruction(pc);
+            // A fused `FOR_ITER`'s stored path joins its `STORE_FAST`'s
+            // (the block after the `FOR_ITER`'s, lowered next).
+            if let Some((at, join)) = self.store_join {
+                if at == pc && !self.inlining() {
+                    self.store_join = None;
+                    if goes_on {
+                        self.b.ins().jump(join, &[]);
+                        self.b.switch_to_block(join);
+                    } else {
+                        self.close_store_join(at, join);
+                    }
+                }
+            }
             if stats::enabled() {
                 stats::lowered(
                     format!("{:?}", self.code.instructions[pc].op),
@@ -25739,6 +25866,46 @@ impl<'a> Lower<'a> {
             self.set_last(pc + 1);
             self.goto(pc + 2);
             self.depth = depth;
+            self.b.switch_to_block(single);
+        }
+        // A loop that stores a fresh pair whole (`for t in enumerate(xs)`):
+        // refilled into the local's previous pair when that tuple is the
+        // local's alone (a tuple there, counted once, checked in line first:
+        // a list of pairs' loop holds a shared one).
+        if let (Some(i), Some(sl), false, None) = (
+            store_fusion_at(self.code, pc),
+            self.tags.seq_layout,
+            self.inlining(),
+            self.store_join,
+        ) {
+            let local = self.local_addr(i);
+            let tag = self.tag_at(local);
+            let is_tuple = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, i64::from(sl.tuple_tag));
+            let try_b = self.b.create_block();
+            let single = self.b.create_block();
+            self.b.ins().brif(is_tuple, try_b, &[], single, &[]);
+            self.b.switch_to_block(try_b);
+            if sl.tuple_counted {
+                let w = self.b.ins().load(self.ptr, FLAGS, local, 8);
+                let count = self.b.ins().load(self.ptr, FLAGS, w, 0);
+                let sole = self.b.ins().icmp_imm(IntCC::Equal, count, 1);
+                let call_b = self.b.create_block();
+                self.b.ins().brif(sole, call_b, &[], single, &[]);
+                self.b.switch_to_block(call_b);
+            }
+            let r = self
+                .call(
+                    h_for_iter_store as *const () as usize,
+                    &[self.st, it, local],
+                    true,
+                )
+                .expect("returns");
+            let join = self.b.create_block();
+            self.b.ins().brif(r, single, &[], join, &[]);
+            self.store_join = Some((pc + 1, join));
             self.b.switch_to_block(single);
         }
         // Likewise a loop that unpacks three or four (`for a, b, c in
