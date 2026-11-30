@@ -3759,10 +3759,14 @@ branch and pull request.
     pure leaf, so a `__str__` or `__repr__` written as `return
     f"P({self.x}, {self.y})"` never evaluated frameless. A plain
     conversion of a string, int, float, bool or `None` (any other piece
-    declines) and the join now run in leaf evaluations, the join
-    appending each piece in place to the string it started (`"%s" % p`
+    declines) and the join now run in leaf evaluations (`"%s" % p`
     of such a class 1.42 to 1.09 times CPython, `", ".join(map(str,
     ps))` 1.68 to 1.21, `f"{p}"` 0.73).
+  - That join first concatenated two pieces and appended the rest one at a
+    time, each append regrowing the string. It now joins all of an
+    f-string's pieces (up to 16) at once from their registers
+    (`f"{type(self).__name__}(x={self.x})"` as a `__repr__` 1.37 to 1.16
+    times CPython, `self.__class__.__name__` 1.29 to 1.11).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

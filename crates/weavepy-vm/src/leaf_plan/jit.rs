@@ -829,11 +829,16 @@ unsafe extern "C" fn h_text(ctx: *mut Ctx<'static>, ts: u64, ps: u64) -> u32 {
     }
 }
 
-/// [`Op::Append`] (see [`super::append`]).
-unsafe extern "C" fn h_append(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64, pb: u64) -> u32 {
-    // SAFETY: called by native code with its context.
-    let c = unsafe { cx(ctx) };
-    match super::append(&mut c.owned, value(ta, pa), value(tb, pb)) {
+/// [`Op::Join`] of the `n` pieces whose tag and payload pairs `w` holds
+/// (see [`super::join`]).
+unsafe extern "C" fn h_join(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
+    // SAFETY: called by native code with its context and `n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, n as usize)) };
+    let mut pieces = [V::N; super::JOIN_MAX];
+    for (piece, &[t, p]) in pieces.iter_mut().zip(w) {
+        *piece = value(t, p);
+    }
+    match super::join(&mut c.owned, &pieces[..w.len()]) {
         Some(v) => {
             c.put(v);
             0
@@ -2566,12 +2571,22 @@ impl Lower<'_> {
                 self.check(st);
                 self.set_out(fl, dst, 0);
             }
-            Op::Append { dst, src } => {
-                let (ta, pa) = self.get(fl, dst);
-                let (tb, pb) = self.get(fl, src);
-                let st = self.call(h_append as *const () as usize, &[self.ctx, ta, pa, tb, pb]);
+            Op::Join { at, n } => {
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(n),
+                    3,
+                ));
+                for k in 0..n {
+                    let (t, p) = self.get(fl, at + k);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(k));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(k) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_join as *const () as usize, &[self.ctx, w, nv]);
                 self.check(st);
-                self.set_out(fl, dst, 0);
+                self.set_out(fl, at, 0);
             }
             Op::Tuple { dst, a, b, c, n } => {
                 let (ta, pa) = self.get(fl, a);

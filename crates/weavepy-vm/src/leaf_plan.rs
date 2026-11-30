@@ -236,11 +236,11 @@ enum Op {
         dst: u8,
         src: u8,
     },
-    /// `regs[dst] += regs[src]`: a `BUILD_STRING`'s next piece onto the
-    /// string the build made itself (see [`append`]).
-    Append {
-        dst: u8,
-        src: u8,
+    /// `regs[at]` the strings `regs[at..at + n]` joined (an f-string's
+    /// `BUILD_STRING`, at most [`JOIN_MAX`] pieces; see [`join`]).
+    Join {
+        at: u8,
+        n: u8,
     },
     /// `regs[dst]` a new tuple of the first `n` (one to three) of
     /// `regs[a]`, `regs[b]`, `regs[c]`, held by the owned scratch (see
@@ -358,14 +358,15 @@ impl Op {
             | Op::Contains { dst, .. }
             | Op::Subscr { dst, .. }
             | Op::Text { dst, .. }
-            | Op::Append { dst, .. }
             | Op::Tuple { dst, .. }
             | Op::Slice { dst, .. }
             | Op::New { dst, .. }
             | Op::SameClass { dst, .. } => [Some(dst), None],
             Op::Method { dst, .. } => [Some(dst), dst.checked_add(1)],
             Op::Swap { a, b } => [Some(a), Some(b)],
-            Op::Call { at, .. } | Op::HashItems { at, .. } => [Some(at), None],
+            Op::Call { at, .. } | Op::HashItems { at, .. } | Op::Join { at, .. } => {
+                [Some(at), None]
+            }
             Op::BranchIf { .. }
             | Op::BranchNone { .. }
             | Op::Jump { .. }
@@ -843,27 +844,25 @@ impl Builder<'_> {
                 self.ops.push(Op::Text { dst, src });
             }
             // An f-string's pieces (each a string: a constant or a
-            // `FORMAT_VALUE`'s text): the first two concatenated into a
-            // new string, the rest appended to it, which nothing else
-            // names yet.
-            OpCode::BuildString if arg >= 1 => {
+            // `FORMAT_VALUE`'s text), joined from their own registers.
+            OpCode::BuildString if (1..=JOIN_MAX).contains(&(arg as usize)) => {
                 let n = arg as usize;
-                let at = self.stack.len().checked_sub(n)?;
-                let items: Vec<Opnd> = self.stack[at..].to_vec();
-                self.stack.truncate(at);
-                let dst = self.push_new()?;
+                let depth = self.stack.len();
+                if depth < n {
+                    return None;
+                }
                 if n == 1 {
-                    self.ops.push(Op::Text { dst, src: items[0] });
+                    let src = self.pop()?;
+                    let dst = self.push_new()?;
+                    self.ops.push(Op::Text { dst, src });
                 } else {
-                    self.ops.push(Op::Binary {
-                        dst,
-                        a: items[0],
-                        b: items[1],
-                        kind: BinOpKind::Add as u8,
+                    self.canonicalize()?;
+                    self.stack.truncate(depth - n);
+                    let at = self.push_new()?;
+                    self.ops.push(Op::Join {
+                        at,
+                        n: u8::try_from(n).ok()?,
                     });
-                    for &src in &items[2..] {
-                        self.ops.push(Op::Append { dst, src });
-                    }
                 }
             }
             // (`return (x, 1)`, a key function's pair: the items are read
@@ -1614,7 +1613,13 @@ impl Interpreter {
                 } => set!(dst, V::B(contains(get!(item), get!(cont))? != invert)),
                 Op::Subscr { dst, a, b } => set!(dst, subscr(&mut owned, get!(a), get!(b))?),
                 Op::Text { dst, src } => set!(dst, text(&mut owned, get!(src))?),
-                Op::Append { dst, src } => set!(dst, append(&mut owned, get!(dst), get!(src))?),
+                Op::Join { at, n } => {
+                    let mut pieces = [V::N; JOIN_MAX];
+                    for (k, piece) in pieces.iter_mut().enumerate().take(usize::from(n)) {
+                        *piece = get!(usize::from(at) + k);
+                    }
+                    set!(at, join(&mut owned, &pieces[..usize::from(n)])?)
+                }
                 Op::Tuple { dst, a, b, c, n } => {
                     set!(dst, new_tuple(&mut owned, [get!(a), get!(b), get!(c)], n)?)
                 }
@@ -2029,27 +2034,27 @@ fn text(owned: &mut Owned, v: V) -> Option<V> {
     owned.own(Object::from_str(s))
 }
 
-/// [`Op::Append`]: the string `acc` a `BUILD_STRING` made (held by the
-/// evaluation, and named by no other register) extended by the string
-/// `piece`, in place when nothing else shares its text.
-fn append(owned: &mut Owned, acc: V, piece: V) -> Option<V> {
-    let (V::R(p), V::R(q)) = (acc, piece) else {
-        return None;
-    };
-    // SAFETY: as `norm`.
-    let Object::Str(y) = (unsafe { &*q }) else {
-        return None;
-    };
-    if owned.holds(p) {
-        // SAFETY: a value the evaluation holds, which no other register
-        // names (see `Op::Append`); nothing reads it meanwhile.
-        if let Object::Str(x) = unsafe { &mut *p.cast_mut() } {
-            if crate::shared_value::SharedStr::try_append(x, y) {
-                return Some(acc);
-            }
-        }
+/// The most pieces an f-string's join evaluates frameless (see
+/// [`Op::Join`]).
+pub(crate) const JOIN_MAX: usize = 16;
+
+/// [`Op::Join`]: the strings `pieces` (at most [`JOIN_MAX`]) joined into a
+/// new string, held by the evaluation; `None` if any piece isn't a string.
+fn join(owned: &mut Owned, pieces: &[V]) -> Option<V> {
+    let mut parts = [""; JOIN_MAX];
+    for (part, piece) in parts.iter_mut().zip(pieces) {
+        let V::R(p) = *piece else {
+            return None;
+        };
+        // SAFETY: as `norm`.
+        let Object::Str(s) = (unsafe { &*p }) else {
+            return None;
+        };
+        *part = s;
     }
-    str_add(owned, acc, piece, BinOpKind::Add as u8)
+    owned.own(Object::Str(crate::shared_value::SharedStr::concat(
+        &parts[..pieces.len()],
+    )))
 }
 
 pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {

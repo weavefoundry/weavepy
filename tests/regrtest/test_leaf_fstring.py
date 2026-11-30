@@ -39,6 +39,14 @@ def single(a):
     return f"{a}"
 
 
+def wide(a, b, c):
+    return f"{a}.{b}.{c}.{a}.{b}.{c}.{a}.{b}.{c}"
+
+
+def wider(a, b, c):
+    return f"{a}.{b}.{c}.{a}.{b}.{c}.{a}.{b}.{c}.{a}"
+
+
 class LeafFString(unittest.TestCase):
     def test_text(self):
         p = P(3, 2.5, "lbl", False, None)
@@ -65,6 +73,8 @@ class LeafFString(unittest.TestCase):
             out.append(single("abc"))
         self.assertEqual(out[10], ("5", "5-z"))
         self.assertEqual(out[11], "abc")
+        joined = [(wide(i, "b", 2.5), wider(i, None, True)) for i in range(2000)]
+        self.assertEqual(joined[7], ("7.b.2.5.7.b.2.5.7.b.2.5", "7.None.True.7.None.True.7.None.True.7"))
         p = P(0, 0)
         seen = []
         for i in range(2000):

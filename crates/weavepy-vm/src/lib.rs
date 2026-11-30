@@ -94066,7 +94066,7 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
             return ins.arg == 0;
         }
         if ins.op == OpCode::BuildString {
-            return ins.arg >= 1;
+            return (1..=crate::leaf_plan::JOIN_MAX).contains(&(ins.arg as usize));
         }
         matches!(
             ins.op,
