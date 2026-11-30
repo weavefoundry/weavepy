@@ -3658,6 +3658,14 @@ branch and pull request.
     predecessors at its tail. That check ran as a reversed range loop, a
     third of the registration's cost; unrolled, a build saves about 22
     instructions (`[0] * 8` in a loop 1.20 to 1.16 times CPython).
+  - A compiled construction of a class whose `__init__` runs on a frame
+    of its own (one that calls `super().__init__`, say) first tried the
+    frameless paths on every call: the arguments' defaults counted, the
+    store-only shape and the leaf verdict asked again, about 175
+    instructions, though the class's plan had already found no store-only
+    shape and the code no leaf (verdicts that don't turn for the class's
+    version). Those attempts are now skipped (`R(i)` whose `__init__` calls
+    `super().__init__(x, 1)` 1.40 to 1.32 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

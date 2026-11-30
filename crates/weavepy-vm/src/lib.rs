@@ -22038,6 +22038,17 @@ impl Interpreter {
             }
             return false;
         };
+        // An `__init__` its plan found no store-only shape in (for good, for
+        // this class version) that isn't a leaf either (a verdict that never
+        // turns): neither path below takes it, so it costs no argument
+        // count or shape check (every construction of such a class runs
+        // its own frame).
+        if plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 2
+            && code.jit_hint.pure_leaf() == Some(false)
+            && !code.jit_hint.effect_leaf()
+        {
+            return false;
+        }
         // (Neither path below seeds an exception's `args`.)
         if plan.seeds_exception_args
             || !matches!(plan.native, crate::types::NativeKind::Plain)
