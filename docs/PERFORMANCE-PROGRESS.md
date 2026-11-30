@@ -3767,6 +3767,12 @@ branch and pull request.
     f-string's pieces (up to 16) at once from their registers
     (`f"{type(self).__name__}(x={self.x})"` as a `__repr__` 1.37 to 1.16
     times CPython, `self.__class__.__name__` 1.29 to 1.11).
+  - Once `collections` registered `ChainMap`'s native `__contains__`,
+    every `x in obj` of an instance asked whether the class was a
+    `ChainMap` first, looking `__contains__` up by name, uncached, before
+    the class's cached Python `__contains__`. The cached method comes
+    first now, and only a class without one asks (`3 in box` of a class
+    with a Python `__contains__` 1.37 to 1.18 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
