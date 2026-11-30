@@ -3773,6 +3773,15 @@ branch and pull request.
     the class's cached Python `__contains__`. The cached method comes
     first now, and only a class without one asks (`3 in box` of a class
     with a Python `__contains__` 1.37 to 1.18 times CPython).
+  - Among the standard library's small loop-free functions, an f-string's
+    `!r` (`CONVERT_VALUE`) and `a, b = pair` (`UNPACK_SEQUENCE`) were
+    the second and third commonest single instructions keeping one from
+    being a leaf. Leaf evaluations now run `!s` and `!r` of strings,
+    numbers, bools and `None`, and unpack an exact tuple or list of up to
+    eight items (`sorted(pairs, key=f)` with `a, b = pair` in `f` 2.63 to
+    1.34 times CPython, `list(map(repr, objs))` with an `!r` `__repr__`
+    1.28 to 0.98). A compiled `repr(obj)` of such a class now evaluates
+    it in place rather than calling its compiled body (0.82 to 0.87).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

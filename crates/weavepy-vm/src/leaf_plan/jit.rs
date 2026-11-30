@@ -829,6 +829,37 @@ unsafe extern "C" fn h_text(ctx: *mut Ctx<'static>, ts: u64, ps: u64) -> u32 {
     }
 }
 
+/// [`Op::Convert`] (see [`super::convert`]).
+unsafe extern "C" fn h_convert(ctx: *mut Ctx<'static>, ts: u64, ps: u64, kind: u32) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::convert(&mut c.owned, value(ts, ps), kind as u8) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Unpack`]'s check (see [`super::unpack_ok`]): `0` to go on.
+unsafe extern "C" fn h_unpack(ts: u64, ps: u64, n: u32) -> u32 {
+    u32::from(super::unpack_ok(value(ts, ps), n as u8).is_none())
+}
+
+/// [`Op::Item`] (see [`super::subscr`]).
+unsafe extern "C" fn h_item(ctx: *mut Ctx<'static>, ts: u64, ps: u64, idx: u32) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match subscr(&mut c.owned, value(ts, ps), V::I(i64::from(idx))) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
 /// [`Op::Join`] of the `n` pieces whose tag and payload pairs `w` holds
 /// (see [`super::join`]).
 unsafe extern "C" fn h_join(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
@@ -2568,6 +2599,26 @@ impl Lower<'_> {
             Op::Text { dst, src } => {
                 let (ts, ps) = self.get(fl, src);
                 let st = self.call(h_text as *const () as usize, &[self.ctx, ts, ps]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Convert { dst, src, kind } => {
+                let (ts, ps) = self.get(fl, src);
+                let kv = self.u32c(u32::from(kind));
+                let st = self.call(h_convert as *const () as usize, &[self.ctx, ts, ps, kv]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Unpack { src, n } => {
+                let (ts, ps) = self.get(fl, src);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_unpack as *const () as usize, &[ts, ps, nv]);
+                self.check(st);
+            }
+            Op::Item { dst, src, idx } => {
+                let (ts, ps) = self.get(fl, src);
+                let iv = self.u32c(u32::from(idx));
+                let st = self.call(h_item as *const () as usize, &[self.ctx, ts, ps, iv]);
                 self.check(st);
                 self.set_out(fl, dst, 0);
             }

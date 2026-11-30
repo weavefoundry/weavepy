@@ -236,6 +236,25 @@ enum Op {
         dst: u8,
         src: u8,
     },
+    /// `regs[dst]` the `!s` (`kind` 1) or `!r` (2) conversion of
+    /// `regs[src]`, an f-string's `CONVERT_VALUE` (see [`convert`]).
+    Convert {
+        dst: u8,
+        src: u8,
+        kind: u8,
+    },
+    /// Decline unless `regs[src]` is an exact tuple or list of `n` items
+    /// (an `UNPACK_SEQUENCE`'s check, before its [`Op::Item`]s).
+    Unpack {
+        src: u8,
+        n: u8,
+    },
+    /// `regs[dst] = regs[src][idx]` of a sequence [`Op::Unpack`] checked.
+    Item {
+        dst: u8,
+        src: u8,
+        idx: u8,
+    },
     /// `regs[at]` the strings `regs[at..at + n]` joined (an f-string's
     /// `BUILD_STRING`, at most [`JOIN_MAX`] pieces; see [`join`]).
     Join {
@@ -358,6 +377,8 @@ impl Op {
             | Op::Contains { dst, .. }
             | Op::Subscr { dst, .. }
             | Op::Text { dst, .. }
+            | Op::Convert { dst, .. }
+            | Op::Item { dst, .. }
             | Op::Tuple { dst, .. }
             | Op::Slice { dst, .. }
             | Op::New { dst, .. }
@@ -371,6 +392,7 @@ impl Op {
             | Op::BranchNone { .. }
             | Op::Jump { .. }
             | Op::Return { .. }
+            | Op::Unpack { .. }
             | Op::Decline
             | Op::StopIter { .. }
             | Op::StoreAttr { .. } => [None, None],
@@ -836,6 +858,37 @@ impl Builder<'_> {
                 let a = self.pop()?;
                 let dst = self.push_new()?;
                 self.ops.push(Op::Subscr { dst, a, b });
+            }
+            // An f-string's `!s` or `!r`.
+            OpCode::ConvertValue if arg == 1 || arg == 2 => {
+                let src = self.pop()?;
+                let dst = self.push_new()?;
+                self.ops.push(Op::Convert {
+                    dst,
+                    src,
+                    kind: arg as u8,
+                });
+            }
+            // `a, b = pair` of an exact tuple or list: its length checked,
+            // then its items read into the registers they take, the
+            // highest first (the lowest is the sequence's own when it sat
+            // on the stack, read last).
+            OpCode::UnpackSequence if (1..=UNPACK_MAX).contains(&(arg as usize)) => {
+                let n = arg as usize;
+                let src = self.pop()?;
+                self.ops.push(Op::Unpack { src, n: n as u8 });
+                let mut dsts = [0u8; UNPACK_MAX];
+                for d in dsts.iter_mut().take(n) {
+                    *d = self.push_new()?;
+                }
+                // (The stack's top is the first item.)
+                for k in (0..n).rev() {
+                    self.ops.push(Op::Item {
+                        dst: dsts[k],
+                        src,
+                        idx: (n - 1 - k) as u8,
+                    });
+                }
             }
             // An f-string's plain conversion (no `!r`, no spec).
             OpCode::FormatValue if arg == 0 => {
@@ -1613,6 +1666,11 @@ impl Interpreter {
                 } => set!(dst, V::B(contains(get!(item), get!(cont))? != invert)),
                 Op::Subscr { dst, a, b } => set!(dst, subscr(&mut owned, get!(a), get!(b))?),
                 Op::Text { dst, src } => set!(dst, text(&mut owned, get!(src))?),
+                Op::Convert { dst, src, kind } => set!(dst, convert(&mut owned, get!(src), kind)?),
+                Op::Unpack { src, n } => unpack_ok(get!(src), n)?,
+                Op::Item { dst, src, idx } => {
+                    set!(dst, subscr(&mut owned, get!(src), V::I(i64::from(idx)))?)
+                }
                 Op::Join { at, n } => {
                     let mut pieces = [V::N; JOIN_MAX];
                     for (k, piece) in pieces.iter_mut().enumerate().take(usize::from(n)) {
@@ -2032,6 +2090,48 @@ fn text(owned: &mut Owned, v: V) -> Option<V> {
         V::Fn(_) | V::Bi(_) | V::Null => return None,
     };
     owned.own(Object::from_str(s))
+}
+
+/// The most items an `UNPACK_SEQUENCE` evaluates frameless (see
+/// [`Op::Unpack`]).
+pub(crate) const UNPACK_MAX: usize = 8;
+
+/// [`Op::Convert`]: `!s` (`kind` 1) of what [`text`] takes, or `!r` (2) of
+/// a string, an int, a float, a bool or `None` (its native repr); `None`
+/// (declined) for anything else, whose `__repr__` could run code.
+fn convert(owned: &mut Owned, v: V, kind: u8) -> Option<V> {
+    if kind == 1 {
+        return text(owned, v);
+    }
+    let r = match v {
+        // SAFETY: as `norm`.
+        V::R(p) => match unsafe { &*p } {
+            s @ Object::Str(_) => s.repr(),
+            _ => return None,
+        },
+        V::I(i) => i.to_string(),
+        V::F(x) => crate::object::float_repr(x),
+        V::B(true) => "True".to_owned(),
+        V::B(false) => "False".to_owned(),
+        V::N => "None".to_owned(),
+        V::Fn(_) | V::Bi(_) | V::Null => return None,
+    };
+    owned.own(Object::from_str(r))
+}
+
+/// [`Op::Unpack`]'s check: `Some` when `v` is an exact tuple or list of
+/// `n` items.
+fn unpack_ok(v: V, n: u8) -> Option<()> {
+    let V::R(p) = v else {
+        return None;
+    };
+    // SAFETY: as `norm`; a length read between instructions.
+    let len = match unsafe { &*p } {
+        Object::Tuple(t) => t.len(),
+        Object::List(l) => unsafe { l.peek() }?.len(),
+        _ => return None,
+    };
+    (len == usize::from(n)).then_some(())
 }
 
 /// The most pieces an f-string's join evaluates frameless (see

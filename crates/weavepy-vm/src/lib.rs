@@ -94069,6 +94069,14 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
         if ins.op == OpCode::BuildString {
             return (1..=crate::leaf_plan::JOIN_MAX).contains(&(ins.arg as usize));
         }
+        // (`!s` and `!r` of a string, number, bool or `None`; `a, b = t`
+        // of an exact tuple or list of that many items.)
+        if ins.op == OpCode::ConvertValue {
+            return matches!(ins.arg, 1 | 2);
+        }
+        if ins.op == OpCode::UnpackSequence {
+            return (1..=crate::leaf_plan::UNPACK_MAX).contains(&(ins.arg as usize));
+        }
         matches!(
             ins.op,
             OpCode::Resume
