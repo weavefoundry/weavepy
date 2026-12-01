@@ -3843,6 +3843,14 @@ branch and pull request.
     unlinks); anywhere else the evaluation declines (`d[k] = v`
     through a Python `__setitem__` from a tier-2 loop 2.17 to 1.19 times
     CPython).
+  - A pure-leaf callback called without its trailing defaulted
+    parameters (`map(scale, xs)` of `def scale(x, factor=2)`, a sort key,
+    `c.get(k)` of `def get(self, k, default=None)` through `map`) wasn't
+    evaluated in place: the native callers' leaf call wanted every
+    parameter given. The function's defaults now fill them, unless
+    keyword-only parameters, `**kwargs` or a replaced `__defaults__` are
+    in play (`list(map(scale, xs))` 3.89 to 1.26 times CPython,
+    `sorted(xs, key=scale)` 4.23 to 1.22).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

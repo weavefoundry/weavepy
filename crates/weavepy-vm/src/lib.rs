@@ -71013,6 +71013,28 @@ impl Interpreter {
         for (p, a) in ptrs.iter_mut().zip(recv.into_iter().chain(args)) {
             *p = a;
         }
+        // Trailing positional parameters the call leaves out take the
+        // function's defaults (`map(scale, xs)` of `def scale(x,
+        // factor=2)`); keyword-only parameters and `**kwargs` are the
+        // full binder's, as are replaced `__defaults__`.
+        let mut n = n;
+        let nargs = code.arg_count as usize;
+        if n < nargs {
+            let defs = &f.defaults;
+            let missing = nargs - n;
+            if code.kwonly_count != 0
+                || code.has_varkeywords
+                || nargs > MAX_ARGS
+                || defs.len() < missing
+                || f.defaults_maybe_overridden()
+            {
+                return None;
+            }
+            for (p, d) in ptrs[n..nargs].iter_mut().zip(&defs[defs.len() - missing..]) {
+                *p = d;
+            }
+            n = nargs;
+        }
         // (A warm callee's compiled plan is entered directly.)
         self.pure_leaf_call(code, f, &ptrs[..n], false, depth)
     }
