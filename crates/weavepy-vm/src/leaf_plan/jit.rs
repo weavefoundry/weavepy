@@ -860,6 +860,24 @@ unsafe extern "C" fn h_item(ctx: *mut Ctx<'static>, ts: u64, ps: u64, idx: u32) 
     }
 }
 
+/// [`Op::Seq`] of the `n` items whose tag and payload words `w` holds
+/// (see [`super::new_seq`]).
+unsafe extern "C" fn h_seq(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32, list: u32) -> u32 {
+    // SAFETY: called by native code with its context and `n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, n as usize)) };
+    let mut items = [V::N; super::SEQ_MAX];
+    for (item, &[t, p]) in items.iter_mut().zip(w) {
+        *item = value(t, p);
+    }
+    match super::new_seq(&mut c.owned, &items[..w.len()], list != 0) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
 /// [`Op::Map`] of the `n` pairs whose tag and payload words `w` holds,
 /// keys and values alternating (see [`super::new_map`]).
 unsafe extern "C" fn h_map(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
@@ -2639,6 +2657,24 @@ impl Lower<'_> {
                 let st = self.call(h_item as *const () as usize, &[self.ctx, ts, ps, iv]);
                 self.check(st);
                 self.set_out(fl, dst, 0);
+            }
+            Op::Seq { at, n, list } => {
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(n),
+                    3,
+                ));
+                for j in 0..n {
+                    let (t, p) = self.get(fl, at + j);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(j));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(j) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let lv = self.u32c(u32::from(list));
+                let st = self.call(h_seq as *const () as usize, &[self.ctx, w, nv, lv]);
+                self.check(st);
+                self.set_out(fl, at, 0);
             }
             Op::Map { at, n } => {
                 let k = 2 * n;

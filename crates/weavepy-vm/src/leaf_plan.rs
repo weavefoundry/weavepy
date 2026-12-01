@@ -255,6 +255,14 @@ enum Op {
         src: u8,
         idx: u8,
     },
+    /// `regs[at]` a new list (`list`) or tuple of `regs[at..at + n]` (a
+    /// `BUILD_LIST`, or a `BUILD_TUPLE` past [`Op::Tuple`]'s three items;
+    /// at most [`SEQ_MAX`]; see [`new_seq`]).
+    Seq {
+        at: u8,
+        n: u8,
+        list: bool,
+    },
     /// `regs[at]` a new dict of the `n` key and value pairs
     /// `regs[at..at + 2 * n]` (a dict literal's `BUILD_MAP`, at most
     /// [`MAP_MAX`] pairs; see [`new_map`]).
@@ -395,6 +403,7 @@ impl Op {
             Op::Call { at, .. }
             | Op::HashItems { at, .. }
             | Op::Join { at, .. }
+            | Op::Seq { at, .. }
             | Op::Map { at, .. } => [Some(at), None],
             Op::BranchIf { .. }
             | Op::BranchNone { .. }
@@ -747,6 +756,26 @@ impl Builder<'_> {
                 self.ops.push(Op::New {
                     dst,
                     dict: ins.op == OpCode::BuildMap,
+                });
+            }
+            // A list literal, or a tuple past `Op::Tuple`'s three items,
+            // built from their own registers.
+            OpCode::BuildList | OpCode::BuildTuple
+                if (1..=SEQ_MAX).contains(&(arg as usize))
+                    && (ins.op == OpCode::BuildList || arg > 3) =>
+            {
+                let n = arg as usize;
+                let depth = self.stack.len();
+                if depth < n {
+                    return None;
+                }
+                self.canonicalize()?;
+                self.stack.truncate(depth - n);
+                let at = self.push_new()?;
+                self.ops.push(Op::Seq {
+                    at,
+                    n: n as u8,
+                    list: ins.op == OpCode::BuildList,
                 });
             }
             // A dict literal's pairs, built from their own registers.
@@ -1711,6 +1740,13 @@ impl Interpreter {
                 Op::Item { dst, src, idx } => {
                     set!(dst, subscr(&mut owned, get!(src), V::I(i64::from(idx)))?)
                 }
+                Op::Seq { at, n, list } => {
+                    let mut items = [V::N; SEQ_MAX];
+                    for (j, item) in items.iter_mut().enumerate().take(usize::from(n)) {
+                        *item = get!(usize::from(at) + j);
+                    }
+                    set!(at, new_seq(&mut owned, &items[..usize::from(n)], list)?)
+                }
                 Op::Map { at, n } => {
                     let mut items = [V::N; 2 * MAP_MAX];
                     let k = 2 * usize::from(n);
@@ -2401,6 +2437,33 @@ fn new_slice(owned: &mut Owned, items: [V; 3], n: u8) -> Option<V> {
         stop: bound(b)?,
         step,
     })))
+}
+
+/// The most items a list or tuple literal evaluates frameless (see
+/// [`Op::Seq`]).
+pub(crate) const SEQ_MAX: usize = 8;
+
+/// [`Op::Seq`]: a new list (`list`) or tuple of `items`, held by the
+/// evaluation (a list tracked as `BUILD_LIST` tracks one).
+fn new_seq(owned: &mut Owned, items: &[V], list: bool) -> Option<V> {
+    if crate::stdlib::tracemalloc_real::is_tracking()
+        || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+        || (list && crate::gc_trace::auto_collect_due())
+    {
+        return None;
+    }
+    let objs = items
+        .iter()
+        .map(|&v| to_object(v))
+        .collect::<Option<Vec<_>>>()?;
+    let obj = if list {
+        let l = Object::new_list(objs);
+        crate::gc_trace::track(&l);
+        l
+    } else {
+        Object::new_tuple(objs)
+    };
+    owned.own(obj)
 }
 
 /// The most pairs a dict literal evaluates frameless (see [`Op::Map`]).

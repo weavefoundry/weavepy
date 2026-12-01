@@ -3795,6 +3795,10 @@ branch and pull request.
     first key and the last value, as a literal does): `s[a:b]` in a small
     function 0.81 to 0.67 times CPython, `list(map(lambda w: {"w": w},
     words))` 2.35 to 1.64.
+  - So do list literals and tuples past three items (up to eight each,
+    built from their own registers): `return [a, b]` 1.05 to 0.87 times
+    CPython, `sorted(words, key=lambda w: [len(w), w])` 1.66 to 1.44,
+    `list(map(lambda w: (w, w, w, w), words))` 2.67 to 1.80.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
