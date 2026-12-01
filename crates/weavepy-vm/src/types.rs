@@ -934,6 +934,8 @@ pub(crate) mod vm_key {
     /// A class's Python `__index__` (past `RBINOP_FN`'s sixteen), for an
     /// instance used as an index (`xs[obj]`, `range(obj)`).
     pub(crate) const INDEX_FN: u32 = 200;
+    /// A class's Python `__round__`, for `round(obj)`.
+    pub(crate) const ROUND_FN: u32 = 201;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

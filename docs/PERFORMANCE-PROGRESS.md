@@ -3851,6 +3851,12 @@ branch and pull request.
     keyword-only parameters, `**kwargs` or a replaced `__defaults__` are
     in play (`list(map(scale, xs))` 3.89 to 1.26 times CPython,
     `sorted(xs, key=scale)` 4.23 to 1.22).
+  - So do the dunder calls the runtime makes itself (`call_dunder_function`:
+    operators outside compiled code, tier 2's subscripts), and `round(obj)`
+    now finds a plain instance's class's Python `__round__` through the
+    class's cache and calls it so, rather than looking it up by name and
+    calling it as a bound method (`round(obj)` with `def __round__(self,
+    ndigits=None)` 3.95 to 1.40 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

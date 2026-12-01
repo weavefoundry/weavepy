@@ -34565,7 +34565,17 @@ impl Interpreter {
         args: &[Object],
     ) -> Result<Object, RuntimeError> {
         let code = f.code();
-        if code.arg_count as usize == args.len() && args.len() <= 8 && pure_leaf_warm(&code) {
+        let nargs = code.arg_count as usize;
+        // (Trailing parameters left out take the function's defaults,
+        // `__round__(self, ndigits=None)` called as `round(x)`, as
+        // `call_pure_leaf_with` binds them.)
+        let missing = nargs.saturating_sub(args.len());
+        let defaults_ok = missing == 0
+            || (code.kwonly_count == 0
+                && !code.has_varkeywords
+                && f.defaults.len() >= missing
+                && !f.defaults_maybe_overridden());
+        if args.len() <= nargs && nargs <= 8 && defaults_ok && pure_leaf_warm(&code) {
             let pure = code_is_pure_leaf(&code);
             let depth = crate::recursion::current_depth();
             if (pure || code_is_effect_leaf(&code)) && depth < crate::recursion::recursion_limit() {
@@ -34573,7 +34583,14 @@ impl Interpreter {
                 for (k, a) in args.iter().enumerate() {
                     ptrs[k] = a;
                 }
-                if let Some(r) = self.pure_leaf_call(&code, &f, &ptrs[..args.len()], !pure, depth) {
+                let defs = &f.defaults;
+                for (p, d) in ptrs[args.len()..nargs]
+                    .iter_mut()
+                    .zip(&defs[defs.len() - missing..])
+                {
+                    *p = d;
+                }
+                if let Some(r) = self.pure_leaf_call(&code, &f, &ptrs[..nargs], !pure, depth) {
                     return Ok(r);
                 }
             }
@@ -49364,6 +49381,23 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
         if let Some(value) = args.first() {
+            // A plain instance's class's Python `__round__`, through the
+            // class's cache, called with the instance (in place when a
+            // leaf, its `ndigits` default bound).
+            if let Object::Instance(inst) = value {
+                if let Some(f) = Self::instance_dunder_function(
+                    inst,
+                    crate::types::AttrKey::vm(crate::types::vm_key::ROUND_FN),
+                    "__round__",
+                ) {
+                    let call_args: &[Object] = if args.len() >= 2 {
+                        &args[..2]
+                    } else {
+                        &args[..1]
+                    };
+                    return self.call_dunder_function(f, call_args);
+                }
+            }
             if let Some(method) = instance_method(value, "__round__") {
                 let extra: &[Object] = if args.len() >= 2 { &args[1..2] } else { &[] };
                 return self.call(&method, extra, &[], globals);
