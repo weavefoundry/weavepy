@@ -34382,8 +34382,14 @@ impl Interpreter {
         // CPython's `SLOT1BINFULL` has it.)
         // (A builtin subclass's own Python method, `IntFlag.__or__`, runs
         // as any class's: only a Python function is ever taken here.)
+        // (Over a scalar, not a built-in subclass's instance either: past
+        // its method's `NotImplemented`, the scalar's own slot answers for
+        // the payload, `Evil(int) + 1`.)
         if !same
-            || (mixed && (cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0))
+            || (mixed
+                && (cls.native_kind.get() != 0
+                    || cls.c_ext_ptr.get() != 0
+                    || ai.native.get().is_some()))
             || (inplace
                 && !Self::class_lacks(
                     cls,
@@ -58449,37 +58455,32 @@ impl Interpreter {
             }
         }
         let (dunder, rdunder) = binop_dunders(op);
-        // Two plain instances of one class whose `op` is a plain Python
-        // method and that has no reflected one: CPython calls the method
-        // alone, and a `NotImplemented` from it is the TypeError below. The
-        // method is called with the instances, with no bound method built.
-        if let (Object::Instance(ai), Object::Instance(bi)) = (a, b) {
-            let k = op as usize;
-            if std::ptr::eq(ai.cls_raw(), bi.cls_raw())
-                && ai.native.get().is_none()
-                && Self::class_lacks(
-                    ai.cls_raw(),
-                    crate::types::AttrKey::vm(crate::types::vm_key::RBINOP + k as u32),
-                    rdunder,
-                )
-            {
-                if let Some(f) = Self::instance_dunder_function(
-                    ai,
-                    crate::types::AttrKey::vm(crate::types::vm_key::BINOP + k as u32),
-                    dunder,
-                ) {
-                    let r = self.call_dunder_function(f, &[a.clone(), b.clone()])?;
-                    if !r.is_same(&crate::vm_singletons::not_implemented()) {
-                        return Ok(r);
-                    }
-                    return Err(type_error(format!(
-                        "unsupported operand type(s) for {}: '{}' and '{}'",
-                        op.as_str(),
-                        a.type_name_owned(),
-                        b.type_name_owned()
-                    )));
-                }
+        // The one Python method CPython's `binary_op1` would run (see
+        // `binop_instance_dunder`: two plain instances of one class, whose
+        // reflected method is never tried, or an instance over a built-in
+        // scalar; and `binop_reflected_dunder`: a plain number over an
+        // instance), found through the class's cache and called with the
+        // operands, with no bound method built. Its `NotImplemented` is the
+        // TypeError below.
+        let direct = Self::binop_instance_dunder(a, b, op, false)
+            .map(|f| (f, false))
+            .or_else(|| Self::binop_reflected_dunder(a, b, op).map(|f| (f, true)));
+        if let Some((f, reflected)) = direct {
+            let args = if reflected {
+                [b.clone(), a.clone()]
+            } else {
+                [a.clone(), b.clone()]
+            };
+            let r = self.call_dunder_function(f, &args)?;
+            if !r.is_same(&crate::vm_singletons::not_implemented()) {
+                return Ok(r);
             }
+            return Err(type_error(format!(
+                "unsupported operand type(s) for {}: '{}' and '{}'",
+                op.as_str(),
+                a.type_name_owned(),
+                b.type_name_owned()
+            )));
         }
         if tsdbg() {
             eprintln!(

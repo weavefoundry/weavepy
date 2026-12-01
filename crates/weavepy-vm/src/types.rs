@@ -852,9 +852,9 @@ pub(crate) mod vm_key {
     /// Per comparison (eight).
     pub(crate) const CMP: u32 = 32;
     /// Per binary operator (sixteen each): its method, and whether the
-    /// reflected and in-place methods are absent.
+    /// in-place method is absent. (64 to 79 held whether the reflected
+    /// method was absent, which nothing asks any more.)
     pub(crate) const BINOP: u32 = 48;
-    pub(crate) const RBINOP: u32 = 64;
     pub(crate) const IBINOP: u32 = 80;
     /// Whether `__len__` / `__contains__` is a built-in base's own over the
     /// instance's native payload.

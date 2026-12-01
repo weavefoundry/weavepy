@@ -3819,6 +3819,19 @@ branch and pull request.
     leaf, and compiled code reads a list's, tuple's or string's item
     with it (`xs[obj]` 4.77 to 0.87 times CPython, `range(obj)` 4.00 to
     2.75).
+  - A binary operator run outside compiled code (`sum()`,
+    `functools.reduce`, `operator.add`) called one Python method directly
+    only for two instances of one class with no reflected method; anything
+    else looked both methods up by name and called them as bound methods.
+    It now finds the method as compiled code does: two instances of one
+    class (whose reflected method CPython never tries), an instance over a
+    scalar, or a number over an instance's reflected method, through the
+    class's cache (`sum(objs, 0)` over a class with `__add__` and
+    `__radd__` 2.51 to 1.97 times CPython). Bringing that path in line
+    showed the compiled one wrong for a built-in subclass's instance over
+    a scalar (`Evil(int) + 1` whose `__add__` returns `NotImplemented`):
+    it raised the operator's TypeError where the scalar's own slot adds
+    the payload. Neither takes that shape now.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
