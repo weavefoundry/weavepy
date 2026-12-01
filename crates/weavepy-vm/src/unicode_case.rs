@@ -285,6 +285,11 @@ pub fn is_titlecase(c: char) -> bool {
 
 /// `unicode_isupper_impl`: no lower/title chars and at least one upper.
 pub fn str_isupper(s: &str) -> bool {
+    // (ASCII text by its bytes: no lowercase letter and an uppercase one.)
+    if s.is_ascii() {
+        let b = s.as_bytes();
+        return !b.iter().any(u8::is_ascii_lowercase) && b.iter().any(u8::is_ascii_uppercase);
+    }
     let mut cased = false;
     for c in s.chars() {
         let f = ucd::case_flags(c as u32);
@@ -300,6 +305,11 @@ pub fn str_isupper(s: &str) -> bool {
 
 /// `unicode_islower_impl`: no upper/title chars and at least one lower.
 pub fn str_islower(s: &str) -> bool {
+    // (ASCII text by its bytes, as `str_isupper`.)
+    if s.is_ascii() {
+        let b = s.as_bytes();
+        return !b.iter().any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase);
+    }
     let mut cased = false;
     for c in s.chars() {
         let f = ucd::case_flags(c as u32);

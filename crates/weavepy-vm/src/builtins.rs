@@ -12004,21 +12004,29 @@ fn str_result(args: &[Object], result: String) -> Object {
 /// CPython parity: enforce positional arity on native `str` methods the
 /// way the C argument clinic / `METH_NOARGS` do. `args[0]` is the
 /// receiver; `min`/`max` bound the *user-visible* argument count.
+#[inline]
 fn str_arity(name: &str, args: &[Object], min: usize, max: usize) -> Result<(), RuntimeError> {
     let given = args.len().saturating_sub(1);
+    if given > max || given < min {
+        return Err(str_arity_error(name, given, min, max));
+    }
+    Ok(())
+}
+
+/// [`str_arity`]'s `TypeError`, out of line.
+#[cold]
+#[inline(never)]
+fn str_arity_error(name: &str, given: usize, min: usize, max: usize) -> RuntimeError {
     if given > max {
-        return Err(type_error(if max == 0 {
+        return type_error(if max == 0 {
             format!("str.{name}() takes no arguments ({given} given)")
         } else {
             format!("{name} expected at most {max} arguments, got {given}")
-        }));
+        });
     }
-    if given < min {
-        return Err(type_error(format!(
-            "{name} expected at least {min} arguments, got {given}"
-        )));
-    }
-    Ok(())
+    type_error(format!(
+        "{name} expected at least {min} arguments, got {given}"
+    ))
 }
 
 /// An ASCII `str` receiver's case mapping, written straight into the
@@ -12416,8 +12424,10 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
     if let [byte] = *sep.as_bytes() {
         let mut out = Vec::new();
         let mut start = 0;
-        // (A short line by byte: `memchr`'s vector setup costs more there.)
+        // (A short line by byte: `memchr`'s vector setup costs more there.
+        // Room for a few fields at once, past the vector's growth steps.)
         if s.len() <= 32 {
+            out.reserve_exact(4);
             for (at, &b) in s.as_bytes().iter().enumerate() {
                 if b == byte {
                     if out.len() == limit {
@@ -12446,7 +12456,7 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
     // first byte starts a character, so every hit is a boundary.)
     if (2..=16).contains(&sep.len()) {
         let (h, n) = (s.as_bytes(), sep.as_bytes());
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(4);
         let (mut start, mut i) = (0, 0);
         if let Some(last_start) = h.len().checked_sub(n.len()) {
             while i <= last_start {

@@ -5439,6 +5439,62 @@ impl Interpreter {
         Some((Object::Int(i), v))
     }
 
+    /// `any(it)` (`want_any`) or `all(it)` of a native adapter, stepped as
+    /// [`Self::lazy_core_next`] steps it with each item's truth read
+    /// natively: `Ok` with the answer once an item decides it or the
+    /// adapter ends, `Err` with an item already taken whose truth needs
+    /// the full test (the caller tests it, then may call again), `None`
+    /// at the first step these can't take (nothing of it consumed). A
+    /// `map` of a leaf builtin over one plain sequence (`map(str.isupper,
+    /// words)`) settles the builtin's kind once, not per item.
+    pub(crate) fn lazy_any_all(
+        &self,
+        l: &Rc<PyLazyIter>,
+        want_any: bool,
+    ) -> Option<Result<bool, Object>> {
+        // SAFETY: a read that runs no code; the view ends here.
+        let hoisted = match unsafe { l.state.peek() }? {
+            LazyIterKind::Map {
+                func: Object::Builtin(b),
+                iters,
+                ..
+            } => match iters.as_slice() {
+                [Object::Iter(c)] => Some((b.clone(), c.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((b, c)) = hoisted {
+            // (As `pure_callback` calls it for `map`, which admits every
+            // kind; the end, or an item the call declines, is the general
+            // step's below.)
+            if let Some(kind) = self.leaf_call_kind(&b) {
+                while let Some(v) = cursor_peek(&c) {
+                    let Some(Ok(r)) = self.leaf_builtin_call(kind, &b, std::slice::from_ref(&v))
+                    else {
+                        break;
+                    };
+                    cursor_advance(&c)?;
+                    match scalar_truth(&r) {
+                        Some(t) if t == want_any => return Some(Ok(want_any)),
+                        Some(_) => {}
+                        None => return Some(Err(r)),
+                    }
+                }
+            }
+        }
+        loop {
+            match self.lazy_core_next(l)? {
+                Some(r) => match scalar_truth(&r) {
+                    Some(t) if t == want_any => return Some(Ok(want_any)),
+                    Some(_) => {}
+                    None => return Some(Err(r)),
+                },
+                None => return Some(Ok(!want_any)),
+            }
+        }
+    }
+
     /// One step of a native adapter that runs no Python code, for every
     /// `FOR_ITER` (the core loop's, the frame JIT's, tier 2's) and ahead of
     /// the interpreter's general step: [`lazy_pure_next`]'s state machines,

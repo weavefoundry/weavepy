@@ -52171,6 +52171,20 @@ impl Interpreter {
             }
             return Ok(Object::Bool(!want_any));
         }
+        // A native adapter's items stepped and tested natively (see
+        // `lazy_any_all`), the rest through the general loop.
+        if let Object::LazyIter(l) = &args[0] {
+            while let Some(r) = self.lazy_any_all(l, want_any) {
+                match r {
+                    Ok(answer) => return Ok(Object::Bool(answer)),
+                    Err(x) => {
+                        if self.obj_truthy(&x, globals)? == want_any {
+                            return Ok(Object::Bool(want_any));
+                        }
+                    }
+                }
+            }
+        }
         let it = self.make_iter(&args[0], globals)?;
         while let Some(x) = self.iter_next(&it, globals)? {
             // `PyObject_IsTrue` per element (a foreign multi-element array

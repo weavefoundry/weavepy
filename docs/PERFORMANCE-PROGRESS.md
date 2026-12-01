@@ -3903,6 +3903,16 @@ branch and pull request.
     builtin's fast half. The lane now unwraps the partial itself and runs
     that fast half on the stored argument and the call's (1.26 to 0.98
     times CPython).
+  - `any()` and `all()` of a `map` or `filter` stepped it through the
+    general iterator protocol and tested each item's truth in full. They
+    now step a native adapter the way its own native step does, read a
+    plain item's truth directly, and settle a `map` builtin's leaf kind
+    once rather than per item. ASCII `str.isupper()` and `str.islower()`
+    read bytes instead of case tables, `str` methods check their argument
+    count in line, and `str.split` with a one-byte separator allocates its
+    list once for a short line (`any(map(str.isupper, words))` 2.44 to
+    1.73 times CPython, `all(map(str.islower, words))` 2.28 to 1.50,
+    `"a,b,c".split(",")` 1.32 to 1.07).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
