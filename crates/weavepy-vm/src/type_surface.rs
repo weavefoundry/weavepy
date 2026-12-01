@@ -1234,21 +1234,7 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
                 return Ok(());
             }
         }
-        // An exact builtin value of the owner's own type (`str.upper(w)`),
-        // by address: no class to fetch.
-        let bt = crate::builtin_types::builtin_types();
-        let exact = match first {
-            Object::Str(_) => Some(&bt.str_),
-            Object::List(_) => Some(&bt.list_),
-            Object::Dict(_) => Some(&bt.dict_),
-            Object::Tuple(_) => Some(&bt.tuple_),
-            Object::Set(_) => Some(&bt.set_),
-            Object::Int(_) => Some(&bt.int_),
-            Object::Float(_) => Some(&bt.float_),
-            Object::Bytes(_) => Some(&bt.bytes_),
-            _ => None,
-        };
-        if exact.is_some_and(|t| std::ptr::eq(Rc::as_ptr(t), owner.as_ptr())) {
+        if exact_receiver(owner, first) {
             return Ok(());
         }
         if let Some(owner) = owner.upgrade() {
@@ -1261,6 +1247,23 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
             }
         }
         Ok(())
+    }
+    // An exact builtin value of the owner's own type (`str.upper(w)`), by
+    // address: no class to fetch.
+    fn exact_receiver(owner: &crate::sync::Weak<TypeObject>, first: &Object) -> bool {
+        let bt = crate::builtin_types::builtin_types();
+        let exact = match first {
+            Object::Str(_) => &bt.str_,
+            Object::List(_) => &bt.list_,
+            Object::Dict(_) => &bt.dict_,
+            Object::Tuple(_) => &bt.tuple_,
+            Object::Set(_) => &bt.set_,
+            Object::Int(_) => &bt.int_,
+            Object::Float(_) => &bt.float_,
+            Object::Bytes(_) => &bt.bytes_,
+            _ => return false,
+        };
+        std::ptr::eq(Rc::as_ptr(exact), owner.as_ptr())
     }
     // The dict view methods must see the *instance* receiver: their impl
     // (`dict_self`) unwraps it itself, and the returned view pins the
@@ -1281,6 +1284,11 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         binds_instance: inner.binds_instance && !no_receiver,
         call: Box::new(move |args| {
             if let Some(first) = args.first() {
+                // (The commonest receiver, an exact value of the owner's
+                // type, needs neither the check nor the unwrap below.)
+                if !no_receiver && exact_receiver(&owner_pos, first) {
+                    return (inner_pos.call)(args);
+                }
                 if !no_receiver {
                     check_receiver(inner_pos.name, &owner_pos, first)?;
                 }

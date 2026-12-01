@@ -3806,6 +3806,11 @@ branch and pull request.
     (`list(map(repr, objs))` with an `!r` `__repr__` 1.06 to 0.96 times
     CPython; compiled `repr(obj)` of one 0.89 to 0.84, against 0.83
     before such a `__repr__` evaluated in place).
+  - A builtin type's method called through the type (`map(str.upper,
+    words)`, `str.lower(s)`) checked its receiver against the type, then
+    cloned the receiver to unwrap a subclass's payload, even for an exact
+    value of the type. An exact value now goes straight to the body
+    (`list(map(str.upper, words))` 1.91 to 1.55 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
