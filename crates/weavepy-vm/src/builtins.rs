@@ -3108,14 +3108,34 @@ pub(crate) fn coerce_index_object(o: &Object) -> Result<Object, RuntimeError> {
     })?;
     // SAFETY: published by an enclosing VM frame still live on this thread.
     let interp = unsafe { &mut *ptr };
-    let Ok(method) = interp.load_attr_public(o, "__index__") else {
-        return Err(type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            o.type_name()
-        )));
+    // (A plain instance's class's Python `__index__` through the class's
+    // cache, in place when a pure leaf, as `try_coerce_index_i64` calls it.)
+    let direct = match o {
+        Object::Instance(inst) if inst.native.get().is_none() => {
+            crate::Interpreter::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+                "__index__",
+            )
+        }
+        _ => None,
     };
-    let globals = interp.builtins_dict();
-    let r = interp.call_object_with_globals(&method, &[], &[], &globals)?;
+    let r = match direct {
+        Some(f) => match interp.call_pure_leaf_with(&f, Some(o), &[]) {
+            Some(r) => r,
+            None => interp.call_dunder_function(f, std::slice::from_ref(o))?,
+        },
+        None => {
+            let Ok(method) = interp.load_attr_public(o, "__index__") else {
+                return Err(type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    o.type_name()
+                )));
+            };
+            let globals = interp.builtins_dict();
+            interp.call_object_with_globals(&method, &[], &[], &globals)?
+        }
+    };
     match r {
         Object::Int(_) | Object::Long(_) => Ok(r),
         Object::Bool(b) => Ok(Object::Int(i64::from(b))),
@@ -3155,12 +3175,35 @@ pub(crate) fn try_coerce_index_i64(o: &Object) -> Option<Result<i64, RuntimeErro
     // SAFETY: the pointer was published by an enclosing VM frame still live on
     // this thread; the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
-    let Ok(method) = interp.load_attr_public(o, "__index__") else {
-        return None;
+    // A plain instance's class's Python `__index__`, found through the
+    // class's cache (CPython looks the special method up on the type), and
+    // evaluated in place when a pure leaf.
+    let direct = match o {
+        Object::Instance(inst) if inst.native.get().is_none() => {
+            crate::Interpreter::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+                "__index__",
+            )
+        }
+        _ => None,
+    };
+    let method = match direct {
+        Some(_) => Object::None,
+        None => match interp.load_attr_public(o, "__index__") {
+            Ok(m) => m,
+            Err(_) => return None,
+        },
     };
     let globals = interp.builtins_dict();
     Some((|| {
-        let r = interp.call_object_with_globals(&method, &[], &[], &globals)?;
+        let r = match direct {
+            Some(f) => match interp.call_pure_leaf_with(&f, Some(o), &[]) {
+                Some(r) => r,
+                None => interp.call_dunder_function(f, std::slice::from_ref(o))?,
+            },
+            None => interp.call_object_with_globals(&method, &[], &[], &globals)?,
+        };
         if let Some(v) = r.as_i64() {
             return Ok(v);
         }

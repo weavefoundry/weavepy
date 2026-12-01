@@ -6652,8 +6652,18 @@ unsafe fn subscr_fast(
             return 1;
         }
         let index = |n: usize| -> Option<usize> {
-            let Object::Int(i) = *k else {
-                return None;
+            let i = match k {
+                Object::Int(i) => *i,
+                // An instance whose class's `__index__` evaluates as a pure
+                // leaf to an int (`xs[obj]`); one the helper owns only
+                // while another reference keeps it alive (its release
+                // below runs nothing). Anything else, and an index out of
+                // range, is the full path's (which runs it again: nothing
+                // observed this evaluation).
+                Object::Instance(inst) if owned & 2 == 0 || Rc::strong_count(inst) > 1 => {
+                    crate::Interpreter::instance_index_leaf(inst, k)?
+                }
+                _ => return None,
             };
             let i = if i < 0 { i.checked_add(n as i64)? } else { i };
             usize::try_from(i).ok().filter(|&i| i < n)

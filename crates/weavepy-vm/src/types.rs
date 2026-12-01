@@ -931,6 +931,9 @@ pub(crate) mod vm_key {
     /// `BinOpKind` from here (sixteen), for compiled `n <op> obj` of a
     /// plain number (apart from `RBINOP`'s absence verdicts).
     pub(crate) const RBINOP_FN: u32 = 184;
+    /// A class's Python `__index__` (past `RBINOP_FN`'s sixteen), for an
+    /// instance used as an index (`xs[obj]`, `range(obj)`).
+    pub(crate) const INDEX_FN: u32 = 200;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

@@ -34061,6 +34061,28 @@ impl Interpreter {
         found
     }
 
+    /// `obj.__index__()` for the plain instance `inst` (`obj`) whose class's
+    /// `__index__` is a Python function that evaluates as a warm pure leaf
+    /// to a machine int: that int; `None`, nothing observable done, for
+    /// anything else.
+    pub(crate) fn instance_index_leaf(inst: &PyInstance, obj: &Object) -> Option<i64> {
+        if inst.native.get().is_some() {
+            return None;
+        }
+        let f = Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+            "__index__",
+        )?;
+        // SAFETY: the running thread's interpreter, under the GIL; a pure
+        // leaf runs no other Python and takes no frame.
+        let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+        match interp.call_pure_leaf_with(&f, Some(obj), &[])? {
+            Object::Int(i) => Some(i),
+            _ => None,
+        }
+    }
+
     pub(crate) fn instance_dunder_function(
         inst: &PyInstance,
         key: crate::types::AttrKey,

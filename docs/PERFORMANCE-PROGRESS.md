@@ -3811,6 +3811,14 @@ branch and pull request.
     cloned the receiver to unwrap a subclass's payload, even for an exact
     value of the type. An exact value now goes straight to the body
     (`list(map(str.upper, words))` 1.91 to 1.55 times CPython).
+  - An instance used as an index (`xs[obj]`, `range(obj)`) had its
+    `__index__` looked up as an instance attribute, uncached, then called
+    as a bound method, and compiled `xs[obj]` left for the interpreter
+    every time. A plain instance's class's Python `__index__` is now
+    found through the class's cache and evaluated in place when a pure
+    leaf, and compiled code reads a list's, tuple's or string's item
+    with it (`xs[obj]` 4.77 to 0.87 times CPython, `range(obj)` 4.00 to
+    2.75).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
