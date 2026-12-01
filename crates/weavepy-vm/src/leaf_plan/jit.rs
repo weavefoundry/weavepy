@@ -1213,6 +1213,11 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         // SAFETY: the first `n` copies were written.
         let args = unsafe { std::slice::from_raw_parts(copies.as_ptr().cast::<Object>(), n) };
         let r = match (native, ctor) {
+            // (`isinstance(other, C)`, an `__eq__`'s first test: straight to
+            // the check, past the method slot and kind lookups.)
+            (Some((b, _)), _) if n == 2 && c.interp.is_builtin_isinstance_fn(b) => {
+                Interpreter::leaf_isinstance(args)
+            }
             (Some((b, rc)), _) => c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args),
             (None, Some(t)) => crate::seqiter::builtin_ctor_pure(t, args),
             (None, None) => None,

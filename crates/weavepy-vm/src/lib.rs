@@ -35195,6 +35195,7 @@ impl Interpreter {
             let mut calls = std::collections::HashMap::default();
             let mut len_ptr = 0usize;
             let mut hash_ptr = 0usize;
+            let mut isinstance_ptr = 0usize;
             let mut next_ptr = 0usize;
             {
                 let b = self.builtins.borrow();
@@ -35239,6 +35240,9 @@ impl Interpreter {
                         }
                         if name == "hash" {
                             hash_ptr = Rc::as_ptr(f) as usize;
+                        }
+                        if name == "isinstance" {
+                            isinstance_ptr = Rc::as_ptr(f) as usize;
                         }
                     }
                 }
@@ -35772,6 +35776,7 @@ impl Interpreter {
                 calls,
                 len_ptr,
                 hash_ptr,
+                isinstance_ptr,
                 next_ptr,
                 methods,
                 method_names,
@@ -35786,6 +35791,20 @@ impl Interpreter {
     #[inline]
     pub(crate) fn is_builtin_hash_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
         b as usize == self.leaf_fns().hash_ptr
+    }
+
+    /// Whether `b` is the builtin `isinstance`.
+    #[inline]
+    pub(crate) fn is_builtin_isinstance_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
+        b as usize == self.leaf_fns().isinstance_ptr
+    }
+
+    /// `isinstance(obj, spec)` as the core loop's leaf arm answers it (an
+    /// exact class, an MRO, an ABC's cached verdict): `None` for the full
+    /// check.
+    #[inline]
+    pub(crate) fn leaf_isinstance(args: &[Object]) -> Option<Object> {
+        Self::core_isinstance(args)?.ok()
     }
 
     /// Whether a leaf plan register holds the builtin `hash`.
@@ -81388,6 +81407,9 @@ struct LeafFns {
     /// The builtin `hash`'s address (a leaf plan's fused `hash((a, b))`),
     /// or 0.
     hash_ptr: usize,
+    /// The builtin `isinstance`'s address (a leaf plan's direct
+    /// `isinstance(x, C)`), or 0.
+    isinstance_ptr: usize,
     /// The builtin `next`'s address (an inline generator resume), or 0.
     next_ptr: usize,
     /// The builtin `range` and `list` types, whose calls with leaf

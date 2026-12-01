@@ -3857,6 +3857,11 @@ branch and pull request.
     class's cache and calls it so, rather than looking it up by name and
     calling it as a bound method (`round(obj)` with `def __round__(self,
     ndigits=None)` 3.95 to 1.40 times CPython).
+  - A compiled leaf plan's `isinstance(other, C)` (the first test of most
+    `__eq__` methods) went through the builtin call's method-slot and
+    kind lookups before the check itself. It now goes straight to the
+    check, as the core loop's leaf arm runs it (`x in objs` over a class
+    whose `__eq__` tests `isinstance` first 1.63 to 1.42 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
