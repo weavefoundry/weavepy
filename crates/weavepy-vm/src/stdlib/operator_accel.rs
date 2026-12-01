@@ -549,10 +549,32 @@ fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [name @ Object::Str(s)] = &attrs[..] else {
         return None;
     };
-    if memchr::memchr(b'.', s.as_bytes()).is_some() {
+    // (Names are short: a plain scan beats `memchr`'s set-up.)
+    if s.as_bytes().contains(&b'.') {
         return None;
     }
     crate::Interpreter::leaf_getattr_value(obj, name).map(Ok)
+}
+
+/// The one dotless name an `attrgetter(name)` holds, when `f` is an
+/// instance whose class's `__call__` is the native getter's (a sort's key,
+/// read once for every item).
+pub(crate) fn attrgetter_single_name(f: &Object) -> Option<Object> {
+    let Object::Instance(inst) = f else {
+        return None;
+    };
+    match inst.cls_raw().lookup("__call__")? {
+        Object::Builtin(b) if b.name == ".attrgetter.__call__" => {}
+        _ => return None,
+    }
+    // SAFETY: a read that runs no code.
+    let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?.get_hinted(0, "_attrs")? else {
+        return None;
+    };
+    match &attrs[..] {
+        [name @ Object::Str(s)] if !s.as_bytes().contains(&b'.') => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// The one int index an `itemgetter(i)` holds, when `f` is an instance

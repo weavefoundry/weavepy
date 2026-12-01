@@ -2519,6 +2519,14 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 }
                 std::ptr::swap(at, at.add(1));
             }
+            // `a != b` of a class defining only `__eq__`: `object.__ne__`
+            // inverts the method's bool answer, run in place.
+            if matches!(kind, CompareKind::NotEq) {
+                let r = compare_ne_leaf(st, at);
+                if r <= 1 {
+                    return answered(r != 0);
+                }
+            }
         }
         let r = h_compare_bool(at, s.arg);
         if r <= 1 {
@@ -2535,6 +2543,32 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
             }
         }
         left(st, s.pc, s.last, s.slot as usize + 2)
+    }
+}
+
+/// `a != b` (the values at `at`) where `a`'s class's `__ne__` is
+/// `object`'s and its `__eq__` a warm pure leaf: the inverse of that
+/// method's bool answer, the operands released, as [`compare_leaf`]
+/// gives it; anything else declined untouched.
+///
+/// # Safety
+///
+/// As [`compare_leaf`]'s.
+#[inline(never)]
+unsafe fn compare_ne_leaf(st: *const State, at: *mut Object) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !Interpreter::ne_inverts_eq(&*at) {
+            return 2;
+        }
+        let Some(f) = Interpreter::compare_instance_dunder(&*at, &*at.add(1), CompareKind::Eq)
+        else {
+            return 2;
+        };
+        match compare_leaf(st, at, &f) {
+            r @ 0..=1 => 1 - r,
+            r => r,
+        }
     }
 }
 
@@ -10925,6 +10959,27 @@ unsafe fn slot_field_hit<'a>(
     unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) }
 }
 
+/// A named tuple's field (a data descriptor: no instance shadows it), as
+/// the site's stamp remembers it for the instance's class version. The
+/// field's descriptor never memoizes in the class memo, so every read of
+/// one would otherwise take the slow lanes first.
+///
+/// # Safety
+///
+/// The site's extension is live.
+#[inline]
+pub(super) unsafe fn tuple_stamp_hit(
+    site: &AttrSite,
+    inst: &crate::types::PyInstance,
+) -> Option<Object> {
+    if !matches!(inst.native.get(), Some(Object::Tuple(_))) {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { (*site.ext).stamp_slot(site.pc as usize) }
+        .and_then(|x| crate::tuple_field_hit(x, inst))
+}
+
 /// [`h_attr_local`] past its commonest shape.
 #[inline(never)]
 unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u32 {
@@ -10948,6 +11003,12 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A named tuple's field, as its stamp remembers it: no memo
+                // `h_attr_local` probes holds a field descriptor's answer.
+                if let Some(v) = tuple_stamp_hit(site, inst) {
+                    (*st).stack.add(slot).write(v);
+                    return 0;
+                }
                 // A read the class's Python `__getattr__` answered before,
                 // for this class version: the hook first (it checks the
                 // default lookup still misses), ahead of the memos that
@@ -11921,6 +11982,12 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A named tuple's field, as `attr_local_slow` takes it first.
+                if let Some(v) = tuple_stamp_hit(site, inst) {
+                    if receiver_leaves(at, v) {
+                        return 0;
+                    }
+                }
                 // A read the class's Python `__getattr__` answered before,
                 // for this class version, as `attr_local_slow` takes it
                 // first (the hook checks the default lookup still misses).
@@ -23496,7 +23563,10 @@ impl<'a> Lower<'a> {
                 // an inlined body runs only what can't see its frame.)
                 if !self.method_inlined(pc + 1) {
                     self.method_kernel(pc);
-                    if !self.inlining() && self.simple_call_ahead(pc + 2) {
+                    if !self.inlining()
+                        && self.simple_call_ahead(pc + 2)
+                        && !self.inst_native_call_ahead(pc)
+                    {
                         self.method_call(pc)
                     }
                 }
@@ -23568,6 +23638,18 @@ impl<'a> Lower<'a> {
             }
         }
         false
+    }
+
+    /// Whether the method call `LOAD_FAST x; x.m(...)` at `pc` (its
+    /// arguments as [`Self::simple_call_ahead`] takes them) is of a native
+    /// method an instance's site cached: the method load and the call
+    /// site's native lane serve it in about half what the fused call's
+    /// general native call takes (`od.move_to_end(i % n)`).
+    fn inst_native_call_ahead(&self, pc: usize) -> bool {
+        let call_pc = (pc + 2..self.code.instructions.len())
+            .take(16)
+            .find(|&k| self.code.instructions[k].op == OpCode::Call);
+        call_pc.is_some_and(|k| crate::inst_builtin_method_site(self.ext, pc + 1, k).is_some())
     }
 
     /// Whether the code is a generator's, coroutine's or async generator's

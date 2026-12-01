@@ -589,6 +589,47 @@ impl Interpreter {
             if filter_seq_bulk(&func, &source, out) {
                 return Ok(true);
             }
+            // A leaf builtin predicate (`filter(str.isalpha, words)`), its
+            // kind resolved once: each item through its body in place, as
+            // the `map` lane below runs one; an item it declines or raises
+            // on takes the full call. The item is taken first, so the
+            // result's full truth test may run code.
+            let leaf = match &func {
+                Object::Builtin(b) => self.leaf_call_kind(b).map(|k| (b.clone(), k)),
+                _ => None,
+            };
+            if let Some((b, kind)) = leaf {
+                loop {
+                    let v = match self.seq_step_source(&source, globals) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => return Ok(true),
+                        Err(e) => return stop(e),
+                    };
+                    let r = match self.leaf_builtin_call(kind, &b, std::slice::from_ref(&v)) {
+                        Some(Ok(r)) => r,
+                        _ => match self.seq_call1(&func, v.clone(), globals) {
+                            Ok(r) => r,
+                            Err(e) => return stop(e),
+                        },
+                    };
+                    let keep = match scalar_truth(&r) {
+                        Some(t) => t,
+                        None => {
+                            let t = self.obj_truthy(&r, globals);
+                            self.release(r);
+                            match t {
+                                Ok(t) => t,
+                                Err(e) => return stop(e),
+                            }
+                        }
+                    };
+                    if keep {
+                        out.push(v);
+                    } else {
+                        self.release(v);
+                    }
+                }
+            }
             loop {
                 match self.filter_next(&func, &source, globals) {
                     Ok(Some(v)) => out.push(v),
@@ -4178,6 +4219,40 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
                 }
                 _ => return None,
             });
+        }
+        return Some(keys);
+    }
+    // `attrgetter(name)`: each item's attribute, as `getattr` reads it
+    // natively; a `__slots__` member's straight from its laid-out place
+    // once the class's first item has found it there.
+    if let Some(name) = crate::stdlib::operator_accel::attrgetter_single_name(key) {
+        let Object::Str(s) = &name else {
+            return None;
+        };
+        let s: &str = s;
+        let mut keys = Vec::with_capacity(items.len());
+        let mut slot: Option<(*const crate::types::TypeObject, usize)> = None;
+        for item in items {
+            if let (Object::Instance(inst), Some((cls, ix))) = (item, slot) {
+                if std::ptr::eq(inst.cls_raw(), cls) {
+                    // SAFETY: a read that runs no code.
+                    let v = unsafe { inst.slots.peek() }
+                        .and_then(|sl| sl.get_index(ix))
+                        .filter(|(k, v)| {
+                            matches!(&k.0, Object::Str(n) if { let n: &str = n; n == s })
+                                && !matches!(v, Object::Unbound)
+                        });
+                    if let Some((_, v)) = v {
+                        keys.push(v.clone());
+                        continue;
+                    }
+                }
+            }
+            keys.push(crate::Interpreter::leaf_getattr_value(item, &name)?);
+            if let Object::Instance(inst) = item {
+                slot = crate::Interpreter::slot_member_position(inst, s)
+                    .map(|ix| (std::ptr::from_ref(inst.cls_raw()), ix));
+            }
         }
         return Some(keys);
     }

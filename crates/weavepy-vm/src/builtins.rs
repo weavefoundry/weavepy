@@ -13770,6 +13770,10 @@ fn str_rpartition(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isdigit(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isdigit", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_digit_char),
     ))
@@ -13778,6 +13782,10 @@ fn str_isdigit(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isnumeric(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isnumeric", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_numeric_char),
     ))
@@ -13786,14 +13794,38 @@ fn str_isnumeric(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isdecimal(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isdecimal", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_decimal_char),
     ))
 }
 
+/// A `str.is...()` predicate that holds for every character of a
+/// non-empty `s`, decided by its bytes while they're ASCII: an ASCII byte
+/// that fails `f` settles it (`false`, whatever follows), and `None` at the
+/// first non-ASCII byte leaves the rest to the Unicode tables.
+#[inline]
+fn ascii_all(s: &str, f: impl Fn(&u8) -> bool) -> Option<bool> {
+    for b in s.as_bytes() {
+        if !b.is_ascii() {
+            return None;
+        }
+        if !f(b) {
+            return Some(false);
+        }
+    }
+    Some(!s.is_empty())
+}
+
 fn str_isalpha(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isalpha", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(&s, u8::is_ascii_alphabetic) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_alpha),
     ))
@@ -13802,6 +13834,9 @@ fn str_isalpha(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isalnum(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isalnum", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(&s, u8::is_ascii_alphanumeric) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_alnum),
     ))
@@ -13810,6 +13845,12 @@ fn str_isalnum(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isspace(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isspace", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(
+        &s,
+        |b: &u8| matches!(b, b'\t'..=b'\r' | b'\x1c'..=b'\x1f' | b' '),
+    ) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_space),
     ))

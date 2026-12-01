@@ -713,9 +713,11 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
 // Anything else (another key kind, a keyword argument, a key only a
 // Python `__eq__` could match) declines before changing anything.
 
-/// The payload and order of an `OrderedDict` receiver that has an order.
+/// The payload and order of an `OrderedDict` receiver that has an order,
+/// borrowed from the receiver (no count changes): a leaf runs no code
+/// that could store the instance's slots while it reads them.
 #[inline]
-fn leaf_parts(recv: &Object) -> Option<(Rc<RefCell<DictData>>, Rc<RefCell<DictData>>)> {
+fn leaf_parts(recv: &Object) -> Option<(&Rc<RefCell<DictData>>, &Rc<RefCell<DictData>>)> {
     let Object::Instance(inst) = recv else {
         return None;
     };
@@ -725,7 +727,13 @@ fn leaf_parts(recv: &Object) -> Option<(Rc<RefCell<DictData>>, Rc<RefCell<DictDa
     let Some(Object::Dict(main)) = inst.native.get() else {
         return None;
     };
-    Some((main.clone(), peek_order(inst)?))
+    // SAFETY: a read between two instructions; the leaf's own stores go to
+    // the two dicts, never to the slots.
+    let slots = unsafe { inst.slots.peek() }?;
+    match slots.get_hinted(0, order_name().as_ref())? {
+        Object::Dict(order) => Some((main, order)),
+        _ => None,
+    }
 }
 
 /// `od.move_to_end(key[, last])`.
@@ -747,7 +755,7 @@ fn od_move_to_end_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
     if i != end {
         o.move_index(i, end);
         drop(o);
-        crate::object::dict_watch_bump(&order);
+        crate::object::dict_watch_bump(order);
     }
     Some(Ok(Object::None))
 }
@@ -789,7 +797,7 @@ fn od_popitem_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         (index, o.get_index(index)?.0 .0.clone())
     };
     let probe = crate::object::LeafProbe::new(&key)?;
-    let value = leaf_unlink(&main, &order, index, &probe)?;
+    let value = leaf_unlink(main, order, index, &probe)?;
     Some(Ok(Object::new_tuple_array([key, value])))
 }
 
@@ -813,7 +821,7 @@ fn od_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
                 .ok_or_else(|| key_error_object(key.clone())),
         );
     };
-    leaf_unlink(&main, &order, index, &probe).map(Ok)
+    leaf_unlink(main, order, index, &probe).map(Ok)
 }
 
 /// The view classes `keys()`, `values()` and `items()` hand out (CPython's

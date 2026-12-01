@@ -36652,6 +36652,32 @@ impl Interpreter {
         Self::leaf_getattr_parts(obj, name, None, false)
     }
 
+    /// Where `inst` keeps `name` among its laid-out slots, when its class
+    /// resolves the name to a `__slots__` member without a default (as
+    /// [`Self::leaf_getattr_value`] noted for the class's version): a
+    /// native caller reading the name off many instances of the class
+    /// then reads that position, checking the key there.
+    pub(crate) fn slot_member_position(inst: &PyInstance, name: &str) -> Option<usize> {
+        let cls = inst.cls_raw();
+        if crate::object::exotic_str_keys_possible()
+            || name.starts_with("__")
+            || cls.native_kind.get() != 0
+            || inst.native.get().is_some()
+            || !matches!(
+                instance_getattr_memo(cls, name),
+                Some(InstGetattrClass::Slot)
+            )
+        {
+            return None;
+        }
+        // SAFETY: a read that runs no code.
+        let slots = unsafe { inst.slots.peek() }?;
+        (0..)
+            .map_while(|i| slots.get_index(i).map(|e| (i, e)))
+            .find(|(_, (k, _))| matches!(&k.0, Object::Str(n) if { let n: &str = n; n == name }))
+            .map(|(i, _)| i)
+    }
+
     /// The Python function `obj.<name>` binds on a plain instance (no
     /// native payload, the default `__getattribute__`, no instance entry
     /// shadowing the class's function), for native callers that call the
@@ -59470,6 +59496,12 @@ impl Interpreter {
         if let Some(r) = native_scalar_compare(a, b, op) {
             return Ok(r);
         }
+        // A plain instance's pure-leaf comparison method, evaluated in
+        // place (`min`/`max`, `in` and `list.index` over a class's
+        // instances), ahead of the protocol's lookups and call layers.
+        if let Some(r) = self.leaf_compare_dunder(a, b, op) {
+            return Ok(r);
+        }
         // CPython's `PyObject_RichCompareBool` truth-tests the comparison
         // *result* with `PyObject_IsTrue`, so `arr == x` yielding a
         // multi-element numpy bool array raises "truth value ... ambiguous"
@@ -59647,6 +59679,85 @@ impl Interpreter {
             return None;
         }
         Self::cmp_function(b, cmp_swapped(op))
+    }
+
+    /// Whether `x`'s class's `__ne__` is `object`'s, which answers
+    /// `not a.__eq__(b)` for a bool (`a != b` of a class defining only
+    /// `__eq__`), remembered for the class's version.
+    pub(crate) fn ne_inverts_eq(x: &Object) -> bool {
+        use crate::types::LeafAttrKind as K;
+        let Object::Instance(inst) = x else {
+            return false;
+        };
+        let cls = inst.cls_raw();
+        if inst.native.get().is_some() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return false;
+        }
+        // (`cmp_object_default` keeps no entry under this key: it answers
+        // `false` for `==` and `!=`.)
+        let key =
+            crate::types::AttrKey::vm(crate::types::vm_key::CMP_OBJECT + CompareKind::NotEq as u32);
+        let ver = cls.attr_version.get();
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::InstanceOnly) => true,
+            Some(_) => false,
+            None => {
+                if crate::object::exotic_str_keys_possible() {
+                    return false;
+                }
+                let default = matches!(
+                    cls.lookup_with_owner("__ne__"),
+                    Some((Object::Builtin(_), owner))
+                        if Rc::ptr_eq(&owner, &builtin_types().object_)
+                );
+                cls.leaf_attrs
+                    .set(key, ver, if default { K::InstanceOnly } else { K::Other });
+                default
+            }
+        }
+    }
+
+    /// `a <op> b`'s truth when it is a plain instance's comparison method
+    /// that is a warm pure leaf answering a bool: `a`'s own method, the
+    /// reflected one of a class defining only the other ordering (`max` of
+    /// a class with `__lt__`), or `__eq__` inverted for a `!=` that
+    /// `object.__ne__` answers. `None` (nothing run that matters: a leaf
+    /// has no effects) for anything else, which the full protocol decides.
+    fn leaf_compare_dunder(&self, a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+        if !matches!(a, Object::Instance(_)) {
+            return None;
+        }
+        let (f, swap, invert) = if let Some(f) = Self::compare_instance_dunder(a, b, op) {
+            (f, false, false)
+        } else if let Some(f) = Self::compare_reflected_dunder(a, b, op) {
+            (f, true, false)
+        } else if matches!(op, CompareKind::NotEq) && Self::ne_inverts_eq(a) {
+            (
+                Self::compare_instance_dunder(a, b, CompareKind::Eq)?,
+                false,
+                true,
+            )
+        } else {
+            return None;
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code = unsafe { &*f.code.as_ptr() };
+        if code.arg_count != 2
+            || !crate::code_is_pure_leaf(code)
+            || !crate::pure_leaf_warm(code)
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let ptrs = [std::ptr::from_ref(x), std::ptr::from_ref(y)];
+        match self.pure_leaf_eval::<false, false>(code, &f, &ptrs)? {
+            Object::Bool(r) => Some(r != invert),
+            v => {
+                drop(v);
+                None
+            }
+        }
     }
 
     /// [`Self::rich_compare_obj`] past its first steps: the whole protocol,

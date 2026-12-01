@@ -51,11 +51,11 @@ use super::{
     attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place, ctor_store_init,
     direct_call, droppable, field_hit, h_call_kw, h_for_iter, h_stack_store_attr, kernel_for, left,
     left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats, truth_at,
-    type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects, CodeObject,
-    DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object, OpCode,
-    PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP, EXIT_LAST_SHIFT,
-    EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD, S_LAST, S_SNAP,
-    S_SW,
+    tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects,
+    CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object,
+    OpCode, PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP,
+    EXIT_LAST_SHIFT, EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD,
+    S_LAST, S_SNAP, S_SW,
 };
 use super::{fill_method_cache, MethodCache, MC_VER};
 use weavepy_codegen::types;
@@ -3119,6 +3119,10 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
         if let Object::Instance(inst) = &*at {
             if let Some(v) = field_hit(s, inst) {
                 (*st).stack.add(slot).write(crate::clone_hot(v));
+                return 0;
+            }
+            if let Some(v) = tuple_stamp_hit(s, inst) {
+                (*st).stack.add(slot).write(v);
                 return 0;
             }
         }

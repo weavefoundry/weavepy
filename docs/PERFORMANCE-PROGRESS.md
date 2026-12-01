@@ -3913,6 +3913,32 @@ branch and pull request.
     list once for a short line (`any(map(str.isupper, words))` 2.44 to
     1.73 times CPython, `all(map(str.islower, words))` 2.28 to 1.50,
     `"a,b,c".split(",")` 1.32 to 1.07).
+  - A named tuple's field read in compiled code (`p.x`) tried the site's
+    field and class memos, which never hold a field descriptor's answer,
+    before the tuple field stamp that answers it. The stack, local and
+    inlined-body read helpers now check that stamp before their slower
+    lanes (`p.x + p.y` of a global 850 to 546 instructions an iteration,
+    `self.x` in an inlined method 1,476 to 731, 0.52 times CPython). A method call with a computed argument on an instance whose
+    site cached a native method (`od.move_to_end(i % n)`) skips the fused
+    call's general native path for the method load and the call site's
+    native lane, and `OrderedDict` leaves borrow its two dicts instead of
+    cloning them (1.74 to 1.28 times CPython).
+  - `sorted(xs, key=attrgetter("name"))` read each key through the
+    getter's general attribute read. The sort now settles the getter's
+    name once and, for a `__slots__` class, the slot's position once per
+    class (2.67 to 0.96 times CPython). `list(filter(f, xs))` with a leaf
+    builtin predicate runs it in place, as `map` does, then tests the
+    result's full truth, and `str.isalpha`, `isalnum`, `isspace`,
+    `isdigit`, `isdecimal` and `isnumeric` read ASCII text in one pass
+    (`list(filter(str.isalpha, words))` 2.08 to 1.52).
+  - A boolean comparison from native code (`min`, `max`, `in`,
+    `list.index`) of a plain instance whose comparison method is a pure
+    leaf now evaluates that method in place, forward or reflected, ahead
+    of the protocol's lookups and call layers. A `!=` that `object.__ne__`
+    answers (a class defining only `__eq__`) inverts the leaf `__eq__`'s
+    answer the same way, in compiled code too (`a != b` 3.13 to 0.60
+    times CPython, `min(objs)` 1.71 to 1.24, `objs.index(x)` 1.76 to
+    1.39, `max` of a `total_ordering` class 2.88 to 1.95).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
