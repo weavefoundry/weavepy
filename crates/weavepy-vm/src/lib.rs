@@ -51085,6 +51085,35 @@ impl Interpreter {
                         *index += r.len();
                         Some(r)
                     }
+                    // A range's iterator (`list(reversed(range(n)))`): the
+                    // rest of its ints at once, presized, the iterator moved
+                    // to where its steps would leave it.
+                    crate::object::PyIterator::Range {
+                        current,
+                        stop,
+                        step,
+                    } if *step != 0 => {
+                        let (c, s, st) =
+                            (i128::from(*current), i128::from(*stop), i128::from(*step));
+                        let len = if st > 0 && c < s {
+                            (s - c - 1) / st + 1
+                        } else if st < 0 && c > s {
+                            (c - s - 1) / -st + 1
+                        } else {
+                            0
+                        };
+                        let end = c + len * st;
+                        match (usize::try_from(len), i64::try_from(end)) {
+                            (Ok(n), Ok(end)) if n <= 1 << 24 => {
+                                let out: Vec<Object> = (0..n as i128)
+                                    .map(|k| Object::Int((c + k * st) as i64))
+                                    .collect();
+                                *current = end;
+                                Some(out)
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 if let Some(rest) = rest {

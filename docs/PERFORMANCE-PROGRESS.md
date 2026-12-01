@@ -3862,6 +3862,12 @@ branch and pull request.
     kind lookups before the check itself. It now goes straight to the
     check, as the core loop's leaf arm runs it (`x in objs` over a class
     whose `__eq__` tests `isinstance` first 1.63 to 1.42 times CPython).
+  - `list()`, `tuple()` or `sorted()` of a range's iterator
+    (`reversed(range(n))`, a partly consumed `iter(range(...))`) stepped
+    it an item at a time into an unsized vector. The rest of its ints is
+    now built at once, presized, the iterator moved to where its steps
+    would leave it (`list(reversed(range(20)))` 1.73 to 0.97 times
+    CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
