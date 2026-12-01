@@ -3782,6 +3782,12 @@ branch and pull request.
     1.34 times CPython, `list(map(repr, objs))` with an `!r` `__repr__`
     1.28 to 0.98). A compiled `repr(obj)` of such a class now evaluates
     it in place rather than calling its compiled body (0.82 to 0.87).
+  - A fresh generator whose start no fast step runs (a call building its
+    loop's iterator, `for i in range(n)`) went through every check of the
+    native step, then the fast step's, before declining to the lazy
+    resume that runs its first step. Its prologue verdict is now checked
+    first (`for x in gen(1)` 1.87 to 1.76 times CPython, about 220
+    instructions a generator).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

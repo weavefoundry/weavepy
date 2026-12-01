@@ -1333,6 +1333,13 @@ impl Interpreter {
             let Some(ext) = crate::code_vm_ext(code) else {
                 break 'lean;
             };
+            // A fresh body whose start no fast step runs (a call building
+            // its loop's iterator) declines at once, as the fast step's
+            // `gen_fast_ok` would after every check below: its first resume
+            // is the lazy one's.
+            if first && verdicts(code, ext) >> PROLOGUE_SHIFT == CODE_NO {
+                return GenNext::Declined;
+            }
             let pc = frame.pc as usize;
             // (A loop's iterator tops the stack at most plain yields: the
             // shortcuts below are for a `yield from`'s resume point alone.)
