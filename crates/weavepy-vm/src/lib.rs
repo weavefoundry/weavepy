@@ -59717,6 +59717,70 @@ impl Interpreter {
         }
     }
 
+    /// The Python method `a <op> b` runs first for a plain instance `a`,
+    /// as `(method, swapped, inverted)`: `a`'s own, the reflected one of a
+    /// class defining only the other ordering (called as `f(b, a)`), or
+    /// `__eq__` for a `!=` that `object.__ne__` answers (its bool answer
+    /// inverted). `None` for anything else.
+    fn compare_dunder_target(
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<(Rc<PyFunction>, bool, bool)> {
+        if !matches!(a, Object::Instance(_)) {
+            return None;
+        }
+        if let Some(f) = Self::compare_instance_dunder(a, b, op) {
+            Some((f, false, false))
+        } else if let Some(f) = Self::compare_reflected_dunder(a, b, op) {
+            Some((f, true, false))
+        } else if matches!(op, CompareKind::NotEq) && Self::ne_inverts_eq(a) {
+            Some((
+                Self::compare_instance_dunder(a, b, CompareKind::Eq)?,
+                false,
+                true,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// `a <op> b` of two plain instances inside a leaf evaluation at call
+    /// nesting `nest` (`self != other` in `total_ordering`'s `__gt__`):
+    /// the method [`Self::compare_dunder_target`] names, evaluated as a
+    /// nested leaf call is, when it answers a bool. `None` (nothing run
+    /// that matters) for anything else, which declines the evaluation.
+    pub(crate) fn leaf_compare_nested(
+        &self,
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+        nest: u8,
+    ) -> Option<bool> {
+        if nest >= leaf_plan::NEST || !matches!(b, Object::Instance(_)) {
+            return None;
+        }
+        let (f, swap, invert) = Self::compare_dunder_target(a, b, op)?;
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
+        if !code_is_pure_leaf(code)
+            || !Self::leaf_code_ok(code)
+            || leaf_arity(code) != 2
+            || code.has_varkeywords
+            || crate::recursion::current_depth() + usize::from(nest) + 1
+                >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let ptrs = [std::ptr::from_ref(x), std::ptr::from_ref(y)];
+        match self.leaf_eval_nested(code, &f, &ptrs, nest + 1)? {
+            leaf_plan::LeafRet::Borrowed(leaf_plan::V::B(r)) => Some(r != invert),
+            leaf_plan::LeafRet::Owned(Object::Bool(r)) => Some(r != invert),
+            _ => None,
+        }
+    }
+
     /// `a <op> b`'s truth when it is a plain instance's comparison method
     /// that is a warm pure leaf answering a bool: `a`'s own method, the
     /// reflected one of a class defining only the other ordering (`max` of
@@ -59724,22 +59788,7 @@ impl Interpreter {
     /// `object.__ne__` answers. `None` (nothing run that matters: a leaf
     /// has no effects) for anything else, which the full protocol decides.
     fn leaf_compare_dunder(&self, a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
-        if !matches!(a, Object::Instance(_)) {
-            return None;
-        }
-        let (f, swap, invert) = if let Some(f) = Self::compare_instance_dunder(a, b, op) {
-            (f, false, false)
-        } else if let Some(f) = Self::compare_reflected_dunder(a, b, op) {
-            (f, true, false)
-        } else if matches!(op, CompareKind::NotEq) && Self::ne_inverts_eq(a) {
-            (
-                Self::compare_instance_dunder(a, b, CompareKind::Eq)?,
-                false,
-                true,
-            )
-        } else {
-            return None;
-        };
+        let (f, swap, invert) = Self::compare_dunder_target(a, b, op)?;
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code = unsafe { &*f.code.as_ptr() };
         if code.arg_count != 2

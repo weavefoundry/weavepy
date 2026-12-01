@@ -147,7 +147,7 @@ fn tuple_compare(s: &[Object], t: &[Object], kind: CompareKind) -> Option<bool> 
 const REGS: usize = 32;
 
 /// Nested leaf calls evaluated within one evaluation at most this deep.
-const NEST: u8 = 3;
+pub(crate) const NEST: u8 = 3;
 
 /// One plan operation. Registers are `u8` indices below [`REGS`]; `pc`
 /// is the source instruction (its inline caches and site slots), and
@@ -1749,7 +1749,21 @@ impl Interpreter {
                     // SAFETY: the translation checked `kind` names a
                     // comparison.
                     let kind: CompareKind = unsafe { std::mem::transmute(kind) };
-                    set!(dst, V::B(compare(get!(a), get!(b), kind)?));
+                    let (x, y) = (get!(a), get!(b));
+                    let r = match compare(x, y, kind) {
+                        Some(r) => r,
+                        // Two plain instances: their comparison method as
+                        // a nested leaf call (none while a store waits).
+                        None => match (x, y) {
+                            (V::R(p), V::R(q)) if !(EFFECT && pend.n > 0) => {
+                                // SAFETY: as `compare`'s.
+                                let (p, q) = unsafe { (&*p, &*q) };
+                                self.leaf_compare_nested(p, q, kind, nest + depth as u8)?
+                            }
+                            _ => return None,
+                        },
+                    };
+                    set!(dst, V::B(r));
                 }
                 Op::Is { dst, a, b, invert } => {
                     set!(dst, V::B(is_same(get!(a), get!(b)) != invert))

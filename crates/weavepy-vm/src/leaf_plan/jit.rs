@@ -761,11 +761,36 @@ unsafe extern "C" fn h_method(
     0
 }
 
-/// `0`/`1` for the comparison's result, `2` to decline.
-extern "C" fn h_compare(ta: u64, pa: u64, tb: u64, pb: u64, kind: u32) -> u32 {
+/// `0`/`1` for the comparison's result, `2` to decline. `kind_depth` is
+/// the comparison and, above it, the inline depth of the frame it's in:
+/// two plain instances compare by their method as a nested leaf call.
+unsafe extern "C" fn h_compare(
+    ctx: *mut Ctx<'static>,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    kind_depth: u32,
+) -> u32 {
     // SAFETY: the translation checked `kind` names a comparison.
-    let kind: CompareKind = unsafe { std::mem::transmute(kind as u8) };
-    match compare(value(ta, pa), value(tb, pb), kind) {
+    let kind: CompareKind = unsafe { std::mem::transmute((kind_depth & 0xff) as u8) };
+    let (x, y) = (value(ta, pa), value(tb, pb));
+    if let Some(b) = compare(x, y, kind) {
+        return u32::from(b);
+    }
+    let (V::R(p), V::R(q)) = (x, y) else {
+        return 2;
+    };
+    // SAFETY: called by native code with its context; the operands are
+    // live registers.
+    let c = unsafe { cx(ctx) };
+    if c.pend.n > 0 {
+        return 2;
+    }
+    let nest = c.nest + (kind_depth >> 8) as u8;
+    // SAFETY: as above.
+    let (p, q) = unsafe { (&*p, &*q) };
+    match c.interp.leaf_compare_nested(p, q, kind, nest) {
         Some(b) => u32::from(b),
         None => 2,
     }
@@ -2428,8 +2453,11 @@ impl Lower<'_> {
                 let bit = self.b.ins().fcmp(fcc, xa, xb);
                 self.b.ins().jump(merge, &[bit.into()]);
                 self.b.switch_to_block(slow);
-                let k = self.u32c(u32::from(kind));
-                let r = self.call(h_compare as *const () as usize, &[ta, pa, tb, pb, k]);
+                let k = self.u32c(u32::from(kind) | u32::from(fl.depth) << 8);
+                let r = self.call(
+                    h_compare as *const () as usize,
+                    &[self.ctx, ta, pa, tb, pb, k],
+                );
                 let bit = self.bit_or_decline(r);
                 self.b.ins().jump(merge, &[bit.into()]);
                 self.b.switch_to_block(merge);

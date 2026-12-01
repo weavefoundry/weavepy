@@ -3939,6 +3939,13 @@ branch and pull request.
     answer the same way, in compiled code too (`a != b` 3.13 to 0.60
     times CPython, `min(objs)` 1.71 to 1.24, `objs.index(x)` 1.76 to
     1.39, `max` of a `total_ordering` class 2.88 to 1.95).
+  - A comparison of two instances inside a pure method (`self != other`
+    in `total_ordering`'s `__gt__`, `self.p == other.p` in an `__eq__`)
+    declined the whole leaf evaluation, so the method ran as a full call.
+    Leaf plans, interpreted and compiled, now run the instances'
+    comparison method as a nested leaf call, under the nested-call limit
+    and never while a store waits (`max` of a `total_ordering` class
+    1.95 to 1.18 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
