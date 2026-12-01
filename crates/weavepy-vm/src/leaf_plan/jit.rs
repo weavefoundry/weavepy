@@ -860,6 +860,24 @@ unsafe extern "C" fn h_item(ctx: *mut Ctx<'static>, ts: u64, ps: u64, idx: u32) 
     }
 }
 
+/// [`Op::Map`] of the `n` pairs whose tag and payload words `w` holds,
+/// keys and values alternating (see [`super::new_map`]).
+unsafe extern "C" fn h_map(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
+    // SAFETY: called by native code with its context and `2 * n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, 2 * n as usize)) };
+    let mut items = [V::N; 2 * super::MAP_MAX];
+    for (item, &[t, p]) in items.iter_mut().zip(w) {
+        *item = value(t, p);
+    }
+    match super::new_map(&mut c.owned, &items[..w.len()]) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
 /// [`Op::Join`] of the `n` pieces whose tag and payload pairs `w` holds
 /// (see [`super::join`]).
 unsafe extern "C" fn h_join(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
@@ -2621,6 +2639,24 @@ impl Lower<'_> {
                 let st = self.call(h_item as *const () as usize, &[self.ctx, ts, ps, iv]);
                 self.check(st);
                 self.set_out(fl, dst, 0);
+            }
+            Op::Map { at, n } => {
+                let k = 2 * n;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(k),
+                    3,
+                ));
+                for j in 0..k {
+                    let (t, p) = self.get(fl, at + j);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(j));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(j) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_map as *const () as usize, &[self.ctx, w, nv]);
+                self.check(st);
+                self.set_out(fl, at, 0);
             }
             Op::Join { at, n } => {
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(

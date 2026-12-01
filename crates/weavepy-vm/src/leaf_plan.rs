@@ -255,6 +255,13 @@ enum Op {
         src: u8,
         idx: u8,
     },
+    /// `regs[at]` a new dict of the `n` key and value pairs
+    /// `regs[at..at + 2 * n]` (a dict literal's `BUILD_MAP`, at most
+    /// [`MAP_MAX`] pairs; see [`new_map`]).
+    Map {
+        at: u8,
+        n: u8,
+    },
     /// `regs[at]` the strings `regs[at..at + n]` joined (an f-string's
     /// `BUILD_STRING`, at most [`JOIN_MAX`] pieces; see [`join`]).
     Join {
@@ -385,9 +392,10 @@ impl Op {
             | Op::SameClass { dst, .. } => [Some(dst), None],
             Op::Method { dst, .. } => [Some(dst), dst.checked_add(1)],
             Op::Swap { a, b } => [Some(a), Some(b)],
-            Op::Call { at, .. } | Op::HashItems { at, .. } | Op::Join { at, .. } => {
-                [Some(at), None]
-            }
+            Op::Call { at, .. }
+            | Op::HashItems { at, .. }
+            | Op::Join { at, .. }
+            | Op::Map { at, .. } => [Some(at), None],
             Op::BranchIf { .. }
             | Op::BranchNone { .. }
             | Op::Jump { .. }
@@ -741,6 +749,18 @@ impl Builder<'_> {
                     dict: ins.op == OpCode::BuildMap,
                 });
             }
+            // A dict literal's pairs, built from their own registers.
+            OpCode::BuildMap if (1..=MAP_MAX).contains(&(arg as usize)) => {
+                let n = arg as usize;
+                let depth = self.stack.len();
+                if depth < 2 * n {
+                    return None;
+                }
+                self.canonicalize()?;
+                self.stack.truncate(depth - 2 * n);
+                let at = self.push_new()?;
+                self.ops.push(Op::Map { at, n: n as u8 });
+            }
             OpCode::LoadGlobal => {
                 let dst = self.push_new()?;
                 self.ops.push(Op::Global {
@@ -936,6 +956,26 @@ impl Builder<'_> {
                 });
             }
             // (`w[::-1]`, a key function's reversal.)
+            // `seq[a:b]` of bounds the compiler didn't fold: the slice made
+            // in the register above the sequence's, then the sequence
+            // subscripted by it (each op reads its operands before writing
+            // its result).
+            OpCode::BinarySlice => {
+                let stop = self.pop()?;
+                let start = self.pop()?;
+                let sl = self.push_new()?;
+                self.ops.push(Op::Slice {
+                    dst: sl,
+                    a: start,
+                    b: stop,
+                    c: start,
+                    n: 2,
+                });
+                let sl = self.pop()?;
+                let seq = self.pop()?;
+                let dst = self.push_new()?;
+                self.ops.push(Op::Subscr { dst, a: seq, b: sl });
+            }
             OpCode::BuildSlice if matches!(arg, 2 | 3) => {
                 let n = arg as usize;
                 let at = self.stack.len().checked_sub(n)?;
@@ -1671,6 +1711,14 @@ impl Interpreter {
                 Op::Item { dst, src, idx } => {
                     set!(dst, subscr(&mut owned, get!(src), V::I(i64::from(idx)))?)
                 }
+                Op::Map { at, n } => {
+                    let mut items = [V::N; 2 * MAP_MAX];
+                    let k = 2 * usize::from(n);
+                    for (j, item) in items.iter_mut().enumerate().take(k) {
+                        *item = get!(usize::from(at) + j);
+                    }
+                    set!(at, new_map(&mut owned, &items[..k])?)
+                }
                 Op::Join { at, n } => {
                     let mut pieces = [V::N; JOIN_MAX];
                     for (k, piece) in pieces.iter_mut().enumerate().take(usize::from(n)) {
@@ -2353,6 +2401,46 @@ fn new_slice(owned: &mut Owned, items: [V; 3], n: u8) -> Option<V> {
         stop: bound(b)?,
         step,
     })))
+}
+
+/// The most pairs a dict literal evaluates frameless (see [`Op::Map`]).
+pub(crate) const MAP_MAX: usize = 8;
+
+/// [`Op::Map`]: a new dict of the key and value pairs `items` (alternating),
+/// each key one a native probe hashes and compares (a string, a number,
+/// ...: no `__hash__` or `__eq__` runs), a later duplicate's value
+/// replacing the earlier's as a literal's does; `None` for any other key.
+fn new_map(owned: &mut Owned, items: &[V]) -> Option<V> {
+    let V::R(p) = new_container(owned, true)? else {
+        return None;
+    };
+    // SAFETY: the new dict the evaluation holds; nothing else sees it.
+    let Object::Dict(cell) = (unsafe { &*p }) else {
+        return None;
+    };
+    // SAFETY: as above.
+    let d = unsafe { cell.peek_mut() }?;
+    for &[k, v] in items.as_chunks::<2>().0 {
+        let key = to_object(k)?;
+        let value = to_object(v)?;
+        let probe = crate::object::LeafProbe::new(&key)?;
+        match d.probe_entry(&probe) {
+            crate::dictmap::ProbeEntry::Occupied(e) => {
+                // (The first key stays, as a literal keeps it.)
+                let slot = e.into_mut();
+                let old = std::mem::replace(slot, value);
+                crate::drop_hot(old);
+                crate::drop_hot(key);
+            }
+            crate::dictmap::ProbeEntry::Vacant(e) => {
+                if !probe.miss_is_exact() {
+                    return None;
+                }
+                e.insert(crate::object::DictKey(key), value);
+            }
+        }
+    }
+    Some(V::R(p))
 }
 
 fn new_container(owned: &mut Owned, dict: bool) -> Option<V> {

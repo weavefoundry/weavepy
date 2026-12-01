@@ -3788,6 +3788,13 @@ branch and pull request.
     resume that runs its first step. Its prologue verdict is now checked
     first (`for x in gen(1)` 1.87 to 1.76 times CPython, about 220
     instructions a generator).
+  - Leaf evaluations also run `seq[a:b]` with computed bounds
+    (`BINARY_SLICE`, lowered to the slice and subscript they already ran)
+    and dict literals of up to eight pairs whose keys a native probe
+    hashes and compares (`return {"x": x, "y": y}`; a duplicate keeps the
+    first key and the last value, as a literal does): `s[a:b]` in a small
+    function 0.81 to 0.67 times CPython, `list(map(lambda w: {"w": w},
+    words))` 2.35 to 1.64.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

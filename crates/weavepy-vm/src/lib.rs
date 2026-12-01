@@ -94052,8 +94052,13 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
         // A fresh empty list or dict is unobservable until stored, so
         // a declined evaluation that made one still did nothing; so is a
         // fresh tuple (`return (x, 1)`, a key function's pair).
-        if matches!(ins.op, OpCode::BuildList | OpCode::BuildMap) {
+        if ins.op == OpCode::BuildList {
             return ins.arg == 0;
+        }
+        // (A dict literal of natively hashed keys: see
+        // `leaf_plan::new_map`.)
+        if ins.op == OpCode::BuildMap {
+            return (ins.arg as usize) <= crate::leaf_plan::MAP_MAX;
         }
         if ins.op == OpCode::BuildTuple {
             return (1..=3).contains(&ins.arg);
@@ -94114,6 +94119,7 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
                 | OpCode::JumpForward
                 | OpCode::BinaryOp
                 | OpCode::BinarySubscr
+                | OpCode::BinarySlice
                 | OpCode::CopyTop
                 | OpCode::Swap
                 | OpCode::PopTop
