@@ -3888,6 +3888,14 @@ branch and pull request.
     instead of going through the builtin's method slot and kind lookups
     (`def __getattr__(self, name): return self.data.get(name, 0)` 1.35
     to 1.04 times CPython, a hook that returns a constant 0.88 to 0.62).
+  - A compiled leaf plan's `len(x)` of a `str`, `list`, `tuple` or `dict`
+    went through the builtin's method slot, its kind and the general
+    builtin call. It now reads the length in line, as the plan's `hash(x)`
+    already did. `min` and `max` with a key compared each pair of keys
+    through the full rich comparison; keys that compare without running
+    code (numbers, strings, tuples of them) now compare natively first
+    (`max(words, key=lambda w: len(w))` 1.42 to 1.21 times CPython,
+    `key=lambda w: (len(w), w)` 1.51 to 1.28).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

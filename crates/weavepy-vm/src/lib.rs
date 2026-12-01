@@ -35906,6 +35906,12 @@ impl Interpreter {
         b as usize == self.leaf_fns().hash_ptr
     }
 
+    /// Whether `b` is the builtin `len`.
+    #[inline]
+    pub(crate) fn is_builtin_len_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
+        b as usize == self.leaf_fns().len_ptr
+    }
+
     /// Whether `b` is the builtin `isinstance`.
     #[inline]
     pub(crate) fn is_builtin_isinstance_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
@@ -52106,8 +52112,19 @@ impl Interpreter {
                         c < b
                     }
                 }
-                _ if want_max => self.op_compare(&candidate_key, &best_key, CompareKind::Gt)?,
-                _ => self.op_compare(&candidate_key, &best_key, CompareKind::Lt)?,
+                _ => {
+                    let op = if want_max {
+                        CompareKind::Gt
+                    } else {
+                        CompareKind::Lt
+                    };
+                    // (Keys that compare without running code, two
+                    // `(len(w), w)` tuples among them, natively.)
+                    match plain_compare(&candidate_key, &best_key, op) {
+                        Some(t) => t,
+                        None => self.op_compare(&candidate_key, &best_key, op)?,
+                    }
+                }
             };
             if take {
                 best_value = item.clone();

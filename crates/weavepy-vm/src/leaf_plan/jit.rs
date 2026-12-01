@@ -1192,6 +1192,13 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                 return 0;
             }
         }
+        // `len(x)` of a common container: its length, read in line.
+        if n == 1 && c.interp.is_builtin_len_fn(b) {
+            if let Some(k) = super::len_item(reg(first)) {
+                c.put(V::I(k));
+                return 0;
+            }
+        }
     }
     if native.is_some() || ctor.is_some() {
         // A read-only builtin, on borrowed copies of the arguments (scalars

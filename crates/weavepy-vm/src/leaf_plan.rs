@@ -474,6 +474,25 @@ pub(super) fn hash_item(v: V) -> Option<i64> {
     }
 }
 
+/// `len(v)` of an exact `str`, `list`, `tuple` or `dict`, read in line as
+/// the `Len` leaf kind reads it (anything else: `None`, for that call).
+#[inline]
+pub(super) fn len_item(v: V) -> Option<i64> {
+    // SAFETY: as `norm` (a register's borrowed object outlives the
+    // evaluation).
+    let n = match v {
+        V::R(p) => match unsafe { &*p } {
+            Object::Str(s) => crate::object::str_char_len(s),
+            Object::List(l) => l.try_borrow().ok()?.len(),
+            Object::Tuple(t) => t.len(),
+            Object::Dict(d) => d.try_borrow().ok()?.len(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    i64::try_from(n).ok()
+}
+
 /// A leaf body, translated (see the module docs).
 pub(crate) struct LeafPlan {
     ops: Box<[Op]>,
