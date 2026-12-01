@@ -341,6 +341,16 @@ enum Op {
         src: u8,
     },
     /// An effect leaf's buffered `recv.name = val`.
+    /// An effect leaf's `cont[key] = val` (see [`store_item`]), which
+    /// lands at once: only where nothing after it can decline (`last`, set
+    /// when the plan is built) and no attribute store waits in the buffer;
+    /// anywhere else it declines.
+    StoreItem {
+        cont: u8,
+        key: u8,
+        val: u8,
+        last: bool,
+    },
     StoreAttr {
         recv: u8,
         val: u8,
@@ -412,7 +422,8 @@ impl Op {
             | Op::Unpack { .. }
             | Op::Decline
             | Op::StopIter { .. }
-            | Op::StoreAttr { .. } => [None, None],
+            | Op::StoreAttr { .. }
+            | Op::StoreItem { .. } => [None, None],
         }
     }
 }
@@ -1141,6 +1152,18 @@ impl Builder<'_> {
                 self.ops.push(Op::StopIter { src });
                 return Some(false);
             }
+            // `cont[key] = val` (stack: value, container, key on top).
+            OpCode::StoreSubscr => {
+                let key = self.pop()?;
+                let cont = self.pop()?;
+                let val = self.pop()?;
+                self.ops.push(Op::StoreItem {
+                    cont,
+                    key,
+                    val,
+                    last: false,
+                });
+            }
             OpCode::StoreAttr => {
                 let recv = self.pop()?;
                 let val = self.pop()?;
@@ -1226,6 +1249,16 @@ impl Builder<'_> {
                 _ => return None,
             }
         }
+        // (A subscript store lands only where nothing after it declines,
+        // decided once the jumps know their targets.)
+        for i in 0..self.ops.len() {
+            if matches!(self.ops[i], Op::StoreItem { .. }) {
+                let after = infallible_after(&self.ops, i);
+                if let Op::StoreItem { last, .. } = &mut self.ops[i] {
+                    *last = after;
+                }
+            }
+        }
         let calls = self.ops.iter().any(|op| matches!(op, Op::Call { .. }));
         Some(LeafPlan {
             calls,
@@ -1306,6 +1339,12 @@ impl Owned {
             buf: [const { std::mem::MaybeUninit::uninit() }; OWNED],
             n: 0,
         }
+    }
+
+    /// Whether another value can be held.
+    #[inline(always)]
+    fn has_room(&self) -> bool {
+        self.n < self.buf.len()
     }
 
     /// Whether `p` names one of the held values.
@@ -2010,6 +2049,17 @@ impl Interpreter {
                     }
                     return self.plan_finish::<EFFECT>(code, ext, plan, &owned, &mut pend, v);
                 }
+                Op::StoreItem {
+                    cont,
+                    key,
+                    val,
+                    last,
+                } => {
+                    if !EFFECT || !last || pend.n > 0 {
+                        return None;
+                    }
+                    store_item(&mut owned, get!(cont), get!(key), get!(val))?;
+                }
                 Op::StoreAttr {
                     recv,
                     val,
@@ -2182,6 +2232,51 @@ fn text(owned: &mut Owned, v: V) -> Option<V> {
         V::Fn(_) | V::Bi(_) | V::Null => return None,
     };
     owned.own(Object::from_str(s))
+}
+
+/// Whether nothing after op `i` of `ops` can decline the evaluation: every
+/// later op is a move, a constant, a return or a forward jump.
+fn infallible_after(ops: &[Op], i: usize) -> bool {
+    ops.iter().enumerate().skip(i + 1).all(|(k, op)| match *op {
+        Op::Move { .. } | Op::Const { .. } | Op::Return { .. } => true,
+        Op::Jump { target } => usize::from(target) > k,
+        _ => false,
+    })
+}
+
+/// [`Op::StoreItem`]: `cont[key] = val` of an exact dict by a key that
+/// compares natively, or of an exact list at an in-range int, as compiled
+/// stores run it (`Interpreter::dict_set_hot`, `list_set_hot`: a value it
+/// displaces is one whose release runs nothing). The displaced value is
+/// held by the evaluation until it ends, not released: registers may
+/// still borrow from inside it (`rc = self.first[1][0]` before
+/// `self.first[1] = self.first[1][1]`, then `return rc`). `None`, nothing
+/// done, for anything else (no room to hold it, say).
+fn store_item(owned: &mut Owned, cont: V, key: V, val: V) -> Option<()> {
+    let V::R(cp) = cont else {
+        return None;
+    };
+    if !owned.has_room() {
+        return None;
+    }
+    let v = to_object(val)?;
+    // SAFETY: as `norm`; the stores run no code.
+    let old = unsafe {
+        match &*cp {
+            Object::Dict(d) => {
+                let k = to_object(key)?;
+                Interpreter::dict_set_hot(d, &k, || v)?
+            }
+            Object::List(xs) => {
+                let V::I(i) = key else {
+                    return None;
+                };
+                Interpreter::list_set_hot(xs, i, || v)?
+            }
+            _ => return None,
+        }
+    };
+    owned.own(old).map(|_| ())
 }
 
 /// The most items an `UNPACK_SEQUENCE` evaluates frameless (see

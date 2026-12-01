@@ -1116,6 +1116,28 @@ unsafe extern "C" fn h_store(
     }
 }
 
+/// [`Op::StoreItem`] (only a `last` one reaches here): `0` stored, `1`
+/// declined with nothing done (an attribute store waiting in the buffer
+/// too, which the store would land ahead of).
+unsafe extern "C" fn h_store_item(
+    ctx: *mut Ctx<'static>,
+    tc: u64,
+    pc: u64,
+    tk: u64,
+    pk: u64,
+    tv: u64,
+    pv: u64,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    if c.pend.n > 0 {
+        return 1;
+    }
+    u32::from(
+        super::store_item(&mut c.owned, value(tc, pc), value(tk, pk), value(tv, pv)).is_none(),
+    )
+}
+
 /// A leaf call at `pc` of frame `fr` (at in-line `depth`) on the registers
 /// whose words start at `w`: the callee, its self slot, then `argc`
 /// arguments. A pure-leaf Python callee is evaluated one level down
@@ -2095,7 +2117,7 @@ impl Lower<'_> {
             .iter()
             .map(|op| {
                 let before = seen;
-                seen |= matches!(op, Op::StoreAttr { .. });
+                seen |= matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. });
                 before
             })
             .collect();
@@ -2168,7 +2190,7 @@ impl Lower<'_> {
         if cplan
             .ops
             .iter()
-            .any(|op| matches!(op, Op::StoreAttr { .. }))
+            .any(|op| matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. }))
         {
             return None;
         }
@@ -2765,6 +2787,25 @@ impl Lower<'_> {
                 let two = self.b.ins().iconst(types::I32, i64::from(STOPPED));
                 self.b.ins().return_(&[two]);
                 return Some(false);
+            }
+            Op::StoreItem {
+                cont,
+                key,
+                val,
+                last,
+            } => {
+                if !effect || !last {
+                    self.b.ins().jump(self.decline, &[]);
+                    return Some(false);
+                }
+                let (tc, pc) = self.get(fl, cont);
+                let (tk, pk) = self.get(fl, key);
+                let (tv, pv) = self.get(fl, val);
+                let st = self.call(
+                    h_store_item as *const () as usize,
+                    &[self.ctx, tc, pc, tk, pk, tv, pv],
+                );
+                self.check(st);
             }
             Op::StoreAttr {
                 recv,

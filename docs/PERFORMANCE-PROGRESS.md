@@ -3832,6 +3832,17 @@ branch and pull request.
     a scalar (`Evil(int) + 1` whose `__add__` returns `NotImplemented`):
     it raised the operator's TypeError where the scalar's own slot adds
     the payload. Neither takes that shape now.
+  - A method that stores into a dict or list (`self._d[k] = v` in a
+    `__setitem__`) was no effect leaf: only attribute stores, buffered
+    until the return, were. A subscript store now lands at once where
+    nothing after it can decline and no attribute store waits, as
+    compiled stores run it (a displaced value whose release could run
+    code declines, and the one it displaces is held until the evaluation
+    ends, since registers may still borrow from inside it, as
+    `xml.dom.pulldom`'s `_emit` reads an event out of the node it then
+    unlinks); anywhere else the evaluation declines (`d[k] = v`
+    through a Python `__setitem__` from a tier-2 loop 2.17 to 1.19 times
+    CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -94193,11 +94193,12 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
     let ok = structural && body().all(&pure_op);
     // An effect leaf: a pure leaf but for attribute stores, which its
     // evaluation buffers and commits at the return (see
-    // `Interpreter::pure_leaf_eval`).
+    // `Interpreter::pure_leaf_eval`), and subscript stores, which land at
+    // once where nothing after them can decline (`leaf_plan::store_item`).
     let effect = !ok
         && structural
-        && body().all(|i| pure_op(i) || i.op == OpCode::StoreAttr)
-        && body().any(|i| i.op == OpCode::StoreAttr);
+        && body().all(|i| pure_op(i) || matches!(i.op, OpCode::StoreAttr | OpCode::StoreSubscr))
+        && body().any(|i| matches!(i.op, OpCode::StoreAttr | OpCode::StoreSubscr));
     let shape = if ok {
         let body = code.instructions.as_slice();
         let body = if body.first().is_some_and(|i| i.op == OpCode::Resume) {
