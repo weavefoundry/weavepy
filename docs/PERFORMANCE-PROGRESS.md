@@ -3946,6 +3946,13 @@ branch and pull request.
     comparison method as a nested leaf call, under the nested-call limit
     and never while a store waits (`max` of a `total_ordering` class
     1.95 to 1.18 times CPython).
+  - `del buf[i]` of a bytearray left compiled code for the interpreter
+    on every call. The container instruction lane now removes the byte in
+    place when no buffer view holds the bytearray. `str.splitlines()` on
+    ASCII text skips the runs between line breaks a word at a time, and a
+    line with no break gives the string itself, as CPython does
+    (`ba.extend(b"x"); del ba[-1]` 1.99 to 0.96 times CPython,
+    `s.splitlines()` of one line 1.25 to 0.82).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

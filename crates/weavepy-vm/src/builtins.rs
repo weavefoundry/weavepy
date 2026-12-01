@@ -13497,6 +13497,28 @@ fn str_rsplit(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     Ok(new_str_split_list(wrap(out)))
 }
 
+/// The first position from `i` of `b` (ASCII text) holding a control
+/// byte (below `0x20`), or `b.len()`: whole words without one are skipped
+/// eight bytes at a time.
+#[inline]
+fn below_space(b: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    while let Some(w) = b.get(i..i + 8) {
+        let x = u64::from_le_bytes(w.try_into().expect("eight bytes"));
+        // (A byte below `0x20` borrows into its high bit; ASCII text has
+        // none set otherwise.)
+        if x.wrapping_sub(0x20 * ONES) & HIGH != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < b.len() && b[i] >= 0x20 {
+        i += 1;
+    }
+    i
+}
+
 fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     str_arity("splitlines", args, 0, 1)?;
     let s = str_self(args)?;
@@ -13527,7 +13549,15 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
         && s.is_ascii()
     {
         let b = s.as_bytes();
-        let mut i = 0;
+        // (Every line break is a control byte: the runs between them are
+        // skipped a word at a time.)
+        let mut i = below_space(b, 0);
+        // One line and no break: the string itself, as CPython gives it.
+        if i == b.len() && !b.is_empty() {
+            if let Some(whole @ Object::Str(_)) = args.first() {
+                return Ok(new_str_split_list(vec![whole.clone()]));
+            }
+        }
         while i < b.len() {
             if matches!(b[i], b'\n' | b'\r' | 0x0b | 0x0c | 0x1c | 0x1d | 0x1e) {
                 let mut end = i + 1;
@@ -13536,9 +13566,9 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
                 }
                 out.push(str_piece(&s[start..if keepends { end } else { i }]));
                 start = end;
-                i = end;
+                i = below_space(b, end);
             } else {
-                i += 1;
+                i = below_space(b, i + 1);
             }
         }
         if start < s.len() {

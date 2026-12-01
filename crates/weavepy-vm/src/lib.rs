@@ -24327,6 +24327,22 @@ impl Interpreter {
                         }
                         (xs.remove(i as usize), Object::None)
                     }
+                    // `del buf[i]` of a bytearray no buffer view holds (an
+                    // export makes the full path raise `BufferError`): the
+                    // byte in range removed, nothing to release.
+                    (Object::ByteArray(b), Object::Int(i))
+                        if !crate::object::bytearray_is_exported(b) =>
+                    {
+                        // SAFETY: as for a list above.
+                        let data = unsafe { b.peek_mut() }?;
+                        let n = data.len() as i64;
+                        let i = if *i < 0 { *i + n } else { *i };
+                        if i < 0 || i >= n {
+                            return None;
+                        }
+                        data.remove(i as usize);
+                        (Object::None, Object::None)
+                    }
                     // `del xs[a:b]` of a unit step, by plain bounds, whose
                     // items release without running code.
                     (Object::List(xs), Object::Slice(sl))
