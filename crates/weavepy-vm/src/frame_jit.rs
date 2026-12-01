@@ -10271,7 +10271,15 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                     .get(arg as usize)
                     .and_then(|name| (*(*st).interp).leaf_getattr_hook(&*at, name, code, arg))
                 {
-                    site.py_hook.set(inst.cls_raw().attr_version.get());
+                    // (Kept only where the class's half of the lookup is
+                    // settled by its version: see `leaf_getattr_hook_known`.)
+                    if code
+                        .names
+                        .get(arg as usize)
+                        .is_some_and(|name| Interpreter::getattr_hook_class_misses(inst, name))
+                    {
+                        site.py_hook.set(inst.cls_raw().attr_version.get());
+                    }
                     if local {
                         (*st).stack.add(site.slot as usize).write(v);
                     } else {
@@ -10948,11 +10956,9 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                 if ver != 0 && site.py_hook.get() == ver {
                     let code = &*site.code;
                     let arg = code.instructions[site.pc as usize].arg;
-                    if let Some(v) = code
-                        .names
-                        .get(arg as usize)
-                        .and_then(|name| (*(*st).interp).leaf_getattr_hook(&*at, name, code, arg))
-                    {
+                    if let Some(v) = code.names.get(arg as usize).and_then(|name| {
+                        (*(*st).interp).leaf_getattr_hook_known(&*at, name, code, arg)
+                    }) {
                         (*st).stack.add(slot).write(v);
                         return 0;
                     }
@@ -11922,11 +11928,9 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 if ver != 0 && site.py_hook.get() == ver && droppable(&*at) {
                     let code = &*site.code;
                     let arg = code.instructions[site.pc as usize].arg;
-                    if let Some(v) = code
-                        .names
-                        .get(arg as usize)
-                        .and_then(|name| (*(*st).interp).leaf_getattr_hook(&*at, name, code, arg))
-                    {
+                    if let Some(v) = code.names.get(arg as usize).and_then(|name| {
+                        (*(*st).interp).leaf_getattr_hook_known(&*at, name, code, arg)
+                    }) {
                         crate::drop_hot(std::mem::replace(&mut *at, v));
                         return 0;
                     }

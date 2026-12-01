@@ -1218,7 +1218,14 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
             (Some((b, _)), _) if n == 2 && c.interp.is_builtin_isinstance_fn(b) => {
                 Interpreter::leaf_isinstance(args)
             }
-            (Some((b, rc)), _) => c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args),
+            // (`d.get(k, default)`: the dict's native probe, past the
+            // method slot and kind lookups.)
+            (Some((b, rc)), _) => c
+                .interp
+                .is_dict_get_fn(b)
+                .then(|| Interpreter::leaf_dict_get_fast(args))
+                .flatten()
+                .or_else(|| c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)),
             (None, Some(t)) => crate::seqiter::builtin_ctor_pure(t, args),
             (None, None) => None,
         };

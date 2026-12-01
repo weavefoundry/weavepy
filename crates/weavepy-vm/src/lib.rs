@@ -11656,6 +11656,56 @@ impl Interpreter {
         {
             return None;
         }
+        self.leaf_getattr_hook_run(inst, recv, name, code, name_idx)
+    }
+
+    /// [`Self::leaf_getattr_hook`] at a site that saw the hook answer for
+    /// the receiver's class version with the class itself missing the name
+    /// (see [`Self::getattr_hook_class_misses`]): the version vouches for
+    /// the class's half of the default lookup, so only the instance's own
+    /// `__dict__` is probed.
+    pub(crate) fn leaf_getattr_hook_known(
+        &self,
+        recv: &Object,
+        name: &str,
+        code: &CodeObject,
+        name_idx: u32,
+    ) -> Option<Object> {
+        let Object::Instance(inst) = recv else {
+            return None;
+        };
+        if crate::object::exotic_str_keys_possible() || !inst_dict_misses(inst, name) {
+            return None;
+        }
+        self.leaf_getattr_hook_run(inst, recv, name, code, name_idx)
+    }
+
+    /// Whether `inst`'s class (at its current version) certainly lacks
+    /// `name` for the default lookup: a site whose hook answered may then
+    /// take [`Self::leaf_getattr_hook_known`] for that version.
+    pub(crate) fn getattr_hook_class_misses(inst: &PyInstance, name: &str) -> bool {
+        let cls = inst.cls_raw();
+        inst.native.get().is_none()
+            && inst.c_body.get() == 0
+            && cls.native_kind.get() == 0
+            && !cls.flags.is_builtin
+            && !name.starts_with("__")
+            && Self::default_getattribute(cls)
+            && cls.verdict_cached(crate::types::Verdict::AttrMissing, name) == Some(true)
+    }
+
+    /// [`Self::leaf_getattr_hook`] once the default lookup is known to
+    /// miss: the class's `__getattr__`, if a warm pure leaf of `(self,
+    /// name)`, evaluated in place.
+    #[inline]
+    fn leaf_getattr_hook_run(
+        &self,
+        inst: &Rc<PyInstance>,
+        recv: &Object,
+        name: &str,
+        code: &CodeObject,
+        name_idx: u32,
+    ) -> Option<Object> {
         // (The hook found once per class version.)
         let hook = Self::instance_dunder_function(
             inst,
@@ -35830,11 +35880,16 @@ impl Interpreter {
                     .or_default()
                     .push((*recv, f.clone()));
             }
+            let dict_get_ptr = methods
+                .iter()
+                .find(|(recv, name, _)| matches!(recv, LeafRecv::Dict) && *name == "get")
+                .map_or(0, |(_, _, f)| Rc::as_ptr(f) as usize);
             Rc::new(LeafFns {
                 calls,
                 len_ptr,
                 hash_ptr,
                 isinstance_ptr,
+                dict_get_ptr,
                 next_ptr,
                 methods,
                 method_names,
@@ -35855,6 +35910,29 @@ impl Interpreter {
     #[inline]
     pub(crate) fn is_builtin_isinstance_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
         b as usize == self.leaf_fns().isinstance_ptr
+    }
+
+    /// Whether `b` is `dict.get`.
+    #[inline]
+    pub(crate) fn is_dict_get_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
+        b as usize == self.leaf_fns().dict_get_ptr
+    }
+
+    /// `d.get(key[, default])` of an exact dict (`args` with the receiver
+    /// first) by the native probe alone, as `LeafKind::DictGet`'s first
+    /// step answers it: `None` for its full path.
+    #[inline]
+    pub(crate) fn leaf_dict_get_fast(args: &[Object]) -> Option<Object> {
+        let ([Object::Dict(d), key] | [Object::Dict(d), key, _]) = args else {
+            return None;
+        };
+        let probe = crate::object::LeafProbe::new(key)?;
+        let m = d.try_borrow().ok()?;
+        match m.get(&probe) {
+            Some(v) => Some(v.clone()),
+            None if probe.miss_is_exact() => Some(args.get(2).cloned().unwrap_or(Object::None)),
+            None => None,
+        }
     }
 
     /// `isinstance(obj, spec)` as the core loop's leaf arm answers it (an
@@ -81497,6 +81575,9 @@ struct LeafFns {
     /// The builtin `isinstance`'s address (a leaf plan's direct
     /// `isinstance(x, C)`), or 0.
     isinstance_ptr: usize,
+    /// `dict.get`'s address (a leaf plan's direct `d.get(k[, default])`),
+    /// or 0.
+    dict_get_ptr: usize,
     /// The builtin `next`'s address (an inline generator resume), or 0.
     next_ptr: usize,
     /// The builtin `range` and `list` types, whose calls with leaf
@@ -84684,6 +84765,12 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
     if !class_missing {
         return !dunder && slot_member_unset(&cls, inst, name);
     }
+    inst_dict_misses(inst, name)
+}
+
+/// Whether `inst`'s own `__dict__` certainly lacks `name` (see
+/// [`default_lookup_misses`], whose class half its caller settled).
+fn inst_dict_misses(inst: &PyInstance, name: &str) -> bool {
     match inst.dict.published() {
         // (Probed without running Python: a stored key that only a user
         // `__eq__` could equate to the name leaves the miss uncertain, for

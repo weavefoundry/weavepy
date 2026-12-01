@@ -3878,6 +3878,16 @@ branch and pull request.
     the full path again. A local receiver's store went from 1.39 to 0.92
     times CPython, a global's from 1.43 to 0.90 and a slotted class's
     from 1.49 to 0.92.
+  - A read answered by a class's Python `__getattr__` rechecked the whole
+    default lookup each time: the class's `__getattribute__`, a cached
+    verdict that the class lacks the name, the instance's own dictionary
+    and the hook's lookup. A site that saw the hook answer now keeps the
+    class version only when the class certainly lacks the name, and under
+    that version probes only the instance's dictionary. A compiled leaf
+    plan's `d.get(k, default)` also probes the dictionary directly
+    instead of going through the builtin's method slot and kind lookups
+    (`def __getattr__(self, name): return self.data.get(name, 0)` 1.35
+    to 1.04 times CPython, a hook that returns a constant 0.88 to 0.62).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
