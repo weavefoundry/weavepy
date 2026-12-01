@@ -34009,6 +34009,13 @@ impl Interpreter {
         }
     }
 
+    /// Whether `type(inst).__call__` is `functools.partial`'s native call
+    /// (see [`Self::instance_call_native`]).
+    pub(crate) fn instance_calls_partial(inst: &PyInstance) -> bool {
+        Self::instance_call_native(inst)
+            .is_some_and(|b| crate::stdlib::functools_mod::is_partial_call(&b))
+    }
+
     /// Whether `type(inst).__call__` is the native call `f` that takes the
     /// instance first (see [`Self::instance_call_native`]), by its cached
     /// entry alone: `false` until a call has filled it.

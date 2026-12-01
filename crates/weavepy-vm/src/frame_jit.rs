@@ -17775,6 +17775,64 @@ unsafe extern "C" fn h_call_native(
                 rewritten = true;
             }
         }
+        // A `functools.partial` of the site's builtin (`partial(operator.add,
+        // 3)`, whose unwrapped call the core loop settled the site on): its
+        // function and stored argument in place, as `h_call` unwraps it
+        // first, the argument in the self slot.
+        // Its fast half settled at the site (`operator.add`'s) runs on the
+        // stored argument and the call's; a decline goes on to `h_call`
+        // with the call unwrapped, as `h_call` would leave it.
+        if !rewritten && !s.sw.is_null() {
+            if let (Object::Instance(inst), Object::Unbound) =
+                (&*base.add(start), &*base.add(start + 1))
+            {
+                if !(*site.f).binds_instance && Interpreter::instance_calls_partial(inst) {
+                    // (`core_instance_callee`'s unwrap: the instance leaves
+                    // by a plain decrement, something else holding it.)
+                    if Rc::strong_count(inst) > 1 {
+                        if let Some((func, first)) =
+                            crate::stdlib::functools_mod::partial_inline(inst)
+                        {
+                            drop(base.add(start).read());
+                            base.add(start).write(func);
+                            base.add(start + 1).write(first);
+                        }
+                    }
+                    if let Object::Builtin(b) = &*base.add(start) {
+                        let args =
+                            std::slice::from_raw_parts(base.add(start + 1), lenu - start - 1);
+                        let kind = (*ext).method_slot(pcu).and_then(|m| m.get_leaf(b));
+                        if let (true, Some(crate::LeafKind::Fast(fast))) =
+                            (std::ptr::eq(Rc::as_ptr(b), site.f), kind)
+                        {
+                            if Rc::strong_count(b) > 1
+                                && Rc::strong_count(b) > 1
+                                && !matches!(args[0], Object::Unbound)
+                                && Interpreter::core_all_droppable(args)
+                            {
+                                match fast(args) {
+                                    None => {}
+                                    Some(Ok(v)) => {
+                                        crate::release_run(base.add(start), lenu - start);
+                                        base.add(start).write(v);
+                                        s.len = start + 1;
+                                        return 0;
+                                    }
+                                    Some(Err(e)) => {
+                                        crate::release_run(base.add(start), lenu - start);
+                                        s.len = start;
+                                        s.pc = pcu + 1;
+                                        s.err = Some(e);
+                                        return RAISED;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return h_call(st, code, ext, pc, len);
+                }
+            }
+        }
         let hit = match (&*base.add(start), &*base.add(start + 1)) {
             (Object::Builtin(b), Object::Unbound) => {
                 std::ptr::eq(Rc::as_ptr(b), site.f) && !b.binds_instance

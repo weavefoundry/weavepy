@@ -3896,6 +3896,13 @@ branch and pull request.
     code (numbers, strings, tuples of them) now compare natively first
     (`max(words, key=lambda w: len(w))` 1.42 to 1.21 times CPython,
     `key=lambda w: (len(w), w)` 1.51 to 1.28).
+  - A compiled call of `functools.partial(operator.add, 3)` settles its
+    site on `operator.add`, the call the core loop makes once it unwraps
+    the partial. The site's lane then saw the partial instance, missed,
+    and went through `h_call`'s whole chain of lanes before reaching the
+    builtin's fast half. The lane now unwraps the partial itself and runs
+    that fast half on the stored argument and the call's (1.26 to 0.98
+    times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
