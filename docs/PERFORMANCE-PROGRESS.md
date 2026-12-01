@@ -3799,6 +3799,13 @@ branch and pull request.
     built from their own registers): `return [a, b]` 1.05 to 0.87 times
     CPython, `sorted(words, key=lambda w: [len(w), w])` 1.66 to 1.44,
     `list(map(lambda w: (w, w, w, w), words))` 2.67 to 1.80.
+  - Two trims to those evaluations: a list or tuple's items are gathered
+    in a plain loop (collecting them through `Option` cost 35
+    instructions an item), and an f-string's `!r` piece skips the plain
+    conversion after it, which only passed the string on
+    (`list(map(repr, objs))` with an `!r` `__repr__` 1.06 to 0.96 times
+    CPython; compiled `repr(obj)` of one 0.89 to 0.84, against 0.83
+    before such a `__repr__` evaluated in place).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

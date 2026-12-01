@@ -941,9 +941,17 @@ impl Builder<'_> {
             }
             // An f-string's plain conversion (no `!r`, no spec).
             OpCode::FormatValue if arg == 0 => {
-                let src = self.pop()?;
-                let dst = self.push_new()?;
-                self.ops.push(Op::Text { dst, src });
+                // (A conversion's string, `!r` or `!s` just before, is
+                // its own text: nothing to do.)
+                let converted = matches!(
+                    (self.ops.last(), self.stack.last()),
+                    (Some(Op::Convert { dst, .. }), Some(top)) if dst == top
+                );
+                if !converted {
+                    let src = self.pop()?;
+                    let dst = self.push_new()?;
+                    self.ops.push(Op::Text { dst, src });
+                }
             }
             // An f-string's pieces (each a string: a constant or a
             // `FORMAT_VALUE`'s text), joined from their own registers.
@@ -2452,10 +2460,12 @@ fn new_seq(owned: &mut Owned, items: &[V], list: bool) -> Option<V> {
     {
         return None;
     }
-    let objs = items
-        .iter()
-        .map(|&v| to_object(v))
-        .collect::<Option<Vec<_>>>()?;
+    // (A plain loop: collecting through `Option` cost 35 instructions an
+    // item.)
+    let mut objs = Vec::with_capacity(items.len());
+    for &v in items {
+        objs.push(to_object(v)?);
+    }
     let obj = if list {
         let l = Object::new_list(objs);
         crate::gc_trace::track(&l);
