@@ -8065,6 +8065,12 @@ unsafe extern "C" fn h_store_attr(
         }
         // (A site that has only run frameless has no inline cache yet.)
         match local {
+            // A property's setter site: the setter store decides.
+            Object::Instance(inst)
+                if Interpreter::setter_site_hit(code, pc + 1, inst).is_some() =>
+            {
+                1
+            }
             // A `threading.local`'s entry, through its native hook (the
             // value cloned in, the slot's reference released).
             Object::Instance(_) if Interpreter::local_store_fast(code, local, name, &*slot) => {
@@ -12409,6 +12415,10 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
             _ => return 1,
         };
         let name = code.instructions[pc].arg;
+        // A property's setter site: the setter store decides.
+        if Interpreter::setter_site_hit(code, pc, inst).is_some() {
+            return 1;
+        }
         // A `threading.local`'s entry, through its native hook (the value
         // cloned in: both operands leave).
         if droppable(recv) && droppable(val) && Interpreter::local_store_fast(code, recv, name, val)

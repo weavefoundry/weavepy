@@ -11361,12 +11361,16 @@ impl Interpreter {
         let Object::Instance(inst) = receiver else {
             return false;
         };
+        if let Some(f) = Self::setter_site_hit(code, pc, inst) {
+            return self.leaf_setter_eval(&f, receiver, value);
+        }
         let Some(ins) = code.instructions.get(pc) else {
             return false;
         };
         if ins.op != OpCode::StoreAttr || !Self::default_setattr(inst.cls_raw()) {
             return false;
         }
+        let ver = inst.cls_raw().attr_version.get();
         let Some(LeafAttr::Property(prop)) = Self::leaf_resolve_instance_attr(code, inst, ins.arg)
         else {
             return false;
@@ -11376,7 +11380,29 @@ impl Interpreter {
         match unsafe { &*prop.fset.as_ptr() } {
             Object::Function(f) => {
                 let f = f.clone();
-                self.leaf_setter_eval(&f, receiver, value)
+                let ran = self.leaf_setter_eval(&f, receiver, value);
+                // The site remembers the setter under the class's version
+                // (see `setter_site_hit`), its property in `keys`.
+                if ran && inst.cls_raw().attr_version.get() == ver {
+                    if let Some(ext) = code_vm_ext(code) {
+                        leaf_site_set(
+                            ext,
+                            code,
+                            pc,
+                            Some(LeafSiteData {
+                                ver,
+                                func: Rc::downgrade(&f),
+                                // SAFETY: GIL-serialized raw read of the
+                                // function's code cell.
+                                code: Rc::as_ptr(unsafe { &*f.code.as_ptr() }),
+                                effect: true,
+                                keys: Rc::as_ptr(&prop) as usize,
+                                limit: 0,
+                            }),
+                        );
+                    }
+                }
+                ran
             }
             // A native setter's fast half (asyncio's `Task._log_destroy_pending`),
             // which runs no Python code, as the core loop's store runs it.
@@ -11388,6 +11414,38 @@ impl Interpreter {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// The Python setter of the property that the `STORE_ATTR` at `pc` of
+    /// `code` last stored through (see [`Self::leaf_setter_at`]), when
+    /// `inst`'s class is still at the version it was found under and the
+    /// property still holds that setter: the class's attribute version
+    /// covers its dictionary, its bases' and its `__setattr__`, so the
+    /// store needs neither the plain store's attempt nor the lookup.
+    #[inline]
+    pub(crate) fn setter_site_hit(
+        code: &CodeObject,
+        pc: usize,
+        inst: &PyInstance,
+    ) -> Option<Rc<PyFunction>> {
+        let ext = code_vm_ext(code)?;
+        if !ext.leaf_sites.is_allocated() {
+            return None;
+        }
+        let hit = leaf_site_hit(ext, pc, inst.cls_raw().attr_version.get())?;
+        // A setter site records its property (a method site, its class's
+        // shared names; never at a `STORE_ATTR`).
+        if hit.keys == 0 || code.instructions.get(pc)?.op != OpCode::StoreAttr {
+            return None;
+        }
+        // SAFETY: the class holds the property at the version the site
+        // recorded it under; GIL-serialized raw read of its setter cell (a
+        // re-initialized property holds another setter).
+        let prop = unsafe { &*(hit.keys as *const crate::object::PyProperty) };
+        match unsafe { &*prop.fset.as_ptr() } {
+            Object::Function(f) if Rc::as_ptr(f) == hit.fp => Some(f.clone()),
+            _ => None,
         }
     }
 

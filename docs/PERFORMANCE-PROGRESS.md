@@ -3868,6 +3868,16 @@ branch and pull request.
     now built at once, presized, the iterator moved to where its steps
     would leave it (`list(reversed(range(20)))` 1.73 to 0.97 times
     CPython).
+  - A store through a property's Python setter (`obj.v = x`) first tried
+    the plain store, which failed only after checking the class, and
+    then looked the property up again through the class's cache before
+    running the setter. The store's site now remembers the property and
+    its setter under the class's attribute version, so later stores at
+    that site skip the plain store and the lookup. A re-initialized
+    property, a new `__setattr__` or a receiver of another class takes
+    the full path again. A local receiver's store went from 1.39 to 0.92
+    times CPython, a global's from 1.43 to 0.90 and a slotted class's
+    from 1.49 to 0.92.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
