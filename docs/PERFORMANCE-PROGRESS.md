@@ -3953,6 +3953,13 @@ branch and pull request.
     line with no break gives the string itself, as CPython does
     (`ba.extend(b"x"); del ba[-1]` 1.99 to 0.96 times CPython,
     `s.splitlines()` of one line 1.25 to 0.82).
+  - A sort key that is a lambda returning one part of its argument
+    (`lambda kv: kv[1]`, `lambda r: r["age"]`, `lambda p: p.x`) ran as a
+    leaf call for every item. The sort now reads such a lambda's shape
+    once and takes each item's part directly, as it does for
+    `itemgetter` and `attrgetter`, unless a trace or profile hook is
+    active (`sorted(d.items(), key=lambda kv: kv[1])` 1.39 to 0.62
+    times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
