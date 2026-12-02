@@ -5847,7 +5847,8 @@ impl Interpreter {
             | LazyIterKind::FilterFalse { .. }
             | LazyIterKind::Enumerate { .. }
             | LazyIterKind::GroupBy { .. }
-            | LazyIterKind::Grouper { .. } => self.lazy_core_next_rest(l),
+            | LazyIterKind::Grouper { .. }
+            | LazyIterKind::Accumulate { func: Some(_), .. } => self.lazy_core_next_rest(l),
             _ => itertools_pure_next(l),
         }
     }
@@ -5975,6 +5976,26 @@ impl Interpreter {
                     return Some(Some(v));
                 }
             },
+            // `accumulate(xs, f)` over a plain cursor with a pure callback
+            // (`operator.add`, `max`, a leaf lambda): the running value
+            // through the callback, the item taken once it has succeeded.
+            // (A running value that isn't a plain scalar may die with the
+            // step, which the general one lets it do.)
+            LazyIterKind::Accumulate {
+                source: Object::Iter(c),
+                func: Some(f),
+                total,
+                initial: None,
+            } if pure_callback_maybe(f) && total.as_ref().is_none_or(plain_value) => {
+                let item = cursor_peek(c)?;
+                let next = match &*total {
+                    None => item,
+                    Some(t) => self.pure_callback(f, &[t.clone(), item], true)?,
+                };
+                cursor_advance(c)?;
+                *total = Some(next.clone());
+                Some(Some(next))
+            }
             // `enumerate(map(...))` and the like: the source's own pure step.
             LazyIterKind::Enumerate {
                 source: Object::LazyIter(src),

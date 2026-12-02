@@ -4013,6 +4013,12 @@ branch and pull request.
     did for loops over lists of objects (the walk above 1.71 to 0.65
     times CPython with slotted nodes, 1.49 to 0.63 with dict-backed
     ones).
+  - `itertools.accumulate(xs, func)` called its function through the
+    full call machinery for every item. Over a list or tuple, a callback
+    that runs no Python frame (`operator.add`, `max`, a small lambda)
+    now runs in place while the running value is a plain scalar, as
+    `map`'s callback does (`list(accumulate(xs, operator.add))` 3.18 to
+    1.57 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
