@@ -4003,6 +4003,16 @@ branch and pull request.
     NaNs included, still takes the full comparison (`heappush` and
     `heappop` of `(int, int)` entries 1.39 to 0.73 times CPython, a
     Dijkstra loop over a dict graph 1.14 to 0.67).
+  - Tier 2 keeps each object a loop reads off another in a table entry
+    until the activation leaves, so a loop that walks a linked structure
+    (`while n is not None: t += n.v; n = n.nxt`) added an entry a node
+    through the read's helper: 486 instructions a node against the frame
+    JIT's 185. Tier 2 now leaves a function whose loops do that
+    (`x = x.attr` of the object lane) to the frame JIT unless they do
+    enough typed arithmetic or make a typed Python call, as it already
+    did for loops over lists of objects (the walk above 1.71 to 0.65
+    times CPython with slotted nodes, 1.49 to 0.63 with dict-backed
+    ones).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

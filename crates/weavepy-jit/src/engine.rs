@@ -1143,7 +1143,62 @@ fn analyze_admitted(
     if steps_objects(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
     }
+    if chases_pointers(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("pointer-chasing loop"));
+    }
     Ok(tfunc)
+}
+
+/// Whether `tfunc`'s loops walk a linked structure (`n = n.next`, `node =
+/// node.left`) with too little typed work to repay the walk. Each new
+/// object such a read yields pins (a table entry the activation holds
+/// until it leaves, appended through the read's helper), about 270
+/// instructions a step where the frame JIT, which counts references
+/// instead, reads the field in line: `while n is not None: t += n.v; n =
+/// n.nxt` ran at 486 instructions a node in tier 2 against 185 in the
+/// frame JIT. The frame JIT runs such code instead, unless the loops do
+/// enough typed arithmetic or make a typed Python call (which tier 2
+/// makes natively, as for [`steps_objects`]: `richards`' scheduler walks
+/// its task list by `t = t.link` between such calls).
+fn chases_pointers(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    use crate::value::JitType;
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
+        return false;
+    }
+    let (mut chases, mut typed) = (false, 0usize);
+    for b in loop_blocks(tfunc) {
+        for (k, st) in b.stmts.iter().enumerate() {
+            match st.op {
+                // `x = x.attr` of the object lane: a load of the local, the
+                // read, and the store back.
+                TOp::AttrGet {
+                    out: JitType::Obj, ..
+                } => {
+                    let before = k.checked_sub(1).map(|j| b.stmts[j].op);
+                    let after = b.stmts.get(k + 1).map(|s| s.op);
+                    if let (Some(TOp::LoadLocal(x)), Some(TOp::StoreLocal(y))) = (before, after) {
+                        chases |= x == y;
+                    }
+                }
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err() =>
+                {
+                    typed += call_weight();
+                }
+                TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert => typed += 1,
+                _ => {}
+            }
+        }
+    }
+    chases && typed < PAIR_LOOP_TYPED_WORK
 }
 
 /// Whether `tfunc` runs a loop over a list of objects (instances, strings,
