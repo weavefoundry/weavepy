@@ -4106,6 +4106,24 @@ branch and pull request.
     of two and three classes in one loop 3.65 to 1.05 and 3.88 to 1.21,
     `r[2:8]` 4.28 to 1.68, `len(mappingproxy)` 4.15 to 1.21, and
     `len(memoryview)` 4.45 to 1.58.
+  - A `for` loop over an `array.array` called the iterator's `__next__`
+    through the general step for every item; the loop now builds the
+    iterator with no Python code and reads each item off the buffer in
+    its own small helper, and `tolist()` reads them in one pass.
+    `hasattr()` and `getattr()` with a default on a `SimpleNamespace`
+    answered a miss by building and discarding an `AttributeError`; they
+    now answer from its dictionary. A store to a namespace that isn't a
+    local (`cfg.x = v` on a global) left compiled code on every pass.
+    `+` and `*` on list and tuple subclasses that keep their base's
+    methods run as their payloads' operations, a set subclass built from
+    a set copies its table whole, and the default reduction of an
+    instance with `__slots__` (what `copy.copy()` and `pickle` ask for)
+    is built natively once `copyreg` has left the slot names on the
+    class. Against CPython: `for x in array` 7.96 to 2.05 times (floats
+    5.44 to 1.45), `array.tolist()` 4.63 to 1.67, `hasattr(ns, "z")`
+    7.56 to 1.04, `ns.b = i` on a global 2.52 to 0.95, `L(xs) + L(ys)`
+    3.83 to 2.48, `S(s)` 3.15 to 1.58, `x.__reduce_ex__(4)` of a slotted
+    instance 11.75 to 1.45, and `copy.copy()` of one 4.61 to 1.50.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

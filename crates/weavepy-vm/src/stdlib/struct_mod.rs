@@ -1584,6 +1584,238 @@ pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
     })
 }
 
+/// `a.tolist()` of an array of machine ints or floats: its items read
+/// off the buffer into a list. (A unicode array's characters, and an
+/// item past the machine range, are the Python method's.)
+fn array_tolist_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let items: Vec<Object> = with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        buf.chunks_exact(size)
+            .map(|raw| array_item_read(typecode, raw))
+            .collect()
+    })?;
+    Some(Ok(Object::new_list(items)))
+}
+
+/// The array iterator class `_array_methods` served last (its address),
+/// and the native `__next__` it was given (its address).
+static ARRAY_ITER_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The version token of the array iterator class when it was last found
+/// to keep its native `__next__`.
+static ARRAY_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The `array` class version last found to keep its own `__iter__`,
+    /// with the iterator class that method makes and the version at which
+    /// that class kept its own `__init__`.
+    static ARRAY_ITER_MEMO: RefCell<Option<(u64, Rc<crate::types::TypeObject>, u64)>> =
+        const { RefCell::new(None) };
+}
+
+/// The array iterator class, when `inst`'s class (the `array` class
+/// itself, at version `ver`) keeps the `__iter__` that makes one and the
+/// iterator class its own `__init__` and two slots.
+#[cold]
+#[inline(never)]
+fn array_iter_class_slow(
+    inst: &crate::types::PyInstance,
+    ver: u64,
+) -> Option<Rc<crate::types::TypeObject>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(Object::Function(f)) = inst.cls_raw().lookup("__iter__") else {
+        return None;
+    };
+    if f.code().qualname != "array.__iter__" {
+        return None;
+    }
+    let it_cls = match f
+        .globals
+        .borrow()
+        .get(&crate::object::StrKey("_array_iterator"))
+    {
+        Some(Object::Type(t)) => t.clone(),
+        _ => return None,
+    };
+    if Rc::as_ptr(&it_cls) as usize != ARRAY_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    match it_cls.lookup("__init__") {
+        Some(Object::Function(f)) if f.code().qualname == "_array_iterator.__init__" => {}
+        _ => return None,
+    }
+    let layout = it_cls.own_slot_layout()?;
+    if layout.len() != 2
+        || crate::shared_value::SharedSlice::word(layout) != ARRAY_ITER_LAYOUT.load(Relaxed)
+    {
+        return None;
+    }
+    let it_ver = it_cls.attr_version.get();
+    ARRAY_ITER_MEMO.with(|m| *m.borrow_mut() = Some((ver, it_cls.clone(), it_ver)));
+    Some(it_cls)
+}
+
+/// `iter(a)` of an instance of the `array` class itself, for a `for`
+/// loop's `GET_ITER` in compiled code: the iterator its `__iter__` makes
+/// (over `a` at index 0), built with no Python code running. `None` for
+/// anything else.
+pub(crate) fn array_iter_lane(v: &Object) -> Option<Object> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    let memo = ARRAY_ITER_MEMO.with(|m| match &*m.borrow() {
+        Some((v, it_cls, it_ver)) if *v == ver && it_cls.attr_version.get() == *it_ver => {
+            Some(it_cls.clone())
+        }
+        _ => None,
+    });
+    let it_cls = match memo {
+        Some(it_cls) => it_cls,
+        None => array_iter_class_slow(inst, ver)?,
+    };
+    let layout = it_cls.own_slot_layout()?.clone();
+    let slots = crate::types::SlotStorage::from_layout_array(layout, [v.clone(), Object::Int(0)]);
+    let obj = Object::Instance(Rc::new(crate::types::PyInstance::with_slots(it_cls, slots)));
+    crate::gc_trace::track(&obj);
+    Some(obj)
+}
+
+/// One step of a `for` loop over an instance iterator, where it is an
+/// array's.
+pub(crate) enum ArrayStep {
+    /// The next item, the iterator stepped past it.
+    Item(Object),
+    /// The end of the array: the iterator gave up its array (handed
+    /// over here for the loop to release), as its `__next__` does before
+    /// raising `StopIteration`, so it stays exhausted.
+    End(Object),
+    /// Not an array iterator, or a step for its full `__next__` (a
+    /// unicode array's, an item past the machine range, a guarded cell).
+    Other,
+}
+
+#[cold]
+#[inline(never)]
+fn array_steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = ARRAY_ITER_NEXT.load(Relaxed);
+    let ok = want != 0
+        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    if ok {
+        ARRAY_NEXT_VER.store(ver, Relaxed);
+    }
+    ok
+}
+
+/// A `for` loop's step over `it` in compiled code: an array iterator's
+/// next item or its end, read in place off the array's buffer, when its
+/// class keeps the native `__next__`. The array is read as it is now (an
+/// item appended during the loop is reached, as the method reaches it).
+/// Without `may_end`, the end is the full `__next__`'s.
+#[inline]
+pub(crate) fn array_for_step(it: &crate::types::PyInstance, may_end: bool) -> ArrayStep {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_ITER_CLASS.load(Relaxed) {
+        return ArrayStep::Other;
+    }
+    let ver = cls.attr_version.get();
+    if ver != ARRAY_NEXT_VER.load(Relaxed)
+        && (crate::gil::free_threading_enabled() || !array_steps_natively_slow(cls, ver))
+    {
+        return ArrayStep::Other;
+    }
+    array_step_in_place(it, may_end).unwrap_or(ArrayStep::Other)
+}
+
+/// The `index`th item of a numeric array's buffer, as
+/// [`array_item_read`] reads it, in one dispatch on the typecode:
+/// `Some(None)` past the end, `None` for a typecode or an item that
+/// read doesn't take.
+// (A C `long` is 64 bits wide on some targets and 32 on others.)
+#[allow(clippy::useless_conversion)]
+#[inline(always)]
+fn array_item_at(typecode: u8, buf: &[u8], index: usize) -> Option<Option<Object>> {
+    macro_rules! item {
+        ($t:ty) => {{
+            const SIZE: usize = std::mem::size_of::<$t>();
+            let Some(raw) = index
+                .checked_mul(SIZE)
+                .and_then(|off| buf.get(off..)?.first_chunk::<SIZE>())
+            else {
+                return Some(None);
+            };
+            <$t>::from_ne_bytes(*raw)
+        }};
+    }
+    Some(Some(match typecode {
+        b'b' => Object::Int(i64::from(item!(i8))),
+        b'B' => Object::Int(i64::from(item!(u8))),
+        b'h' => Object::Int(i64::from(item!(i16))),
+        b'H' => Object::Int(i64::from(item!(u16))),
+        b'i' => Object::Int(i64::from(item!(i32))),
+        b'I' => Object::Int(i64::from(item!(u32))),
+        b'l' => Object::Int(i64::from(item!(std::ffi::c_long))),
+        b'q' => Object::Int(item!(i64)),
+        // (One past the machine range is a big int: the method's.)
+        b'L' => Object::Int(i64::try_from(u64::from(item!(std::ffi::c_ulong))).ok()?),
+        b'Q' => Object::Int(i64::try_from(item!(u64)).ok()?),
+        b'f' => Object::Float(f64::from(item!(f32))),
+        b'd' => Object::Float(item!(f64)),
+        _ => return None,
+    }))
+}
+
+#[inline(always)]
+fn array_step_in_place(it: &crate::types::PyInstance, may_end: bool) -> Option<ArrayStep> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let layout = it.cls_raw().own_slot_layout()?;
+    // SAFETY: no guard is live on the cells (`peek`/`peek_mut` check), no
+    // Python runs before the last use, and the iterator, its array and
+    // the array's buffer are distinct objects.
+    let its = unsafe { it.slots.peek_mut() }?;
+    let [held, index] = its.values_for_layout_mut(layout)? else {
+        return None;
+    };
+    let (Object::Instance(array), Object::Int(i)) = (&*held, index) else {
+        return None;
+    };
+    let array_layout = array.cls_raw().own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(array_layout) != ARRAY_LAYOUT.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: as above.
+    let values = unsafe { array.slots.peek() }?.values_for_layout(array_layout)?;
+    let (Some(Object::Str(code)), Some(Object::ByteArray(buf))) = (values.first(), values.get(3))
+    else {
+        return None;
+    };
+    let [typecode] = code.as_bytes() else {
+        return None;
+    };
+    // SAFETY: as above.
+    let buf = unsafe { buf.peek() }?;
+    match array_item_at(*typecode, buf, usize::try_from(*i).ok()?)? {
+        Some(v) => {
+            *i += 1;
+            Some(ArrayStep::Item(v))
+        }
+        None if may_end => Some(ArrayStep::End(std::mem::replace(held, Object::None))),
+        None => None,
+    }
+}
+
 /// `a[i]` for a plain index in range, and `a[i:j]` (see
 /// [`array_slice_fast`]).
 fn array_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -1929,7 +2161,8 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             "_array_methods() expects the array class and its iterator's",
         ));
     };
-    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 7] = [
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 8] = [
+        (cls, "tolist", array_tolist_fast),
         (cls, "__getitem__", array_getitem_fast),
         (cls, "__add__", array_add_fast),
         (cls, "__copy__", array_copy_fast),
@@ -1940,6 +2173,10 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
     ];
     ARRAY_CLASS.store(
         Rc::as_ptr(cls) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ARRAY_ITER_CLASS.store(
+        Rc::as_ptr(iter_cls) as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
     // (Plain constructions build in place: see `array_pure_new`.)
@@ -1960,10 +2197,14 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             .get(&crate::object::StrKey(name))
             .cloned()
             .ok_or_else(|| type_error(format!("_array_methods(): no {name} to replace")))?;
+        let method = fast_method(owner, name, fast, orig, false);
+        if let ("__next__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_ITER_NEXT.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
         out.push(Object::new_tuple(vec![
             Object::Type(owner.clone()),
             Object::from_static(name),
-            fast_method(owner, name, fast, orig, false),
+            method,
         ]));
     }
     Ok(Object::new_list(out))

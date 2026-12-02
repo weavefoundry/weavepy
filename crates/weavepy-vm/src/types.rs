@@ -262,6 +262,16 @@ pub(crate) enum Verdict {
     /// `keys` and `__getitem__`: its instances read as their payloads do
     /// (see `Interpreter::plain_dict_payload`); `name` unused.
     DictPayloadPlain = 26,
+    /// The class, a `list` or `tuple` subclass, keeps its base's
+    /// `__add__`, `__mul__` and `__rmul__` and defines no `__radd__`: its
+    /// instances concatenate and repeat as their payloads do (see
+    /// `Interpreter::plain_seq_payload`); `name` unused.
+    SeqArithPlain = 27,
+    /// As `PlainNewobj`, for a class with `__slots__` on its MRO (and no
+    /// `__dict__` attribute of its own making): the default reduction's
+    /// state is its instance dictionary and its slots' values (see
+    /// `Interpreter::reduce_newobj_plain`); `name` unused.
+    SlottedNewobj = 28,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

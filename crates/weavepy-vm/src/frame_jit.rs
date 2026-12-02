@@ -2955,9 +2955,27 @@ unsafe extern "C" fn h_for_iter_inst(
     pc: u64,
 ) -> u32 {
     use crate::stdlib::collections_native::{deque_for_step, DequeStep};
+    use crate::stdlib::struct_mod::{array_for_step, ArrayStep};
     // SAFETY: as `h_for_iter_rest`'s; the step runs no code.
     unsafe {
         if let Object::Instance(inst) = &*it {
+            // An array's iterator: its next item read off the buffer.
+            match array_for_step(inst, droppable(&*it)) {
+                ArrayStep::Item(Object::Int(i)) => {
+                    (*st).out = i as u64;
+                    return 0;
+                }
+                ArrayStep::Item(v) => {
+                    out.write(v);
+                    return 1;
+                }
+                ArrayStep::End(array) => {
+                    drop(array);
+                    drop(it.read());
+                    return 2;
+                }
+                ArrayStep::Other => {}
+            }
             match deque_for_step(inst) {
                 DequeStep::Item(v) => {
                     out.write(v);
@@ -12693,6 +12711,28 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
                 let arg = code.instructions[pc].arg;
                 return u32::from(!Interpreter::core_class_store(code, arg, at.add(1)));
             }
+            // A `SimpleNamespace`'s attribute (`cfg.x = v` on a global or
+            // an attribute's value): its dictionary's entry, as
+            // [`h_store_attr`] stores a local's (both operands leave).
+            Object::SimpleNamespace(ns) => {
+                let arg = code.instructions[pc].arg;
+                let Some(key @ Object::Str(s)) = crate::code_name_obj(code, arg) else {
+                    return 1;
+                };
+                if s.starts_with("__") || !droppable(recv) {
+                    return 1;
+                }
+                let args = [Object::Dict(ns.clone()), key.clone(), crate::clone_hot(val)];
+                return match crate::builtins::dict_setitem_leaf(&args) {
+                    Some(Ok(_)) => {
+                        drop(args);
+                        crate::drop_hot_at(at.add(1));
+                        crate::drop_hot_at(at);
+                        0
+                    }
+                    _ => 1,
+                };
+            }
             _ => return 1,
         };
         let name = code.instructions[pc].arg;
@@ -20376,7 +20416,9 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
                 if droppable(v) {
-                    if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v) {
+                    if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
+                        .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
+                    {
                         crate::drop_hot(std::mem::replace(&mut *at, it));
                         return 0;
                     }

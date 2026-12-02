@@ -33345,6 +33345,9 @@ impl Interpreter {
             return Some(found);
         }
         let member = Self::leaf_contains_eq;
+        // (Asked by two arms below: answered once.)
+        let hash_native = std::cell::OnceCell::new();
+        let hash_native = || *hash_native.get_or_init(|| Self::leaf_hash_native(item));
         match container {
             Object::List(l) => {
                 // SAFETY: a read between two instructions (the member test
@@ -33378,7 +33381,7 @@ impl Interpreter {
             // as CPython compares; see `object::leaf_instance_probe`). Any
             // other comparison declines.
             Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
-                if matches!(item, Object::Instance(_)) && !Self::leaf_hash_native(item) =>
+                if matches!(item, Object::Instance(_)) && !hash_native() =>
             {
                 // SAFETY: the running thread's interpreter, under the GIL;
                 // the evaluations run no Python and take no frame.
@@ -33408,9 +33411,7 @@ impl Interpreter {
                 };
                 (!declined.get()).then_some(found)
             }
-            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
-                if Self::leaf_hash_native(item) =>
-            {
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) if hash_native() => {
                 // A `str`, `int`, or identity-hashed key settles natively
                 // (see `LeafProbe`).
                 if let Some(probe) = crate::object::LeafProbe::new(item) {
@@ -36911,6 +36912,22 @@ impl Interpreter {
                     ) =>
             {
                 return default.cloned();
+            }
+            // A namespace's attribute (`ns.x` by name), and with a default
+            // a public name it doesn't hold (`hasattr(ns, "x")`): missing,
+            // unless it is an alias, which reads through its origin (the
+            // type's own methods are all dunders).
+            Object::SimpleNamespace(d) => {
+                let dict = d.try_borrow().ok()?;
+                if let Some(v) = dict.get(&crate::object::StrKey(name)) {
+                    return Some(v.clone());
+                }
+                let default = default?;
+                if name.starts_with('_') || dict.contains_key(&crate::object::StrKey("__origin__"))
+                {
+                    return None;
+                }
+                return Some(default.clone());
             }
             // A built-in kind's method (`hasattr(stream, "write")`): its
             // lookup runs no code, and a found method means the attribute
@@ -53428,6 +53445,35 @@ impl Interpreter {
         .then_some(d)
     }
 
+    /// The list or tuple payload of `v` when it is an instance of a
+    /// `list` or `tuple` subclass that concatenates and repeats as its
+    /// payload does: the class keeps its base's `__add__`, `__mul__` and
+    /// `__rmul__` and defines no `__radd__` (remembered per class
+    /// version).
+    pub(crate) fn plain_seq_payload(v: &Object) -> Option<&Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let payload = inst.native.get()?;
+        let cls = inst.cls_raw();
+        let is_list = match payload {
+            Object::List(_) => true,
+            Object::Tuple(_) => false,
+            _ => return None,
+        };
+        if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        cls.memo_verdict(crate::types::Verdict::SeqArithPlain, "", || {
+            let bt = crate::builtin_types::builtin_types();
+            let base = if is_list { &bt.list_ } else { &bt.tuple_ };
+            ["__add__", "__mul__", "__rmul__"].iter().all(|name| {
+                matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
+            }) && cls.lookup("__radd__").is_none()
+        })
+        .then_some(payload)
+    }
+
     pub(crate) fn dict_merge_from(
         &mut self,
         dst: &Object,
@@ -58980,6 +59026,38 @@ impl Interpreter {
                 let a2 = ua.unwrap_or_else(|| a.clone());
                 let b2 = ub.unwrap_or_else(|| b.clone());
                 return self.dispatch_binary_op(&a2, &b2, op, globals);
+            }
+        }
+        // A `list` or `tuple` subclass's instance that keeps its base's
+        // arithmetic (`L(xs) + L(ys)`, `T(xs) * 2`): its payload's
+        // concatenation or repetition, a plain list or tuple as the
+        // base's method returns.
+        if matches!(op, BinOpKind::Add | BinOpKind::Mult)
+            && (matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)))
+        {
+            let part = |o: &Object| match o {
+                Object::List(_) | Object::Tuple(_) | Object::Int(_) => Some(o.clone()),
+                _ => Self::plain_seq_payload(o).cloned(),
+            };
+            if let (Some(x), Some(y)) = (part(a), part(b)) {
+                let fits = matches!(
+                    (&x, &y, op),
+                    (Object::List(_), Object::List(_), BinOpKind::Add)
+                        | (Object::Tuple(_), Object::Tuple(_), BinOpKind::Add)
+                        | (
+                            Object::List(_) | Object::Tuple(_),
+                            Object::Int(_),
+                            BinOpKind::Mult
+                        )
+                        | (
+                            Object::Int(_),
+                            Object::List(_) | Object::Tuple(_),
+                            BinOpKind::Mult
+                        )
+                );
+                if fits {
+                    return binary_op(&x, &y, op);
+                }
             }
         }
         let (dunder, rdunder) = binop_dunders(op);
@@ -75307,18 +75385,24 @@ impl Interpreter {
             return None;
         }
         let cls = inst.cls();
-        // (A pure function of the class's attributes: memoized.)
-        let plain = cls.memo_verdict(crate::types::Verdict::PlainNewobj, "", || {
+        let has_slots = |cls: &TypeObject| {
             let slots_key = crate::object::StrKey("__slots__");
-            if cls
-                .mro
+            cls.mro
                 .borrow()
                 .iter()
                 .any(|c| c.dict.borrow().get(&slots_key).is_some())
-            {
+        };
+        // (A pure function of the class's attributes: memoized.)
+        let default_shape = |cls: &TypeObject, slotted: bool| {
+            if has_slots(cls) != slotted {
                 return false;
             }
             if cls.lookup("__getnewargs_ex__").is_some() || cls.lookup("__getnewargs__").is_some() {
+                return false;
+            }
+            // (The slotted state reads `obj.__dict__`: the instance's
+            // own dictionary unless the class says otherwise.)
+            if slotted && cls.lookup("__dict__").is_some() {
                 return false;
             }
             let Some(default_getstate) = builtin_types()
@@ -75337,9 +75421,67 @@ impl Interpreter {
                 (Some(Object::Builtin(a)), Object::Builtin(b)) => Rc::ptr_eq(&a, b),
                 _ => false,
             }
+        };
+        let plain = cls.memo_verdict(crate::types::Verdict::PlainNewobj, "", || {
+            default_shape(&cls, false)
         });
         if !plain {
-            return None;
+            // A class with `__slots__`: `copyreg._default_getstate`'s
+            // pair of the instance dictionary (or `None`) and the slots
+            // that hold values, by the names `copyreg._slotnames` left on
+            // the class (the Python helper computes them the first time).
+            if !cls.memo_verdict(crate::types::Verdict::SlottedNewobj, "", || {
+                default_shape(&cls, true)
+            }) {
+                return None;
+            }
+            let names = match cls
+                .dict
+                .borrow()
+                .get(&crate::object::StrKey("__slotnames__"))
+            {
+                Some(Object::List(names)) => names.try_borrow().ok()?.clone(),
+                _ => return None,
+            };
+            if !names.iter().all(|n| matches!(n, Object::Str(_))) {
+                return None;
+            }
+            let newobj = self.module_attr("copyreg", "__newobj__")?;
+            let mut slot_state = DictData::default();
+            for name in &names {
+                let Object::Str(s) = name else {
+                    return None;
+                };
+                match self.load_attr(recv, s) {
+                    Ok(v) => {
+                        slot_state.insert(DictKey(name.clone()), v);
+                    }
+                    // (A slot holding nothing is left out.)
+                    Err(e) if self.is_attribute_error(&e) => {}
+                    Err(_) => return None,
+                }
+            }
+            let dict_state = match inst.dict.get() {
+                Some(dict) if !dict.try_borrow().ok()?.is_empty() => {
+                    Object::Dict(inst.dict_shared())
+                }
+                _ => Object::None,
+            };
+            let state = if slot_state.is_empty() {
+                dict_state
+            } else {
+                Object::new_tuple(vec![
+                    dict_state,
+                    Object::Dict(Rc::new(RefCell::new(slot_state))),
+                ])
+            };
+            return Some(Object::new_tuple(vec![
+                newobj,
+                Object::new_tuple(vec![Object::Type(cls)]),
+                state,
+                Object::None,
+                Object::None,
+            ]));
         }
         let newobj = self.module_attr("copyreg", "__newobj__")?;
         let dict = inst.dict_shared();

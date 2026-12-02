@@ -6389,6 +6389,33 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 args.len() - 1
             )));
         }
+        // Another set (`S(s)`, `S(other_s)`; a subclass's instance too,
+        // whatever its `__iter__`, as CPython's `set_update_internal`
+        // reads any set's table): the table copied whole, its elements
+        // hashed and told apart when they were stored.
+        let whole = match args.get(1) {
+            Some(Object::Set(s)) => Some(s),
+            Some(Object::Instance(inst)) => match inst.native.get() {
+                Some(Object::Set(s)) => {
+                    let cls = inst.cls_raw();
+                    (cls.native_kind.get() == 0 && cls.c_ext_ptr.get() == 0).then_some(s)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(from) = whole.filter(|from| !Rc::ptr_eq(from, target)) {
+            let copy = from.try_borrow().ok().map(|from| from.clone());
+            if let Some(copy) = copy {
+                if let Ok(mut t) = target.try_borrow_mut() {
+                    let old = std::mem::replace(&mut *t, copy);
+                    drop(t);
+                    // (The old elements go with no borrow held.)
+                    drop(old);
+                    return Ok(Object::None);
+                }
+            }
+        }
         let items = match args.get(1) {
             Some(src) => {
                 let interp = reenter()?;
