@@ -23,6 +23,16 @@ def two_points(n):
         yield -i
 
 
+def six_points(n):
+    for i in range(n):
+        yield i
+        yield i + 10
+        yield i + 20
+        yield i + 30
+        yield i + 40
+        yield i + 50
+
+
 def echo():
     got = None
     while True:
@@ -75,6 +85,20 @@ class GeneratorLeanResumes(unittest.TestCase):
             for v in two_points(4):
                 got.append(v)
         self.assertEqual(got, [0, 0, 1, -1, 2, -2, 3, -3])
+
+    def test_more_resume_points_than_the_table_keeps(self):
+        for _ in range(N):
+            got = []
+            for v in six_points(3):
+                got.append(v)
+        self.assertEqual(got, [i + k for i in range(3) for k in (0, 10, 20, 30, 40, 50)])
+        a, b = six_points(2), six_points(2)
+        mixed = []
+        for _ in range(6):
+            mixed.append((next(a), next(b), next(b)))
+        self.assertEqual(mixed[0], (0, 0, 10))
+        self.assertEqual(mixed[-1], (50, 41, 51))
+        self.assertEqual(next(b, "end"), "end")
 
     def test_next_calls(self):
         for _ in range(N):

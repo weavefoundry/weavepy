@@ -180,6 +180,48 @@ fn verdicts(code: &CodeObject, ext: &crate::CodeConstObjects) -> u8 {
     }
 }
 
+/// Whether a generator suspended at `pc` of the code `ext` describes has
+/// resumed there by its native code and come to a `yield` or `return`
+/// (see `Interpreter::gen_native_next`): what that resume checked of the
+/// code and the pc alone holds for every later one. The table keeps four
+/// such pcs (a body with more resume points takes the long path at the
+/// others), and none past 16 bits.
+#[cfg(feature = "jit")]
+#[inline(always)]
+fn lean_pc(ext: &crate::CodeConstObjects, pc: usize) -> bool {
+    let m = ext.gen_lean.load(std::sync::atomic::Ordering::Relaxed);
+    let p = pc as u64;
+    m != 0
+        && p.wrapping_sub(1) < 0xffff
+        && (m & 0xffff == p || (m >> 16) & 0xffff == p || (m >> 32) & 0xffff == p || m >> 48 == p)
+}
+
+/// Note a clean resume at `pc` (see [`lean_pc`]), or (`on` false) take
+/// the note back.
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+fn note_lean_pc(ext: &crate::CodeConstObjects, pc: usize, on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = pc as u64;
+    if p.wrapping_sub(1) >= 0xffff {
+        return;
+    }
+    let mut m = ext.gen_lean.load(Relaxed);
+    let slot = |m: u64, i: u32| (m >> (16 * i)) & 0xffff;
+    let held = (0..4).find(|&i| slot(m, i) == p);
+    match (on, held) {
+        (true, Some(_)) | (false, None) => return,
+        (false, Some(i)) => m &= !(0xffff << (16 * i)),
+        (true, None) => {
+            // (A free slot, else the one the pc's low bits pick.)
+            let i = (0..4).find(|&i| slot(m, i) == 0).unwrap_or(pc as u32 & 3);
+            m = (m & !(0xffff << (16 * i))) | (p << (16 * i));
+        }
+    }
+    ext.gen_lean.store(m, Relaxed);
+}
+
 /// Whether a fast step may run `g`'s body at all (see [`code_ok`]).
 #[inline(always)]
 pub(crate) fn steps_body(g: &PyGenerator) -> bool {
@@ -1447,7 +1489,8 @@ impl Interpreter {
                     // is `gen_lean_resume`'s.
                     if !first && !resend {
                         if let Some(s) = code.stacksize {
-                            native.note_lean(start as usize, Some(s as usize));
+                            native.note_lean_cap(s as usize);
+                            note_lean_pc(ext, start as usize, true);
                         }
                     }
                     if done {
@@ -1471,7 +1514,7 @@ impl Interpreter {
 
     /// [`Self::gen_native_next`] for a generator suspended where its body's
     /// native code has resumed before and come to a `yield` or `return`
-    /// (`Native::lean_at`). That resume settled everything about the code
+    /// ([`lean_pc`]). That resume settled everything about the code
     /// and the pc (no `yield from` rests there, the native code enters
     /// there, the body's verdict), so this one asks only what can change
     /// between two resumes: the frame's own extra state, the room on its
@@ -1502,13 +1545,17 @@ impl Interpreter {
         // `gen_fast_step`).
         let code: &CodeObject = unsafe { &*Rc::as_ptr(&frame.code) };
         let ext = crate::code_vm_ext_existing(code)?;
+        let pc = frame.pc as usize;
+        // (First what turns most others away: a generator resting in a
+        // `yield from`, or one whose body has yet to resume clean.)
+        if !lean_pc(ext, pc) {
+            return None;
+        }
         // SAFETY: as in `gen_fast_step`.
         let locals = unsafe { frame.locals.peek_mut() }?;
         let native = ext.frame_jit.get(locals.len())?;
-        let pc = frame.pc as usize;
         let (depth, cap) = (frame.stack.len(), frame.stack.capacity());
-        if !native.lean_at(pc)
-            || frame.sent_consumed
+        if frame.sent_consumed
             || frame.py_frame.is_some()
             || frame.has_saved_exc_info()
             || frame.parked_native.is_some()
@@ -1549,7 +1596,7 @@ impl Interpreter {
             // Stopped partway: the long path's again, until a resume here
             // runs clean.
             Err(at) => {
-                native.note_lean(pc, None);
+                note_lean_pc(ext, pc, false);
                 ext.gen_stalls.store(1, Ordering::Relaxed);
                 self.gen_resume_rest(g, boxed, ext, pc as u32, false, at, snap_gen, 0, None, dead)
             }

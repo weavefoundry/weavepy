@@ -91354,6 +91354,10 @@ struct CodeConstObjects {
     /// past `gen_fast::STALL_LIMIT` the steps are skipped, for the resume
     /// a running activation's loop makes (see `gen_native_next`).
     pub(crate) gen_stalls: std::sync::atomic::AtomicU32,
+    /// The pcs (up to four, 16 bits each, `0` none) a suspended generator
+    /// of this body resumes at by the short path (see
+    /// `gen_fast::lean_pc`).
+    pub(crate) gen_lean: std::sync::atomic::AtomicU64,
     /// Whether the code's `**kwargs` dict can outlive its call (see
     /// [`varkw_stays_local`]): 0 not yet scanned, 1 it can't, 2 it can.
     varkw_local: std::sync::atomic::AtomicU8,
@@ -96156,6 +96160,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 fast_pairs: std::sync::OnceLock::new(),
                 gen_fast: std::sync::atomic::AtomicU8::new(0),
                 gen_stalls: std::sync::atomic::AtomicU32::new(0),
+                gen_lean: std::sync::atomic::AtomicU64::new(0),
                 varkw_local: std::sync::atomic::AtomicU8::new(0),
                 gen_start: std::sync::atomic::AtomicU32::new(0),
                 field_slots: SiteSlots::new(),

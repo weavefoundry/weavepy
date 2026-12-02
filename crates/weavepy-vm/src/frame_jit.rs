@@ -392,9 +392,8 @@ pub(crate) struct Native {
     /// How many entries at each pc handed its first instruction straight
     /// back (an iterator or operand its helpers never take).
     fails: Box<[AtomicU8]>,
-    /// The pcs a suspended generator resumes at by the short path (see
-    /// [`Self::lean_at`]), and the stack capacity that path asks for.
-    lean: Box<[AtomicBool]>,
+    /// The stack capacity a suspended generator's short resume asks for
+    /// (see [`Self::lean_cap`]).
     lean_cap: std::sync::atomic::AtomicUsize,
     /// The code's name, opcodes, stack depths and the stack capacity it
     /// needs (for `WEAVEPY_FRAME_JIT_STATS`).
@@ -530,36 +529,20 @@ impl Native {
             .is_some_and(|e| e.load(Ordering::Relaxed))
     }
 
-    /// Whether a generator suspended at `pc` has resumed there by this code
-    /// and come to a `yield` or `return` (see
-    /// `Interpreter::gen_native_next`): what that resume checked of the
-    /// code and the pc alone holds for every later one.
-    #[inline(always)]
-    pub(crate) fn lean_at(&self, pc: usize) -> bool {
-        self.lean.get(pc).is_some_and(|e| e.load(Ordering::Relaxed))
-    }
-
-    /// The stack capacity a resume [`Self::lean_at`] admits needs.
+    /// The stack capacity a suspended generator's short resume needs (see
+    /// `Interpreter::gen_lean_resume`): none has (`usize::MAX`) until
+    /// [`Self::note_lean_cap`] says how deep the code's stack runs.
     #[inline(always)]
     pub(crate) fn lean_cap(&self) -> usize {
         self.lean_cap.load(Ordering::Relaxed)
     }
 
-    /// Note a clean resume at `pc` (see [`Self::lean_at`]) of code whose
-    /// stack is `stacksize` deep, or (`None`) take the note back.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn note_lean(&self, pc: usize, stacksize: Option<usize>) {
-        let Some(e) = self.lean.get(pc) else {
-            return;
-        };
-        match stacksize {
-            Some(s) => {
-                self.lean_cap.store(s.max(self.need), Ordering::Relaxed);
-                e.store(true, Ordering::Relaxed);
-            }
-            None => e.store(false, Ordering::Relaxed),
-        }
+    /// Note that the code's stack is `stacksize` deep (see
+    /// [`Self::lean_cap`]).
+    #[inline(always)]
+    pub(crate) fn note_lean_cap(&self, stacksize: usize) {
+        self.lean_cap
+            .store(stacksize.max(self.need), Ordering::Relaxed);
     }
 
     /// An entry at `pc` got nowhere: after a few, the core loop stops
@@ -3001,6 +2984,7 @@ unsafe extern "C" fn h_for_iter_inst(
     pc: u64,
 ) -> u32 {
     use crate::stdlib::collections_native::{deque_for_step, DequeStep};
+    use crate::stdlib::elementtree_native::ForStep;
     use crate::stdlib::struct_mod::{array_for_step, ArrayStep};
     // SAFETY: as `h_for_iter_rest`'s; the step runs no code.
     unsafe {
@@ -3028,6 +3012,19 @@ unsafe extern "C" fn h_for_iter_inst(
                     return 1;
                 }
                 DequeStep::End if droppable(&*it) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
+            }
+            // An `xml.etree` element's iterator (`for e in elem`,
+            // `elem.iter()`, `elem.itertext()`), likewise.
+            match crate::stdlib::elementtree_native::for_step(inst) {
+                ForStep::Item(v) => {
+                    out.write(v);
+                    return 1;
+                }
+                ForStep::End if droppable(&*it) => {
                     drop(it.read());
                     return 2;
                 }
@@ -20653,11 +20650,14 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
                 // An array, or a view of an `OrderedDict`
-                // (`for k, v in od.items()`), likewise.
+                // (`for k, v in od.items()`), likewise; and an `xml.etree`
+                // element (`for child in elem`), which has no `__iter__`:
+                // the iterator that reads its children as `elem[i]` does.
                 if droppable(v) {
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
                         .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
                         .or_else(|| crate::stdlib::collections_odict::iter_lane(v))
+                        .or_else(|| crate::stdlib::elementtree_native::sequence_iter(v))
                     {
                         crate::drop_hot(std::mem::replace(&mut *at, it));
                         return 0;
@@ -21543,11 +21543,6 @@ impl Parts {
             chunk_at: self.chunk_at.into(),
             nlocals: self.nlocals,
             fails: self.entries.iter().map(|_| AtomicU8::new(0)).collect(),
-            lean: self
-                .entries
-                .iter()
-                .map(|_| AtomicBool::new(false))
-                .collect(),
             lean_cap: std::sync::atomic::AtomicUsize::new(usize::MAX),
             entries: self.entries.into_iter().map(AtomicBool::new).collect(),
             name: self.name,

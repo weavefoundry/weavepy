@@ -4222,6 +4222,30 @@ branch and pull request.
     `for x in tup: pass` with tier 2 off 1.52 to 1.05. A recursive
     `yield from` walk pays the new check without using it (3.02 to
     3.08); generator loops remain about twice CPython's cost.
+  - `xml.etree.ElementTree`'s natives (WeavePy has no `_elementtree`
+    accelerator; the Python `Element` has native bodies) were reached the
+    slow way from compiled code. `for child in elem` left it at
+    `GET_ITER` on every loop and again at the loop's end, where the
+    native iterator's last step raised a `StopIteration` for the
+    interpreter to catch; `elem.find(path)`, `findall` and `findtext`
+    rebuilt the path's steps from `ElementPath`'s cache on every call
+    (four dictionary lookups by name, a tuple built to hash, each select
+    closure decoded again); and the iterator read `_children` and `tag`
+    by name through the instance dictionary. `GET_ITER` and `FOR_ITER`
+    now have lanes for an element and its iterators (`iter()` and
+    `itertext()` too), which end without an exception; each module keeps
+    the steps of the last four paths, valid while nothing has stored
+    into `ElementTree`'s namespace, `ElementPath`'s, or its cache; and
+    fields are read by position where the instance's values lie over the
+    class's shared names. Against CPython's C accelerator:
+    `for child in elem` 4.57 to 2.19 times, `elem.find("name")` 4.5 to
+    2.2, `findtext` 4.9 to 2.1, `findall("item")` 1.75 to 1.09,
+    `for e in root.iter("item")` 3.17 to 2.56, a full `iter()` walk 7.40
+    to 5.90, and a loop that reads an attribute and a child's text of
+    each item 3.25 to 2.20. The generator resume's new check moved to
+    the code object (four resume pcs in one word), so a generator
+    resting in a `yield from` is turned away before its locals are
+    looked at: the recursive walk is back at 3.03.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
