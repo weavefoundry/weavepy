@@ -34796,6 +34796,12 @@ impl Interpreter {
         if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
             return None;
         }
+        // A natively served date or time value keeping its `__hash__`.
+        if inst.cls_raw().native_kind.get() != 0 {
+            if let Some(h) = crate::stdlib::datetime_native::leaf_hash(v) {
+                return Some(h);
+            }
+        }
         // An enum member keeping `Enum.__hash__`: its name's hash.
         if let Some(h) = Self::enum_hash(inst) {
             return Some(h);
@@ -37407,9 +37413,27 @@ impl Interpreter {
             || cls.native_kind.get() != 0
             // (An escaping bound method starts tracking: the full path's.)
             || matches!(value, Object::BoundMethod(_))
-            || !Self::plain_store_verdict(cls, name)
         {
             return None;
+        }
+        if !Self::plain_store_verdict(cls, name) {
+            // A `__slots__` member the class stores by the default
+            // `__setattr__` (`copy`'s `setattr(y, key, value)` over a
+            // slotted instance's state): written in place, under the
+            // rule below for the value it replaces.
+            let i = Self::slot_store_position(inst, name)?;
+            // SAFETY: a store between two instructions (see `peek_mut`).
+            let slot = unsafe { inst.laid_out_slot_mut(i, value.is_gc_atomic()) }?;
+            let shared = slot.strong_word().is_none_or(|w| {
+                // SAFETY: a counted variant's word, live while the slot
+                // holds it.
+                unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+            });
+            if !Self::core_droppable(slot) || !shared {
+                return None;
+            }
+            drop(std::mem::replace(slot, value.clone()));
+            return Some(Ok(Object::None));
         }
         if let Some(i) = inst.attr_position_str(name) {
             // SAFETY: the view ends before the store below.

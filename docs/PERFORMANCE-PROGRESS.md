@@ -4124,6 +4124,22 @@ branch and pull request.
     7.56 to 1.04, `ns.b = i` on a global 2.52 to 0.95, `L(xs) + L(ys)`
     3.83 to 2.48, `S(s)` 3.15 to 1.58, `x.__reduce_ex__(4)` of a slotted
     instance 11.75 to 1.45, and `copy.copy()` of one 4.61 to 1.50.
+  - `datetime.time` had no native lanes: building one ran the Python
+    `__new__` and its checks (16,000 instructions), and hashing,
+    comparing or formatting one ran Python methods. An exact `time` is
+    now built, read, hashed, compared and formatted natively, as `date`
+    and `datetime` are, and so are `datetime.time()`, `timetz()`,
+    `combine()`, `date.fromordinal()` and `str()` of a date or datetime.
+    `hash()` of a date, time, datetime or timedelta, and a dict or set
+    probe by one, reach the native hash without a call, and a field of a
+    value that isn't a local (`CONFIG_DATE.year`) is read ahead of the
+    site's other lanes. `setattr(obj, name, value)` stores into a
+    `__slots__` member in place. Against CPython: `time(1, 2, 3)` 9.39
+    to 1.07 times, `dt.time()` 33.95 to 2.67, `hash(t); t == t` 10.53 to
+    3.16, `t.isoformat()` 2.48 to 0.44, `datetime.combine(d, t)` 2.94 to
+    1.17, `date.fromordinal(n)` 5.33 to 0.86, `str(dt)` 4.00 to 0.51,
+    `hash(dt)` 3.91 to 1.35, `GLOBAL_DATE.year` 1.70 to 0.67, and
+    `copy.copy()` of a slotted instance 1.50 to 1.34.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

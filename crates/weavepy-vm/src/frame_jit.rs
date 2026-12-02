@@ -12210,6 +12210,16 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A natively served value's public field (`d.year` of a
+                // global or of an attribute's value), as `attr_local_slow`
+                // reads it ahead of the site's memos.
+                if inst.cls_raw().native_kind.get() != 0 {
+                    if let Some(v) = native_field_read(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return 0;
+                        }
+                    }
+                }
                 // A named tuple's field, as `attr_local_slow` takes it first.
                 if let Some(v) = tuple_stamp_hit(site, inst) {
                     if receiver_leaves(at, v) {

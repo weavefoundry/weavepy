@@ -74,6 +74,22 @@ const DT_US: usize = 6;
 const DT_TZINFO: usize = 7;
 const DT_FOLD: usize = 9;
 const TZ_OFFSET: usize = 0;
+// A `time`'s slots, in the order its `__slots__` names them.
+const T_HOUR: usize = 0;
+const T_MINUTE: usize = 1;
+const T_SECOND: usize = 2;
+const T_US: usize = 3;
+const T_TZINFO: usize = 4;
+const T_FOLD: usize = 6;
+const TIME_SLOTS: [&str; 7] = [
+    "_hour",
+    "_minute",
+    "_second",
+    "_microsecond",
+    "_tzinfo",
+    "_hashcode",
+    "_fold",
+];
 
 // ---------------------------------------------------------------------
 // Packed storage.
@@ -609,6 +625,7 @@ impl Names {
 struct State {
     timedelta: Weak<TypeObject>,
     date: Weak<TypeObject>,
+    time: Weak<TypeObject>,
     datetime: Weak<TypeObject>,
     timezone: Weak<TypeObject>,
     utc: Weak<PyInstance>,
@@ -619,6 +636,9 @@ struct State {
     td_layout: SharedSlice<DictKey>,
     date_layout: SharedSlice<DictKey>,
     dt_layout: SharedSlice<DictKey>,
+    /// The `time` class's own slot layout, when it is the seven slots
+    /// [`new_time`] fills (a `time` is built over it unpacked).
+    time_layout: Option<SharedSlice<DictKey>>,
     /// `(kind, name)` → the replaced Python implementation.
     orig: HashMap<(u8, &'static str), Object>,
     /// The `attr_version` at which each exact class was last verified to
@@ -690,6 +710,32 @@ const SHORTCUT_NAMES: &[(u8, &str)] = &[
     (KIND_DATETIME, "now"),
     (KIND_DATE, "today"),
     (KIND_DATE, "fromisoformat"),
+    (KIND_DATE, "fromordinal"),
+    (KIND_DATETIME, "combine"),
+    (KIND_TIMEDELTA, "__hash__"),
+    (KIND_DATE, "__hash__"),
+    (KIND_DATETIME, "__hash__"),
+    (KIND_TIME, "__hash__"),
+    (KIND_TIME, "__eq__"),
+    (KIND_TIME, "__ne__"),
+    (KIND_TIME, "__lt__"),
+    (KIND_TIME, "__le__"),
+    (KIND_TIME, "__gt__"),
+    (KIND_TIME, "__ge__"),
+    (KIND_TIME, "__new__"),
+    (KIND_TIME, "__init__"),
+    (KIND_TIME, "hour"),
+    (KIND_TIME, "minute"),
+    (KIND_TIME, "second"),
+    (KIND_TIME, "microsecond"),
+    (KIND_TIME, "tzinfo"),
+    (KIND_TIME, "fold"),
+    (KIND_TIME, "_hour"),
+    (KIND_TIME, "_minute"),
+    (KIND_TIME, "_second"),
+    (KIND_TIME, "_microsecond"),
+    (KIND_TIME, "_tzinfo"),
+    (KIND_TIME, "_fold"),
     // The slots behind the fields, which `leaf_field` reads by name too.
     (KIND_TIMEDELTA, "_days"),
     (KIND_TIMEDELTA, "_seconds"),
@@ -970,6 +1016,69 @@ fn tz_of(tz: &Object, st: &State) -> Option<Tz> {
     }
 }
 
+/// A `time`'s fields (its storage is never packed).
+struct Tm {
+    hh: i64,
+    mm: i64,
+    ss: i64,
+    us: i64,
+    tz: Object,
+    fold: i64,
+}
+
+impl Tm {
+    fn valid(&self) -> bool {
+        (0..24).contains(&self.hh)
+            && (0..60).contains(&self.mm)
+            && (0..60).contains(&self.ss)
+            && (0..1_000_000).contains(&self.us)
+            && (0..=1).contains(&self.fold)
+    }
+}
+
+fn time_fields(i: &PyInstance, st: &State) -> Option<Tm> {
+    let n = &st.names;
+    with_slots(i, |s| {
+        if s.as_packed().is_some() {
+            return None;
+        }
+        let int = |ix: usize, name: &SharedStr| match s.get_hinted(ix, name)? {
+            Object::Int(v) => Some(*v),
+            _ => None,
+        };
+        Some(Tm {
+            hh: int(T_HOUR, &n.hour)?,
+            mm: int(T_MINUTE, &n.minute)?,
+            ss: int(T_SECOND, &n.second)?,
+            us: int(T_US, &n.microsecond)?,
+            tz: s.get_hinted(T_TZINFO, &n.tzinfo)?.clone(),
+            fold: int(T_FOLD, &n.fold)?,
+        })
+    })
+}
+
+/// An exact `time` with validated fields, laid out as its `__new__`
+/// fills it (the hash not yet computed).
+fn new_time(st: &State, f: Tm) -> Option<Object> {
+    if !f.valid() {
+        return None;
+    }
+    let cls = st.time.upgrade()?;
+    Some(instance_fixed(
+        cls,
+        st.time_layout.as_ref()?,
+        vec![
+            Object::Int(f.hh),
+            Object::Int(f.mm),
+            Object::Int(f.ss),
+            Object::Int(f.us),
+            f.tz,
+            Object::Int(-1),
+            Object::Int(f.fold),
+        ],
+    ))
+}
+
 // ---------------------------------------------------------------------
 // Calendar arithmetic (proleptic Gregorian, ordinal 1 = 0001-01-01).
 
@@ -1047,7 +1156,7 @@ fn instance_fixed(
     Object::Instance(Rc::new(i))
 }
 
-/// `timedelta(...)`, `date(...)` and `datetime(...)` of the exact classes
+/// `timedelta(...)`, `date(...)`, `time(...)` and `datetime(...)` of the exact classes
 /// with plain `int` fields (by position or keyword) and, for `datetime`, a
 /// naive or fixed-offset zone: the instance the replaced `__new__` builds,
 /// built natively. `None` for every other shape, which the Python
@@ -1096,6 +1205,7 @@ const TD_PARAMS: [&str; 7] = [
     "weeks",
 ];
 const DATE_PARAMS: [&str; 3] = ["year", "month", "day"];
+const TIME_PARAMS: [&str; 6] = ["hour", "minute", "second", "microsecond", "tzinfo", "fold"];
 const DT_PARAMS: [&str; 9] = [
     "year",
     "month",
@@ -1120,16 +1230,17 @@ fn construct_with<'a>(
         KIND_TIMEDELTA => (st.timedelta.as_ptr(), &TD_PARAMS),
         KIND_DATE => (st.date.as_ptr(), &DATE_PARAMS),
         // `fold` is keyword-only.
+        KIND_TIME => (st.time.as_ptr(), &TIME_PARAMS),
         KIND_DATETIME => (st.datetime.as_ptr(), &DT_PARAMS),
         _ => return None,
     };
     if !std::ptr::eq(cls, exact) || !verified(st, cls, kind) {
         return None;
     }
-    let npos = if kind == KIND_DATETIME {
-        8
-    } else {
-        params.len()
+    let npos = match kind {
+        KIND_DATETIME => 8,
+        KIND_TIME => 5,
+        _ => params.len(),
     };
     if args.len() > npos {
         return None;
@@ -1175,6 +1286,18 @@ fn construct_with<'a>(
                 .then(|| new_date(st, y, m, d))
                 .flatten()
                 .map(Ok)
+        }
+        KIND_TIME => {
+            let f = Tm {
+                hh: int(0, Some(0))?,
+                mm: int(1, Some(0))?,
+                ss: int(2, Some(0))?,
+                us: int(3, Some(0))?,
+                tz: slots[4].cloned().unwrap_or(Object::None),
+                fold: int(5, Some(0))?,
+            };
+            tz_of(&f.tz, st)?;
+            new_time(st, f).map(Ok)
         }
         _ => {
             let f = Dt {
@@ -1663,6 +1786,169 @@ cmp_fast!(td_le, td_cmp, |o| o.is_le());
 cmp_fast!(td_gt, td_cmp, |o| o.is_gt());
 cmp_fast!(td_ge, td_cmp, |o| o.is_ge());
 
+/// The replaced `time.__hash__` for a naive value or one at a zero
+/// fixed offset: the hash of its state bytes (`fold` never changes it).
+/// Another offset is the Python method's.
+fn time_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() || !matches!(tz_of(&f.tz, st)?, Tz::Naive | Tz::Fixed(0)) {
+        return None;
+    }
+    let state = [
+        f.hh as u8,
+        f.mm as u8,
+        f.ss as u8,
+        (f.us >> 16) as u8,
+        (f.us >> 8 & 0xff) as u8,
+        (f.us & 0xff) as u8,
+    ];
+    Some(Ok(Object::Int(crate::object::py_bytes_hash(&state))))
+}
+
+/// `hash(x)` of a natively served `timedelta`, `date`, `time` or
+/// `datetime` whose class keeps the native `__hash__`, for the leaf
+/// hashing paths (`hash()`, a dict or set probe).
+pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
+    let Object::Instance(i) = x else {
+        return None;
+    };
+    let cls = i.cls_raw();
+    let kind = cls.native_kind.get();
+    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
+        return None;
+    }
+    let st = state_of_cls(cls)?;
+    if !verified(st, cls, kind) {
+        return None;
+    }
+    // SAFETY: a shallow copy the fast halves only read; never dropped.
+    let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(x)] });
+    let r = match kind {
+        KIND_TIMEDELTA => td_hash(&args[..]),
+        KIND_DATE => date_hash(&args[..]),
+        KIND_TIME => time_hash(&args[..]),
+        _ => dt_hash(&args[..]),
+    }?;
+    match r {
+        Ok(Object::Int(h)) => Some(h),
+        _ => None,
+    }
+}
+
+/// Two exact `time`s that are both naive or share one zone object, by
+/// their fields (`fold` doesn't count). Other pairs compare offsets:
+/// the Python method's.
+fn time_cmp(a: &[Object]) -> Option<std::cmp::Ordering> {
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let p = time_fields(inst(x, KIND_TIME)?, st)?;
+    let q = time_fields(inst(y, KIND_TIME)?, st)?;
+    let same_zone = match (&p.tz, &q.tz) {
+        (Object::None, Object::None) => true,
+        (Object::Instance(a), Object::Instance(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    };
+    same_zone.then(|| (p.hh, p.mm, p.ss, p.us).cmp(&(q.hh, q.mm, q.ss, q.us)))
+}
+
+cmp_fast!(time_eq, time_cmp, |o| o.is_eq());
+cmp_fast!(time_lt, time_cmp, |o| o.is_lt());
+cmp_fast!(time_le, time_cmp, |o| o.is_le());
+cmp_fast!(time_gt, time_cmp, |o| o.is_gt());
+cmp_fast!(time_ge, time_cmp, |o| o.is_ge());
+
+/// `dt.time()`: the naive `time` of an exact `datetime`'s fields.
+fn dt_time(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_time_with(a, false)
+}
+
+/// `dt.timetz()`: as `dt.time()`, keeping the zone.
+fn dt_timetz(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_time_with(a, true)
+}
+
+fn dt_time_with(a: &[Object], zone: bool) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    tz_of(&f.tz, st)?;
+    let tz = if zone { f.tz } else { Object::None };
+    new_time(
+        st,
+        Tm {
+            hh: f.hh,
+            mm: f.mm,
+            ss: f.ss,
+            us: f.us,
+            tz,
+            fold: f.fold,
+        },
+    )
+    .map(Ok)
+}
+
+/// `datetime.combine(date, time)` of the exact classes (a `datetime`
+/// counts as a date): the date's day at the time's fields, in the
+/// time's zone. A `tzinfo` argument is the Python method's.
+fn dt_combine(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), d, t] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let di = match kind_of(d) {
+        KIND_DATE | KIND_DATETIME => match d {
+            Object::Instance(i) => i,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let (y, m, day) = date_fields(di, st)?;
+    let f = time_fields(inst(t, KIND_TIME)?, st)?;
+    if !valid_date(y, m, day) || !f.valid() {
+        return None;
+    }
+    tz_of(&f.tz, st)?;
+    new_dt(
+        st,
+        Dt {
+            y,
+            m,
+            d: day,
+            hh: f.hh,
+            mm: f.mm,
+            ss: f.ss,
+            us: f.us,
+            tz: f.tz,
+            fold: f.fold,
+        },
+    )
+    .map(Ok)
+}
+
+/// `date.fromordinal(n)` of the exact class, for an ordinal in range.
+fn date_fromordinal(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Int(n)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) || !(1..=MAX_ORDINAL).contains(n) {
+        return None;
+    }
+    let (y, m, d) = ord2ymd(*n);
+    Some(Ok(new_date(st, y, m, d)?))
+}
+
+/// `str(dt)`: `dt.isoformat(sep=' ')`.
+fn dt_str(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    dt_isoformat(&[x.clone(), Object::from_static(" ")])
+}
+
 fn date_toordinal(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [x] = a else { return None };
     let st = state_of(x)?;
@@ -2114,6 +2400,29 @@ fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
                 push_num(&mut out, f.us, 6);
             }
         }
+    }
+    if let Tz::Fixed(off) = tz {
+        format_offset(&mut out, off, b":");
+    }
+    Some(Ok(text_object(&out)))
+}
+
+/// `time.isoformat()` (and `str(t)`) with the default `timespec`: the
+/// fields, the microseconds when there are any, and a fixed zone's
+/// offset.
+fn time_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() {
+        return None;
+    }
+    let tz = tz_of(&f.tz, st)?;
+    let mut out = Vec::with_capacity(24);
+    push_hms(&mut out, f.hh, f.mm, f.ss);
+    if f.us != 0 {
+        out.push(b'.');
+        push_num(&mut out, f.us, 6);
     }
     if let Tz::Fixed(off) = tz {
         format_offset(&mut out, off, b":");
@@ -2866,6 +3175,7 @@ pub(crate) fn leaf_compare(
     let r = match kind {
         KIND_TIMEDELTA => td_cmp(&args[..]).map(|o| (o, true)),
         KIND_DATE => date_cmp(&args[..]).map(|o| (o, true)),
+        KIND_TIME => time_cmp(&args[..]).map(|o| (o, true)),
         KIND_DATETIME => dt_cmp_raw(&args[..]),
         _ => None,
     }?;
@@ -2930,7 +3240,7 @@ pub(crate) fn bound_fast(function: &Object, receiver: &Object) -> Option<Fast> {
 pub(crate) fn leaf_field(i: &PyInstance, name: &SharedStr) -> Option<Object> {
     let cls = i.cls_raw();
     let kind = cls.native_kind.get();
-    if kind != KIND_DATE && kind != KIND_DATETIME && kind != KIND_TIMEDELTA {
+    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
         return None;
     }
     let st = state_of_cls(cls)?;
@@ -2943,6 +3253,27 @@ pub(crate) fn leaf_field(i: &PyInstance, name: &SharedStr) -> Option<Object> {
     let is = |public: &SharedStr, private: &SharedStr| {
         SharedStr::ptr_eq(name, public) || SharedStr::ptr_eq(name, private)
     };
+    if kind == KIND_TIME {
+        let (idx, slot) = if is(&n.f_hour, &n.hour) {
+            (T_HOUR, &n.hour)
+        } else if is(&n.f_minute, &n.minute) {
+            (T_MINUTE, &n.minute)
+        } else if is(&n.f_second, &n.second) {
+            (T_SECOND, &n.second)
+        } else if is(&n.f_microsecond, &n.microsecond) {
+            (T_US, &n.microsecond)
+        } else if is(&n.f_tzinfo, &n.tzinfo) {
+            (T_TZINFO, &n.tzinfo)
+        } else if is(&n.f_fold, &n.fold) {
+            (T_FOLD, &n.fold)
+        } else {
+            return None;
+        };
+        return with_slots(i, |s| match s.as_packed() {
+            Some(_) => None,
+            None => Some(s.get_hinted(idx, slot)?.clone()),
+        });
+    }
     if kind == KIND_TIMEDELTA {
         let ix = if is(&n.f_days, &n.days) {
             0
@@ -3084,6 +3415,90 @@ struct Spec {
 }
 
 const SPECS: &[Spec] = &[
+    Spec {
+        kind: KIND_TIME,
+        name: "__hash__",
+        fast: time_hash,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__eq__",
+        fast: time_eq,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__lt__",
+        fast: time_lt,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__le__",
+        fast: time_le,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__gt__",
+        fast: time_gt,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__ge__",
+        fast: time_ge,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "isoformat",
+        fast: time_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__str__",
+        fast: time_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "time",
+        fast: dt_time,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "timetz",
+        fast: dt_timetz,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "combine",
+        fast: dt_combine,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "fromordinal",
+        fast: date_fromordinal,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "__str__",
+        fast: date_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "__str__",
+        fast: dt_str,
+        classmethod: false,
+    },
     Spec {
         kind: KIND_TIMEDELTA,
         name: "__add__",
@@ -3428,9 +3843,17 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let names = Names::new();
     let [td_layout, date_layout, dt_layout, _] = layouts().clone();
+    let time_layout = time.own_slot_layout().cloned().filter(|layout| {
+        layout.len() == TIME_SLOTS.len()
+            && layout
+                .iter()
+                .zip(TIME_SLOTS)
+                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+    });
     let state = Rc::new(State {
         timedelta: Rc::downgrade(td),
         date: Rc::downgrade(date),
+        time: Rc::downgrade(time),
         datetime: Rc::downgrade(dt),
         timezone: Rc::downgrade(tz),
         utc,
@@ -3438,6 +3861,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         td_layout,
         date_layout,
         dt_layout,
+        time_layout,
         orig,
         sealed: Default::default(),
         expect: std::sync::OnceLock::new(),
