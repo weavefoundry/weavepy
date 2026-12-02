@@ -4073,6 +4073,18 @@ branch and pull request.
     key at a time. Against CPython: `od.copy()` 2.23 to 0.52 times,
     `OrderedDict(od)` 1.31 to 0.61, and filling an `OrderedDict` by
     tuple keys then draining it with `popitem` 2.83 to 1.47.
+  - `==` between instances of list, tuple, set or dict subclasses that
+    inherit their type's equality (two named tuples, a named tuple and a
+    tuple) left compiled code and compared an element at a time through
+    the interpreter; such operands now compare as their payloads, as a
+    number or string subclass's already did. A `for` loop over a set
+    subclass took a general step in the interpreter for every element;
+    it and `list()` of one now use the payload's iterator. `sum()` of an
+    `array.array`, a deque or such a subclass sums the items in one pass
+    while they are plain numbers. Against CPython: `L(xs) == L(ys)`
+    10.86 to 1.29 times, `T(xs) == T(ys)` 7.21 to 1.33, `S(a) == S(b)`
+    4.59 to 0.74, `for x in S(a)` 10.03 to 1.10, and `sum(array)` 11.17
+    to 1.54.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -51294,8 +51294,13 @@ impl Interpreter {
         // `__iter__` (`list(counter)`, `sorted(defaultdict)`): its
         // payload's items, as iterating it yields them.
         if let Object::Instance(inst) = v {
-            if let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
-                inst.native.get()
+            if let Some(
+                native @ (Object::List(_)
+                | Object::Tuple(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)),
+            ) = inst.native.get()
             {
                 let cls = inst.cls_raw();
                 if cls.native_kind.get() == 0
@@ -52070,6 +52075,43 @@ impl Interpreter {
         }
         if let Some(total) = builtins::sum_exact_int_range(&args[0], &acc) {
             return Ok(total);
+        }
+        // An `array.array`, a deque, or a list, tuple or set subclass's
+        // instance that inherits `__iter__`: its items, which collect with
+        // no code run, summed as a list's while they are plain numbers
+        // (anything else is the loop's below, over the live iterable).
+        if let Object::Instance(inst) = &args[0] {
+            let items = crate::stdlib::struct_mod::array_items(&args[0])
+                .or_else(|| crate::stdlib::collections_native::deque_items(&args[0]))
+                .or_else(|| {
+                    let native = inst.native.get()?;
+                    let cls = inst.cls_raw();
+                    if cls.native_kind.get() != 0
+                        || cls.c_ext_ptr.get() != 0
+                        || !cls.dunder(crate::types::Dunder::Iter).builtin_owner()
+                    {
+                        return None;
+                    }
+                    match native {
+                        Object::List(l) => Some(l.try_borrow().ok()?.clone()),
+                        Object::Tuple(t) => Some(t.to_vec()),
+                        // SAFETY: a read that runs no code, ending with the
+                        // copy.
+                        Object::Set(s) => {
+                            Some(unsafe { s.peek() }?.iter().map(|k| k.0.clone()).collect())
+                        }
+                        _ => None,
+                    }
+                });
+            if let Some(items) = items {
+                let items = Object::new_list(items);
+                if let Some(total) = builtins::sum_small_int_sequence(&items, &acc) {
+                    return Ok(total);
+                }
+                if let Some(total) = builtins::sum_numeric_sequence(&items, &acc) {
+                    return total;
+                }
+            }
         }
         // Accumulate through the interpreter's binary dispatch so reflected
         // operands fire: `sum([Fraction(3,5), Fraction(4,5)])` starts at the
@@ -55148,8 +55190,13 @@ impl Interpreter {
                 // (A dict subclass's too: a `defaultdict`'s or `Counter`'s
                 // keys, as `dict.__iter__` walks them.)
                 if let Object::Instance(inst) = v {
-                    if let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
-                        inst.native.get()
+                    if let Some(
+                        native @ (Object::List(_)
+                        | Object::Tuple(_)
+                        | Object::Dict(_)
+                        | Object::Set(_)
+                        | Object::FrozenSet(_)),
+                    ) = inst.native.get()
                     {
                         let cls = inst.cls_raw();
                         if cls.native_kind.get() == 0
@@ -98942,6 +98989,31 @@ fn inherited_eq_value(o: &Object) -> Option<&Object> {
     .then_some(v)
 }
 
+/// The payload of an instance of a subclass of `list`, `tuple`, `set`,
+/// `frozenset` or `dict` whose `__eq__` and `__ne__` are the built-in
+/// ones (not an `OrderedDict` or a `Counter`, which define their own).
+#[inline]
+fn inherited_eq_payload(o: &Object) -> Option<&Object> {
+    use crate::types::Dunder;
+    let Object::Instance(i) = o else {
+        return None;
+    };
+    let v = i.native.get()?;
+    let cls = i.cls_raw();
+    (matches!(
+        v,
+        Object::List(_)
+            | Object::Tuple(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::Dict(_)
+    ) && cls.native_kind.get() == 0
+        && cls.c_ext_ptr.get() == 0
+        && cls.dunder(Dunder::Eq).builtin_owner()
+        && cls.dunder(Dunder::Ne).builtin_owner())
+    .then_some(v)
+}
+
 /// `a <op> b` when the answer runs no Python code and needs no dunder
 /// dispatch: numbers, strings and bytes by value, the sequences
 /// [`native_seq_compare`] takes, and equality that comes down to identity
@@ -99006,6 +99078,15 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
     // equality compares as its value.
     if let (Object::Instance(_), _) | (_, Object::Instance(_)) = (a, b) {
         let (va, vb) = (inherited_eq_value(a), inherited_eq_value(b));
+        if va.is_some() || vb.is_some() {
+            return plain_compare(va.unwrap_or(a), vb.unwrap_or(b), op);
+        }
+    }
+    // Likewise a list, tuple, set or dict subclass that inherits its
+    // payload type's equality (a named tuple against another, or against
+    // a plain tuple; a `defaultdict` against a dict).
+    if let (Object::Instance(_), _) | (_, Object::Instance(_)) = (a, b) {
+        let (va, vb) = (inherited_eq_payload(a), inherited_eq_payload(b));
         if va.is_some() || vb.is_some() {
             return plain_compare(va.unwrap_or(a), vb.unwrap_or(b), op);
         }

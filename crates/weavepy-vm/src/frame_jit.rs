@@ -20360,8 +20360,13 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
         // `defaultdict`, a `Counter`): its value's iterator, as
         // `Interpreter::make_iter` makes it.
         if let Object::Instance(inst) = v {
-            let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
-                inst.native.get()
+            let Some(
+                native @ (Object::List(_)
+                | Object::Tuple(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)),
+            ) = inst.native.get()
             else {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
