@@ -1042,6 +1042,26 @@ fn time_fields(i: &PyInstance, st: &State) -> Option<Tm> {
         if s.as_packed().is_some() {
             return None;
         }
+        // (Laid out over the class's own slots, as every exact `time`
+        // is: the fields at their positions, with no name compared.)
+        if let Some(v) = st
+            .time_layout
+            .as_ref()
+            .and_then(|layout| s.values_for_layout(layout))
+        {
+            let int = |o: &Object| match o {
+                Object::Int(v) => Some(*v),
+                _ => None,
+            };
+            return Some(Tm {
+                hh: int(v.get(T_HOUR)?)?,
+                mm: int(v.get(T_MINUTE)?)?,
+                ss: int(v.get(T_SECOND)?)?,
+                us: int(v.get(T_US)?)?,
+                tz: v.get(T_TZINFO)?.clone(),
+                fold: int(v.get(T_FOLD)?)?,
+            });
+        }
         let int = |ix: usize, name: &SharedStr| match s.get_hinted(ix, name)? {
             Object::Int(v) => Some(*v),
             _ => None,

@@ -7639,7 +7639,15 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             // An `int` or `float` subclass that keeps its base's operator
             // (`IntEnum.A + 1`): the payloads' (an exact number).
             (Object::Instance(_), _) | (_, Object::Instance(_)) if droppable(a) && droppable(b) => {
-                number_payload_binop(a, b, kind, inplace)
+                number_payload_binop(a, b, kind, inplace).or_else(|| {
+                    // A `list` or `tuple` subclass that keeps its base's
+                    // `+` and `*` (not `+=`, which extends a list in
+                    // place): the payloads' (a plain list or tuple).
+                    if inplace {
+                        return None;
+                    }
+                    Interpreter::seq_payload_binop(a, b, kind)?.ok()
+                })
             }
             _ => None,
         };
@@ -13835,8 +13843,11 @@ fn direct_body<'a>(
         || (missing > 0 && !Interpreter::defaults_cover(f, missing))
         || !Interpreter::kwonly_defaults_cover(f, code)
         // (A frameless leaf with extended parameters evaluates in place:
-        // see `site_leaf_fits`.)
-        || (Interpreter::has_extended_params(code) && crate::fn_is_leaf(f))
+        // see `site_leaf_fits`. Not one with `**kwargs`, which no leaf
+        // evaluation binds: it runs here, on its own activation.)
+        || (Interpreter::has_extended_params(code)
+            && crate::fn_is_leaf(f)
+            && !code.has_varkeywords)
         || code.wire.as_ref().is_some_and(|w| w.exec_error.is_some())
     {
         return None;

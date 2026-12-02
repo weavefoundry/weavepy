@@ -4185,6 +4185,21 @@ branch and pull request.
     `sys.getsizeof(x)` 2.43 to 0.68, `d.isocalendar()` 14.61 to 6.42,
     `27 in r` 1.39 to 0.33, `r[2:8]` 1.66 to 0.68, and `buf.extend(b);
     del buf[-2:]` 1.86 to 1.01.
+  - A call to a small function that takes `**kwargs` (`def f(a, **kw)`)
+    fell between two lanes in compiled code: the frameless leaf lane
+    turns away a body with extended parameters, and the direct call
+    turned away every leaf, expecting the leaf lane to take it. Such a
+    callee now takes the direct call. `+` and `*` on a `list` or `tuple`
+    subclass that overrides neither reached the payload's concatenation
+    only after the compiled operator had left for the interpreter; the
+    operator's helper now answers from the payloads itself. A
+    `datetime.time`'s native hash, comparison and accessors looked each
+    field up by name; they now read the slots by position, as the date
+    and datetime natives do. Against CPython: `f(i)` for
+    `def f(a, **kw)` 2.14 to 1.26 times, a method of that shape 2.12 to
+    1.33, `sub + sub` for a list subclass 2.15 to 1.42 and for a tuple
+    subclass 2.20 to 1.11, `sub * 2` 2.16 to 0.99, `hash(t); t == t` for
+    a `time` 3.09 to 1.72, and `datetime.combine(d, t)` 1.22 to 1.00.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

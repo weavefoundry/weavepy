@@ -53524,6 +53524,45 @@ impl Interpreter {
         .then_some(d)
     }
 
+    /// `a + b` or `a * n` where an operand is an instance of a `list` or
+    /// `tuple` subclass that keeps its base's arithmetic (see
+    /// [`Self::plain_seq_payload`]) and the other a list, tuple or int
+    /// that fits: the payloads' concatenation or repetition, a plain list
+    /// or tuple, as the base's method returns. `None` for anything else
+    /// (a mismatch raises on the general path).
+    pub(crate) fn seq_payload_binop(
+        a: &Object,
+        b: &Object,
+        op: BinOpKind,
+    ) -> Option<Result<Object, RuntimeError>> {
+        if !matches!(op, BinOpKind::Add | BinOpKind::Mult)
+            || !(matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)))
+        {
+            return None;
+        }
+        let part = |o: &Object| match o {
+            Object::List(_) | Object::Tuple(_) | Object::Int(_) => Some(o.clone()),
+            _ => Self::plain_seq_payload(o).cloned(),
+        };
+        let (x, y) = (part(a)?, part(b)?);
+        matches!(
+            (&x, &y, op),
+            (Object::List(_), Object::List(_), BinOpKind::Add)
+                | (Object::Tuple(_), Object::Tuple(_), BinOpKind::Add)
+                | (
+                    Object::List(_) | Object::Tuple(_),
+                    Object::Int(_),
+                    BinOpKind::Mult
+                )
+                | (
+                    Object::Int(_),
+                    Object::List(_) | Object::Tuple(_),
+                    BinOpKind::Mult
+                )
+        )
+        .then(|| binary_op(&x, &y, op))
+    }
+
     /// The list or tuple payload of `v` when it is an instance of a
     /// `list` or `tuple` subclass that concatenates and repeats as its
     /// payload does: the class keeps its base's `__add__`, `__mul__` and
@@ -59111,33 +59150,8 @@ impl Interpreter {
         // arithmetic (`L(xs) + L(ys)`, `T(xs) * 2`): its payload's
         // concatenation or repetition, a plain list or tuple as the
         // base's method returns.
-        if matches!(op, BinOpKind::Add | BinOpKind::Mult)
-            && (matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)))
-        {
-            let part = |o: &Object| match o {
-                Object::List(_) | Object::Tuple(_) | Object::Int(_) => Some(o.clone()),
-                _ => Self::plain_seq_payload(o).cloned(),
-            };
-            if let (Some(x), Some(y)) = (part(a), part(b)) {
-                let fits = matches!(
-                    (&x, &y, op),
-                    (Object::List(_), Object::List(_), BinOpKind::Add)
-                        | (Object::Tuple(_), Object::Tuple(_), BinOpKind::Add)
-                        | (
-                            Object::List(_) | Object::Tuple(_),
-                            Object::Int(_),
-                            BinOpKind::Mult
-                        )
-                        | (
-                            Object::Int(_),
-                            Object::List(_) | Object::Tuple(_),
-                            BinOpKind::Mult
-                        )
-                );
-                if fits {
-                    return binary_op(&x, &y, op);
-                }
-            }
+        if let Some(r) = Self::seq_payload_binop(a, b, op) {
+            return r;
         }
         let (dunder, rdunder) = binop_dunders(op);
         // The one Python method CPython's `binary_op1` would run (see
