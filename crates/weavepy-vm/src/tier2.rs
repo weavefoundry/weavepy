@@ -10504,6 +10504,9 @@ unsafe fn iter_next_rest(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i64 {
     // general step.
     let step = match ctx.pins.get(pin as usize) {
         Some(Pin::Obj(Object::Iter(cell))) => builtin_seq_step(cell),
+        // `islice`'s, `chain`'s, `count`'s and `cycle`'s commonest steps,
+        // which run no code either (their ends are the general step's).
+        Some(Pin::Obj(Object::LazyIter(l))) => crate::seqiter::lazy_hot_next(l).map(Some),
         _ => None,
     };
     if let Some(Some(v)) = step {

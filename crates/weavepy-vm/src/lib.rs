@@ -55679,17 +55679,27 @@ impl Interpreter {
     }
 
     /// [`Self::lazy_iter_next`]'s step.
+    #[inline]
     fn lazy_iter_step(
         &mut self,
         l: &Rc<crate::object::PyLazyIter>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
-        use crate::object::LazyIterKind;
         // Steps that run no code first (pure state machines, native
         // sources with an item ready, pure callbacks), under one borrow.
         if let Some(r) = self.lazy_core_next(l) {
             return Ok(r);
         }
+        self.lazy_iter_step_general(l, globals)
+    }
+
+    /// [`Self::lazy_iter_step`] past the steps that run no code.
+    fn lazy_iter_step_general(
+        &mut self,
+        l: &Rc<crate::object::PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        use crate::object::LazyIterKind;
         // The builtin `map`/`filter`/`zip`/`enumerate` adapters.
         if l.is_builtin_kind() {
             if let Some(r) = self.seq_lazy_next(l, globals) {

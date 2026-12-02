@@ -1760,7 +1760,7 @@ pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
     let n = iters.len();
     // Two plain sequence cursors (`zip(xs, ys)`), the commonest shape.
     if let [a, b] = iters.as_slice() {
-        if let Some((x, y)) = cursor_pair(a, b) {
+        if let Some((x, y)) = hot_pair(a, b) {
             if let Some(slots) = reusable_result(result, spare, 2) {
                 let old = (
                     std::mem::replace(&mut slots[0], x),
@@ -1931,6 +1931,14 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
         ..
     } = st
     else {
+        // A two-source `zip_longest` with an item left in each of two
+        // plain cursors (its ends, where the fill value comes in, are the
+        // general step's).
+        if let LazyIterKind::ZipLongest { iters, .. } = st {
+            if let [Some(a), Some(b)] = iters.as_slice() {
+                return cursor_pair(a, b);
+            }
+        }
         return None;
     };
     if !held.is_empty() {
@@ -1939,7 +1947,7 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
     let [a, b] = iters.as_slice() else {
         return None;
     };
-    if let Some(pair) = cursor_pair(a, b) {
+    if let Some(pair) = hot_pair(a, b) {
         return Some(pair);
     }
     // (Two sources: compared outright, the state only being read here.)
@@ -1976,7 +1984,10 @@ pub(crate) fn next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
                 None => return None,
             }
         }
-        Object::LazyIter(l) => lazy_pure_next(l)??,
+        Object::LazyIter(l) => match lazy_hot_next(l) {
+            Some(v) => v,
+            None => lazy_pure_next(l)??,
+        },
         // An `os.scandir` iterator (`os.walk`'s `next(scandir_it)`): its
         // `__next__`'s step, the default or `StopIteration` at the end.
         Object::Instance(inst) => match crate::stdlib::os::scandir_step(inst)? {
@@ -2504,6 +2515,46 @@ fn cursor_pair(a: &Object, b: &Object) -> Option<(Object, Object)> {
     Some((x, y))
 }
 
+/// A machine-int `count` and a plain sequence cursor, both stepped: the
+/// counter's value and the cursor's item; `None` (neither taken) unless
+/// both have one.
+#[inline]
+fn count_cursor_pair(counter: &Object, cursor: &Object) -> Option<(Object, Object)> {
+    let (Object::LazyIter(l), Object::Iter(c)) = (counter, cursor) else {
+        return None;
+    };
+    // SAFETY: two cells of different kinds; nothing below runs code, and
+    // the views end with this call.
+    let state = unsafe { l.state.peek_mut() }?;
+    let LazyIterKind::Count {
+        current: Object::Int(cur),
+        step: Object::Int(by),
+    } = state
+    else {
+        return None;
+    };
+    let next = cur.checked_add(*by)?;
+    // SAFETY: as above.
+    let item = unsafe { c.peek_mut() }?.pure_next()?;
+    Some((Object::Int(std::mem::replace(cur, next)), item))
+}
+
+/// The next items of a two-source `zip`'s commonest sources, both taken:
+/// two plain sequence cursors ([`cursor_pair`]), or a machine-int `count`
+/// beside one (`zip(count(), xs)`, either way round). `None` (neither
+/// taken) otherwise.
+#[inline]
+fn hot_pair(a: &Object, b: &Object) -> Option<(Object, Object)> {
+    if let Some(pair) = cursor_pair(a, b) {
+        return Some(pair);
+    }
+    match (a, b) {
+        (Object::LazyIter(_), Object::Iter(_)) => count_cursor_pair(a, b),
+        (Object::Iter(_), Object::LazyIter(_)) => count_cursor_pair(b, a).map(|(n, x)| (x, n)),
+        _ => None,
+    }
+}
+
 /// The `itertools` state machines that touch no other object (`repeat`,
 /// `product`, `permutations`, `combinations`,
 /// `combinations_with_replacement`), stepped under one borrow: `None`
@@ -2670,6 +2721,123 @@ pub(crate) fn machine_step(st: &mut LazyIterKind) -> Option<Option<Object>> {
         }
         _ => None,
     }
+}
+
+/// The commonest steps of `chain`, `count` and `cycle`, which step no
+/// other adapter: a chain's current source a plain cursor with an item, a
+/// counter of machine ints, a cycle replaying the items it saved. `None`,
+/// touching nothing, for any other state.
+#[inline(always)]
+fn hot_flat_step(st: &mut LazyIterKind) -> Option<Object> {
+    match st {
+        LazyIterKind::Chain {
+            active: Some(Object::Iter(c)),
+            ..
+        } => {
+            // SAFETY: a step that runs no code; the view ends with it.
+            unsafe { c.peek_mut() }?.pure_next()
+        }
+        LazyIterKind::Count {
+            current: Object::Int(a),
+            step: Object::Int(b),
+        } => {
+            let next = a.checked_add(*b)?;
+            Some(Object::Int(std::mem::replace(a, next)))
+        }
+        LazyIterKind::Cycle {
+            source: None,
+            saved,
+            index,
+            ..
+        } => {
+            // SAFETY: a read that runs no code (a distinct cell).
+            let buf = unsafe { saved.peek() }?;
+            let i = (*index).min(buf.len().checked_sub(1)?);
+            let item = crate::clone_hot(&buf[i]);
+            *index = if i + 1 >= buf.len() { 0 } else { i + 1 };
+            Some(item)
+        }
+        _ => None,
+    }
+}
+
+/// An `islice` source's next item where taking it is a hot step: a plain
+/// cursor's, or a `chain`'s, `count`'s or `cycle`'s own (never another
+/// `islice`, so the nesting ends here; its cell is distinct, a source
+/// being fixed when the `islice` is made).
+#[inline(always)]
+fn hot_take(source: &Object) -> Option<Object> {
+    match source {
+        // SAFETY: a step that runs no code; the view ends with it.
+        Object::Iter(c) => unsafe { c.peek_mut() }?.pure_next(),
+        // SAFETY: as above.
+        Object::LazyIter(inner) => hot_flat_step(unsafe { inner.state.peek_mut() }?),
+        _ => None,
+    }
+}
+
+/// [`lazy_hot_next`]'s step on an adapter's state, in line (for the frame
+/// JIT's `FOR_ITER` helper, which has no other use for a frame).
+#[inline(always)]
+pub(crate) fn lazy_hot_step_in_line(st: &mut LazyIterKind) -> Option<Object> {
+    let LazyIterKind::Islice {
+        source,
+        next_idx,
+        pos,
+        stop,
+        step,
+        done: false,
+    } = st
+    else {
+        return hot_flat_step(st);
+    };
+    // `islice_next`'s order: the skipped items first (each one something
+    // its sequence still holds, or an int: dropping it runs nothing), then
+    // the stop bound. A source that runs out, or stops stepping this way,
+    // midway leaves the count where the general step picks it up.
+    while *pos < *next_idx {
+        hot_take(source)?;
+        *pos += 1;
+    }
+    if stop.is_some_and(|s| *pos >= s) {
+        return None;
+    }
+    let item = hot_take(source)?;
+    *pos += 1;
+    let next = next_idx.saturating_add(*step);
+    *next_idx = match *stop {
+        Some(s) if next > s => s,
+        _ => next,
+    };
+    Some(item)
+}
+
+/// [`lazy_hot_step_in_line`], out of line.
+#[inline(never)]
+fn lazy_hot_step(st: &mut LazyIterKind) -> Option<Object> {
+    lazy_hot_step_in_line(st)
+}
+
+/// The commonest steps of `islice`, `chain`, `count` and `cycle` that run
+/// no code, ahead of [`Interpreter::lazy_core_next`]'s dispatch (which
+/// takes every step this declines, the ends among them): an `islice`
+/// over a plain cursor or one of the other three, its skipped items
+/// included, and [`hot_flat_step`]'s. Any other adapter costs a tag
+/// test.
+#[inline]
+pub(crate) fn lazy_hot_next(l: &PyLazyIter) -> Option<Object> {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let st = unsafe { l.state.peek_mut() }?;
+    if !matches!(
+        st,
+        LazyIterKind::Islice { .. }
+            | LazyIterKind::Chain { .. }
+            | LazyIterKind::Count { .. }
+            | LazyIterKind::Cycle { .. }
+    ) {
+        return None;
+    }
+    lazy_hot_step(st)
 }
 
 /// The next item of a native iterator source when taking it runs no
@@ -3003,8 +3171,15 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
 pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
     // SAFETY: nothing below runs code; the view ends with this call.
     let st = unsafe { l.state.peek_mut() }?;
-    if let Some(r) = machine_step(st) {
-        return Some(r);
+    if matches!(
+        st,
+        LazyIterKind::Repeat { .. }
+            | LazyIterKind::Product { .. }
+            | LazyIterKind::Permutations { .. }
+            | LazyIterKind::Combinations { .. }
+            | LazyIterKind::Cwr { .. }
+    ) {
+        return machine_step(st);
     }
     match st {
         LazyIterKind::Chain { source, active } => chain_pure_next(source, active).map(Some),
@@ -3018,6 +3193,28 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             };
             if Rc::ptr_eq(dc, sc) {
                 return None;
+            }
+            // Two list or tuple cursors, read in place under one view each.
+            {
+                // SAFETY: two distinct cells; nothing below runs code, and
+                // the views end with this block.
+                let (id, is) = unsafe { (dc.peek_mut()?, sc.peek_mut()?) };
+                if let (Some((ds, i)), Some((ss, j))) = (seq_cursor(id), seq_cursor(is)) {
+                    loop {
+                        let (d, s) = (ds.get(*i)?, ss.get(*j)?);
+                        let keep = match s {
+                            Object::Bool(b) => *b,
+                            Object::Int(n) => *n != 0,
+                            Object::None => false,
+                            _ => return None,
+                        };
+                        *i += 1;
+                        *j += 1;
+                        if keep {
+                            return Some(Some(crate::clone_hot(d)));
+                        }
+                    }
+                }
             }
             loop {
                 let (d, s) = (cursor_peek(dc)?, cursor_peek(sc)?);
@@ -3234,6 +3431,13 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
         } => {
             if iters.is_empty() || *numactive == 0 {
                 return Some(None);
+            }
+            // Two plain cursors with an item left in each, the commonest
+            // step.
+            if let [Some(a), Some(b)] = iters.as_slice() {
+                if let Some((x, y)) = cursor_pair(a, b) {
+                    return Some(Some(Object::new_tuple_array([x, y])));
+                }
             }
             // (A source passed twice, `zip_longest(it, it)`, steps twice:
             // the general step's.)
@@ -5619,7 +5823,38 @@ impl Interpreter {
     /// and a `groupby` or grouper whose key function and key comparisons
     /// are native. `None` (nothing consumed, or only whole steps the
     /// general path would have taken the same way) for every other step.
+    #[inline(always)]
     pub(crate) fn lazy_core_next(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
+        // Each kind straight to the step that takes it (one tag test here,
+        // not one in each of them in turn).
+        // SAFETY: the hot step runs no code, and the view ends before any
+        // other step takes its own.
+        let st = unsafe { l.state.peek_mut() }?;
+        match st {
+            LazyIterKind::Islice { .. }
+            | LazyIterKind::Chain { .. }
+            | LazyIterKind::Count { .. }
+            | LazyIterKind::Cycle { .. } => match lazy_hot_step(st) {
+                Some(v) => Some(Some(v)),
+                None => itertools_pure_next(l),
+            },
+            LazyIterKind::Zip { .. } => lazy_pure_next(l),
+            LazyIterKind::Map { .. }
+            | LazyIterKind::Filter { .. }
+            | LazyIterKind::StarMap { .. }
+            | LazyIterKind::TakeWhile { .. }
+            | LazyIterKind::DropWhile { .. }
+            | LazyIterKind::FilterFalse { .. }
+            | LazyIterKind::Enumerate { .. }
+            | LazyIterKind::GroupBy { .. }
+            | LazyIterKind::Grouper { .. } => self.lazy_core_next_rest(l),
+            _ => itertools_pure_next(l),
+        }
+    }
+
+    /// [`Self::lazy_core_next`]'s steps that may call a callback or step
+    /// another adapter (`map`, `filter`, `enumerate`, `groupby`, ...).
+    fn lazy_core_next_rest(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
         // SAFETY: nothing below runs code that could reach the adapter
         // (pure callbacks call nothing); the view ends with this call.
         let st = unsafe { l.state.peek_mut() }?;

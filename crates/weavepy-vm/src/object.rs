@@ -12288,7 +12288,7 @@ impl PyIterator {
     /// cursors (a list's with no owner, a tuple's, a range's): the next
     /// item, stepped past. `None`, changing nothing, when there is none or
     /// for any other iterator.
-    #[inline]
+    #[inline(always)]
     pub fn pure_next(&mut self) -> Option<Object> {
         match self {
             PyIterator::List {

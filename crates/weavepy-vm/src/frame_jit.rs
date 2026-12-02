@@ -2933,7 +2933,47 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
         if matches!(&*it, Object::Generator(_)) && !(*st).sw.is_null() {
             return h_for_iter_gen(st, it, out, pc);
         }
+        if matches!(&*it, Object::LazyIter(_)) {
+            return h_for_iter_lazy(st, it, out, pc);
+        }
         h_for_iter_rest(st, it, out, pc)
+    }
+}
+
+/// [`h_for_iter`] of a native adapter: `islice`'s, `chain`'s, `count`'s
+/// and `cycle`'s commonest steps (see [`crate::seqiter::lazy_hot_next`])
+/// in a small frame of their own; every other step is
+/// [`h_for_iter_rest`]'s.
+#[inline(never)]
+unsafe extern "C" fn h_for_iter_lazy(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: as `h_for_iter_rest`'s; the step runs no code.
+    unsafe {
+        let Object::LazyIter(l) = &*it else {
+            return h_for_iter_rest(st, it, out, pc);
+        };
+        if let Some(v) = l
+            .state
+            .peek_mut()
+            .and_then(crate::seqiter::lazy_hot_step_in_line)
+        {
+            out.write(v);
+            return 1;
+        }
+        // Any other step that runs no code (an adapter stepping a
+        // generator has a lane of its own in `for_iter_lazy_rest`).
+        let tried = (*st).sw.is_null() || !crate::seqiter::lazy_steps_generator(l);
+        if tried {
+            if let Some(Some(v)) = (*(*st).interp).lazy_core_next(l) {
+                out.write(v);
+                return 1;
+            }
+        }
+        for_iter_lazy_rest(&mut *st, it, out, pc, tried)
     }
 }
 
@@ -4635,6 +4675,75 @@ pub(crate) unsafe fn core_lazy_resume(
     }
 }
 
+/// [`h_for_iter_rest`] of a native adapter: a step that runs no code
+/// (`zip` of native iterators, `map` with a pure callback, ...) in place;
+/// any other (a Python callback, exhaustion) through the core loop's lane.
+/// `tried` when the caller already took (and was declined) the step that
+/// runs no code.
+#[inline(never)]
+unsafe fn for_iter_lazy_rest(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+    tried: bool,
+) -> u32 {
+    // SAFETY: the caller passes an initialized slot holding the adapter.
+    let Object::LazyIter(l) = (unsafe { &*it }) else {
+        return 3;
+    };
+    // SAFETY: the code passes its live state, whose interpreter
+    // is dormant while the helper runs.
+    let interp = unsafe { &*st.interp };
+    // A `chain`, `filter` or `islice` over a generator: its own
+    // step, past the ones that can't take it.
+    if !st.sw.is_null() && crate::seqiter::lazy_steps_generator(l) {
+        // SAFETY: as above.
+        let interp = unsafe { &mut *st.interp.cast_mut() };
+        if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
+            // SAFETY: the slot above the iterator is free.
+            unsafe { out.write(v) };
+            return 1;
+        }
+        // SAFETY: as above.
+        return unsafe { for_iter_lane(st, it, pc) };
+    }
+    if !tried {
+        if let Some(Some(v)) = interp.lazy_core_next(l) {
+            // SAFETY: the slot above the iterator is free.
+            unsafe { out.write(v) };
+            return 1;
+        }
+    }
+    // A `zip` at the end of its first sequence (or an
+    // `accumulate` at its source's), whose release runs nothing: it
+    // leaves the stack, as the core loop's end does.
+    if crate::seqiter::lazy_stops_quietly(l) {
+        // SAFETY: the iterator leaves the stack.
+        drop(unsafe { it.read() });
+        return 2;
+    }
+    // `enumerate(gen)` and a two-source `zip` over a generator, as
+    // `h_for_iter_pair` steps them, here with the pair's tuple.
+    if !st.sw.is_null() {
+        // SAFETY: as above.
+        let interp = unsafe { &mut *st.interp.cast_mut() };
+        if let Some((a, b)) = interp.lazy_gen_pair(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
+            // SAFETY: the slot above the iterator is free.
+            unsafe { out.write(Object::new_tuple_array([a, b])) };
+            return 1;
+        }
+        // `chain` and `islice` over a generator, likewise.
+        if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
+            // SAFETY: as above.
+            unsafe { out.write(v) };
+            return 1;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { for_iter_lane(st, it, pc) }
+}
+
 /// [`h_for_iter`]'s other shapes.
 #[inline(never)]
 unsafe extern "C" fn h_for_iter_rest(
@@ -4719,58 +4828,9 @@ unsafe extern "C" fn h_for_iter_rest(
         // A native adapter: a step that runs no code (`zip` of native
         // iterators, `map` with a pure callback, ...) in place; any other
         // (a Python callback, exhaustion) through the core loop's lane.
-        Object::LazyIter(l) => {
-            // SAFETY: the code passes its live state, whose interpreter
-            // is dormant while the helper runs.
-            let interp = unsafe { &*st.interp };
-            // A `chain`, `filter` or `islice` over a generator: its own
-            // step, past the ones that can't take it.
-            if !st.sw.is_null() && crate::seqiter::lazy_steps_generator(l) {
-                // SAFETY: as above.
-                let interp = unsafe { &mut *st.interp.cast_mut() };
-                if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
-                    // SAFETY: the slot above the iterator is free.
-                    unsafe { out.write(v) };
-                    return 1;
-                }
-                // SAFETY: as above.
-                return unsafe { for_iter_lane(st, it, pc) };
-            }
-            if let Some(Some(v)) = interp.lazy_core_next(l) {
-                // SAFETY: the slot above the iterator is free.
-                unsafe { out.write(v) };
-                return 1;
-            }
-            // A `zip` at the end of its first sequence (or an
-            // `accumulate` at its source's), whose release runs nothing: it
-            // leaves the stack, as the core loop's end does.
-            if crate::seqiter::lazy_stops_quietly(l) {
-                // SAFETY: the iterator leaves the stack.
-                drop(unsafe { it.read() });
-                return 2;
-            }
-            // `enumerate(gen)` and a two-source `zip` over a generator, as
-            // `h_for_iter_pair` steps them, here with the pair's tuple.
-            if !st.sw.is_null() {
-                // SAFETY: as above.
-                let interp = unsafe { &mut *st.interp.cast_mut() };
-                if let Some((a, b)) =
-                    interp.lazy_gen_pair(l, st.snap_gen, st.maybe_dead, st.depth_cell)
-                {
-                    // SAFETY: the slot above the iterator is free.
-                    unsafe { out.write(Object::new_tuple_array([a, b])) };
-                    return 1;
-                }
-                // `chain` and `islice` over a generator, likewise.
-                if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
-                    // SAFETY: as above.
-                    unsafe { out.write(v) };
-                    return 1;
-                }
-            }
-            // SAFETY: as above.
-            return unsafe { for_iter_lane(st, it, pc) };
-        }
+        // A native adapter, in a frame of its own.
+        // SAFETY: the caller's contract.
+        Object::LazyIter(_) => return unsafe { for_iter_lazy_rest(st, it, out, pc, false) },
         // A file (its own iterator): a line waiting in its buffer in place,
         // and a line read that may fill the buffer (and so run a signal
         // handler) through the lane.

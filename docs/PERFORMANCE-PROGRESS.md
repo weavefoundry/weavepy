@@ -3981,6 +3981,20 @@ branch and pull request.
     strings' items included, rather than run as a leaf call per item
     (`groupby(words, key=lambda w: w[0])` with `list(g)` 1.56 to 1.43
     times CPython).
+  - A `for` loop over an `itertools` adapter stepped it through four
+    dispatch layers, each testing for the kinds it takes (a `chain` cost
+    about 200 instructions an item before reading it). `islice`, `chain`,
+    `count` and `cycle` now step in one small helper ahead of them, an
+    `islice`'s skipped items included (a step other than 1 used to take
+    the general path every time), and every other adapter goes straight
+    to its own step. A two-source `zip_longest`, `zip(count(), xs)` and
+    `compress` over lists read their cursors in place, and `next()` and
+    `sum()` use the same steps. Against CPython: `for x in islice(ys, 5,
+    95)` 2.49 to 1.28 times, `for x in chain(ys, ys)` 1.78 to 1.18, `for
+    x, y in zip_longest(ys, ys)` 5.07 to 1.15, `for i, y in zip(count(),
+    ys)` 2.47 to 1.16, `for x in compress(ys, sel)` 2.20 to 1.42,
+    `list(zip_longest(ys, ys))` 2.47 to 1.16 and `sum(islice(count(),
+    100))` 3.74 to 2.18.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
