@@ -22960,6 +22960,9 @@ impl Interpreter {
                 Some(Object::new_tuple(slice_seq(&items[..], sl).ok()?))
             }
             Object::Str(st) => str_subscript_slice(st, sl).ok(),
+            // A range of machine ints sliced by machine ints: another
+            // range, by arithmetic.
+            Object::Range(r) => range_slice_small(r, sl),
             Object::Bytes(b) => {
                 // (A contiguous slice copies its range once.)
                 if matches!(sl.step, Object::None | Object::Int(1)) {
@@ -24038,7 +24041,7 @@ impl Interpreter {
                 ) || matches!(
                     (c, k),
                     (
-                        Object::Instance(_) | Object::MemoryView(_),
+                        Object::Instance(_) | Object::MemoryView(_) | Object::Range(_),
                         Object::Slice(_)
                     ) | (Object::MemoryView(_) | Object::Range(_), Object::Int(_))
                 )) || !Self::core_droppable(c)
@@ -24162,6 +24165,7 @@ impl Interpreter {
                         | Object::Bytes(_)
                         | Object::ByteArray(_)
                         | Object::MemoryView(_)
+                        | Object::Range(_)
                         | Object::Instance(_),
                         Object::Slice(sl),
                     ) if [&sl.start, &sl.stop, &sl.step]
@@ -24206,6 +24210,7 @@ impl Interpreter {
                         | Object::Bytes(_)
                         | Object::ByteArray(_)
                         | Object::MemoryView(_)
+                        | Object::Range(_)
                         | Object::Instance(_)
                 ) || !Self::core_droppable(c)
                     || !matches!(a, Object::None | Object::Int(_))
@@ -24385,6 +24390,28 @@ impl Interpreter {
                             return None;
                         }
                         data.remove(i as usize);
+                        (Object::None, Object::None)
+                    }
+                    // `del buf[a:b]` of a bytearray no buffer view holds, of
+                    // a unit step, by plain bounds (a consumed prefix,
+                    // `del buf[:n]`): the run removed, nothing to release.
+                    (Object::ByteArray(b), Object::Slice(sl))
+                        if matches!(sl.step, Object::None | Object::Int(1))
+                            && matches!(sl.start, Object::None | Object::Int(_))
+                            && matches!(sl.stop, Object::None | Object::Int(_))
+                            && !crate::object::bytearray_is_exported(b) =>
+                    {
+                        // SAFETY: as for a list above.
+                        let data = unsafe { b.peek_mut() }?;
+                        let n = data.len() as i64;
+                        let bound = |o: &Object, default: i64| match o {
+                            Object::Int(i) => {
+                                if *i < 0 { i.saturating_add(n) } else { *i }.clamp(0, n)
+                            }
+                            _ => default,
+                        };
+                        let (lo, hi) = (bound(&sl.start, 0), bound(&sl.stop, n));
+                        data.drain((lo as usize)..(hi.max(lo) as usize));
                         (Object::None, Object::None)
                     }
                     // `del xs[a:b]` of a unit step, by plain bounds, whose
@@ -33368,6 +33395,21 @@ impl Interpreter {
                 }
                 Some(false)
             }
+            // `n in range(...)` for a machine int: the arithmetic test
+            // CPython's `range_contains_long` makes, with no iteration.
+            Object::Range(r) => match item {
+                Object::Int(v) if r.big.is_none() => {
+                    let (v, start, stop, step) = (i128::from(*v), r.start, r.stop, r.step);
+                    Some(if step > 0 {
+                        start <= v && v < stop && (v - start) % step == 0
+                    } else if step < 0 {
+                        stop < v && v <= start && (start - v) % -step == 0
+                    } else {
+                        false
+                    })
+                }
+                _ => None,
+            },
             // `sub in s`: a substring search runs no Python — the
             // needle must be a `str`, and a non-`str` needle's TypeError
             // belongs to the full handler.
@@ -50561,6 +50603,15 @@ impl Interpreter {
         if let Object::MappingProxyObj(inner) = v {
             return self.obj_truthy(inner, globals);
         }
+        // A released view has no length to test (CPython's `memory_length`
+        // refuses, and `PyObject_IsTrue` asks it).
+        if let Object::MemoryView(mv) = v {
+            if mv.released.get() {
+                return Err(value_error(
+                    "operation forbidden on released memoryview object",
+                ));
+            }
+        }
         if let Object::Instance(_) = v {
             // Issue #35712 / gh-79893: evaluating `NotImplemented` in a
             // boolean context is a TypeError since 3.14 (a
@@ -63344,10 +63395,28 @@ impl Interpreter {
                 // ambient lookup namespace (RFC 0052 WS5), so no
                 // mirroring is needed: this plain insert is immediately
                 // visible to every frame's name resolution.
-                let old = m
-                    .dict
-                    .borrow_mut()
-                    .insert(DictKey(Object::from_str(name)), value);
+                // (A name the module already holds is rebound in place, as
+                // `STORE_GLOBAL` rebinds it: the keys stay put, so the dict
+                // isn't stamped and the module's cached global loads
+                // stand; the value epoch moves instead. Not the builtins:
+                // sites that fuse a builtin's call, `len(x)` say, hold
+                // only that dict's stamp against `builtins.len = f`.)
+                let in_place = !Rc::ptr_eq(&m.dict, &self.builtins);
+                let old = {
+                    let mut d = m.dict.borrow_mut();
+                    match d
+                        .get_index_of(&crate::object::StrKey(name))
+                        .filter(|_| in_place)
+                    {
+                        Some(i) => {
+                            crate::object::bump_global_value_epoch();
+                            d.map_mut_value_store()
+                                .get_index_mut(i)
+                                .map(|(_, slot)| std::mem::replace(slot, value))
+                        }
+                        None => d.insert(DictKey(Object::from_str(name)), value),
+                    }
+                };
                 // CPython decrefs the displaced attribute at store time
                 // (`module_setattro` → dict insert), and a module attr
                 // store is just a global rebind spelled from outside, so
@@ -90682,6 +90751,8 @@ fn builtin_needs_interp_uncached(name: &str) -> bool {
                 | "make_encoder"
                 | "_acquire_lock"
                 | "_release_lock"
+                | "_abc_instancecheck"
+                | "_abc_subclasscheck"
                 | "stat"
                 | "lstat"
                 | "getcwd"
@@ -90981,6 +91052,29 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "sha256" | "sha1" | "md5" | "crc32" | "adler32" | "compress" | "decompress"
             | "audit" | "_remove_dead_weakref" | "make_encoder" | "_acquire_lock"
             | "_release_lock"
+            // `warnings`' filter-version bump, `sys.getsizeof` (a Python
+            // `__sizeof__` runs through the call), `abc`'s checks (whose
+            // hooks run through reentrant calls), `time.mktime`,
+            // `int.from_bytes` (an iterable argument's items likewise), and
+            // the `datetime` module's pure helpers
+            | "_filters_mutated_lock_held" | "getsizeof" | "_abc_instancecheck"
+            | "_abc_subclasscheck" | "mktime" | "from_bytes" | "timedelta_parts"
+            | "ymd_toordinal" | "ordinal_toymd" | "parse_time_parts" | "date_fields"
+            | "time_fields" | "format_time_parts"
+            // files and the `os` calls around them (an opener, a path's
+            // `__fspath__` or a warning runs through a reentrant call),
+            // locks' and threads' identities, `pickle`/`json`/`marshal`
+            // round trips (reducers and hooks likewise), `binascii`, `csv`,
+            // `re`'s pattern cache and compiler entry, `functools.wraps`'
+            // copy, and `abc`'s class set-up
+            | "open" | "text_encoding" | "unlink" | "remove" | "fstat" | "utime" | "chmod"
+            | "close" | "read" | "write" | "pipe" | "sendfile" | "mkdir" | "makedirs"
+            | "rmdir" | "rename" | "getpid" | "urandom" | "set_blocking" | "waitpid"
+            | "WEXITSTATUS" | "WIFSIGNALED" | "WIFEXITED" | "allocate_lock" | "get_ident"
+            | "get_native_id" | "dumps" | "loads" | "hexlify" | "unhexlify" | "b2a_base64"
+            | "a2b_base64" | "reader" | "writer" | "_cache_get" | "_cache_put"
+            | "make_pattern" | "_update_wrapper_plain" | "_abc_init" | "_abc_register"
+            | "is_frozen" | "_new_mapping"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
             // struct

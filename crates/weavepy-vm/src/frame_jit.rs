@@ -7958,9 +7958,71 @@ unsafe fn truth_at(st: *mut State, v: &Object, site: &TruthSite) -> Option<bool>
             | Object::Coroutine(_)
             | Object::Frame(_)
             | Object::Traceback(_) => true,
-            _ => return None,
+            _ => return native_truth_rest(v),
         })
     }
+}
+
+/// The truth of a native value of the rarer kinds, decided with no Python
+/// code: a class whose metaclass is `type` (another metaclass may define
+/// `__bool__` or `__len__`), the descriptors and a slice (always true), a
+/// complex number, a range, a live memoryview, a mapping proxy and a dict
+/// view (by their lengths). `None` for anything else.
+#[inline(never)]
+fn native_truth_rest(v: &Object) -> Option<bool> {
+    Some(match v {
+        Object::Type(t) if t.metaclass_is_type() => true,
+        Object::Slice(_)
+        | Object::Property(_)
+        | Object::StaticMethod(_)
+        | Object::ClassMethod(_)
+        | Object::SlotDescriptor(_)
+        | Object::AsyncGenerator(_)
+        | Object::SimpleNamespace(_)
+        | Object::LazyIter(_)
+        | Object::WStr(_) => true,
+        Object::Complex(c) => c.real != 0.0 || c.imag != 0.0,
+        Object::Range(_) => v.is_truthy(),
+        Object::MemoryView(mv) if !mv.released.get() => mv.len.get() > 0,
+        // SAFETY: (each) a read between two instructions.
+        Object::MappingProxy(d) => !unsafe { d.peek() }?.is_empty(),
+        Object::DictView(view) => !unsafe { view.dict.peek() }?.is_empty(),
+        _ => return None,
+    })
+}
+
+/// [`h_truth`]'s test of a native value its own arms leave out: the kinds
+/// [`truth_at`] tests in line, then [`native_truth_rest`]'s, for a value
+/// another owner keeps alive (its release here frees nothing).
+#[inline(never)]
+fn native_truth_shared(v: &Object) -> Option<bool> {
+    let lives_on = v.strong_word().is_none_or(|w| {
+        // SAFETY: a counted variant's word, live while `v` is.
+        unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+    });
+    if !lives_on {
+        return None;
+    }
+    Some(match v {
+        Object::Bytes(b) => !b.is_empty(),
+        // SAFETY: (each) a read between two instructions.
+        Object::ByteArray(b) => !unsafe { b.peek() }?.is_empty(),
+        Object::Set(set) => !unsafe { set.peek() }?.is_empty(),
+        Object::FrozenSet(set) => !set.is_empty(),
+        Object::Long(b) => b.sign() != num_bigint::Sign::NoSign,
+        Object::File(_)
+        | Object::Function(_)
+        | Object::Builtin(_)
+        | Object::BoundMethod(_)
+        | Object::Module(_)
+        | Object::Code(_)
+        | Object::Iter(_)
+        | Object::Generator(_)
+        | Object::Coroutine(_)
+        | Object::Frame(_)
+        | Object::Traceback(_) => true,
+        _ => return native_truth_rest(v),
+    })
 }
 
 /// [`truth_at`] of an instance the site hasn't found always true.
@@ -8123,7 +8185,10 @@ unsafe extern "C" fn h_truth(st: *mut State, at: *mut Object) -> u32 {
                 Some(b) => b,
                 None => return 2,
             },
-            _ => return 2,
+            _ => match native_truth_shared(v) {
+                Some(b) => b,
+                None => return 2,
+            },
         };
         if !droppable(v) {
             return 2;
@@ -8306,6 +8371,56 @@ unsafe extern "C" fn h_inst_native(
     }
 }
 
+/// `m.name = value` for a plain module (no class of its own) and a name
+/// it already holds (not a dunder): the entry's value replaced in place,
+/// as `STORE_GLOBAL` rebinds one. The keys stay where they are, so the
+/// dictionary isn't stamped (every cached global load of the module
+/// stands) and the value epoch moves instead. The displaced value must
+/// live on: a dying one is the full path's, which reaps it at once, as
+/// CPython's `module_setattro` does. The builtins module is the full
+/// path's too: a rebound builtin must stamp its dictionary (sites that
+/// fuse `len(x)` hold only that stamp). `true` stored (the value cloned
+/// in), `false` untouched.
+fn module_store_leaf(m: &Rc<crate::object::PyModule>, key: &Object, value: &Object) -> bool {
+    let Object::Str(name) = key else {
+        return false;
+    };
+    if name.starts_with("__")
+        || m.name == "builtins"
+        || crate::object::module_classes_possible()
+        || crate::capi_watchers::dicts_active()
+    {
+        return false;
+    }
+    let Ok(mut d) = m.dict.try_borrow_mut() else {
+        return false;
+    };
+    let Some(i) = d.get_index_of(&crate::object::StrKey(name)) else {
+        return false;
+    };
+    match d.get_index(i) {
+        Some((_, old)) => {
+            let lives_on = old.strong_word().is_none_or(|w| {
+                // SAFETY: a counted variant's word, live while the
+                // dictionary holds the value.
+                unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+            });
+            if !lives_on || !droppable(old) {
+                return false;
+            }
+        }
+        None => return false,
+    }
+    let Some((_, slot)) = d.map_mut_value_store().get_index_mut(i) else {
+        return false;
+    };
+    crate::object::bump_global_value_epoch();
+    let old = std::mem::replace(slot, crate::clone_hot(value));
+    drop(d);
+    drop(old);
+    true
+}
+
 /// `LOAD_FAST x` (the `pc`th instruction of `code`) and `x.attr = v`
 /// after it, with `v` at stack `slot`, as the core loop's fused arm runs
 /// it: `0` stored (the value left the stack), anything else declined
@@ -8346,6 +8461,18 @@ unsafe extern "C" fn h_store_attr(
                 name,
                 &*slot,
             )),
+            // A plain module's attribute (`mod.flag = v`).
+            Object::Module(m) => {
+                let Some(key) = crate::code_name_obj(code, name) else {
+                    return 1;
+                };
+                if !module_store_leaf(m, key, &*slot) {
+                    return 1;
+                }
+                // (The dict holds the value: the slot's reference goes.)
+                crate::drop_hot_at(slot);
+                0
+            }
             // A `SimpleNamespace`'s attribute (`ns.x = v`): its dictionary's
             // entry, as `object.__setattr__` stores it, when the store runs
             // no code.
@@ -12720,6 +12847,20 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
             Object::Type(_) => {
                 let arg = code.instructions[pc].arg;
                 return u32::from(!Interpreter::core_class_store(code, arg, at.add(1)));
+            }
+            // A plain module's attribute (`self._module.filters = v`):
+            // both operands leave.
+            Object::Module(m) => {
+                let arg = code.instructions[pc].arg;
+                let Some(key) = crate::code_name_obj(code, arg) else {
+                    return 1;
+                };
+                if !droppable(recv) || !module_store_leaf(m, key, val) {
+                    return 1;
+                }
+                crate::drop_hot_at(at.add(1));
+                crate::drop_hot_at(at);
+                return 0;
             }
             // A `SimpleNamespace`'s attribute (`cfg.x = v` on a global or
             // an attribute's value): its dictionary's entry, as

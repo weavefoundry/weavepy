@@ -4164,6 +4164,27 @@ branch and pull request.
     value back to the interpreter, as it does at the cap. A hot loop
     reading such an attribute (`x = self.resource`) crashed on `main`
     too.
+  - A store to a module attribute from outside the module (`mod.x = v`,
+    as `warnings.catch_warnings` rebinds `warnings.filters`) went through
+    the dict's general insert, which re-stamps it: every cached global
+    load in that module then missed and left compiled code once. A name
+    the module already holds is now rebound in place, as `STORE_GLOBAL`
+    rebinds it (the builtins module keeps the stamping store, which the
+    sites that fuse `len(x)` rely on), and the store has a lane in
+    compiled code. Native functions run in place from compiled code only
+    when listed as never reading the calling frame; `sys.getsizeof`,
+    `abc`'s instance and subclass checks, `time.mktime`, the `datetime`
+    and `warnings` helpers, `open` and the `os` file calls, `pickle` and
+    `json` round trips, `binascii`, `csv` and `re`'s cache were missing
+    and left compiled code on every call. Truth tests of a class, mapping
+    proxy, range, slice, memoryview, complex, property or dict view on
+    the stack (`x = cls or default`), `n in range(...)`, a range's
+    slice and `del buf[a:b]` of a bytearray also left it. Against
+    CPython: `with warnings.catch_warnings()` 3.48 to 1.70 times,
+    `isinstance(x, Proto)` for a runtime-checkable protocol 4.08 to 2.67,
+    `sys.getsizeof(x)` 2.43 to 0.68, `d.isocalendar()` 14.61 to 6.42,
+    `27 in r` 1.39 to 0.33, `r[2:8]` 1.66 to 0.68, and `buf.extend(b);
+    del buf[-2:]` 1.86 to 1.01.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
