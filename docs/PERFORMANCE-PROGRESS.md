@@ -3995,6 +3995,14 @@ branch and pull request.
     ys)` 2.47 to 1.16, `for x in compress(ys, sel)` 2.20 to 1.42,
     `list(zip_longest(ys, ys))` 2.47 to 1.16 and `sum(islice(count(),
     100))` 3.74 to 2.18.
+  - `heapq` compared tuple entries (`(priority, count, task)`, the usual
+    heap item) through the full comparison protocol, about 440
+    instructions a comparison. Two exact tuples that differ first at a
+    pair of ints, floats or strs (or are equal throughout such pairs)
+    now compare in place, as two scalars already did; anything else,
+    NaNs included, still takes the full comparison (`heappush` and
+    `heappop` of `(int, int)` entries 1.39 to 0.73 times CPython, a
+    Dijkstra loop over a dict graph 1.14 to 0.67).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

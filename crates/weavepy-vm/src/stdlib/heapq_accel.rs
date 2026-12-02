@@ -99,14 +99,48 @@ fn heap_arg(args: &[Object]) -> Result<Rc<RefCell<Vec<Object>>>, RuntimeError> {
     }
 }
 
-/// `heap[i] < heap[j]`: in place for a pair of `int`s, `float`s or `str`s
+/// `a < b` where the comparison consults no protocol: two native scalars
+/// (see [`crate::native_scalar_compare`]), in line, or two exact tuples
+/// [`tuple_item_lt`] settles. `None` for anything else.
+#[inline(always)]
+fn native_item_lt(a: &Object, b: &Object) -> Option<bool> {
+    match crate::native_scalar_compare(a, b, CompareKind::Lt) {
+        Some(lt) => Some(lt),
+        None => tuple_item_lt(a, b),
+    }
+}
+
+/// `a < b` for two exact tuples that differ first at a pair of native
+/// scalars (`(priority, count, task)` entries, the usual heap item), or
+/// that are equal throughout such pairs and differ in length. `None` for
+/// anything else: a pair of items only their own comparison settles, and
+/// a NaN, whose equality inside a tuple goes by identity. (Out of line:
+/// the scalar comparison above is the sift loops' own.)
+#[inline(never)]
+fn tuple_item_lt(a: &Object, b: &Object) -> Option<bool> {
+    let (Object::Tuple(x), Object::Tuple(y)) = (a, b) else {
+        return None;
+    };
+    for (p, q) in x.iter().zip(y.iter()) {
+        if let (Object::Float(f), Object::Float(g)) = (p, q) {
+            if f.is_nan() || g.is_nan() {
+                return None;
+            }
+        }
+        if !crate::native_scalar_compare(p, q, CompareKind::Eq)? {
+            return crate::native_scalar_compare(p, q, CompareKind::Lt);
+        }
+    }
+    Some(x.len() < y.len())
+}
+
+/// `heap[i] < heap[j]`: in place for a pair [`native_item_lt`] settles
 /// (which runs no code, so the heap can't change under it), else on
 /// copies through the full comparison.
 #[inline]
 fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, RuntimeError> {
     // SAFETY: a view that runs no code, ending with the statement.
-    let native = unsafe { heap.peek() }
-        .and_then(|h| crate::native_scalar_compare(h.get(i)?, h.get(j)?, CompareKind::Lt));
+    let native = unsafe { heap.peek() }.and_then(|h| native_item_lt(h.get(i)?, h.get(j)?));
     if let Some(lt) = native {
         return Ok(lt);
     }
@@ -117,10 +151,10 @@ fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, 
     interp()?.op_compare(&a, &b, CompareKind::Lt)
 }
 
-/// `heap[i] < heap[j]` for two native scalars (see
-/// [`crate::native_scalar_compare`]), and when it holds, `heap[a]` and
-/// `heap[b]` swapped, under one view of the list: no code runs, so nothing
-/// can change it meanwhile. `None`, touching nothing, for any other pair.
+/// `heap[i] < heap[j]` for a pair [`native_item_lt`] settles, and when it
+/// holds, `heap[a]` and `heap[b]` swapped, under one view of the list: no
+/// code runs, so nothing can change it meanwhile. `None`, touching
+/// nothing, for any other pair.
 #[inline]
 fn native_lt_swap(
     heap: &Rc<RefCell<Vec<Object>>>,
@@ -131,7 +165,7 @@ fn native_lt_swap(
 ) -> Option<bool> {
     // SAFETY: a view that runs no code, ending with this call.
     let h = unsafe { heap.peek_mut() }?;
-    let lt = crate::native_scalar_compare(h.get(i)?, h.get(j)?, CompareKind::Lt)?;
+    let lt = native_item_lt(h.get(i)?, h.get(j)?)?;
     if lt {
         h.swap(a, b);
     }
@@ -153,8 +187,8 @@ fn siftdown(
     }
     while pos > startpos {
         let parentpos = (pos - 1) >> 1;
-        // (Two native scalars: compared, and swapped when out of order,
-        // under one view of the list.)
+        // (Two native scalars, or tuples that differ at one: compared, and
+        // swapped when out of order, under one view of the list.)
         let (x, y) = if max_heap {
             (parentpos, pos)
         } else {
@@ -209,10 +243,10 @@ fn siftup(
             } else {
                 (childpos, childpos + 1)
             };
-            // (Two native scalars: compared in place, nothing swapped.)
+            // (Two native scalars, or tuples that differ at one: compared
+            // in place, nothing swapped.)
             // SAFETY: a view that runs no code, ending with the statement.
-            let native = unsafe { heap.peek() }
-                .and_then(|h| crate::native_scalar_compare(h.get(x)?, h.get(y)?, CompareKind::Lt));
+            let native = unsafe { heap.peek() }.and_then(|h| native_item_lt(h.get(x)?, h.get(y)?));
             if let Some(cmp) = native {
                 childpos += usize::from(!cmp);
                 // SAFETY: as above; both positions are in the list.
