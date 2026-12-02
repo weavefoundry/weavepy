@@ -4246,6 +4246,32 @@ branch and pull request.
     the code object (four resume pcs in one word), so a generator
     resting in a `yield from` is turned away before its locals are
     looked at: the recursive walk is back at 3.03.
+  - An aware `datetime` whose `tzinfo` is a `zoneinfo.ZoneInfo` ran
+    almost everything as Python code. The `datetime` natives took only
+    `None` or an exact `timezone` for a `tzinfo`, so building such a
+    value, `replace(tzinfo=zone)`, and every operation on it fell back
+    to `_pydatetime`; each offset it then asked its zone for was
+    `ZoneInfo`'s pure-Python lookup (CPython has `_zoneinfo` in C): the
+    local timestamp, a bisection of the transitions and, past the last
+    one, the POSIX rule's two transition days of the year; and the
+    fields of a value the Python `__new__` had built were read by name,
+    a string scan each. The natives now keep any `tzinfo` object (an
+    instance of a `tzinfo` subclass, as the constructor checks), read
+    such a value's slots by position, and ask a new native lookup
+    (`stdlib::zoneinfo_native`) for a zone's offset, which reads the
+    zone's own data in place on every call, so it agrees with the Python
+    methods whatever is done to the zone. It serves a class that
+    resolves the zone methods to the base class's own and an instance
+    whose dictionary holds only what the module sets; anything else runs
+    the Python code. The zone's own `utcoffset`, `dst`, `tzname` and
+    `fromutc` have native bodies over the same lookup. Against CPython,
+    for a `ZoneInfo("America/New_York")` value: `dt.utcoffset()` 8.42 to
+    0.86 times, `dt.replace(tzinfo=zone)` 16.86 to 1.85, building one
+    3.64 to 0.36, `utc_dt.astimezone(zone)` 11.49 to 0.95,
+    `datetime.now(zone)` 15.60 to 1.13, `fromtimestamp(t, zone)` 10.15 to
+    0.84, `dt.isoformat()` 6.18 to 0.28, `dt.timestamp()` 9.16 to 0.30,
+    `a < b; a - b` 8.84 to 1.94, `hash(a); a == b; a - b` across zones
+    20.02 to 0.77, and `zone.utcoffset(dt)` 9.07 to 2.79.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

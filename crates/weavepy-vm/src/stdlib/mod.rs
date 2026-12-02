@@ -95,6 +95,7 @@ pub mod lzma_mod;
 pub mod marshal_mod;
 pub mod math;
 pub mod pickle_accel;
+pub(crate) mod zoneinfo_native;
 // RFC 0063 — the Windows wave: shared NT plumbing (CRT fd layer,
 // winerror bridge) plus the native module quartet the frozen Windows
 // stdlib consumes.
@@ -325,6 +326,7 @@ pub fn register_all(cache: &ModuleCache) {
     cache.register_builtin("_weave_datetime", datetime_accel::build);
     cache.register_builtin("_weave_decimal", decimal_native::build);
     cache.register_builtin("_weave_elementtree", elementtree_native::build);
+    cache.register_builtin("_weave_zoneinfo", zoneinfo_native::build);
     cache.register_builtin("_weave_pickle", pickle_accel::build);
     cache.register_builtin("gc", gc_real::build);
     cache.register_builtin("_multiprocessing", multiprocessing_mod::build);
