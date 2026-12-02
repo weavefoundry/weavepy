@@ -4288,6 +4288,33 @@ branch and pull request.
     bookkeeping. Against CPython: `codecs.lookup("utf-8")` 9.84 to 0.72
     times, `string.Formatter().format(...)` 2.37 to 1.32, and
     `contextvars.copy_context()` 6.17 to 2.41.
+  - `datetime`, `date`, `time`, `timedelta` and `Decimal` values were
+    fast under compiled code's own operators and slow under everything
+    else. A builtin that compares, adds, hashes or tests them (`sorted`,
+    `max`, `min`, `sum`, `bisect`, `heapq`, `in`, `list.index`, a tuple's
+    comparison, a dict's keys, `bool`, `abs`, the `operator` functions)
+    went through the general dunder protocol to reach the native method:
+    about 1,900 instructions a comparison, in the method lookups, a bound
+    method and the call. The general comparison, binary operation and
+    key equality now try the native comparison and arithmetic first for
+    a natively served left operand, as `COMPARE_OP` and `BINARY_OP` do;
+    truth takes a native `__bool__`'s pure half (only opaque natives
+    were admitted, so `if delta:` and `if amount:` took the full path);
+    unary minus and plus, `abs`, `round`, `int` and `float` call a native
+    dunder's body directly, in compiled code too; a `Decimal` hashes and
+    compares as a dict or set key without leaving compiled code, and a
+    dict display takes these values as keys; and a `Decimal` compares
+    with an `int` or a `float` natively (the float by its exact value,
+    `FloatOperation` recorded or raised as the context says). Against
+    CPython: `sorted(datetimes)` 12.98 to 2.68 times, `max(dts);
+    min(dts)` 9.47 to 2.67, `sum(timedeltas, timedelta())` 6.21 to 2.42,
+    `sorted(dates)` 12.46 to 2.86, sorting `(datetime, int)` tuples 12.23
+    to 3.05, `bisect`, `in` and `index` over datetimes 11.18 to 3.41, a
+    heap of datetimes 5.03 to 2.20, `sorted(decimals); max; min` 5.99 to
+    1.67, `sum(decimals)` 3.12 to 1.69, `bool(dec)` 5.63 to 1.49,
+    `dec > 5` 2.56 to 0.49, `dec == 1.5` 15.94 to 0.22, `abs(dec); -dec;
+    +dec` 3.30 to 2.09, and a `Decimal` as a dict key and set member
+    6.05 to 3.27.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

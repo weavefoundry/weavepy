@@ -7799,7 +7799,7 @@ unsafe extern "C" fn h_compare(at: *mut Object, arg: u32) -> u32 {
                 Some(o) => o,
                 None => return 1,
             },
-            (Object::Instance(i), Object::Instance(_)) if i.cls_raw().native_kind.get() != 0 => {
+            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
                 let r = match Interpreter::core_native_compare(kind, a, b) {
                     Some(Ok(r)) if droppable(a) && droppable(b) => r,
                     _ => return 1,
@@ -13126,13 +13126,57 @@ unsafe extern "C" fn h_build_map(at: *mut Object, n: u64) -> u32 {
         if crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
             || crate::gc_trace::auto_collect_due()
-            || !(0..n).all(|j| {
-                matches!(
-                    &*at.add(2 * j),
-                    Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None
-                )
-            })
         {
+            return 1;
+        }
+        // Keys that are natively served values (a `date`, a `datetime`, a
+        // `Decimal`) beside `str` and `int` ones: each by its native hash,
+        // while no two hashes agree (an equal pair is the core loop's to
+        // settle).
+        let native_key =
+            |k: &Object| matches!(k, Object::Instance(i) if i.cls_raw().native_kind.get() != 0);
+        if (0..n).any(|j| native_key(&*at.add(2 * j))) {
+            let mut hashes = [0i64; 8];
+            if n > hashes.len() {
+                return 1;
+            }
+            for j in 0..n {
+                let h = match &*at.add(2 * j) {
+                    Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
+                    Object::Int(i) => crate::object::py_hash_long_i64(*i),
+                    k @ Object::Instance(_) if native_key(k) => {
+                        match crate::stdlib::datetime_native::leaf_hash(k) {
+                            Some(h) => h,
+                            None => return 1,
+                        }
+                    }
+                    _ => return 1,
+                };
+                if hashes[..j].contains(&h) {
+                    return 1;
+                }
+                hashes[j] = h;
+            }
+            let mut d = crate::object::DictData::with_capacity_and_hasher(
+                n,
+                crate::fasthash::FxBuildHasher,
+            );
+            for (j, &h) in hashes.iter().enumerate().take(n) {
+                let k = at.add(2 * j).read();
+                let v = at.add(2 * j + 1).read();
+                d.insert_unique_hashed(h, crate::object::DictKey(k), v);
+            }
+            let obj = Object::Dict(Rc::new(crate::sync::RefCell::new(d)));
+            crate::gc_trace::track_built(&obj);
+            at.write(obj);
+            return 0;
+        }
+        if !(0..n).all(|j| {
+            matches!(
+                &*at.add(2 * j),
+                Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None
+            )
+        }) {
             return 1;
         }
         let mut d =
@@ -14333,6 +14377,14 @@ unsafe extern "C" fn h_unary_dunder(
         }
         let (pc, slot) = (pc as usize, slot as usize);
         let kind = (&(&*code).instructions)[pc].arg;
+        // A native operator method's pure half (a `timedelta`'s, a
+        // `Decimal`'s) in place, its result at `slot`.
+        if droppable(&*st.stack.add(slot)) {
+            if let Some(v) = (*st.interp).unary_native_fast(&*st.stack.add(slot), kind) {
+                crate::drop_hot(std::mem::replace(&mut *st.stack.add(slot), v));
+                return 0;
+            }
+        }
         let Object::Instance(inst) = &*st.stack.add(slot) else {
             return CALL_DECLINED;
         };

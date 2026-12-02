@@ -2071,6 +2071,15 @@ impl State {
                     }
                 }
             }
+        }
+        self.raise_flags(ctx, sig)
+    }
+
+    /// Set the flags of the conditions `sig` in the context, trapped or
+    /// not (`context.flags[signal] = 1`).
+    fn raise_flags(&self, ctx: &Ctx, sig: u16) -> Option<()> {
+        // SAFETY: as in `commit`.
+        unsafe {
             let flags = (*ctx.flags).peek_mut()?;
             for bit in 0..N_SIGNALS {
                 if sig & (1 << bit) != 0 {
@@ -2478,34 +2487,57 @@ fn d_abs(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     unary(&rest, x.sign == 1)
 }
 
-/// The comparison of the receiver with an exact `Decimal` or an `int`.
-fn compare_with(a: &[Object]) -> Option<Ordering> {
+/// The comparison of the finite value `x` with `other`, as
+/// `_convert_for_comparison` readies it: an exact `Decimal`, an `int`, or
+/// a finite `float`, compared by its exact value. A float records
+/// `FloatOperation` on the current context first: its flag alone for
+/// equality (`eq`), the signal for an ordering (trapped, the Python code
+/// raises).
+fn compare_operand(st: &State, x: &Fin, other: &Object, eq: bool) -> Option<Ordering> {
+    let y = match other {
+        Object::Float(f) => {
+            let y = from_f64(*f)?;
+            let ctx = st.resolve(None)?;
+            if eq {
+                st.raise_flags(&ctx, S_FLOATOP)?;
+            } else {
+                st.commit(&ctx, S_FLOATOP)?;
+            }
+            y
+        }
+        o => st.operand(o)?,
+    };
+    cmp(x, &y)
+}
+
+/// The comparison of the receiver with an exact `Decimal`, an `int` or a
+/// `float` (see [`compare_operand`]).
+fn compare_with(a: &[Object], eq: bool) -> Option<Ordering> {
     let (st, x) = recv(a, 3)?;
-    let y = st.operand(a.get(1)?)?;
     if arg(a, 2).is_some_and(|c| !matches!(c, Object::None)) {
         return None;
     }
-    cmp(&x, &y)
+    compare_operand(st, &x, a.get(1)?, eq)
 }
 
 fn d_eq(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)? == Ordering::Equal))
+    ok(Object::Bool(compare_with(a, true)? == Ordering::Equal))
 }
 
 fn d_lt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_lt()))
+    ok(Object::Bool(compare_with(a, false)?.is_lt()))
 }
 
 fn d_le(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_le()))
+    ok(Object::Bool(compare_with(a, false)?.is_le()))
 }
 
 fn d_gt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_gt()))
+    ok(Object::Bool(compare_with(a, false)?.is_gt()))
 }
 
 fn d_ge(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_ge()))
+    ok(Object::Bool(compare_with(a, false)?.is_ge()))
 }
 
 fn d_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -3682,14 +3714,27 @@ pub(crate) fn leaf_compare(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::CompareKind as C;
-    let (Object::Instance(i), Object::Instance(j)) = (a, b) else {
+    let Object::Instance(i) = a else {
         return None;
     };
     let st = state_of_cls(i.cls_raw())?;
-    if !st.is_decimal(i) || !st.is_decimal(j) || !sealed(st, i.cls_raw()) {
+    if !st.is_decimal(i) || !sealed(st, i.cls_raw()) {
         return None;
     }
-    let o = cmp(&st.fin_of(i)?, &st.fin_of(j)?)?;
+    let o = match b {
+        Object::Instance(j) => {
+            if !st.is_decimal(j) {
+                return None;
+            }
+            cmp(&st.fin_of(i)?, &st.fin_of(j)?)?
+        }
+        // (An `int` or a `float`, as the methods take them.)
+        Object::Int(_) | Object::Bool(_) | Object::Long(_) | Object::Float(_) => {
+            let eq = matches!(op, C::Eq | C::NotEq);
+            compare_operand(st, &st.fin_of(i)?, b, eq)?
+        }
+        _ => return None,
+    };
     Some(Ok(Object::Bool(match op {
         C::Eq => o.is_eq(),
         C::NotEq => !o.is_eq(),

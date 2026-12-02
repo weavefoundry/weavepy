@@ -1974,15 +1974,18 @@ fn time_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::Int(crate::object::py_bytes_hash(&state))))
 }
 
-/// `hash(x)` of a natively served `timedelta`, `date`, `time` or
-/// `datetime` whose class keeps the native `__hash__`, for the leaf
-/// hashing paths (`hash()`, a dict or set probe).
+/// `hash(x)` of a natively served `timedelta`, `date`, `time`,
+/// `datetime` or `Decimal` whose class keeps the native `__hash__`, for
+/// the leaf hashing paths (`hash()`, a dict or set probe).
 pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
     let Object::Instance(i) = x else {
         return None;
     };
     let cls = i.cls_raw();
     let kind = cls.native_kind.get();
+    if kind == KIND_DECIMAL {
+        return super::decimal_native::leaf_hash(i);
+    }
     if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
         return None;
     }
@@ -3436,16 +3439,21 @@ pub(crate) fn leaf_compare(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::CompareKind as C;
-    let (Object::Instance(i), Object::Instance(j)) = (a, b) else {
+    let Object::Instance(i) = a else {
         return None;
     };
-    let (ci, cj) = (i.cls_raw(), j.cls_raw());
+    let ci = i.cls_raw();
     let kind = ci.native_kind.get();
-    if kind == 0 || cj.native_kind.get() != kind {
-        return None;
-    }
+    // (A `Decimal` compares with numbers too.)
     if kind == KIND_DECIMAL {
         return super::decimal_native::leaf_compare(op, a, b);
+    }
+    let Object::Instance(j) = b else {
+        return None;
+    };
+    let cj = j.cls_raw();
+    if kind == 0 || cj.native_kind.get() != kind {
+        return None;
     }
     let st = state_of_cls(ci)?;
     if !verified(st, ci, kind) || !verified(st, cj, kind) {

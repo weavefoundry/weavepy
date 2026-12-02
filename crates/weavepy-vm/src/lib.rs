@@ -2309,6 +2309,10 @@ impl Interpreter {
                         UnaryKind::Pos => "__pos__",
                         _ => "__invert__",
                     };
+                    // (A native dunder's body directly: `-td`, `+dec`.)
+                    if let Some(r) = instance_native_dunder(v, dunder, None) {
+                        return r;
+                    }
                     match instance_method(v, dunder) {
                         Some(method) => self.call(&method, &[], &[], &globals),
                         None => unary_op(&v.native_value().unwrap_or_else(|| v.clone()), op),
@@ -11065,6 +11069,35 @@ impl Interpreter {
     /// The Python method of `(self)` a unary operator (`kind` an
     /// `UnaryKind` other than `not`) calls on `inst`. `None` for anything
     /// else.
+    /// `+v` (`kind` 0) or `-v` (1) of a natively served instance (a
+    /// `timedelta`, a `Decimal`) whose class resolves the operator method
+    /// to a native with a pure fast half: the half's result, when it
+    /// gives one.
+    pub(crate) fn unary_native_fast(&self, v: &Object, kind: u32) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() == 0 {
+            return None;
+        }
+        let name = match kind {
+            0 => "__pos__",
+            1 => "__neg__",
+            _ => return None,
+        };
+        let Object::Builtin(b) = cls.lookup(name)? else {
+            return None;
+        };
+        if !b.binds_instance {
+            return None;
+        }
+        let Some(LeafKind::Fast(f)) = self.leaf_call_kind(&b) else {
+            return None;
+        };
+        f(std::slice::from_ref(v))?.ok()
+    }
+
     pub(crate) fn unary_dunder_function(
         inst: &PyInstance,
         kind: u32,
@@ -14952,9 +14985,7 @@ impl Interpreter {
                             }
                             // Two natively served instances (see
                             // `stdlib::datetime_native`), out of line.
-                            (Object::Instance(i), Object::Instance(_))
-                                if i.cls_raw().native_kind.get() != 0 =>
-                            {
+                            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
                                 let r = match Self::core_native_compare(kind, a, b) {
                                     Some(Ok(r))
                                         if Self::core_droppable(a) && Self::core_droppable(b) =>
@@ -31794,9 +31825,7 @@ impl Interpreter {
                             a.partial_cmp(b)
                         }
                         (Object::Str(a), Object::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
-                        (Object::Instance(i), Object::Instance(_))
-                            if i.cls_raw().native_kind.get() != 0 =>
-                        {
+                        (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
                             // Natively served operands (see
                             // `stdlib::datetime_native`): the result is
                             // already the answer.
@@ -34938,6 +34967,14 @@ impl Interpreter {
         if !std::ptr::eq(cls, b.cls_raw()) {
             return None;
         }
+        // Two natively served values (dates, times, `Decimal`s): their
+        // native comparison.
+        if cls.native_kind.get() != 0 {
+            return match Self::core_native_compare(CompareKind::Eq, stored, key)? {
+                Ok(Object::Bool(b)) => Some(b),
+                _ => None,
+            };
+        }
         // (Memoized for the class's version.)
         let f = Self::instance_dunder_function(
             a,
@@ -34993,6 +35030,7 @@ impl Interpreter {
                     NativeTruth::PyLen => Ok((std::ptr::null(), true, PY_LEN_TRUTH)),
                     NativeTruth::PyBool(_) => Ok((std::ptr::null(), false, PY_BOOL_TRUTH)),
                     NativeTruth::Payload => Ok((std::ptr::null(), false, PAYLOAD_TRUTH)),
+                    NativeTruth::FastBool(_) => Ok((std::ptr::null(), false, FAST_BOOL_TRUTH)),
                     NativeTruth::Decline => Err(false),
                 }
             };
@@ -35016,6 +35054,18 @@ impl Interpreter {
         };
         if op == PAYLOAD_TRUTH {
             return payload_truth(v);
+        }
+        // A native `__bool__`'s fast half (what it declines is the full
+        // path's).
+        if op == FAST_BOOL_TRUTH {
+            let f = match &*self.core_truth.borrow() {
+                Some((_, NativeTruth::FastBool(f))) => *f,
+                _ => return None,
+            };
+            return match f(std::slice::from_ref(v))? {
+                Ok(Object::Bool(b)) => Some(b),
+                _ => None,
+            };
         }
         // A Python `__len__` evaluated in place, or the full path's.
         if op == PY_LEN_TRUTH {
@@ -35183,6 +35233,12 @@ impl Interpreter {
                     } else {
                         let op = leaf_builtins::jit_method_op(&b).unwrap_or(0);
                         NativeTruth::Bool(b, op)
+                    };
+                }
+                Some(Object::Builtin(b)) if b.binds_instance && !is_len => {
+                    return match self.leaf_call_kind(&b) {
+                        Some(LeafKind::Fast(f)) => NativeTruth::FastBool(f),
+                        _ => NativeTruth::Decline,
                     };
                 }
                 Some(Object::Function(_)) if is_len => return NativeTruth::PyLen,
@@ -40976,14 +41032,22 @@ impl Interpreter {
                                 UnaryKind::Pos => "__pos__",
                                 _ => "__invert__",
                             };
-                            match instance_method(&v, dunder) {
-                                Some(method) => self.call(&method, &[], &[], &g)?,
-                                // No user override: a built-in numeric subclass
-                                // (`class C(complex)`, `class C(int)`, …) applies
-                                // the base type's unary op to its native payload,
-                                // matching CPython's inherited slot.
-                                None => {
-                                    unary_op(&v.native_value().unwrap_or_else(|| v.clone()), kind)?
+                            // (A native dunder's body directly: `-td`,
+                            // `+dec`.)
+                            if let Some(r) = instance_native_dunder(&v, dunder, None) {
+                                r?
+                            } else {
+                                match instance_method(&v, dunder) {
+                                    Some(method) => self.call(&method, &[], &[], &g)?,
+                                    // No user override: a built-in numeric
+                                    // subclass (`class C(complex)`,
+                                    // `class C(int)`, …) applies the base
+                                    // type's unary op to its native payload,
+                                    // matching CPython's inherited slot.
+                                    None => unary_op(
+                                        &v.native_value().unwrap_or_else(|| v.clone()),
+                                        kind,
+                                    )?,
                                 }
                             }
                         }
@@ -49729,6 +49793,10 @@ impl Interpreter {
         v: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // (A native `__abs__`'s body directly: `abs(td)`, `abs(dec)`.)
+        if let Some(r) = instance_native_dunder(v, "__abs__", None) {
+            return r;
+        }
         if let Some(method) = instance_method(v, "__abs__") {
             return self.call(&method, &[], &[], globals);
         }
@@ -49779,6 +49847,10 @@ impl Interpreter {
                     };
                     return self.call_dunder_function(f, call_args);
                 }
+            }
+            // (A native `__round__`'s body directly: `round(dec, 2)`.)
+            if let Some(r) = instance_native_dunder(value, "__round__", args.get(1)) {
+                return r;
             }
             if let Some(method) = instance_method(value, "__round__") {
                 let extra: &[Object] = if args.len() >= 2 { &args[1..2] } else { &[] };
@@ -50784,6 +50856,10 @@ impl Interpreter {
                     if let Object::Foreign(s) = other {
                         return self.check_int_result(other, "__int__", crate::foreign::as_int(s)?);
                     }
+                    // (A native `__int__`'s body directly: `int(dec)`.)
+                    if let Some(r) = instance_native_dunder(other, "__int__", None) {
+                        return self.check_int_result(other, "__int__", r?);
+                    }
                     if let Some(method) = instance_method(other, "__int__") {
                         let r = self.call(&method, &[], &[], globals)?;
                         return self.check_int_result(other, "__int__", r);
@@ -50924,6 +51000,10 @@ impl Interpreter {
                         let r = self.call_dunder_function(f, std::slice::from_ref(other))?;
                         return self.check_float_result(other, r);
                     }
+                }
+                // (A native `__float__`'s body directly: `float(dec)`.)
+                if let Some(r) = instance_native_dunder(other, "__float__", None) {
+                    return self.check_float_result(other, r?);
                 }
                 if let Some(method) = instance_method(other, "__float__") {
                     let r = self.call(&method, &[], &[], globals)?;
@@ -59160,6 +59240,17 @@ impl Interpreter {
         if let Some(r) = Self::seq_payload_binop(a, b, op) {
             return r;
         }
+        // A natively served left operand (a `datetime`, `date`,
+        // `timedelta` or `Decimal`): the operation in place, as compiled
+        // code's `BINARY_OP` has it (`sum`, `functools.reduce`, the
+        // `operator` functions).
+        if let Object::Instance(ia) = a {
+            if ia.cls_raw().native_kind.get() != 0 {
+                if let Some(r) = Self::core_native_binop(op, a, b) {
+                    return r;
+                }
+            }
+        }
         let (dunder, rdunder) = binop_dunders(op);
         // The one Python method CPython's `binary_op1` would run (see
         // `binop_instance_dunder`: two plain instances of one class, whose
@@ -59920,6 +60011,15 @@ impl Interpreter {
         if let Some(r) = native_scalar_compare(a, b, op) {
             return Ok(r);
         }
+        // A natively served pair (see `rich_compare_obj`), ahead of the
+        // layers between here and there.
+        if let Object::Instance(ia) = a {
+            if ia.cls_raw().native_kind.get() != 0 {
+                if let Some(Ok(Object::Bool(r))) = Self::core_native_compare(op, a, b) {
+                    return Ok(r);
+                }
+            }
+        }
         // A plain instance's pure-leaf comparison method, evaluated in
         // place (`min`/`max`, `in` and `list.index` over a class's
         // instances), ahead of the protocol's lookups and call layers.
@@ -60035,6 +60135,17 @@ impl Interpreter {
     ) -> Result<Object, RuntimeError> {
         if let Some(r) = plain_compare(a, b, op) {
             return Ok(Object::Bool(r));
+        }
+        // A natively served pair (two `datetime`s, `date`s, `time`s,
+        // `timedelta`s or `Decimal`s): compared in place, as compiled
+        // code's `COMPARE_OP` compares them, for the native algorithms
+        // (`sorted`, `max`, `in`, `bisect`, a tuple's items).
+        if let Object::Instance(ia) = a {
+            if ia.cls_raw().native_kind.get() != 0 {
+                if let Some(Ok(r @ Object::Bool(_))) = Self::core_native_compare(op, a, b) {
+                    return Ok(r);
+                }
+            }
         }
         // A struct sequence compares as its tuple, against a tuple or one
         // of its own type (`sys.version_info >= (3, 8)`). (A struct
@@ -96623,6 +96734,9 @@ enum NativeTruth {
     PyLen,
     /// A Python `__bool__`: its result when it evaluates as a pure leaf.
     PyBool(Rc<crate::object::PyFunction>),
+    /// A native `__bool__` with a pure fast half (a `timedelta`'s, a
+    /// `Decimal`'s): the half's answer, when it gives one.
+    FastBool(leaf_builtins::Fast),
     /// A subclass of a builtin value or container type whose `__bool__` and
     /// `__len__` are builtin: its native payload's truth.
     Payload,
@@ -96636,6 +96750,8 @@ const PY_LEN_TRUTH: u8 = u8::MAX;
 const PY_BOOL_TRUTH: u8 = u8::MAX - 1;
 /// [`NativeTruth::Payload`]'s.
 const PAYLOAD_TRUTH: u8 = u8::MAX - 2;
+/// [`NativeTruth::FastBool`]'s.
+const FAST_BOOL_TRUTH: u8 = u8::MAX - 3;
 
 /// The truth of `v`'s native payload, `v` an instance of a class whose
 /// truth is its payload's (see [`NativeTruth::Payload`]): `None` for a
