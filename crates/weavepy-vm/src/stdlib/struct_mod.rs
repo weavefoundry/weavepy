@@ -1443,7 +1443,7 @@ fn array_slice_fast(recv: &Object, sl: &crate::object::PySlice) -> Option<Object
 fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
     let (code, items) = match args {
         [Object::Str(code)] => (code, None),
-        [Object::Str(code), Object::List(items)] => (code, Some(items)),
+        [Object::Str(code), items @ (Object::List(_) | Object::Tuple(_))] => (code, Some(items)),
         _ => return None,
     };
     let [typecode] = *code.as_bytes() else {
@@ -1474,14 +1474,19 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
         return None;
     }
     let mut buf = Vec::new();
-    if let Some(items) = items {
-        let items = items.try_borrow().ok()?;
+    let mut pack_all = |items: &[Object]| -> Option<()> {
         buf.reserve(items.len() * size);
         let mut packed = [0u8; 8];
-        for v in items.iter() {
+        for v in items {
             let n = array_item_write(typecode, v, &mut packed)?;
             buf.extend_from_slice(&packed[..n]);
         }
+        Some(())
+    };
+    match items {
+        Some(Object::List(items)) => pack_all(&items.try_borrow().ok()?)?,
+        Some(Object::Tuple(items)) => pack_all(items)?,
+        _ => {}
     }
     // (`_KINDS` and `_INT_RANGES`: an int's range by width and sign.)
     let (kind, lo, hi) = match typecode {
@@ -1582,6 +1587,327 @@ pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
             .map(|raw| array_item_read(typecode, raw))
             .collect()
     })
+}
+
+/// The typecode and buffer of an instance of the `array` class or of a
+/// subclass of it (the methods below read the buffer itself, as
+/// CPython's C methods do, whatever a subclass overrides).
+fn array_instance_parts(recv: &Object) -> Option<(u8, Rc<RefCell<Vec<u8>>>)> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let array = ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed);
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != array
+        && !cls
+            .mro
+            .borrow()
+            .iter()
+            .any(|t| Rc::as_ptr(t) as usize == array)
+    {
+        return None;
+    }
+    array_parts(recv)
+}
+
+/// `on_match(i)` for each item of a numeric array equal to the plain
+/// number `value`, in order, until it answers `true`. `None` (having
+/// called nothing that matters) when the array or the value isn't one
+/// the comparison settles natively.
+fn array_matches(
+    recv: &Object,
+    value: &Object,
+    mut on_match: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    if !matches!(value, Object::Int(_) | Object::Float(_) | Object::Bool(_)) {
+        return None;
+    }
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let buf = buf.try_borrow().ok()?;
+    // (A caller's answer counts only when the whole scan settles: an
+    // item this can't read, or compare, declines it.)
+    for (i, raw) in buf.chunks_exact(size).enumerate() {
+        let item = array_item_read(typecode, raw)?;
+        let equal = match (&item, value) {
+            (Object::Int(x), Object::Int(y)) => x == y,
+            (Object::Float(x), Object::Float(y)) => x == y,
+            _ => crate::plain_compare(&item, value, weavepy_compiler::CompareKind::Eq)?,
+        };
+        if equal && on_match(i) {
+            break;
+        }
+    }
+    Some(())
+}
+
+/// The array class's native `__contains__` (its address), and the class
+/// version at which the class was last found to keep it.
+static ARRAY_CONTAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_CONTAINS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `item in a` for the membership test in compiled code: a plain number
+/// in an instance of the `array` class itself, while the class keeps its
+/// native `__contains__`. `None` for anything else.
+pub(crate) fn array_contains_leaf(
+    inst: &crate::types::PyInstance,
+    recv: &Object,
+    item: &Object,
+) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != ARRAY_CONTAINS_VER.load(Relaxed) {
+        let want = ARRAY_CONTAINS.load(Relaxed);
+        if want == 0
+            || !matches!(cls.lookup("__contains__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want)
+        {
+            return None;
+        }
+        ARRAY_CONTAINS_VER.store(ver, Relaxed);
+    }
+    let mut found = false;
+    array_matches(recv, item, |_| {
+        found = true;
+        true
+    })?;
+    Some(found)
+}
+
+/// `v in a` for a plain number.
+fn array_contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let mut found = false;
+    array_matches(recv, value, |_| {
+        found = true;
+        true
+    })?;
+    Some(Ok(Object::Bool(found)))
+}
+
+/// `a.count(v)` for a plain number.
+fn array_count_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let mut n = 0i64;
+    array_matches(recv, value, |_| {
+        n += 1;
+        false
+    })?;
+    Some(Ok(Object::Int(n)))
+}
+
+/// The first index of the plain number `value` in `recv`.
+fn array_first_index(recv: &Object, value: &Object) -> Option<Option<usize>> {
+    let mut at = None;
+    array_matches(recv, value, |i| {
+        at = Some(i);
+        true
+    })?;
+    Some(at)
+}
+
+/// `a.index(v)` for a plain number the array holds (a miss, and the
+/// bounded forms, are the Python method's).
+fn array_index_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let at = array_first_index(recv, value)??;
+    Some(Ok(Object::Int(at as i64)))
+}
+
+/// The bytes `lo..hi` of an unexported array's buffer removed.
+fn array_drain(buf: &Rc<RefCell<Vec<u8>>>, lo: usize, hi: usize) -> Option<()> {
+    if crate::object::bytearray_is_exported(buf) {
+        return None;
+    }
+    buf.try_borrow_mut().ok()?.drain(lo..hi);
+    Some(())
+}
+
+/// `a.remove(v)` for a plain number the array holds, while no view of
+/// it is exported.
+fn array_remove_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let at = array_first_index(recv, value)??;
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    array_drain(&buf, at * size, at * size + size)?;
+    Some(Ok(Object::None))
+}
+
+/// `a.pop()` and `a.pop(i)` for a plain index in range, while no view
+/// of the array is exported.
+fn array_pop_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, index) = match args {
+        [recv] => (recv, -1),
+        [recv, Object::Int(i)] => (recv, *i),
+        _ => return None,
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let (off, item) = {
+        let b = buf.try_borrow().ok()?;
+        let n = (b.len() / size) as i64;
+        let at = if index < 0 { index + n } else { index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        (off, array_item_read(typecode, &b[off..off + size])?)
+    };
+    array_drain(&buf, off, off + size)?;
+    Some(Ok(item))
+}
+
+/// `a.insert(i, v)` for a plain index and a plain value the item holds,
+/// while no view of the array is exported.
+fn array_insert_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, Object::Int(index), value] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let mut packed = [0u8; 8];
+    let size = array_item_write(typecode, value, &mut packed)?;
+    if crate::object::bytearray_is_exported(&buf) {
+        return None;
+    }
+    let mut b = buf.try_borrow_mut().ok()?;
+    let n = (b.len() / size) as i64;
+    let at = if *index < 0 {
+        (*index + n).max(0)
+    } else {
+        (*index).min(n)
+    };
+    let off = at as usize * size;
+    b.splice(off..off, packed[..size].iter().copied());
+    Some(Ok(Object::None))
+}
+
+/// `del a[i]` for a plain index in range and `del a[i:j]`, while no view
+/// of the array is exported.
+fn array_delitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, key] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let len = buf.try_borrow().ok()?.len();
+    let (lo, hi) = match key {
+        Object::Int(i) => {
+            let n = (len / size) as i64;
+            let at = if *i < 0 { *i + n } else { *i };
+            if !(0..n).contains(&at) {
+                return None;
+            }
+            (at as usize * size, at as usize * size + size)
+        }
+        Object::Slice(sl) => array_byte_run(sl, len, size)?,
+        _ => return None,
+    };
+    array_drain(&buf, lo, hi)?;
+    Some(Ok(Object::None))
+}
+
+/// `a.extend(b)` for another array of the same typecode, while no view
+/// of `a` is exported.
+fn array_extend_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, other] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let (other_code, source) = array_instance_parts(other)?;
+    if typecode != other_code || crate::object::bytearray_is_exported(&buf) {
+        return None;
+    }
+    // (`a.extend(a)` reads its own bytes first.)
+    let data = source.try_borrow().ok()?.clone();
+    buf.try_borrow_mut().ok()?.extend_from_slice(&data);
+    Some(Ok(Object::None))
+}
+
+/// `a.reverse()` of a numeric array: its items swapped end for end, in
+/// place.
+fn array_reverse_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let mut b = buf.try_borrow_mut().ok()?;
+    let n = b.len() / size;
+    for i in 0..n / 2 {
+        let (lo, hi) = (i * size, (n - 1 - i) * size);
+        for k in 0..size {
+            b.swap(lo + k, hi + k);
+        }
+    }
+    Some(Ok(Object::None))
+}
+
+/// `a.tobytes()`: a copy of the buffer.
+fn array_tobytes_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (_, buf) = array_instance_parts(recv)?;
+    let bytes = Object::new_bytes(buf.try_borrow().ok()?.as_slice());
+    Some(Ok(bytes))
+}
+
+/// Whether two arrays of the `array` class itself with one numeric
+/// typecode hold equal items: ints by their bytes, floats by value (a
+/// NaN equals nothing, the zeros equal each other).
+fn array_items_equal(a: &Object, b: &Object) -> Option<bool> {
+    let (typecode, x) = array_instance_parts(a)?;
+    let (other_code, y) = array_instance_parts(b)?;
+    if typecode != other_code {
+        return None;
+    }
+    array_item_size(typecode)?;
+    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    Some(match typecode {
+        b'f' => {
+            let (p, q) = (x.as_chunks::<4>().0, y.as_chunks::<4>().0);
+            x.len() == y.len()
+                && p.iter()
+                    .zip(q)
+                    .all(|(p, q)| f32::from_ne_bytes(*p) == f32::from_ne_bytes(*q))
+        }
+        b'd' => {
+            let (p, q) = (x.as_chunks::<8>().0, y.as_chunks::<8>().0);
+            x.len() == y.len()
+                && p.iter()
+                    .zip(q)
+                    .all(|(p, q)| f64::from_ne_bytes(*p) == f64::from_ne_bytes(*q))
+        }
+        _ => *x == *y,
+    })
+}
+
+/// `a == b` of two arrays (see [`array_items_equal`]).
+fn array_eq_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    array_items_equal(a, b).map(|eq| Ok(Object::Bool(eq)))
+}
+
+/// `a != b` of two arrays (see [`array_items_equal`]).
+fn array_ne_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    array_items_equal(a, b).map(|eq| Ok(Object::Bool(!eq)))
 }
 
 /// `a.tolist()` of an array of machine ints or floats: its items read
@@ -2161,7 +2487,19 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             "_array_methods() expects the array class and its iterator's",
         ));
     };
-    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 8] = [
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 20] = [
+        (cls, "pop", array_pop_fast),
+        (cls, "insert", array_insert_fast),
+        (cls, "remove", array_remove_fast),
+        (cls, "extend", array_extend_fast),
+        (cls, "reverse", array_reverse_fast),
+        (cls, "count", array_count_fast),
+        (cls, "index", array_index_fast),
+        (cls, "tobytes", array_tobytes_fast),
+        (cls, "__contains__", array_contains_fast),
+        (cls, "__delitem__", array_delitem_fast),
+        (cls, "__eq__", array_eq_fast),
+        (cls, "__ne__", array_ne_fast),
         (cls, "tolist", array_tolist_fast),
         (cls, "__getitem__", array_getitem_fast),
         (cls, "__add__", array_add_fast),
@@ -2200,6 +2538,9 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
         let method = fast_method(owner, name, fast, orig, false);
         if let ("__next__", Object::Builtin(b)) = (name, &method) {
             ARRAY_ITER_NEXT.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let ("__contains__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_CONTAINS.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
         }
         out.push(Object::new_tuple(vec![
             Object::Type(owner.clone()),

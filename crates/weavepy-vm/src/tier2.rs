@@ -5187,7 +5187,8 @@ fn pin_identity(v: &Object) -> usize {
 }
 
 /// The [`CallCtx::pin_memo`] home entry for an object identity, whose set
-/// (`s ^ w` for each of [`PIN_MEMO_WAYS`]) it may sit in. The address is mixed multiplicatively: allocations a
+/// (`s ^ w` for each of [`PIN_MEMO_WAYS`], four entries that lie together)
+/// it may sit in. The address is mixed multiplicatively: allocations a
 /// fixed stride apart (a loop's few instances) would otherwise share
 /// entries, and each would evict the other on every read.
 #[inline]
@@ -5199,17 +5200,27 @@ fn pin_memo_slot(id: usize) -> usize {
 /// Pin indices recently handed out, each beside a tag of the identity it
 /// was handed out for (see [`pin_memo_tag`]). A tag only screens: a match
 /// is checked against the pin it names, so a stale or colliding entry is a
-/// miss, and a miss compares the set's tags without reading any pin.
+/// miss, and a miss compares the set's tags without reading any pin. An
+/// entry holds its tag beside its index, and a set's entries lie together
+/// (32 bytes): a lookup reads one stretch of memory, not one per field.
 #[derive(Clone, Copy)]
 struct PinMemo {
-    ix: [u32; PIN_MEMO],
-    tag: [u32; PIN_MEMO],
+    entries: [PinMemoEntry; PIN_MEMO],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PinMemoEntry {
+    tag: u32,
+    ix: u32,
 }
 
 impl PinMemo {
     const EMPTY: PinMemo = PinMemo {
-        ix: [u32::MAX; PIN_MEMO],
-        tag: [0; PIN_MEMO],
+        entries: [PinMemoEntry {
+            tag: 0,
+            ix: u32::MAX,
+        }; PIN_MEMO],
     };
 }
 
@@ -5219,14 +5230,16 @@ fn pin_memo_tag(id: usize) -> u32 {
     ((id >> 3) as u32) | 1
 }
 
-/// The entry of `id`'s set whose tag is its own, if one is.
+/// The pin index in the entry of `id`'s set whose tag is its own, if one
+/// is (the identity's own entry first).
 #[inline]
 fn pin_memo_find(id: usize, memo: &PinMemo) -> Option<usize> {
     let s = pin_memo_slot(id);
     let tag = pin_memo_tag(id);
     (0..PIN_MEMO_WAYS)
-        .map(|w| s ^ w)
-        .find(|&k| memo.tag[k] == tag)
+        .map(|w| &memo.entries[s ^ w])
+        .find(|e| e.tag == tag)
+        .map(|e| e.ix as usize)
 }
 
 /// The pin that already holds this very object, when `memo` remembers
@@ -5238,7 +5251,7 @@ fn pin_memo_hit(v: &Object, pins: &PinTable, memo: &PinMemo) -> Option<u64> {
     if id == 0 {
         return None;
     }
-    let hint = memo.ix[pin_memo_find(id, memo)?] as usize;
+    let hint = pin_memo_find(id, memo)?;
     match pins.get(hint) {
         Some(Pin::Obj(p)) if pin_identity(p) == id => Some(hint as u64),
         _ => None,
@@ -5253,7 +5266,7 @@ fn list_pin_memo_hit(
     pins: &PinTable,
     memo: &PinMemo,
 ) -> Option<u64> {
-    let hint = memo.ix[pin_memo_find(Rc::as_ptr(l) as usize, memo)?] as usize;
+    let hint = pin_memo_find(Rc::as_ptr(l) as usize, memo)?;
     match pins.get(hint) {
         Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(hint as u64),
         _ => None,
@@ -5277,10 +5290,12 @@ fn pin_memo_note(p: &Pin, ix: usize, memo: &mut PinMemo) {
     let tag = pin_memo_tag(id);
     let k = (0..PIN_MEMO_WAYS)
         .map(|w| s ^ w)
-        .find(|&k| memo.tag[k] == tag || memo.tag[k] == 0 || memo.ix[k] as usize >= ix)
+        .find(|&k| {
+            let e = &memo.entries[k];
+            e.tag == tag || e.tag == 0 || e.ix as usize >= ix
+        })
         .unwrap_or(s ^ (ix % PIN_MEMO_WAYS));
-    memo.tag[k] = tag;
-    memo.ix[k] = ix as u32;
+    memo.entries[k] = PinMemoEntry { tag, ix: ix as u32 };
 }
 
 /// Pin `v` in `pins`, reusing the pin that already holds this very object

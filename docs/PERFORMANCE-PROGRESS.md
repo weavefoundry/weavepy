@@ -4140,6 +4140,23 @@ branch and pull request.
     1.17, `date.fromordinal(n)` 5.33 to 0.86, `str(dt)` 4.00 to 0.51,
     `hash(dt)` 3.91 to 1.35, `GLOBAL_DATE.year` 1.70 to 0.67, and
     `copy.copy()` of a slotted instance 1.50 to 1.34.
+  - A `for` loop over an `OrderedDict`, or over its `keys()`, `values()`
+    or `items()` view, left compiled code at `GET_ITER` to call the
+    native `__iter__` through the interpreter and registered the iterator
+    with the collector; the loop now builds the order iterator in place,
+    unregistered like a plain dict's. `array.array`'s `pop`, `insert`,
+    `remove`, `extend`, `reverse`, `count`, `index`, `tobytes`, `in`,
+    `del` and `==` were Python methods over a list copy of the array;
+    they have native halves that read the buffer (for subclasses too, as
+    CPython's C methods do), and a tuple builds an array natively. A
+    multi-name `operator.attrgetter` reads plain attributes without a
+    frame. Tier 2's pin memo keeps each tag beside its pin index, a
+    set's entries together, so a lookup reads one stretch of memory.
+    Against CPython: `for k in od` 3.97 to 1.66 times, `for k, v in
+    od.items()` 3.07 to 1.82, `attrgetter("x", "y")(p)` 3.66 to 1.79,
+    `a.append(x); a.pop()` 6.62 to 0.98, `a.insert(0, x); a.remove(x)`
+    12.19 to 1.24, `a.index(x); a.count(x)` 1.39 to 0.45, and
+    `array("i", (1, 2, 3))` 4.23 to 1.01.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

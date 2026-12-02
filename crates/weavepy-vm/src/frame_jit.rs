@@ -20425,9 +20425,12 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             else {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
+                // An array, or a view of an `OrderedDict`
+                // (`for k, v in od.items()`), likewise.
                 if droppable(v) {
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
                         .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
+                        .or_else(|| crate::stdlib::collections_odict::iter_lane(v))
                     {
                         crate::drop_hot(std::mem::replace(&mut *at, it));
                         return 0;
@@ -20441,6 +20444,14 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 || !cls.dunder(crate::types::Dunder::Iter).builtin_owner()
                 || !droppable(v)
             {
+                // An `OrderedDict` (`for k in od`): the order iterator its
+                // native `__iter__` builds, which runs no code.
+                if droppable(v) && matches!(native, Object::Dict(_)) {
+                    if let Some(it) = crate::stdlib::collections_odict::iter_lane(v) {
+                        crate::drop_hot(std::mem::replace(&mut *at, it));
+                        return 0;
+                    }
+                }
                 return 1;
             }
             let Ok(it) = native.make_iter() else {

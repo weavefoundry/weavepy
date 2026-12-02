@@ -192,11 +192,26 @@ pub(crate) fn order_iter(
     kind: DictViewKind,
     reverse: bool,
 ) -> Object {
+    let it = order_iter_untracked(od, main, order, kind, reverse);
+    crate::gc_trace::track(&it);
+    it
+}
+
+/// [`order_iter`]'s iterator, unknown to the collector: for one that
+/// nothing but a `for` loop's stack will hold (a plain dict's iterator is
+/// never tracked either).
+fn order_iter_untracked(
+    od: &Object,
+    main: Rc<RefCell<DictData>>,
+    order: Rc<RefCell<DictData>>,
+    kind: DictViewKind,
+    reverse: bool,
+) -> Object {
     let len = order.borrow().len();
     // The order's state is captured now, as CPython's iterator snapshots
     // `od_state` at creation.
     let watch = Some(crate::object::DictWatch::new(&order));
-    let it = Object::Iter(Rc::new(RefCell::new(PyIterator::DictKeys {
+    Object::Iter(Rc::new(RefCell::new(PyIterator::DictKeys {
         kind,
         index: if reverse { len } else { 0 },
         dict: Some(order),
@@ -205,9 +220,7 @@ pub(crate) fn order_iter(
         reverse,
         owner: Some(od.clone()),
         odict: Some(main),
-    })));
-    crate::gc_trace::track(&it);
-    it
+    })))
 }
 
 /// `OrderedDict.__setitem__(self, key, value)`.
@@ -342,6 +355,80 @@ fn native_iter(cls: &TypeObject, i: usize) -> bool {
     matches!(cls.lookup("__iter__"), Some(Object::Builtin(b))
         if Rc::as_ptr(&b) as usize == ours && ours != 0)
         && cls.lookup("__length_hint__").is_none()
+}
+
+/// The version tokens of the classes last found to keep each native
+/// `__iter__` of [`ITER_BUILTINS`] (and, for the dict's, to be an
+/// `OrderedDict` class).
+static ITER_LANE_VER: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Which of [`ITER_BUILTINS`] `cls`'s `__iter__` is (0 the dict's, for an
+/// `OrderedDict` class only; then the keys, values and items views'),
+/// remembered for the class version last asked about.
+fn native_iter_index(cls: &TypeObject) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ver = cls.attr_version.get();
+    if ver != 0 {
+        if let Some(i) = (0..4).find(|&i| ITER_LANE_VER[i].load(Relaxed) == ver) {
+            return Some(i);
+        }
+    }
+    let Some(Object::Builtin(b)) = cls.lookup("__iter__") else {
+        return None;
+    };
+    let ours = Rc::as_ptr(&b) as usize;
+    let i = (0..4).find(|&i| ITER_BUILTINS[i].load(Relaxed) == ours && ours != 0)?;
+    if i == 0 && !is_odict_class(cls) {
+        return None;
+    }
+    if ver != 0 {
+        ITER_LANE_VER[i].store(ver, Relaxed);
+    }
+    Some(i)
+}
+
+/// `iter(v)` for a `for` loop's `GET_ITER` in compiled code, where `v` is
+/// an `OrderedDict` (or a subclass's instance) or one of its keys, values
+/// or items views and its class keeps the native `__iter__`: the order
+/// iterator that method builds, which runs no code. `None` for anything
+/// else.
+pub(crate) fn iter_lane(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    let i = native_iter_index(inst.cls_raw())?;
+    // (The dict itself, or the view's `_mapping`.)
+    let od = if i == 0 {
+        v.clone()
+    } else {
+        inst.slots.try_borrow().ok()?.get("_mapping").cloned()?
+    };
+    let Object::Instance(oi) = &od else {
+        return None;
+    };
+    let Some(Object::Dict(main)) = oi.native.get() else {
+        return None;
+    };
+    if i != 0 && !is_odict_class(oi.cls_raw()) {
+        return None;
+    }
+    // (An order made on first use needs the slots free.)
+    let order = match peek_order(oi) {
+        Some(order) => order,
+        None => {
+            if oi.slots.try_borrow_mut().is_err() {
+                return None;
+            }
+            order_of(oi)
+        }
+    };
+    let kind = match i {
+        0 | 1 => DictViewKind::Keys,
+        2 => DictViewKind::Values,
+        _ => DictViewKind::Items,
+    };
+    Some(order_iter_untracked(&od, main.clone(), order, kind, false))
 }
 
 /// `list(view)` of a keys, values or items view of an exact `OrderedDict`

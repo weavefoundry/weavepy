@@ -33502,11 +33502,15 @@ impl Interpreter {
                     crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS),
                     "__contains__",
                 ) else {
-                    // A deque of plain items, or a `ChainMap` over exact
-                    // dicts (their native `__contains__`).
+                    // A deque of plain items, a `ChainMap` over exact
+                    // dicts, or a number in an `array` (their native
+                    // `__contains__`).
                     return crate::stdlib::collections_native::deque_contains_fast(inst, item)
                         .or_else(|| {
                             crate::stdlib::collections_native::chainmap_contains_fast(inst, item)
+                        })
+                        .or_else(|| {
+                            crate::stdlib::struct_mod::array_contains_leaf(inst, container, item)
                         });
                 };
                 // SAFETY: the running thread's interpreter, under the GIL;

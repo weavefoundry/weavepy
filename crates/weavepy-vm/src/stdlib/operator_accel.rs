@@ -530,27 +530,37 @@ fn itemgetter_call(args: &[Object]) -> Result<Object, RuntimeError> {
     })
 }
 
-/// `attrgetter.__call__`'s leaf half: one attribute name without dots, read
-/// off the operand as `getattr(obj, name)`'s leaf reads it (an instance's
-/// own value, a class function bound, a plain class value, a named tuple's
-/// field) when that runs no code. Anything else declines to the full body.
+/// `attrgetter.__call__`'s leaf half: attribute names without dots, each
+/// read off the operand as `getattr(obj, name)`'s leaf reads it (an
+/// instance's own value, a class function bound, a plain class value, a
+/// named tuple's field) when that runs no code: the one value, or the
+/// tuple of several. Anything else declines to the full body, nothing
+/// having run.
 fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Instance(inst), obj] = args else {
         return None;
     };
-    // SAFETY: a view that ends with the read, which runs no code (so
+    // SAFETY: a view that ends with the reads, which run no code (so
     // nothing can rebind the getter's names meanwhile).
     let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?.get_hinted(0, "_attrs")? else {
         return None;
     };
-    let [name @ Object::Str(s)] = &attrs[..] else {
-        return None;
-    };
     // (Names are short: a plain scan beats `memchr`'s set-up.)
-    if s.as_bytes().contains(&b'.') {
-        return None;
+    let dotless = |name: &Object| matches!(name, Object::Str(s) if !s.as_bytes().contains(&b'.'));
+    match &attrs[..] {
+        [name] if dotless(name) => crate::Interpreter::leaf_getattr_value(obj, name).map(Ok),
+        [a, b] if dotless(a) && dotless(b) => {
+            let x = crate::Interpreter::leaf_getattr_value(obj, a)?;
+            let y = crate::Interpreter::leaf_getattr_value(obj, b)?;
+            Some(Ok(Object::new_tuple_array([x, y])))
+        }
+        names if !names.is_empty() && names.iter().all(dotless) => names
+            .iter()
+            .map(|name| crate::Interpreter::leaf_getattr_value(obj, name))
+            .collect::<Option<Vec<Object>>>()
+            .map(|values| Ok(Object::new_tuple(values))),
+        _ => None,
     }
-    crate::Interpreter::leaf_getattr_value(obj, name).map(Ok)
 }
 
 /// The one dotless name an `attrgetter(name)` holds, when `f` is an
