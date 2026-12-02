@@ -6327,7 +6327,25 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 args.len() - 1
             )));
         }
-        if let Some(src) = args.get(1) {
+        // An exact dict into an empty one (`MyDict(d)`, what a dict
+        // subclass's construction from a dict comes to): its table copied
+        // whole, as `dict(d)` copies it, the keys hashed and told apart
+        // when they were stored.
+        let mut copied = false;
+        if let Some(Object::Dict(from)) = args.get(1) {
+            if !Rc::ptr_eq(from, target) {
+                let copy = from.try_borrow().ok().map(|from| from.clone());
+                if let (Some(copy), Ok(mut t)) = (copy, target.try_borrow_mut()) {
+                    if t.is_empty() {
+                        let old = std::mem::replace(&mut *t, copy);
+                        drop(t);
+                        drop(old);
+                        copied = true;
+                    }
+                }
+            }
+        }
+        if let Some(src) = args.get(1).filter(|_| !copied) {
             let interp = reenter()?;
             let globals = interp.builtins_dict();
             let merged: Vec<(DictKey, Object)> =

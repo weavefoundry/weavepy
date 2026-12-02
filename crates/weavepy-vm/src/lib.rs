@@ -91220,6 +91220,12 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "walk" | "strptime" | "tokens" | "ParserCreate" | "_namespaces"
             | "_serialize_xml" | "_set_running_loop" | "get_asyncgen_hooks"
             | "set_asyncgen_hooks"
+            // `decimal.getcontext` (the thread's context), `dict.fromkeys`
+            // (an iterable's items come through reentrant calls),
+            // `hmac.compare_digest`, `zlib.decompressobj` and `json`'s
+            // scanner constructor
+            | "getcontext" | "fromkeys" | "_compare_digest" | "decompressobj"
+            | "make_scanner"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
             // struct

@@ -4315,6 +4315,23 @@ branch and pull request.
     `dec > 5` 2.56 to 0.49, `dec == 1.5` 15.94 to 0.22, `abs(dec); -dec;
     +dec` 3.30 to 2.09, and a `Decimal` as a dict key and set member
     6.05 to 3.27.
+  - A dict subclass built from a dict (`MyDict(d)`) copied the dict
+    three times: `dict.__init__` asked for the mapping as a new dict,
+    cloned each of its entries into a vector, and inserted them one by
+    one. An exact dict's table is now copied whole into an empty target,
+    as `dict(d)` copies it. Five more native functions that never read
+    the calling frame run in place from compiled code:
+    `decimal.getcontext` (which every `Decimal` method without a native
+    body calls), `dict.fromkeys`, `hmac.compare_digest`,
+    `zlib.decompressobj` and `json`'s scanner constructor. A decimal
+    context's flag mapping copied itself with `dict(self)`, which read
+    each entry through its own checked `__getitem__`; it copies its
+    entries directly. Against CPython: `MyDict(d)` 4.93 to 2.56 times,
+    `decimal.getcontext()` 6.05 to 1.57, `ctx.flags.copy()` 24.00 to
+    1.47, `decimal.Context(prec=10)` 40.85 to 24.14, `ctx.copy()` 18.97
+    to 16.37, `with decimal.localcontext(): pass` 11.19 to 9.27, and
+    `json.loads(..., object_hook=f)` with a custom encoder's `dumps`
+    1.46 to 1.23. The context objects themselves remain Python code.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -446,7 +446,9 @@ class SignalDict(SignalDictMixin, dict):
 
     def copy(self):
         self._check_valid()
-        return dict(self)
+        # (The mapping's own entries, as `dict(self)` reads them through
+        # the checked `__getitem__`, without a call a key.)
+        return dict.copy(self)
 
 ##### Context Functions ##################################################
 
