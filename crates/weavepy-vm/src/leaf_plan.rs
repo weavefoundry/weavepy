@@ -483,9 +483,17 @@ pub(super) fn len_item(v: V) -> Option<i64> {
     let n = match v {
         V::R(p) => match unsafe { &*p } {
             Object::Str(s) => crate::object::str_char_len(s),
-            Object::List(l) => l.try_borrow().ok()?.len(),
+            // SAFETY (both peeks): guard-free reads that run no code, as
+            // the evaluation's other reads are.
+            Object::List(l) => match unsafe { l.peek() } {
+                Some(xs) => xs.len(),
+                None => l.try_borrow().ok()?.len(),
+            },
             Object::Tuple(t) => t.len(),
-            Object::Dict(d) => d.try_borrow().ok()?.len(),
+            Object::Dict(d) => match unsafe { d.peek() } {
+                Some(m) => m.len(),
+                None => d.try_borrow().ok()?.len(),
+            },
             _ => return None,
         },
         _ => return None,

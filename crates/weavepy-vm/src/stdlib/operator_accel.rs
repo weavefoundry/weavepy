@@ -392,13 +392,10 @@ fn compare_fast(args: &[Object], op: CompareKind) -> Option<Result<Object, Runti
     Some(Ok(Object::Bool(r)))
 }
 
-/// Whether `f` is one of [`BINARY_FAST`]'s or [`OTHER_FAST`]'s halves,
-/// which run no code (a frameless leaf may call them).
-pub(crate) fn is_fast_half(f: crate::leaf_builtins::Fast) -> bool {
-    BINARY_FAST
-        .iter()
-        .chain(OTHER_FAST)
-        .any(|&(_, p)| std::ptr::fn_addr_eq(p, f))
+/// The module's fast halves, which read their arguments and build a fresh
+/// result (see `pure_fast_half`).
+pub(crate) fn fast_halves() -> impl Iterator<Item = crate::leaf_builtins::Fast> {
+    BINARY_FAST.iter().chain(OTHER_FAST).map(|&(_, p)| p)
 }
 
 fn binary(args: &[Object], op: BinOpKind, name: &str) -> Result<Object, RuntimeError> {

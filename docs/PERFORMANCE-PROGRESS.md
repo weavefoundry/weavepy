@@ -3960,6 +3960,15 @@ branch and pull request.
     `itemgetter` and `attrgetter`, unless a trace or profile hook is
     active (`sorted(d.items(), key=lambda kv: kv[1])` 1.39 to 0.62
     times CPython).
+  - `f(*args)` in compiled code of a warm leaf function reached the leaf
+    through three layers built for a frame view of the call. A lane ahead
+    of them now evaluates a leaf whose parameters the tuple fills exactly
+    in place, releasing the operands last first when the tuple held the
+    last references to its items, as the full call does (`f(*args)` 1.39
+    to 1.09 times CPython). Leaf plans read `len()` of a list or dict
+    without a borrow guard, and the check that a builtin's fast half only
+    reads its arguments is one set lookup instead of scanning three
+    tables.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

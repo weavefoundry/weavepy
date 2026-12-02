@@ -311,9 +311,10 @@ const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 14] = [
     ("isnan", isnan_fast),
 ];
 
-/// Whether `f` is one of [`FAST_HALVES`] (all pure).
-pub(crate) fn is_fast_half(f: crate::leaf_builtins::Fast) -> bool {
-    FAST_HALVES.iter().any(|&(_, g)| std::ptr::fn_addr_eq(g, f))
+/// The module's fast halves, which read their arguments and build a fresh
+/// result (see `pure_fast_half`).
+pub(crate) fn fast_halves() -> impl Iterator<Item = crate::leaf_builtins::Fast> {
+    FAST_HALVES.iter().map(|&(_, g)| g)
 }
 
 type FastResult = Option<Result<Object, RuntimeError>>;

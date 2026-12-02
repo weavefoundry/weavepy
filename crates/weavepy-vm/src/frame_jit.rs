@@ -18897,6 +18897,12 @@ unsafe extern "C" fn h_call_ex(
             return CALL_DECLINED;
         }
         let start = len - 4;
+        // A warm leaf function's call over a tuple that fills its
+        // parameters (`fn(*args)` in a decorator's forwarder): evaluated in
+        // place.
+        if let Some(r) = spread_leaf(st, start) {
+            return r;
+        }
         // A plain function's call over a tuple or list: a direct call.
         if let Some(r) = spread_direct(st, pc, start, &mut *site) {
             return r;
@@ -18914,6 +18920,61 @@ unsafe extern "C" fn h_call_ex(
             return r;
         }
         call_ex_general(st, pc, start)
+    }
+}
+
+/// [`h_call_ex`]'s call of a plain function (or a method bound to one)
+/// over an exact tuple, with no keywords, that is a warm leaf the items
+/// fill exactly (see `Interpreter::leaf_call_spread`): `0` the result in
+/// the callee's slot, the operands released; `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with the four operands from `start`.
+#[inline(never)]
+unsafe fn spread_leaf(st: &mut State, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let (Object::Unbound, Object::Tuple(items), kw) = (
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+            &*base.add(start + 3),
+        ) else {
+            return None;
+        };
+        match kw {
+            Object::Unbound => {}
+            Object::Dict(d) if d.peek().is_some_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        let (f, head): (&crate::object::PyFunction, &[Object]) = match &*base.add(start) {
+            Object::Function(f) => (f, &[]),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, std::slice::from_ref(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let r = (*st.interp).leaf_call_spread(f, head, items)?;
+        let shared = crate::shared_value::ThinArc::strong_count(items) > 1;
+        // A tuple another owner keeps (`f(*args)` of a local) frees nothing
+        // as it leaves: the plain run release.
+        if shared && matches!(kw, Object::Unbound) {
+            crate::release_run(base.add(start), 4);
+            base.add(start).write(r);
+            st.len = start + 1;
+            return Some(0);
+        }
+        // Otherwise the operands leave last first, as the full call releases
+        // them (a tuple only they held lets its items go last first too).
+        let operands: [Object; 4] = base.add(start).cast::<[Object; 4]>().read();
+        base.add(start).write(r);
+        st.len = start + 1;
+        for o in operands.into_iter().rev() {
+            (*st.interp).release_hot(o);
+        }
+        Some(0)
     }
 }
 

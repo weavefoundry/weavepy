@@ -20960,6 +20960,45 @@ impl Interpreter {
     /// over an exact tuple, with no keywords or (a pure leaf's) a plain
     /// dictionary of them (see [`Self::leaf_bind_keywords`]): evaluated in
     /// place, its result replacing the operands. `false` touches nothing.
+    /// `f(*items)` (with `head`, a bound method's receiver, first) of a
+    /// warm pure or effect leaf whose positional parameters the items fill
+    /// exactly, as [`Self::try_leaf_call_ex`] takes its commonest shape:
+    /// the result, or `None` (nothing run that matters) for anything else.
+    pub(crate) fn leaf_call_spread(
+        &self,
+        f: &PyFunction,
+        head: &[Object],
+        items: &[Object],
+    ) -> Option<Object> {
+        // SAFETY: GIL-serialized raw read of the function's code cell; the
+        // caller holds the function across the call.
+        let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+        let given = head.len() + items.len();
+        if given != code.arg_count as usize || code.has_varargs || code.has_varkeywords {
+            return None;
+        }
+        let pure = code_is_pure_leaf(code);
+        let depth = crate::recursion::current_depth();
+        if !(pure || code_is_effect_leaf(code))
+            || !pure_leaf_warm(code)
+            || depth >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let arity = leaf_arity(code);
+        if arity > 8 {
+            return None;
+        }
+        let mut ptrs: [*const Object; 8] = [std::ptr::null(); 8];
+        for (p, a) in ptrs.iter_mut().zip(head.iter().chain(items.iter())) {
+            *p = a;
+        }
+        if code.kwonly_count != 0 && leaf_kwonly_defaults(f, code, &mut ptrs, 0).is_none() {
+            return None;
+        }
+        self.pure_leaf_call(code, f, &ptrs[..arity], !pure, depth)
+    }
+
     fn try_leaf_call_ex(&mut self, frame: &mut Frame, pc: usize) -> bool {
         let n = frame.stack.len();
         let Some(cs) = n.checked_sub(4) else {
@@ -81703,40 +81742,51 @@ fn leaf_issubclass(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// effect (a module's may have one: `getrandbits` advances its state), so a
 /// frameless evaluation that declines after calling it did nothing.
 fn pure_fast_half(f: leaf_builtins::Fast) -> bool {
-    let pure: [leaf_builtins::Fast; 26] = [
-        leaf_issubclass,
-        // (A new string; a bad spec's error declines, the full call raises.)
-        leaf_format,
-        // (Of native numbers or strings only: a new value each.)
-        crate::seqiter::round_fast,
-        crate::seqiter::pow_fast,
-        crate::seqiter::repr_fast,
-        crate::builtins::hex_fast,
-        crate::builtins::oct_fast,
-        crate::builtins::bin_fast,
-        // (A new iterator over its argument, which it leaves alone.)
-        crate::seqiter::iter_fast,
-        crate::seqiter::hash_fast,
-        Interpreter::leaf_hasattr,
-        crate::seqiter::min_fast,
-        crate::seqiter::max_fast,
-        crate::seqiter::sum_fast,
-        crate::seqiter::any_fast,
-        crate::seqiter::all_fast,
-        crate::seqiter::abs_fast,
-        crate::seqiter::ord_fast,
-        crate::seqiter::chr_fast,
-        crate::seqiter::divmod_fast,
-        crate::builtins::int_bit_length_leaf,
-        crate::builtins::int_to_bytes_leaf,
-        crate::builtins::int_from_bytes_leaf,
-        crate::builtins::str_encode_leaf,
-        crate::builtins::bytes_decode_leaf,
-        crate::builtins::dict_getitem_leaf,
-    ];
-    pure.iter().any(|&p| std::ptr::fn_addr_eq(p, f))
-        || crate::stdlib::math::is_fast_half(f)
-        || crate::stdlib::operator_accel::is_fast_half(f)
+    // (The halves' addresses in one set, built once: a leaf call asks for
+    // every builtin it runs, most of which are none of these.)
+    static PURE: std::sync::OnceLock<
+        std::collections::HashSet<usize, crate::fasthash::FxBuildHasher>,
+    > = std::sync::OnceLock::new();
+    let pure = PURE.get_or_init(|| {
+        let listed: [leaf_builtins::Fast; 26] = [
+            leaf_issubclass,
+            // (A new string; a bad spec's error declines, the full call raises.)
+            leaf_format,
+            // (Of native numbers or strings only: a new value each.)
+            crate::seqiter::round_fast,
+            crate::seqiter::pow_fast,
+            crate::seqiter::repr_fast,
+            crate::builtins::hex_fast,
+            crate::builtins::oct_fast,
+            crate::builtins::bin_fast,
+            // (A new iterator over its argument, which it leaves alone.)
+            crate::seqiter::iter_fast,
+            crate::seqiter::hash_fast,
+            Interpreter::leaf_hasattr,
+            crate::seqiter::min_fast,
+            crate::seqiter::max_fast,
+            crate::seqiter::sum_fast,
+            crate::seqiter::any_fast,
+            crate::seqiter::all_fast,
+            crate::seqiter::abs_fast,
+            crate::seqiter::ord_fast,
+            crate::seqiter::chr_fast,
+            crate::seqiter::divmod_fast,
+            crate::builtins::int_bit_length_leaf,
+            crate::builtins::int_to_bytes_leaf,
+            crate::builtins::int_from_bytes_leaf,
+            crate::builtins::str_encode_leaf,
+            crate::builtins::bytes_decode_leaf,
+            crate::builtins::dict_getitem_leaf,
+        ];
+        listed
+            .into_iter()
+            .chain(crate::stdlib::math::fast_halves())
+            .chain(crate::stdlib::operator_accel::fast_halves())
+            .map(|p| p as usize)
+            .collect()
+    });
+    pure.contains(&(f as usize))
 }
 
 /// A receiver's builtin variant, for the method table.
