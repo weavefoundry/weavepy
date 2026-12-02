@@ -90799,6 +90799,9 @@ struct CodeConstObjects {
     /// A leaf body's translation for the frameless evaluator (see
     /// [`leaf_plan`]), or `None` when the body has none.
     leaf_plan: std::sync::OnceLock<Option<Box<leaf_plan::LeafPlan>>>,
+    /// What a one-parameter body reads from its argument and returns, if
+    /// that is all it does (see [`lambda_part`]).
+    part_shape: std::sync::OnceLock<Option<PartShape>>,
     /// Whether every return is `return None` (see
     /// [`code_returns_only_none`]): `0` not yet decided, `1` no, `2` yes.
     returns_none: std::sync::atomic::AtomicU8,
@@ -95405,6 +95408,107 @@ fn code_vm_ext_existing(code: &CodeObject) -> Option<&CodeConstObjects> {
     unsafe { code.vm_ext.get::<CodeConstObjects>() }
 }
 
+/// One part of a value that a function's whole body reads and returns
+/// (`lambda kv: kv[1]`, `lambda r: r["age"]`, `lambda p: p.x`).
+#[derive(Clone)]
+pub(crate) enum PartShape {
+    /// The item at a constant index.
+    Index(i64),
+    /// The value at a constant `str` key.
+    Key(Object),
+    /// An attribute.
+    Attr(Object),
+}
+
+/// The part `f`'s body reads, when `f` is a plain one-parameter function
+/// (a lambda) whose whole body returns its argument's item at a constant
+/// index or `str` key, or its attribute, decided once per code object.
+/// Nothing observes such a function's calls but a trace or profile hook,
+/// so none may be active (see [`part_value`]).
+pub(crate) fn lambda_part(f: &crate::object::PyFunction) -> Option<PartShape> {
+    if crate::trace::any_observers_active() {
+        return None;
+    }
+    // SAFETY: GIL-serialized raw read of the function's code cell; the
+    // caller holds the function, and so its code, for the read.
+    let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+    let ext = code_vm_ext(code)?;
+    ext.part_shape
+        .get_or_init(|| part_shape_of(code, ext))
+        .clone()
+}
+
+/// [`lambda_part`]'s decision for `code`.
+fn part_shape_of(code: &CodeObject, ext: &CodeConstObjects) -> Option<PartShape> {
+    if code.arg_count != 1
+        || code.kwonly_count != 0
+        || code.has_varargs
+        || code.has_varkeywords
+        || code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+    {
+        return None;
+    }
+    let ins = &code.instructions;
+    let start = usize::from(ins.first()?.op == OpCode::Resume);
+    let load0 = |i: &weavepy_compiler::Instruction| {
+        matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && i.arg == 0
+    };
+    match ins.get(start..)? {
+        [l, a, r] if load0(l) && a.op == OpCode::LoadAttr && r.op == OpCode::ReturnValue => {
+            match ext.name_objs.get(a.arg as usize)? {
+                n @ Object::Str(_) => Some(PartShape::Attr(n.clone())),
+                _ => None,
+            }
+        }
+        [l, k, sub, r]
+            if load0(l) && sub.op == OpCode::BinarySubscr && r.op == OpCode::ReturnValue =>
+        {
+            match k.op {
+                OpCode::LoadSmallInt => Some(PartShape::Index(i64::from(k.arg))),
+                OpCode::LoadConst => match ext.objects.get(k.arg as usize)? {
+                    Object::Int(i) => Some(PartShape::Index(*i)),
+                    v @ Object::Str(_) => Some(PartShape::Key(v.clone())),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `item`'s part as `shape` names it, read as the function's body would
+/// read it, when that runs no code: a tuple's, list's or string's item, an
+/// exact dict's value, or what `getattr` settles natively. `None` for
+/// anything else (a miss included), which the full call answers.
+pub(crate) fn part_value(shape: &PartShape, item: &Object) -> Option<Object> {
+    let at = |i: i64, len: usize| {
+        let k = if i < 0 { i + len as i64 } else { i };
+        usize::try_from(k).ok().filter(|&k| k < len)
+    };
+    match (shape, item) {
+        (PartShape::Index(i), Object::Tuple(t)) => t.get(at(*i, t.len())?).cloned(),
+        (PartShape::Index(i), Object::List(l)) => {
+            // SAFETY: a read that runs no code.
+            let xs = unsafe { l.peek() }?;
+            xs.get(at(*i, xs.len())?).cloned()
+        }
+        (PartShape::Index(i), Object::Str(s)) => {
+            let c = crate::object::str_char_at(s, at(*i, crate::object::str_char_len(s))?)?;
+            Some(Object::from_char(c))
+        }
+        (PartShape::Key(k), Object::Dict(d)) => {
+            let probe = crate::object::LeafProbe::new(k)?;
+            // SAFETY: a read that runs no code.
+            unsafe { d.peek() }?.get(&probe).cloned()
+        }
+        (PartShape::Attr(n), _) => Interpreter::leaf_getattr_value(item, n),
+        _ => None,
+    }
+}
+
 /// [`code_vm_ext`]'s first call for a code object: build the table.
 #[cold]
 #[inline(never)]
@@ -95467,6 +95571,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 heap_sites: std::sync::OnceLock::new(),
                 leaf_sites: SiteSlots::new(),
                 leaf_plan: std::sync::OnceLock::new(),
+                part_shape: std::sync::OnceLock::new(),
                 returns_none: std::sync::atomic::AtomicU8::new(0),
                 store_init: std::sync::OnceLock::new(),
                 calls: std::sync::atomic::AtomicU8::new(0),

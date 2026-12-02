@@ -4197,82 +4197,17 @@ fn sort_maybe_keyed(
 /// string or built-in container, or an instance whose native `__call__`
 /// has a leaf half (`itemgetter(1)`, `attrgetter("x")`). `None` for any
 /// other key function, or an item it declines.
-/// A sort key that reads one part of each item.
-enum PartKey {
-    /// `itemgetter(i)`, `lambda x: x[i]`.
-    Index(i64),
-    /// `lambda x: x["name"]`.
-    Key(Object),
-    /// `attrgetter(name)`, `lambda x: x.name`.
-    Attr(Object),
-}
-
-/// What `key` reads from each item, when it is one of [`PartKey`]'s shapes:
-/// the native getters, or a plain one-parameter function (a lambda) whose
-/// whole body returns its argument's item at a constant index or `str`
-/// key, or its attribute. Nothing observes such a function's calls but a
-/// trace or profile hook, so none may be active.
-fn part_key(key: &Object) -> Option<PartKey> {
+/// What a sort key reads from each item: the native getters' part, or a
+/// lambda's (see [`crate::lambda_part`]).
+fn part_key(key: &Object) -> Option<crate::PartShape> {
     if let Some(i) = crate::stdlib::operator_accel::itemgetter_single_index(key) {
-        return Some(PartKey::Index(i));
+        return Some(crate::PartShape::Index(i));
     }
     if let Some(n) = crate::stdlib::operator_accel::attrgetter_single_name(key) {
-        return Some(PartKey::Attr(n));
+        return Some(crate::PartShape::Attr(n));
     }
-    let Object::Function(f) = key else {
-        return None;
-    };
-    if crate::trace::any_observers_active() {
-        return None;
-    }
-    // SAFETY: GIL-serialized raw read of the function's code cell; nothing
-    // here runs code that could replace it.
-    let code: &weavepy_compiler::CodeObject = unsafe { &*f.code.as_ptr() };
-    if code.arg_count != 1
-        || code.kwonly_count != 0
-        || code.has_varargs
-        || code.has_varkeywords
-        || code.is_generator
-        || code.is_coroutine
-        || code.is_async_generator
-    {
-        return None;
-    }
-    let ext = crate::code_vm_ext(code)?;
-    let ins = &code.instructions;
-    let start = usize::from(ins.first()?.op == weavepy_compiler::OpCode::Resume);
-    let load0 = |i: &weavepy_compiler::Instruction| {
-        matches!(
-            i.op,
-            weavepy_compiler::OpCode::LoadFast | weavepy_compiler::OpCode::LoadFastBorrow
-        ) && i.arg == 0
-    };
-    match ins.get(start..)? {
-        [l, a, r]
-            if load0(l)
-                && a.op == weavepy_compiler::OpCode::LoadAttr
-                && r.op == weavepy_compiler::OpCode::ReturnValue =>
-        {
-            match ext.name_objs.get(a.arg as usize)? {
-                n @ Object::Str(_) => Some(PartKey::Attr(n.clone())),
-                _ => None,
-            }
-        }
-        [l, k, sub, r]
-            if load0(l)
-                && sub.op == weavepy_compiler::OpCode::BinarySubscr
-                && r.op == weavepy_compiler::OpCode::ReturnValue =>
-        {
-            match k.op {
-                weavepy_compiler::OpCode::LoadSmallInt => Some(PartKey::Index(i64::from(k.arg))),
-                weavepy_compiler::OpCode::LoadConst => match ext.objects.get(k.arg as usize)? {
-                    Object::Int(i) => Some(PartKey::Index(*i)),
-                    v @ Object::Str(_) => Some(PartKey::Key(v.clone())),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
+    match key {
+        Object::Function(f) => crate::lambda_part(f),
         _ => None,
     }
 }
@@ -4285,7 +4220,7 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     let part = part_key(key);
     // `itemgetter(i)` or `lambda x: x[i]` of tuples or lists: each item's
     // `i`th element.
-    if let Some(PartKey::Index(i)) = part {
+    if let Some(crate::PartShape::Index(i)) = part {
         let at = |len: usize| {
             let k = if i < 0 { i + len as i64 } else { i };
             usize::try_from(k).ok().filter(|&k| k < len)
@@ -4306,7 +4241,7 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     }
     // `lambda r: r["name"]` of exact dicts: each one's value for the key (a
     // miss is the full call's `KeyError`).
-    if let Some(PartKey::Key(k)) = &part {
+    if let Some(crate::PartShape::Key(k)) = &part {
         let probe = crate::object::LeafProbe::new(k)?;
         let mut keys = Vec::with_capacity(items.len());
         for item in items {
@@ -4321,7 +4256,7 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     // `attrgetter(name)`: each item's attribute, as `getattr` reads it
     // natively; a `__slots__` member's straight from its laid-out place
     // once the class's first item has found it there.
-    if let Some(PartKey::Attr(name)) = part {
+    if let Some(crate::PartShape::Attr(name)) = part {
         let Object::Str(s) = &name else {
             return None;
         };
@@ -5217,7 +5152,16 @@ impl Interpreter {
             (effects || !effect).then_some(kind)
         };
         match func {
-            Object::Function(f) => self.call_pure_leaf(f, args),
+            // (A lambda that reads one part of its argument, read here.)
+            Object::Function(f) => match args {
+                [x] => match crate::lambda_part(f) {
+                    Some(shape) => {
+                        crate::part_value(&shape, x).or_else(|| self.call_pure_leaf(f, args))
+                    }
+                    None => self.call_pure_leaf(f, args),
+                },
+                _ => self.call_pure_leaf(f, args),
+            },
             // (As the core loop's leaf builtin lane admits them: a function,
             // or a method bound to its exact builtin receiver.)
             // (A method read off its type, `map(str.upper, xs)`, takes its

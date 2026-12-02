@@ -3975,6 +3975,12 @@ branch and pull request.
     which costs a runtime call on macOS; it is now one process-wide atomic
     read with a plain load (`d.rotate(1)` in a loop 1.28 to 1.12 times
     CPython).
+  - The one-part lambda shape the sort reads (`lambda w: w[0]`) is now
+    decided once per code object and read by every native adapter's
+    callback (`map`, `filter`, `itertools.groupby`, `min`/`max` keys),
+    strings' items included, rather than run as a leaf call per item
+    (`groupby(words, key=lambda w: w[0])` with `list(g)` 1.56 to 1.43
+    times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
