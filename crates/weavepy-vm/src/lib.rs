@@ -33496,9 +33496,12 @@ impl Interpreter {
                     crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS),
                     "__contains__",
                 ) else {
-                    // A `ChainMap` over exact dicts (its native
-                    // `__contains__`).
-                    return crate::stdlib::collections_native::chainmap_contains_fast(inst, item);
+                    // A deque of plain items, or a `ChainMap` over exact
+                    // dicts (their native `__contains__`).
+                    return crate::stdlib::collections_native::deque_contains_fast(inst, item)
+                        .or_else(|| {
+                            crate::stdlib::collections_native::chainmap_contains_fast(inst, item)
+                        });
                 };
                 // SAFETY: the running thread's interpreter, under the GIL;
                 // a pure leaf runs no other Python and takes no frame.
@@ -51270,6 +51273,11 @@ impl Interpreter {
             return Ok(s.chars().map(Object::from_char).collect());
         }
         if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
+            return Ok(items);
+        }
+        // A deque's items (`list(d)`, `sorted(d)`), copied off its backing
+        // list with no iterator made.
+        if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
             return Ok(items);
         }
         if let Object::Type(t) = v {

@@ -280,6 +280,88 @@ pub(crate) fn is_deque_len(b: &Rc<crate::object::BuiltinFn>) -> bool {
     DEQUE_LEN.with(std::cell::Cell::get) == Rc::as_ptr(b) as usize
 }
 
+thread_local! {
+    /// This thread's `deque.__iter__` builtin (see [`iterates_natively`]).
+    static DEQUE_ITER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The version token of the class last found to keep the native
+/// `__iter__` and `__len__` (a token names one state of one class, and
+/// none is zero).
+static NATIVE_ITER_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `iter()` and `len()` of `inst` are the native deque ones: a
+/// deque, or a subclass that overrides neither. Remembered for the class
+/// last asked about.
+#[inline]
+fn iterates_natively(inst: &crate::types::PyInstance) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::gil::free_threading_enabled() {
+        return false;
+    }
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.get();
+    ver == NATIVE_ITER_VER.load(Relaxed) || iterates_natively_slow(cls, ver)
+}
+
+#[cold]
+#[inline(never)]
+fn iterates_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    let is = |name: &str, p: usize| {
+        p != 0
+            && matches!(cls.lookup(name), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == p)
+    };
+    let ok = is("__iter__", DEQUE_ITER.with(std::cell::Cell::get))
+        && is("__len__", DEQUE_LEN.with(std::cell::Cell::get));
+    if ok {
+        NATIVE_ITER_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
+/// The items of a deque whose class keeps the native `__iter__` and
+/// `__len__`, in order, as iterating it would collect them (`list(d)`,
+/// `tuple(d)`, `sorted(d)`): copied off its backing list with no iterator
+/// made. `None` for anything else.
+pub(crate) fn deque_items(v: &Object) -> Option<Vec<Object>> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !iterates_natively(inst) {
+        return None;
+    }
+    // SAFETY: no guard is live on the cells (`peek` checks), and nothing
+    // runs code before the views end with this call.
+    let ds = unsafe { inst.slots.peek() }?;
+    let n = names();
+    let [data, head, _, _] =
+        ds.leading_memo(&DEQUE_LAYOUT, [&n.data, &n.head, &n.maxlen, &n.state])?;
+    let Object::List(data) = data else {
+        return None;
+    };
+    let h = match *head {
+        Object::Int(h) if h >= 0 => h as usize,
+        _ => 0,
+    };
+    // SAFETY: as above.
+    let d = unsafe { data.peek() }?;
+    Some(d[h.min(d.len())..].to_vec())
+}
+
+/// `iter(d)` of a deque whose class keeps the native `__iter__`, for a
+/// `for` loop's `GET_ITER` in compiled code: the iterator
+/// [`deque_make_iter`] builds, which runs no Python code. `None` for
+/// anything else.
+pub(crate) fn deque_iter_lane(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !iterates_natively(inst) {
+        return None;
+    }
+    deque_make_iter(std::slice::from_ref(v), false).ok()
+}
+
 /// One deque operation's common case on `recv` (and its one argument),
 /// over the unguarded views [`fast_parts`] takes: the whole operation,
 /// or `None` with nothing touched when it needs the full body (a guarded
@@ -519,6 +601,91 @@ fn deque_plain_count(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Int(n))
 }
 
+thread_local! {
+    /// This thread's `deque.__contains__` (see [`deque_contains_method`]).
+    static DEQUE_CONTAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The version token of the class last found to keep the native
+/// `__contains__` (see [`NATIVE_ITER_VER`]).
+static NATIVE_CONTAINS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `x in d` for a deque (`inst`) whose items and `x` compare natively
+/// ([`plain_eq`]): searched in place, with no Python code run. `None`
+/// (nothing decided) when a comparison might run an `__eq__`, or the
+/// cells are guarded.
+fn deque_plain_contains(inst: &crate::types::PyInstance, x: &Object) -> Option<bool> {
+    // SAFETY: no guard is live on the cells (`peek` checks), and nothing
+    // runs code before the views end with this call.
+    let ds = unsafe { inst.slots.peek() }?;
+    let n = names();
+    let [data, head, _, _] =
+        ds.leading_memo(&DEQUE_LAYOUT, [&n.data, &n.head, &n.maxlen, &n.state])?;
+    let Object::List(data) = data else {
+        return None;
+    };
+    let h = match *head {
+        Object::Int(h) if h >= 0 => h as usize,
+        _ => 0,
+    };
+    // SAFETY: as above.
+    let d = unsafe { data.peek() }?;
+    for item in &d[h.min(d.len())..] {
+        if plain_eq(item, x)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// `x in d` for an instance whose class keeps the deque's native
+/// `__contains__` (remembered for the class last asked about), where
+/// [`deque_plain_contains`] settles it. `None` for anything else.
+pub(crate) fn deque_contains_fast(inst: &crate::types::PyInstance, x: &Object) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.get();
+    if ver != NATIVE_CONTAINS_VER.load(Relaxed) {
+        let want = DEQUE_CONTAINS.with(std::cell::Cell::get);
+        match cls.lookup("__contains__") {
+            Some(Object::Builtin(b)) if want != 0 && Rc::as_ptr(&b) as usize == want => {}
+            _ => return None,
+        }
+        NATIVE_CONTAINS_VER.store(ver, Relaxed);
+    }
+    deque_plain_contains(inst, x)
+}
+
+/// `_contains_method(fallback)`: a deque's `__contains__`, which searches
+/// plain items natively (see [`deque_plain_contains`]) and calls the
+/// Python function `fallback` with the same arguments for anything else.
+fn deque_contains_method(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_contains_method() takes a fallback"));
+    };
+    let fallback = fallback.clone();
+    let method = Rc::new(BuiltinFn {
+        name: "__contains__",
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let [Object::Instance(recv), x] = a {
+                if let Some(hit) = deque_plain_contains(recv, x) {
+                    return Ok(Object::Bool(hit));
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    });
+    DEQUE_CONTAINS.with(|c| c.set(Rc::as_ptr(&method) as usize));
+    Ok(Object::Builtin(method))
+}
+
 /// `_extend_method(fallback, left)`: a deque's `extend` (or
 /// `extendleft`), which takes a list or tuple in at once (see
 /// [`deque_extend_items`]) and calls the Python function `fallback` with
@@ -542,6 +709,24 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             let interp = crate::builtins::reentrant_interp()?;
             let globals = interp.builtins_dict();
+            // Any other iterable (a generator, a range, a dict's keys):
+            // stepped here, each item appended as the deque's own `append`
+            // takes it, so an error midway leaves the items before it in
+            // place. (A deque extending itself iterates a snapshot, which
+            // the Python method takes.)
+            if let [recv @ Object::Instance(_), src] = a {
+                if !src.is_same(recv) {
+                    let step = if left { deque_appendleft } else { deque_append };
+                    // (The receiver's own check first, before the source
+                    // is asked for an iterator.)
+                    drop(receiver(std::slice::from_ref(recv), name)?);
+                    let it = interp.make_iter(src, &globals)?;
+                    while let Some(item) = interp.iter_next(&it, &globals)? {
+                        step(&[recv.clone(), item])?;
+                    }
+                    return Ok(Object::None);
+                }
+            }
             interp.call(&fallback, a, &[], &globals)
         }),
         call_kw: None,
@@ -822,19 +1007,58 @@ fn deque_make_iter(args: &[Object], reverse: bool) -> Result<Object, RuntimeErro
             args.len().saturating_sub(1)
         )));
     };
-    let it_cls = match inst.cls().lookup("_iter_types") {
-        Some(Object::Tuple(types)) => match types.get(usize::from(reverse)) {
-            Some(Object::Type(cls)) => cls.clone(),
+    // (The class's iterator types, remembered for the class version last
+    // asked about: its `_iter_types` pair.)
+    let ver = inst.cls_raw().attr_version.get();
+    let memo = ITER_TYPES.with(|m| match &*m.borrow() {
+        Some((v, types)) if *v == ver => Some(types[usize::from(reverse)].clone()),
+        _ => None,
+    });
+    let it_cls = match memo {
+        Some(cls) => cls,
+        None => match inst.cls().lookup("_iter_types") {
+            Some(Object::Tuple(types)) => match (types.first(), types.get(1)) {
+                (Some(Object::Type(f)), Some(Object::Type(r))) => {
+                    let pair = [f.clone(), r.clone()];
+                    let cls = pair[usize::from(reverse)].clone();
+                    ITER_TYPES.with(|m| *m.borrow_mut() = Some((ver, pair)));
+                    cls
+                }
+                _ => return Err(type_error("deque iterator types are not set")),
+            },
             _ => return Err(type_error("deque iterator types are not set")),
         },
-        _ => return Err(type_error("deque iterator types are not set")),
     };
+    // The iterator classes' slot order (see `deque_next_fast`): written
+    // whole where the class lays exactly those slots out, by name
+    // otherwise.
+    const SLOTS: [&str; 3] = ["_deq", "_index", "_deq_state"];
+    if let Some(layout) = it_cls.own_slot_layout().filter(|layout| {
+        layout.len() == SLOTS.len()
+            && layout
+                .iter()
+                .zip(SLOTS)
+                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+    }) {
+        let values = [recv.clone(), Object::Int(0), state];
+        let slots = crate::types::SlotStorage::from_layout_array(layout.clone(), values);
+        let obj = Object::Instance(Rc::new(crate::types::PyInstance::with_slots(it_cls, slots)));
+        crate::gc_trace::track(&obj);
+        return Ok(obj);
+    }
     let it = crate::types::PyInstance::new_deferred(it_cls);
-    // The iterator classes' slot order (see `deque_next_fast`).
     it.slot_set("_deq", recv.clone());
     it.slot_set("_index", Object::Int(0));
     it.slot_set("_deq_state", state);
     Ok(Object::Instance(it))
+}
+
+thread_local! {
+    /// The deque class version last asked for its iterator types, and
+    /// that class's `_iter_types` pair (forward, reverse).
+    #[allow(clippy::type_complexity)]
+    static ITER_TYPES: std::cell::RefCell<Option<(u64, [Rc<crate::types::TypeObject>; 2])>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn deque_iter(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -930,6 +1154,101 @@ fn deque_next_fast(iterator: &crate::types::PyInstance, reverse: bool) -> Option
 /// [`deque_iter_rest`]'s check.
 static ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The version tokens of the classes last found to keep the forward
+/// deque iterator's native `__next__`, and not to (see
+/// [`NATIVE_ITER_VER`]).
+static NATIVE_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOREIGN_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = ITER_NEXT.load(Relaxed);
+    let ok = want != 0
+        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    (if ok {
+        &NATIVE_NEXT_VER
+    } else {
+        &FOREIGN_NEXT_VER
+    })
+    .store(ver, Relaxed);
+    ok
+}
+
+/// One step of a `for` loop over an instance iterator, where it is a
+/// deque's.
+pub(crate) enum DequeStep {
+    /// The next item, the iterator stepped past it.
+    Item(Object),
+    /// The end of an unchanged deque (nothing touched: the loop lets the
+    /// iterator go).
+    End,
+    /// Not a deque's forward iterator, or a step for its full `__next__`
+    /// (a deque changed since the iterator was made, a guarded cell).
+    Other,
+}
+
+/// A `for` loop's step over `it` in compiled code: a deque iterator's
+/// next item or its end, read in place (see [`deque_next_fast`]), when its
+/// class keeps the native `__next__` (remembered for the class last asked
+/// about).
+#[inline]
+pub(crate) fn deque_for_step(it: &crate::types::PyInstance) -> DequeStep {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    let ver = cls.attr_version.get();
+    if ver != NATIVE_NEXT_VER.load(Relaxed)
+        && (ver == FOREIGN_NEXT_VER.load(Relaxed)
+            || crate::gil::free_threading_enabled()
+            || !steps_natively_slow(cls, ver))
+    {
+        return DequeStep::Other;
+    }
+    match deque_next_fast(it, false) {
+        Some(v) => DequeStep::Item(v),
+        None if deque_iter_at_end(it) => DequeStep::End,
+        None => DequeStep::Other,
+    }
+}
+
+/// Whether the forward deque iterator `it` is at the end of a deque
+/// unchanged since it was made (its next step raises `StopIteration`).
+#[inline(never)]
+fn deque_iter_at_end(it: &crate::types::PyInstance) -> bool {
+    let at_end = || -> Option<bool> {
+        // SAFETY: as in `deque_next_fast`: no guard is live on the cells,
+        // and nothing runs code before the views end with this call.
+        let its = unsafe { it.slots.peek() }?;
+        let n = names();
+        let [deque, index, it_state] =
+            its.leading_memo(&ITER_LAYOUT, [&n.deq, &n.index, &n.deq_state])?;
+        let (Object::Instance(deque), Object::Int(i)) = (deque, index) else {
+            return None;
+        };
+        // SAFETY: as above.
+        let ds = unsafe { deque.slots.peek() }?;
+        let [data, head, _, state] =
+            ds.leading_memo(&DEQUE_LAYOUT, [&n.data, &n.head, &n.maxlen, &n.state])?;
+        let Object::List(data) = data else {
+            return None;
+        };
+        match (state, it_state) {
+            (Object::Int(a), Object::Int(b)) if a == b => {}
+            _ => return None,
+        }
+        let h = match *head {
+            Object::Int(h) if h >= 0 => h as usize,
+            _ => 0,
+        };
+        // SAFETY: as above.
+        let d = unsafe { data.peek() }?;
+        let left = d.len() - h.min(d.len());
+        Some(*i >= 0 && *i as usize >= left)
+    };
+    at_end() == Some(true)
+}
 
 /// The rest of a deque iterator's items at once (`list(dq)`), when its
 /// class keeps the native `__next__` and the deque is unchanged since the
@@ -1672,16 +1991,42 @@ fn install_deque(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-/// `deque()` or `deque(xs)` of a list or tuple, of the exact class while
-/// its `__init__` is `_collections`' own and its slots are laid out as
-/// that `__init__` stores them: the instance over a copy of the items, as
-/// `__init__` (no `maxlen`) leaves it. `None` for any other call.
+/// `deque()`, `deque(xs)` or `deque(xs, maxlen)` of a list or tuple (a
+/// range or str too, without a bound), of the exact class while its
+/// `__init__` is `_collections`' own and its slots are laid out as that
+/// `__init__` stores them: the instance over a copy of the items (the
+/// last `maxlen` of them), as `__init__` leaves it. `None` for any other
+/// call.
 fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
     const SLOTS: [&str; 4] = ["_data", "_head", "_maxlen", "_state"];
-    let items: Vec<Object> = match args {
-        [] => Vec::new(),
-        [Object::List(l)] => l.try_borrow().ok()?.clone(),
-        [Object::Tuple(t)] => t.to_vec(),
+    // (A positional `maxlen`, `None` or a non-negative `int`: `d.copy()`'s
+    // `type(self)(items, maxlen)`. Any other is `__init__`'s to reject.)
+    let (source, maxlen) = match args {
+        [] => (None, &Object::None),
+        [src] => (Some(src), &Object::None),
+        [src, m @ Object::None] => (Some(src), m),
+        [src, m @ Object::Int(n)] if *n >= 0 => (Some(src), m),
+        _ => return None,
+    };
+    // The items a bound keeps: the last `maxlen` of them, as appending
+    // each in turn leaves the deque.
+    let kept = |xs: &[Object]| match maxlen {
+        Object::Int(m) => xs[xs.len().saturating_sub(*m as usize)..].to_vec(),
+        _ => xs.to_vec(),
+    };
+    let items: Vec<Object> = match source {
+        None => Vec::new(),
+        Some(Object::List(l)) => kept(&l.try_borrow().ok()?),
+        Some(Object::Tuple(t)) => kept(t),
+        // An unbounded deque of a range's ints or a string's characters,
+        // as iterating them yields them (a range too long to hold is
+        // `__init__`'s to report).
+        Some(r @ Object::Range(_)) if matches!(maxlen, Object::None) => {
+            crate::object::collect_small_int_range(r)?.ok()?
+        }
+        Some(Object::Str(s)) if matches!(maxlen, Object::None) => {
+            s.chars().map(Object::from_char).collect()
+        }
         _ => return None,
     };
     match cls.lookup("__init__") {
@@ -1699,7 +2044,7 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     }
     let data = Object::new_list(items);
     crate::gc_trace::track_built(&data);
-    let values = [data, Object::Int(0), Object::None, Object::Int(0)];
+    let values = [data, Object::Int(0), maxlen.clone(), Object::Int(0)];
     let inst = crate::types::PyInstance::with_slots(
         cls.clone(),
         crate::types::SlotStorage::from_layout_array(layout.clone(), values),
@@ -2497,6 +2842,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg("rotate", "rotate", deque_rotate);
         reg("_extend_items", "_extend_items", deque_extend_items);
         reg("_extend_method", "_extend_method", deque_extend_method);
+        reg(
+            "_contains_method",
+            "_contains_method",
+            deque_contains_method,
+        );
         reg("_plain_find", "_plain_find", deque_plain_find);
         reg("_plain_count", "_plain_count", deque_plain_count);
         reg("__iter__", "__iter__", deque_iter);
@@ -2685,6 +3035,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 }
             }
         }
+    }
+    if let Some(Object::Builtin(b)) = dict.borrow().get(&DictKey(Object::from_static("__iter__"))) {
+        DEQUE_ITER.with(|c| c.set(Rc::as_ptr(b) as usize));
     }
     Rc::new(PyModule {
         name: "_weave_collections".to_owned(),

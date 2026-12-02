@@ -2936,6 +2936,40 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
         if matches!(&*it, Object::LazyIter(_)) {
             return h_for_iter_lazy(st, it, out, pc);
         }
+        if matches!(&*it, Object::Instance(_)) && !(*st).sw.is_null() {
+            return h_for_iter_inst(st, it, out, pc);
+        }
+        h_for_iter_rest(st, it, out, pc)
+    }
+}
+
+/// [`h_for_iter`] of an instance: a deque iterator's next item read in
+/// place, and its end (the iterator leaves the stack) with no
+/// `StopIteration` raised to say so, in a small frame of their own; every
+/// other instance, and every other step, is [`h_for_iter_rest`]'s.
+#[inline(never)]
+unsafe extern "C" fn h_for_iter_inst(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    use crate::stdlib::collections_native::{deque_for_step, DequeStep};
+    // SAFETY: as `h_for_iter_rest`'s; the step runs no code.
+    unsafe {
+        if let Object::Instance(inst) = &*it {
+            match deque_for_step(inst) {
+                DequeStep::Item(v) => {
+                    out.write(v);
+                    return 1;
+                }
+                DequeStep::End if droppable(&*it) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
+            }
+        }
         h_for_iter_rest(st, it, out, pc)
     }
 }
@@ -4795,8 +4829,16 @@ unsafe extern "C" fn h_for_iter_rest(
                     unsafe { out.write(v) };
                     1
                 }
+                // The end (a deque iterator's): the iterator leaves the
+                // stack, as the core loop's end retires it.
                 Some(Err(RuntimeError::PyException(exc))) if exc.type_name() == "StopIteration" => {
-                    3
+                    if droppable(obj) {
+                        // SAFETY: the slot holds the iterator.
+                        drop(unsafe { it.read() });
+                        2
+                    } else {
+                        3
+                    }
                 }
                 Some(Err(e)) => {
                     st.len = unsafe { it.offset_from(st.stack) } as usize + 1;
@@ -20199,6 +20241,14 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
         // iterator, as `Interpreter::make_iter` makes it.
         if let Object::Instance(inst) = v {
             let Some(native @ (Object::List(_) | Object::Tuple(_))) = inst.native.get() else {
+                // A deque (`for x in d`): the iterator its native
+                // `__iter__` builds, which runs no code.
+                if droppable(v) {
+                    if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v) {
+                        crate::drop_hot(std::mem::replace(&mut *at, it));
+                        return 0;
+                    }
+                }
                 return 1;
             };
             let cls = inst.cls_raw();

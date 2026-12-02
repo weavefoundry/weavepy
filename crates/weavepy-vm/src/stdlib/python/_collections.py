@@ -42,6 +42,7 @@ from _collections_abc import (
 )
 from _weave_collections import iterator_index as _deque_iterator_index
 from _weave_collections import _extend_method as _deque_extend_method
+from _weave_collections import _contains_method as _deque_contains_method
 from _weave_collections import _plain_find as _deque_plain_find
 from _weave_collections import _plain_count as _deque_plain_count
 from _weave_collections import (
@@ -415,6 +416,10 @@ class deque:
                 return True
             i += 1
         return False
+
+    # (Native for plain items and value; the method above for anything
+    # else.)
+    __contains__ = _deque_contains_method(__contains__)
 
     def _slot(self, idx):
         # Translate a logical index into a `_data` slot, honoring the

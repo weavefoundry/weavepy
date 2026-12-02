@@ -4019,6 +4019,19 @@ branch and pull request.
     now runs in place while the running value is a plain scalar, as
     `map`'s callback does (`list(accumulate(xs, operator.add))` 3.18 to
     1.57 times CPython).
+  - A deque is a Python class over native helpers, and several of its
+    protocols still ran Python or left compiled code. `for x in d` now
+    gets its iterator, steps it and ends without leaving compiled code
+    (the loop's end used to raise `StopIteration` twice and resume in
+    the interpreter); `list(d)`, `sorted(d)` and the like copy the items
+    off the backing list; `x in d` searches plain items natively;
+    `deque(range(n))`, `deque("text")` and `deque(xs, maxlen)` (so
+    `d.copy()`) build the instance directly; and `extend` steps any
+    iterable in a native loop. Each lane checks, once per class version,
+    that the class still has the native method. Against CPython: `for x
+    in d` 8.01 to 2.37 times, `list(d)` 3.90 to 0.99, `5 in d` 2.65 to
+    0.80, `deque(range(10))` 2.37 to 0.71, `d.copy()` 1.87 to 1.06 and
+    `d.extend(range(3))` with three `popleft` calls 3.58 to 2.32.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
