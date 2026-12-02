@@ -4063,6 +4063,16 @@ branch and pull request.
     key=d.get)` 3.83 to 1.74, `dd == od` with tuple keys 3.56 to 2.67,
     and `for k in dd` 2.38 to 1.57 (what is left there is every dict's
     iteration step, 1.3 to 1.5 times CPython's).
+  - An `OrderedDict` store by a tuple key, or by a key the store held
+    alone, left compiled code: its in-place store took `str` and `int`
+    keys only, and settled an owned key's release before storing. It now
+    takes any key the store's leaf half probes natively and releases an
+    owned key in full afterward. `od.copy()` and `OrderedDict(od)` of a
+    dict whose order is its payload's own (nothing moved to an end, keys
+    that compare natively) copy both tables whole instead of storing a
+    key at a time. Against CPython: `od.copy()` 2.23 to 0.52 times,
+    `OrderedDict(od)` 1.31 to 0.61, and filling an `OrderedDict` by
+    tuple keys then draining it with `popitem` 2.83 to 1.47.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

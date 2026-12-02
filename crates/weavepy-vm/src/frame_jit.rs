@@ -7079,12 +7079,17 @@ unsafe fn store_subscr_fast(
         // `subscr_fast`).
         let c = match c {
             Object::Instance(inst) => {
-                if let Object::Str(_) | Object::Int(_) = k {
-                    // A built-in base's own `__setitem__` with a leaf half
-                    // (an `OrderedDict`'s).
-                    if crate::inst_leaf_set(val, cont, key, owned & 7) == 0 {
-                        return 0;
-                    }
+                let plain_key = matches!(k, Object::Str(_) | Object::Int(_));
+                // A built-in base's own `__setitem__` with a leaf half (an
+                // `OrderedDict`'s), which takes any key it probes natively
+                // (other keys only for an instance with a payload: a plain
+                // instance's store doesn't pay for the question).
+                if (plain_key || inst.native.get().is_some())
+                    && crate::inst_leaf_set(val, cont, key, owned & 7) == 0
+                {
+                    return 0;
+                }
+                if plain_key {
                     let r = match owned & 7 {
                         0 => crate::h_inst_dict_set::<0>(val, cont, key),
                         1 => crate::h_inst_dict_set::<1>(val, cont, key),

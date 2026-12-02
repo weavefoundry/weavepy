@@ -218,6 +218,46 @@ class CopyTests(unittest.TestCase):
             self.assertEqual(OrderedDict().copy(), OrderedDict())
             self.assertEqual(dict(OrderedDict()), {})
 
+    def test_ordered_dict_stores_with_tuple_and_temporary_keys(self):
+        for _ in range(N):
+            od = OrderedDict()
+            for j in range(8):
+                od[(j % 4, "k")] = j
+                od["s" + str(j % 3)] = j
+            self.assertEqual(
+                list(od.items()),
+                [((0, "k"), 4), ("s0", 6), ((1, "k"), 5), ("s1", 7), ((2, "k"), 6), ("s2", 5), ((3, "k"), 7)],
+            )
+            od[(0, "k")] += 10
+            self.assertEqual(od[(0, "k")], 14)
+            self.assertEqual(od.popitem(), ((3, "k"), 7))
+            self.assertEqual(od.popitem(last=False), ((0, "k"), 14))
+            with self.assertRaises(TypeError):
+                od[[1, 2]] = 3
+            with self.assertRaises(TypeError):
+                od[([1], 2)] = 3
+            self.assertEqual(len(od), 5)
+
+    def test_ordered_dict_copy_after_deletes_and_moves(self):
+        for _ in range(N):
+            od = OrderedDict((i, str(i)) for i in range(8))
+            del od[3]
+            od[3] = "again"
+            c = od.copy()
+            self.assertEqual(list(c), [0, 1, 2, 4, 5, 6, 7, 3])
+            self.assertEqual(c, od)
+            c2 = OrderedDict(od)
+            self.assertEqual(list(c2.items()), list(od.items()))
+            od.move_to_end(0)
+            c3 = od.copy()
+            self.assertEqual(list(c3), [1, 2, 4, 5, 6, 7, 3, 0])
+            c3[99] = "new"
+            c3.move_to_end(1)
+            self.assertEqual(list(od), [1, 2, 4, 5, 6, 7, 3, 0])
+            self.assertEqual(list(reversed(c3))[:2], [1, 99])
+            self.assertEqual(c3.popitem(), (1, "1"))
+            self.assertNotIn(99, od)
+
     def test_ordered_dict_subclass_copy(self):
         class Sub(OrderedDict):
             pass

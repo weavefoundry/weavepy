@@ -664,6 +664,9 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
             let Some(Object::Dict(main)) = inst.native.get() else {
                 return Ok(Object::Bool(false));
             };
+            if od_clone_into(od, inst, main) {
+                return Ok(Object::Bool(true));
+            }
             let order = order_of(inst);
             let keys: Vec<Object> = order.borrow().keys().map(|k| k.0.clone()).collect();
             let mut pairs = Vec::with_capacity(keys.len());
@@ -705,6 +708,70 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
         od_setitem(&[od.clone(), k, v])?;
     }
     Ok(Object::Bool(true))
+}
+
+/// `dst.update(src)` for an empty `dst` (`od.copy()`'s fresh one) and an
+/// exact `OrderedDict` `src` whose order lists its payload's keys as the
+/// payload holds them (nothing was moved to an end): both tables copied
+/// whole, hashes and all, with no key hashed or compared. `false`,
+/// nothing changed, for anything else.
+fn od_clone_into(dst: &Object, src: &PyInstance, src_main: &Rc<RefCell<DictData>>) -> bool {
+    let Object::Instance(dst_inst) = dst else {
+        return false;
+    };
+    if crate::capi_watchers::dicts_active() {
+        return false;
+    }
+    let Some(Object::Dict(dst_main)) = dst_inst.native.get() else {
+        return false;
+    };
+    if Rc::ptr_eq(dst_main, src_main) {
+        return false;
+    }
+    let Some(src_order) = peek_order(src) else {
+        return false;
+    };
+    let dst_order = order_of(dst_inst);
+    {
+        let (Ok(sm), Ok(so), Ok(mut dm), Ok(mut dord)) = (
+            src_main.try_borrow(),
+            src_order.try_borrow(),
+            dst_main.try_borrow_mut(),
+            dst_order.try_borrow_mut(),
+        ) else {
+            return false;
+        };
+        // (Keys that hash and compare natively only: any other key's
+        // `__hash__` and `__eq__` are the per-key store's to run, a
+        // changed hash's `KeyError` and all.)
+        let native_key = |k: &Object| match k {
+            Object::Str(_) | Object::Int(_) | Object::Bytes(_) => true,
+            Object::Tuple(t)
+                if t.iter()
+                    .all(|x| matches!(x, Object::Str(_) | Object::Int(_) | Object::Bytes(_))) =>
+            {
+                true
+            }
+            other => crate::object::LeafProbe::new(other).is_some(),
+        };
+        if sm.is_empty()
+            || !dm.is_empty()
+            || !dord.is_empty()
+            || sm.len() != so.len()
+            || !sm
+                .iter()
+                .zip(so.iter())
+                .all(|((a, _), (b, _))| a.0.is_same(&b.0) && native_key(&a.0))
+        {
+            return false;
+        }
+        **dm = crate::object::DictMap::clone(&sm);
+        **dord = crate::object::DictMap::clone(&so);
+    }
+    crate::object::dict_watch_bump(dst_main);
+    crate::object::dict_mutation_event(dst_main);
+    crate::object::dict_watch_bump(&dst_order);
+    true
 }
 
 // ---------------------------------------------------------------------
@@ -918,6 +985,15 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     let inst = Rc::new(PyInstance::with_native(cls.clone(), Object::new_dict()));
     let obj = Object::Instance(inst);
     crate::gc_trace::track(&obj);
+    // (Another `OrderedDict` whose order is its payload's: both tables
+    // copied whole.)
+    if let [Object::Instance(src)] = args {
+        if let Some(Object::Dict(src_main)) = src.native.get() {
+            if od_clone_into(&obj, src, src_main) {
+                return Some(obj);
+            }
+        }
+    }
     // (A store the leaf declines leaves the unseen instance to be dropped
     // and the full constructor to run.)
     for (k, v) in pairs.into_iter().flatten() {

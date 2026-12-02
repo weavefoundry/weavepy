@@ -93083,12 +93083,15 @@ pub(crate) unsafe fn inst_leaf_set(
         let Some(fast) = Interpreter::instance_setitem_leaf(inst) else {
             return 1;
         };
-        let (Some(rc), Some(rk)) = (
-            PlainRelease::of(c, owned & 2 != 0),
-            PlainRelease::of(k, owned & 4 != 0),
-        ) else {
+        let Some(rc) = PlainRelease::of(c, owned & 2 != 0) else {
             return 1;
         };
+        // (A key the store holds alone, `od[(a, b)] = v`, is released in
+        // full after it: the dict keeps its own reference to a new key.)
+        let rk = PlainRelease::of(k, owned & 4 != 0);
+        if rk.is_none() && !Interpreter::core_droppable(k) {
+            return 1;
+        }
         let args = std::mem::ManuallyDrop::new([cont.read(), key.read(), val.read()]);
         // (A half that fails is left to the full path, which reports it.)
         let Some(Ok(_)) = fast(&args[..]) else {
@@ -93097,7 +93100,10 @@ pub(crate) unsafe fn inst_leaf_set(
         if owned & 1 != 0 {
             crate::drop_hot(val.read());
         }
-        rk.run();
+        match rk {
+            Some(rk) => rk.run(),
+            None => crate::drop_hot(key.read()),
+        }
         rc.run();
         0
     }
