@@ -1395,19 +1395,19 @@ fn new_proxy(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(make_ref_object(target, callback, k))
 }
 
-thread_local! {
-    /// How many weak references this thread has made (see
-    /// [`weakref_epoch`]).
-    static WEAKREF_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
+/// How many weak references the process has made (see [`weakref_epoch`]).
+/// One count for every thread: a plain load where a thread-local costs a
+/// runtime call on some platforms (macOS), and another thread's weak
+/// reference only makes a comparison here see a move it needn't have.
+static WEAKREF_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A count of the weak references this thread has made, which moves with
-/// each one: compiled code that keeps objects alive past their last use
-/// (tier 2's pins) leaves for the interpreter after a call that made one,
-/// so the referent dies when CPython's would.
+/// A count of the weak references made, which moves with each one:
+/// compiled code that keeps objects alive past their last use (tier 2's
+/// pins) leaves for the interpreter after a call that made one, so the
+/// referent dies when CPython's would.
 #[inline]
 pub(crate) fn weakref_epoch() -> u64 {
-    WEAKREF_EPOCH.with(std::cell::Cell::get)
+    WEAKREF_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn make_ref_object(target: Object, callback: Option<Object>, kind_tag: u8) -> Object {
@@ -1424,7 +1424,12 @@ fn make_ref_object_with_class(
     kind_tag: u8,
     class_override: Option<Rc<TypeObject>>,
 ) -> Object {
-    WEAKREF_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+    // (A plain read and write, no locked add: two threads' racing bumps
+    // still move the count, which is all a comparison asks.)
+    WEAKREF_EPOCH.store(
+        weakref_epoch().wrapping_add(1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let target_id = id_of(&target);
     // A weakly referenced instance may die in a cycle, and only a
     // collection can find that, so a deferred instance is tracked from

@@ -3969,6 +3969,12 @@ branch and pull request.
     without a borrow guard, and the check that a builtin's fast half only
     reads its arguments is one set lookup instead of scanning three
     tables.
+  - Tier 2 reads the count of weak references made before and after
+    every native method call (`d.append(x)` on a deque), to leave for the
+    interpreter when the call made one. The count was a thread-local,
+    which costs a runtime call on macOS; it is now one process-wide atomic
+    read with a plain load (`d.rotate(1)` in a loop 1.28 to 1.12 times
+    CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
