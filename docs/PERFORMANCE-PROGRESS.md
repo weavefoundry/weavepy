@@ -4094,6 +4094,18 @@ branch and pull request.
     importing `test_dataclasses`, depending on where allocations fell).
     The memo now keeps only the functions of the tree the compilation
     was given, which lives unchanged until it ends.
+  - A named tuple (or any tuple subclass that inherits `__hash__` and
+    `__eq__`) used as a dict key or set element was hashed and compared
+    through the general path on every probe; its payload now hashes and
+    compares natively. A truth test alternating between two or three
+    classes thrashed the single remembered verdict; three more are kept.
+    A slice of a `range` with machine-sized bounds no longer goes through
+    big-integer arithmetic, and `len()` of a mapping proxy or memoryview
+    is read in compiled code. Against CPython: `d[nt]` 8.74 to 1.61
+    times, `hash(nt)` 2.94 to 1.06, `nt in s` 6.46 to 3.44, truth tests
+    of two and three classes in one loop 3.65 to 1.05 and 3.88 to 1.21,
+    `r[2:8]` 4.28 to 1.68, `len(mappingproxy)` 4.15 to 1.21, and
+    `len(memoryview)` 4.45 to 1.58.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

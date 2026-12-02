@@ -15092,6 +15092,11 @@ fn range_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
     let index = args
         .get(1)
         .ok_or_else(|| type_error("__getitem__() takes exactly one argument (0 given)"))?;
+    if let Object::Slice(slc) = index {
+        if let Some(sliced) = crate::range_slice_small(&r, slc) {
+            return Ok(sliced);
+        }
+    }
     let len = crate::object::range_len_bigint(&r);
     if let Object::Slice(slc) = index {
         return crate::range_slice(&r, len, slc);

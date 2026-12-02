@@ -1109,6 +1109,9 @@ pub struct Interpreter {
     /// How the last class seen in a boolean context answers it (see
     /// [`Interpreter::leaf_instance_truth`]), by attribute version.
     core_truth: ThreadCell<Option<(u64, NativeTruth)>>,
+    /// The classes `core_truth` answered for before its current one (see
+    /// [`Self::core_truth_recall`]).
+    core_truth_more: ThreadCell<[Option<(u64, NativeTruth)>; 3]>,
     /// `WP_DBG_SAMPLE`: periodic frame-entry sampling to stderr.
     dbg_sample: bool,
     /// The GIL, held while the fields above drop (see the `Drop` impl).
@@ -1368,6 +1371,7 @@ impl Default for Interpreter {
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
+            core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
             drop_gil: crate::gil::GilScope::idle(),
         };
@@ -1532,6 +1536,7 @@ impl Interpreter {
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
+            core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
             drop_gil: crate::gil::GilScope::idle(),
         }
@@ -33586,6 +33591,12 @@ impl Interpreter {
                 (inst.native.get().is_none()
                     && inst.class_dunder(crate::types::Dunder::Hash).object_owner())
                     || crate::object::int_like_value(inst).is_some()
+                    // (A named tuple of plain items hashes as its tuple.)
+                    || (crate::object::tuple_like_value(inst).is_some()
+                        && inst
+                            .native
+                            .get()
+                            .is_some_and(|t| crate::seqiter::plain_hashable(t, 0)))
             }
             _ => false,
         }
@@ -34906,6 +34917,11 @@ impl Interpreter {
         if crate::object::exotic_str_keys_possible() {
             return None;
         }
+        // (A loop that tests instances of a few classes in turn finds each
+        // one's answer again instead of working it out every time.)
+        if !matches!(&*self.core_truth.borrow(), Some((v, _)) if *v == ver) {
+            self.core_truth_recall(ver);
+        }
         // The cache (and the class) keep the builtin alive through the
         // call, whose body runs no Python.
         let lookup =
@@ -35031,6 +35047,26 @@ impl Interpreter {
         match &*self.core_truth.borrow() {
             Some((v, NativeTruth::AlwaysTrue)) if *v == ver && ver != 0 => Some(ver),
             _ => None,
+        }
+    }
+
+    /// Bring the answer remembered for the class version `ver` back into
+    /// `core_truth`, if one of the last few classes asked about was this
+    /// one; else make room there for the answer about to be worked out
+    /// (the current one is kept beside the others).
+    #[cold]
+    #[inline(never)]
+    fn core_truth_recall(&self, ver: u64) {
+        let mut more = self.core_truth_more.borrow_mut();
+        let mut main = self.core_truth.borrow_mut();
+        if let Some(k) = more
+            .iter()
+            .position(|e| matches!(e, Some((v, _)) if *v == ver))
+        {
+            std::mem::swap(&mut *main, &mut more[k]);
+        } else if let Some((v, _)) = &*main {
+            let k = *v as usize % more.len();
+            more[k] = main.take();
         }
     }
 
@@ -52812,6 +52848,16 @@ impl Interpreter {
             let fs = Object::new_frozenset_from(members);
             return self.do_hash_call(&fs, globals);
         }
+        // A tuple subclass that keeps `tuple`'s `__hash__` (a named tuple):
+        // its tuple's hash, with no method looked up.
+        if let Object::Instance(inst) = obj {
+            if crate::object::tuple_like_value(inst).is_some() {
+                if let Some(payload) = inst.native.get() {
+                    let payload = payload.clone();
+                    return self.do_hash_call(&payload, globals);
+                }
+            }
+        }
         // A tuple hashes by combining `hash(element)` for each element
         // (CPython `tuplehash` calls `PyObject_Hash` per lane), so an
         // unhashable element — `__hash__ = None` (pandas `Index`) or a
@@ -64789,8 +64835,13 @@ impl Interpreter {
                 // exactly (`len()` would truncate/overflow — CPython's
                 // `compute_slice` works on PyLongs; test_slice
                 // test_indices sweeps ±2**100).
-                let len = crate::object::range_len_bigint(r);
-                range_slice(r, len, slc)
+                match range_slice_small(r, slc) {
+                    Some(sliced) => Ok(sliced),
+                    None => {
+                        let len = crate::object::range_len_bigint(r);
+                        range_slice(r, len, slc)
+                    }
+                }
             }
             (Object::Bytes(buf), Object::Int(i)) => {
                 let idx = normalize_index(*i, buf.len())?;
@@ -80955,6 +81006,65 @@ fn range_unpack_items(r: &crate::object::Range) -> Vec<Object> {
         cur += r.step;
     }
     out
+}
+
+/// [`range_slice`] for a range of machine ints sliced by machine ints (or
+/// defaults), the commonest shape: the same arithmetic in `i128`, which
+/// 64-bit operands can't overflow, with no length built first. `None` for
+/// anything wider, a zero step (the general path raises) or an index
+/// object.
+pub(crate) fn range_slice_small(r: &crate::object::Range, s: &PySlice) -> Option<Object> {
+    if r.big.is_some() {
+        return None;
+    }
+    let fits = |v: i128| i64::try_from(v).ok().map(i128::from);
+    let (r_start, r_stop, r_step) = (fits(r.start)?, fits(r.stop)?, fits(r.step)?);
+    let len = if r_step > 0 && r_start < r_stop {
+        (r_stop - r_start - 1) / r_step + 1
+    } else if r_step < 0 && r_start > r_stop {
+        (r_start - r_stop - 1) / -r_step + 1
+    } else {
+        0
+    };
+    let member = |o: &Object| match o {
+        Object::None => Some(None),
+        Object::Int(i) => Some(Some(i128::from(*i))),
+        _ => None,
+    };
+    let step = member(&s.step)?.unwrap_or(1);
+    if step == 0 {
+        return None;
+    }
+    let backwards = step < 0;
+    let (lower, upper) = if backwards { (-1, len - 1) } else { (0, len) };
+    // Defaults apply directly; explicit bounds wrap and clamp (CPython's
+    // `_PySlice_GetLongIndices`).
+    let resolve = |o: &Object, default: i128| {
+        Some(match member(o)? {
+            None => default,
+            Some(v) if v < 0 => (v + len).max(lower),
+            Some(v) => v.min(upper),
+        })
+    };
+    let start = resolve(&s.start, if backwards { upper } else { lower })?;
+    let stop = resolve(&s.stop, if backwards { lower } else { upper })?;
+    let slicelen = if backwards {
+        if stop < start {
+            (start - stop - 1) / -step + 1
+        } else {
+            0
+        }
+    } else if start < stop {
+        (stop - start - 1) / step + 1
+    } else {
+        0
+    };
+    let new_start = r_start.checked_add(start.checked_mul(r_step)?)?;
+    let new_step = r_step.checked_mul(step)?;
+    let new_stop = new_start.checked_add(slicelen.checked_mul(new_step)?)?;
+    Some(Object::Range(Rc::new(crate::object::Range::new(
+        new_start, new_stop, new_step,
+    ))))
 }
 
 /// `range(...)[slice]` → a new range, mirroring CPython `compute_slice`.

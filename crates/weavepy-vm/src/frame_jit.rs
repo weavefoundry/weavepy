@@ -17202,6 +17202,11 @@ fn len_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             [Object::Range(r)] if r.big.is_none() => {
                 usize::try_from(crate::object::range_len_i128(r)).ok()?
             }
+            // A `mappingproxy` over a dict: the dict's size.
+            [Object::MappingProxy(d)] => d.peek()?.len(),
+            // A `memoryview`'s first dimension (a released one's error is
+            // the full call's).
+            [v @ Object::MemoryView(_)] => v.len().ok()?,
             // A builtin subclass's own `__len__`: its payload's.
             [Object::Instance(inst)] => {
                 let native = Interpreter::native_payload_for(

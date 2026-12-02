@@ -4775,6 +4775,16 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
             return Some(Ok(Object::Int(crate::object::identity_hash(x))));
         }
     }
+    // A tuple subclass that keeps `tuple`'s `__hash__` (a named tuple) over
+    // plain items: its tuple's hash.
+    if let Object::Instance(i) = x {
+        if crate::object::tuple_like_value(i).is_some() {
+            let payload = i.native.get()?;
+            return plain_hashable(payload, 0)
+                .then(|| crate::object::py_hash_value(payload).map(|h| Ok(Object::Int(h))))
+                .flatten();
+        }
+    }
     // An instance whose Python `__hash__` evaluates as a pure leaf (a frozen
     // dataclass's `hash((self.a, self.b))`).
     if let Object::Instance(_) = x {

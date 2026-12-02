@@ -4060,6 +4060,11 @@ impl<'a> LeafProbe<'a> {
                 identity_hash(key)
             }
             Object::Type(t) if type_hash_is_identity(t) => identity_hash(key),
+            // A tuple subclass keeping `tuple`'s hash and equality (a named
+            // tuple): its tuple's, when that is one of the tuples below.
+            Object::Instance(i) if tuple_like_value(i).is_some() => {
+                Self::other_hash(i.native.get()?)?
+            }
             // A tuple of machine ints, strings and bytes: its (cached)
             // hash, with no item's `__hash__` to run. (A bytes key too.)
             Object::Tuple(t)
@@ -4093,6 +4098,34 @@ impl<'a> LeafProbe<'a> {
     #[inline]
     pub fn miss_is_exact(&self) -> bool {
         !self.foreign.get()
+    }
+}
+
+/// The tuple of an instance of a `tuple` subclass that keeps `tuple`'s
+/// `__hash__`, `__eq__` and `__ne__` (a named tuple): it hashes and
+/// compares as that tuple, running no Python code of its own.
+#[inline]
+pub(crate) fn tuple_like_value(i: &crate::types::PyInstance) -> Option<&SharedTuple> {
+    use crate::types::Dunder;
+    let Some(Object::Tuple(t)) = i.native.get() else {
+        return None;
+    };
+    let cls = i.cls_raw();
+    (cls.native_kind.get() == 0
+        && cls.c_ext_ptr.get() == 0
+        && cls.dunder(Dunder::Hash).builtin_owner()
+        && cls.dunder(Dunder::Eq).builtin_owner()
+        && cls.dunder(Dunder::Ne).builtin_owner())
+    .then_some(t)
+}
+
+/// An exact tuple, or [`tuple_like_value`]'s of an instance.
+#[inline]
+fn tuple_like(o: &Object) -> Option<&SharedTuple> {
+    match o {
+        Object::Tuple(t) => Some(t),
+        Object::Instance(i) => tuple_like_value(i),
+        _ => None,
     }
 }
 
@@ -4297,6 +4330,26 @@ impl LeafProbe<'_> {
             // Item by item; any item pairing other than int-int or str-str
             // (an equal `True` or `1.0`, say) may need Python's equality.
             (Object::Tuple(a), Object::Tuple(b)) if a.len() == b.len() => {
+                match leaf_tuples_eq(a, b, 0) {
+                    Some(equal) => equal,
+                    None => {
+                        self.foreign.set(true);
+                        false
+                    }
+                }
+            }
+            // `tuple`'s equality, which a tuple subclass that keeps it
+            // shares (named tuples against each other and against plain
+            // tuples): the same, on the tuples they hold.
+            (Object::Instance(_) | Object::Tuple(_), Object::Instance(_) | Object::Tuple(_))
+                if tuple_like(self.key).is_some() && tuple_like(&key.0).is_some() =>
+            {
+                let (Some(a), Some(b)) = (tuple_like(self.key), tuple_like(&key.0)) else {
+                    return false;
+                };
+                if a.len() != b.len() {
+                    return false;
+                }
                 match leaf_tuples_eq(a, b, 0) {
                     Some(equal) => equal,
                     None => {
