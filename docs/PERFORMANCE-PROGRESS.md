@@ -4157,6 +4157,13 @@ branch and pull request.
     `a.append(x); a.pop()` 6.62 to 0.98, `a.insert(0, x); a.remove(x)`
     12.19 to 1.24, `a.index(x); a.count(x)` 1.39 to 0.45, and
     `array("i", (1, 2, 3))` 4.23 to 1.01.
+  - Tier 2 aborted the process ("below the cap") when one of its
+    attribute reads returned an instance whose class defines `__del__`:
+    a pin never holds such a value (it would delay the finalizer), and
+    the read took a refused pin for a full table. The read now hands the
+    value back to the interpreter, as it does at the cap. A hot loop
+    reading such an attribute (`x = self.resource`) crashed on `main`
+    too.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

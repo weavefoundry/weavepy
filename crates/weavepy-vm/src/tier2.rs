@@ -13588,11 +13588,13 @@ unsafe extern "C" fn wpjit_dyn_attr_get(frame: *mut JitFrame, pin: i64, name: i6
         ctx.parked = Some(value);
         return 2;
     }
-    // Consume the completed value once. On cap pressure retain that same
-    // value for the interpreter; None still uses its allocation-free sentinel.
+    // Consume the completed value once. On cap pressure, or for a value no
+    // pin may hold (an instance whose release runs a finalizer, which
+    // `pin_any` refuses whatever the table's size), retain that same value
+    // for the interpreter; None still uses its allocation-free sentinel.
     let bits = match value {
-        value if ctx.pins.len() < RUNTIME_PIN_CAP => {
-            pin_any(value, &mut ctx.pins).expect("below the cap")
+        value if ctx.pins.len() < RUNTIME_PIN_CAP && !finalizes_on_release(&value) => {
+            pin_any(value, &mut ctx.pins).expect("pinnable, below the cap")
         }
         value => {
             ctx.parked = Some(value);
