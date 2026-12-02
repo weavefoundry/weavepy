@@ -13980,6 +13980,24 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
                 // SAFETY: written on success.
                 .then(|| unsafe { out.assume_init() })
         }
+        // Likewise by any other key that compares natively (a tuple).
+        (Object::Instance(inst), _) => {
+            let Some(Object::Dict(d)) = inst.native.get() else {
+                return None;
+            };
+            if !inst
+                .class_dunder(crate::types::Dunder::GetItem)
+                .dict_owner()
+            {
+                return None;
+            }
+            let probe = crate::object::LeafProbe::new(key)?;
+            // SAFETY: nothing runs code while the table is viewed.
+            match unsafe { d.peek() }?.get(&probe) {
+                Some(v) => Some(super::clone_hot(v)),
+                None => crate::stdlib::collections_native::dd_missing_pure(inst, d, key),
+            }
+        }
         // A key whose Python `__hash__` is a pure leaf, found as itself (a
         // miss is the full path's to raise).
         (Object::Dict(d), Object::Instance(_)) if crate::object::LeafProbe::new(key).is_none() => {
@@ -14272,8 +14290,24 @@ unsafe extern "C" fn wpjit_dyn_setitem(frame: *mut JitFrame, _arg: i64, _unused:
     // An exact dict by a key that hashes and compares natively: stored as
     // the core loop's `STORE_SUBSCR` arm stores it (no code runs, so no
     // guard can have broken; a displaced value's release may queue a
-    // finalizer).
-    if let Object::Dict(cell) = &container {
+    // finalizer). Likewise the payload of a `dict` subclass's instance
+    // that keeps `dict.__setitem__`, by a key the lane above left (a
+    // tuple).
+    let payload = match &container {
+        Object::Dict(cell) => Some(cell),
+        Object::Instance(inst) => match inst.native.get() {
+            Some(Object::Dict(cell))
+                if inst
+                    .class_dunder(crate::types::Dunder::SetItem)
+                    .dict_owner() =>
+            {
+                Some(cell)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(cell) = payload {
         if !crate::capi_watchers::dicts_active() {
             if let Some(probe) = crate::object::LeafProbe::new(&index) {
                 if let Ok(mut d) = cell.try_borrow_mut() {

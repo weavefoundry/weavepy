@@ -6776,14 +6776,41 @@ unsafe fn subscr_fast(
         // A `dict` subclass's instance that keeps `dict.__getitem__` (no
         // dispatch ahead of this helper: most instances have no payload,
         // and declines there would cost every other subscript).
-        if let (Object::Instance(_), Object::Str(_) | Object::Int(_)) = (c, k) {
-            return match owned & 3 {
-                0 => crate::h_inst_dict_get::<0>(out, cont, key),
-                1 => crate::h_inst_dict_get::<1>(out, cont, key),
-                2 => crate::h_inst_dict_get::<2>(out, cont, key),
-                _ => crate::h_inst_dict_get::<3>(out, cont, key),
-            };
-        }
+        let mut owner = None;
+        let c = match c {
+            Object::Instance(inst) => {
+                if let Object::Str(_) | Object::Int(_) = k {
+                    let r = match owned & 3 {
+                        0 => crate::h_inst_dict_get::<0>(out, cont, key),
+                        1 => crate::h_inst_dict_get::<1>(out, cont, key),
+                        2 => crate::h_inst_dict_get::<2>(out, cont, key),
+                        _ => crate::h_inst_dict_get::<3>(out, cont, key),
+                    };
+                    if r == 0 {
+                        return 0;
+                    }
+                }
+                // Any other key that compares natively (a tuple), and a
+                // key this subscript holds alone (`d[s.lower()]`, which
+                // the helper above leaves: releasing it frees it): read
+                // off the payload as an exact dict's below.
+                match inst.native.get() {
+                    Some(payload @ Object::Dict(_))
+                        if inst
+                            .class_dunder(crate::types::Dunder::GetItem)
+                            .dict_owner() =>
+                    {
+                        owner = Some(inst);
+                        if owned != 0 && !droppable(c) {
+                            return 1;
+                        }
+                        payload
+                    }
+                    _ => return 1,
+                }
+            }
+            other => other,
+        };
         if owned != 0 && !(droppable(c) && droppable(k)) {
             return 1;
         }
@@ -6806,12 +6833,20 @@ unsafe fn subscr_fast(
         };
         let r = match c {
             Object::Dict(d) => match crate::object::LeafProbe::new(k) {
-                Some(probe) => {
-                    let Some(v) = d.peek().and_then(|m| m.get_hot(&probe)) else {
-                        return 1;
-                    };
-                    crate::clone_hot(v)
-                }
+                Some(probe) => match d.peek().and_then(|m| m.get_hot(&probe)) {
+                    Some(v) => crate::clone_hot(v),
+                    // A `defaultdict`'s miss whose factory builds natively:
+                    // the new value, stored as its `__missing__` stores it.
+                    None => {
+                        let made = owner.and_then(|inst| {
+                            crate::stdlib::collections_native::dd_missing_pure(inst, d, k)
+                        });
+                        match made {
+                            Some(v) => v,
+                            None => return 1,
+                        }
+                    }
+                },
                 // An instance key whose class's `__hash__` evaluates
                 // frameless, found as itself or by a frameless `__eq__`
                 // (see `object::leaf_hashed_instance_get`); one the helper
@@ -6996,23 +7031,45 @@ unsafe fn store_subscr_fast(
         let (c, k) = (&*cont, &*key);
         // A `dict` subclass's instance that keeps `dict.__setitem__` (see
         // `subscr_fast`).
-        if let (Object::Instance(_), Object::Str(_) | Object::Int(_)) = (c, k) {
-            // A built-in base's own `__setitem__` with a leaf half (an
-            // `OrderedDict`'s).
-            if crate::inst_leaf_set(val, cont, key, owned & 7) == 0 {
-                return 0;
+        let c = match c {
+            Object::Instance(inst) => {
+                if let Object::Str(_) | Object::Int(_) = k {
+                    // A built-in base's own `__setitem__` with a leaf half
+                    // (an `OrderedDict`'s).
+                    if crate::inst_leaf_set(val, cont, key, owned & 7) == 0 {
+                        return 0;
+                    }
+                    let r = match owned & 7 {
+                        0 => crate::h_inst_dict_set::<0>(val, cont, key),
+                        1 => crate::h_inst_dict_set::<1>(val, cont, key),
+                        2 => crate::h_inst_dict_set::<2>(val, cont, key),
+                        3 => crate::h_inst_dict_set::<3>(val, cont, key),
+                        4 => crate::h_inst_dict_set::<4>(val, cont, key),
+                        5 => crate::h_inst_dict_set::<5>(val, cont, key),
+                        6 => crate::h_inst_dict_set::<6>(val, cont, key),
+                        _ => crate::h_inst_dict_set::<7>(val, cont, key),
+                    };
+                    if r == 0 {
+                        return 0;
+                    }
+                }
+                // Any other key that compares natively, and operands this
+                // store holds alone (see `subscr_fast`): stored into the
+                // payload as into an exact dict below.
+                match inst.native.get() {
+                    Some(payload @ Object::Dict(_))
+                        if inst
+                            .class_dunder(crate::types::Dunder::SetItem)
+                            .dict_owner()
+                            && Interpreter::core_droppable(c) =>
+                    {
+                        payload
+                    }
+                    _ => return 1,
+                }
             }
-            return match owned & 7 {
-                0 => crate::h_inst_dict_set::<0>(val, cont, key),
-                1 => crate::h_inst_dict_set::<1>(val, cont, key),
-                2 => crate::h_inst_dict_set::<2>(val, cont, key),
-                3 => crate::h_inst_dict_set::<3>(val, cont, key),
-                4 => crate::h_inst_dict_set::<4>(val, cont, key),
-                5 => crate::h_inst_dict_set::<5>(val, cont, key),
-                6 => crate::h_inst_dict_set::<6>(val, cont, key),
-                _ => crate::h_inst_dict_set::<7>(val, cont, key),
-            };
-        }
+            other => other,
+        };
         if !Interpreter::core_droppable(c) || (owned & 4 != 0 && !droppable(k)) {
             return 1;
         }
@@ -14035,6 +14092,17 @@ unsafe extern "C" fn h_subscr_dunder(
             return CALL_DECLINED;
         }
         let (pc, slot) = (pc as usize, slot as usize);
+        // A `dict` subclass's instance (a `defaultdict` at a site that
+        // once ran its `__missing__`): its payload's item in place, with
+        // no method looked up (see `subscr_fast`).
+        if let Object::Instance(inst) = &*st.stack.add(slot) {
+            if matches!(inst.native.get(), Some(Object::Dict(_))) {
+                let at = st.stack.add(slot);
+                if subscr_fast(at, at, at.add(1), 3) == 0 {
+                    return 0;
+                }
+            }
+        }
         // (A class's `__getitem__` is a native method with a leaf half or
         // a Python function, never both.)
         if let Some(fast) = getitem_leaf_of(&*st.stack.add(slot)) {

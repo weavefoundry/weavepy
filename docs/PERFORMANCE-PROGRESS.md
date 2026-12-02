@@ -4032,6 +4032,18 @@ branch and pull request.
     in d` 8.01 to 2.37 times, `list(d)` 3.90 to 0.99, `5 in d` 2.65 to
     0.80, `deque(range(10))` 2.37 to 0.71, `d.copy()` 1.87 to 1.06 and
     `d.extend(range(3))` with three `popleft` calls 3.58 to 2.32.
+  - A subscript of a dict subclass (`defaultdict`, `Counter`, a plain
+    subclass) took its in-place lane only for a `str` or `int` key that
+    something else also held: a tuple key, or a key the subscript held
+    alone (`d[w + "x"]`), fell to the method lookup, and a `defaultdict`
+    miss with such a key left compiled code. Reads and stores now go to
+    the payload as an exact dict's do, for any key that compares
+    natively, a missing `defaultdict` key built in place, in the frame
+    JIT (the site that once ran `__missing__` included) and in tier 2.
+    Against CPython: `g[w + "x"].append(w)` on a fresh `defaultdict`
+    3.41 to 1.09 times, `g[(j, j)].append(j)` 3.57 to 1.14, `dd[(a, b)]`
+    1.40 to 0.87, `dd[(a, b)] += 1` 1.77 to 0.97, and grouping words by
+    `"".join(sorted(w))` 1.45 to 1.02.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
