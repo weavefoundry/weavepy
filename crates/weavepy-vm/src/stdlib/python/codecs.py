@@ -1741,8 +1741,27 @@ _CJK_DBCS_NAMES = frozenset((
 # relies on `TextIOWrapper`'s internal re-lookup seeing the change.
 _CODEC_CACHE = {}
 
+# The codec each spelling of a name last resolved to (the object
+# `_CODEC_CACHE` holds for its normalised name), so a repeated lookup
+# skips the normalisation: `'utf-8'` and `'UTF8'` are two entries for
+# one codec. Emptied with `_CODEC_CACHE`, and bounded.
+_LOOKUP_MEMO = {}
+
 
 def lookup(encoding):
+    if type(encoding) is str and not _USER_CODECS:
+        info = _LOOKUP_MEMO.get(encoding)
+        if info is not None:
+            return info
+    info = _lookup(encoding)
+    if type(encoding) is str and not _USER_CODECS:
+        if len(_LOOKUP_MEMO) >= 256:
+            _LOOKUP_MEMO.clear()
+        _LOOKUP_MEMO[encoding] = info
+    return info
+
+
+def _lookup(encoding):
     # CPython's `_codecs.lookup` receives the name as a C string (the `s`
     # format code), which (1) requires ``str`` and (2) rejects an embedded NUL
     # with ``ValueError`` before any registry lookup — so e.g.
@@ -1996,6 +2015,7 @@ def unregister(search_function):
     # CPython clears `interp->codec_search_cache` when the function was
     # registered, so a stale entry it served can't survive.
     _CODEC_CACHE.clear()
+    _LOOKUP_MEMO.clear()
 
 
 _SEARCH_FUNCS = []

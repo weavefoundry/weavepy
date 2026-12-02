@@ -4272,6 +4272,22 @@ branch and pull request.
     0.84, `dt.isoformat()` 6.18 to 0.28, `dt.timestamp()` 9.16 to 0.30,
     `a < b; a - b` 8.84 to 1.94, `hash(a); a == b; a - b` across zones
     20.02 to 0.77, and `zone.utcoffset(dt)` 9.07 to 2.79.
+  - `codecs.lookup(name)` normalised the name in Python code (a loop
+    over its characters) up to three times a call before reaching its
+    cache; it now remembers the codec each spelling last resolved to
+    (the registry's own object, emptied with the registry's cache), so a
+    repeated lookup is one dictionary probe. A pass that printed every
+    native function the in-place lane refused across the stdlib sweeps
+    and the everyday battery found nineteen more that never read the
+    calling frame and left compiled code on every call:
+    `string.Formatter`'s two parsers, `contextvars.copy_context`, the
+    `datetime` class methods, `os.path`'s `normpath` and `splitroot`
+    helpers, `re`'s cached compile and match entry, `os.walk`,
+    `time.strptime`, the tokenizer, the XML parser's constructor and
+    `ElementTree`'s serializer, and the event loop's per-run
+    bookkeeping. Against CPython: `codecs.lookup("utf-8")` 9.84 to 0.72
+    times, `string.Formatter().format(...)` 2.37 to 1.32, and
+    `contextvars.copy_context()` 6.17 to 2.41.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

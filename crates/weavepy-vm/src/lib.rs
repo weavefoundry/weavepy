@@ -91096,6 +91096,19 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "a2b_base64" | "reader" | "writer" | "_cache_get" | "_cache_put"
             | "make_pattern" | "_update_wrapper_plain" | "_abc_init" | "_abc_register"
             | "is_frozen" | "_new_mapping"
+            // `contextvars.copy_context` (the thread's context, not the
+            // caller's frame), `string.Formatter`'s parsers, the
+            // `datetime` class methods, `os.path`'s and `re`'s native
+            // helpers, `os.walk`, `time.strptime`, the tokenizer, the XML
+            // parser's constructor and `ElementTree`'s serializer (whose
+            // callbacks run through reentrant calls), and the event loop's
+            // per-run bookkeeping
+            | "copy_context" | "formatter_parser" | "formatter_field_name_split"
+            | "now" | "today" | "fromtimestamp" | "fromisoformat" | "combine" | "fromordinal"
+            | "_path_normpath" | "_path_splitroot_ex" | "compile_cached" | "exec_match"
+            | "walk" | "strptime" | "tokens" | "ParserCreate" | "_namespaces"
+            | "_serialize_xml" | "_set_running_loop" | "get_asyncgen_hooks"
+            | "set_asyncgen_hooks"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
             // struct
