@@ -22935,7 +22935,14 @@ impl Interpreter {
         match c {
             Object::List(items) => {
                 let items = items.try_borrow().ok()?;
-                let out = Object::new_list(slice_seq(&items, sl).ok()?);
+                // (A contiguous slice copies its run straight out.)
+                let run = if matches!(sl.step, Object::None | Object::Int(1)) {
+                    let (lo, hi) = Self::slice_bounds(sl, items.len())?;
+                    items[lo..hi.max(lo)].to_vec()
+                } else {
+                    slice_seq(&items, sl).ok()?
+                };
+                let out = Object::new_list(run);
                 // (Deferred without scanning: a cycle through it is still
                 // the collector's to find.)
                 gc_trace::track_built(&out);

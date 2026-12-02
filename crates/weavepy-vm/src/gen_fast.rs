@@ -1317,6 +1317,12 @@ impl Interpreter {
             let Some(state) = (unsafe { g.state_raw().peek_mut() }) else {
                 break 'lean;
             };
+            // SAFETY: the running thread's own depth cell, not null.
+            if let Some(next) =
+                unsafe { self.gen_lean_resume(g, state, snap_gen, dead, depth_cell) }
+            {
+                return next;
+            }
             let first = match &*state {
                 GeneratorState::Suspended(_) => false,
                 GeneratorState::Created(_) => true,
@@ -1343,7 +1349,8 @@ impl Interpreter {
             let pc = frame.pc as usize;
             // (A loop's iterator tops the stack at most plain yields: the
             // shortcuts below are for a `yield from`'s resume point alone.)
-            if crate::yield_from_resend(&code.instructions, pc).is_some() {
+            let resend = crate::yield_from_resend(&code.instructions, pc).is_some();
+            if resend {
                 match frame.stack.last() {
                     // Resting in a `yield from` over a generator (its
                     // delegate tops its stack): the delegate steps directly
@@ -1436,6 +1443,13 @@ impl Interpreter {
                         let next = if stalls >= STALL_LIMIT { 0 } else { stalls - 1 };
                         ext.gen_stalls.store(next, Ordering::Relaxed);
                     }
+                    // A suspended body's clean resume: the next one here
+                    // is `gen_lean_resume`'s.
+                    if !first && !resend {
+                        if let Some(s) = code.stacksize {
+                            native.note_lean(start as usize, Some(s as usize));
+                        }
+                    }
                     if done {
                         self.retire_gen(g, boxed);
                         GenNext::Exhausted(v)
@@ -1453,6 +1467,93 @@ impl Interpreter {
             };
         }
         self.gen_fast_next(g, snap_gen, 0, dead)
+    }
+
+    /// [`Self::gen_native_next`] for a generator suspended where its body's
+    /// native code has resumed before and come to a `yield` or `return`
+    /// (`Native::lean_at`). That resume settled everything about the code
+    /// and the pc (no `yield from` rests there, the native code enters
+    /// there, the body's verdict), so this one asks only what can change
+    /// between two resumes: the frame's own extra state, the room on its
+    /// stack, the recorder, the recursion depth, and a body that lately
+    /// stopped partway (its stalls are the long path's to count). `None`
+    /// with nothing touched for anything else.
+    ///
+    /// # Safety
+    ///
+    /// `state` is `g`'s state, which nothing else borrows, and
+    /// `depth_cell` the running thread's depth cell.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn gen_lean_resume(
+        &mut self,
+        g: &Rc<PyGenerator>,
+        state: &mut GeneratorState,
+        snap_gen: u64,
+        dead: *const std::cell::Cell<bool>,
+        depth_cell: *const std::cell::Cell<usize>,
+    ) -> Option<GenNext> {
+        use std::sync::atomic::Ordering;
+        let GeneratorState::Suspended(boxed) = &mut *state else {
+            return None;
+        };
+        let frame: &mut Frame = boxed;
+        // SAFETY: the frame's code outlives the step (as in
+        // `gen_fast_step`).
+        let code: &CodeObject = unsafe { &*Rc::as_ptr(&frame.code) };
+        let ext = crate::code_vm_ext_existing(code)?;
+        // SAFETY: as in `gen_fast_step`.
+        let locals = unsafe { frame.locals.peek_mut() }?;
+        let native = ext.frame_jit.get(locals.len())?;
+        let pc = frame.pc as usize;
+        let (depth, cap) = (frame.stack.len(), frame.stack.capacity());
+        if !native.lean_at(pc)
+            || frame.sent_consumed
+            || frame.py_frame.is_some()
+            || frame.has_saved_exc_info()
+            || frame.parked_native.is_some()
+            || frame
+                .shell_cache
+                .as_ref()
+                .is_some_and(|c| c.has_materialized.load(Ordering::Relaxed))
+            || crate::trace::eval_frame_record_active()
+            || ext.gen_stalls.load(Ordering::Relaxed) != 0
+            || depth + 2 > cap
+            || cap < native.lean_cap()
+            // SAFETY: the caller's contract.
+            || unsafe { (*depth_cell).get() } + 2 >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let locals = locals.as_mut_ptr();
+        // Committed: the generator runs.
+        let GeneratorState::Suspended(mut boxed) =
+            std::mem::replace(state, GeneratorState::Running)
+        else {
+            unreachable!("checked above");
+        };
+        let frame: &mut Frame = &mut boxed;
+        frame.gen_first_resume = false;
+        frame.stack.push_fast(Object::None);
+        // SAFETY: the checks above, and the resume that set the note.
+        let ran = unsafe { self.gen_native_run(frame, native, locals, snap_gen, 0, dead) };
+        Some(match ran {
+            Ok((v, false)) => {
+                Self::park_stepped(g, boxed);
+                GenNext::Yielded(v)
+            }
+            Ok((v, true)) => {
+                self.retire_gen(g, boxed);
+                GenNext::Exhausted(v)
+            }
+            // Stopped partway: the long path's again, until a resume here
+            // runs clean.
+            Err(at) => {
+                native.note_lean(pc, None);
+                ext.gen_stalls.store(1, Ordering::Relaxed);
+                self.gen_resume_rest(g, boxed, ext, pc as u32, false, at, snap_gen, 0, None, dead)
+            }
+        })
     }
 
     /// The next item of `it`, the native iterator a generator's suspended

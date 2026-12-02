@@ -392,6 +392,10 @@ pub(crate) struct Native {
     /// How many entries at each pc handed its first instruction straight
     /// back (an iterator or operand its helpers never take).
     fails: Box<[AtomicU8]>,
+    /// The pcs a suspended generator resumes at by the short path (see
+    /// [`Self::lean_at`]), and the stack capacity that path asks for.
+    lean: Box<[AtomicBool]>,
+    lean_cap: std::sync::atomic::AtomicUsize,
     /// The code's name, opcodes, stack depths and the stack capacity it
     /// needs (for `WEAVEPY_FRAME_JIT_STATS`).
     name: String,
@@ -524,6 +528,38 @@ impl Native {
         self.entries
             .get(pc)
             .is_some_and(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// Whether a generator suspended at `pc` has resumed there by this code
+    /// and come to a `yield` or `return` (see
+    /// `Interpreter::gen_native_next`): what that resume checked of the
+    /// code and the pc alone holds for every later one.
+    #[inline(always)]
+    pub(crate) fn lean_at(&self, pc: usize) -> bool {
+        self.lean.get(pc).is_some_and(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// The stack capacity a resume [`Self::lean_at`] admits needs.
+    #[inline(always)]
+    pub(crate) fn lean_cap(&self) -> usize {
+        self.lean_cap.load(Ordering::Relaxed)
+    }
+
+    /// Note a clean resume at `pc` (see [`Self::lean_at`]) of code whose
+    /// stack is `stacksize` deep, or (`None`) take the note back.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_lean(&self, pc: usize, stacksize: Option<usize>) {
+        let Some(e) = self.lean.get(pc) else {
+            return;
+        };
+        match stacksize {
+            Some(s) => {
+                self.lean_cap.store(s.max(self.need), Ordering::Relaxed);
+                e.store(true, Ordering::Relaxed);
+            }
+            None => e.store(false, Ordering::Relaxed),
+        }
     }
 
     /// An entry at `pc` got nowhere: after a few, the core loop stops
@@ -1822,8 +1858,9 @@ fn in_loop(code: &CodeObject, pc: usize) -> bool {
 
 /// Where an iterator value's state is, from its payload word (its `Rc`'s
 /// allocation): the cell's borrow counter, the iterator's discriminant
-/// byte and the values it takes for a list's and a range's iterator, and
-/// their fields (`FOR_ITER` steps them in line, see `Lower::for_iter`).
+/// byte and the values it takes for a list's, a tuple's and a range's
+/// iterator, and their fields (`FOR_ITER` steps them in line, see
+/// `Lower::for_iter`).
 #[derive(Clone, Copy)]
 struct IterLayout {
     tag: u8,
@@ -1831,8 +1868,11 @@ struct IterLayout {
     disc: i32,
     list_disc: u8,
     range_disc: u8,
+    tuple_disc: u8,
     list_items: i32,
     list_index: i32,
+    tuple_items: i32,
+    tuple_index: i32,
     range_current: i32,
     range_stop: i32,
     range_step: i32,
@@ -1965,9 +2005,12 @@ fn iter_layout() -> Option<IterLayout> {
         stop: (MARK + 2) as i64,
         step: (MARK + 3) as i64,
     });
+    let tuple_items = crate::tuple_storage::TupleStorage::from_vec(vec![Object::None]);
+    // SAFETY: a tuple handle is one word, its allocation's address.
+    let tuple_word = unsafe { std::mem::transmute_copy::<_, usize>(&tuple_items) };
     let tuple = iter(PyIterator::Tuple {
-        items: crate::tuple_storage::TupleStorage::from_vec(Vec::new()),
-        index: 0,
+        items: tuple_items,
+        index: MARK + 4,
     });
     let Object::Iter(rc) = &list else {
         return None;
@@ -1995,8 +2038,11 @@ fn iter_layout() -> Option<IterLayout> {
         disc: i32::try_from(start + data).ok()?,
         list_disc: ld,
         range_disc: rd,
+        tuple_disc: td,
         list_items: at(&list, items_word)?,
         list_index: at(&list, MARK)?,
+        tuple_items: at(&tuple, tuple_word)?,
+        tuple_index: at(&tuple, MARK + 4)?,
         range_current: at(&range, MARK + 1)?,
         range_stop: at(&range, MARK + 2)?,
         range_step: at(&range, MARK + 3)?,
@@ -7347,6 +7393,12 @@ unsafe extern "C" fn h_subscr_ref(
     unsafe {
         let at = (*st).stack.add(len as usize - 2);
         let owned = (flags & 0xff) as u32;
+        // A slice (`xs[a:b]`) is the container lane's: the index lanes
+        // below have nothing for it.
+        if matches!(&*key, Object::Slice(_)) {
+            own_operands(at, &[cont, key], owned);
+            return h_container(st, ins, code, pc, len, flags >> 8);
+        }
         if subscr_fast(at, cont, key, owned) == 0 {
             return len - 1;
         }
@@ -20543,6 +20595,29 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
     // SAFETY: the code passes an initialized stack slot.
     unsafe {
         let v = &*at;
+        // A list or a tuple, the commonest loops' (a short inner loop
+        // pays this once an outer step): its iterator built here, ahead
+        // of the other kinds' tests.
+        let it = match v {
+            Object::List(items) => Some(PyIterator::List {
+                items: items.clone(),
+                index: 0,
+                owner: None,
+            }),
+            Object::Tuple(items) => Some(PyIterator::Tuple {
+                items: items.clone(),
+                index: 0,
+            }),
+            _ => None,
+        };
+        if let Some(it) = it {
+            if !droppable(v) {
+                return 1;
+            }
+            let it = Object::Iter(Rc::new(crate::sync::RefCell::new(it)));
+            crate::drop_hot(std::mem::replace(&mut *at, it));
+            return 0;
+        }
         if matches!(
             v,
             Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_)
@@ -21468,6 +21543,12 @@ impl Parts {
             chunk_at: self.chunk_at.into(),
             nlocals: self.nlocals,
             fails: self.entries.iter().map(|_| AtomicU8::new(0)).collect(),
+            lean: self
+                .entries
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            lean_cap: std::sync::atomic::AtomicUsize::new(usize::MAX),
             entries: self.entries.into_iter().map(AtomicBool::new).collect(),
             name: self.name,
             ops: self.ops,
@@ -26901,7 +26982,7 @@ impl<'a> Lower<'a> {
         };
         if !matches!(
             self.code.caches.get(pc as u32),
-            IC::Empty | IC::ForIterList | IC::ForIterRange
+            IC::Empty | IC::ForIterList | IC::ForIterRange | IC::ForIterTuple
         ) {
             return;
         }
@@ -26945,13 +27026,50 @@ impl<'a> Lower<'a> {
         self.b.ins().store(FLAGS, next, obj, l.range_current);
         self.b.ins().store(FLAGS, cur, self.st, S_OUT);
         self.b.ins().jump(int_b, &[]);
-        // A list: its next item.
         self.b.switch_to_block(maybe_list);
-        let not_list = self
+        let list_b = self.b.create_block();
+        let maybe_tuple = self.b.create_block();
+        let is_list = self
             .b
             .ins()
-            .icmp_imm(IntCC::NotEqual, disc, i64::from(l.list_disc));
-        self.branch_out(not_list, helper_b);
+            .icmp_imm(IntCC::Equal, disc, i64::from(l.list_disc));
+        self.b.ins().brif(is_list, list_b, &[], maybe_tuple, &[]);
+        // A tuple: its next item (nothing to borrow: it never changes).
+        self.b.switch_to_block(maybe_tuple);
+        let not_tuple = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::NotEqual, disc, i64::from(l.tuple_disc));
+        self.branch_out(not_tuple, helper_b);
+        {
+            let items = self.b.ins().load(self.ptr, FLAGS, obj, l.tuple_items);
+            let i = self.b.ins().load(types::I64, FLAGS, obj, l.tuple_index);
+            let len = self.b.ins().load(types::I64, FLAGS, items, s.tuple_len);
+            let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+            self.branch_out(end, helper_b);
+            let byte = self.b.ins().ishl_imm(i, 4);
+            let first = self.b.ins().iadd_imm(items, i64::from(s.tuple_items));
+            let src = self.b.ins().iadd(first, byte);
+            let next = self.b.ins().iadd_imm(i, 1);
+            self.b.ins().store(FLAGS, next, obj, l.tuple_index);
+            let itag = self.tag_at(src);
+            let is_int = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, itag, i64::from(self.tags.int));
+            let int_item = self.b.create_block();
+            let boxed = self.b.create_block();
+            self.b.ins().brif(is_int, int_item, &[], boxed, &[]);
+            self.b.switch_to_block(int_item);
+            let v = self.b.ins().load(types::I64, FLAGS, src, 8);
+            self.b.ins().store(FLAGS, v, self.st, S_OUT);
+            self.b.ins().jump(int_b, &[]);
+            self.b.switch_to_block(boxed);
+            self.copy_value(out, src);
+            self.b.ins().jump(pushed_b, &[]);
+        }
+        // A list: its next item.
+        self.b.switch_to_block(list_b);
         let items = self.b.ins().load(self.ptr, FLAGS, obj, l.list_items);
         let lb = self.b.ins().load(types::I32, FLAGS, items, s.list_borrow);
         let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, lb, 0);

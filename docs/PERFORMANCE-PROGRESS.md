@@ -4200,6 +4200,28 @@ branch and pull request.
     1.33, `sub + sub` for a list subclass 2.15 to 1.42 and for a tuple
     subclass 2.20 to 1.11, `sub * 2` 2.16 to 0.99, `hash(t); t == t` for
     a `time` 3.09 to 1.72, and `datetime.combine(d, t)` 1.22 to 1.00.
+  - A generator resumed from compiled code (`for v in gen():`,
+    `next(g)`) repeated, on every resume, checks that depend only on its
+    code and the pc it rests at: that no `yield from` rests there, that
+    the native code enters there, the body's verdict, the stack room.
+    The native code now remembers each pc a suspended generator has
+    resumed at and come to a `yield` or `return`, and a resume there asks
+    only what can change between two resumes (the frame's own extra
+    state, the recorder, the recursion depth, a body that lately stopped
+    partway): 296 to 219 instructions a resume before the body runs. A
+    slice with a `slice` object key (`xs[::2]`) went through the
+    subscript helper's general lanes before the slice lane, and a list's
+    contiguous slice copied item by item; `GET_ITER` of a list or tuple
+    tested the other kinds first; and the frame JIT stepped a tuple's
+    iterator through a helper call an item. A tuple loop now steps in
+    line, as a list's does. Against CPython: `for v in gen(10)` 2.11 to
+    1.90 times, four `next(g)` calls 1.11 to 0.98, a generator method
+    loop 2.27 to 2.02, `zip(gen(), gen())` 2.23 to 2.09,
+    `xs[:]; xs[::2]; xs[-3:]; xs[2:8]` 1.37 to 1.23, a nested
+    comprehension over tuples of rows 1.44 to 1.28, and
+    `for x in tup: pass` with tier 2 off 1.52 to 1.05. A recursive
+    `yield from` walk pays the new check without using it (3.02 to
+    3.08); generator loops remain about twice CPython's cost.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
