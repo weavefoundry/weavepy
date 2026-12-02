@@ -4085,6 +4085,15 @@ branch and pull request.
     10.86 to 1.29 times, `T(xs) == T(ys)` 7.21 to 1.33, `S(a) == S(b)`
     4.59 to 0.74, `for x in S(a)` 10.03 to 1.10, and `sum(array)` 11.17
     to 1.54.
+  - The compiler's memo of nested functions' free names (kept by each
+    function's place in the tree) also answered for the copies of
+    statements the compiler makes and frees along the way (a class
+    body's, for name mangling): a later copy could land where an earlier
+    one had been and get its answer, so a module could end up holding
+    `__class__` as a free name with no cell behind it ("bad cell index"
+    importing `test_dataclasses`, depending on where allocations fell).
+    The memo now keeps only the functions of the tree the compilation
+    was given, which lives unchanged until it ends.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

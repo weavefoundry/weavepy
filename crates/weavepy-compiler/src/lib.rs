@@ -2043,15 +2043,83 @@ impl Drop for Pep563Guard {
     }
 }
 
-/// A nested `def`'s free names (see [`function_free_names`]) by the
-/// addresses of its parameters and body, kept for one compilation: every
-/// enclosing scope asks for them, and a function nested `d` deep was
-/// walked `d` times at each of `d` levels (a module of 80 nested closures
-/// took 47 ms to compile, CPython 2).
-type FreeNamesMemo = fxhash::HashMap<(usize, usize, usize), HashSet<String>>;
+/// A `def`'s place in the tree being compiled: the addresses of its
+/// parameters and body, and the body's length.
+type DefKey = (usize, usize, usize);
+
+fn def_key(args: &AstArguments, body: &[Stmt]) -> DefKey {
+    (
+        std::ptr::from_ref(args) as usize,
+        body.as_ptr() as usize,
+        body.len(),
+    )
+}
+
+/// A nested `def`'s free names (see [`function_free_names`]) by its place
+/// in the module's own tree, kept for one compilation: every enclosing
+/// scope asks for them, and a function nested `d` deep was walked `d`
+/// times at each of `d` levels (a module of 80 nested closures took 47 ms
+/// to compile, CPython 2).
+///
+/// Only the `def`s of the tree the compilation was given are remembered
+/// (`own`, collected before it starts): that tree lives, unchanged, until
+/// the compilation ends, so their addresses name them. The compiler also
+/// analyzes copies of statements it makes along the way (a `finally`
+/// body's, a class body's), which are freed while it runs: a later copy
+/// can land where an earlier one was, and an entry kept under its address
+/// would answer for another function (a module then held `__class__` as
+/// a free name it has no cell for).
+#[derive(Default)]
+struct FreeNamesMemo {
+    own: fxhash::HashSet<DefKey>,
+    names: fxhash::HashMap<DefKey, HashSet<String>>,
+}
 
 thread_local! {
     static FREE_NAMES_MEMO: std::cell::RefCell<Option<FreeNamesMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every `def` in `stmts`, at any depth of statements, into `out`.
+fn own_defs(stmts: &[Stmt], out: &mut fxhash::HashSet<DefKey>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::FunctionDef { args, body, .. }
+            | StmtKind::AsyncFunctionDef { args, body, .. } => {
+                out.insert(def_key(args, body));
+                own_defs(body, out);
+            }
+            StmtKind::ClassDef { body, .. }
+            | StmtKind::With { body, .. }
+            | StmtKind::AsyncWith { body, .. } => own_defs(body, out),
+            StmtKind::If { body, orelse, .. }
+            | StmtKind::While { body, orelse, .. }
+            | StmtKind::For { body, orelse, .. }
+            | StmtKind::AsyncFor { body, orelse, .. } => {
+                own_defs(body, out);
+                own_defs(orelse, out);
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                orelse,
+                finalbody,
+                ..
+            } => {
+                own_defs(body, out);
+                for h in handlers {
+                    own_defs(&h.body, out);
+                }
+                own_defs(orelse, out);
+                own_defs(finalbody, out);
+            }
+            StmtKind::Match { cases, .. } => {
+                for c in cases {
+                    own_defs(&c.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Installs the free-names memo for one compilation of a (folded, so no
@@ -2059,8 +2127,10 @@ thread_local! {
 struct FreeNamesMemoGuard(Option<FreeNamesMemo>);
 
 impl FreeNamesMemoGuard {
-    fn install() -> Self {
-        FreeNamesMemoGuard(FREE_NAMES_MEMO.with(|m| m.replace(Some(FreeNamesMemo::default()))))
+    fn install(module: &Module) -> Self {
+        let mut memo = FreeNamesMemo::default();
+        own_defs(&module.body, &mut memo.own);
+        FreeNamesMemoGuard(FREE_NAMES_MEMO.with(|m| m.replace(Some(memo))))
     }
 }
 
@@ -2420,7 +2490,7 @@ fn compile_module_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
-    let _free_names = FreeNamesMemoGuard::install();
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -2478,7 +2548,7 @@ fn compile_interactive_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
-    let _free_names = FreeNamesMemoGuard::install();
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -2567,7 +2637,7 @@ fn compile_eval_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
-    let _free_names = FreeNamesMemoGuard::install();
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -16618,21 +16688,24 @@ fn class_nested_scope_reads(body: &[Stmt], out: &mut HashSet<String>) {
 /// reach up even when only written). Decorators, defaults and
 /// annotations are the enclosing scope's business.
 fn function_free_names(args: &AstArguments, body: &[Stmt]) -> HashSet<String> {
-    let key = (
-        std::ptr::from_ref(args) as usize,
-        body.as_ptr() as usize,
-        body.len(),
-    );
-    let hit = FREE_NAMES_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
+    let key = def_key(args, body);
+    // (A `def` of the module's own tree, or a copy the compiler made and
+    // will free: only the former is remembered, see `FreeNamesMemo`.)
+    let (own, hit) = FREE_NAMES_MEMO.with(|m| match m.borrow().as_ref() {
+        Some(m) if m.own.contains(&key) => (true, m.names.get(&key).cloned()),
+        _ => (false, None),
+    });
     if let Some(names) = hit {
         return names;
     }
     let names = function_free_names_uncached(args, body);
-    FREE_NAMES_MEMO.with(|m| {
-        if let Some(m) = m.borrow_mut().as_mut() {
-            m.insert(key, names.clone());
-        }
-    });
+    if own {
+        FREE_NAMES_MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.names.insert(key, names.clone());
+            }
+        });
+    }
     names
 }
 
@@ -18001,6 +18074,31 @@ mod tests {
     fn compile(src: &str) -> CodeObject {
         let module = parse_module(src).expect("parse");
         compile_module(&module).expect("compile")
+    }
+
+    /// The free-names memo answers by address, so it may only keep the
+    /// `def`s of the tree being compiled: a copy the compiler makes (a
+    /// class body's, for name mangling) is freed while it runs, and an
+    /// entry under its address would answer for whatever lands there.
+    #[test]
+    fn free_names_memo_keeps_only_the_modules_own_defs() {
+        let module = parse_module("def f(a):\n    return a + outer\n").expect("parse");
+        let _guard = FreeNamesMemoGuard::install(&module);
+        let StmtKind::FunctionDef { args, body, .. } = &module.body[0].kind else {
+            panic!("expected a def");
+        };
+        let remembered = |key: DefKey| {
+            FREE_NAMES_MEMO.with(|m| m.borrow().as_ref().unwrap().names.contains_key(&key))
+        };
+        let names = function_free_names(args, body);
+        assert!(names.contains("outer") && !names.contains("a"));
+        assert!(remembered(def_key(args, body)));
+        let copy = module.body.clone();
+        let StmtKind::FunctionDef { args, body, .. } = &copy[0].kind else {
+            panic!("expected a def");
+        };
+        assert_eq!(function_free_names(args, body), names);
+        assert!(!remembered(def_key(args, body)));
     }
 
     #[test]
