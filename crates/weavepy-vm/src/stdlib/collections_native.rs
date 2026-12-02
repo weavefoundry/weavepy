@@ -2054,23 +2054,37 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     Some(obj)
 }
 
-/// `defaultdict()` or `defaultdict(factory)` of the exact class, with the
-/// factory `None`, a class, a builtin or a function (callable, as
-/// `defdict_init` requires): the instance over an empty dict, its
+/// `defaultdict()`, `defaultdict(factory)` or `defaultdict(factory,
+/// mapping)` of the exact class, with the factory `None`, a class, a
+/// builtin or a function (callable, as `defdict_init` requires): the
+/// instance over an empty dict (or a copy of the mapping's), its
 /// `default_factory` set, as `__new__` and `__init__` leave it. `None`
 /// for any other call.
 fn dd_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
-    let factory = match args {
-        [] => Object::None,
+    let (factory, source) = match args {
+        [] => (Object::None, None),
         [f @ (Object::None | Object::Type(_) | Object::Builtin(_) | Object::Function(_))] => {
-            f.clone()
+            (f.clone(), None)
+        }
+        // `defaultdict(factory, mapping)` (`d.copy()`'s own call) of an
+        // exact dict or a dict subclass's instance that reads as its
+        // payload does: the table copied whole, hashes and all.
+        [f @ (Object::None | Object::Type(_) | Object::Builtin(_) | Object::Function(_)), src] => {
+            let d = match src {
+                Object::Dict(d) => d,
+                other => crate::Interpreter::plain_dict_payload(other)?,
+            };
+            (f.clone(), Some(d))
         }
         _ => return None,
     };
-    let inst = Rc::new(crate::types::PyInstance::with_native(
-        cls.clone(),
-        Object::new_dict(),
-    ));
+    let payload = Object::new_dict();
+    if let (Some(src), Object::Dict(new)) = (source, &payload) {
+        // SAFETY: a read that runs no code; the view ends with the copy.
+        let table = crate::object::DictMap::clone(unsafe { src.peek() }?);
+        **new.try_borrow_mut().ok()? = table;
+    }
+    let inst = Rc::new(crate::types::PyInstance::with_native(cls.clone(), payload));
     inst.slot_set("default_factory", factory);
     let obj = Object::Instance(inst);
     crate::gc_trace::track(&obj);

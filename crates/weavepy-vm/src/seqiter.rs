@@ -5388,6 +5388,21 @@ impl Interpreter {
                     };
                     self.leaf_builtin_call(kind, b, &call)?.ok()
                 }
+                // `d.get` of a dict subclass's instance that reads as its
+                // payload does (`max(counts, key=counts.get)`): the
+                // payload's own.
+                Object::Builtin(b) if b.binds_instance => {
+                    let payload = Interpreter::plain_dict_payload(&bm.receiver)?;
+                    let kind = match self.leaf_call_kind(b)? {
+                        kind @ LeafKind::DictGet => kind,
+                        _ => return None,
+                    };
+                    let call = match args {
+                        [a] => [Object::Dict(payload.clone()), a.clone()],
+                        _ => return None,
+                    };
+                    self.leaf_builtin_call(kind, b, &call)?.ok()
+                }
                 // A leaf method's fast half bound to an instance of a
                 // built-in subclass (`map(_Quoter(dict).__getitem__, bs)` in
                 // `urllib.parse.quote`), which settles what it can natively.

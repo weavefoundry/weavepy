@@ -782,6 +782,9 @@ class OrderedDict(dict):
         # (gh-148660).
         if type(self) is OrderedDict:
             new = OrderedDict()
+            # (Plain keys: copied natively, in order, with no code run.)
+            if _od_update_fast(new, self):
+                return new
             for key in _od_iter(self):
                 value = dict.get(self, key, _od_missing)
                 if value is _od_missing:

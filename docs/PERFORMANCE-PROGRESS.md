@@ -4044,6 +4044,25 @@ branch and pull request.
     3.41 to 1.09 times, `g[(j, j)].append(j)` 3.57 to 1.14, `dd[(a, b)]`
     1.40 to 0.87, `dd[(a, b)] += 1` 1.77 to 0.97, and grouping words by
     `"".join(sorted(w))` 1.45 to 1.02.
+  - Several operations on dict subclasses went through the mapping
+    protocol a key at a time where an exact dict takes one native pass.
+    A `for` loop over a `defaultdict` or `Counter` left compiled code to
+    find `__iter__`; it now gets the payload's iterator in place, and
+    `list(d)`, `sorted(d)` and the like collect the payload's keys.
+    Merging or copying from a subclass that keeps dict's `__iter__`,
+    `keys` and `__getitem__` (remembered per class version) reads its
+    table directly, as CPython's `dict_merge` does: `Counter(c)`,
+    `c.copy()`, `d.update(c)`, and `defaultdict(f, d)` (so `dd.copy()`)
+    copy the table whole. An exact `OrderedDict` hands its entries over
+    in its own order for `dict(od)` and `od.copy()`. `dict == dict`
+    compares in place while keys and values settle natively, instead of
+    copying both dicts first, and `key=d.get` of such a subclass runs in
+    place. Against CPython: `od.copy()` 11.61 to 2.23 times,
+    `Counter(c)` and `c.copy()` 6.74 to 0.92 and 1.03, `dd.copy()` 4.06
+    to 1.00, `list(dd)` 3.86 to 0.96, `dict(od)` 3.62 to 0.83, `max(d,
+    key=d.get)` 3.83 to 1.74, `dd == od` with tuple keys 3.56 to 2.67,
+    and `for k in dd` 2.38 to 1.57 (what is left there is every dict's
+    iteration step, 1.3 to 1.5 times CPython's).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

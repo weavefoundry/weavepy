@@ -258,6 +258,10 @@ pub(crate) enum Verdict {
     /// `__missing__` (see `stdlib::collections_native::dd_missing_pure`);
     /// `name` unused.
     DefaultDictMissing = 25,
+    /// The class, a `dict` subclass, keeps `dict`'s own `__iter__`,
+    /// `keys` and `__getitem__`: its instances read as their payloads do
+    /// (see `Interpreter::plain_dict_payload`); `name` unused.
+    DictPayloadPlain = 26,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

@@ -51196,6 +51196,16 @@ impl Interpreter {
         let Object::Instance(inst) = v else {
             return Ok(None);
         };
+        // An exact `OrderedDict` (`dict(od)`): its entries in its own
+        // order, read with no code run.
+        if let Some(entries) = crate::stdlib::collections_odict::ordered_entries(v) {
+            let mut d =
+                DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
+            for (k, val) in entries {
+                d.insert(DictKey(k), val);
+            }
+            return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
+        }
         // A subclass of `dict` (`class C(dict)`) wraps a native dict; copy
         // its entries directly rather than walking keys via subscript —
         // but only when the subclass doesn't override the iteration order
@@ -51279,6 +51289,23 @@ impl Interpreter {
         // list with no iterator made.
         if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
             return Ok(items);
+        }
+        // A list, tuple or dict subclass's instance that inherits
+        // `__iter__` (`list(counter)`, `sorted(defaultdict)`): its
+        // payload's items, as iterating it yields them.
+        if let Object::Instance(inst) = v {
+            if let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
+                inst.native.get()
+            {
+                let cls = inst.cls_raw();
+                if cls.native_kind.get() == 0
+                    && cls.c_ext_ptr.get() == 0
+                    && cls.dunder(crate::types::Dunder::Iter).builtin_owner()
+                {
+                    let native = native.clone();
+                    return self.collect_iterable(&native, globals);
+                }
+            }
         }
         if let Object::Type(t) = v {
             if let Some(items) = Self::enum_members(t) {
@@ -53281,12 +53308,61 @@ impl Interpreter {
         stored
     }
 
+    /// The dict payload of `v` when it is a `dict` subclass's instance
+    /// that reads as its payload does: a `defaultdict`, a `Counter` or a
+    /// plain subclass that overrides none of `__iter__`, `keys` and
+    /// `__getitem__` (remembered per class version). CPython's
+    /// `dict_merge` reads any such source straight off its table.
+    pub(crate) fn plain_dict_payload(v: &Object) -> Option<&Rc<RefCell<DictData>>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let Some(Object::Dict(d)) = inst.native.get() else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        cls.memo_verdict(crate::types::Verdict::DictPayloadPlain, "", || {
+            cls.dunder(crate::types::Dunder::Iter).builtin_owner()
+                && cls.dunder(crate::types::Dunder::GetItem).dict_owner()
+                && {
+                    let own = crate::builtin_types::builtin_types()
+                        .dict_
+                        .dict
+                        .borrow()
+                        .get(&crate::object::StrKey("keys"))
+                        .cloned();
+                    matches!((cls.lookup("keys"), own), (Some(a), Some(b)) if a.is_same(&b))
+                }
+        })
+        .then_some(d)
+    }
+
     pub(crate) fn dict_merge_from(
         &mut self,
         dst: &Object,
         other: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<(), RuntimeError> {
+        // A dict subclass's instance that reads as its payload does (a
+        // `defaultdict`, a `Counter`): merged as that dict.
+        if let Some(payload) = Self::plain_dict_payload(other) {
+            let payload = Object::Dict(payload.clone());
+            return self.dict_merge_from(dst, &payload, globals);
+        }
+        // An exact `OrderedDict`: its entries in its own order, read with
+        // no code run, merged as a dict holding them.
+        if let Some(entries) = crate::stdlib::collections_odict::ordered_entries(other) {
+            let mut ordered =
+                DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
+            for (k, v) in entries {
+                ordered.insert(DictKey(k), v);
+            }
+            let ordered = Object::Dict(Rc::new(RefCell::new(ordered)));
+            return self.dict_merge_from(dst, &ordered, globals);
+        }
         // A plain dict into a plain dict whose keys' hashing and equality
         // run no Python code: one pass under the borrows, the destination
         // sized once (cloned outright when empty), instead of a guarded
@@ -55069,8 +55145,12 @@ impl Interpreter {
                 // A list or tuple subclass inheriting `__iter__` (a named
                 // tuple's unpacking): its value's iterator, with no bound
                 // method and no call.
+                // (A dict subclass's too: a `defaultdict`'s or `Counter`'s
+                // keys, as `dict.__iter__` walks them.)
                 if let Object::Instance(inst) = v {
-                    if let Some(native @ (Object::List(_) | Object::Tuple(_))) = inst.native.get() {
+                    if let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
+                        inst.native.get()
+                    {
                         let cls = inst.cls_raw();
                         if cls.native_kind.get() == 0
                             && cls.c_ext_ptr.get() == 0
@@ -62364,6 +62444,50 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::dicts_equal`] where no code runs: every key of `xs` settles
+    /// by native equality in `ys` (see [`crate::object::LeafProbe`]) and
+    /// each pair of values is the same object or two plain scalars of one
+    /// kind, compared in place under one view of each dict. `None`
+    /// (nothing decided, nothing touched) at the first key or value that
+    /// needs more.
+    fn dicts_equal_native(xs: &Rc<RefCell<DictData>>, ys: &Rc<RefCell<DictData>>) -> Option<bool> {
+        // SAFETY: reads that run no code; the views end with this call.
+        let (a, b) = unsafe { (xs.peek()?, ys.peek()?) };
+        if a.len() != b.len() {
+            return Some(false);
+        }
+        for ((hash, k), (_, v)) in a.hashed_keys().zip(a.iter()) {
+            // (A tuple of plain scalars is probed by the hash its entry
+            // stores, the one the probe would compute again.)
+            let probe = match &k.0 {
+                Object::Tuple(t)
+                    if t.iter().all(|x| {
+                        matches!(x, Object::Int(_) | Object::Str(_) | Object::Bytes(_))
+                    }) =>
+                {
+                    crate::object::LeafProbe::with_hash(&k.0, hash)
+                }
+                key => crate::object::LeafProbe::new(key)?,
+            };
+            let Some(w) = b.get(&probe) else {
+                return probe.miss_is_exact().then_some(false);
+            };
+            if v.is_same(w) {
+                continue;
+            }
+            let eq = match (v, w) {
+                (Object::None, Object::None) => true,
+                (Object::Bool(p), Object::Bool(q)) => p == q,
+                (Object::Bytes(p), Object::Bytes(q)) => p[..] == q[..],
+                _ => native_scalar_compare(v, w, CompareKind::Eq)?,
+            };
+            if !eq {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// `dict == dict` (CPython `dict_equal`): same length, same keys, each
     /// key mapping to an equal value. Both mappings are snapshotted before
     /// recursing so a user `__eq__` that mutates a dict can't invalidate a
@@ -62375,6 +62499,9 @@ impl Interpreter {
         ys: &Rc<RefCell<DictData>>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        if let Some(eq) = Self::dicts_equal_native(xs, ys) {
+            return Ok(eq);
+        }
         let xs: Vec<(DictKey, Object)> = xs
             .borrow()
             .iter()

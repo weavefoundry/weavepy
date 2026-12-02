@@ -2916,8 +2916,8 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
                     // out of line, so this helper's frame stays what the
                     // steps above need (in line here, they cost a string's
                     // loop 11% more instructions an item).
+                    PyIterator::DictKeys { .. } => return h_for_iter_dict(st, it, out, pc),
                     PyIterator::Reversed { .. }
-                    | PyIterator::DictKeys { .. }
                     | PyIterator::Bytes { .. }
                     | PyIterator::ByteArray { .. } => return h_for_iter_view(st, it, out, pc),
                     _ => return h_for_iter_rest(st, it, out, pc),
@@ -3008,6 +3008,52 @@ unsafe extern "C" fn h_for_iter_lazy(
             }
         }
         for_iter_lazy_rest(&mut *st, it, out, pc, tried)
+    }
+}
+
+/// `FOR_ITER` at a site whose cache settled on a dict's iterator (`for k
+/// in d`): a plain dict's next key, the dict unchanged since the
+/// iterator's first step, read ahead of every other shape's checks (as
+/// [`h_for_iter_view`] reads it, which takes everything else).
+unsafe extern "C" fn h_for_iter_dict(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: as `h_for_iter_rest`'s; nothing here runs code while the
+    // iterator is borrowed.
+    unsafe {
+        if let Object::Iter(rc) = &*it {
+            if let Some(PyIterator::DictKeys {
+                kind: crate::object::DictViewKind::Keys,
+                index,
+                dict: Some(d),
+                len,
+                watch: Some(w),
+                reverse: false,
+                odict: None,
+                ..
+            }) = rc.peek_mut()
+            {
+                if !w.changed() {
+                    if let Some(data) = d.peek() {
+                        if data.len() == *len {
+                            if let Some((k, _)) = data.get_index(*index) {
+                                *index += 1;
+                                if let Object::Int(i) = k.0 {
+                                    (*st).out = i as u64;
+                                    return 0;
+                                }
+                                out.write(crate::clone_hot(&k.0));
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h_for_iter_view(st, it, out, pc)
     }
 }
 
@@ -20305,10 +20351,13 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             crate::drop_hot(std::mem::replace(&mut *at, it));
             return 0;
         }
-        // A list or tuple subclass inheriting `__iter__`: its value's
-        // iterator, as `Interpreter::make_iter` makes it.
+        // A list, tuple or dict subclass inheriting `__iter__` (a
+        // `defaultdict`, a `Counter`): its value's iterator, as
+        // `Interpreter::make_iter` makes it.
         if let Object::Instance(inst) = v {
-            let Some(native @ (Object::List(_) | Object::Tuple(_))) = inst.native.get() else {
+            let Some(native @ (Object::List(_) | Object::Tuple(_) | Object::Dict(_))) =
+                inst.native.get()
+            else {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
                 if droppable(v) {
@@ -26512,6 +26561,12 @@ impl<'a> Lower<'a> {
             inline::h_inline_for_iter as *const () as usize
         } else if drain_shape(self.code, pc) {
             h_for_iter_drain as *const () as usize
+        } else if matches!(
+            self.code.caches.get(pc as u32),
+            weavepy_compiler::InlineCache::ForIterDict
+        ) {
+            // (A site that settled on a dict's iterator: its step first.)
+            h_for_iter_dict as *const () as usize
         } else {
             h_for_iter as *const () as usize
         };

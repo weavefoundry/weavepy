@@ -855,14 +855,48 @@ fn install_odict(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// The `(key, value)` entries of an exact `OrderedDict` in its order,
+/// copied with no code run: each key of the order found in the payload by
+/// native equality. `None` for anything else (a subclass, which may
+/// override the reads; a key only Python code compares; a guarded cell).
+pub(crate) fn ordered_entries(v: &Object) -> Option<Vec<(Object, Object)>> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if inst.cls_raw().collections_kind.get() != KIND_ODICT || crate::capi_watchers::dicts_active() {
+        return None;
+    }
+    let Some(Object::Dict(main)) = inst.native.get() else {
+        return None;
+    };
+    // SAFETY: reads that run no code; the views end with this call.
+    let m = unsafe { main.peek() }?;
+    let Some(order) = peek_order(inst) else {
+        // (No order yet: nothing was ever stored through the class.)
+        return m.is_empty().then(Vec::new);
+    };
+    // SAFETY: as above (a distinct cell).
+    let o = unsafe { order.peek() }?;
+    if o.len() != m.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(o.len());
+    for (k, _) in o.iter() {
+        let probe = crate::object::LeafProbe::new(&k.0)?;
+        out.push((k.0.clone(), m.get(&probe)?.clone()));
+    }
+    Some(out)
+}
+
 /// `OrderedDict()` of the exact class, while its `__init__` is still the
 /// module's own: the instance over an empty dict, as `__new__` and that
 /// `__init__` leave it. `None` for any call with arguments.
 fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
-    // `OrderedDict(pairs)` of a list or tuple of `(key, value)` tuples, or
-    // `OrderedDict(d)` of an exact dict, with `str` or `int` keys: the
-    // entries in order, stored as `__init__`'s `self[key] = value` stores
-    // them (each by the store's leaf half).
+    // `OrderedDict(pairs)` of a list or tuple of `(key, value)` tuples,
+    // `OrderedDict(d)` of an exact dict, or `OrderedDict(od)` of another
+    // (`od.copy()`), with keys that compare natively: the entries in
+    // order, stored as `__init__`'s `self[key] = value` stores them (each
+    // by the store's leaf half, which declines any other key).
     let pairs: Option<Vec<(Object, Object)>> = match args {
         [] => None,
         [Object::List(l)] => Some(od_pairs(&l.try_borrow().ok()?)?),
@@ -871,11 +905,10 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
             d.try_borrow()
                 .ok()?
                 .iter()
-                .map(|(k, v)| {
-                    matches!(k.0, Object::Str(_) | Object::Int(_)).then(|| (k.0.clone(), v.clone()))
-                })
-                .collect::<Option<Vec<_>>>()?,
+                .map(|(k, v)| (k.0.clone(), v.clone()))
+                .collect(),
         ),
+        [src @ Object::Instance(_)] => Some(ordered_entries(src)?),
         _ => return None,
     };
     match cls.lookup("__init__") {
@@ -896,15 +929,13 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     Some(obj)
 }
 
-/// `(key, value)` pairs of exact two-item tuples with `str` or `int` keys,
-/// in order; `None` for any other item.
+/// `(key, value)` pairs of exact two-item tuples, in order; `None` for
+/// any other item.
 fn od_pairs(items: &[Object]) -> Option<Vec<(Object, Object)>> {
     items
         .iter()
         .map(|p| match p {
-            Object::Tuple(t) if t.len() == 2 && matches!(t[0], Object::Str(_) | Object::Int(_)) => {
-                Some((t[0].clone(), t[1].clone()))
-            }
+            Object::Tuple(t) if t.len() == 2 => Some((t[0].clone(), t[1].clone())),
             _ => None,
         })
         .collect()
