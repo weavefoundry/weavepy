@@ -4578,6 +4578,22 @@ branch and pull request.
     words))` beside `",".join(map(str, xs))` 2.47 to 0.81. A stepped
     `map` still costs about 300 instructions an item around its
     callback (`for v in map(itemgetter(1), pairs)` 2.36 times).
+  - Set displays that unpack, truth tests through `__bool__`, and
+    `chain` over adapters. `{*items, x}` adds a list's or tuple's
+    natively hashed items to the new set in one pass instead of stepping
+    an iterator over them. `any`, `all`, `filter(None, ...)` and every
+    other truth test evaluate a plain class's leaf `__bool__` in place,
+    with no call. `list(chain(map(...), map(...)))` drains each `map` or
+    `filter` source through its own batch lane instead of stepping it
+    through the general path. Against CPython, over 40 items:
+    `[*L, i]; (*L, i); {*L, i}` 1.89 to 1.21 times, `any(ps); all(ps);
+    list(filter(None, ps))` over instances with `__bool__` 2.47 to 1.27,
+    and `list(chain(map(attrgetter("x"), objs), map(itemgetter(1),
+    pairs)))` 3.69 to 1.06. Three iterator fixes came with it: `chain`
+    stayed exhausted after its active source raised, where CPython's
+    carries on with that source at the next step, and `batched` and
+    `zip_longest` carried on after a source raised, where CPython's end
+    for good.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

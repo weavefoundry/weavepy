@@ -25004,6 +25004,33 @@ impl Interpreter {
                 if !Self::core_droppable(src) {
                     return None;
                 }
+                // `{*xs, ...}` over an exact list's or tuple's items that
+                // hash natively (numbers, strings, tuples of them): each
+                // one inserted as `SET_ADD` inserts it, a duplicate left
+                // out. (An item past the check that the probe can't settle
+                // stops the update part-way, which the full handler then
+                // finishes: inserting an item again changes nothing.)
+                let unpacked: Option<&[Object]> = match src {
+                    Object::Tuple(t) => Some(t),
+                    // SAFETY: a read between two instructions.
+                    Object::List(l) => Some(unsafe { l.peek() }?),
+                    _ => None,
+                };
+                if let Some(items) = unpacked {
+                    if !items.iter().all(|x| crate::seqiter::plain_hashable(x, 0)) {
+                        return None;
+                    }
+                    // SAFETY: a store between two instructions (the probes
+                    // and the inserts run no code).
+                    let t = unsafe { target.peek_mut() }?;
+                    for x in items {
+                        let probe = crate::object::LeafProbe::new(x)?;
+                        t.insert_probe_if(&probe, |p| p.miss_is_exact(), || DictKey(x.clone()))?;
+                    }
+                    // SAFETY: the source leaves the stack (droppable).
+                    drop(unsafe { base.add(len - 1).read() });
+                    return Some(len - 1);
+                }
                 let items = match src {
                     Object::FrozenSet(s) => (**s).clone(),
                     // SAFETY: a read between two instructions.
@@ -37126,6 +37153,26 @@ impl Interpreter {
     /// callers (`operator.attrgetter`): `None` for what the full path must
     /// decide.
     pub(crate) fn leaf_getattr_value(obj: &Object, name: &Object) -> Option<Object> {
+        // A plain instance's attribute at the place an earlier read
+        // remembered for its class's version (the class supplies nothing
+        // for the name; see `InstGetattrEntry::place`): the value there,
+        // ahead of the general read's checks, which that read made.
+        if let (Object::Instance(inst), Object::Str(n)) = (obj, name) {
+            let cls = inst.cls_raw();
+            if inst.native.get().is_none()
+                && cls.native_kind.get() == 0
+                && !crate::object::exotic_str_keys_possible()
+            {
+                if let Some((InstGetattrClass::Nothing, place)) = instance_getattr_entry(cls, n) {
+                    if place != 0 && place != PLACE_NONE {
+                        // SAFETY: a read that runs no code, cloned out.
+                        if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
+                            return Some(v.clone());
+                        }
+                    }
+                }
+            }
+        }
         Self::leaf_getattr_parts(obj, name, None, false)
     }
 
@@ -51088,6 +51135,25 @@ impl Interpreter {
                     "NotImplemented should not be used in a boolean context",
                 ));
             }
+            // A plain instance's Python `__bool__` (remembered on its
+            // class) that evaluates as a pure leaf and answers a bool:
+            // evaluated in place, with no bound method made (`any(objs)`,
+            // `filter(None, objs)`). Any other answer, or none, leaves the
+            // protocol below to decide (a leaf has no effects to repeat).
+            if let Object::Instance(inst) = v {
+                if inst.native.get().is_none() && inst.cls_raw().native_kind.get() == 0 {
+                    let f = Self::instance_dunder_function(
+                        inst,
+                        crate::types::AttrKey::vm(crate::types::vm_key::BOOL_FN),
+                        "__bool__",
+                    );
+                    if let Some(f) = f {
+                        if let Some(Object::Bool(b)) = self.call_pure_leaf_with(&f, Some(v), &[]) {
+                            return Ok(b);
+                        }
+                    }
+                }
+            }
             let native = instance_native_dunder(v, "__bool__", None);
             let method = if native.is_none() {
                 instance_method(v, "__bool__")
@@ -56943,8 +57009,12 @@ impl Interpreter {
                         Ok(None) => {
                             active = None;
                         }
+                        // The active source raised: the chain keeps it
+                        // (and what follows), as CPython's `chain_next`
+                        // returns with nothing cleared, so a later step
+                        // goes on from there.
                         Err(e) => {
-                            write_back(&None, &None);
+                            write_back(&source, &active);
                             return Err(e);
                         }
                     }
@@ -57107,9 +57177,20 @@ impl Interpreter {
                 for slot in iters.iter_mut() {
                     let value = match slot {
                         None => fillvalue.clone(),
-                        Some(it) => match self.iter_next(it, globals)? {
-                            Some(v) => v,
-                            None => {
+                        Some(it) => match self.iter_next(it, globals) {
+                            // A source that raises ends the adapter for
+                            // good (CPython's `zip_longest_next` zeroes
+                            // `numactive` on any error).
+                            Err(e) => {
+                                if let LazyIterKind::ZipLongest { numactive: na, .. } =
+                                    &mut *l.state.borrow_mut()
+                                {
+                                    *na = 0;
+                                }
+                                return Err(e);
+                            }
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
                                 numactive -= 1;
                                 if numactive == 0 {
                                     if let LazyIterKind::ZipLongest { numactive: na, .. } =
@@ -57176,9 +57257,19 @@ impl Interpreter {
                 };
                 let mut batch = Vec::with_capacity(n);
                 while batch.len() < n {
-                    match self.iter_next(&src, globals)? {
-                        Some(v) => batch.push(v),
-                        None => {
+                    match self.iter_next(&src, globals) {
+                        // A source that raises ends the adapter for good
+                        // (CPython's `batched_next` clears its iterator).
+                        Err(e) => {
+                            if let LazyIterKind::Batched { source: s, .. } =
+                                &mut *l.state.borrow_mut()
+                            {
+                                *s = None;
+                            }
+                            return Err(e);
+                        }
+                        Ok(Some(v)) => batch.push(v),
+                        Ok(None) => {
                             if let LazyIterKind::Batched { source: s, .. } =
                                 &mut *l.state.borrow_mut()
                             {

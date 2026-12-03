@@ -466,6 +466,38 @@ impl Interpreter {
                         active: Some(Object::Generator(g)),
                         ..
                     }) => g.clone(),
+                    // `chain(map(f, xs), ...)`: a `map` or `filter` source
+                    // drained whole, as `list(map(f, xs))` drains one, then
+                    // the chain moved on as a source's end moves it. (Only
+                    // those two kinds: their own sources are stepped, never
+                    // drained in turn, so no chain is entered twice.)
+                    Some(LazyIterKind::Chain {
+                        active: Some(Object::LazyIter(inner)),
+                        ..
+                    }) if matches!(
+                        // SAFETY: a read that runs no code.
+                        unsafe { inner.state.peek() },
+                        Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
+                    ) =>
+                    {
+                        let inner = inner.clone();
+                        if !self.seq_drain(&inner, out, globals)? {
+                            return Ok(false);
+                        }
+                        // SAFETY: a step that runs no code; the view ends
+                        // with it.
+                        if let Some(LazyIterKind::Chain { active, .. }) =
+                            unsafe { l.state.peek_mut() }
+                        {
+                            if matches!(active, Some(Object::LazyIter(a)) if Rc::ptr_eq(a, &inner))
+                            {
+                                let old = active.take();
+                                drop(old);
+                                continue;
+                            }
+                        }
+                        return Ok(false);
+                    }
                     _ => {
                         if chain_drain(l, out) {
                             return Ok(true);
@@ -481,6 +513,19 @@ impl Interpreter {
                                 active: Some(Object::Generator(_)),
                                 ..
                             }) => continue,
+                            // (A `map` or `filter` made active: the lane
+                            // above drains it.)
+                            Some(LazyIterKind::Chain {
+                                active: Some(Object::LazyIter(inner)),
+                                ..
+                            }) if matches!(
+                                // SAFETY: a read that runs no code.
+                                unsafe { inner.state.peek() },
+                                Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
+                            ) =>
+                            {
+                                continue
+                            }
                             _ => return Ok(false),
                         }
                     }
