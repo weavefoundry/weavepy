@@ -925,6 +925,9 @@ pub(crate) mod vm_key {
     pub(crate) const AITER_FN: u32 = 122;
     /// A class's Python `__del__`, for the finalizer's direct call.
     pub(crate) const DEL_FN: u32 = 123;
+    /// The leaf half of a native `__getitem__` a Python class holds for
+    /// instances that carry a payload (a `decimal` signal mapping's).
+    pub(crate) const GETITEM_OWN_LEAF: u32 = 124;
     /// Per binary operator (sixteen), then per comparison (eight):
     /// whether an `int` or `float` subclass takes the operator's methods
     /// (forward and reflected, and no in-place one) from its built-in

@@ -4199,6 +4199,18 @@ pub(crate) fn wstr_attr_dict(obj: &Object) -> Option<Rc<RefCell<crate::object::D
     }
 }
 
+/// [`wstr_attr_dict`] when `name` is such a name, and `None` (with the
+/// object's dictionary left as it is laid out) for any other.
+pub(crate) fn wstr_name_dict(
+    name: &Object,
+    obj: &Object,
+) -> Option<Rc<RefCell<crate::object::DictData>>> {
+    match name {
+        Object::WStr(_) => wstr_attr_dict(obj),
+        _ => None,
+    }
+}
+
 pub(crate) fn wstr_attr_get(obj: &Object, name: &Object) -> Option<Object> {
     let d = wstr_attr_dict(obj)?;
     let hit = d.borrow().get(&DictKey(name.clone())).cloned();
@@ -4253,7 +4265,7 @@ fn b_setattr(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     };
-    if let (Object::WStr(_), Some(d)) = (&args[1], wstr_attr_dict(&args[0])) {
+    if let Some(d) = wstr_name_dict(&args[1], &args[0]) {
         d.borrow_mut()
             .insert(DictKey(args[1].clone()), args[2].clone());
         return Ok(Object::None);
@@ -4277,7 +4289,7 @@ fn b_delattr(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     };
-    if let (Object::WStr(_), Some(d)) = (&args[1], wstr_attr_dict(&args[0])) {
+    if let Some(d) = wstr_name_dict(&args[1], &args[0]) {
         if d.borrow_mut()
             .shift_remove(&DictKey(args[1].clone()))
             .is_some()

@@ -4465,6 +4465,41 @@ branch and pull request.
     flipped around a call 1.68 to 1.18, and `asyncio.wait_for` 3.05 to
     2.34. Reads of another class value right after a class store still
     resolve again (`Cfg.a = i; c.read()` 5.65 to 3.58).
+  - `decimal` context operations ran as Python methods under a native
+    `Decimal`: every `ctx.prec = n` was a Python `__setattr__` with two
+    nested calls, `Context()` nine of them, and `Context.copy` stored
+    its attributes in another order than `__init__`, which gave every
+    copy (so every `localcontext()` block) a materialized `__dict__`
+    that the arithmetic then read through its uncached path. The
+    `setattr()` and `delattr()` builtins also materialized the
+    `__dict__` of any instance they were called on (an eagerly
+    evaluated lookup meant for names with lone surrogates), taking it
+    off the split attribute layout for good. `Context.__init__`,
+    `__setattr__`, `copy`, `clear_flags`, `clear_traps`, `Etiny`,
+    `Etop`, `sqrt` and `fma`, `setcontext`, the signal mappings' item
+    reads and writes, and `Decimal.sqrt` and `Decimal.fma` now have
+    native halves that keep the Python method for anything they'd
+    convert or raise on. The native `__setattr__` is one compiled code
+    calls in place, as it calls `threading.local`'s, and `setattr()`
+    reaches it the same way. A class whose own `__init__` is a native
+    method gets its `__text_signature__` from that method, so `inspect`
+    still reads `Context`'s signature. Big powers of ten come from a
+    table made once. A new context's flags are `False` and its traps
+    `True` or `False`, as the C module's are. `await f(...)` of a
+    coroutine function that takes `*args` (an
+    `async def __aexit__(self, *exc)`) runs the body directly, the
+    surplus packed as the frame is bound. Against CPython:
+    `with localcontext(): pass` 9.03 to 2.36 times, the
+    `with localcontext() as c: c.prec += 2` pattern 9.01 to 2.56,
+    `ctx.prec = n` 6.05 to 1.12, `setattr(ctx, "prec", n)` 16.7 to
+    1.01, `ctx.copy()` 15.7 to 3.08, `Context(prec=10)` 24.3 to 4.00,
+    `setcontext(ctx)` 3.31 to 1.09, `ctx.clear_flags()` 57.5 to 1.92,
+    `ctx.flags[Inexact]` 13.1 to 1.32, `Decimal.sqrt` 15.1 to 0.43,
+    `fma` beside three natives 6.04 to 0.59, arithmetic at 50 digits
+    7.46 to 2.43, and an `async with` whose `__aexit__` takes `*args`
+    1.78 to 1.34. A context's copy still costs three times CPython's
+    (three objects, two mappings and an owner reference each way), and
+    a keyword constructor call still leaves compiled code.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

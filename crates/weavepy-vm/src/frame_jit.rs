@@ -13464,7 +13464,7 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
         {
             return None;
         }
-        let gen_start = interp.generator_start(f, code_rc, nargs)?;
+        let gen_start = interp.generator_start_spread(f, code_rc, nargs)?;
         let cells = f.lean_cells_ref(code_rc)?;
         let ext = crate::code_vm_ext(code_rc)?;
         let nlocals = code_rc.varnames.len();
@@ -14861,7 +14861,8 @@ fn missing_dunder(container: &Object, key: &Object) -> Option<Rc<crate::object::
 
 fn getitem_leaf_of(v: &Object) -> Option<crate::leaf_builtins::Fast> {
     match v {
-        Object::Instance(inst) => Interpreter::instance_getitem_leaf(inst),
+        Object::Instance(inst) => Interpreter::instance_getitem_leaf(inst)
+            .or_else(|| Interpreter::payload_getitem_leaf(inst)),
         _ => None,
     }
 }

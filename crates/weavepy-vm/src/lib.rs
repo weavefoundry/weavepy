@@ -11295,8 +11295,26 @@ impl Interpreter {
         let Some(name) = code_name_obj(code, name_idx) else {
             return false;
         };
-        crate::stdlib::local_native::is_hook(&b, true)
-            && crate::stdlib::local_native::setattr_fast(recv, name, value)
+        Self::native_setattr_hook(&b, recv, name, value)
+    }
+
+    /// `recv.name = value` through the native `__setattr__` `b`, when it
+    /// is one compiled code may call in place (a `threading.local`'s, a
+    /// `decimal.Context`'s) and the store runs no Python code: `true`
+    /// once stored (the value cloned in), `false` touching nothing.
+    #[inline]
+    fn native_setattr_hook(
+        b: &crate::object::BuiltinFn,
+        recv: &Object,
+        name: &Object,
+        value: &Object,
+    ) -> bool {
+        if crate::stdlib::local_native::is_hook(b, true) {
+            crate::stdlib::local_native::setattr_fast(recv, name, value)
+        } else {
+            crate::stdlib::decimal_native::is_setattr_hook(b)
+                && crate::stdlib::decimal_native::setattr_fast(recv, name, value)
+        }
     }
 
     /// `obj.name = value` (the `STORE_ATTR` at `frame.pc`) for a `property`
@@ -11323,13 +11341,7 @@ impl Interpreter {
                 false,
             )?;
             let name = code_name_obj(&frame.code, ins.arg)?;
-            if !crate::stdlib::local_native::is_hook(&b, true)
-                || !crate::stdlib::local_native::setattr_fast(
-                    &frame.stack[n - 1],
-                    name,
-                    &frame.stack[n - 2],
-                )
-            {
+            if !Self::native_setattr_hook(&b, &frame.stack[n - 1], name, &frame.stack[n - 2]) {
                 return None;
             }
             let receiver = frame.stack.pop().expect("checked above");
@@ -34854,6 +34866,45 @@ impl Interpreter {
         Self::plain_instance_leaf(inst, crate::types::vm_key::GETITEM_LEAF, "__getitem__")
     }
 
+    /// The leaf half of `inst`'s `__getitem__` when the instance carries
+    /// a native payload (a `dict` subclass's) and its class resolves the
+    /// method to a native one a Python class holds (a `decimal` signal
+    /// mapping's), which reads the payload itself. Cached on the class as
+    /// [`Self::instance_setitem_leaf`] caches `__setitem__`'s.
+    #[cfg(feature = "jit")]
+    pub(crate) fn payload_getitem_leaf(inst: &PyInstance) -> Option<leaf_builtins::Fast> {
+        use crate::types::LeafAttrKind as K;
+        let cls = inst.cls_raw();
+        if inst.native.get().is_none() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        let ver = cls.attr_version.get();
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::GETITEM_OWN_LEAF);
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::LeafFast(f)) => Some(*f),
+            Some(_) => None,
+            None => {
+                if crate::object::exotic_str_keys_possible() {
+                    return None;
+                }
+                let fast = match cls.lookup_with_owner("__getitem__") {
+                    Some((Object::Builtin(b), owner))
+                        if b.binds_instance && !owner.flags.is_builtin =>
+                    {
+                        match leaf_builtins::lookup(&b) {
+                            Some((_, leaf_builtins::Entry::Fast(f))) => Some(f),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                cls.leaf_attrs
+                    .set(key, ver, fast.map_or(K::Other, K::LeafFast));
+                fast
+            }
+        }
+    }
+
     /// Likewise the leaf half of `inst`'s native `__add__` (an `array`'s).
     #[cfg(feature = "jit")]
     #[inline]
@@ -37723,6 +37774,19 @@ impl Interpreter {
             || matches!(value, Object::BoundMethod(_))
         {
             return None;
+        }
+        if !Self::default_setattr(cls) {
+            // A class's native `__setattr__` that compiled code calls in
+            // place (a `decimal.Context`'s), where it runs no Python
+            // code.
+            let b = Self::instance_native_dunder(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::SETATTR_NATIVE),
+                "__setattr__",
+                false,
+            )?;
+            return Self::native_setattr_hook(&b, &args[0], &args[1], value)
+                .then(|| Ok(Object::None));
         }
         if !Self::plain_store_verdict(cls, name) {
             // A `__slots__` member the class stores by the default
@@ -47901,6 +47965,28 @@ impl Interpreter {
                 .get(&DictKey(Object::from_static("__weavepy_text_signature__")))
             {
                 return Ok(Object::Str(s.clone()));
+            }
+            // A class whose own `__init__` is a native method carrying
+            // a signature (`decimal.Context`'s, which replaces a Python
+            // method): the constructor's signature is that one without
+            // its receiver, as a static type's is its `tp_doc`'s.
+            if !ty.flags.is_builtin {
+                let init = ty
+                    .dict
+                    .borrow()
+                    .get(&crate::object::StrKey("__init__"))
+                    .cloned();
+                if let Some(init @ Object::Builtin(_)) = init {
+                    match crate::descr_registry::text_signature_of(&init) {
+                        Some("($self, /)") => return Ok(Object::from_static("()")),
+                        Some(sig) => {
+                            if let Some(rest) = sig.strip_prefix("($self, /, ") {
+                                return Ok(Object::from_str(format!("({rest}")));
+                            }
+                        }
+                        None => {}
+                    }
+                }
             }
             // A bridged extension type's `tp_doc` is mutable C state
             // that numpy-style `add_docstring` rewrites after ready —
@@ -67859,9 +67945,7 @@ impl Interpreter {
                                 )))
                             }
                         };
-                        if let (Object::WStr(_), Some(d)) =
-                            (&args[1], crate::builtins::wstr_attr_dict(&args[0]))
-                        {
+                        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
                             d.borrow_mut()
                                 .insert(DictKey(args[1].clone()), args[2].clone());
                             return Ok(Object::None);
@@ -67879,9 +67963,7 @@ impl Interpreter {
                                 )))
                             }
                         };
-                        if let (Object::WStr(_), Some(d)) =
-                            (&args[1], crate::builtins::wstr_attr_dict(&args[0]))
-                        {
+                        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
                             if d.borrow_mut()
                                 .shift_remove(&DictKey(args[1].clone()))
                                 .is_some()
@@ -73579,14 +73661,31 @@ impl Interpreter {
     /// call of `f` (its code `code`) with `given` positional arguments:
     /// the `RETURN_GENERATOR` it starts past, if so.
     fn generator_start(&self, f: &PyFunction, code: &CodeObject, given: usize) -> Option<usize> {
+        if code.has_varargs {
+            return None;
+        }
+        self.generator_start_spread(f, code, given)
+    }
+
+    /// [`Self::generator_start`] for a caller that binds a `*args`
+    /// parameter's surplus itself (`Self::lazy_coro_bind`): such a body
+    /// starts when every positional parameter is given (its defaults stay
+    /// the full binder's to mix with a surplus).
+    pub(crate) fn generator_start_spread(
+        &self,
+        f: &PyFunction,
+        code: &CodeObject,
+        given: usize,
+    ) -> Option<usize> {
         let ext = code_vm_ext(code)?;
         let start = match ext.gen_start.load(std::sync::atomic::Ordering::Relaxed) {
             0 => Self::generator_start_scan(code, ext)?,
             u32::MAX => return None,
-            at => (at & !GEN_DELEGATES) as usize - 1,
+            at => (at & !(GEN_DELEGATES | GEN_VARARGS)) as usize - 1,
         };
         let nargs = code.arg_count as usize;
-        if given > nargs
+        if (given > nargs && !code.has_varargs)
+            || (given < nargs && code.has_varargs)
             || (code.is_coroutine && crate::stdlib::sys::coroutine_origin_tracking_depth() > 0)
             || crate::trace::eval_frame_record_active()
             || crate::trace::any_observers_active()
@@ -73594,7 +73693,7 @@ impl Interpreter {
         {
             return None;
         }
-        let missing = nargs - given;
+        let missing = nargs.saturating_sub(given);
         if missing > 0 && (missing > f.defaults.len() || f.defaults_maybe_overridden()) {
             return None;
         }
@@ -73610,7 +73709,6 @@ impl Interpreter {
     fn generator_start_scan(code: &CodeObject, ext: &CodeConstObjects) -> Option<usize> {
         let shaped = (code.is_generator || code.is_coroutine || code.is_async_generator)
             && code.kwonly_count == 0
-            && !code.has_varargs
             && !code.has_varkeywords;
         // (Any other code's verdict needs no scan of its body.)
         let start = shaped
@@ -73624,7 +73722,9 @@ impl Interpreter {
         let delegates = start.is_some() && code.instructions.iter().any(|i| i.op == OpCode::Send);
         ext.gen_start.store(
             start.map_or(u32::MAX, |at| {
-                (at as u32 + 1) | if delegates { GEN_DELEGATES } else { 0 }
+                (at as u32 + 1)
+                    | if delegates { GEN_DELEGATES } else { 0 }
+                    | if code.has_varargs { GEN_VARARGS } else { 0 }
             }),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -74242,14 +74342,24 @@ impl Interpreter {
             // SAFETY: a parked box's locals are its own, and empty.
             let v = unsafe { fr.locals.storage() };
             v.reserve(nlocals);
+            // (A `*args` body's surplus moves into its tuple, which sits
+            // just past the positional parameters.)
+            let fixed = nargs.min(code.arg_count as usize);
             // SAFETY: the caller's contract.
             unsafe {
-                std::ptr::copy_nonoverlapping(args, v.as_mut_ptr(), nargs);
-                v.set_len(nargs);
+                std::ptr::copy_nonoverlapping(args, v.as_mut_ptr(), fixed);
+                v.set_len(fixed);
             }
-            let missing = (code.arg_count as usize).saturating_sub(nargs);
+            let missing = code.arg_count as usize - fixed;
             if missing > 0 {
                 v.extend(f.defaults[f.defaults.len() - missing..].iter().cloned());
+            }
+            if code.has_varargs {
+                // SAFETY: the caller's contract: the stack forgets them.
+                let surplus: Vec<Object> = (fixed..nargs)
+                    .map(|k| unsafe { args.add(k).read() })
+                    .collect();
+                v.push(Object::new_tuple(surplus));
             }
             fill_unbound(v, nlocals);
         }
@@ -92391,6 +92501,11 @@ struct CodeConstObjects {
 
 /// [`CodeConstObjects::gen_start`]'s mark of a body with a `SEND`.
 const GEN_DELEGATES: u32 = 1 << 31;
+
+/// [`CodeConstObjects::gen_start`]'s mark of a body that takes `*args`:
+/// only a caller that packs the surplus starts it
+/// (`Interpreter::generator_start_spread`).
+const GEN_VARARGS: u32 = 1 << 30;
 
 /// The rank [`site_ranks`] gives an instruction that isn't a site (or one
 /// past the 65,535th): no per-site table has an entry at it.

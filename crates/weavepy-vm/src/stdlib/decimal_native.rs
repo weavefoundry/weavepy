@@ -139,7 +139,7 @@ fn digits_u128(v: u128) -> u64 {
 fn digits_big(b: &BigUint) -> u64 {
     let bits = b.bits();
     let t = (bits * 1233) >> 12;
-    if *b >= pow10_big(t) {
+    if *b >= *pow10_big(t) {
         t + 1
     } else {
         t
@@ -161,8 +161,26 @@ fn divrem_pow10_u128(v: u128, k: u64) -> (u128, u128) {
     (v / p, v % p)
 }
 
-fn pow10_big(k: u64) -> BigUint {
-    num_traits::pow(BigUint::from(10u32), k as usize)
+/// The largest power of ten [`pow10_big`] keeps.
+const POW10_KEPT: usize = 256;
+
+/// `10**k`: from a table made once for the exponents arithmetic at
+/// ordinary precisions asks for, computed for a larger one.
+fn pow10_big(k: u64) -> std::borrow::Cow<'static, BigUint> {
+    static TABLE: std::sync::OnceLock<Vec<BigUint>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = Vec::with_capacity(POW10_KEPT + 1);
+        let mut p = BigUint::from(1u32);
+        for _ in 0..=POW10_KEPT {
+            t.push(p.clone());
+            p *= 10u32;
+        }
+        t
+    });
+    match usize::try_from(k).ok().and_then(|k| table.get(k)) {
+        Some(p) => std::borrow::Cow::Borrowed(p),
+        None => std::borrow::Cow::Owned(num_traits::pow(BigUint::from(10u32), k as usize)),
+    }
 }
 
 impl Coef {
@@ -216,7 +234,7 @@ impl Coef {
         if self.ndigits().saturating_add(k) > MAX_DIGITS {
             return None;
         }
-        Some(Coef::from_big(self.to_big() * pow10_big(k)))
+        Some(Coef::from_big(self.to_big() * &*pow10_big(k)))
     }
 
     /// `divmod(self, 10**k)`.
@@ -664,6 +682,63 @@ fn fix(d: Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
         return Fin::new(d.sign, coef, etop);
     }
     Some(d)
+}
+
+/// `Decimal.sqrt` of a finite value that isn't negative: the root to one
+/// digit more than the precision, rounded down, with its last digit
+/// nudged off 0 or 5 when the root is inexact, so the final half-even
+/// rounding is correct and raises the right flags.
+fn sqrt(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let exp = i128::from(x.exp);
+    if x.is_zero() {
+        // (`sqrt(-0)` is `-0`; the exponent halves, rounding down.)
+        return fix(Fin::new(x.sign, Coef::ZERO, exp >> 1)?, c, sig);
+    }
+    let prec = c.prec + 1;
+    if x.sign == 1 || 2 * prec > i128::from(MAX_DIGITS) {
+        return None;
+    }
+    // `x` as `v * 100**e`, with `l` base-100 digits in `v`.
+    let len = i128::from(x.coef.ndigits());
+    let mut e = exp >> 1;
+    let (mut v, l) = if exp & 1 != 0 {
+        (x.coef.to_big() * 10u32, (len >> 1) + 1)
+    } else {
+        (x.coef.to_big(), (len + 1) >> 1)
+    };
+    // Scaled so that `v` has exactly `prec` base-100 digits.
+    let shift = prec - l;
+    let mut exact = true;
+    if shift >= 0 {
+        v *= &*pow10_big(2 * shift as u64);
+    } else {
+        let (q, r) = v.div_rem(&pow10_big((-2 * shift) as u64));
+        exact = r.is_zero();
+        v = q;
+    }
+    e -= shift;
+    let mut n = v.sqrt();
+    exact = exact && &n * &n == v;
+    if exact {
+        // An exact root goes back to the ideal exponent.
+        if shift >= 0 {
+            n /= &*pow10_big(shift as u64);
+        } else {
+            n *= &*pow10_big((-shift) as u64);
+        }
+        e += shift;
+    } else if (&n % 5u32).is_zero() {
+        n += 1u32;
+    }
+    let ans = Fin::new(0, Coef::from_big(n), e)?;
+    fix(
+        ans,
+        &CtxP {
+            round: Round::HalfEven,
+            ..*c
+        },
+        sig,
+    )
 }
 
 /// `Decimal._rescale` (quiet).
@@ -1322,6 +1397,13 @@ struct State {
     /// The native `Decimal` methods (by address) → their [`SPECS`] index,
     /// for keyword calls from the dispatch loop (see [`method_kw`]).
     methods: HashMap<usize, usize>,
+    /// `DefaultContext`, `BasicContext` and `ExtendedContext` (held
+    /// weakly, as the classes are): `setcontext` installs a copy of one
+    /// of them, and a new context takes its defaults from the first.
+    templates: Vec<Weak<PyInstance>>,
+    /// The nine signals, in `_signals` order, each mapped to `False`:
+    /// what a new context's flags start as.
+    clear_flags: DictData,
 }
 
 const POOL_CAP: usize = 64;
@@ -1415,6 +1497,38 @@ const OWNER_CACHE: usize = 16;
 
 const C_DECIMAL: u8 = 0;
 const C_CONTEXT: u8 = 1;
+
+/// The native `Context.__setattr__`'s name, in storage of its own: a
+/// builtin whose name is this very string is that method (see
+/// [`is_setattr_hook`]).
+static CTX_SETATTR: [u8; 11] = *b"__setattr__";
+
+/// Whether `b` is the native `Context.__setattr__`, which compiled code
+/// calls in place (see [`setattr_fast`]).
+pub(crate) fn is_setattr_hook(b: &BuiltinFn) -> bool {
+    std::ptr::eq(b.name.as_ptr(), CTX_SETATTR.as_ptr())
+}
+
+/// The largest precision and exponent a context takes (`MAX_PREC` and
+/// `MAX_EMAX`, and `-MIN_EMIN`).
+const CTX_CAP: i64 = if cfg!(target_pointer_width = "64") {
+    999_999_999_999_999_999
+} else {
+    425_000_000
+};
+
+/// `object.__setattr__(inst, name, value)` for a plain instance
+/// attribute: no descriptor or hook is consulted.
+fn store_attr(inst: &PyInstance, name: &SharedStr, value: Object) {
+    let old = match inst.split_store(name, value) {
+        Ok(old) => old,
+        Err(value) => inst
+            .dict_cell()
+            .borrow_mut()
+            .insert(DictKey(Object::Str(name.clone())), value),
+    };
+    drop(old);
+}
 
 /// The [`State`] a class marked by [`install`] carries in its
 /// `native_ext` slot.
@@ -1643,6 +1757,221 @@ impl State {
 
     fn signal(&self, bit: usize) -> &Object {
         &self.signals[bit]
+    }
+
+    /// The `_signals` position of the signal class `key`.
+    fn signal_bit(&self, key: &Object) -> Option<usize> {
+        let Object::Type(t) = key else { return None };
+        self.signals
+            .iter()
+            .position(|s| matches!(s, Object::Type(w) if Rc::ptr_eq(w, t)))
+    }
+
+    /// Whether `map`'s keys are exactly the nine signals (what
+    /// `Context._set_signal_dict` checks of a mapping).
+    fn exact_signals(&self, map: &DictData) -> bool {
+        if map.len() != N_SIGNALS {
+            return false;
+        }
+        // (Usually in `_signals` order, as every mapping made here is.)
+        let ordered = (0..N_SIGNALS).all(|i| {
+            matches!(
+                (map.get_index(i), &self.signals[i]),
+                (Some((DictKey(Object::Type(k)), _)), Object::Type(w)) if Rc::ptr_eq(k, w)
+            )
+        });
+        ordered
+            || (0..N_SIGNALS).all(|i| {
+                map.get_index(i)
+                    .is_some_and(|(k, _)| self.signal_bit(&k.0).is_some())
+            })
+    }
+
+    /// The mapping of the exact `SignalDict` `d` while it is usable
+    /// (`SignalDict._check_valid`): it holds entries, and its owner is
+    /// alive.
+    fn valid_signal_map<'a>(&self, d: &'a PyInstance) -> Option<&'a Rc<RefCell<DictData>>> {
+        if !std::ptr::eq(d.cls_raw(), self.signal_dict.as_ptr()) {
+            return None;
+        }
+        let Some(Object::Dict(map)) = d.native.get() else {
+            return None;
+        };
+        // SAFETY: a read that runs no code.
+        if unsafe { map.peek() }?.is_empty() {
+            return None;
+        }
+        let owner = d.attr_get_str(&self.names.owner)?;
+        match crate::stdlib::weakref_real::c_referent(&owner) {
+            Some(Some(_)) => Some(map),
+            _ => None,
+        }
+    }
+
+    /// `weakref.ref(ctx)`: what a context's mappings name it by.
+    fn owner_ref(ctx: &Rc<PyInstance>) -> Option<Object> {
+        crate::stdlib::weakref_real::ref_pure(&Object::Instance(ctx.clone()), None)
+    }
+
+    /// A mapping of the nine signals, in `_signals` order, each to
+    /// whether it is in `set` (by position): a copy of the all-clear
+    /// mapping, with the set ones raised.
+    fn signal_data(&self, set: u16) -> DictData {
+        let mut d = self.clear_flags.clone();
+        if set != 0 {
+            let m = d.map_mut_value_store();
+            for bit in 0..N_SIGNALS {
+                if set & (1 << bit) != 0 {
+                    if let Some((_, v)) = m.get_index_mut(bit) {
+                        *v = Object::Bool(true);
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// The mapping `Context.__init__` stores for a `flags` or `traps`
+    /// argument: a list of signals as `{signal: int(signal in list)}`, or
+    /// a mapping as [`Self::signal_dict_value`] takes it.
+    fn signal_arg(&self, ctx: &Rc<PyInstance>, o: &Object) -> Option<Object> {
+        match o {
+            Object::List(l) => {
+                let mut set = 0u16;
+                // SAFETY: a read that runs no code.
+                for item in unsafe { l.peek() }?.iter() {
+                    set |= 1 << self.signal_bit(item)?;
+                }
+                self.new_signal_dict(self.signal_data(set), Self::owner_ref(ctx)?)
+            }
+            _ => self.signal_dict_value(ctx, o),
+        }
+    }
+
+    /// The names of a context's attributes, in `Context.__init__`'s
+    /// order.
+    fn ctx_names(&self) -> [&SharedStr; 9] {
+        let n = &self.names;
+        [
+            &n.prec,
+            &n.rounding,
+            &n.emin,
+            &n.emax,
+            &n.capitals,
+            &n.clamp,
+            &n.ignored,
+            &n.traps,
+            &n.flags,
+        ]
+    }
+
+    /// What `Context.__setattr__` stores for the attribute at position
+    /// `field` of [`Self::ctx_names`] given `value`, where the method
+    /// only checks the value: an `int` in range for the five numeric
+    /// attributes, a rounding mode, the ignored-flags list, or a mapping
+    /// [`Self::signal_dict_value`] accepts. `None` for anything else (the
+    /// Python method raises or converts).
+    fn ctx_checked(&self, ctx: &Rc<PyInstance>, field: usize, value: &Object) -> Option<Object> {
+        let int = |lo: i64, hi: i64| matches!(value, Object::Int(v) if (lo..=hi).contains(v));
+        let fits = match field {
+            0 => int(1, CTX_CAP),
+            1 => round_of(value).is_some(),
+            2 => int(-CTX_CAP, 0),
+            3 => int(0, CTX_CAP),
+            4 | 5 => int(0, 1),
+            6 => !matches!(value, Object::BoundMethod(_)),
+            _ => return self.signal_dict_value(ctx, value),
+        };
+        fits.then(|| value.clone())
+    }
+
+    /// A new `SignalDict` over `data` whose `_owner` is `owner`
+    /// (`SignalDict(d)`, with the reference `Context._set_signal_dict`
+    /// gives it).
+    fn new_signal_dict(&self, data: DictData, owner: Object) -> Option<Object> {
+        let cls = self.signal_dict.upgrade()?;
+        let d = Rc::new(PyInstance::with_native(
+            cls,
+            Object::Dict(Rc::new(RefCell::new(data))),
+        ));
+        store_attr(&d, &self.names.owner, owner);
+        let d = Object::Instance(d);
+        crate::gc_trace::track(&d);
+        Some(d)
+    }
+
+    /// What `ctx.flags = d` (or `traps`) stores when
+    /// `Context._set_signal_dict` accepts `d` on its checks alone: a
+    /// usable `SignalDict` as it is, or a new one over a plain `dict` of
+    /// the nine signals. `None` for anything else (the Python method
+    /// converts or raises).
+    fn signal_dict_value(&self, ctx: &Rc<PyInstance>, d: &Object) -> Option<Object> {
+        match d {
+            Object::Instance(i) => {
+                let map = self.valid_signal_map(i)?;
+                // SAFETY: a read that runs no code.
+                self.exact_signals(unsafe { map.peek() }?)
+                    .then(|| d.clone())
+            }
+            Object::Dict(map) => {
+                // SAFETY: as above; the copy is taken before anything
+                // else runs.
+                let data = unsafe { map.peek() }?;
+                if !self.exact_signals(data) {
+                    return None;
+                }
+                self.new_signal_dict(data.clone(), Self::owner_ref(ctx)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a context's attributes may be stored in place: a plain
+    /// instance, with nothing watching its dictionary.
+    fn ctx_storable(ctx: &PyInstance) -> bool {
+        ctx.native.get().is_none()
+            && ctx.c_body.get() == 0
+            && !crate::object::exotic_str_keys_possible()
+            && !crate::capi_watchers::dicts_active()
+    }
+
+    /// `Context.__setattr__(ctx, name, value)` where the method only
+    /// checks the value and stores it (see [`Self::ctx_checked`]). `None`
+    /// stores nothing (the Python method raises or converts).
+    fn ctx_store(&self, ctx: &Rc<PyInstance>, name: &str, value: &Object) -> Option<()> {
+        if !Self::ctx_storable(ctx) {
+            return None;
+        }
+        let field = match name {
+            "prec" => 0,
+            "rounding" => 1,
+            "Emin" => 2,
+            "Emax" => 3,
+            "capitals" => 4,
+            "clamp" => 5,
+            "_ignored_flags" => 6,
+            "traps" => 7,
+            "flags" => 8,
+            _ => return None,
+        };
+        let stored = self.ctx_checked(ctx, field, value)?;
+        store_attr(ctx, self.ctx_names()[field], stored);
+        self.ctx_epoch.fetch_add(1, Relaxed);
+        Some(())
+    }
+
+    /// A context's nine attribute values, in `Context.__init__`'s order,
+    /// however its attributes are laid out (`None` when one is missing).
+    fn ctx_values(&self, inst: &PyInstance) -> Option<[Object; 9]> {
+        // SAFETY: the values are cloned before anything else runs.
+        if let Some(v) = unsafe { self.ctx_fields(inst) } {
+            return Some(std::array::from_fn(|i| v[i].clone()));
+        }
+        let mut out: [Object; 9] = std::array::from_fn(|_| Object::None);
+        for (slot, name) in out.iter_mut().zip(self.ctx_names()) {
+            *slot = inst.attr_get_str(name)?;
+        }
+        Some(out)
     }
 
     /// Whether `d` (an exact `SignalDict`) names `ctx` as its live owner
@@ -2902,7 +3231,7 @@ fn d_as_integer_ratio(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     let mut n = x.coef.to_big();
     let d = if x.exp >= 0 {
-        n *= pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= MAX_DIGITS)?);
+        n *= &*pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= MAX_DIGITS)?);
         BigUint::from(1u32)
     } else {
         let k = x.exp.unsigned_abs();
@@ -3191,6 +3520,297 @@ fn c_to_sci_string(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let x = st.operand(a.get(1)?)?;
     let s = to_sci(&x, false, ctx.capitals);
     ok(Object::Str(SharedStr::from_ascii(&s)))
+}
+
+/// `Context.__setattr__(recv, name, value)` where it runs no Python code
+/// (see [`State::ctx_store`]): `true` once stored, `false` touching
+/// nothing.
+pub(crate) fn setattr_fast(recv: &Object, name: &Object, value: &Object) -> bool {
+    let (Object::Instance(inst), Object::Str(n)) = (recv, name) else {
+        return false;
+    };
+    let Some(st) = state_of(recv) else {
+        return false;
+    };
+    std::ptr::eq(inst.cls_raw(), st.context.as_ptr())
+        && st.ctx_store(inst, n.as_ref(), value).is_some()
+}
+
+/// `Decimal.sqrt(context=None)`.
+fn d_sqrt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    let mut sig = 0;
+    let r = sqrt(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.sqrt(a)`.
+fn c_sqrt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    let mut sig = 0;
+    let r = sqrt(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `x * y + z` with the product exact (`Decimal.fma`'s finite case).
+fn fma(x: &Fin, y: &Fin, z: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let product = Fin::new(
+        x.sign ^ y.sign,
+        x.coef.mul(&y.coef)?,
+        i128::from(x.exp) + i128::from(y.exp),
+    )?;
+    add(&product, z, c, sig)
+}
+
+/// `Decimal.fma(other, third, context=None)`.
+fn d_fma(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 4)?;
+    let y = st.operand(a.get(1)?)?;
+    let z = st.operand(a.get(2)?)?;
+    let ctx = st.resolve(ctx_arg(a, 3))?;
+    let mut sig = 0;
+    let r = fma(&x, &y, &z, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.fma(a, b, c)`.
+fn c_fma(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 4, 4)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    let z = st.operand(a.get(3)?)?;
+    let mut sig = 0;
+    let r = fma(&x, &y, &z, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.Etiny()`: `Emin - prec + 1`.
+fn c_etiny(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (_, ctx) = ctx_recv(a, 1, 1)?;
+    ok(Object::Int(i64::try_from(ctx.p.etiny()).ok()?))
+}
+
+/// `Context.Etop()`: `Emax - prec + 1`.
+fn c_etop(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (_, ctx) = ctx_recv(a, 1, 1)?;
+    ok(Object::Int(i64::try_from(ctx.p.etop()).ok()?))
+}
+
+fn c_setattr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, name, value] = a else { return None };
+    setattr_fast(recv, name, value).then(|| Ok(Object::None))
+}
+
+/// `Context.copy()` (and `__copy__()`): a new exact `Context` holding the
+/// source's values, with flag and trap mappings of its own.
+fn c_copy(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(src)] = a else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if !std::ptr::eq(src.cls_raw(), st.context.as_ptr())
+        || crate::object::exotic_str_keys_possible()
+        || crate::capi_watchers::dicts_active()
+    {
+        return None;
+    }
+    let map_of = |o: &Object| -> Option<DictData> {
+        let Object::Instance(d) = o else { return None };
+        if !std::ptr::eq(d.cls_raw(), st.signal_dict.as_ptr()) {
+            return None;
+        }
+        let Some(Object::Dict(m)) = d.native.get() else {
+            return None;
+        };
+        // SAFETY: a read that runs no code.
+        Some(unsafe { m.peek() }?.clone())
+    };
+    let mut values = st.ctx_values(src)?;
+    let (traps, flags) = (map_of(&values[7])?, map_of(&values[8])?);
+    let nc = PyInstance::new_deferred(st.context.upgrade()?);
+    let owner = State::owner_ref(&nc)?;
+    values[7] = st.new_signal_dict(traps, owner.clone())?;
+    values[8] = st.new_signal_dict(flags, owner)?;
+    for (name, value) in st.ctx_names().into_iter().zip(values) {
+        store_attr(&nc, name, value);
+    }
+    st.ctx_epoch.fetch_add(1, Relaxed);
+    ok(Object::Instance(nc))
+}
+
+/// `Context.__init__(self, prec=None, rounding=None, Emin=None,
+/// Emax=None, capitals=None, clamp=None, flags=None, traps=None)` of an
+/// exact `Context`: every attribute stored in the method's order, an
+/// omitted one from `DefaultContext`, each value checked as
+/// `Context.__setattr__` checks it. `None` stores nothing (the Python
+/// method raises or converts).
+fn c_init(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, given) = a.split_first()?;
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if given.len() > 8
+        || !std::ptr::eq(inst.cls_raw(), st.context.as_ptr())
+        || !State::ctx_storable(inst)
+    {
+        return None;
+    }
+    let dc = st.templates.first()?.upgrade()?;
+    let given = |i: usize| match given.get(i) {
+        None | Some(Object::Unbound | Object::None) => None,
+        Some(o) => Some(o),
+    };
+    let defaults = st.ctx_values(&dc)?;
+    let owner = State::owner_ref(inst)?;
+    let mut values: Vec<Object> = Vec::with_capacity(9);
+    for (field, default) in defaults[..6].iter().enumerate() {
+        values.push(st.ctx_checked(inst, field, given(field).unwrap_or(default))?);
+    }
+    values.push(Object::new_list(Vec::new()));
+    let traps = match given(7) {
+        // (`dc.traps.copy()`, checked and wrapped as any mapping is.)
+        None => {
+            let Object::Instance(t) = &defaults[7] else {
+                return None;
+            };
+            // SAFETY: a read that runs no code; the copy is taken before
+            // anything else runs.
+            let data = unsafe { st.valid_signal_map(t)?.peek() }?;
+            if !st.exact_signals(data) {
+                return None;
+            }
+            st.new_signal_dict(data.clone(), owner.clone())?
+        }
+        Some(o) => st.signal_arg(inst, o)?,
+    };
+    let flags = match given(6) {
+        None => st.new_signal_dict(st.signal_data(0), owner)?,
+        Some(o) => st.signal_arg(inst, o)?,
+    };
+    values.push(traps);
+    values.push(flags);
+    for (name, value) in st.ctx_names().into_iter().zip(values) {
+        store_attr(inst, name, value);
+    }
+    st.ctx_epoch.fetch_add(1, Relaxed);
+    ok(Object::None)
+}
+
+/// `setcontext(context)` for an exact `Context` that isn't one of the
+/// three templates (which the Python function copies first).
+fn m_setcontext(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [c @ Object::Instance(i)] = a else {
+        return None;
+    };
+    let st = state_of(c)?;
+    if !std::ptr::eq(i.cls_raw(), st.context.as_ptr())
+        || st
+            .templates
+            .iter()
+            .any(|t| std::ptr::eq(t.as_ptr(), Rc::as_ptr(i)))
+    {
+        return None;
+    }
+    crate::stdlib::contextvars_native::set_untokened(&st.var, c.clone())?;
+    ok(Object::None)
+}
+
+/// `clear_flags()` (`field` 8) and `clear_traps()` (`field` 7): every
+/// entry of the context's mapping set to `False`.
+fn ctx_clear(a: &[Object], field: usize) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(inst)] = a else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if !std::ptr::eq(inst.cls_raw(), st.context.as_ptr()) {
+        return None;
+    }
+    let values = st.ctx_values(inst)?;
+    let Object::Instance(d) = &values[field] else {
+        return None;
+    };
+    // SAFETY: reads and in-place stores that run no code (the displaced
+    // values are checked to be ints or bools first).
+    unsafe {
+        let data = st.valid_signal_map(d)?.peek_mut()?;
+        if !st.exact_signals(data)
+            || !(0..N_SIGNALS).all(|i| {
+                matches!(
+                    data.get_index(i),
+                    Some((_, Object::Bool(_) | Object::Int(_)))
+                )
+            })
+        {
+            return None;
+        }
+        let m = data.map_mut_value_store();
+        for i in 0..N_SIGNALS {
+            if let Some((_, v)) = m.get_index_mut(i) {
+                *v = Object::Bool(false);
+            }
+        }
+    }
+    ok(Object::None)
+}
+
+fn c_clear_flags(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_clear(a, 8)
+}
+
+fn c_clear_traps(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_clear(a, 7)
+}
+
+/// The state and usable mapping of the exact `SignalDict` `d`.
+fn sd_recv(d: &PyInstance) -> Option<(&State, &Rc<RefCell<DictData>>)> {
+    let st = state_of_cls(d.cls_raw())?;
+    Some((st, st.valid_signal_map(d)?))
+}
+
+/// `SignalDict.__getitem__(self, signal)` of a usable mapping.
+fn sd_getitem(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(d), key] = a else {
+        return None;
+    };
+    let (st, map) = sd_recv(d)?;
+    let bit = st.signal_bit(key)?;
+    // SAFETY: a read that runs no code (a class hashes and compares
+    // natively).
+    let v = st.signal_entry(unsafe { map.peek() }?, bit)?.clone();
+    ok(v)
+}
+
+/// `SignalDict.__setitem__(self, signal, value)` of a usable mapping,
+/// for an `int` or `bool` value: the entry becomes `bool(value)`.
+fn sd_setitem(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(d), key, value] = a else {
+        return None;
+    };
+    let (st, map) = sd_recv(d)?;
+    let bit = st.signal_bit(key)?;
+    let truth = match value {
+        Object::Bool(b) => *b,
+        Object::Int(v) => *v != 0,
+        _ => return None,
+    };
+    // SAFETY: as in `sd_getitem`; the displaced value is an int or bool.
+    unsafe {
+        let data = map.peek_mut()?;
+        let i = st.signal_index(data, bit)?;
+        if !matches!(
+            data.get_index(i),
+            Some((_, Object::Bool(_) | Object::Int(_)))
+        ) {
+            return None;
+        }
+        if let Some((_, v)) = data.map_mut_value_store().get_index_mut(i) {
+            *v = Object::Bool(truth);
+        }
+    }
+    ok(Object::None)
 }
 
 /// `create_decimal(num='0')`: the conversion, then `_fix` under the
@@ -4038,6 +4658,14 @@ const SPECS: &[Spec] = &[
         d_is_subnormal,
         "($self, /, context=None)"
     ),
+    spec!(D, "sqrt", ["context"], d_sqrt, "($self, /, context=None)"),
+    spec!(
+        D,
+        "fma",
+        ["other", "third", "context"],
+        d_fma,
+        "($self, /, other, third, context=None)"
+    ),
     spec!(D, "as_tuple", [], d_as_tuple, "($self, /)"),
     spec!(D, "as_integer_ratio", [], d_as_integer_ratio, "($self, /)"),
     spec!(
@@ -4118,6 +4746,21 @@ const SPECS: &[Spec] = &[
         c_create_decimal_from_float,
         "($self, f, /)"
     ),
+    spec!(
+        CX,
+        "__init__",
+        ["prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps"],
+        c_init,
+        "($self, /, prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)"
+    ),
+    spec!(CX, "sqrt", [], c_sqrt, "($self, a, /)"),
+    spec!(CX, "fma", [], c_fma, "($self, a, b, c, /)"),
+    spec!(CX, "Etiny", [], c_etiny, "($self, /)"),
+    spec!(CX, "Etop", [], c_etop, "($self, /)"),
+    spec!(CX, "copy", [], c_copy, "($self, /)"),
+    spec!(CX, "__copy__", [], c_copy, "($self, /)"),
+    spec!(CX, "clear_flags", [], c_clear_flags, "($self, /)"),
+    spec!(CX, "clear_traps", [], c_clear_traps, "($self, /)"),
 ];
 
 /// A keyword call of a native method: the positional argument list
@@ -4148,10 +4791,30 @@ fn kw_positional(params: &[&str], a: &[Object], kw: &[(String, Object)]) -> Opti
 /// native `getcontext` (or `None` when the classes were already
 /// installed).
 pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(dec), Object::Type(ctx), Object::Type(sd), Object::Type(dt), Object::List(signals), var, _, Object::Tuple(roundings), getcontext] =
+    let [Object::Type(dec), Object::Type(ctx), Object::Type(sd), Object::Type(dt), Object::List(signals), var, extra, Object::Tuple(roundings), getcontext] =
         args
     else {
         return Err(type_error("install() expects the decimal classes"));
+    };
+    // `(setcontext, DefaultContext, BasicContext, ExtendedContext)`.
+    let (setcontext, templates) = match extra {
+        Object::Tuple(t) => {
+            let mut items = t.iter();
+            let f = items.next().cloned();
+            let templates: Vec<Weak<PyInstance>> = items
+                .filter_map(|o| match o {
+                    Object::Instance(i) => Some(Rc::downgrade(i)),
+                    _ => None,
+                })
+                .collect();
+            if templates.len() != 3 {
+                return Err(type_error(
+                    "install(): expected the three template contexts",
+                ));
+            }
+            (f, templates)
+        }
+        _ => (None, Vec::new()),
     };
     let roundings: Vec<SharedStr> = roundings
         .iter()
@@ -4204,7 +4867,6 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         context: Rc::downgrade(ctx),
         signal_dict: Rc::downgrade(sd),
         decimal_tuple: Rc::downgrade(dt),
-        signals,
         var: var.clone(),
         roundings,
         names,
@@ -4220,6 +4882,15 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         ctx_cache: RefCell::new(None),
         current_memo: RefCell::new(None),
         methods: HashMap::new(),
+        templates,
+        clear_flags: {
+            let mut d = DictData::default();
+            for s in &signals {
+                d.insert(DictKey(s.clone()), Object::Bool(false));
+            }
+            d
+        },
+        signals,
     };
     // The natives go in first, then the class version they leave is the
     // sealed one.
@@ -4278,13 +4949,65 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .borrow_mut()
             .insert(DictKey(Object::Str(interned(name))), value);
     }
+    // `Context.__setattr__` and the signal mappings' item methods: the
+    // native half, or the Python method each replaces.
+    let hand: [(
+        &Rc<TypeObject>,
+        &'static str,
+        &'static str,
+        Fast,
+        &'static str,
+    ); 3] = [
+        (
+            ctx,
+            "__setattr__",
+            std::str::from_utf8(&CTX_SETATTR).expect("ASCII"),
+            c_setattr,
+            "($self, name, value, /)",
+        ),
+        (
+            sd,
+            "__getitem__",
+            "__getitem__",
+            sd_getitem,
+            "($self, key, /)",
+        ),
+        (
+            sd,
+            "__setitem__",
+            "__setitem__",
+            sd_setitem,
+            "($self, key, value, /)",
+        ),
+    ];
+    for (cls, name, own_name, fast, sig) in hand {
+        let Some(orig) = cls.dict.borrow().get(&crate::object::StrKey(name)).cloned() else {
+            return Err(type_error(format!("install(): {} has no {name}", cls.name)));
+        };
+        let b = Rc::new(BuiltinFn {
+            name: own_name,
+            binds_instance: true,
+            call: Box::new(move |a: &[Object]| match fast(a) {
+                Some(r) => r,
+                None => with_interp(|i| i.call_object(orig.clone(), a, &[])),
+            }),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&b, fast);
+        let value = Object::Builtin(b);
+        crate::descr_registry::register_text_signature(&value, sig);
+        cls.dict
+            .borrow_mut()
+            .insert(DictKey(Object::Str(interned(name))), value);
+    }
+    sd.bump_attr_version();
     for (_, cls) in &classes {
         cls.bump_attr_version();
     }
     state.sealed = dec.attr_version.get();
     let state = Rc::new(state);
     let _ = pending.set(state.clone());
-    for (_, cls) in &classes {
+    for cls in [dec, ctx, sd] {
         let _ = cls
             .native_ext
             .set(crate::rc_unsize!(state.clone() => dyn std::any::Any + Send + Sync));
@@ -4329,9 +5052,39 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         call_kw: None,
     });
     crate::leaf_builtins::register(&changed);
+    // `setcontext(context)`: the store for a context of the caller's own,
+    // else the Python function (which copies a template, or raises).
+    let native_setcontext = match setcontext {
+        Some(orig) => {
+            let orig_kw = orig.clone();
+            let b = Rc::new(BuiltinFn {
+                name: "setcontext",
+                binds_instance: false,
+                call: Box::new(move |a: &[Object]| match m_setcontext(a) {
+                    Some(r) => r,
+                    None => with_interp(|i| i.call_object(orig.clone(), a, &[])),
+                }),
+                call_kw: Some(Box::new(move |a: &[Object], kw: &[(String, Object)]| {
+                    if kw.is_empty() {
+                        if let Some(r) = m_setcontext(a) {
+                            return r;
+                        }
+                    }
+                    with_interp(|i| i.call_object(orig_kw.clone(), a, kw))
+                })),
+            });
+            crate::leaf_builtins::register_fast(&b, m_setcontext);
+            let f = Object::Builtin(b);
+            crate::descr_registry::register_module(&f, "decimal");
+            crate::descr_registry::register_text_signature(&f, "(context, /)");
+            f
+        }
+        None => Object::None,
+    };
     Ok(Object::new_tuple_array([
         native_getcontext,
         Object::Builtin(changed),
+        native_setcontext,
     ]))
 }
 

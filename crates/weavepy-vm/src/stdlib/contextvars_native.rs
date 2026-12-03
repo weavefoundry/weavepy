@@ -568,6 +568,21 @@ fn ctx_store(ctx: &PyInstance, var: &Object, value: Option<Object>, missing: &Ob
     old.unwrap_or_else(|| missing.clone())
 }
 
+/// `var.set(value)` with the token dropped at once (`decimal`'s
+/// `setcontext`): `None`, nothing stored, when `var` isn't an exact
+/// `ContextVar`.
+pub(crate) fn set_untokened(var: &Object, value: Object) -> Option<()> {
+    let ext = installed_as(var, |st| &st.var_cls)?;
+    let st = st(&ext);
+    let ctx = current(st);
+    let Object::Instance(ci) = &ctx else {
+        return None;
+    };
+    let old = ctx_store(ci, var, Some(value), &st.missing);
+    drop(old);
+    Some(())
+}
+
 /// `ContextVar.set(value)`.
 fn var_set(args: &[Object]) -> Result<Object, RuntimeError> {
     let (_, ext) = var_receiver(args, "set")?;
