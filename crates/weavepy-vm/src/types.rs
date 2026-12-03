@@ -923,6 +923,8 @@ pub(crate) mod vm_key {
     pub(crate) const REPR_NATIVE: u32 = 121;
     /// A class's Python `__aiter__`, for compiled `async for` loops.
     pub(crate) const AITER_FN: u32 = 122;
+    /// A class's Python `__del__`, for the finalizer's direct call.
+    pub(crate) const DEL_FN: u32 = 123;
     /// Per binary operator (sixteen), then per comparison (eight):
     /// whether an `int` or `float` subclass takes the operator's methods
     /// (forward and reflected, and no in-place one) from its built-in
@@ -1396,6 +1398,21 @@ pub struct TypeObject {
     /// in `__dict__` is seen by already-specialised call sites. Also keys
     /// the per-thread [`type_cache`] (RFC 0077 WS4).
     pub attr_version: AttrVersion,
+    /// The version of where the class's names resolve: it moves with
+    /// [`Self::attr_version`] except when a store only replaces the value
+    /// of an entry the class already has
+    /// ([`Self::bump_attr_version_values`]), which changes no name's place
+    /// on the MRO. The MRO lookup cache, which holds places and not
+    /// values, is keyed by it.
+    pub shape_version: AttrVersion,
+    /// The version of what the class's names bind: it moves with
+    /// [`Self::attr_version`] except when a store replaces one plain data
+    /// value (a number, a string, an exact container) under a plain name
+    /// with another ([`Self::bump_attr_version_inert`]). No access binds
+    /// such a value or asks it for `__get__`, so what remembers only
+    /// functions, descriptors, dunder entries or an instance's layout
+    /// (never such a value itself) may be keyed by it.
+    pub bind_version: AttrVersion,
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
     pub leaf_attrs: LeafAttrCache,
@@ -1913,6 +1930,8 @@ impl TypeObject {
             setattr_kind: Cell::new(0),
             mro_kind: std::sync::atomic::AtomicU8::new(0),
             attr_version: AttrVersion::fresh(),
+            shape_version: AttrVersion::fresh(),
+            bind_version: AttrVersion::fresh(),
             has_del: Cell::new(0),
             dunder_memo: Default::default(),
             instance_plan: RefCell::new(None),
@@ -2450,8 +2469,51 @@ impl TypeObject {
     }
 
     pub fn bump_attr_version(&self) {
+        self.bump_versions(true, true);
+    }
+
+    /// [`Self::bump_attr_version`] for a store that replaced the value of
+    /// an entry the class's dictionary already had, in place: what the
+    /// names resolve to changed, where they resolve didn't
+    /// ([`Self::shape_version`] stands).
+    pub fn bump_attr_version_values(&self) {
+        self.bump_versions(false, true);
+    }
+
+    /// [`Self::bump_attr_version_values`] when the value replaced and the
+    /// one that took its place are both plain data
+    /// ([`Self::bind_version`] stands too).
+    pub fn bump_attr_version_inert(&self) {
+        self.bump_versions(false, false);
+    }
+
+    /// After a bump that left [`Self::bind_version`] standing: what the
+    /// class itself remembers under the version it had, `was`, and that
+    /// reads only dunder entries (the construction plan: `__new__`,
+    /// `__init__`, `__abstractmethods__`) is carried to the new one.
+    fn carry_bound(&self, was: u64) {
+        if let Ok(mut plan) = self.instance_plan.try_borrow_mut() {
+            if let Some((v, _)) = plan.as_mut() {
+                if *v == was {
+                    *v = self.attr_version.get();
+                }
+            }
+        }
+    }
+
+    fn bump_versions(&self, shape: bool, bind: bool) {
         use std::sync::atomic::Ordering::Relaxed;
+        let was = self.attr_version.get();
         self.attr_version.bump();
+        if !bind {
+            self.carry_bound(was);
+        }
+        if shape {
+            self.shape_version.bump();
+        }
+        if bind {
+            self.bind_version.bump();
+        }
         self.mro_kind.store(0, Relaxed);
         // (A leaf class, the common case, has nothing to walk.)
         if self
@@ -2469,7 +2531,16 @@ impl TypeObject {
                 continue;
             }
             visited.push(ptr);
+            let was = t.attr_version.get();
             t.attr_version.bump();
+            if shape {
+                t.shape_version.bump();
+            }
+            if bind {
+                t.bind_version.bump();
+            } else {
+                t.carry_bound(was);
+            }
             t.mro_kind.store(0, Relaxed);
             queue.extend(t.subclasses());
         }
@@ -2861,7 +2932,9 @@ impl TypeObject {
     #[inline]
     fn lookup_cached(&self, name: &str) -> Option<(Object, usize)> {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get();
+        // (The cache holds each name's place, read again at every hit: a
+        // value replaced in place leaves it standing.)
+        let ver = self.shape_version.get();
         let h = type_cache::name_hash(name);
         match type_cache::probe(ty, ver, name, h) {
             Some(type_cache::Hit::Absent) => return None,

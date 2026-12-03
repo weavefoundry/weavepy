@@ -9205,7 +9205,10 @@ unsafe extern "C" fn h_load_method(
         // `gen.send(...)` and the other generator and coroutine methods: the
         // bound method with an empty self slot, as the core loop's arm loads
         // it.
-        if matches!(&*top, Object::Generator(_) | Object::Coroutine(_)) {
+        if matches!(
+            &*top,
+            Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_)
+        ) {
             return u32::from(!crate::core_gen_method(code, name, top));
         }
         // `module.func(...)`: the attribute with an empty self slot, as the
@@ -17001,6 +17004,22 @@ unsafe extern "C" fn h_call(
                 return 0;
             }
             return RELOAD;
+        }
+        // `agen.asend(v)`, `agen.aclose()`, `agen.__anext__()`: the deferred
+        // awaitable, made in place.
+        if argc <= 1
+            && matches!(&*base.add(start), Object::BoundMethod(_))
+            && Interpreter::core_drops_plain()
+        {
+            let args = std::slice::from_raw_parts(base.add(start + 2), argc);
+            if let Some(aw) =
+                Interpreter::agen_method_await(&*base.add(start), &*base.add(start + 1), args)
+            {
+                crate::release_run(base.add(start), argc + 2);
+                base.add(start).write(aw);
+                st.len = start + 1;
+                return 0;
+            }
         }
         // `next(gen)`: the generator resumes inline, as for `FOR_ITER`,
         // with the yield as the call's result.

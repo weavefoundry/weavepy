@@ -4405,6 +4405,39 @@ branch and pull request.
     empty `async for` over a fresh generator 3.64 to 2.61, the ten-item
     loop 1.57 to 1.34, a generator wrapping a generator 1.57 to 1.31
     and an async comprehension with a condition 1.41 to 0.98.
+  - A class attribute store advanced the class's attribute version even
+    when it changed nothing, and every cache keyed on that version (the
+    MRO lookup cache, each site's resolution, the construction plan)
+    started over. Three changes narrow that. Storing the very object a
+    name already holds is no change at all (`weakref.finalize` sets
+    `finalize._dirty = True` per instance, which emptied the class's
+    caches each time). The MRO lookup cache, which records where a name
+    resolves and reads the value again at each hit, is keyed by a
+    "shape" version that a store replacing an existing entry's value
+    leaves alone. And a store that replaces one plain data value with
+    another (`Counter.count += 1`) carries the class's construction
+    plan, which reads only `__new__`, `__init__` and
+    `__abstractmethods__`, across the version change. Tier 2 also
+    claimed the calls of any `__init__` that names its own class
+    (`self.v = v + C.base`): the class's constructor entry made the
+    function look self-recursive, the claim kept it off the lean call
+    path and the frame JIT's direct constructor call, and tier 2's own
+    form of it is one the interpreter never enters, so each
+    construction ran through the fully framed path. The claim now
+    needs a form the interpreter can enter. A dying instance's Python
+    `__del__` is called with the instance directly (a remembered class
+    lookup, no bound method, no scratch dictionary), and the finalizer
+    drain returns without a second drain when nothing was queued
+    meanwhile. An async generator's `asend`, `aclose` and `__anext__`
+    load as method forms and make their awaitable in compiled code.
+    Against CPython: a constructor that names its own class 5.36 to
+    1.68 times, a class counter bumped in `__init__` 5.35 to 2.43,
+    `self.__class__.total += x` 2.47 to 1.62, `weakref.finalize` and
+    its firing 4.40 to 2.10, `await g.asend(v); await g.asend(v); await
+    g.aclose()` 2.93 to 2.30, and an instance with a `__del__` that
+    stores 2.72 to 2.52. Reads of other attributes after a class store
+    still resolve again (`Cfg.a = i; c.read()` 6.39 to 5.59): the
+    per-site caches hold values and stay keyed on the full version.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

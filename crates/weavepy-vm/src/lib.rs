@@ -3018,17 +3018,28 @@ impl Interpreter {
             // (test_bdb saw a `WeakKeyDictionary.remove` frame in place
             // of its first 'line' event). Callbacks run untraced, like an
             // audit hook.
-            let _untraced = crate::trace::TracingSuppressGuard::enter();
-            for (cb, wr) in callbacks {
-                // A weak table's own removal closure: what its body does,
-                // with no frame (see `weakref_real::removal_twin`).
-                if crate::stdlib::weakref_real::removal_twin(&cb, &wr) {
-                    continue;
+            if !callbacks.is_empty() {
+                let _untraced = crate::trace::TracingSuppressGuard::enter();
+                for (cb, wr) in callbacks {
+                    // A weak table's own removal closure: what its body
+                    // does, with no frame (see
+                    // `weakref_real::removal_twin`).
+                    if crate::stdlib::weakref_real::removal_twin(&cb, &wr) {
+                        continue;
+                    }
+                    let globals = self.builtins.clone();
+                    if let Err(err) = self.call(&cb, std::slice::from_ref(&wr), &[], &globals) {
+                        self.write_unraisable_fmt(&err, "calling weakref callback", &cb);
+                    }
                 }
-                let globals = self.builtins.clone();
-                if let Err(err) = self.call(&cb, std::slice::from_ref(&wr), &[], &globals) {
-                    self.write_unraisable_fmt(&err, "calling weakref callback", &cb);
-                }
+            }
+            // Nothing queued meanwhile (the usual case): done, by the
+            // entry's own three reads, with no second drain.
+            if !crate::vm_singletons::has_pending_finalizers()
+                && !crate::vm_singletons::has_pending_weakref_callbacks()
+                && crate::hot_gates::load() & crate::hot_gates::PENDING_FINALIZERS == 0
+            {
+                return finalizers_run;
             }
         }
     }
@@ -3576,10 +3587,27 @@ impl Interpreter {
         let Object::Instance(inst) = obj else {
             return true;
         };
+        // The class's `__del__` a plain Python function (remembered per
+        // class version): called with the instance, as the bound method
+        // below calls it.
+        if let Some(f) = Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::DEL_FN),
+            "__del__",
+        ) {
+            let del = Object::Function(f);
+            let globals = self.builtins.clone();
+            if let Err(err) = self.call(&del, std::slice::from_ref(obj), &[], &globals) {
+                self.write_unraisable_fmt(&err, "calling deallocator", &del);
+            }
+            return true;
+        }
         let Some(del) = inst.cls().lookup("__del__") else {
             return true;
         };
-        let bound = Object::BoundMethod(Rc::new(BoundMethod::new(obj.clone(), del.clone())));
+        // (Anything else: a descriptor's `__get__` is honoured, and a
+        // plain callable or a static method is called with no argument.)
+        let bound = Object::BoundMethod(Rc::new(BoundMethod::dispatch(obj.clone(), del.clone())));
         let kwargs: Vec<(String, Object)> = Vec::new();
         let outer = Rc::new(RefCell::new(DictData::default()));
         if let Err(err) = self.call(&bound, &[], &kwargs, &outer) {
@@ -17315,7 +17343,7 @@ impl Interpreter {
                         // SAFETY: as above.
                         if matches!(
                             unsafe { &*top },
-                            Object::Generator(_) | Object::Coroutine(_)
+                            Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_)
                         ) {
                             // SAFETY: `len < cap`: `top` and the slot above.
                             if unsafe { core_gen_method(code, ins.arg, top) } {
@@ -25685,6 +25713,10 @@ impl Interpreter {
         if n.starts_with("__") || !Self::meta_store_transparent(cls, n) {
             return false;
         }
+        // (The object the name already holds, stored again, changes
+        // nothing a lookup resolves: the class keeps its version.)
+        let mut same = false;
+        let mut inert = false;
         let old = {
             let Ok(mut d) = cls.dict.try_borrow_mut() else {
                 return false;
@@ -25694,7 +25726,11 @@ impl Interpreter {
                 Some(slot) if !Self::core_droppable(slot) => return false,
                 // SAFETY: the value moves into the dictionary; its slot is
                 // forgotten below.
-                Some(slot) => Some(std::mem::replace(slot, unsafe { std::ptr::read(value) })),
+                Some(slot) => {
+                    same = slot.is_same(value);
+                    inert = inert_class_value(slot) && inert_class_value(value);
+                    Some(std::mem::replace(slot, unsafe { std::ptr::read(value) }))
+                }
                 None => {
                     // SAFETY: as above.
                     d.insert(DictKey(name.clone()), unsafe { std::ptr::read(value) });
@@ -25702,7 +25738,13 @@ impl Interpreter {
                 }
             }
         };
-        cls.bump_attr_version();
+        // (An entry's value replaced in place moves no name on the MRO.)
+        match &old {
+            _ if same => {}
+            Some(_) if inert => cls.bump_attr_version_inert(),
+            Some(_) => cls.bump_attr_version_values(),
+            None => cls.bump_attr_version(),
+        }
         // SAFETY: the class leaves by a plain decrement (checked droppable);
         // the value's slot moved out above.
         unsafe { drop_hot(recv.read()) };
@@ -63680,14 +63722,41 @@ impl Interpreter {
             }
             return Ok(());
         }
-        ty.dict
+        // The object the name already holds, stored again (a flag set per
+        // instance: `finalize._dirty = True`): nothing a lookup resolves
+        // changes, so the class keeps its version, and every site that
+        // remembered a resolution of it keeps that. (A watcher is still
+        // owed the store.)
+        if !crate::capi_watchers::types_active()
+            && ty.dict.try_borrow().is_ok_and(|d| {
+                d.get(&crate::object::StrKey(name))
+                    .is_some_and(|held| held.is_same(&value))
+            })
+        {
+            return Ok(());
+        }
+        let inert_new = inert_class_value(&value);
+        let replaced = ty
+            .dict
             .borrow_mut()
             .insert(DictKey(Object::from_str(name)), value);
+        let inert = inert_new && replaced.as_ref().is_some_and(inert_class_value);
+        let replaced = replaced.is_some();
         // Any class-attribute write can change what instance attribute
         // lookups resolve to (e.g. installing a `property` over a name
         // instances carry in `__dict__`); advance the resolution version
-        // so specialised LOAD_ATTR/STORE_ATTR sites deopt.
-        ty.bump_attr_version();
+        // so specialised LOAD_ATTR/STORE_ATTR sites deopt. (A heap class's
+        // plain name whose entry's value was replaced in place moves no
+        // name on the MRO: the lookup cache stands.)
+        if replaced && !ty.flags.is_builtin && !name.starts_with("__") {
+            if inert {
+                ty.bump_attr_version_inert();
+            } else {
+                ty.bump_attr_version_values();
+            }
+        } else {
+            ty.bump_attr_version();
+        }
         // PyType_Watch dispatch (test_capi.test_watchers): a modification
         // of this type fires watchers on it and on any watched subclass,
         // with CPython's version-tag aggregation.
@@ -73686,6 +73755,36 @@ impl Interpreter {
             (_, Object::Generator(g)) => Some(g),
             _ => None,
         }
+    }
+
+    /// The deferred awaitable a `CALL` with `callee` and `slot` below its
+    /// `args` makes when it is `agen.asend(v)`, `agen.aclose()` or
+    /// `agen.__anext__()` of an async generator whose first-iteration hooks
+    /// were already taken (so making it runs no code): the bound method
+    /// with an empty self slot, as `core_gen_method` loads it. `None` for
+    /// any other call.
+    pub(crate) fn agen_method_await(
+        callee: &Object,
+        slot: &Object,
+        args: &[Object],
+    ) -> Option<Object> {
+        use crate::object::AgenAwaitKind;
+        let (Object::BoundMethod(bm), Object::Unbound) = (callee, slot) else {
+            return None;
+        };
+        let (Object::Builtin(b), Object::AsyncGenerator(g)) = (&bm.function, &bm.receiver) else {
+            return None;
+        };
+        if !g.hooks_inited.get() {
+            return None;
+        }
+        let (kind, payload) = match (b.name, args) {
+            (".agen_anext", []) => (AgenAwaitKind::Send, vec![Object::None]),
+            (".agen_send", [v]) => (AgenAwaitKind::Send, vec![v.clone()]),
+            (".agen_close", []) => (AgenAwaitKind::Close, Vec::new()),
+            _ => return None,
+        };
+        Some(make_agen_await(&bm.receiver, kind, payload))
     }
 
     /// Whether a `CALL` of one argument with `callee` and `slot` below it
@@ -84204,6 +84303,27 @@ pub(crate) fn await_send_after(code: &CodeObject, pc: usize) -> Option<usize> {
         .then_some(pc + 3)
 }
 
+/// Whether a class attribute's value `v` is plain data: a value no
+/// attribute access binds, calls or asks for `__get__`, whatever class
+/// holds it (see `TypeObject::bind_version`).
+fn inert_class_value(v: &Object) -> bool {
+    matches!(
+        v,
+        Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+    )
+}
+
 /// The `END_SEND` that the `GET_ANEXT` at `pc` of `code` ends at when the
 /// `LOAD_CONST None; SEND` awaiting its awaitable at once follows it (an
 /// `async for`'s step, an async comprehension's): what an async generator's
@@ -86784,11 +86904,16 @@ fn make_agen_await(
 /// free.
 #[inline(never)]
 unsafe fn core_gen_method(code: &CodeObject, name_idx: u32, top: *mut Object) -> bool {
-    let Some(name) = code
-        .names
-        .get(name_idx as usize)
-        .filter(|n| matches!(n.as_str(), "send" | "throw" | "close" | "__next__"))
-    else {
+    // (An async generator's own methods; it has none of a generator's.)
+    // SAFETY: the caller's contract.
+    let agen = matches!(unsafe { &*top }, Object::AsyncGenerator(_));
+    let Some(name) = code.names.get(name_idx as usize).filter(|n| {
+        if agen {
+            matches!(n.as_str(), "asend" | "athrow" | "aclose" | "__anext__")
+        } else {
+            matches!(n.as_str(), "send" | "throw" | "close" | "__next__")
+        }
+    }) else {
         return false;
     };
     // `gen.send(v)`: the unbound method and the generator as its self (the

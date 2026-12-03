@@ -2040,7 +2040,14 @@ impl JitState {
                     // scanner's `while s[i] in chars`) stays interpreted,
                     // entering its native form from the back edge when a
                     // call runs long.
+                    // (A body the interpreter never enters natively, see
+                    // `CompiledFrame::interp_entry`, has no native self to
+                    // reach from its calls: an `__init__` that names its
+                    // own class lists itself as a callee without calling
+                    // anything, and a claim would only keep its calls off
+                    // the lean paths and the frame JIT's direct ones.)
                     let recursive = entry_pc == 0
+                        && cf.interp_entry
                         && callees
                             .iter()
                             .any(|(_, c)| std::ptr::eq(Rc::as_ptr(c), std::ptr::from_ref(&**code)));
