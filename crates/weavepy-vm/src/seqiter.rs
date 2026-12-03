@@ -4279,6 +4279,11 @@ pub(crate) fn round_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
     match args {
         [x] | [x, Object::None] if num(x) => Some(crate::builtins::b_round(args)),
         [x, Object::Int(_)] if num(x) => Some(crate::builtins::b_round(args)),
+        // A natively served value's own `__round__` (a `Decimal`'s),
+        // where it runs no Python code.
+        [Object::Instance(i)] | [Object::Instance(i), Object::Int(_)] => {
+            crate::Interpreter::native_num_leaf(i, 3, "__round__")?(args)
+        }
         _ => None,
     }
 }
@@ -4645,6 +4650,11 @@ pub(crate) fn abs_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
         [Object::Int(i)] => Object::Int(i.checked_abs()?),
         [Object::Float(f)] => Object::Float(f.abs()),
         [Object::Bool(b)] => Object::Int(i64::from(*b)),
+        // A natively served value's own `__abs__` (a `Decimal`'s, a
+        // `timedelta`'s), where it runs no Python code.
+        [Object::Instance(i)] => {
+            return crate::Interpreter::native_num_leaf(i, 2, "__abs__")?(args)
+        }
         _ => return None,
     }))
 }
@@ -4906,6 +4916,12 @@ pub(crate) fn chr_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
 /// `divmod(a, b)` of plain ints, floored as Python's (a zero divisor
 /// raises on the full path).
 pub(crate) fn divmod_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    // A natively served value's own `__divmod__` (a `Decimal`'s), where
+    // it settles the pair without running Python code (an operand it
+    // doesn't take, a subclass's among them, is left to the full call).
+    if let [Object::Instance(i), _] = args {
+        return crate::Interpreter::native_num_leaf(i, 4, "__divmod__")?(args);
+    }
     let [Object::Int(a), Object::Int(b)] = args else {
         return None;
     };

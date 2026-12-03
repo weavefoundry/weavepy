@@ -741,6 +741,560 @@ fn sqrt(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
     )
 }
 
+// ---------------------------------------------------------------------
+// The integer algorithms behind `exp`, `ln` and `log10`: the Python
+// module's (`_ilog`, `_iexp`, `_dlog`, `_dlog10`, `_dexp`), step for
+// step, so a result agrees with the Python methods' digit for digit.
+
+/// The largest precision the transcendental methods serve here (the
+/// work grows with its square, and nothing interrupts it).
+const TRANSCENDENTAL_PREC: i128 = 1000;
+
+/// `10**k` as a signed integer, for a `k` these algorithms reach.
+fn spow10(k: i128) -> Option<BigInt> {
+    let k = u64::try_from(k).ok().filter(|k| *k <= 2 * MAX_DIGITS)?;
+    Some(BigInt::from(pow10_big(k).into_owned()))
+}
+
+/// `len(str(abs(v)))`.
+fn dec_len(v: &BigInt) -> i128 {
+    if v.is_zero() {
+        1
+    } else {
+        i128::from(digits_big(v.magnitude()))
+    }
+}
+
+/// `_div_nearest(a, b)`: the integer closest to `a / b` for a positive
+/// `b`, an even one on a tie.
+fn div_nearest(a: &BigInt, b: &BigInt) -> BigInt {
+    let (q, r) = a.div_mod_floor(b);
+    if (r << 1u32) + BigInt::from(u8::from(q.is_odd())) > *b {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// `_rshift_nearest(x, shift)`: the integer closest to `x / 2**shift`,
+/// an even one on a tie.
+fn rshift_nearest(x: &BigInt, shift: u64) -> BigInt {
+    let q: BigInt = x >> shift;
+    let r = x - (&q << shift);
+    let b = BigInt::from(1u8) << shift;
+    if (r << 1u32) + BigInt::from(u8::from(q.is_odd())) > b {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// `_sqrt_nearest(n, a)`: the integer closest to the square root of a
+/// positive `n`, by Newton's method from the approximation `a`.
+fn sqrt_nearest(n: &BigInt, mut a: BigInt) -> BigInt {
+    let mut b = BigInt::zero();
+    while a != b {
+        // (`a - (-n // a) >> 1`.)
+        let next: BigInt = (&a - (-n).div_floor(&a)) >> 1u32;
+        b = std::mem::replace(&mut a, next);
+    }
+    a
+}
+
+/// The number of series terms `_ilog` and `_iexp` take for the scale
+/// `m`: `ceil(10 * len(str(m)) / 24)`.
+fn series_terms(m: &BigInt) -> i128 {
+    (10 * dec_len(m) + 23) / 24
+}
+
+/// `_ilog(x, M)`: an integer approximation to `M * log(x / M)`.
+fn ilog(x: &BigInt, m: &BigInt) -> BigInt {
+    const L: u64 = 8;
+    let mut y = x - m;
+    let mut r: u64 = 0;
+    loop {
+        let mag = y.magnitude();
+        let more = if r <= L {
+            BigInt::from(mag << (L - r)) >= *m
+        } else {
+            BigInt::from(mag >> (r - L)) >= *m
+        };
+        if !more {
+            break;
+        }
+        let root = sqrt_nearest(&(m * (m + rshift_nearest(&y, r))), m.clone());
+        y = div_nearest(&((m * &y) << 1u32), &(m + root));
+        r += 1;
+    }
+    let t = series_terms(m);
+    let yshift = rshift_nearest(&y, r);
+    let mut w = div_nearest(m, &BigInt::from(t));
+    for k in (1..t).rev() {
+        w = div_nearest(m, &BigInt::from(k)) - div_nearest(&(&yshift * &w), m);
+    }
+    div_nearest(&(w * y), m)
+}
+
+/// `_log10_digits(p)`: `floor(10**p * log(10))`, from digits kept (and
+/// extended when a call needs more) for the process.
+fn log10_digits(p: i128) -> Option<BigInt> {
+    static DIGITS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let p = usize::try_from(p).ok()?;
+    let mut digits = DIGITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if digits.is_empty() {
+        digits.push_str("23025850929940456840179914546843642076011014886");
+    }
+    if p >= digits.len() {
+        let mut extra = 3usize;
+        loop {
+            let m = spow10((p + extra + 2) as i128)?;
+            let text = div_nearest(&ilog(&(&m * 10u32), &m), &BigInt::from(100u8)).to_string();
+            if !text.ends_with(&"0".repeat(extra)) {
+                let kept = text.trim_end_matches('0');
+                *digits = kept[..kept.len() - 1].to_owned();
+                break;
+            }
+            extra += 3;
+        }
+    }
+    digits.get(..=p)?.parse().ok()
+}
+
+/// `c * 10**k`, or the nearest integer to it for a negative `k`.
+fn scale_nearest(c: &BigInt, k: i128) -> Option<BigInt> {
+    Some(if k >= 0 {
+        c * spow10(k)?
+    } else {
+        div_nearest(c, &spow10(-k)?)
+    })
+}
+
+/// `_dlog10(c, e, p)`: an integer approximation to
+/// `10**p * log10(c * 10**e)` for a positive `c`.
+fn dlog10(c: &BigInt, e: i128, p: i128) -> Option<BigInt> {
+    let p = p + 2;
+    let l = dec_len(c);
+    let f = e + l - i128::from(e + l >= 1);
+    let (log_d, log_tenpower) = if p > 0 {
+        let m = spow10(p)?;
+        let c = scale_nearest(c, e + p - f)?;
+        let log_d = div_nearest(&(ilog(&c, &m) * &m), &log10_digits(p)?);
+        (log_d, BigInt::from(f) * m)
+    } else {
+        (BigInt::zero(), div_nearest(&BigInt::from(f), &spow10(-p)?))
+    };
+    Some(div_nearest(&(log_tenpower + log_d), &BigInt::from(100u8)))
+}
+
+/// `_dlog(c, e, p)`: an integer approximation to
+/// `10**p * log(c * 10**e)` for a positive `c`.
+fn dlog(c: &BigInt, e: i128, p: i128) -> Option<BigInt> {
+    let p = p + 2;
+    let l = dec_len(c);
+    let f = e + l - i128::from(e + l >= 1);
+    let log_d = if p > 0 {
+        ilog(&scale_nearest(c, e + p - f)?, &spow10(p)?)
+    } else {
+        BigInt::zero()
+    };
+    let f_log_ten = if f != 0 {
+        let extra = f.unsigned_abs().to_string().len() as i128 - 1;
+        if p + extra >= 0 {
+            div_nearest(
+                &(BigInt::from(f) * log10_digits(p + extra)?),
+                &spow10(extra)?,
+            )
+        } else {
+            BigInt::zero()
+        }
+    } else {
+        BigInt::zero()
+    };
+    Some(div_nearest(&(f_log_ten + log_d), &BigInt::from(100u8)))
+}
+
+/// `_iexp(x, M)`: an integer approximation to `M * exp(x / M)` for a
+/// small `x / M`.
+fn iexp(x: &BigInt, m: &BigInt) -> BigInt {
+    const L: u32 = 8;
+    let r = (x << L).div_floor(m).bits();
+    let t = series_terms(m);
+    let mut y = div_nearest(x, &BigInt::from(t));
+    let mut mshift: BigInt = m << r;
+    for i in (1..t).rev() {
+        y = div_nearest(&(x * (&mshift + &y)), &(&mshift * BigInt::from(i)));
+    }
+    for k in (0..r).rev() {
+        mshift = m << (k + 2);
+        y = div_nearest(&(&y * (&y + &mshift)), &mshift);
+    }
+    m + y
+}
+
+/// `_dexp(c, e, p)`: `(d, f)` with `d * 10**f` an approximation to
+/// `exp(c * 10**e)` of `p` digits.
+fn dexp(c: &BigInt, e: i128, p: i128) -> Option<(BigInt, i128)> {
+    let p = p + 2;
+    // (`len(str(c))` counts a minus sign.)
+    let len = dec_len(c) + i128::from(c.sign() == Sign::Minus);
+    let extra = (e + len - 1).max(0);
+    let q = p + extra;
+    let shift = e + q;
+    let cshift = if shift >= 0 {
+        c * spow10(shift)?
+    } else {
+        c.div_floor(&spow10(-shift)?)
+    };
+    let (quot, rem) = cshift.div_mod_floor(&log10_digits(q)?);
+    let rem = div_nearest(&rem, &spow10(extra)?);
+    let d = div_nearest(&iexp(&rem, &spow10(p)?), &BigInt::from(1000u16));
+    Some((d, quot.to_i128()? - p + 3))
+}
+
+/// Whether the approximation `coeff` settles a rounding to `prec`
+/// digits: it isn't halfway between two of them (nor exactly one).
+fn settles(coeff: &BigInt, prec: i128) -> Option<bool> {
+    let step = BigInt::from(5u8) * spow10(dec_len(coeff) - prec - 1)?;
+    Some(!(coeff % step).is_zero())
+}
+
+/// The value `(-1)**neg * |coeff| * 10**exp`, rounded half-even under
+/// the context (how the three methods finish).
+fn finish_approx(coeff: &BigInt, exp: i128, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let ans = Fin::new(
+        u8::from(coeff.sign() == Sign::Minus),
+        Coef::from_big(coeff.magnitude().clone()),
+        exp,
+    )?;
+    fix(
+        ans,
+        &CtxP {
+            round: Round::HalfEven,
+            ..*c
+        },
+        sig,
+    )
+}
+
+/// `Decimal.exp` of a finite nonzero value.
+fn exp(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let p = c.prec;
+    if p > TRANSCENDENTAL_PREC {
+        return None;
+    }
+    let adj = x.adjusted();
+    let len = |v: i128| v.to_string().len() as i128;
+    let (coeff, exp) = if x.sign == 0 && adj > len((c.emax + 1) * 3) {
+        // (Overflows below.)
+        (BigInt::from(1u8), c.emax + 1)
+    } else if x.sign == 1 && adj > len((-c.etiny() + 1) * 3) {
+        (BigInt::from(1u8), c.etiny() - 1)
+    } else if x.sign == 0 && adj < -p {
+        // `1` and a little: rounds to `1.000...1` or `1`.
+        (spow10(p)? + 1, -p)
+    } else if x.sign == 1 && adj < -p - 1 {
+        (spow10(p + 1)? - 1, -p - 1)
+    } else {
+        let mut v = BigInt::from(x.coef.to_big());
+        if x.sign == 1 {
+            v = -v;
+        }
+        let mut extra = 3;
+        loop {
+            let (coeff, exp) = dexp(&v, i128::from(x.exp), p + extra)?;
+            if settles(&coeff, p)? {
+                break (coeff, exp);
+            }
+            extra += 3;
+        }
+    };
+    finish_approx(&coeff, exp, c, sig)
+}
+
+/// A lower bound for the adjusted exponent of `ln(x)`
+/// (`Decimal._ln_exp_bound`) or of `log10(x)` (`_log10_exp_bound`), for
+/// a positive `x` other than one.
+fn log_exp_bound(x: &Fin, base10: bool) -> Option<i128> {
+    let len = |v: i128| v.to_string().len() as i128;
+    let adj = x.adjusted();
+    if adj >= 1 {
+        return Some(len(if base10 { adj } else { adj * 23 / 10 }) - 1);
+    }
+    if adj <= -2 {
+        return Some(
+            len(if base10 {
+                -1 - adj
+            } else {
+                (-1 - adj) * 23 / 10
+            }) - 1,
+        );
+    }
+    let v = BigInt::from(x.coef.to_big());
+    let e = i128::from(x.exp);
+    let unit = spow10(-e)?;
+    // (The Python code compares the decimal texts, as strings.)
+    if adj == 0 {
+        let num = (&v - unit).to_string();
+        let den = if base10 { v * 231u32 } else { v }.to_string();
+        let below = i128::from(num < den);
+        let d = num.len() as i128 - den.len() as i128 - below;
+        return Some(if base10 { d + 2 } else { d });
+    }
+    let num = (unit - v).to_string();
+    Some(if base10 {
+        num.len() as i128 + e - i128::from(num.as_str() < "231") - 1
+    } else {
+        e + num.len() as i128 - 1
+    })
+}
+
+/// `Decimal.ln` (`base10` false) and `Decimal.log10` of a positive finite
+/// value.
+fn log(x: &Fin, c: &CtxP, sig: &mut u16, base10: bool) -> Option<Fin> {
+    let p = c.prec;
+    if p > TRANSCENDENTAL_PREC || x.sign == 1 || x.is_zero() {
+        return None;
+    }
+    if base10 {
+        // A power of ten: its exponent, exactly.
+        let d = x.coef.to_digits();
+        if d.starts_with('1') && d.bytes().skip(1).all(|b| b == b'0') {
+            return finish_approx(&BigInt::from(x.adjusted()), 0, c, sig);
+        }
+    }
+    let v = BigInt::from(x.coef.to_big());
+    let mut places = p - log_exp_bound(x, base10)? + 2;
+    let coeff = loop {
+        let coeff = if base10 {
+            dlog10(&v, i128::from(x.exp), places)?
+        } else {
+            dlog(&v, i128::from(x.exp), places)?
+        };
+        if settles(&coeff, p)? {
+            break coeff;
+        }
+        places += 3;
+    };
+    finish_approx(&coeff, -places, c, sig)
+}
+
+/// `Decimal.remainder_near` for finite operands: `None` where the method
+/// raises (a zero divisor, a quotient past the precision).
+fn remainder_near(x: &Fin, y: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    if y.is_zero() {
+        return None;
+    }
+    let ideal = i128::from(x.exp.min(y.exp));
+    if x.is_zero() {
+        return fix(Fin::new(x.sign, Coef::ZERO, ideal)?, c, sig);
+    }
+    let expdiff = x.adjusted() - y.adjusted();
+    if expdiff > c.prec {
+        return None;
+    }
+    if expdiff <= -2 {
+        // `abs(x / y) < 0.1`: the remainder is `x`.
+        return fix(rescale(x, ideal, c.round)?, c, sig);
+    }
+    let (mut a, mut b) = (x.coef.clone(), y.coef.clone());
+    if x.exp >= y.exp {
+        a = a.mul_pow10(x.exp.abs_diff(y.exp))?;
+    } else {
+        b = b.mul_pow10(x.exp.abs_diff(y.exp))?;
+    }
+    let (mut q, mut r) = a.divrem(&b);
+    // The nearest multiple, an even quotient on a tie: a remainder past
+    // half of `y` crosses to the other side.
+    let twice = r.add(&r);
+    let twice = if q.rem_small(2) == 1 {
+        twice.incr()
+    } else {
+        twice
+    };
+    let mut sign = x.sign;
+    if twice.cmp(&b) == Ordering::Greater {
+        r = b.sub(&r);
+        q = q.incr();
+        sign ^= 1;
+    }
+    if i128::from(q.ndigits()) > c.prec {
+        return None;
+    }
+    fix(Fin::new(sign, r, ideal)?, c, sig)
+}
+
+/// `Decimal.next_plus` (`up`) and `next_minus` of a finite value: the
+/// value rounded toward the direction when the context can't hold it,
+/// else moved by less than its last place and rounded the same way. No
+/// flag is raised (the methods work on a copy of the context that ignores
+/// them all). `None` where a result would overflow.
+fn next_step(x: &Fin, c: &CtxP, up: bool) -> Option<Fin> {
+    let p = CtxP {
+        round: if up { Round::Ceiling } else { Round::Floor },
+        ..*c
+    };
+    let mut ignored = 0;
+    let fixed = fix(x.clone(), &p, &mut ignored)?;
+    if cmp(&fixed, x)? != Ordering::Equal {
+        return Some(fixed);
+    }
+    let tiny = Fin::new(u8::from(!up), Coef::S(1), p.etiny() - 1)?;
+    add(x, &tiny, &p, &mut ignored)
+}
+
+/// The flags `next_toward` raises for its finite result `ans`.
+fn next_toward_flags(ans: &Fin, c: &CtxP) -> u16 {
+    if ans.adjusted() >= c.emin {
+        return 0;
+    }
+    let mut sig = S_UNDERFLOW | S_SUBNORMAL | S_INEXACT | S_ROUNDED;
+    if ans.is_zero() {
+        sig |= S_CLAMPED;
+    }
+    sig
+}
+
+/// The integer a finite operand with a zero exponent holds, within
+/// `-limit..=limit` (`scaleb`'s, `shift`'s and `rotate`'s second
+/// operand): `None` where the methods raise.
+fn small_int(y: &Fin, limit: i128) -> Option<i128> {
+    if y.exp != 0 {
+        return None;
+    }
+    let Coef::S(v) = y.coef else { return None };
+    let v = i128::try_from(v).ok().filter(|v| *v <= limit)?;
+    Some(if y.sign == 1 { -v } else { v })
+}
+
+/// `Decimal.scaleb` for finite operands.
+fn scaleb(x: &Fin, y: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let n = small_int(y, 2 * (c.emax + c.prec))?;
+    fix(
+        Fin::new(x.sign, x.coef.clone(), i128::from(x.exp) + n)?,
+        c,
+        sig,
+    )
+}
+
+/// A coefficient's digits as exactly `prec` of them: zeros added on the
+/// left, or the leading digits past `prec` dropped (what `rotate`,
+/// `shift` and the logical operations start from).
+fn digits_to_prec(coef: &Coef, prec: i128) -> Option<Vec<u8>> {
+    let prec = usize::try_from(prec)
+        .ok()
+        .filter(|p| *p as u64 <= MAX_DIGITS)?;
+    let d = coef.to_digits().into_bytes();
+    Some(if d.len() >= prec {
+        d[d.len() - prec..].to_vec()
+    } else {
+        let mut v = vec![b'0'; prec - d.len()];
+        v.extend_from_slice(&d);
+        v
+    })
+}
+
+/// `Decimal.rotate` (`rotate`) and `Decimal.shift` of a finite value by
+/// the digits count `y` holds, over the context's precision.
+fn rotate_shift(x: &Fin, y: &Fin, c: &CtxP, rotate: bool) -> Option<Fin> {
+    let n = small_int(y, c.prec)?;
+    let d = digits_to_prec(&x.coef, c.prec)?;
+    let len = d.len();
+    let out: Vec<u8> = if rotate {
+        // (`digits[n:] + digits[:n]`, a negative `n` counted from the end.)
+        let k = if n >= 0 {
+            n as usize
+        } else {
+            len - n.unsigned_abs() as usize
+        };
+        [&d[k..], &d[..k]].concat()
+    } else if n < 0 {
+        d[..len - n.unsigned_abs() as usize].to_vec()
+    } else {
+        // (Zeros come in on the right; the last `prec` digits stay.)
+        let n = n as usize;
+        let mut v = d[n..].to_vec();
+        v.resize(len, b'0');
+        v
+    };
+    let coef = if out.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&out)?
+    };
+    Some(Fin {
+        sign: x.sign,
+        coef,
+        exp: x.exp,
+    })
+}
+
+/// `Decimal.compare_total` for finite operands: the sign, then the value,
+/// then the exponent (reversed for negative values).
+fn compare_total(x: &Fin, y: &Fin) -> Option<Ordering> {
+    if x.sign != y.sign {
+        return Some(if x.sign == 1 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    Some(match cmp(x, y)? {
+        Ordering::Equal => {
+            let e = x.exp.cmp(&y.exp);
+            if x.sign == 1 {
+                e.reverse()
+            } else {
+                e
+            }
+        }
+        c => c,
+    })
+}
+
+/// A logical operand's digits over the context's precision
+/// (`Decimal._islogical` and `_fill_logical`): `None` for an operand the
+/// logical methods reject.
+fn logical_digits(x: &Fin, c: &CtxP) -> Option<Vec<u8>> {
+    if x.sign != 0 || x.exp != 0 {
+        return None;
+    }
+    let d = x.coef.to_digits();
+    if !d.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    digits_to_prec(&x.coef, c.prec)
+}
+
+/// `Decimal.logical_and` (`op` 0), `logical_or` (1) and `logical_xor`
+/// (2) of two logical operands.
+fn logical(x: &Fin, y: &Fin, c: &CtxP, op: u8) -> Option<Fin> {
+    let (a, b) = (logical_digits(x, c)?, logical_digits(y, c)?);
+    let out: Vec<u8> = a
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| {
+            let (p, q) = (p - b'0', q - b'0');
+            b'0' + match op {
+                0 => p & q,
+                1 => p | q,
+                _ => p ^ q,
+            }
+        })
+        .collect();
+    let coef = if out.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&out)?
+    };
+    Some(Fin {
+        sign: 0,
+        coef,
+        exp: 0,
+    })
+}
+
 /// `Decimal._rescale` (quiet).
 #[inline]
 fn rescale(d: &Fin, exp: i128, mode: Round) -> Option<Fin> {
@@ -3329,6 +3883,44 @@ pub(crate) fn construct_names(
     construct_value(st, value, context)
 }
 
+/// `Decimal((sign, digits, exponent))` for a finite value: an `int` sign
+/// of 0 or 1, a tuple or list of `int` digits, and an `int` exponent.
+/// `None` for anything else (a special value's letter, a `bool`, a
+/// value to reject).
+fn triple_fin(t: &[Object]) -> Option<Fin> {
+    let [Object::Int(sign @ 0..=1), digits, Object::Int(exp)] = t else {
+        return None;
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let mut push = |items: &[Object]| -> Option<()> {
+        for d in items {
+            let d = match d {
+                Object::Int(d @ 0..=9) => *d as u8,
+                Object::Bool(b) => u8::from(*b),
+                _ => return None,
+            };
+            text.push(b'0' + d);
+        }
+        Some(())
+    };
+    match digits {
+        Object::Tuple(items) => push(items)?,
+        // SAFETY: a read that runs no code.
+        Object::List(l) => push(unsafe { l.peek() }?)?,
+        _ => return None,
+    }
+    let coef = if text.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&text)?
+    };
+    Some(Fin {
+        sign: *sign as u8,
+        coef,
+        exp: *exp,
+    })
+}
+
 fn construct_value(
     st: &State,
     value: Option<&Object>,
@@ -3356,6 +3948,7 @@ fn construct_value(
             return ok(r);
         }
         Some(Object::Instance(i)) if st.is_decimal(i) => return ok(st.copy_of(i)?),
+        Some(Object::Tuple(t)) => triple_fin(t)?,
         Some(o) => int_fin(o)?,
     };
     // The context-free constructor's exact range.
@@ -3596,6 +4189,364 @@ fn c_etiny(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
 fn c_etop(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let (_, ctx) = ctx_recv(a, 1, 1)?;
     ok(Object::Int(i64::try_from(ctx.p.etop()).ok()?))
+}
+
+/// A `Decimal` method of `(other, context=None)` that rounds its result
+/// under the context: `f(x, y)`.
+fn d_with_other(
+    a: &[Object],
+    f: impl FnOnce(&Fin, &Fin, &CtxP, &mut u16) -> Option<Fin>,
+) -> Option<Result<Object, RuntimeError>> {
+    binary(a, false, f)
+}
+
+fn d_remainder_near(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, remainder_near)
+}
+
+fn c_remainder_near(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, remainder_near)
+}
+
+fn d_scaleb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, scaleb)
+}
+
+fn c_scaleb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, scaleb)
+}
+
+fn d_rotate(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| rotate_shift(x, y, c, true))
+}
+
+fn c_rotate(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| rotate_shift(x, y, c, true))
+}
+
+fn d_shift(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| rotate_shift(x, y, c, false))
+}
+
+fn c_shift(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| rotate_shift(x, y, c, false))
+}
+
+fn d_logical_and(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 0))
+}
+
+fn c_logical_and(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 0))
+}
+
+fn d_logical_or(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 1))
+}
+
+fn c_logical_or(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 1))
+}
+
+fn d_logical_xor(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 2))
+}
+
+fn c_logical_xor(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 2))
+}
+
+/// `x ^ 111...1` over the precision (`logical_invert`).
+fn logical_invert(x: &Fin, c: &CtxP) -> Option<Fin> {
+    let prec = usize::try_from(c.prec)
+        .ok()
+        .filter(|p| *p as u64 <= MAX_DIGITS)?;
+    let ones = Fin {
+        sign: 0,
+        coef: Coef::parse(&vec![b'1'; prec])?,
+        exp: 0,
+    };
+    logical(x, &ones, c, 2)
+}
+
+fn d_logical_invert(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(st.make(&logical_invert(&x, &ctx.p)?)?)
+}
+
+fn c_logical_invert(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(st.make(&logical_invert(&x, &ctx.p)?)?)
+}
+
+/// `next_plus(context=None)` and `next_minus(context=None)`.
+fn d_next(a: &[Object], up: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(st.make(&next_step(&x, &ctx.p, up)?)?)
+}
+
+fn d_next_plus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_next(a, true)
+}
+
+fn d_next_minus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_next(a, false)
+}
+
+fn c_next(a: &[Object], up: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(st.make(&next_step(&x, &ctx.p, up)?)?)
+}
+
+fn c_next_plus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_next(a, true)
+}
+
+fn c_next_minus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_next(a, false)
+}
+
+/// `next_toward`: a copy with the other's sign for equal values, else
+/// the next value toward it, with the flags its size calls for.
+fn next_toward(st: &State, ctx: &Ctx, x: &Fin, y: &Fin) -> Option<Object> {
+    let up = match cmp(x, y)? {
+        Ordering::Equal => {
+            return st.make(&Fin {
+                sign: y.sign,
+                coef: x.coef.clone(),
+                exp: x.exp,
+            })
+        }
+        Ordering::Less => true,
+        Ordering::Greater => false,
+    };
+    let ans = next_step(x, &ctx.p, up)?;
+    st.finish(ctx, next_toward_flags(&ans, &ctx.p), &ans)
+}
+
+fn d_next_toward(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 3)?;
+    let y = st.operand(a.get(1)?)?;
+    let ctx = st.resolve(ctx_arg(a, 2))?;
+    ok(next_toward(st, &ctx, &x, &y)?)
+}
+
+fn c_next_toward(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 3, 3)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    ok(next_toward(st, &ctx, &x, &y)?)
+}
+
+/// `logb`: the adjusted exponent of a nonzero value, as a `Decimal`.
+fn logb(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    if x.is_zero() {
+        return None;
+    }
+    let e = x.adjusted();
+    fix(
+        Fin {
+            sign: u8::from(e < 0),
+            coef: Coef::S(e.unsigned_abs()),
+            exp: 0,
+        },
+        c,
+        sig,
+    )
+}
+
+fn d_logb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    let mut sig = 0;
+    let r = logb(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+fn c_logb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    let mut sig = 0;
+    let r = logb(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `number_class` of a finite value.
+fn number_class(x: &Fin, c: &CtxP) -> Object {
+    let name = match (x.is_zero(), x.adjusted() < c.emin, x.sign == 1) {
+        (true, _, false) => "+Zero",
+        (true, _, true) => "-Zero",
+        (false, true, false) => "+Subnormal",
+        (false, true, true) => "-Subnormal",
+        (false, false, false) => "+Normal",
+        (false, false, true) => "-Normal",
+    };
+    Object::from_static(name)
+}
+
+fn d_number_class(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    if x.is_zero() {
+        // (A zero's class needs no context, and the method reads none.)
+        return ok(Object::from_static(if x.sign == 1 {
+            "-Zero"
+        } else {
+            "+Zero"
+        }));
+    }
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(number_class(&x, &ctx.p))
+}
+
+fn c_number_class(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(number_class(&x, &ctx.p))
+}
+
+/// An ordering as the `Decimal` `-1`, `0` or `1`.
+fn ordering_decimal(st: &State, c: Ordering) -> Option<Object> {
+    let v = match c {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    st.make(&int_fin(&Object::Int(v))?)
+}
+
+/// `compare_total(other, context=None)` and `compare_total_mag`
+/// (`mag`): the context isn't read.
+fn d_compare_total_impl(a: &[Object], mag: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 3)?;
+    let y = st.operand(a.get(1)?)?;
+    let c = if mag {
+        compare_total(&x.abs(), &y.abs())?
+    } else {
+        compare_total(&x, &y)?
+    };
+    ok(ordering_decimal(st, c)?)
+}
+
+fn d_compare_total(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_compare_total_impl(a, false)
+}
+
+fn d_compare_total_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_compare_total_impl(a, true)
+}
+
+fn c_compare_total_impl(a: &[Object], mag: bool) -> Option<Result<Object, RuntimeError>> {
+    if a.len() != 3 {
+        return None;
+    }
+    let st = state_of(a.first()?)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    let c = if mag {
+        compare_total(&x.abs(), &y.abs())?
+    } else {
+        compare_total(&x, &y)?
+    };
+    ok(ordering_decimal(st, c)?)
+}
+
+fn c_compare_total(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_compare_total_impl(a, false)
+}
+
+fn c_compare_total_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_compare_total_impl(a, true)
+}
+
+/// `max_mag` (`want_max`) and `min_mag`: the operand of the larger (or
+/// smaller) magnitude, the total order settling a tie, rounded under the
+/// context.
+fn mag_pick(x: Fin, y: Fin, c: &CtxP, sig: &mut u16, want_max: bool) -> Option<Fin> {
+    let mut order = cmp(&x.abs(), &y.abs())?;
+    if order == Ordering::Equal {
+        order = compare_total(&x, &y)?;
+    }
+    let pick_y = (order == Ordering::Less) == want_max;
+    fix(if pick_y { y } else { x }, c, sig)
+}
+
+fn d_max_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, true))
+}
+
+fn d_min_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, false))
+}
+
+fn c_max_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, true))
+}
+
+fn c_min_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, false))
+}
+
+/// `exp`, `ln` and `log10` of `x` under `ctx` (`which` 0, 1, 2), with the
+/// exact answers the methods return as they are: `exp(0)` is `1`, and
+/// `ln(1)` is `0`.
+fn transcendental(st: &State, ctx: &Ctx, x: &Fin, which: u8) -> Option<Object> {
+    let exact = |v: i64| st.make(&int_fin(&Object::Int(v))?);
+    let mut sig = 0;
+    let r = match which {
+        0 if x.is_zero() => return exact(1),
+        0 => exp(x, &ctx.p, &mut sig)?,
+        1 if cmp(x, &int_fin(&Object::Int(1))?)? == Ordering::Equal => return exact(0),
+        1 => log(x, &ctx.p, &mut sig, false)?,
+        _ => log(x, &ctx.p, &mut sig, true)?,
+    };
+    st.finish(ctx, sig, &r)
+}
+
+fn d_transcendental(a: &[Object], which: u8) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(transcendental(st, &ctx, &x, which)?)
+}
+
+fn c_transcendental(a: &[Object], which: u8) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(transcendental(st, &ctx, &x, which)?)
+}
+
+fn d_exp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 0)
+}
+
+fn d_ln(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 1)
+}
+
+fn d_log10(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 2)
+}
+
+fn c_exp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 0)
+}
+
+fn c_ln(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 1)
+}
+
+fn c_log10(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 2)
+}
+
+/// `radix()`: `Decimal(10)`.
+fn d_radix(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = a else { return None };
+    let st = state_of(recv)?;
+    ok(st.make(&int_fin(&Object::Int(10))?)?)
 }
 
 fn c_setattr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -4368,6 +5319,18 @@ pub(crate) fn leaf_compare(
 // ---------------------------------------------------------------------
 // Installation.
 
+/// Give the native `builtin` the docstring and the `__module__` of
+/// `orig`, the Python function it stands in for (so `help` describes it,
+/// and `doctest` still finds its examples under the module).
+fn carry_doc(builtin: &Object, orig: &Object) {
+    if let Ok(doc @ Object::Str(_)) = with_interp(|i| i.load_attr(orig, "__doc__")) {
+        crate::descr_registry::register_doc(builtin, doc);
+    }
+    if let Ok(module @ Object::Str(_)) = with_interp(|i| i.load_attr(orig, "__module__")) {
+        crate::descr_registry::set_builtin_module(builtin, module);
+    }
+}
+
 fn with_interp<R>(
     f: impl FnOnce(&mut crate::Interpreter) -> Result<R, RuntimeError>,
 ) -> Result<R, RuntimeError> {
@@ -4658,6 +5621,99 @@ const SPECS: &[Spec] = &[
         d_is_subnormal,
         "($self, /, context=None)"
     ),
+    spec!(
+        D,
+        "remainder_near",
+        ["other", "context"],
+        d_remainder_near,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "scaleb",
+        ["other", "context"],
+        d_scaleb,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "rotate",
+        ["other", "context"],
+        d_rotate,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "shift",
+        ["other", "context"],
+        d_shift,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_and",
+        ["other", "context"],
+        d_logical_and,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_or",
+        ["other", "context"],
+        d_logical_or,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_xor",
+        ["other", "context"],
+        d_logical_xor,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "logical_invert", ["context"], d_logical_invert, "($self, /, context=None)"),
+    spec!(D, "next_plus", ["context"], d_next_plus, "($self, /, context=None)"),
+    spec!(D, "next_minus", ["context"], d_next_minus, "($self, /, context=None)"),
+    spec!(
+        D,
+        "next_toward",
+        ["other", "context"],
+        d_next_toward,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "logb", ["context"], d_logb, "($self, /, context=None)"),
+    spec!(D, "number_class", ["context"], d_number_class, "($self, /, context=None)"),
+    spec!(
+        D,
+        "compare_total",
+        ["other", "context"],
+        d_compare_total,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "compare_total_mag",
+        ["other", "context"],
+        d_compare_total_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "max_mag",
+        ["other", "context"],
+        d_max_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "min_mag",
+        ["other", "context"],
+        d_min_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "radix", [], d_radix, "($self, /)"),
+    spec!(D, "exp", ["context"], d_exp, "($self, /, context=None)"),
+    spec!(D, "ln", ["context"], d_ln, "($self, /, context=None)"),
+    spec!(D, "log10", ["context"], d_log10, "($self, /, context=None)"),
     spec!(D, "sqrt", ["context"], d_sqrt, "($self, /, context=None)"),
     spec!(
         D,
@@ -4753,6 +5809,27 @@ const SPECS: &[Spec] = &[
         c_init,
         "($self, /, prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)"
     ),
+    spec!(CX, "remainder_near", [], c_remainder_near, "($self, a, b, /)"),
+    spec!(CX, "scaleb", [], c_scaleb, "($self, a, b, /)"),
+    spec!(CX, "rotate", [], c_rotate, "($self, a, b, /)"),
+    spec!(CX, "shift", [], c_shift, "($self, a, b, /)"),
+    spec!(CX, "logical_and", [], c_logical_and, "($self, a, b, /)"),
+    spec!(CX, "logical_or", [], c_logical_or, "($self, a, b, /)"),
+    spec!(CX, "logical_xor", [], c_logical_xor, "($self, a, b, /)"),
+    spec!(CX, "logical_invert", [], c_logical_invert, "($self, a, /)"),
+    spec!(CX, "next_plus", [], c_next_plus, "($self, a, /)"),
+    spec!(CX, "next_minus", [], c_next_minus, "($self, a, /)"),
+    spec!(CX, "next_toward", [], c_next_toward, "($self, a, b, /)"),
+    spec!(CX, "logb", [], c_logb, "($self, a, /)"),
+    spec!(CX, "number_class", [], c_number_class, "($self, a, /)"),
+    spec!(CX, "compare_total", [], c_compare_total, "($self, a, b, /)"),
+    spec!(CX, "compare_total_mag", [], c_compare_total_mag, "($self, a, b, /)"),
+    spec!(CX, "max_mag", [], c_max_mag, "($self, a, b, /)"),
+    spec!(CX, "min_mag", [], c_min_mag, "($self, a, b, /)"),
+    spec!(CX, "radix", [], d_radix, "($self, /)"),
+    spec!(CX, "exp", [], c_exp, "($self, a, /)"),
+    spec!(CX, "ln", [], c_ln, "($self, a, /)"),
+    spec!(CX, "log10", [], c_log10, "($self, a, /)"),
     spec!(CX, "sqrt", [], c_sqrt, "($self, a, /)"),
     spec!(CX, "fma", [], c_fma, "($self, a, b, c, /)"),
     spec!(CX, "Etiny", [], c_etiny, "($self, /)"),
@@ -4936,6 +6013,9 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         let value = Object::Builtin(b.clone());
         crate::descr_registry::register_text_signature(&value, spec.sig);
+        if let Some(replaced) = state.orig.get(&key) {
+            carry_doc(&value, replaced);
+        }
         let value = if spec.classmethod {
             Object::ClassMethod(crate::object::MethodWrapper::new(value))
         } else {
@@ -4984,6 +6064,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         let Some(orig) = cls.dict.borrow().get(&crate::object::StrKey(name)).cloned() else {
             return Err(type_error(format!("install(): {} has no {name}", cls.name)));
         };
+        let replaced = orig.clone();
         let b = Rc::new(BuiltinFn {
             name: own_name,
             binds_instance: true,
@@ -4996,6 +6077,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         crate::leaf_builtins::register_fast(&b, fast);
         let value = Object::Builtin(b);
         crate::descr_registry::register_text_signature(&value, sig);
+        carry_doc(&value, &replaced);
         cls.dict
             .borrow_mut()
             .insert(DictKey(Object::Str(interned(name))), value);
@@ -5039,6 +6121,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
     }));
     crate::descr_registry::register_module(&native_getcontext, "decimal");
     crate::descr_registry::register_text_signature(&native_getcontext, "()");
+    carry_doc(&native_getcontext, getcontext);
     // `_context_changed()`: `Context.__setattr__`'s note that a context
     // attribute changed (see `State::read_ctx`).
     let st_changed = state.clone();
@@ -5056,7 +6139,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
     // else the Python function (which copies a template, or raises).
     let native_setcontext = match setcontext {
         Some(orig) => {
-            let orig_kw = orig.clone();
+            let (orig_kw, replaced) = (orig.clone(), orig.clone());
             let b = Rc::new(BuiltinFn {
                 name: "setcontext",
                 binds_instance: false,
@@ -5075,6 +6158,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             });
             crate::leaf_builtins::register_fast(&b, m_setcontext);
             let f = Object::Builtin(b);
+            carry_doc(&f, &replaced);
             crate::descr_registry::register_module(&f, "decimal");
             crate::descr_registry::register_text_signature(&f, "(context, /)");
             f

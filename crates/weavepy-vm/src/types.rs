@@ -969,6 +969,11 @@ pub(crate) mod vm_key {
     pub(crate) const INDEX_FN: u32 = 200;
     /// A class's Python `__round__`, for `round(obj)`.
     pub(crate) const ROUND_FN: u32 = 201;
+    /// The leaf halves of a natively served class's `__pos__`, `__neg__`,
+    /// `__abs__`, `__round__` and `__divmod__` (a `Decimal`'s, a
+    /// `timedelta`'s), in that order from here, for the operators and
+    /// builtins that call them.
+    pub(crate) const NATIVE_NUM_LEAF: u32 = 202;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

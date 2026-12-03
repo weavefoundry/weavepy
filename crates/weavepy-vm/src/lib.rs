@@ -11138,16 +11138,33 @@ impl Interpreter {
             };
             return unary_op(payload, op).ok();
         }
-        let Object::Builtin(b) = cls.lookup(name)? else {
-            return None;
-        };
-        if !b.binds_instance {
+        let f = Self::native_num_leaf(inst, kind, name)?;
+        f(std::slice::from_ref(v))?.ok()
+    }
+
+    /// The leaf half of a natively served class's numeric method `name`
+    /// (`which` its place among `vm_key::NATIVE_NUM_LEAF`'s: `__pos__`,
+    /// `__neg__`, `__abs__`, `__round__`, `__divmod__`), cached on the
+    /// class under its attribute version. `None` for any other class, or
+    /// a method without one.
+    #[inline]
+    pub(crate) fn native_num_leaf(
+        inst: &PyInstance,
+        which: u32,
+        name: &str,
+    ) -> Option<leaf_builtins::Fast> {
+        use crate::types::LeafAttrKind as K;
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() == 0 {
             return None;
         }
-        let Some(LeafKind::Fast(f)) = self.leaf_call_kind(&b) else {
-            return None;
-        };
-        f(std::slice::from_ref(v))?.ok()
+        let ver = cls.attr_version.get();
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::NATIVE_NUM_LEAF + which);
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::LeafFast(f)) => Some(*f),
+            Some(_) => None,
+            None => Self::instance_dunder_leaf_slow(cls, key, ver, name),
+        }
     }
 
     pub(crate) fn unary_dunder_function(
@@ -46367,6 +46384,11 @@ impl Interpreter {
                             .map(Object::from_str)
                             .unwrap_or(Object::None));
                     }
+                    // (A native method keeps the docstring of the Python
+                    // one it replaced.)
+                    if let Some(doc) = crate::descr_registry::doc_of(obj) {
+                        return Ok(doc);
+                    }
                     if let Some(doc) = builtin_doc(b.name) {
                         return Ok(Object::from_static(doc));
                     }
@@ -46544,6 +46566,9 @@ impl Interpreter {
                 "__doc__" => match &bm.function {
                     Object::Function(_) => self.load_attr(&bm.function, name),
                     Object::Builtin(b) => {
+                        if let Some(doc) = crate::descr_registry::doc_of(&bm.function) {
+                            return Ok(doc);
+                        }
                         if let Some(doc) = builtin_doc(b.name) {
                             return Ok(Object::from_static(doc));
                         }

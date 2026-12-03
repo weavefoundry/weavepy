@@ -755,9 +755,9 @@ class Decimal(object):
                 digits = []
                 for digit in value[1]:
                     if isinstance(digit, int) and 0 <= digit <= 9:
-                        # skip leading zeros
+                        # skip leading zeros (a bool digit is its int)
                         if digits or digit != 0:
-                            digits.append(digit)
+                            digits.append(int(digit))
                     else:
                         raise ValueError("The second value in the tuple must "
                                          "be composed of integers in the range "

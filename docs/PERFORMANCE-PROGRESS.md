@@ -4500,6 +4500,36 @@ branch and pull request.
     1.78 to 1.34. A context's copy still costs three times CPython's
     (three objects, two mappings and an owner reference each way), and
     a keyword constructor call still leaves compiled code.
+  - The `Decimal` methods past the arithmetic operators still ran as
+    Python: `next_plus` copied the context and added through three
+    Python layers, `exp`, `ln` and `log10` ran their integer series in
+    Python big-int arithmetic, and the digit-string methods built their
+    results a character at a time. `remainder_near`, `scaleb`, `shift`,
+    `rotate`, the four logical operations, `next_plus`, `next_minus`,
+    `next_toward`, `logb`, `number_class`, `compare_total`,
+    `compare_total_mag`, `max_mag`, `min_mag`, `radix`, `exp`, `ln` and
+    `log10` now have native halves on `Decimal` and on `Context`, and
+    the constructor takes a `(sign, digits, exponent)` tuple natively.
+    The transcendental three are the Python module's own algorithms
+    (`_dexp`, `_dlog`, `_dlog10` and the series under them) carried over
+    step for step, so a result agrees digit for digit; 180,000 generated
+    cases match CPython's C module and the Python methods, flags
+    included. A native method that replaces a Python one now keeps its
+    docstring and its `__module__`, so `help` describes it and `doctest`
+    finds its examples again (`test_decimal` runs 788 tests, up from
+    767). `-x`, `+x`, `abs(x)`, `round(x, n)` and `divmod(x, y)` on a
+    natively served value reach its method through a per-class cache in
+    place of a class lookup a call. Against CPython: `next_plus` and
+    `next_minus` 89.1 to 0.67 times, `next_toward` 73.8 to 0.87,
+    `compare_total` with `max_mag` and `min_mag` 32.1 to 0.88, the
+    logical operations 25.6 to 1.30, `remainder_near` 23.8 to 1.10,
+    `scaleb` 22.8 to 0.15, `logb` with `number_class` 19.3 to 0.28,
+    `shift` 17.6 to 1.43, `rotate` 16.8 to 0.95, `Decimal(tuple)` 14.3
+    to 0.36, `exp` 4.97 to 0.71, `ln` 3.21 to 0.59, `log10` 2.75 to
+    0.50, `divmod(x, y)` 1.79 to 1.01, the unary operators 2.12 to 1.39
+    and `round(x, 2)` 1.59 to 1.12. A fractional power (`x ** y`) and
+    the three-argument `pow` still run their Python code (1.9 and 5.6
+    times).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
