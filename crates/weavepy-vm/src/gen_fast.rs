@@ -632,6 +632,11 @@ fn scalar_truth(v: &Object) -> Option<bool> {
 #[inline]
 pub(crate) fn send_iter_step(it: &Rc<crate::sync::RefCell<PyIterator>>) -> Option<Option<Object>> {
     let mut it = it.try_borrow_mut().ok()?;
+    // A plain dict's entries, the dict unchanged: the checked step's item,
+    // or its end (see `PyIterator::dict_step_quiet`).
+    if matches!(&*it, PyIterator::DictKeys { .. }) {
+        return it.dict_step_quiet(true);
+    }
     match &mut *it {
         PyIterator::Range { .. } | PyIterator::Tuple { .. } => Some(it.next_value()),
         PyIterator::List { items, index, .. } => {
@@ -655,6 +660,18 @@ pub(crate) fn send_iter_drain(
     let Ok(mut it) = it.try_borrow_mut() else {
         return false;
     };
+    // (A plain dict's entries, as `send_iter_step` takes them one by one.)
+    if matches!(&*it, PyIterator::DictKeys { .. }) {
+        let mut n = 0;
+        while n < MAX {
+            match it.dict_step_quiet(false) {
+                Some(Some(k)) => out.push(k),
+                _ => break,
+            }
+            n += 1;
+        }
+        return n > 0;
+    }
     match &mut *it {
         PyIterator::Tuple { items, index } => {
             let rest = items.get(*index..).unwrap_or(&[]);
@@ -2028,6 +2045,12 @@ impl Interpreter {
             return None;
         }
         let mut it = it.try_borrow_mut().ok()?;
+        // A plain dict's entries, the dict unchanged and one left
+        // (`KeysView.__iter__` over a mapping whose `__iter__` is its
+        // dict's): the checked step's item.
+        if matches!(&*it, PyIterator::DictKeys { .. }) {
+            return it.dict_step_quiet(false).flatten();
+        }
         match &mut *it {
             PyIterator::Range { .. } | PyIterator::Tuple { .. } => it.next_value(),
             // (A list's end detaches it and may free a subclass owner.)

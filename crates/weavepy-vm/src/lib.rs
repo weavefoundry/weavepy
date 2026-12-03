@@ -1099,6 +1099,14 @@ pub struct Interpreter {
     /// found to be a legacy sequence: no `__iter__` anywhere, a plain
     /// Python `__getitem__` (see `Self::legacy_seq_iter`).
     legacy_seq: std::cell::Cell<(usize, u64)>,
+    /// `collections.abc.Mapping.keys` as last verified (see
+    /// `Self::abc_keys_fn`): the function, with `Mapping`'s and
+    /// `KeysView`'s classes and their attribute versions then.
+    abc_keys: RefCell<Option<AbcKeys>>,
+    /// The class (its address and attribute version) last found to take
+    /// its `keys` from `collections.abc.Mapping` (see
+    /// `Self::thin_mapping_dict`).
+    abc_keys_class: std::cell::Cell<(usize, u64)>,
     /// The last builtin [`Interpreter::leaf_call_kind`] found a leaf kind
     /// for, the registry generation it looked under, and the kind. The weak
     /// handle keeps the address from being reused while it is remembered.
@@ -1373,6 +1381,8 @@ impl Default for Interpreter {
             leaf_stop: std::cell::Cell::new((0, 0, false)),
             leaf_stop_index: std::cell::Cell::new(false),
             legacy_seq: std::cell::Cell::new((0, 0)),
+            abc_keys: RefCell::new(None),
+            abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -1539,6 +1549,8 @@ impl Interpreter {
             leaf_stop: std::cell::Cell::new((0, 0, false)),
             leaf_stop_index: std::cell::Cell::new(false),
             legacy_seq: std::cell::Cell::new((0, 0)),
+            abc_keys: RefCell::new(None),
+            abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -30733,8 +30745,17 @@ impl Interpreter {
         let cache = code.caches.get(attr_pc as u32);
         if let (IC::LoadAttrInstance { key_idx, ver }, Object::Instance(inst)) = (cache, local) {
             let cls = inst.cls_raw();
-            if cls.native_kind.get() != 0 || cls.attr_version.get() != ver {
+            if cls.native_kind.get() != 0 {
                 return None;
+            }
+            let now = cls.attr_version.get();
+            if now != ver {
+                // Another class's instance: the site's polymorphic entry
+                // for it (an instance field's place, recorded by the full
+                // resolution at this class version), read as the site's
+                // own class's is below.
+                return code_attr_poly(code, attr_pc as u32)
+                    .and_then(|poly| poly.hit(code, inst, now, name_idx));
             }
             let names: &[Object] = ext.map_or(&[], |t| &t.name_objs);
             // SAFETY: a read between two instructions (see `peek`).
@@ -30755,7 +30776,22 @@ impl Interpreter {
             };
         }
         match local {
-            Object::Instance(i) if i.cls_raw().native_kind.get() == 0 => {}
+            Object::Instance(i) if i.cls_raw().native_kind.get() == 0 => {
+                // A polymorphic site (its cache cooling down after a
+                // deopt): the entry for this class first, as above. (A
+                // property's or a method's site cools down too, with no
+                // entries: its table answers on one compare.)
+                if !matches!(cache, IC::LoadAttrSlot { .. }) {
+                    let poly = ext.and_then(|ext| {
+                        warm_site(ext, code, &ext.attr_poly, attr_pc, AttrPoly::empty)
+                    });
+                    if let Some(v) = poly.and_then(|poly| {
+                        poly.hit(code, i, i.cls_raw().attr_version.get(), name_idx)
+                    }) {
+                        return Some(v);
+                    }
+                }
+            }
             Object::Module(_) => {}
             _ => return None,
         }
@@ -36840,8 +36876,12 @@ impl Interpreter {
             return None;
         }
         let at = Object::Int(index);
-        if let Some(r) = Self::delegate_item(&code, seq, sinst, &at) {
-            return Some(r);
+        match Self::delegate_item(&code, seq, sinst, &at) {
+            Some(Delegated::Item(v)) => return Some(Some(v)),
+            Some(Delegated::IndexMiss(_)) => return Some(None),
+            // (A `KeyError` is the call's to raise.)
+            Some(Delegated::KeyMiss) => return None,
+            None => {}
         }
         let args = [std::ptr::from_ref(seq), std::ptr::from_ref(&at)];
         if !ends {
@@ -36860,11 +36900,11 @@ impl Interpreter {
         r.map(|v| (!matches!(v, Object::Unbound)).then_some(v))
     }
 
-    /// `cont[key]` by [`Self::delegate_item`] for compiled code's
-    /// `BINARY_SUBSCR` of an instance whose class's `__getitem__` is `f`,
+    /// `cont[key]` by [`Self::delegate_item`] for a caller with the class's
+    /// `__getitem__` in hand (compiled code's `BINARY_SUBSCR`, `dict(m)`'s
+    /// reads): of an instance whose class's `__getitem__` is `f`,
     /// a warm pure leaf: the item, or `None` (nothing done) for anything
     /// the call itself must answer.
-    #[cfg(feature = "jit")]
     pub(crate) fn delegate_subscr(
         f: &crate::object::PyFunction,
         cont: &Object,
@@ -36883,7 +36923,133 @@ impl Interpreter {
         {
             return None;
         }
-        Self::delegate_item(&code, cont, inst, key).flatten()
+        match Self::delegate_item(&code, cont, inst, key) {
+            Some(Delegated::Item(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// [`Self::delegate_subscr`] with the read's miss told apart from a
+    /// read the call must make: compiled code raises a miss its own
+    /// handler takes unseen (see [`Self::caught_unseen`]).
+    #[cfg(feature = "jit")]
+    pub(crate) fn delegate_probe(
+        f: &crate::object::PyFunction,
+        cont: &Object,
+        key: &Object,
+    ) -> Option<Delegated> {
+        let Object::Instance(inst) = cont else {
+            return None;
+        };
+        let code = f.code();
+        if code.instructions.len() != 6
+            || code.arg_count != 2
+            || inst.native.get().is_some()
+            || !pure_leaf_warm(&code)
+            || !code_is_pure_leaf(&code)
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        Self::delegate_item(&code, cont, inst, key)
+    }
+
+    /// Whether an exception of the builtin class `class`, raised at `pc`
+    /// of `frame`'s code, is caught at once by a handler that never looks
+    /// at it: `except <Name>:` with no `as`, whose name is a builtin class
+    /// `class` derives from (as the frame reads the name), and whose
+    /// instructions up to its `POP_EXCEPT` only drop the exception and
+    /// load locals or constants (`Mapping.get`'s `except KeyError: return
+    /// default`). Nothing can then see the exception or its traceback, so
+    /// a raise with no frame behind it is the same raise.
+    #[cfg(feature = "jit")]
+    pub(crate) fn caught_unseen(&self, frame: &Frame, pc: usize, class: &Rc<TypeObject>) -> bool {
+        let code = &frame.code;
+        let Some(entry) = find_handler(&code.exception_table, pc as u32) else {
+            return false;
+        };
+        let h = entry.handler as usize;
+        let ins = &code.instructions;
+        let Some(head) = ins.get(h..h + 6) else {
+            return false;
+        };
+        if entry.push_lasti
+            || head[0].op != OpCode::PushExcInfo
+            || head[1].op != OpCode::LoadGlobal
+            || head[2].op != OpCode::CheckExcMatch
+            || head[3].op != OpCode::PopJumpIfFalse
+            || head[4].op != OpCode::NotTaken
+            || head[5].op != OpCode::PopTop
+        {
+            return false;
+        }
+        // (Up to the `POP_EXCEPT`: nothing that could run code.)
+        let quiet = ins[h + 6..]
+            .iter()
+            .take(6)
+            .position(|i| i.op == OpCode::PopExcept)
+            .is_some_and(|n| {
+                ins[h + 6..h + 6 + n].iter().all(|i| {
+                    matches!(
+                        i.op,
+                        OpCode::LoadFast
+                            | OpCode::LoadFastBorrow
+                            | OpCode::LoadConst
+                            | OpCode::LoadSmallInt
+                            | OpCode::Swap
+                            | OpCode::Nop
+                    )
+                })
+            });
+        if !quiet {
+            return false;
+        }
+        let Some(name) = code.names.get(head[1].arg as usize) else {
+            return false;
+        };
+        let key = crate::object::StrKey(name.as_str());
+        if self.globals_missing_owner(&frame.globals).is_some() {
+            return false;
+        }
+        let Ok(globals) = frame.globals.try_borrow() else {
+            return false;
+        };
+        if globals.get(&key).is_some() {
+            return false;
+        }
+        let Ok(builtins) = frame.builtins.try_borrow() else {
+            return false;
+        };
+        matches!(builtins.get(&key), Some(Object::Type(t))
+            if t.flags.is_builtin && (Rc::ptr_eq(t, class) || class.is_subclass_of(t)))
+    }
+
+    /// The field a `__getitem__` that only delegates reads (`code`, as
+    /// [`Self::delegate_item`] matches it), as its own attribute site
+    /// reads it off `seq`: `None` for any other body.
+    fn delegate_field(code: &CodeObject, seq: &Object, inst: &Rc<PyInstance>) -> Option<Object> {
+        let [resume, this, attr, at, sub, ret] = code.instructions.as_slice() else {
+            return None;
+        };
+        let local = |i: &weavepy_compiler::Instruction, n: u32| {
+            matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && i.arg == n
+        };
+        if resume.op != OpCode::Resume
+            || !local(this, 0)
+            || attr.op != OpCode::LoadAttr
+            || !local(at, 1)
+            || sub.op != OpCode::BinarySubscr
+            || ret.op != OpCode::ReturnValue
+        {
+            return None;
+        }
+        let ext = code_vm_ext(code)?;
+        // SAFETY: `seq` roots the receiver, and the value is cloned out
+        // before anything runs.
+        match unsafe { Self::leaf_cached_instance_field(ext, code, inst, 2, attr.arg) } {
+            Some(v) => Some(v.clone()),
+            None => Self::leaf_attr_resolve_site(code, inst, seq, 2, attr.arg),
+        }
     }
 
     /// `seq[key]` where `code`, the pure-leaf `__getitem__(self, key)` of
@@ -36899,7 +37065,7 @@ impl Interpreter {
         seq: &Object,
         inst: &Rc<PyInstance>,
         key: &Object,
-    ) -> Option<Option<Object>> {
+    ) -> Option<Delegated> {
         let [resume, this, attr, at, sub, ret] = code.instructions.as_slice() else {
             return None;
         };
@@ -36932,27 +37098,34 @@ impl Interpreter {
             let i = if i < 0 { i + n } else { i };
             (0..n).contains(&i).then_some(i as usize)
         };
-        let item = match (field, key) {
+        let found = match (field, key) {
             (Object::List(l), Object::Int(i)) => {
                 // SAFETY: a view that ends here.
                 let xs = unsafe { l.peek() }?;
-                at(*i, xs.len()).map(|i| clone_hot(&xs[i]))
+                match at(*i, xs.len()) {
+                    Some(i) => Delegated::Item(clone_hot(&xs[i])),
+                    None => Delegated::IndexMiss("list index out of range"),
+                }
             }
-            (Object::Tuple(t), Object::Int(i)) => at(*i, t.len()).map(|i| clone_hot(&t[i])),
+            (Object::Tuple(t), Object::Int(i)) => match at(*i, t.len()) {
+                Some(i) => Delegated::Item(clone_hot(&t[i])),
+                None => Delegated::IndexMiss("tuple index out of range"),
+            },
             (Object::Dict(d), Object::Str(_) | Object::Int(_)) => {
                 let probe = crate::object::LeafProbe::new(key)?;
                 // SAFETY: a view that ends here (the probe runs no code).
-                let v = unsafe { d.peek() }?.get(&probe)?;
-                Some(clone_hot(v))
+                match unsafe { d.peek() }?.get(&probe) {
+                    Some(v) => Delegated::Item(clone_hot(v)),
+                    None => Delegated::KeyMiss,
+                }
             }
             _ => return None,
         };
-        // (An answer here is the leaf's own: it ends a run of the misses
-        // that would withdraw the verdict, see `note_leaf_miss`.)
-        if item.is_some() {
-            code.jit_hint.note_leaf_hit();
-        }
-        Some(item)
+        // (An answer here, the read's own miss included, is the leaf's:
+        // it ends a run of the misses that would withdraw the verdict,
+        // see `note_leaf_miss`.)
+        code.jit_hint.note_leaf_hit();
+        Some(found)
     }
 
     /// One step of a legacy sequence's iterator `inst` (see
@@ -37350,7 +37523,9 @@ impl Interpreter {
                 && cls.native_kind.get() == 0
                 && !crate::object::exotic_str_keys_possible()
             {
-                if let Some((InstGetattrClass::Nothing, place)) = instance_getattr_entry(cls, n) {
+                if let Some((InstGetattrClass::Nothing | InstGetattrClass::Shadowed, place)) =
+                    instance_getattr_entry(cls, n)
+                {
                     if place != 0 && place != PLACE_NONE {
                         // SAFETY: a read that runs no code, cloned out.
                         if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
@@ -37678,7 +37853,7 @@ impl Interpreter {
         // A name the class supplies nothing for, at the place an earlier
         // read found it among the class's shared names: this instance's
         // value there, with no search for the name.
-        if let Some((InstGetattrClass::Nothing, place)) = entry {
+        if let Some((InstGetattrClass::Nothing | InstGetattrClass::Shadowed, place)) = entry {
             if place != 0 && place != PLACE_NONE {
                 // SAFETY: a read that runs no code, the value cloned out.
                 if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
@@ -37694,6 +37869,17 @@ impl Interpreter {
         let on_class = match memo {
             Some(InstGetattrClass::Nothing) => None,
             Some(InstGetattrClass::Slot) => Some(Object::Unbound),
+            // A plain class value: the instance's own first (its place
+            // remembered, as below), the class's only without one.
+            Some(InstGetattrClass::Shadowed) => {
+                if let Some(v) = inst.attr_get_str(name) {
+                    if let Some((_, 0)) = entry {
+                        note_instance_getattr_place(cls, name, inst);
+                    }
+                    return Some(v);
+                }
+                cls.lookup(name)
+            }
             None => {
                 let on_class = cls.lookup(name);
                 match &on_class {
@@ -37701,6 +37887,16 @@ impl Interpreter {
                     Some(Object::SlotDescriptor(s)) if s.name == name && s.default.is_none() => {
                         note_instance_getattr(cls, name, InstGetattrClass::Slot)
                     }
+                    Some(
+                        Object::Function(_)
+                        | Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Bool(_)
+                        | Object::None
+                        | Object::Str(_)
+                        | Object::Bytes(_)
+                        | Object::Tuple(_),
+                    ) => note_instance_getattr(cls, name, InstGetattrClass::Shadowed),
                     _ => {}
                 }
                 on_class
@@ -43098,6 +43294,11 @@ impl Interpreter {
                 let is_kw_merge = ins.arg & 1 != 0;
                 let depth = (ins.arg >> 1) as usize + 1;
                 let other = frame.pop()?;
+                // A mapping that only wraps one dict reads as that dict.
+                let other = match self.thin_mapping_dict(&other, true) {
+                    Some(d) => Object::Dict(d),
+                    None => other,
+                };
                 // For the call-site splat, CPython prefixes the duplicate
                 // keyword TypeError with `PyObject_FunctionStr(func)` —
                 // e.g. `__build_class__() got multiple values for keyword
@@ -43184,8 +43385,11 @@ impl Interpreter {
                                 ))
                             }
                         })?;
-                        let keys = self.call(&key_method, &[], &[], &globals)?;
-                        let keys = self.collect_iterable(&keys, &globals)?;
+                        // (The keys are listed through an iterator, as
+                        // CPython's `PyMapping_Keys` lists them: nothing asks
+                        // the view or the mapping its length.)
+                        let keys_of = self.call(&key_method, &[], &[], &globals)?;
+                        let keys = self.listed_keys(&keys_of, &globals)?;
                         // Resolve each value through the *full* subscript protocol
                         // (`subscr_via_protocol` honours a user-defined
                         // `__getitem__`, which the raw `binary_subscr` skips) so
@@ -43196,14 +43400,41 @@ impl Interpreter {
                         // hold its `borrow_mut` across the call.
                         let mut pairs = Vec::with_capacity(keys.len());
                         for k in keys {
-                            let value =
-                                self.subscr_via_protocol(&other, &k, &globals)
-                                    .map_err(|_| {
-                                        type_error(format!(
-                                            "cannot access key in {} for ** spread",
-                                            other.type_name()
-                                        ))
-                                    })?;
+                            let value = match self.mapping_value(&other, &k, &globals) {
+                                Ok(v) => v,
+                                // CPython's `DICT_MERGE` reads a `KeyError`
+                                // of one argument as a repeated keyword (its
+                                // merge raises one for a duplicate); any
+                                // other error, and every error under a dict
+                                // display's `**`, passes as it is.
+                                Err(RuntimeError::PyException(exc)) if is_kw_merge => {
+                                    let repeated = match &exc.instance {
+                                        Object::Instance(i)
+                                            if i.cls_raw()
+                                                .is_subclass_of(&builtin_types().key_error) =>
+                                        {
+                                            match i.exc_args_get() {
+                                                Some(Object::Tuple(args)) if args.len() == 1 => {
+                                                    Some(args[0].clone())
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    match repeated {
+                                        Some(key) => {
+                                            let shown = self.str_object(&key)?;
+                                            return Err(type_error(format!(
+                                                "{}got multiple values for keyword argument '{shown}'",
+                                                kw_error_prefix(),
+                                            )));
+                                        }
+                                        None => return Err(RuntimeError::PyException(exc)),
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            };
                             pairs.push((k, value));
                         }
                         let mut t = target.borrow_mut();
@@ -52094,6 +52325,11 @@ impl Interpreter {
                 )))));
             }
         }
+        // A mapping that only wraps one dict: a copy of that dict.
+        if let Some(d) = self.thin_mapping_dict(v, true) {
+            let copy = d.borrow().clone();
+            return Ok(Some(Object::Dict(Rc::new(RefCell::new(copy)))));
+        }
         // Prefer the instance's own `keys` (rare), then walk the MRO.
         // `inst.cls().lookup` already handles inheritance, which is
         // how `_MappingMixin` subclasses (defaultdict, Counter, …)
@@ -52119,12 +52355,13 @@ impl Interpreter {
             .unwrap_or_else(|_| self.maybe_bind(v, keys_fn));
         let keys = self.call(&bound, &[], &[], globals)?;
         let mut d = DictData::default();
-        let it = self.make_iter(&keys, globals)?;
-        while let Some(k) = self.iter_next(&it, globals)? {
+        for k in self.listed_keys(&keys, globals)? {
             // Use `__getitem__` if it's defined (the typical case for
             // user mappings); fall back to native subscript for the
             // few built-in iterables that might land here.
-            let val = if let Some(getitem) = instance_method(v, "__getitem__") {
+            let val = if let Some(val) = self.mapping_value_fn(v, &k) {
+                val?
+            } else if let Some(getitem) = instance_method(v, "__getitem__") {
                 self.call(&getitem, std::slice::from_ref(&k), &[], globals)?
             } else {
                 self.binary_subscr(v, &k)?
@@ -52133,6 +52370,243 @@ impl Interpreter {
             crate::object::key_cmp_scope(|| d.insert(DictKey(k), val))?;
         }
         Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))))
+    }
+
+    /// `collections.abc.Mapping.keys`, while it is the stdlib's own
+    /// (`return KeysView(self)`, over a `KeysView` whose `__iter__` is the
+    /// stdlib's `yield from self._mapping`): what iterating `m.keys()`
+    /// gives is then what iterating `m` gives. Verified by the two
+    /// functions' code (their names and file) when first asked and after
+    /// either class changes; `None` when `_collections_abc` isn't the
+    /// stdlib's or isn't imported.
+    fn abc_keys_fn(
+        &mut self,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Rc<crate::object::PyFunction>> {
+        if let Some(c) = &*self.abc_keys.borrow() {
+            if (c.mapping.attr_version.get(), c.view.attr_version.get()) == c.versions
+                && c.others.iter().all(|(t, ver)| t.attr_version.get() == *ver)
+            {
+                return Some(c.keys.clone());
+            }
+        }
+        *self.abc_keys.borrow_mut() = None;
+        let module = self
+            .do_import("_collections_abc", &Object::None, 0, globals)
+            .ok()?;
+        let Object::Module(m) = &module else {
+            return None;
+        };
+        let class = |name: &'static str| match m.dict.borrow().get(&crate::object::StrKey(name)) {
+            Some(Object::Type(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let (mapping, view) = (class("Mapping")?, class("KeysView")?);
+        let own = |t: &Rc<TypeObject>, name: &'static str, qualname: &str| {
+            let Some(Object::Function(f)) =
+                t.dict.borrow().get(&crate::object::StrKey(name)).cloned()
+            else {
+                return None;
+            };
+            let code = f.code();
+            (&*code.qualname == qualname && code.filename.ends_with("_collections_abc.py"))
+                .then_some(f)
+        };
+        let keys = own(&mapping, "keys", "Mapping.keys")?;
+        own(&view, "__iter__", "KeysView.__iter__")?;
+        let (values, items) = (class("ValuesView")?, class("ItemsView")?);
+        own(&values, "__iter__", "ValuesView.__iter__")?;
+        own(&items, "__iter__", "ItemsView.__iter__")?;
+        let versions = (mapping.attr_version.get(), view.attr_version.get());
+        let others = [values, items].map(|t| {
+            let ver = t.attr_version.get();
+            (t, ver)
+        });
+        if versions.0 == 0 || versions.1 == 0 || others.iter().any(|(_, ver)| *ver == 0) {
+            return None;
+        }
+        *self.abc_keys.borrow_mut() = Some(AbcKeys {
+            keys: keys.clone(),
+            mapping,
+            view,
+            versions,
+            others,
+        });
+        Some(keys)
+    }
+
+    /// The dict a plain mapping instance only wraps: its class's `__iter__`
+    /// is a pure leaf answering a fresh key iterator of an exact dict
+    /// (`return iter(self._d)`), and its `__getitem__` only delegates to
+    /// that same dict (`return self._d[key]`, see
+    /// [`Self::delegate_item`]; or it is `collections.UserDict`'s own,
+    /// over `self.data`). Walking such a mapping by the mapping
+    /// protocol reads exactly that dict's entries, in its order, and runs
+    /// nothing that could raise or be seen. With `via_keys` (a walk that
+    /// starts at `m.keys()`: `dict(m)`, `**m`), its class must also take
+    /// `keys` from `collections.abc.Mapping` unchanged (a view whose
+    /// iterator only delegates to `iter(m)`, see [`Self::abc_keys_fn`]),
+    /// the instance having none of its own. `None`, nothing observable
+    /// done, for any other object, or under an observer.
+    fn thin_mapping_dict(&mut self, v: &Object, via_keys: bool) -> Option<Rc<RefCell<DictData>>> {
+        use crate::types::{vm_key, AttrKey};
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        if inst.native.get().is_some()
+            || cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+            || ver == 0
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        if via_keys {
+            let globals = self.builtins.clone();
+            let abc = self.abc_keys_fn(&globals)?;
+            let at = (std::ptr::from_ref(cls) as usize, ver);
+            if self.abc_keys_class.get() != at {
+                if !matches!(cls.lookup("keys"), Some(Object::Function(f)) if Rc::ptr_eq(&f, &abc))
+                {
+                    return None;
+                }
+                self.abc_keys_class.set(at);
+            }
+            // (An instance's own `keys` shadows the class's.)
+            if inst.attr_get_str("keys").is_some() {
+                return None;
+            }
+        }
+        let getitem =
+            Self::instance_dunder_function(inst, AttrKey::vm(vm_key::GETITEM_FN), "__getitem__")?;
+        // (Only the body's shape is asked: it isn't run, so it needn't
+        // have warmed, as a mapping only ever listed never warms it.)
+        let code = getitem.code();
+        if code.arg_count != 2 {
+            return None;
+        }
+        let field = match Self::delegate_field(&code, v, inst) {
+            Some(field) => field,
+            // `collections.UserDict.__getitem__`: `self.data[key]` for a
+            // key `self.data` holds (the only keys a walk of `iter(self)`
+            // asks for, `self.data` being the dict it walks), `data` read
+            // as a plain instance attribute.
+            None if &*code.qualname == "UserDict.__getitem__"
+                && code.filename.ends_with("collections/__init__.py")
+                && cls.lookup("data").is_none() =>
+            {
+                inst.attr_get_str("data")?
+            }
+            None => return None,
+        };
+        let Object::Dict(d) = field else {
+            return None;
+        };
+        let iter = Self::iter_dunder(v)?;
+        let Object::Iter(it) = self.call_pure_leaf_with(&iter, Some(v), &[])? else {
+            return None;
+        };
+        let same = matches!(&*it.try_borrow().ok()?,
+            crate::object::PyIterator::DictKeys {
+                kind: crate::object::DictViewKind::Keys,
+                index: 0,
+                dict: Some(walked),
+                reverse: false,
+                odict: None,
+                ..
+            } if Rc::ptr_eq(walked, &d));
+        same.then_some(d)
+    }
+
+    /// The items a consumer that takes all of them (`list`, `sorted`,
+    /// `set`, a `join`) gets from `v`, a `collections.abc` `KeysView`,
+    /// `ValuesView` or `ItemsView` of the stdlib's own class over a
+    /// mapping that only wraps one dict (see
+    /// [`Self::thin_mapping_dict`]): what the view's `__iter__` generator
+    /// yields is that dict's keys, values or pairs, in its order, with
+    /// nothing to run. `None`, nothing done, for anything else.
+    fn collect_mapping_view(&mut self, v: &Object) -> Option<Vec<Object>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        if inst.native.get().is_some() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let globals = self.builtins.clone();
+        self.abc_keys_fn(&globals)?;
+        let cls = inst.cls_raw();
+        let kind = match &*self.abc_keys.borrow() {
+            Some(c) if std::ptr::eq(cls, Rc::as_ptr(&c.view)) => 0,
+            Some(c) if std::ptr::eq(cls, Rc::as_ptr(&c.others[0].0)) => 1,
+            Some(c) if std::ptr::eq(cls, Rc::as_ptr(&c.others[1].0)) => 2,
+            _ => return None,
+        };
+        let mapping = inst
+            .slot_get("_mapping")
+            .filter(|m| !matches!(m, Object::Unbound))?;
+        let d = self.thin_mapping_dict(&mapping, false)?;
+        let d = d.try_borrow().ok()?;
+        Some(match kind {
+            0 => d.keys().map(|k| k.0.clone()).collect(),
+            1 => d.values().cloned().collect(),
+            _ => d
+                .iter()
+                .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
+                .collect(),
+        })
+    }
+
+    /// `v[k]` for a walk of the mapping protocol (`dict(m)`, `{**m}`) by
+    /// an instance's Python `__getitem__`, with no bound method made (a
+    /// body that only delegates, with no call). `None` for an object
+    /// without one.
+    fn mapping_value_fn(&mut self, v: &Object, k: &Object) -> Option<Result<Object, RuntimeError>> {
+        use crate::types::{vm_key, AttrKey};
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        // (An observer follows the call the general walk makes.)
+        if inst.native.get().is_some() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let f =
+            Self::instance_dunder_function(inst, AttrKey::vm(vm_key::GETITEM_FN), "__getitem__")?;
+        if let Some(val) = Self::delegate_subscr(&f, v, k) {
+            return Some(Ok(val));
+        }
+        Some(self.call_dunder_function(f, &[v.clone(), k.clone()]))
+    }
+
+    /// [`Self::mapping_value_fn`], anything else as
+    /// [`Self::subscr_via_protocol`] reads it.
+    fn mapping_value(
+        &mut self,
+        v: &Object,
+        k: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Object, RuntimeError> {
+        match self.mapping_value_fn(v, k) {
+            Some(r) => r,
+            None => self.subscr_via_protocol(v, k, globals),
+        }
+    }
+
+    /// Every item of `keys`'s iterator, listed before any value is read:
+    /// CPython's `PyMapping_Keys` lists a mapping's keys first, and
+    /// nothing asks the mapping (or the view) its length.
+    fn listed_keys(
+        &mut self,
+        keys: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        let it = self.make_iter(keys, globals)?;
+        let mut out = Vec::new();
+        while let Some(k) = self.iter_next(&it, globals)? {
+            out.push(k);
+        }
+        Ok(out)
     }
 
     pub(crate) fn collect_iterable(
@@ -52337,6 +52811,11 @@ impl Interpreter {
                     }
                 }
                 self.probe_length_hint(v, globals)?;
+                // A `collections.abc` mapping view: what its generator
+                // would yield, with none made.
+                if let Some(items) = self.collect_mapping_view(v) {
+                    return Ok(items);
+                }
                 let it = self.make_iter(v, globals)?;
                 let mut out = Vec::new();
                 if let Object::Generator(g) = &it {
@@ -54568,6 +55047,10 @@ impl Interpreter {
                 }
             }
         }
+        // A mapping that only wraps one dict: merged as that dict.
+        if let Some(d) = self.thin_mapping_dict(other, true) {
+            return self.dict_merge_from(dst, &Object::Dict(d), globals);
+        }
         // Mapping protocol: `if hasattr(other, "keys")`.
         let keys_fn = if matches!(other, Object::List(_) | Object::Tuple(_)) {
             None
@@ -54576,9 +55059,8 @@ impl Interpreter {
         };
         if let Some(keys_fn) = keys_fn {
             let keys = self.call(&keys_fn, &[], &[], globals)?;
-            let it = self.make_iter(&keys, globals)?;
-            while let Some(k) = self.iter_next(&it, globals)? {
-                let v = self.subscr_via_protocol(other, &k, globals)?;
+            for k in self.listed_keys(&keys, globals)? {
+                let v = self.mapping_value(other, &k, globals)?;
                 self.store_subscr(dst, &k, v, globals)?;
             }
             return Ok(());
@@ -56283,6 +56765,13 @@ impl Interpreter {
                             return self.make_iter(native, globals);
                         }
                     }
+                }
+                // An `__iter__` that is a plain generator function of `self`
+                // alone (`def __iter__(self): yield self.x; yield self.y`):
+                // its generator, made as a compiled `for` loop's `GET_ITER`
+                // makes it, with no frame for the call.
+                if let Some(gen) = self.instance_gen_call(v, "__iter__") {
+                    return Ok(gen);
                 }
                 // A Python `__iter__` (found once per class version): called
                 // with the instance, without a bound method (a warm leaf,
@@ -87108,6 +87597,11 @@ enum InstGetattrClass {
     Nothing,
     /// A `__slots__` member without a default.
     Slot,
+    /// A plain value or a function (nothing with a `__set__`): an
+    /// instance's own value shadows it (a dataclass field's default, a
+    /// class-level default an `__init__` overwrites), and an instance
+    /// without one reads the class's.
+    Shadowed,
 }
 
 /// Entries of [`INST_GETATTR_MEMO`].
@@ -87213,6 +87707,7 @@ fn instance_getattr_entry(cls: &TypeObject, name: &str) -> Option<(InstGetattrCl
     match e.kind {
         1 => Some((InstGetattrClass::Nothing, e.place)),
         2 => Some((InstGetattrClass::Slot, 0)),
+        3 => Some((InstGetattrClass::Shadowed, e.place)),
         _ => None,
     }
 }
@@ -87238,7 +87733,7 @@ fn note_instance_getattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) 
     let _ = INST_GETATTR_MEMO.try_with(|m| {
         let slot = &m[inst_getattr_slot(ver, &words)];
         let mut e = slot.get();
-        if e.ver == ver && e.len == len && e.words == words && e.kind == 1 {
+        if e.ver == ver && e.len == len && e.words == words && matches!(e.kind, 1 | 3) {
             e.place = place;
             slot.set(e);
         }
@@ -87257,6 +87752,7 @@ fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
     let kind = match kind {
         InstGetattrClass::Nothing => 1,
         InstGetattrClass::Slot => 2,
+        InstGetattrClass::Shadowed => 3,
     };
     let _ = INST_GETATTR_MEMO.try_with(|m| {
         m[inst_getattr_slot(ver, &words)].set(InstGetattrEntry {
@@ -87267,6 +87763,32 @@ fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
             place: 0,
         });
     });
+}
+
+/// What a `__getitem__` that only delegates comes to (see
+/// `Interpreter::delegate_item`).
+pub(crate) enum Delegated {
+    /// The field's item.
+    Item(Object),
+    /// A list's or tuple's index out of range: the `IndexError` the read
+    /// raises, worded as the field's kind words it.
+    IndexMiss(&'static str),
+    /// A plain dict without the (natively hashed) key: the read's
+    /// `KeyError`.
+    KeyMiss,
+}
+
+/// `collections.abc.Mapping.keys` and the two classes whose attribute
+/// versions say it still does what it did (see
+/// `Interpreter::abc_keys_fn`).
+struct AbcKeys {
+    keys: Rc<crate::object::PyFunction>,
+    mapping: Rc<TypeObject>,
+    view: Rc<TypeObject>,
+    versions: (u64, u64),
+    /// `ValuesView` and `ItemsView`, whose `__iter__` are the stdlib's
+    /// own generators too, with their attribute versions.
+    others: [(Rc<TypeObject>, u64); 2],
 }
 
 /// `_seqtools._SeqIter` (and, second, `_ReversedIter`) as
@@ -93571,6 +94093,12 @@ impl AttrPoly {
     fn index(&self, ver: u64) -> Option<u32> {
         // SAFETY: see the type docs.
         let entries = unsafe { &*self.0.get() };
+        // (Entries fill from the front and are never cleared: a site that
+        // isn't polymorphic, a property's or a method's, answers on one
+        // compare.)
+        if entries[0].0 == 0 {
+            return None;
+        }
         entries.iter().find(|e| e.0 == ver && ver != 0).map(|e| e.1)
     }
 

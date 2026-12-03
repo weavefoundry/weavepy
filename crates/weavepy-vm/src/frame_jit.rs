@@ -14512,6 +14512,19 @@ unsafe extern "C" fn h_subscr_dunder(
     unsafe {
         let st = &mut *st;
         if st.sw.is_null() {
+            // (No call can be made from here, a generator's fast step:
+            // only the read that needs none.)
+            let at = st.stack.add(slot as usize);
+            if droppable(&*at) && droppable(&*at.add(1)) {
+                if let Some(f) = Interpreter::getitem_dunder(&*code, pc as usize, &*at) {
+                    if let Some(v) = Interpreter::delegate_subscr(&f, &*at, &*at.add(1)) {
+                        crate::drop_hot_at(at.add(1));
+                        crate::drop_hot_at(at);
+                        at.write(v);
+                        return 0;
+                    }
+                }
+            }
             return CALL_DECLINED;
         }
         let (pc, slot) = (pc as usize, slot as usize);
@@ -14555,14 +14568,42 @@ unsafe extern "C" fn h_subscr_dunder(
                 crate::getitem_note(ext, pc, &f, &*st.stack.add(slot));
             }
         }
-        // `return self.items[key]`: the field's own item, with no call.
+        // `return self.items[key]`: the field's own item, with no call;
+        // or its miss, raised here with no call where this code's own
+        // handler takes it unseen (`Mapping.get`'s `except KeyError:
+        // return default`).
         let at = st.stack.add(slot);
         if droppable(&*at) && droppable(&*at.add(1)) {
-            if let Some(v) = Interpreter::delegate_subscr(&f, &*at, &*at.add(1)) {
-                crate::drop_hot_at(at.add(1));
-                crate::drop_hot_at(at);
-                at.write(v);
-                return 0;
+            match Interpreter::delegate_probe(&f, &*at, &*at.add(1)) {
+                Some(crate::Delegated::Item(v)) => {
+                    crate::drop_hot_at(at.add(1));
+                    crate::drop_hot_at(at);
+                    at.write(v);
+                    return 0;
+                }
+                // (Raised as `subscr_raise_missing` raises a plain
+                // container's miss: no call ran, so the state is this
+                // activation's own.)
+                Some(miss) => {
+                    let bt = crate::builtin_types::builtin_types();
+                    let class = match miss {
+                        crate::Delegated::IndexMiss(_) => &bt.index_error,
+                        _ => &bt.key_error,
+                    };
+                    if (*st.interp).caught_unseen(&*st.frame, pc, class) {
+                        let err = match miss {
+                            crate::Delegated::IndexMiss(what) => crate::error::index_error(what),
+                            _ => crate::error::key_error_object((*at.add(1)).clone()),
+                        };
+                        crate::drop_hot_at(at.add(1));
+                        crate::drop_hot_at(at);
+                        st.len = slot;
+                        st.pc = pc + 1;
+                        st.err = Some(err);
+                        return RAISED;
+                    }
+                }
+                None => {}
             }
         }
         dunder_call(st, pc, slot, 2, f, site, None)
@@ -19886,6 +19927,20 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                         st.stack.add(len - 1).write(v);
                         st.len = len;
                         return SEND_YIELDED;
+                    }
+                    // A plain dict's entries (`yield from` a mapping whose
+                    // `__iter__` is its dict's), or its end.
+                    match cur.dict_step_quiet(true) {
+                        Some(Some(v)) => {
+                            st.stack.add(len - 1).write(v);
+                            st.len = len;
+                            return SEND_YIELDED;
+                        }
+                        Some(None) => {
+                            st.len = len;
+                            return 0;
+                        }
+                        None => {}
                     }
                 }
                 if crate::seqiter::cursor_at_end(&*st.stack.add(len - 2)) {

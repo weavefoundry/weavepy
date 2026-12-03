@@ -4624,6 +4624,48 @@ branch and pull request.
     `reversed(seq).__setstate__(n)` now clamps `n` to the sequence's
     span and does nothing once the iterator is exhausted, as CPython's
     does.
+  - Mappings written in Python that only wrap a dictionary are read as
+    the dictionary they wrap (2026-12-03). A `collections.abc.Mapping`
+    subclass whose `__getitem__` is `return self._d[key]` and whose
+    `__iter__` is `return iter(self._d)` (and `collections.UserDict`)
+    used to be copied, merged, spread and listed one Python call per
+    key, through the mixin's `keys()` and the views' generators. For
+    such a thin wrapper, `dict(m)`, `d.update(m)`, `{**m}`, `f(**m)`
+    and `list`, `sorted`, `set` and the other builtins over
+    `m.keys()`, `m.values()` and `m.items()` now read the wrapped
+    dictionary directly. The rule is narrow on purpose: both methods
+    must be those two bodies over the same exact `dict`, and `keys` and
+    the views' `__iter__` must be the standard library's own, so
+    nothing a program could observe is skipped; any other mapping keeps
+    the full protocol, with the mixin's generator frames in its
+    tracebacks. Along the way: `yield from d` steps a dictionary's
+    iterator with no call; `m[key]` from a generator's native step
+    takes the delegating read; a missing key caught by `except
+    KeyError:` with no name bound and nothing run (`Mapping.get`,
+    `Mapping.__contains__`) is raised without the `__getitem__` call
+    whose frame nobody can see; the interpreter reads a field at a
+    site that sees several classes from the site's per-class entries
+    before the general lookup; `attrgetter`, `getattr` and key
+    functions remember where instances keep a field whose class also
+    holds a default for it (a dataclass field with a default); and
+    `iter(obj)` makes a generator-function `__iter__`'s generator
+    without the general call. Against CPython: `dict(m)` 4.35 to 0.15
+    times, `{**m}` 3.04 to 0.16, `f(**m)` 2.61 to 0.38, `m == m2` 1.69
+    to 0.81, `list(m.keys())` 4.13 to 1.07, `list(m.values())` 1.79 to
+    0.60, `list(m.items())` 1.75 to 0.63, a `UserDict` mix 3.08 to
+    0.39, `m.get` hits and misses 2.06 to 1.47, `key in m` 2.24 to
+    1.65, `sorted(rows, key=attrgetter("x"))` over dataclass instances
+    1.82 to 1.06 and `map(attrgetter("x"), rows)` 2.43 to 1.58, a
+    one-item `yield from d` 6.19 to 4.88, and attribute reads at a
+    four-class site in the interpreter alone 3.23 to 2.02. Two fixes
+    came with it, each matching CPython: `dict(m)`, `update` and `**m`
+    list every key before reading any value and never ask the
+    mapping's length; and a `KeyError` from `m[key]` under `f(**m)`
+    reads as the duplicate-keyword `TypeError`, while every other
+    error, and every error under `{**m}`, passes unchanged. Still
+    slow: a generator's create, first resume and last resume (a
+    one-yield generator in a `for` loop is 2.2 times CPython's cost),
+    and a `for` loop over a view (1.8).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

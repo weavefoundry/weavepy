@@ -12669,6 +12669,43 @@ impl PyIterator {
         })
     }
 
+    /// The checked step of a plain dict's forward iterator (not an
+    /// `OrderedDict`'s) when it can't raise and frees nothing: the dict is
+    /// as the iterator last saw it, so the step is its next entry, or,
+    /// with `end_too`, its end while someone else holds the dict too (the
+    /// reference the end lets go is then not the last). `None`, nothing
+    /// done, for any other iterator or state: a `yield from`'s or a view
+    /// generator's native step, which may run no code.
+    pub fn dict_step_quiet(&mut self, end_too: bool) -> Option<Option<Object>> {
+        let PyIterator::DictKeys {
+            dict: Some(d),
+            len,
+            watch,
+            index,
+            reverse: false,
+            odict: None,
+            ..
+        } = &*self
+        else {
+            return None;
+        };
+        let left = {
+            let data = d.try_borrow().ok()?;
+            if data.len() != *len || watch.as_ref().is_some_and(DictWatch::changed) {
+                return None;
+            }
+            data.get_index(*index).is_some()
+        };
+        if !left && (!end_too || Rc::strong_count(d) < 2) {
+            return None;
+        }
+        match self.next_value_checked() {
+            Ok(Some(v)) => Some(Some(v)),
+            Ok(None) if !left => Some(None),
+            _ => None,
+        }
+    }
+
     /// Like [`next_value`], but enforces CPython's "container changed
     /// size during iteration" invariant before yielding. Used on the
     /// *user-visible* `__next__` boundaries (`FOR_ITER`, the `next()`

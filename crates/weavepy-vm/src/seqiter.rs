@@ -4635,7 +4635,7 @@ fn attr_field_place(v: &Object, name: &str) -> Option<(Rc<TypeObject>, u64, usiz
         || cls.native_kind.get() != 0
         || !matches!(
             crate::instance_getattr_memo(cls, name),
-            Some(crate::InstGetattrClass::Nothing)
+            Some(crate::InstGetattrClass::Nothing | crate::InstGetattrClass::Shadowed)
         )
     {
         return None;
