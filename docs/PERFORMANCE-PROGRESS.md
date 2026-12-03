@@ -4438,6 +4438,33 @@ branch and pull request.
     stores 2.72 to 2.52. Reads of other attributes after a class store
     still resolve again (`Cfg.a = i; c.read()` 6.39 to 5.59): the
     per-site caches hold values and stay keyed on the full version.
+  - A `match` statement left compiled code at its first pattern test:
+    `MATCH_SEQUENCE`, `MATCH_MAPPING`, `MATCH_KEYS`, `MATCH_CLASS`,
+    `GET_LEN` and an empty `UNPACK_SEQUENCE` had no lowering, so every
+    `match` in a hot function ran its whole body interpreted. Each now
+    has a helper that settles the common subjects in place (lists and
+    tuples, dicts with plain keys, instances whose class supplies
+    `__match_args__` as a tuple of names, the built-in classes that
+    match themselves) and leaves the rest to the general operation. A
+    `STORE_GLOBAL` likewise exited on every store; it now writes the
+    module dictionary through a helper and keeps the load caches it
+    doesn't touch. A class store that replaces a value with one of the
+    same plain kind (a counter, a flag, a string) now keeps the method
+    caches of every site that reads the class, which are keyed on a
+    version only a change of binding advances, and keeps the leaf
+    verdicts of its methods. A coroutine or generator function waited
+    for tier 2 as a function called in a loop does, although it's never
+    entered through a call; it now compiles after the short wait. A
+    `TimerHandle` shares its base's slot layout, so `call_later` and
+    `call_at` build one in place. Against CPython: a sequence `match`
+    3.12 to 0.76 times, a mapping `match` 1.55 to 0.60, dataclass class
+    patterns 1.96 to 0.83, `Shape(...)` patterns over a union of
+    classes 2.21 to 0.93, built-in class patterns 2.94 to 0.96, a
+    module-level counter (`global n; n += 1`) 2.17 to 0.77, a class
+    counter with a method call beside it 2.43 to 1.73, a class flag
+    flipped around a call 1.68 to 1.18, and `asyncio.wait_for` 3.05 to
+    2.34. Reads of another class value right after a class store still
+    resolve again (`Cfg.a = i; c.read()` 5.65 to 3.58).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -186,9 +186,9 @@ fn new_handle(hs: &HandleState, cb: Object, args: Object, loop_: Object, ctx: Ob
     obj
 }
 
-/// `install_handle(Handle, run_failed)`.
+/// `install_handle(Handle, run_failed[, TimerHandle])`.
 fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(cls), run_failed] = args else {
+    let [Object::Type(cls), run_failed, timer @ ..] = args else {
         return Err(type_error("install_handle(Handle, run_failed)"));
     };
     let run_py = cls
@@ -212,6 +212,30 @@ fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
             SharedSlice::word(&layout),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+    // A timer's instances likewise: the handle's members where a handle
+    // keeps them, then the timer's own (`_scheduled`, `_when`), so that
+    // `timer._cancelled` and `timer._scheduled` read through the slot
+    // caches too (the native bodies read a handle's members by position
+    // with the name to fall back on, whichever class laid them out).
+    if let [Object::Type(timer)] = timer {
+        let mut names: Vec<DictKey> = HANDLE_SLOTS
+            .iter()
+            .map(|n| crate::types::slot_key(n))
+            .collect();
+        for name in timer.slot_names.borrow().iter() {
+            if name != "__dict__" && name != "__weakref__" && !HANDLE_SLOTS.contains(&name.as_str())
+            {
+                names.push(crate::types::slot_key(name));
+            }
+        }
+        let timer_layout: SharedSlice<DictKey> = names.into();
+        if timer.slot_layout.set(Some(timer_layout.clone())).is_ok() {
+            timer.slot_layout_word.store(
+                SharedSlice::word(&timer_layout),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
     let st = Rc::new(HandleState {
         cls: cls.clone(),

@@ -841,10 +841,20 @@ impl Slot {
             // too short a call for tier 2 to take (`argparse`'s
             // `_get_values`, whose comprehensions it only ever left
             // cold): it would otherwise stay interpreted for good.
+            // A generator-family body has no call entry for tier 2 to
+            // take (a fresh activation is the bootstrap, the
+            // interpreter's): with none of its loops run (a coroutine
+            // whose only loop handles a rare case), nothing else will
+            // ever compile it.
             let looped = code.jit_hint.backedges_seen();
-            let waits = if looped { LEFT_TO_TIER2 } else { CALL_WAITS };
+            let no_call_entry = code.is_generator || code.is_coroutine || code.is_async_generator;
+            let waits = if looped || no_call_entry {
+                LEFT_TO_TIER2
+            } else {
+                CALL_WAITS
+            };
             let taken_for_calls = left == 0
-                && (looped || crate::tier2::missed_call_entry(code))
+                && (looped || no_call_entry || crate::tier2::missed_call_entry(code))
                 && self.call_waits.fetch_add(1, Ordering::Relaxed) + 1 >= waits;
             // (Nor is code tier 2 keeps failing to compile its to keep.)
             let left_to_tier2 =
@@ -1212,6 +1222,12 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             | OpCode::GetAnext
             | OpCode::GetAiter
             | OpCode::EndAsyncFor
+            | OpCode::StoreGlobal
+            | OpCode::MatchSequence
+            | OpCode::MatchMapping
+            | OpCode::GetLen
+            | OpCode::MatchKeys
+            | OpCode::MatchClass
             | OpCode::Send
             | OpCode::EndSend
             | OpCode::BuildSet
@@ -9241,7 +9257,7 @@ unsafe extern "C" fn h_load_method(
         // the instance holds no dictionary and no value at or past the
         // name's position (see `Lower::load_method`).
         if let (Object::Instance(inst), false) = (&*top, cache.is_null()) {
-            let ver = inst.cls_raw().attr_version.get();
+            let ver = inst.cls_raw().bind_version.get();
             if let Some(e) = (*cache).poly.iter().find(|e| e.ver == ver) {
                 let shadow_free = inst.dict.published().is_none()
                     && match inst.dict.split_peek() {
@@ -9292,8 +9308,14 @@ unsafe extern "C" fn h_load_method(
                     });
                     if let Some(f @ Object::Function(_)) = found {
                         if !cache.is_null() {
-                            let ver = cls.attr_version.get();
-                            fill_method_cache(&mut *cache, cls, ver, &f, ext, name);
+                            fill_method_cache(
+                                &mut *cache,
+                                cls,
+                                cls.bind_version.get(),
+                                &f,
+                                ext,
+                                name,
+                            );
                         }
                         let recv = top.read();
                         top.write(f);
@@ -9320,7 +9342,14 @@ unsafe extern "C" fn h_load_method(
                     Some(f) => {
                         let f = Object::Function(f);
                         if !cache.is_null() {
-                            fill_method_cache(&mut *cache, cls, ver, &f, ext, name);
+                            fill_method_cache(
+                                &mut *cache,
+                                cls,
+                                cls.bind_version.get(),
+                                &f,
+                                ext,
+                                name,
+                            );
                         }
                         f
                     }
@@ -9331,7 +9360,14 @@ unsafe extern "C" fn h_load_method(
                         Some(b) => {
                             let b = Object::Builtin(b);
                             if !cache.is_null() && builtin_counted() {
-                                fill_method_cache(&mut *cache, cls, ver, &b, ext, name);
+                                fill_method_cache(
+                                    &mut *cache,
+                                    cls,
+                                    cls.bind_version.get(),
+                                    &b,
+                                    ext,
+                                    name,
+                                );
                             }
                             b
                         }
@@ -9376,7 +9412,14 @@ unsafe extern "C" fn h_load_method(
                                     ms.set(ver, &f);
                                     let f = Object::Function(f);
                                     if !cache.is_null() {
-                                        fill_method_cache(&mut *cache, cls, ver, &f, ext, name);
+                                        fill_method_cache(
+                                            &mut *cache,
+                                            cls,
+                                            cls.bind_version.get(),
+                                            &f,
+                                            ext,
+                                            name,
+                                        );
                                     }
                                     f
                                 }
@@ -9470,7 +9513,7 @@ unsafe extern "C" fn h_load_special(
                 // stands.
                 let [head, word] = std::ptr::from_ref(m).cast::<[u64; 2]>().read();
                 let cache = &mut *cache;
-                cache.ver = inst.cls_raw().attr_version.get();
+                cache.ver = inst.cls_raw().bind_version.get();
                 cache.head = head;
                 cache.func = word;
             }
@@ -9579,7 +9622,7 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
         let hit = match &*top {
             Object::Instance(inst) => {
                 let c = &s.cache;
-                let ver = inst.cls_raw().attr_version.get();
+                let ver = inst.cls_raw().bind_version.get();
                 (c.ver == ver
                     && ver != 0
                     && match inst.dict.split_peek() {
@@ -10078,7 +10121,9 @@ fn builtin_counted() -> bool {
     })
 }
 
-/// Record in `cache` that instances of `cls` at version `ver` load the
+/// Record in `cache` that instances of `cls` at bind version `ver` (see
+/// `TypeObject::bind_version`: a cache holds a function and layout facts,
+/// never a plain class value) load the
 /// method `f` (a plain function, or a native method when
 /// [`builtin_counted`]) for the name `co_names[name]` (the caller proved
 /// this instance doesn't shadow it, and that `cls` keeps the default
@@ -20455,6 +20500,139 @@ unsafe extern "C" fn h_anext(st: *mut State, pc: u64, len: u64, exit: u64) -> u3
     }
 }
 
+/// `MATCH_SEQUENCE` (`kind` 0), `MATCH_MAPPING` (1) or `GET_LEN` (2) of
+/// the value at `at` (the stack's top, which stays): the answer in the
+/// free slot above it (`0`). A length that isn't an exact builtin
+/// container's is the object's own to give (`1`, nothing written).
+unsafe extern "C" fn h_match_probe(at: *mut Object, kind: u64) -> u32 {
+    // SAFETY: the code passes its initialized top slot, with room for one
+    // more above it; nothing here runs code.
+    unsafe {
+        let v = &*at;
+        let answer = match kind {
+            0 => Object::Bool(crate::object_is_match_sequence(v)),
+            1 => Object::Bool(crate::object_is_match_mapping(v)),
+            _ => match len_fast(std::slice::from_ref(v)) {
+                Some(Ok(n)) => n,
+                _ => return 1,
+            },
+        };
+        at.add(1).write(answer);
+        0
+    }
+}
+
+/// `UNPACK_SEQUENCE 0` of the value at `at` (the stack's top): an empty
+/// tuple, which a class pattern with no sub-patterns leaves to unpack,
+/// goes (`0`); anything else declined untouched (`1`).
+unsafe extern "C" fn h_unpack_empty(at: *mut Object) -> u32 {
+    // SAFETY: the code passes its initialized top slot; an empty tuple's
+    // release runs nothing.
+    unsafe {
+        if !matches!(&*at, Object::Tuple(t) if t.is_empty()) {
+            return 1;
+        }
+        crate::drop_hot_at(at);
+        0
+    }
+}
+
+/// `MATCH_KEYS` of the subject at `at` and the keys tuple above it (both
+/// stay): the values tuple, or `None`, in the free slot above them (`0`),
+/// for an exact dict and plain keys (`Interpreter::match_keys_plain`);
+/// anything else declined untouched (`1`).
+unsafe extern "C" fn h_match_keys(at: *mut Object) -> u32 {
+    // SAFETY: the code passes two initialized slots atop its stack, with
+    // room for one more; nothing here runs code.
+    unsafe {
+        match Interpreter::match_keys_plain(&*at, &*at.add(1)) {
+            Some(v) => {
+                at.add(2).write(v);
+                0
+            }
+            None => 1,
+        }
+    }
+}
+
+/// `MATCH_CLASS nargs` of the subject at `at`, the class above it and the
+/// keyword names above that: for a match that runs no code
+/// (`Interpreter::match_class_plain`), the three leave and the tuple of
+/// sub-pattern subjects, or `None`, takes the subject's slot (`0`);
+/// anything else declined untouched (`1`).
+unsafe extern "C" fn h_match_class(at: *mut Object, nargs: u64) -> u32 {
+    // SAFETY: the code passes three initialized slots atop its stack;
+    // nothing here runs code, and the operands leave by plain releases.
+    unsafe {
+        let ops = std::slice::from_raw_parts(at, 3);
+        if !Interpreter::core_all_droppable(ops) {
+            return 1;
+        }
+        let Some(v) = Interpreter::match_class_plain(&ops[0], &ops[1], nargs as usize, &ops[2])
+        else {
+            return 1;
+        };
+        crate::release_run(at, 3);
+        at.write(v);
+        0
+    }
+}
+
+/// `STORE_GLOBAL` of the value at `at` (the stack's top) to
+/// `co_names[name]` of `code` in the running frame's globals, as the core
+/// loop's arm stores it: an existing binding's value replaced in place
+/// (the key layout, and with it every cached global load, standing; the
+/// value epoch moved), the value it displaces leaving by a plain drop, or
+/// a new name bound. `0` the value moved in; anything else (a watched
+/// dict, a guard on the globals, an exotic key) declined untouched.
+unsafe extern "C" fn h_store_global(
+    st: *mut State,
+    code: *const CodeObject,
+    name: u64,
+    at: *mut Object,
+) -> u32 {
+    // SAFETY: the code passes its live state, its own code, one of its
+    // names and its initialized top slot; nothing here runs code.
+    unsafe {
+        if crate::capi_watchers::dicts_active() {
+            return 1;
+        }
+        let code = &*code;
+        let Some(probe) = crate::code_name_leaf_probe(code, name as u32) else {
+            return 1;
+        };
+        let frame = &*(*st).frame;
+        let Some(g) = frame.globals.peek_mut() else {
+            return 1;
+        };
+        match g.get_index_of(&probe) {
+            Some(_) if probe.saw_exotic() => 1,
+            Some(i) => {
+                if !g.get_index(i).is_some_and(|(_, old)| droppable(old)) {
+                    return 1;
+                }
+                let Some((_, slot)) = g.map_mut_value_store().get_index_mut(i) else {
+                    return 1;
+                };
+                crate::object::bump_global_value_epoch();
+                let old = std::mem::replace(slot, at.read());
+                crate::drop_hot(old);
+                0
+            }
+            None => {
+                let (Some(key @ Object::Str(_)), false) =
+                    (crate::code_name_obj(code, name as u32), probe.saw_exotic())
+                else {
+                    return 1;
+                };
+                let displaced = g.insert(crate::object::DictKey(key.clone()), at.read());
+                debug_assert!(displaced.is_none());
+                0
+            }
+        }
+    }
+}
+
 /// `END_SEND` on the slots at `at` (the delegate) and above it (the
 /// result): the result moves down over the delegate, which leaves by a
 /// plain decrement (`0`); anything else declined untouched.
@@ -22538,6 +22716,15 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         // An `async for`'s step (`h_anext`), start and end.
         OpCode::GetAnext => crate::anext_send_exit(code, pc).is_some(),
         OpCode::GetAiter | OpCode::EndAsyncFor => true,
+        // A module global's store (`h_store_global`).
+        OpCode::StoreGlobal => true,
+        // A `match` statement's probes (`h_match_probe`, `h_match_keys`,
+        // `h_match_class`).
+        OpCode::MatchSequence
+        | OpCode::MatchMapping
+        | OpCode::GetLen
+        | OpCode::MatchKeys
+        | OpCode::MatchClass => true,
         // A prologue `MAKE_CELL`: the activation's cells are built with it.
         OpCode::MakeCell => prologue_cell(code, pc),
         // (A slot shared with a cell saves the cell itself.)
@@ -23951,6 +24138,19 @@ impl<'a> Lower<'a> {
                 return self.inline_subscr(pc, plans);
             }
             OpCode::BinarySubscr if self.subscr_ref(pc) => true,
+            // (Nothing to unpack: a class pattern with no sub-patterns.)
+            OpCode::UnpackSequence if ins.arg == 0 && self.depth >= 1 && !self.inlining() => {
+                let s = self.top_to_mem();
+                let at = self.slot_addr(s);
+                let r = self
+                    .call(h_unpack_empty as *const () as usize, &[at], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.pop();
+                self.set_last(pc);
+                true
+            }
             OpCode::UnpackSequence if self.unpack_ref(pc, ins.arg as usize) => true,
             OpCode::StoreSubscr if self.store_subscr_ref(pc) => true,
             OpCode::LoadSpecial => return self.load_special(pc),
@@ -24393,6 +24593,88 @@ impl<'a> Lower<'a> {
                 let out = self.exit_with(pc, &[], INTERP);
                 self.branch_out(r, out);
                 // (A replaced instance's release may queue a finalizer.)
+                self.set_last(pc);
+                self.check_released(pc + 1);
+                true
+            }
+            // A `match` statement's probes of its subject, which stays:
+            // the answer pushed (`h_match_probe`).
+            OpCode::MatchSequence | OpCode::MatchMapping | OpCode::GetLen
+                if self.depth >= 1 && !self.inlining() =>
+            {
+                let s = self.top_to_mem();
+                let at = self.slot_addr(s);
+                let kind = self.b.ins().iconst(
+                    types::I64,
+                    match ins.op {
+                        OpCode::MatchSequence => 0,
+                        OpCode::MatchMapping => 1,
+                        _ => 2,
+                    },
+                );
+                let r = self
+                    .call(h_match_probe as *const () as usize, &[at, kind], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.push(Item::Mem(s + 1));
+                self.set_last(pc);
+                true
+            }
+            // A mapping pattern's keys: the values tuple or `None` pushed
+            // above the subject and the keys (`h_match_keys`).
+            OpCode::MatchKeys if self.depth >= 2 && !self.inlining() => {
+                self.flush();
+                let at = self.slot_addr(self.depth - 2);
+                let r = self
+                    .call(h_match_keys as *const () as usize, &[at], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.push(Item::Mem(self.depth));
+                self.set_last(pc);
+                true
+            }
+            // A class pattern: the subject, the class and the names give
+            // way to the sub-patterns' subjects or `None`
+            // (`h_match_class`).
+            OpCode::MatchClass if self.depth >= 3 && !self.inlining() => {
+                self.flush();
+                let at = self.slot_addr(self.depth - 3);
+                let nargs = self.b.ins().iconst(types::I64, i64::from(ins.arg));
+                let r = self
+                    .call(h_match_class as *const () as usize, &[at, nargs], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.pop();
+                self.pop();
+                self.pop();
+                self.push(Item::Mem(self.depth));
+                self.set_last(pc);
+                self.check_released(pc + 1);
+                true
+            }
+            // A module global's store, as the core loop's arm makes it
+            // (`h_store_global`): the frame's own globals, so not an
+            // inlined body's.
+            OpCode::StoreGlobal if self.depth >= 1 && !self.inlining() => {
+                let s = self.top_to_mem();
+                let at = self.slot_addr(s);
+                let code = self.code_ptr();
+                let name = self.b.ins().iconst(types::I64, i64::from(ins.arg));
+                let r = self
+                    .call(
+                        h_store_global as *const () as usize,
+                        &[self.st, code, name, at],
+                        true,
+                    )
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                // (The value moved into the binding; the one it displaced
+                // may have queued a finalizer.)
+                self.pop();
                 self.set_last(pc);
                 self.check_released(pc + 1);
                 true
@@ -28203,7 +28485,7 @@ impl<'a> Lower<'a> {
                 let ver = self
                     .b
                     .ins()
-                    .load(types::I64, FLAGS, cls, l.type_attr_version);
+                    .load(types::I64, FLAGS, cls, inline::type_bind_version(&l));
                 let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
                 let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
                 let unguarded = self.b.ins().uload8(types::I64, FLAGS, flag, 0);

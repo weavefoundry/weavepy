@@ -1616,7 +1616,7 @@ impl<'a> Lower<'a> {
         let ver = self
             .b
             .ins()
-            .load(types::I64, FLAGS, cls, l.type_attr_version);
+            .load(types::I64, FLAGS, cls, type_bind_version(&l));
         let c = self.b.ins().iconst(ptr, caches[0]);
         let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
         let lazy = self.b.ins().load(ptr, FLAGS, inst, l.inst_dict_lazy);
@@ -2554,6 +2554,16 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Where a class keeps [`crate::types::TypeObject::bind_version`], from
+/// its pointer (measured as `layout`'s `type_attr_version` is): what a
+/// [`MethodCache`] is keyed by.
+pub(super) fn type_bind_version(l: &weavepy_jit::ObjLayout) -> i32 {
+    use crate::types::TypeObject;
+    let base =
+        l.type_attr_version as isize - std::mem::offset_of!(TypeObject, attr_version) as isize;
+    (base + std::mem::offset_of!(TypeObject, bind_version) as isize) as i32
+}
+
 /// Where a class keeps [`crate::types::TypeObject::slot_layout_word`],
 /// from its pointer (measured as `layout`'s `type_attr_version` is).
 fn type_slot_layout(l: &weavepy_jit::ObjLayout) -> i32 {
@@ -2939,7 +2949,7 @@ unsafe extern "C" fn h_inline_method_note(callee: *const Object, notes: *const M
             return;
         };
         let cls = inst.cls_raw();
-        let ver = cls.attr_version.get();
+        let ver = cls.bind_version.get();
         let target = caches
             .iter()
             .find(|&&c| (*c).ver == 0 || (*c).ver == ver)

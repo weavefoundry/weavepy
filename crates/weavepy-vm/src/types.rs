@@ -1408,10 +1408,12 @@ pub struct TypeObject {
     /// The version of what the class's names bind: it moves with
     /// [`Self::attr_version`] except when a store replaces one plain data
     /// value (a number, a string, an exact container) under a plain name
-    /// with another ([`Self::bump_attr_version_inert`]). No access binds
-    /// such a value or asks it for `__get__`, so what remembers only
-    /// functions, descriptors, dunder entries or an instance's layout
-    /// (never such a value itself) may be keyed by it.
+    /// with another of the same kind
+    /// ([`Self::bump_attr_version_inert`]). No access binds such a value
+    /// or asks it for `__get__`, so what remembers only functions,
+    /// descriptors, dunder entries, the kind of a plain value or an
+    /// instance's layout (never such a value itself) may be keyed by it:
+    /// the verdict memos ([`Self::memo_verdict`]) are.
     pub bind_version: AttrVersion,
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
@@ -2872,7 +2874,7 @@ impl TypeObject {
         compute: impl FnOnce() -> bool,
     ) -> bool {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         // (The slot ignores the version's top byte: a family moves its
         // entries off the ones the attribute lookups use.)
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2900,7 +2902,7 @@ impl TypeObject {
     #[inline]
     pub(crate) fn verdict_cached(&self, family: Verdict, name: &str) -> Option<bool> {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         match type_cache::probe(ty, ver, name, h)? {
             type_cache::Hit::Absent => Some(true),
@@ -2913,7 +2915,7 @@ impl TypeObject {
     /// version; the cache may forget it.
     pub(crate) fn verdict_record(&self, family: Verdict, name: &str, verdict: bool) {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let hit = if verdict {
             type_cache::Hit::Absent

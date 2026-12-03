@@ -25728,7 +25728,7 @@ impl Interpreter {
                 // forgotten below.
                 Some(slot) => {
                     same = slot.is_same(value);
-                    inert = inert_class_value(slot) && inert_class_value(value);
+                    inert = inert_class_values(slot, value);
                     Some(std::mem::replace(slot, unsafe { std::ptr::read(value) }))
                 }
                 None => {
@@ -59240,6 +59240,161 @@ impl Interpreter {
     /// Implement `MATCH_CLASS`: check `isinstance(subject, cls)` and
     /// pull out positional + keyword sub-values into a single tuple.
     /// Returns `None` if the type test or any attribute access fails.
+    /// `MATCH_CLASS` (`nargs` positional sub-patterns, the keyword ones'
+    /// `names`) of `subject` against `cls` when nothing about it runs code:
+    /// a class whose metaclass is `type` (so the instance check is the
+    /// MRO's), positional names from a tuple `__match_args__` (or a
+    /// builtin's self match), and attributes the subject holds in its own
+    /// dictionary under the default attribute access, with at most plain
+    /// data under the name on its class (a dataclass field's default). The
+    /// tuple of sub-pattern subjects, or `None` for no match;
+    /// `Option::None` leaves anything else, every error among it, to
+    /// [`Self::match_class`].
+    pub(crate) fn match_class_plain(
+        subject: &Object,
+        cls: &Object,
+        nargs: usize,
+        names: &Object,
+    ) -> Option<Object> {
+        let (Object::Type(ty), Object::Tuple(kw)) = (cls, names) else {
+            return None;
+        };
+        if !ty.metaclass_is_type() || crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let scls = crate::builtins::class_of(subject);
+        if !scls.is_subclass_of(ty) {
+            // (An instance may still answer through a `__class__` of its
+            // own making: the full check's to ask.)
+            let plain_class = match scls.lookup_with_owner("__class__") {
+                Some((_, owner)) => Rc::ptr_eq(&owner, &builtin_types().object_),
+                None => false,
+            };
+            return plain_class.then_some(Object::None);
+        }
+        if nargs == 0 && kw.is_empty() {
+            return Some(Object::new_tuple(Vec::new()));
+        }
+        let mut values: Vec<Object> = Vec::with_capacity(nargs + kw.len());
+        let mut taken: Vec<&str> = Vec::with_capacity(nargs + kw.len());
+        let positional =
+            if nargs == 0 {
+                None
+            } else {
+                match ty.lookup("__match_args__") {
+                    Some(Object::Tuple(args)) if nargs <= args.len() => Some(args),
+                    Some(_) => return None,
+                    None => {
+                        // A builtin's self match: `int(n)`, `str(s)`.
+                        const SELF_MATCH: &[&str] = &[
+                            "bool",
+                            "bytearray",
+                            "bytes",
+                            "dict",
+                            "float",
+                            "frozenset",
+                            "int",
+                            "list",
+                            "set",
+                            "str",
+                            "tuple",
+                        ];
+                        let own =
+                            ty.mro.try_borrow().ok()?.iter().any(|t| {
+                                t.flags.is_builtin && SELF_MATCH.contains(&t.name.as_str())
+                            });
+                        if !own || nargs != 1 {
+                            return None;
+                        }
+                        values.push(subject.clone());
+                        None
+                    }
+                }
+            };
+        let Object::Instance(inst) = subject else {
+            // (A builtin value has no attribute sub-pattern to read here.)
+            return (positional.is_none() && kw.is_empty()).then(|| Object::new_tuple(values));
+        };
+        if (positional.is_some() || !kw.is_empty()) && !Self::default_getattribute(&scls) {
+            return None;
+        }
+        let args: &[Object] = match &positional {
+            Some(args) => &args[..nargs],
+            None => &[],
+        };
+        for name in args.iter().chain(kw.iter()) {
+            let Object::Str(name) = name else {
+                return None;
+            };
+            let name: &str = name;
+            if taken.contains(&name) {
+                return None;
+            }
+            taken.push(name);
+            // The class supplies nothing under the name, or plain data the
+            // instance's own value shadows.
+            let on_class = match scls.lookup(name) {
+                None => None,
+                Some(
+                    v @ (Object::None
+                    | Object::Bool(_)
+                    | Object::Int(_)
+                    | Object::Float(_)
+                    | Object::Str(_)
+                    | Object::Tuple(_)),
+                ) => Some(v),
+                Some(_) => return None,
+            };
+            let own = match inst.dict.published() {
+                Some(d) => d
+                    .try_borrow()
+                    .ok()?
+                    .get(&crate::object::StrKey(name))
+                    .cloned(),
+                None => inst
+                    .dict
+                    .split_cell()
+                    .try_borrow()
+                    .ok()?
+                    .get_str(name)
+                    .cloned(),
+            };
+            // (A name found nowhere may still come from `__getattr__`.)
+            values.push(own.or(on_class)?);
+        }
+        Some(Object::new_tuple(values))
+    }
+
+    /// `MATCH_KEYS` of the exact dict `subject` for the tuple `keys` of
+    /// plain keys (strings, small ints, floats: their lookups run no code)
+    /// with no two equal: the tuple of their values, or `None` when one is
+    /// missing. `Option::None` leaves any other shape to the full handler.
+    pub(crate) fn match_keys_plain(subject: &Object, keys: &Object) -> Option<Object> {
+        let (Object::Dict(d), Object::Tuple(keys)) = (subject, keys) else {
+            return None;
+        };
+        if keys.len() > 8 {
+            return None;
+        }
+        for (i, k) in keys.iter().enumerate() {
+            if !matches!(k, Object::Str(_) | Object::Int(_)) {
+                return None;
+            }
+            if keys[..i].iter().any(|other| other.eq_value(k)) {
+                return None;
+            }
+        }
+        let d = d.try_borrow().ok()?;
+        let mut values = Vec::with_capacity(keys.len());
+        for k in keys.iter() {
+            match d.find_object_native(k)? {
+                (_, Ok(i)) => values.push(d.get_index(i)?.1.clone()),
+                (_, Err(_)) => return Some(Object::None),
+            }
+        }
+        Some(Object::new_tuple(values))
+    }
+
     fn match_class(
         &mut self,
         subject: &Object,
@@ -63735,13 +63890,15 @@ impl Interpreter {
         {
             return Ok(());
         }
-        let inert_new = inert_class_value(&value);
+        let inert = ty.dict.try_borrow().is_ok_and(|d| {
+            d.get(&crate::object::StrKey(name))
+                .is_some_and(|held| inert_class_values(held, &value))
+        });
         let replaced = ty
             .dict
             .borrow_mut()
-            .insert(DictKey(Object::from_str(name)), value);
-        let inert = inert_new && replaced.as_ref().is_some_and(inert_class_value);
-        let replaced = replaced.is_some();
+            .insert(DictKey(Object::from_str(name)), value)
+            .is_some();
         // Any class-attribute write can change what instance attribute
         // lookups resolve to (e.g. installing a `property` over a name
         // instances carry in `__dict__`); advance the resolution version
@@ -84303,25 +84460,28 @@ pub(crate) fn await_send_after(code: &CodeObject, pc: usize) -> Option<usize> {
         .then_some(pc + 3)
 }
 
-/// Whether a class attribute's value `v` is plain data: a value no
-/// attribute access binds, calls or asks for `__get__`, whatever class
-/// holds it (see `TypeObject::bind_version`).
-fn inert_class_value(v: &Object) -> bool {
-    matches!(
-        v,
-        Object::None
-            | Object::Bool(_)
-            | Object::Int(_)
-            | Object::Long(_)
-            | Object::Float(_)
-            | Object::Str(_)
-            | Object::Bytes(_)
-            | Object::Tuple(_)
-            | Object::List(_)
-            | Object::Dict(_)
-            | Object::Set(_)
-            | Object::FrozenSet(_)
-    )
+/// Whether a class attribute's value `held` and the value `new` stored
+/// over it are plain data of one kind: values no attribute access binds,
+/// calls or asks for `__get__`, whatever class holds them, so that
+/// nothing which depends on what the name binds, or on its value's kind,
+/// can tell the store happened (see `TypeObject::bind_version`).
+fn inert_class_values(held: &Object, new: &Object) -> bool {
+    std::mem::discriminant(held) == std::mem::discriminant(new)
+        && matches!(
+            new,
+            Object::None
+                | Object::Bool(_)
+                | Object::Int(_)
+                | Object::Long(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
+                | Object::Tuple(_)
+                | Object::List(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)
+        )
 }
 
 /// The `END_SEND` that the `GET_ANEXT` at `pc` of `code` ends at when the
