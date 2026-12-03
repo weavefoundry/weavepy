@@ -37187,6 +37187,51 @@ impl Interpreter {
         Some(f)
     }
 
+    /// [`Self::plain_instance_method`] for a name held as a string object
+    /// (a `methodcaller`'s): the class's function is remembered on the
+    /// class, under the interned name and the class's version, so a
+    /// caller that asks for every item of a sequence looks it up once.
+    pub(crate) fn plain_instance_method_named(
+        obj: &Object,
+        name: &SharedStr,
+    ) -> Option<Rc<crate::object::PyFunction>> {
+        use crate::types::LeafAttrKind as K;
+        let Object::Instance(inst) = obj else {
+            return None;
+        };
+        if crate::object::exotic_str_keys_possible() || name.starts_with("__") {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0
+            || inst.native.get().is_some()
+            || inst.c_body.get() != 0
+            || !Self::default_getattribute(cls)
+        {
+            return None;
+        }
+        let interned = crate::stdlib::sys::intern_shared_memo(name);
+        let key = crate::types::AttrKey::name(&interned);
+        let ver = cls.attr_version.get();
+        let f = match cls.leaf_attrs.get(key, ver) {
+            Some(K::Method(w)) => w.upgrade()?,
+            held => {
+                let Some(Object::Function(f)) = cls.lookup(name) else {
+                    return None;
+                };
+                // (An entry another reader left stays as it is.)
+                if held.is_none() {
+                    cls.leaf_attrs.set(key, ver, K::Method(Rc::downgrade(&f)));
+                }
+                f
+            }
+        };
+        if inst.attr_get_str(name).is_some() {
+            return None;
+        }
+        Some(f)
+    }
+
     /// `getattr(obj, name[, default])` on a plain instance whose lookup
     /// runs no code: an instance attribute, a plain class value, or a
     /// method to bind, and for a missing attribute with no `__getattr__`,
@@ -37394,7 +37439,19 @@ impl Interpreter {
         }
         // The class's part, remembered for its version (see
         // `instance_getattr_memo`): nothing on the class, or a slot.
-        let memo = instance_getattr_memo(cls, name);
+        let entry = instance_getattr_entry(cls, name);
+        let memo = entry.map(|(kind, _)| kind);
+        // A name the class supplies nothing for, at the place an earlier
+        // read found it among the class's shared names: this instance's
+        // value there, with no search for the name.
+        if let Some((InstGetattrClass::Nothing, place)) = entry {
+            if place != 0 && place != PLACE_NONE {
+                // SAFETY: a read that runs no code, the value cloned out.
+                if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
+                    return Some(v.clone());
+                }
+            }
+        }
         if memo.is_none() && !Self::default_getattribute(cls) {
             return None;
         }
@@ -37452,6 +37509,9 @@ impl Interpreter {
             return None;
         }
         if let Some(v) = inst.attr_get_str(name) {
+            if let Some((InstGetattrClass::Nothing, 0)) = entry {
+                note_instance_getattr_place(cls, name, inst);
+            }
             return Some(v);
         }
         Some(match on_class {
@@ -86731,7 +86791,14 @@ struct InstGetattrEntry {
     words: [u64; 2],
     len: u8,
     kind: u8,
+    /// For a name the class supplies nothing for: one past its position
+    /// among the class's shared instance names, once a read found it
+    /// there (`0` not looked for yet, [`PLACE_NONE`] not there).
+    place: u32,
 }
+
+/// An [`InstGetattrEntry`] place that was looked for and not found.
+const PLACE_NONE: u32 = u32::MAX;
 
 thread_local! {
     /// [`InstGetattrClass`] answers by class version and name.
@@ -86747,6 +86814,7 @@ thread_local! {
                 words: [0; 2],
                 len: 0,
                 kind: 0,
+                place: 0,
             })
         }; INST_GETATTR_SLOTS]
     };
@@ -86792,6 +86860,13 @@ fn inst_getattr_slot(ver: u64, words: &[u64; 2]) -> usize {
 /// for a class without a version, or while types are watched).
 #[inline]
 fn instance_getattr_memo(cls: &TypeObject, name: &str) -> Option<InstGetattrClass> {
+    instance_getattr_entry(cls, name).map(|(kind, _)| kind)
+}
+
+/// [`instance_getattr_memo`] with the entry's place (see
+/// [`InstGetattrEntry::place`]).
+#[inline]
+fn instance_getattr_entry(cls: &TypeObject, name: &str) -> Option<(InstGetattrClass, u32)> {
     let ver = cls.attr_version.get();
     if ver == 0 || crate::capi_watchers::types_active() {
         return None;
@@ -86804,10 +86879,38 @@ fn instance_getattr_memo(cls: &TypeObject, name: &str) -> Option<InstGetattrClas
         return None;
     }
     match e.kind {
-        1 => Some(InstGetattrClass::Nothing),
-        2 => Some(InstGetattrClass::Slot),
+        1 => Some((InstGetattrClass::Nothing, e.place)),
+        2 => Some((InstGetattrClass::Slot, 0)),
         _ => None,
     }
+}
+
+/// Remember where `inst` holds `name` among its class's shared names (a
+/// name the class supplies nothing for, which the memo already says):
+/// every instance of the class whose attributes are still split over
+/// those names holds it there (see `PyInstance::split_field`). An
+/// instance laid out another way settles that the place isn't looked for
+/// again under this class version.
+#[cold]
+#[inline(never)]
+fn note_instance_getattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) {
+    let ver = cls.attr_version.get();
+    let Some((words, len)) = inst_getattr_key(name) else {
+        return;
+    };
+    let place = inst
+        .attr_position_str(name)
+        // SAFETY: a read that runs no code.
+        .filter(|&i| unsafe { inst.split_field(i as usize) }.is_some())
+        .map_or(PLACE_NONE, |i| i + 1);
+    let _ = INST_GETATTR_MEMO.try_with(|m| {
+        let slot = &m[inst_getattr_slot(ver, &words)];
+        let mut e = slot.get();
+        if e.ver == ver && e.len == len && e.words == words && e.kind == 1 {
+            e.place = place;
+            slot.set(e);
+        }
+    });
 }
 
 /// Remember `kind` for `name` on `cls` (see [`instance_getattr_memo`]).
@@ -86829,6 +86932,7 @@ fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
             words,
             len,
             kind,
+            place: 0,
         });
     });
 }

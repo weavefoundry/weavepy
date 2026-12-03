@@ -4554,6 +4554,30 @@ branch and pull request.
     to 1.30. A callback that isn't such a function (it loops, or takes
     keywords) still pays about 1,300 instructions of call layers around
     its compiled body.
+  - `operator.itemgetter`, `attrgetter` and `methodcaller` as callbacks
+    went through their own call for every item: three class lookups an
+    item to recognize a `methodcaller` and find its method, and for a
+    `map` stepped by a `for` loop the attempt was made twice. A drained
+    `map` (`list(map(...))`, `"".join(map(...))`, `set(map(...))`) now
+    reads the callback's shape once: a getter of one index, key or
+    attribute name reads each item's part with no call, an attribute's
+    place is remembered for a run of one class's instances, and a
+    `methodcaller`'s method is looked up once per class. Stepped maps,
+    `filter`, and `sorted`, `min` and `max` keys take a getter's part
+    as a plain read (which `filter` could not take before, having to
+    allow no side effects) and call a `methodcaller`'s leaf method in
+    place. `getattr`, `hasattr` and `attrgetter` remember where a class's
+    instances keep a name and read it there. Against CPython, over 40
+    items: `list(map(attrgetter("x"), objs))` 1.86 to 0.98 times,
+    `list(map(itemgetter(1), pairs))` 1.86 to 1.31,
+    `list(map(itemgetter("k"), rows))` 1.46 to 1.10,
+    `list(map(methodcaller("norm"), objs))` 2.79 to 1.31, a `for` loop
+    over that `map` 4.14 to 1.81, `sorted(objs, key=methodcaller(...))`
+    2.46 to 1.58, `filter` with a getter 3.21 to 1.78, `min` and `max`
+    with getter keys 1.87 to 1.18, and `"".join(map(itemgetter(0),
+    words))` beside `",".join(map(str, xs))` 2.47 to 0.81. A stepped
+    `map` still costs about 300 instructions an item around its
+    callback (`for v in map(itemgetter(1), pairs)` 2.36 times).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

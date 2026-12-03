@@ -268,15 +268,15 @@ impl Interpreter {
     /// `__call__` (its class is `methodcaller` or a subclass that keeps
     /// it).
     fn is_methodcaller(inst: &crate::types::PyInstance) -> bool {
-        matches!(inst.cls_raw().lookup("__call__"),
-            Some(Object::Builtin(b)) if b.name == ".methodcaller.__call__")
+        // (The class's native `__call__`, remembered per class version.)
+        Self::instance_call_native(inst).is_some_and(|b| b.name == ".methodcaller.__call__")
     }
 
     /// Whether calling `inst` is `functools.partial`'s own native
     /// `__call__` (its class is `partial` or a subclass that keeps it).
     fn is_plain_partial(inst: &crate::types::PyInstance) -> bool {
-        matches!(inst.cls_raw().lookup("__call__"),
-            Some(Object::Builtin(b)) if crate::stdlib::functools_mod::is_partial_call(&b))
+        Self::instance_call_native(inst)
+            .is_some_and(|b| crate::stdlib::functools_mod::is_partial_call(&b))
     }
 
     /// Drain a builtin adapter into `out` (`list(map(f, xs))`, `sorted`,
@@ -634,6 +634,146 @@ impl Interpreter {
                 match self.filter_next(&func, &source, globals) {
                     Ok(Some(v)) => out.push(v),
                     Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                }
+            }
+        }
+        // A callback that reads one part of each item
+        // (`map(itemgetter(1), pairs)`, `map(attrgetter("x"), objs)`, a
+        // lambda doing either), its shape read once: each item's part,
+        // read with no call; an item whose part the read doesn't settle
+        // takes the full call.
+        let part = part_key(&func);
+        if let Some(shape @ (crate::PartShape::Index(_) | crate::PartShape::Key(_))) = &part {
+            loop {
+                let v = match self.seq_step_source(&source, globals) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                };
+                let r = match crate::part_value(shape, &v) {
+                    Some(r) => {
+                        self.release(v);
+                        Ok(r)
+                    }
+                    None => self.seq_call1(&func, v, globals),
+                };
+                match r {
+                    Ok(r) => out.push(r),
+                    Err(e) => return stop(e),
+                }
+            }
+        }
+        if let Some(shape) = part {
+            // An attribute's place among the shared names of the last
+            // item's class, under that class's version (see
+            // `attr_field_place`): a run of one class's instances reads
+            // the value there, with no lookup of the name.
+            let mut place: Option<(Rc<TypeObject>, u64, usize)> = None;
+            loop {
+                let v = match self.seq_step_source(&source, globals) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                };
+                let placed = match (&v, &place) {
+                    (Object::Instance(i), Some((cls, ver, idx)))
+                        if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
+                            && cls.attr_version.get() == *ver
+                            && i.native.get().is_none() =>
+                    {
+                        // SAFETY: a read that runs no code, the value
+                        // cloned out at once.
+                        unsafe { i.split_field(*idx) }.cloned()
+                    }
+                    _ => None,
+                };
+                let r = match placed.or_else(|| crate::part_value(&shape, &v)) {
+                    Some(r) => {
+                        if placed_miss(place.as_ref(), &v) {
+                            if let crate::PartShape::Attr(Object::Str(name)) = &shape {
+                                place = attr_field_place(&v, name);
+                            }
+                        }
+                        self.release(v);
+                        Ok(r)
+                    }
+                    None => self.seq_call1(&func, v, globals),
+                };
+                match r {
+                    Ok(r) => out.push(r),
+                    Err(e) => return stop(e),
+                }
+            }
+        }
+        // An `operator.methodcaller` with no stored keywords, its name
+        // and arguments read once: each plain instance's method, a
+        // Python function, called with the instance first (frameless
+        // when a pure leaf), as `seq_call1` calls it. The function is
+        // remembered for the last item's class and that class's version,
+        // so a run of one class's instances looks it up once.
+        let caller = match &func {
+            Object::Instance(inst) if Self::is_methodcaller(inst) => {
+                match crate::stdlib::operator_accel::methodcaller_parts(inst) {
+                    Some((Object::Str(name), Object::Tuple(stored))) => Some((name, stored)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((name, stored)) = caller {
+            let mut last: Option<(Rc<TypeObject>, u64, Rc<crate::object::PyFunction>)> = None;
+            loop {
+                let v = match self.seq_step_source(&source, globals) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                };
+                let method = match &v {
+                    Object::Instance(i) => match &last {
+                        // (The class's checks stand with its version;
+                        // the instance's own are made again.)
+                        Some((cls, ver, f))
+                            if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
+                                && cls.attr_version.get() == *ver
+                                && i.native.get().is_none()
+                                && i.c_body.get() == 0
+                                && i.attr_get_str(&name).is_none() =>
+                        {
+                            Some(f.clone())
+                        }
+                        _ => {
+                            let f = Interpreter::plain_instance_method_named(&v, &name);
+                            if let Some(f) = &f {
+                                let cls = i.cls();
+                                let ver = cls.attr_version.get();
+                                last = Some((cls, ver, f.clone()));
+                            }
+                            f
+                        }
+                    },
+                    _ => None,
+                };
+                let r = match method {
+                    Some(f) => {
+                        let mut args = self.pooled_scratch();
+                        args.push(v);
+                        args.extend(stored.iter().cloned());
+                        match self.call_pure_leaf(&f, &args) {
+                            Some(r) => {
+                                // (Released as the full call releases them.)
+                                for a in args.drain(..).rev() {
+                                    self.release(a);
+                                }
+                                Ok(r)
+                            }
+                            None => self.call_python_owned(&f, args, Vec::new()),
+                        }
+                    }
+                    None => self.seq_call1(&func, v, globals),
+                };
+                match r {
+                    Ok(r) => out.push(r),
                     Err(e) => return stop(e),
                 }
             }
@@ -4412,6 +4552,9 @@ fn part_key(key: &Object) -> Option<crate::PartShape> {
     if let Some(i) = crate::stdlib::operator_accel::itemgetter_single_index(key) {
         return Some(crate::PartShape::Index(i));
     }
+    if let Some(k) = crate::stdlib::operator_accel::itemgetter_single_key(key) {
+        return Some(crate::PartShape::Key(k));
+    }
     if let Some(n) = crate::stdlib::operator_accel::attrgetter_single_name(key) {
         return Some(crate::PartShape::Attr(n));
     }
@@ -4419,6 +4562,45 @@ fn part_key(key: &Object) -> Option<crate::PartShape> {
         Object::Function(f) => crate::lambda_part(f),
         _ => None,
     }
+}
+
+/// Whether `place` (see [`attr_field_place`]) is not `v`'s class's.
+#[inline]
+fn placed_miss(place: Option<&(Rc<TypeObject>, u64, usize)>, v: &Object) -> bool {
+    match (place, v) {
+        (Some((cls, ver, _)), Object::Instance(i)) => {
+            !std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls)) || cls.attr_version.get() != *ver
+        }
+        (None, Object::Instance(_)) => true,
+        _ => false,
+    }
+}
+
+/// Where the plain instance `v` keeps the attribute `name` among its
+/// class's shared names, when `getattr(v, name)` is that instance value
+/// (the class supplies nothing for the name, as
+/// `Interpreter::leaf_getattr_value` noted under the class's version):
+/// the class, its version, and the position, at which every instance of
+/// the class whose attributes are still split over those names holds the
+/// attribute (see `PyInstance::split_field`).
+fn attr_field_place(v: &Object, name: &str) -> Option<(Rc<TypeObject>, u64, usize)> {
+    let Object::Instance(i) = v else { return None };
+    let cls = i.cls_raw();
+    if i.native.get().is_some()
+        || cls.native_kind.get() != 0
+        || !matches!(
+            crate::instance_getattr_memo(cls, name),
+            Some(crate::InstGetattrClass::Nothing)
+        )
+    {
+        return None;
+    }
+    let idx = i.attr_position_str(name)? as usize;
+    // SAFETY: a read that runs no code.
+    unsafe { i.split_field(idx) }?;
+    let cls = i.cls();
+    let ver = cls.attr_version.get();
+    Some((cls, ver, idx))
 }
 
 fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
@@ -5450,11 +5632,35 @@ impl Interpreter {
             // half (`key=attrgetter("x")`, `map(itemgetter(0), ...)`).
             // (Its half found once per class version; a half counts as an
             // effect, as `admit` counts one.)
-            Object::Instance(_) if effects => {
-                let f = self.instance_call_fast(func)?;
+            // An `operator` getter of one index, key or attribute name:
+            // the item's part, a plain read (so a caller that allows no
+            // effects takes it too: `filter(attrgetter("ok"), rows)`).
+            Object::Instance(inst) => {
                 let [a] = args else {
                     return None;
                 };
+                if let Some(v) =
+                    Self::getter_part(inst).and_then(|shape| crate::part_value(&shape, a))
+                {
+                    return Some(v);
+                }
+                // An `operator.methodcaller` whose method is a pure-leaf
+                // Python function of the item's plain class: evaluated in
+                // place with the item first, then the stored arguments.
+                if Self::is_methodcaller(inst) {
+                    let (f, stored) = crate::stdlib::operator_accel::methodcaller_target(inst, a)?;
+                    let Object::Tuple(stored) = &stored else {
+                        return None;
+                    };
+                    return self.call_pure_leaf_with(&f, Some(a), stored);
+                }
+                // An instance whose class's `__call__` is a registered leaf
+                // half: its half found once per class version (a half
+                // counts as an effect, as `admit` counts one).
+                if !effects {
+                    return None;
+                }
+                let f = self.instance_call_fast(func)?;
                 // SAFETY: bitwise views of the live callable and argument,
                 // never dropped (the half clones what it keeps).
                 let views = std::mem::ManuallyDrop::new(unsafe {
@@ -5462,6 +5668,36 @@ impl Interpreter {
                 });
                 f(&views[..])?.ok()
             }
+            _ => None,
+        }
+    }
+
+    /// The part an `operator.itemgetter` of one int index or `str` key,
+    /// or an `operator.attrgetter` of one dotless name, reads from its
+    /// argument (the class's native `__call__` remembered per class
+    /// version).
+    fn getter_part(inst: &PyInstance) -> Option<crate::PartShape> {
+        let call = Self::instance_call_native(inst)?;
+        // SAFETY: a read that runs no code, what it finds cloned out.
+        let slots = unsafe { inst.slots.peek() }?;
+        match call.name {
+            ".itemgetter.__call__" => match slots.get_hinted(0, "_items")? {
+                Object::Tuple(items) => match &items[..] {
+                    [Object::Int(i)] => Some(crate::PartShape::Index(*i)),
+                    [key @ Object::Str(_)] => Some(crate::PartShape::Key(key.clone())),
+                    _ => None,
+                },
+                _ => None,
+            },
+            ".attrgetter.__call__" => match slots.get_hinted(0, "_attrs")? {
+                Object::Tuple(attrs) => match &attrs[..] {
+                    [name @ Object::Str(s)] if !s.as_bytes().contains(&b'.') => {
+                        Some(crate::PartShape::Attr(name.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
             _ => None,
         }
     }

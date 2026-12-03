@@ -605,6 +605,26 @@ pub(crate) fn itemgetter_single_index(f: &Object) -> Option<i64> {
     }
 }
 
+/// The one `str` key an `itemgetter(key)` holds, as
+/// [`itemgetter_single_index`] finds its one index.
+pub(crate) fn itemgetter_single_key(f: &Object) -> Option<Object> {
+    let Object::Instance(inst) = f else {
+        return None;
+    };
+    match inst.cls_raw().lookup("__call__")? {
+        Object::Builtin(b) if b.name == ".itemgetter.__call__" => {}
+        _ => return None,
+    }
+    // SAFETY: a read that runs no code.
+    let Object::Tuple(items) = unsafe { inst.slots.peek() }?.get_hinted(0, "_items")? else {
+        return None;
+    };
+    match &items[..] {
+        [key @ Object::Str(_)] => Some(key.clone()),
+        _ => None,
+    }
+}
+
 /// [`itemgetter_call`]'s pure fast half (the dispatch loop's leaf call):
 /// a list or tuple indexed by an int in range, or a dict holding a `str`
 /// or `int` key. Anything else, including every miss, declines to the full
@@ -753,7 +773,7 @@ fn methodcaller_new_pure(cls: &Rc<crate::types::TypeObject>, args: &[Object]) ->
 
 /// A `methodcaller`'s stored name and positional arguments, read from its
 /// slots, when it stores no keywords.
-fn methodcaller_parts(inst: &crate::types::PyInstance) -> Option<(Object, Object)> {
+pub(crate) fn methodcaller_parts(inst: &crate::types::PyInstance) -> Option<(Object, Object)> {
     // SAFETY: reads that run no code; the values are cloned out before
     // anything runs.
     unsafe {
@@ -782,7 +802,7 @@ pub(crate) fn methodcaller_target(
         return None;
     };
     Some((
-        crate::Interpreter::plain_instance_method(obj, &name)?,
+        crate::Interpreter::plain_instance_method_named(obj, &name)?,
         stored,
     ))
 }
