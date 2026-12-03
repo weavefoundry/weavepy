@@ -2552,7 +2552,22 @@ fn subscr(owned: &mut Owned, a: V, b: V) -> Option<V> {
     };
     // SAFETY: as `norm`; the borrows end before anything could change the
     // containers (no Python runs during an evaluation).
-    match (unsafe { &*c }, b) {
+    let mut cont = unsafe { &*c };
+    // A built-in subclass's instance that keeps its base's `__getitem__`
+    // (`self[key]` in an attribute dict's `__getattr__`): its payload's
+    // item, as the native subscript reads it. A dict's miss declines like
+    // any other (the full path calls `__missing__` or raises).
+    if let Object::Instance(inst) = cont {
+        match inst.native.get() {
+            Some(p @ (Object::Dict(_) | Object::List(_) | Object::Tuple(_)))
+                if Interpreter::native_payload_getitem(inst) =>
+            {
+                cont = p;
+            }
+            _ => return None,
+        }
+    }
+    match (cont, b) {
         (Object::List(l), V::I(i)) => {
             let xs = unsafe { l.peek() }?;
             let p = &raw const xs[index(i, xs.len())?];
@@ -2583,7 +2598,7 @@ fn subscr(owned: &mut Owned, a: V, b: V) -> Option<V> {
             {
                 return None;
             }
-            owned.own(crate::Interpreter::core_slice(unsafe { &*c }, sl)?)
+            owned.own(crate::Interpreter::core_slice(cont, sl)?)
         }
         (Object::Dict(d), V::I(_) | V::R(_)) => {
             let int;

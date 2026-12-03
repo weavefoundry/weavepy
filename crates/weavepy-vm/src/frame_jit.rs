@@ -10385,6 +10385,11 @@ pub(crate) struct AttrSite {
     /// last answered the site's read in place (see `attr_miss`): the slow
     /// path tries that hook first.
     py_hook: Cell<u64>,
+    /// The class version under which a receiver's Python `__getattr__`
+    /// was last called directly for the site's read with the class's half
+    /// of the default lookup settled by that version (see [`hook_call`]):
+    /// the slow path calls the hook first.
+    py_hook_call: Cell<u64>,
     /// A receiver's class's native `__getattribute__` hook, for the
     /// class's version (see [`native_hook`]).
     hook: std::cell::RefCell<Option<(u64, Rc<crate::object::BuiltinFn>)>>,
@@ -10758,37 +10763,61 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // A missing attribute a class's pure leaf `__getattr__` answers,
         // evaluated in place ahead of the lanes that can't.
         if let Object::Instance(inst) = &*at {
-            if inst
-                .cls_raw()
-                .dunder(crate::types::Dunder::GetAttr)
-                .present()
-            {
+            let cls = inst.cls_raw();
+            if cls.dunder(crate::types::Dunder::GetAttr).present() {
                 let code = &*site.code;
                 let arg = code.instructions[site.pc as usize].arg;
-                if let Some(v) = code
-                    .names
-                    .get(arg as usize)
-                    .and_then(|name| (*(*st).interp).leaf_getattr_hook(&*at, name, code, arg))
-                {
-                    // (Kept only where the class's half of the lookup is
-                    // settled by its version: see `leaf_getattr_hook_known`.)
-                    if code
-                        .names
-                        .get(arg as usize)
-                        .is_some_and(|name| Interpreter::getattr_hook_class_misses(inst, name))
+                // (The default lookup's certain miss, checked once for
+                // both of the hook's lanes.)
+                if let Some(name) = code.names.get(arg as usize).filter(|name| {
+                    !crate::object::exotic_str_keys_possible()
+                        && Interpreter::default_getattribute(cls)
+                        && crate::default_lookup_misses(&*at, name, true)
+                }) {
+                    // (A memo is kept only where the class's half of the
+                    // lookup is settled by its version: see
+                    // `leaf_getattr_hook_known`.)
+                    let settled = Interpreter::getattr_hook_class_misses(inst, name);
+                    let ver = cls.attr_version.get();
+                    if let Some(v) =
+                        (*(*st).interp).leaf_getattr_hook_run(inst, &*at, name, code, arg)
                     {
-                        site.py_hook.set(inst.cls_raw().attr_version.get());
-                    }
-                    if local {
-                        (*st).stack.add(site.slot as usize).write(v);
-                    } else {
-                        if !droppable(&*at) {
-                            drop(v);
-                            return left(st, site.pc, site.last, site.slot as usize + 1);
+                        if settled {
+                            site.py_hook.set(ver);
                         }
-                        crate::drop_hot(std::mem::replace(&mut *at, v));
+                        if local {
+                            (*st).stack.add(site.slot as usize).write(v);
+                        } else {
+                            if !droppable(&*at) {
+                                drop(v);
+                                return left(st, site.pc, site.last, site.slot as usize + 1);
+                            }
+                            crate::drop_hot(std::mem::replace(&mut *at, v));
+                        }
+                        return 0;
                     }
-                    return 0;
+                    // A hook that runs as an activation (a loop, a call or
+                    // a handler in its body): none of the reads below can
+                    // answer, so the hook is called now, directly where it
+                    // has native code.
+                    if !site.direct.is_null()
+                        && !(*st).sw.is_null()
+                        && code.instructions[site.pc as usize].op == OpCode::LoadAttr
+                    {
+                        if settled {
+                            site.py_hook_call.set(ver);
+                        }
+                        if let Some(r) = hook_call(&mut *st, site, at, local, inst, name) {
+                            return r;
+                        }
+                        if local || droppable(&*at) {
+                            let (pc, slot) = (site.pc as usize, site.slot as usize);
+                            let r = attr_lane(&mut *st, pc, slot, at, u64::from(local));
+                            if r != CALL_DECLINED {
+                                return r;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11468,6 +11497,13 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property whose pure leaf getter the site ran for this
+                // class version (a data descriptor: it wins over every
+                // read below), evaluated ahead of the memos that can't
+                // answer it.
+                if site_property_leaf(&mut *st, site, at, true) {
+                    return 0;
+                }
                 // A named tuple's field, as its stamp remembers it: no memo
                 // `h_attr_local` probes holds a field descriptor's answer.
                 if let Some(v) = tuple_stamp_hit(site, inst) {
@@ -11487,6 +11523,11 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                     }) {
                         (*st).stack.add(slot).write(v);
                         return 0;
+                    }
+                }
+                if ver != 0 && site.py_hook_call.get() == ver {
+                    if let Some(r) = hook_call_known(st, site, at, true, inst) {
+                        return r;
                     }
                 }
                 // An exception's pseudo-slot (`e.args`), as the site found
@@ -11530,9 +11571,6 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                     .or_else(|| inst_builtin_bound(site, inst, &*at))
                 {
                     (*st).stack.add(slot).write(v);
-                    return 0;
-                }
-                if site_property_leaf(&mut *st, site, at, true) {
                     return 0;
                 }
                 if let Some(v) =
@@ -12447,6 +12485,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property whose pure leaf getter the site ran for this
+                // class version, as `attr_local_slow` takes it first.
+                if site_property_leaf(&mut *st, site, at, false) {
+                    return 0;
+                }
                 // A natively served value's public field (`d.year` of a
                 // global or of an attribute's value), as `attr_local_slow`
                 // reads it ahead of the site's memos.
@@ -12475,6 +12518,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     }) {
                         crate::drop_hot(std::mem::replace(&mut *at, v));
                         return 0;
+                    }
+                }
+                if ver != 0 && site.py_hook_call.get() == ver {
+                    if let Some(r) = hook_call_known(st, site, at, false, inst) {
+                        return r;
                     }
                 }
                 // An exception's pseudo-slot, as `attr_local_slow` reads it.
@@ -12512,9 +12560,6 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     if receiver_leaves(at, v) {
                         return 0;
                     }
-                }
-                if site_property_leaf(&mut *st, site, at, false) {
-                    return 0;
                 }
                 let v = class_poly_hit(site, inst, &*at)
                     .or_else(|| instance_class_read(site, inst))
@@ -15367,6 +15412,113 @@ unsafe fn property_call(
     }
 }
 
+/// `recv.name` at `site` by the class's Python `__getattr__`, the default
+/// lookup known to miss: the hook called directly, as [`property_call`]
+/// calls a getter (`[recv]` becomes the call `[hook, recv, name]`). `None`
+/// touched nothing (a hook without native code, or one the direct call
+/// doesn't bind).
+///
+/// # Safety
+///
+/// As [`h_property`]'s, with a switch and a direct site; `at` holds the
+/// instance `inst`.
+unsafe fn hook_call(
+    st: &mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    inst: &Rc<crate::types::PyInstance>,
+    name: &str,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let hook = Interpreter::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::GETATTR_FN),
+            "__getattr__",
+        )?;
+        let code = &*site.code;
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        {
+            let hcode = hook.code();
+            if hcode.arg_count != 2
+                || hcode.kwonly_count != 0
+                || hcode.has_varargs
+                || hcode.has_varkeywords
+                || hcode.is_generator
+                || hcode.is_coroutine
+                || hcode.is_async_generator
+            {
+                return None;
+            }
+            // (A hook that can't evaluate as a leaf: the slow path stops
+            // trying it as one.)
+            if !crate::code_is_pure_leaf(&hcode) {
+                site.py_hook.set(0);
+            }
+        }
+        let name = crate::code_name_str(code, code.instructions[pc].arg, name);
+        let base = st.stack.add(slot);
+        if local {
+            base.add(1).write(crate::clone_hot(&*at));
+        } else {
+            base.add(1).write(base.read());
+        }
+        base.write(Object::Function(hook));
+        base.add(2).write(name);
+        let r = direct_call_out(st, pc, slot, slot + 3, &mut *site.direct, None);
+        if r.is_none() {
+            drop(base.add(2).read());
+            let f = base.read();
+            if let Object::Function(f) = &f {
+                let code = f.code();
+                if let Some(ext) = crate::code_vm_ext(&code) {
+                    ext.frame_jit
+                        .warm_switched(&code, ext, code.varnames.len().max(2));
+                }
+            }
+            if local {
+                crate::drop_hot_at(base.add(1));
+            } else {
+                base.write(base.add(1).read());
+            }
+            drop(f);
+        }
+        r
+    }
+}
+
+/// [`hook_call`] at a site whose memo vouches for the class's half of the
+/// default lookup (see `AttrSite::py_hook_call`): only the instance's own
+/// half is probed.
+///
+/// # Safety
+///
+/// As [`h_attr_stack`]'s; `at` holds the instance `inst`.
+#[inline(never)]
+unsafe fn hook_call_known(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    inst: &Rc<crate::types::PyInstance>,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if site.direct.is_null() || (*st).sw.is_null() {
+            return None;
+        }
+        let code = &*site.code;
+        let name = code
+            .names
+            .get(code.instructions[site.pc as usize].arg as usize)?;
+        if !Interpreter::getattr_hook_inst_misses(inst, name) {
+            return None;
+        }
+        hook_call(&mut *st, site, at, local, inst, name)
+    }
+}
+
 /// [`h_property`]'s read through the site's cached getter when it's a pure
 /// leaf (no native body of its own: it never runs as an activation), which
 /// evaluates in place, as the core loop's arm does: `Some` with the value
@@ -15866,15 +16018,26 @@ unsafe extern "C" fn h_call_site(
             }
             site.retry -= 1;
         } else if matches!(callee, Object::Type(_)) {
-            // `str(obj)` through a Python `__str__` (see `str_call`).
             if argc == 1
                 && matches!(callee, Object::Type(t) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().str_))
-                && matches!(&*at.add(2), Object::Instance(_))
+                && matches!(&*at.add(1), Object::Unbound)
             {
-                let lenu = len as usize;
-                let pc = (pc_argc & u64::from(u32::MAX)) as usize;
-                if let Some(r) = str_call(&mut *st, site, pc, lenu - 3, lenu) {
-                    return r;
+                // `str(s)` of an exact `str` is `s` itself: the string
+                // takes the callee's slot (the class, a builtin, goes with
+                // a plain decrement).
+                if matches!(&*at.add(2), Object::Str(_)) {
+                    let s = at.add(2).read();
+                    drop(std::mem::replace(&mut *at, s));
+                    (*st).len = len as usize - 2;
+                    return 0;
+                }
+                // `str(obj)` through a Python `__str__` (see `str_call`).
+                if matches!(&*at.add(2), Object::Instance(_)) {
+                    let lenu = len as usize;
+                    let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+                    if let Some(r) = str_call(&mut *st, site, pc, lenu - 3, lenu) {
+                        return r;
+                    }
                 }
             }
             return h_call_ctor(st, code, ext, pc_argc, len);
@@ -18377,7 +18540,11 @@ unsafe fn str_call(
         let Object::Instance(inst) = &*at.add(2) else {
             return None;
         };
-        if let Some(v) = Interpreter::native_text(inst, false) {
+        // (A `str` subclass that keeps `str`'s own `__str__`: its payload,
+        // on one remembered verdict, ahead of the kinds below.)
+        if let Some(v) =
+            Interpreter::str_payload(inst).or_else(|| Interpreter::native_text(inst, false))
+        {
             return Some(text_in_place(s, pc, start, v));
         }
         // (Or the `__repr__` that `object.__str__` calls.)
@@ -28074,6 +28241,7 @@ impl<'a> Lower<'a> {
             descr: Cell::new(false),
             no_descr: Cell::new(0),
             py_hook: Cell::new(0),
+            py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),
             type_attr: std::cell::RefCell::new(None),
             class_poly: Default::default(),

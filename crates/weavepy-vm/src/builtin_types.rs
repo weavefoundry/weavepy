@@ -4807,6 +4807,45 @@ pub(crate) fn exc_init(args: &[Object]) -> Result<Object, RuntimeError> {
     }
 }
 
+/// [`exc_init`] called with keywords: the fields CPython's `*_init` slots
+/// take by keyword (`AttributeError(name=, obj=)`, `NameError(name=)`,
+/// `ImportError(name=, path=, name_from=)`), for a subclass constructed
+/// through the inherited `__init__` or one that passes them on to
+/// `super().__init__`. Any other keyword is refused as CPython refuses it.
+fn exc_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if !kwargs.is_empty() {
+        let Some(Object::Instance(inst)) = args.first() else {
+            return Err(crate::error::type_error(
+                "BaseException() takes no keyword arguments".to_owned(),
+            ));
+        };
+        let bt = builtin_types();
+        let cls = inst.cls();
+        let (family, allowed): (&str, &[&str]) = if cls.is_subclass_of(&bt.import_error) {
+            ("ImportError", &["name", "path", "name_from"])
+        } else if cls.is_subclass_of(&bt.attribute_error) {
+            ("AttributeError", &["name", "obj"])
+        } else if cls.is_subclass_of(&bt.name_error) {
+            ("NameError", &["name"])
+        } else {
+            return Err(crate::error::type_error(format!(
+                "{}() takes no keyword arguments",
+                cls.name
+            )));
+        };
+        if let Some((k, _)) = kwargs.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+            return Err(crate::error::type_error(format!(
+                "{family}() got an unexpected keyword argument '{k}'"
+            )));
+        }
+        // (Exception pseudo-slots: the class's slot descriptors read them.)
+        for (k, v) in kwargs {
+            inst.slot_set(k, v.clone());
+        }
+    }
+    exc_init(args)
+}
+
 /// CPython's `BaseException.__str__` — `str(args[0])` for a single
 /// argument, tuple repr for several. Module-scope for the docs surface
 /// pass (see [`exc_init`]).
@@ -5157,7 +5196,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
             name: "__init__",
             binds_instance: true,
             call: Box::new(exc_init),
-            call_kw: None,
+            call_kw: Some(Box::new(exc_init_kw)),
         })),
     );
     dict.insert(

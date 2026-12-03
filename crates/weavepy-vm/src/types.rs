@@ -281,6 +281,10 @@ pub(crate) enum Verdict {
     /// `float(x)` of its instances convert their payloads (see
     /// `Interpreter::leaf_type_call`).
     NumConvPlain = 30,
+    /// The class's plain instances are always true: a Python class under
+    /// the default attribute access with neither `__bool__` nor `__len__`
+    /// (see `instance_always_true`); `name` unused.
+    AlwaysTrue = 31,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -3774,6 +3778,11 @@ pub(crate) fn slot_key(name: &str) -> DictKey {
 #[cfg(target_pointer_width = "64")]
 const EXC_TAIL_LEN: usize = 4;
 
+/// An `AttributeError`'s layout (`args`, `name`, `obj`, then the tail):
+/// [`SlotStorage::laid_out_pair_mut`] knows its two fields' places.
+#[cfg(target_pointer_width = "64")]
+static EXC_NAME_OBJ_LAYOUT: std::sync::OnceLock<SharedSlice<DictKey>> = std::sync::OnceLock::new();
+
 /// The shared slot layout of an exception instance whose families' own
 /// fields are `extra`: `args`, `extra`, then the [`ExcTail`] pseudo-slots,
 /// which raising and chaining populate. `None` for a shape without one
@@ -3784,13 +3793,12 @@ fn exception_layout(extra: &[&'static str]) -> Option<SharedSlice<DictKey>> {
     static PLAIN: Layout = Layout::new();
     static VALUE: Layout = Layout::new();
     static MSG: Layout = Layout::new();
-    static NAME_OBJ: Layout = Layout::new();
     static NAME: Layout = Layout::new();
     let cell = match extra {
         [] => &PLAIN,
         ["value"] => &VALUE,
         ["msg"] => &MSG,
-        ["name", "obj"] => &NAME_OBJ,
+        ["name", "obj"] => &EXC_NAME_OBJ_LAYOUT,
         ["name"] => &NAME,
         _ => return None,
     };
@@ -4694,6 +4702,17 @@ impl SlotStorage {
         let SlotsMut::Fixed(layout, values) = self.view_mut() else {
             return None;
         };
+        // (An `AttributeError`'s own layout: both places are fixed.)
+        if a == "name"
+            && b == "obj"
+            && values.len() > 2
+            && EXC_NAME_OBJ_LAYOUT
+                .get()
+                .is_some_and(|shared| SharedSlice::ptr_eq(layout, shared))
+        {
+            let (head, tail) = values.split_at_mut(2);
+            return Some((&mut head[1], &mut tail[0]));
+        }
         let pos = |name: &str| {
             layout.iter().position(
                 |key| matches!(&key.0, Object::Str(stored) if slot_name_eq(stored.as_ref(), name)),

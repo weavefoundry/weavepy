@@ -8191,9 +8191,20 @@ impl Interpreter {
                             }
                         }
                     } else {
-                        let result = self.inline_finish(&mut done, exit);
+                        let raised = matches!(
+                            &exit,
+                            QuietExit::Outcome {
+                                stepped: Err(RuntimeError::PyException(_)),
+                                ..
+                            }
+                        );
                         match inl.last_mut() {
-                            None => self.inline_deliver(frame, done, result),
+                            None => {
+                                let hook = Self::attr_hook_receiver(frame, &done, raised);
+                                let result = self.inline_finish(&mut done, exit);
+                                self.attr_hook_context(frame, done.call_pc, &result, hook);
+                                self.inline_deliver(frame, done, result)
+                            }
                             Some(caller) => {
                                 let caller = &mut **caller;
                                 // SAFETY: as above.
@@ -8202,6 +8213,9 @@ impl Interpreter {
                                 } else {
                                     &mut caller.frame
                                 };
+                                let hook = Self::attr_hook_receiver(caller_frame, &done, raised);
+                                let result = self.inline_finish(&mut done, exit);
+                                self.attr_hook_context(caller_frame, done.call_pc, &result, hook);
                                 self.inline_deliver(caller_frame, done, result)
                             }
                         }
@@ -11811,10 +11825,28 @@ impl Interpreter {
         let Object::Instance(inst) = recv else {
             return None;
         };
-        if crate::object::exotic_str_keys_possible() || !inst_dict_misses(inst, name) {
+        if crate::object::exotic_str_keys_possible()
+            || !inst_dict_misses(inst, name)
+            || inst
+                .native
+                .get()
+                .is_some_and(|p| !payload_class_misses(p, name))
+        {
             return None;
         }
         self.leaf_getattr_hook_run(inst, recv, name, code, name_idx)
+    }
+
+    /// The instance's own half of the default lookup's certain miss, for
+    /// a site whose memo vouches for the class's (see
+    /// [`Self::getattr_hook_class_misses`]).
+    pub(crate) fn getattr_hook_inst_misses(inst: &PyInstance, name: &str) -> bool {
+        !crate::object::exotic_str_keys_possible()
+            && inst_dict_misses(inst, name)
+            && inst
+                .native
+                .get()
+                .is_none_or(|p| payload_class_misses(p, name))
     }
 
     /// Whether `inst`'s class (at its current version) certainly lacks
@@ -11822,7 +11854,11 @@ impl Interpreter {
     /// take [`Self::leaf_getattr_hook_known`] for that version.
     pub(crate) fn getattr_hook_class_misses(inst: &PyInstance, name: &str) -> bool {
         let cls = inst.cls_raw();
-        inst.native.get().is_none()
+        // (A built-in subclass's instance: its payload's class lacks the
+        // name too, for good.)
+        inst.native
+            .get()
+            .is_none_or(|p| payload_class_misses(p, name))
             && inst.c_body.get() == 0
             && cls.native_kind.get() == 0
             && !cls.flags.is_builtin
@@ -29150,6 +29186,11 @@ impl Interpreter {
             let shell = self.push_lean_shell(&done.frame, done.frame.pc);
             done.act.shell = Some(shell);
         }
+        let mut tmp = None;
+        // SAFETY: the caller is the innermost remaining activation.
+        let (cframe, clast, _) = unsafe { sw.activation(depth - 1, &mut tmp) };
+        // SAFETY: as above.
+        let hook = Self::attr_hook_receiver(unsafe { &*cframe }, &done, true);
         let result = self.inline_finish(
             &mut done,
             QuietExit::Outcome {
@@ -29158,9 +29199,8 @@ impl Interpreter {
             },
         );
         done.clean = false;
-        let mut tmp = None;
-        // SAFETY: the caller is the innermost remaining activation.
-        let (cframe, clast, _) = unsafe { sw.activation(depth - 1, &mut tmp) };
+        // SAFETY: as above.
+        self.attr_hook_context(unsafe { &*cframe }, done.call_pc, &result, hook);
         // SAFETY: as above.
         let entry = unsafe { self.inline_deliver(&mut *cframe, done, result) };
         sw.cur = cframe;
@@ -37843,8 +37883,46 @@ impl Interpreter {
             }
             return None;
         }
-        if cls.native_kind.get() != 0 || inst.native.get().is_some() {
+        if cls.native_kind.get() != 0 {
             return None;
+        }
+        // A built-in subclass's instance (`hasattr(token, "encode")` over
+        // `str` and `list` subclasses): its own value, a plain class value
+        // it doesn't shadow, a method that is there to find (the class's,
+        // or one of its payload's kind), or the default for a name that
+        // certainly misses.
+        if let Some(payload) = inst.native.get() {
+            if !Self::default_getattribute(cls) {
+                return None;
+            }
+            return match cls.lookup(name) {
+                None => {
+                    if let Some(v) = inst.attr_get_str(name) {
+                        return Some(v);
+                    }
+                    if probe
+                        && !name.starts_with('_')
+                        && builtins::method_memo_tag(payload).is_some()
+                        && builtins::lookup_method(payload, name).is_some()
+                    {
+                        return Some(Object::Bool(true));
+                    }
+                    default
+                        .filter(|_| attr_certainly_missing(recv, name))
+                        .cloned()
+                }
+                Some(
+                    v @ (Object::Int(_)
+                    | Object::Float(_)
+                    | Object::Bool(_)
+                    | Object::None
+                    | Object::Str(_)
+                    | Object::Bytes(_)
+                    | Object::Tuple(_)),
+                ) => Some(inst.attr_get_str(name).unwrap_or(v)),
+                Some(Object::Function(_) | Object::Builtin(_)) if probe => Some(Object::Bool(true)),
+                Some(_) => None,
+            };
         }
         // The class's part, remembered for its version (see
         // `instance_getattr_memo`): nothing on the class, or a slot.
@@ -45870,33 +45948,94 @@ impl Interpreter {
                     }
                 }
             }
-            // CPython's `PyObject_GetAttr` augments *any* propagating
-            // AttributeError — internal or user-raised (`__getattr__`,
-            // property getters) — with `.name`/`.obj` for the
-            // "Did you mean" machinery, provided neither is already set
-            // (`set_attribute_error_context` in Objects/object.c).
-            if self.is_attribute_error(err) {
-                if let RuntimeError::PyException(pe) = err {
-                    if let Object::Instance(inst) = &pe.instance {
-                        if attr_error_context_laid_out(inst, obj, name) {
-                            return result;
-                        }
-                        let need = matches!(
-                            crate::builtin_types::exc_attr(inst, "name"),
-                            None | Some(Object::None)
-                        ) && matches!(
-                            crate::builtin_types::exc_attr(inst, "obj"),
-                            None | Some(Object::None)
-                        );
-                        if need {
-                            inst.slot_set("name", Object::from_str(name));
-                            inst.slot_set("obj", obj.clone());
-                        }
-                    }
-                }
-            }
+            self.attr_error_context(err, obj, name);
         }
         result
+    }
+
+    /// CPython's `PyObject_GetAttr` augments *any* propagating
+    /// AttributeError — internal or user-raised (`__getattr__`, property
+    /// getters) — with `.name`/`.obj` for the "Did you mean" machinery,
+    /// provided neither is already set (`set_attribute_error_context` in
+    /// Objects/object.c): `err`, out of the read of `obj.name`.
+    fn attr_error_context(&self, err: &RuntimeError, obj: &Object, name: &str) {
+        if !self.is_attribute_error(err) {
+            return;
+        }
+        let RuntimeError::PyException(pe) = err else {
+            return;
+        };
+        let Object::Instance(inst) = &pe.instance else {
+            return;
+        };
+        if attr_error_context_laid_out(inst, obj, name) {
+            return;
+        }
+        let need = matches!(
+            crate::builtin_types::exc_attr(inst, "name"),
+            None | Some(Object::None)
+        ) && matches!(
+            crate::builtin_types::exc_attr(inst, "obj"),
+            None | Some(Object::None)
+        );
+        if need {
+            inst.slot_set("name", Object::from_str(name));
+            inst.slot_set("obj", obj.clone());
+        }
+    }
+
+    /// The receiver of the attribute hook `done` ran for its caller's
+    /// `LOAD_ATTR` (see [`Self::try_inline_attr_hook`]: a `__getattr__` or
+    /// `__getattribute__` of `(self, name)`, called at `caller`'s
+    /// instruction `done.call_pc`), when it is leaving with an exception:
+    /// held across the activation's unwinding for
+    /// [`Self::attr_hook_context`]. `None` for any other activation.
+    fn attr_hook_receiver(caller: &Frame, done: &InlineAct, raised: bool) -> Option<Object> {
+        if !raised || done.gen.is_some() {
+            return None;
+        }
+        let ins = caller.code.instructions.get(done.call_pc)?;
+        if ins.op != OpCode::LoadAttr {
+            return None;
+        }
+        let Object::Function(f) = &done.callable else {
+            return None;
+        };
+        if f.code().arg_count != 2 {
+            return None;
+        }
+        // SAFETY: the activation's own locals, read while nothing runs.
+        match unsafe { done.frame.locals.slots() }.first() {
+            Some(recv @ Object::Instance(_)) => Some(recv.clone()),
+            _ => None,
+        }
+    }
+
+    /// An attribute hook's exception `result` on its way to the read that
+    /// called the hook (`recv`: see [`Self::attr_hook_receiver`]): an
+    /// `AttributeError` takes the read's name and receiver, as the full
+    /// read's does (see [`Self::attr_error_context`]).
+    fn attr_hook_context(
+        &mut self,
+        caller: &Frame,
+        call_pc: usize,
+        result: &Result<Object, RuntimeError>,
+        recv: Option<Object>,
+    ) {
+        let Some(recv) = recv else {
+            return;
+        };
+        if let Err(err) = result {
+            let name = caller
+                .code
+                .instructions
+                .get(call_pc)
+                .and_then(|ins| caller.code.names.get(ins.arg as usize));
+            if let Some(name) = name {
+                self.attr_error_context(err, &recv, name);
+            }
+        }
+        self.release(recv);
     }
 
     fn load_attr_inner(&mut self, obj: &Object, name: &str) -> Result<Object, RuntimeError> {
@@ -48297,10 +48436,28 @@ impl Interpreter {
         // shared list, `c.bit_length()` reads the wrapped int, etc.).
         // Dunders are excluded: those route through dedicated protocol
         // paths and must not be hijacked here.
+        //
+        // A miss depends on the payload's class and the name alone: it is
+        // remembered there (for names that are no dunder at all), so the
+        // next read builds no second `AttributeError`, and `hasattr`, a
+        // `getattr` default and a caught miss none of the lookup either
+        // (see `default_lookup_misses`).
         if !(name.starts_with("__") && name.ends_with("__")) {
-            if let Some(native) = inst.native.get() {
+            if let Some(native) = inst
+                .native
+                .get()
+                .filter(|p| name.starts_with("__") || !payload_class_misses(p, name))
+            {
                 let native = native.clone();
-                if let Ok(v) = self.load_attr(&native, name) {
+                let found = self.load_attr(&native, name);
+                if let Err(e) = &found {
+                    if !name.starts_with("__") && self.is_attribute_error(e) {
+                        if let Some(c) = builtin_value_class(&native) {
+                            c.verdict_record(crate::types::Verdict::ValueAttrMissing, name, true);
+                        }
+                    }
+                }
+                if let Ok(v) = found {
                     // The dict view methods rebind to the *instance*
                     // (CPython's `A().keys().__self__` is the instance):
                     // `dict_self` unwraps it again, and the view pins the
@@ -54531,10 +54688,13 @@ impl Interpreter {
     /// attribute-lookup failures.
     fn is_attribute_error(&self, err: &RuntimeError) -> bool {
         match err {
-            RuntimeError::PyException(pe) => crate::builtin_types::instance_is_subclass(
-                &pe.instance,
-                &builtin_types().attribute_error,
-            ),
+            RuntimeError::PyException(pe) => {
+                let class = &builtin_types().attribute_error;
+                // (The class itself, the commonest, by identity.)
+                matches!(&pe.instance, Object::Instance(inst)
+                    if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(class)))
+                    || crate::builtin_types::instance_is_subclass(&pe.instance, class)
+            }
             RuntimeError::Internal(_) => false,
         }
     }
@@ -73456,8 +73616,20 @@ impl Interpreter {
         // in place without the per-slot probes below.
         if families & !(EXC_CUSTOM_INIT | EXC_FAM_GROUP) == 0 {
             let args_tuple = Object::tuple_from_slice(args);
-            let inst =
-                PyInstance::with_slots(cls, crate::types::SlotStorage::exception(args_tuple, []));
+            // (An `AttributeError`'s `name` and `obj` are laid out unset,
+            // as a natively built one's are: the attribute read it
+            // propagates through, a `__getattr__`'s caller, stores them in
+            // place. See `attr_error_context_laid_out`.)
+            let slots = if Rc::ptr_eq(&cls, &crate::builtin_types::builtin_types().attribute_error)
+            {
+                crate::types::SlotStorage::exception(
+                    args_tuple,
+                    [("name", Object::Unbound), ("obj", Object::Unbound)],
+                )
+            } else {
+                crate::types::SlotStorage::exception(args_tuple, [])
+            };
+            let inst = PyInstance::with_slots(cls, slots);
             let obj = Object::Instance(Rc::new(inst));
             // See the GC note at the end.
             if args.iter().any(|x| !crate::gc_trace::is_atomic(x)) {
@@ -85190,9 +85362,11 @@ impl CoreSwitch {
 /// for everything after (each phase is left for good).
 /// A draining consumer's sink for a lean generator resume's yields (see
 /// [`Interpreter::sum_fold`]): `sum()`'s running total, which takes
-/// scalars, `list()`'s item buffer, which takes anything, or `all()` /
-/// `any()`'s scan, which takes an item whose truth is known natively and
-/// isn't the deciding one (`Truth(true)` for `any`).
+/// scalars and, once the total is a list of its own, exact lists;
+/// `list()`'s item buffer, which takes anything; or `all()` / `any()`'s
+/// scan, which takes an item whose truth is known natively and isn't the
+/// deciding one (`Truth(true)` for `any`): a scalar, or a heap value
+/// [`fold_heap_truth`] knows.
 #[derive(Clone, Copy)]
 enum FoldSink {
     Sum(*mut SumState),
@@ -85215,9 +85389,10 @@ impl FoldSink {
     #[inline(always)]
     unsafe fn fold(self, top: *mut Object) -> bool {
         match self {
-            // A scalar has no drop glue.
+            // A scalar has no drop glue; a list's items are copied to the
+            // total before the list is released, so nothing dies with it.
             // SAFETY: the caller's contract.
-            Self::Sum(acc) => unsafe { (*acc).add_scalar(&*top) },
+            Self::Sum(acc) => unsafe { (*acc).add_scalar(&*top) || (*acc).fold_list(top) },
             Self::Collect(out) => {
                 // SAFETY: the yielded value moves out.
                 unsafe { (*out).push(top.read()) };
@@ -85256,7 +85431,15 @@ impl FoldSink {
                 Object::Int(i) => (*i != 0) != decides,
                 Object::Float(x) => (*x != 0.0) != decides,
                 Object::None => decides,
-                _ => false,
+                v => match fold_heap_truth(v) {
+                    Some(truth) if truth != decides => {
+                        // SAFETY: the value moves out; its release runs no
+                        // code (see `fold_heap_truth`).
+                        drop(unsafe { top.read() });
+                        true
+                    }
+                    _ => false,
+                },
             },
         }
     }
@@ -85266,6 +85449,57 @@ impl FoldSink {
 // owns it, and cleared before that resume returns: an interpreter moved
 // between threads never carries a live one.
 unsafe impl Send for FoldSink {}
+
+/// The truth of a yielded heap value `v`, for `all()` / `any()`'s sink
+/// (see [`FoldSink::Truth`]): known with no code run, of a value whose
+/// release here runs none either: a `str`, or a container or plain
+/// instance another owner keeps alive (the list the generator walks, say),
+/// while nothing observes releases. `None` for the rest, which go back to
+/// the consumer.
+#[inline(never)]
+fn fold_heap_truth(v: &Object) -> Option<bool> {
+    if !Interpreter::core_drops_plain() {
+        return None;
+    }
+    if let Object::Str(s) = v {
+        return Some(!s.is_empty());
+    }
+    let word = v.strong_word()?;
+    // SAFETY: a counted variant's word, live while `v` is.
+    if unsafe { &*word }.load(std::sync::atomic::Ordering::Relaxed) <= 1 {
+        return None;
+    }
+    Some(match v {
+        Object::Tuple(t) => !t.is_empty(),
+        Object::Bytes(b) => !b.is_empty(),
+        Object::FrozenSet(s) => !s.is_empty(),
+        // SAFETY: (each) a read between two instructions.
+        Object::List(l) => !unsafe { l.peek() }?.is_empty(),
+        Object::Dict(d) => !unsafe { d.peek() }?.is_empty(),
+        Object::Set(s) => !unsafe { s.peek() }?.is_empty(),
+        Object::Instance(inst) if instance_always_true(inst) => true,
+        _ => return None,
+    })
+}
+
+/// Whether `inst` is true whatever it holds: a plain instance (no native
+/// payload or body) of a Python class under the default attribute access
+/// that has neither `__bool__` nor `__len__`, as `native_truth_of` finds
+/// one always true. Memoized per class until it or a base changes.
+fn instance_always_true(inst: &PyInstance) -> bool {
+    let cls = inst.cls_raw();
+    inst.native.get().is_none()
+        && inst.c_body.get() == 0
+        && cls.memo_verdict(crate::types::Verdict::AlwaysTrue, "", || {
+            cls.native_kind.get() == 0
+                && cls.c_ext_ptr.get() == 0
+                && !cls.flags.is_builtin
+                && !crate::object::exotic_str_keys_possible()
+                && Interpreter::default_getattribute(cls)
+                && cls.lookup("__bool__").is_none()
+                && cls.lookup("__len__").is_none()
+        })
+}
 
 enum SumState {
     Int(i64),
@@ -85360,6 +85594,38 @@ impl SumState {
             }
             SumState::Generic(_) | SumState::OwnList(_) => false,
         }
+    }
+
+    /// [`FoldSink::Sum`]'s fold of a yielded exact list at `top` onto a
+    /// total that is a list of the sum's own (see [`SumState::OwnList`]),
+    /// as [`Self::add`] extends it: the items are copied, then the list is
+    /// released, which frees no item (the total holds each) and so runs no
+    /// code. `false` touches nothing.
+    ///
+    /// # Safety
+    ///
+    /// `top` holds the yielded value.
+    #[inline(never)]
+    unsafe fn fold_list(&mut self, top: *mut Object) -> bool {
+        let SumState::OwnList(Object::List(total)) = self else {
+            return false;
+        };
+        // SAFETY: the caller's contract.
+        let Object::List(item) = (unsafe { &*top }) else {
+            return false;
+        };
+        if Rc::ptr_eq(item, total) || !Interpreter::core_drops_plain() {
+            return false;
+        }
+        // SAFETY: views dropped before anything else runs; the two lists
+        // are distinct.
+        let (Some(src), Some(dst)) = (unsafe { item.peek() }, unsafe { total.peek_mut() }) else {
+            return false;
+        };
+        dst.extend(src.iter().cloned());
+        // SAFETY: the value moves out.
+        drop(unsafe { top.read() });
+        true
     }
 
     fn add(&mut self, interp: &mut Interpreter, x: Object) -> Result<(), RuntimeError> {
@@ -87465,6 +87731,15 @@ fn builtin_value_class(obj: &Object) -> Option<Rc<TypeObject>> {
     .then(|| crate::builtins::class_of(obj))
 }
 
+/// Whether a built-in subclass instance's payload is known to lack the
+/// attribute `name`: a value of a built-in type whose class an earlier
+/// full read found without it (see `Verdict::ValueAttrMissing`).
+fn payload_class_misses(payload: &Object, name: &str) -> bool {
+    builtin_value_class(payload).is_some_and(|c| {
+        c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) == Some(true)
+    })
+}
+
 /// Whether `obj.name` certainly raises `AttributeError` without running
 /// any code: an ordinary instance under the default attribute protocol,
 /// with no class attribute of that name and none in its `__dict__`. A
@@ -87622,8 +87897,19 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
         return false;
     };
     let dunder = name.starts_with("__");
-    if inst.native.get().is_some() || inst.c_body.get() != 0 {
+    if inst.c_body.get() != 0 {
         return false;
+    }
+    // A built-in subclass's instance (`class TokenList(list)`) also reads
+    // its payload's attributes (`load_attr_instance_default`'s step 3c),
+    // which depend on the payload's class and the name alone: a name the
+    // full read found that class to lack (it records the miss there)
+    // misses for good. Dunders, which the payload supplies in other ways,
+    // never qualify.
+    if let Some(payload) = inst.native.get() {
+        if dunder || !payload_class_misses(payload, name) {
+            return false;
+        }
     }
     let cls = inst.cls();
     if cls.native_kind.get() != 0 {

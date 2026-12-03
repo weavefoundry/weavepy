@@ -4734,6 +4734,48 @@ branch and pull request.
     other generator gap (1.7 times CPython's cost on the
     `generators_tree` fixture's walk): its profile is flat, about 990
     instructions for each resume of a collapsed chain.
+  - Attribute hooks and misses on subclasses of built-in types, and
+    generator expressions feeding `all()`, `any()`, `sum()` and
+    `str.join()` (2026-12-03). The `email` case of the everyday battery
+    pointed at both: its token classes subclass `list` and `str`, look
+    names up through `hasattr` and `__getattr__`, and fold themselves
+    with `''.join(str(x) for x in self)`, `all(x.ok for x in self)` and
+    `sum((x.defects for x in self), [])`. A missing attribute on an
+    instance of a `dict`, `list` or `str` subclass used to search the
+    payload's methods on every read; the miss is now one verdict per
+    class and name. A `__getattr__` hook that isn't a frameless leaf is
+    called directly from compiled code, with the site remembering that
+    the class half of the lookup misses, and a leaf hook that reads
+    `self[name]` works on a built-in subclass. An `AttributeError` that
+    leaves such a hook now carries `name` and `obj`, as CPython's does,
+    and the two are stored in place on the exception instead of in a
+    side table. `all()` and `any()` take strings, containers and plain
+    instances from the generator in place (an instance of a class with
+    neither `__bool__` nor `__len__` is true on one verdict), and
+    `sum(lists, [])` extends its total from each list. `str(s)` of an
+    exact string is the string with no call, `str()` of a `str`
+    subclass instance is its payload on one verdict, and a property
+    read is tried before the other lanes of a slow attribute site.
+    Against the previous build, in instructions per operation with
+    CPython's figure in parentheses: `d.x` through `__getattr__` on a
+    `dict` subclass 11,200 to 1,330 (1,240); the same on a `list`
+    subclass 12,400 to 1,440 (1,210); a non-leaf hook on a plain class
+    5,800 to 2,080 (1,800); `hasattr` of a missing name on a `list`
+    subclass 7,600 to 1,370 (640); `all(x.v for x in parts)` 9,100 to
+    4,600 (5,500); `all()` over a property 14,800 to 8,200 (7,100);
+    `sum((x.defects for x in parts), [])` 17,000 to 8,300 (7,700);
+    `''.join(str(x) for x in parts)` 16,800 to 13,000 (11,100); and
+    `[str(x) for x in parts]` 10,900 to 7,200 (6,800). Exception
+    subclasses also accept the keyword fields their bases define
+    (`name` and `obj` for `AttributeError`, `name` for `NameError`,
+    `name`, `path` and `name_from` for `ImportError`) and reject
+    unknown ones with CPython's message. The battery and the fixtures
+    are unchanged (geometric means 1.002 and 1.001). Still slow: a
+    hook that raises (`hasattr` of a name the hook refuses) is 2.1 to
+    3.3 times CPython's cost, most of it building and unwinding the
+    exception; a generator expression that reads a non-leaf property of
+    each item is 2.1 to 2.6 times; and `str.join` over a generator
+    keeps a fixed cost of about 2,000 instructions.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
