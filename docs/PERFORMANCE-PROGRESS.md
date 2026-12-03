@@ -4530,6 +4530,30 @@ branch and pull request.
     and `round(x, 2)` 1.59 to 1.12. A fractional power (`x ** y`) and
     the three-argument `pow` still run their Python code (1.9 and 5.6
     times).
+  - A small function called back by a builtin (`map`, `filter`,
+    `sorted`'s key, `reduce`) is evaluated without a frame, and compiled
+    once warm. Two things kept the compiled form slow. Its in-line read
+    of a global was guarded on the function object it was compiled for,
+    so a lambda, which is a new function each time its expression runs,
+    took the out-of-line read on every call; the guard is now the
+    function's globals and builtins, which those functions share. And a
+    call to another small function through a global went out of line to
+    that function's uncompiled form: only method calls were compiled in
+    line. A global callee that is a pure leaf is now compiled in line
+    behind a check that the register still holds that function (a
+    global's value arrives as a borrowed object, so the check reads its
+    tag and payload). The comparison dispatch ran its value-subclass
+    lanes on every pair of plain instances before reaching their own
+    method; a pair with no payload now skips them. Against CPython, for
+    a callback that calls a helper: `map` 1.10 to 0.62 times, `filter`
+    1.33 to 0.92, `reduce` 1.20 to 0.75, `sorted(key=...)` 1.14 to
+    0.83, `max` and `min` keys 1.12 to 0.77, `starmap` with
+    `accumulate` 1.54 to 1.17, a `bisect` key with `groupby` 1.24 to
+    0.98; a heap of instances with a Python `__lt__` 1.55 to 1.43, and
+    `in`, `index` and `count` over instances with a Python `__eq__` 1.38
+    to 1.30. A callback that isn't such a function (it loops, or takes
+    keywords) still pays about 1,300 instructions of call layers around
+    its compiled body.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

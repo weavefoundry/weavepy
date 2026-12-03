@@ -60801,17 +60801,22 @@ impl Interpreter {
         if let Some(r) = native_scalar_compare(a, b, op) {
             return Ok(r);
         }
-        // A named tuple (or another list or tuple subclass that keeps its
-        // base's comparisons) against one, or a plain list or tuple: the
-        // payloads' comparison.
-        if let Some((x, y, op)) = Self::seq_cmp_payloads(a, b, op) {
-            return self.dispatch_compare_op(x, y, op, globals);
-        }
-        // Likewise an `IntEnum` member (or another `int` or `float`
-        // subclass's instance that keeps its base's comparisons) against
-        // one, or a plain number.
-        if let Some((x, y)) = Self::num_cmp_payloads(a, b, op) {
-            return self.dispatch_compare_op(&x, &y, op, globals);
+        // (The two lanes below need an instance that carries a payload: a
+        // pair of plain instances, a heap's or a sort's items, skips them.)
+        let carries = |v: &Object| matches!(v, Object::Instance(i) if i.native.get().is_some());
+        if carries(a) || carries(b) {
+            // A named tuple (or another list or tuple subclass that keeps
+            // its base's comparisons) against one, or a plain list or
+            // tuple: the payloads' comparison.
+            if let Some((x, y, op)) = Self::seq_cmp_payloads(a, b, op) {
+                return self.dispatch_compare_op(x, y, op, globals);
+            }
+            // Likewise an `IntEnum` member (or another `int` or `float`
+            // subclass's instance that keeps its base's comparisons)
+            // against one, or a plain number.
+            if let Some((x, y)) = Self::num_cmp_payloads(a, b, op) {
+                return self.dispatch_compare_op(&x, &y, op, globals);
+            }
         }
         // A natively served pair (see `rich_compare_obj`), ahead of the
         // layers between here and there.

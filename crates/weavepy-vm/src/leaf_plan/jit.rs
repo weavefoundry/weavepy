@@ -125,6 +125,14 @@ const CTX_INTERP: i32 = std::mem::offset_of!(Ctx<'static>, interp) as i32;
 const I_MISSING: i32 = std::mem::offset_of!(Interpreter, globals_missing_any) as i32;
 /// Where native code finds the evaluation's own function.
 const TOP_F_OFFSET: i32 = TOP_OFFSET + std::mem::offset_of!(Frame, f) as i32;
+/// Where a function holds its globals and its builtins (each one
+/// pointer: native code compares them as words).
+const F_GLOBALS: i32 = std::mem::offset_of!(PyFunction, globals) as i32;
+const F_BUILTINS: i32 = std::mem::offset_of!(PyFunction, builtins) as i32;
+const _: () = assert!(
+    std::mem::size_of::<Rc<crate::sync::RefCell<crate::object::DictData>>>()
+        == std::mem::size_of::<usize>()
+);
 
 /// A class-attribute stamp's scalar tags (see `class_attr_fill`) and the
 /// register tags of the values they hold.
@@ -1822,17 +1830,33 @@ impl Lower<'_> {
         self.b.ins().jump(done, &hit_args);
     }
 
-    /// [`h_global`]'s cache in line: the frame runs its compile-time
-    /// function, whose globals still have the cached stamp, under the
-    /// cached value epoch. Jumps to `done` with the value's words, or to
-    /// `slow`.
+    /// [`h_global`]'s cache in line: the frame runs a function over its
+    /// compile-time function's globals and builtins, the globals still
+    /// have the cached stamp, and the value epoch is the cached one.
+    /// Jumps to `done` with the value's words, or to `slow`.
     fn inline_global(&mut self, fl: &FrameLower<'_>, cache: i64, done: Block, slow: Block) {
         let f = MemFlags::trusted();
         let ptr = self.ptr;
         if fl.depth == 0 {
-            // The evaluation's own function may be another with this code.
+            // The evaluation's own function may be another with this code
+            // (a lambda or a nested function, made anew each time its
+            // `def` runs): the namespaces are what the read depends on,
+            // and those functions share them.
+            // SAFETY: the compile-time function is alive (see
+            // `FrameLower::func`); each field is one pointer.
+            let (want_g, want_b) = unsafe {
+                let at = fl.func.cast::<u8>();
+                (
+                    at.add(F_GLOBALS as usize).cast::<usize>().read_unaligned(),
+                    at.add(F_BUILTINS as usize).cast::<usize>().read_unaligned(),
+                )
+            };
             let top = self.b.ins().load(ptr, f, self.ctx, TOP_F_OFFSET);
-            let other = self.b.ins().icmp_imm(IntCC::NotEqual, top, fl.func as i64);
+            let g = self.b.ins().load(ptr, f, top, F_GLOBALS);
+            let bi = self.b.ins().load(ptr, f, top, F_BUILTINS);
+            let other_g = self.b.ins().icmp_imm(IntCC::NotEqual, g, want_g as i64);
+            let other_b = self.b.ins().icmp_imm(IntCC::NotEqual, bi, want_b as i64);
+            let other = self.b.ins().bor(other_g, other_b);
             self.miss_if(other, slow);
         }
         // SAFETY: the frame's function is alive while its code runs (see
@@ -2242,6 +2266,90 @@ impl Lower<'_> {
         // extension and plan, which never move.
         let (cext, cplan) = unsafe { (&*std::ptr::from_ref(cext), &*std::ptr::from_ref(cplan)) };
         Some((f, ccode, cext, cplan))
+    }
+
+    /// [`Self::inline_target`] for a plain function call: the callee
+    /// register `at` was last filled by a global load, and that name is
+    /// bound to a pure-leaf function in the compile-time function's
+    /// globals now. A global's value reaches the register as a borrowed
+    /// object, so the call's guard reads it: the last two results are the
+    /// function value's tag byte and payload word.
+    #[allow(clippy::type_complexity)]
+    fn inline_global_target(
+        &self,
+        fl: &FrameLower<'_>,
+        i: usize,
+        at: u8,
+        argc: u8,
+    ) -> Option<(
+        (
+            Rc<PyFunction>,
+            Rc<CodeObject>,
+            &'static CodeConstObjects,
+            &'static LeafPlan,
+        ),
+        u8,
+        u64,
+    )> {
+        if fl.depth >= INLINE_DEPTH || (self.effect && fl.depth == 0 && fl.may_store[i]) {
+            return None;
+        }
+        let writer = fl.plan.ops[..i]
+            .iter()
+            .rev()
+            .find(|op| op.writes().contains(&Some(at)))?;
+        let Op::Global { pc, .. } = *writer else {
+            return None;
+        };
+        let name = fl
+            .code
+            .names
+            .get(fl.code.instructions.get(usize::from(pc))?.arg as usize)?;
+        // SAFETY: the compile-time function is alive (see
+        // `FrameLower::func`); a read that runs no code, the function
+        // cloned out of it at once. A value is at least two words: its
+        // tag byte first, a pointer payload in the second.
+        let (f, tag, word) = unsafe {
+            let held = (*(*fl.func).globals.as_ptr()).get(&crate::object::StrKey(name))?;
+            let Object::Function(f) = held else {
+                return None;
+            };
+            let at = std::ptr::from_ref(held).cast::<u8>();
+            (
+                f.clone(),
+                at.read(),
+                at.add(8).cast::<u64>().read_unaligned(),
+            )
+        };
+        // (The payload word must be the function's own pointer, or the
+        // guard below would not name it.)
+        // SAFETY: an `Rc` is one pointer word.
+        if word != unsafe { std::mem::transmute_copy::<Rc<PyFunction>, usize>(&f) } as u64 {
+            return None;
+        }
+        let ccode = f.code();
+        if !crate::code_is_pure_leaf(&ccode)
+            || !Interpreter::leaf_code_ok(&ccode)
+            || crate::leaf_arity(&ccode) != usize::from(argc)
+            || ccode.has_varkeywords
+        {
+            return None;
+        }
+        let cext = crate::code_vm_ext(&ccode)?;
+        let cplan = cext
+            .leaf_plan
+            .get_or_init(|| super::build(&ccode, cext).map(Box::new))
+            .as_deref()?;
+        if cplan
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. }))
+        {
+            return None;
+        }
+        // SAFETY: as in `inline_target`.
+        let (cext, cplan) = unsafe { (&*std::ptr::from_ref(cext), &*std::ptr::from_ref(cplan)) };
+        Some(((f, ccode, cext, cplan), tag, word))
     }
 
     /// Lower one op; whether it falls through to the next.
@@ -2912,23 +3020,55 @@ impl Lower<'_> {
     /// a guard, falling back to the helper.
     fn call_op(&mut self, fl: &FrameLower<'_>, i: usize, at: u8, argc: u8, pc: u16) -> Option<()> {
         let cont = self.b.create_block();
-        if let Some((f, ccode, cext, cplan)) = self.inline_target(fl, i, at, argc) {
-            // The guard: the register holds this function, called with an
-            // instance receiver, and the function still runs this code.
+        // A method call's callee takes its receiver; a plain function
+        // call's self slot is the empty one.
+        let target = match self.inline_target(fl, i, at, argc) {
+            Some(t) => Some((t, None)),
+            None => self
+                .inline_global_target(fl, i, at, argc)
+                .map(|(t, tag, word)| (t, Some((tag, word)))),
+        };
+        if let Some(((f, ccode, cext, cplan), held)) = target {
+            let method = held.is_none();
             let (tf, pf) = self.get(fl, at);
             let (ts, _) = self.get(fl, at + 1);
-            let is_fn = self.b.ins().icmp_imm(IntCC::Equal, tf, T_FN as i64);
-            let same = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, pf, Rc::as_ptr(&f) as i64);
-            let has_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_R as i64);
-            let ok = self.b.ins().band(is_fn, same);
-            let ok = self.b.ins().band(ok, has_self);
             let code_check = self.b.create_block();
             let inline = self.b.create_block();
             let generic = self.b.create_block();
-            self.b.ins().brif(ok, code_check, &[], generic, &[]);
+            match held {
+                // The guard: the register holds this function, called
+                // with an instance receiver, and (below) the function
+                // still runs this code.
+                None => {
+                    let is_fn = self.b.ins().icmp_imm(IntCC::Equal, tf, T_FN as i64);
+                    let same = self
+                        .b
+                        .ins()
+                        .icmp_imm(IntCC::Equal, pf, Rc::as_ptr(&f) as i64);
+                    let has_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_R as i64);
+                    let ok = self.b.ins().band(is_fn, same);
+                    let ok = self.b.ins().band(ok, has_self);
+                    self.b.ins().brif(ok, code_check, &[], generic, &[]);
+                }
+                // A global's: the register borrows an object that is this
+                // function (its tag, and its payload the function's
+                // pointer), and the self slot is the empty one.
+                Some((tag, word)) => {
+                    let is_obj = self.b.ins().icmp_imm(IntCC::Equal, tf, T_R as i64);
+                    let no_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_NULL as i64);
+                    let ok = self.b.ins().band(is_obj, no_self);
+                    let probe = self.b.create_block();
+                    self.b.ins().brif(ok, probe, &[], generic, &[]);
+                    self.b.switch_to_block(probe);
+                    let flags = MemFlags::trusted();
+                    let now_tag = self.b.ins().uload8(types::I64, flags, pf, 0);
+                    let now_word = self.b.ins().load(types::I64, flags, pf, 8);
+                    let same_tag = self.b.ins().icmp_imm(IntCC::Equal, now_tag, i64::from(tag));
+                    let same_word = self.b.ins().icmp_imm(IntCC::Equal, now_word, word as i64);
+                    let ok = self.b.ins().band(same_tag, same_word);
+                    self.b.ins().brif(ok, code_check, &[], generic, &[]);
+                }
+            }
             self.b.switch_to_block(code_check);
             let cell = f.code.as_ptr();
             // SAFETY: the cell holds an `Rc` (one pointer word); the guard
@@ -2952,10 +3092,15 @@ impl Lower<'_> {
             self.depth = self.depth.max(depth);
             let ret = Some((fl.tags[usize::from(at)], fl.pays[usize::from(at)], cont));
             let cfl = self.frame(cplan, &ccode, cext, fr, depth, ret, Rc::as_ptr(&f));
-            // The receiver and the arguments become the callee's first
-            // registers.
-            for k in 0..=usize::from(argc) {
-                let (t, p) = self.get(fl, at + 1 + k as u8);
+            // The receiver (a method's) and the arguments become the
+            // callee's first registers.
+            let (first, count) = if method {
+                (1, usize::from(argc) + 1)
+            } else {
+                (2, usize::from(argc))
+            };
+            for k in 0..count {
+                let (t, p) = self.get(fl, at + first + k as u8);
                 self.set(&cfl, k as u8, t, p);
             }
             self.b.ins().jump(cfl.blocks[0], &[]);
