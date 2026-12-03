@@ -128,6 +128,9 @@ fn op_native(code: &CodeObject, pc: usize) -> bool {
                 | OpCode::Swap
                 | OpCode::PopJumpIfNone
                 | OpCode::PopJumpIfNotNone
+                // (An exact tuple's or list's items, or the step stops
+                // there untouched: `for k, v in pairs: yield ...`.)
+                | OpCode::UnpackSequence
         ),
     }
 }
@@ -151,6 +154,12 @@ const CODE_NATIVE: u8 = 3;
 /// [`verdicts`]) sits above them.
 const CODE_MASK: u8 = 0x0f;
 const PROLOGUE_SHIFT: u32 = 4;
+/// Beside the verdicts in the table's byte: nothing here ever steps the
+/// body (its steady state is [`CODE_NO`], it has no `yield from` whose
+/// delegate could step in its place, and it's no sequence walk), so a
+/// resume declines on this bit alone (see
+/// [`Interpreter::gen_native_next`]).
+const NEVER_STEPS: u8 = 0x80;
 
 /// Whether `code` is a plain generator whose steady state, everything a
 /// resume can reach from a `yield`, is instructions a fast step runs
@@ -176,7 +185,7 @@ fn code_ok(code: &CodeObject) -> u8 {
 fn verdicts(code: &CodeObject, ext: &crate::CodeConstObjects) -> u8 {
     match ext.gen_fast.load(std::sync::atomic::Ordering::Relaxed) {
         0 => code_ok_scan(code, ext),
-        v => v,
+        v => v & !NEVER_STEPS,
     }
 }
 
@@ -438,7 +447,16 @@ fn code_ok_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> u8 {
         (_, Some(at)) => verdict(&[at + 1], true),
     };
     let v = v | (first << PROLOGUE_SHIFT);
-    ext.gen_fast.store(v, Ordering::Relaxed);
+    #[cfg(feature = "jit")]
+    let walks = match ext.gen_walk.load(Ordering::Relaxed) {
+        0 => walk_scan(code, ext),
+        walk => walk,
+    } > 1;
+    #[cfg(not(feature = "jit"))]
+    let walks = false;
+    let never = v & CODE_MASK == CODE_NO && !walks && !instrs.iter().any(|i| i.op == OpCode::Send);
+    ext.gen_fast
+        .store(v | if never { NEVER_STEPS } else { 0 }, Ordering::Relaxed);
     v
 }
 
@@ -1535,6 +1553,16 @@ impl Interpreter {
         level: u8,
     ) -> GenNext {
         use std::sync::atomic::Ordering;
+        // A body nothing below steps (a call in its loop, say), whatever
+        // its state: declined on its code's cached verdict, before any
+        // of the checks (160 instructions a resume otherwise, each ending
+        // in the same answer).
+        if g.code_ref().is_some_and(|code| {
+            crate::code_vm_ext_existing(code)
+                .is_some_and(|ext| ext.gen_fast.load(Ordering::Relaxed) & NEVER_STEPS != 0)
+        }) {
+            return GenNext::Declined;
+        }
         'lean: {
             if g.chain.get() != 0 || depth_cell.is_null() {
                 break 'lean;

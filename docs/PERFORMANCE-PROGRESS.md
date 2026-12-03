@@ -4707,6 +4707,33 @@ branch and pull request.
     cost from `map` (the second tier's entry costs about 1,000
     instructions a call), and a plan whose work is all property reads
     and calls gains nothing from being compiled.
+  - Generator bodies that unpack (2026-12-03). A generator whose loop
+    unpacks each item (`for k, v in pairs: yield v`, `for i, x in
+    enumerate(xs): yield i, x`, `for k, v in d.items(): yield k, v`)
+    lost the in-place resume, because the native step didn't admit
+    `UNPACK_SEQUENCE`; each `next` went through the registered resume
+    instead. The step now unpacks an exact tuple or list of the right
+    length, and stops untouched before anything else (another iterable,
+    a wrong length), which the full resume then unpacks or raises for.
+    And a body that no native step can run at all (one that calls a
+    function on every item, say) is marked once when it's scanned, so
+    each resume declines on one check instead of trying the step and
+    backing out. Per 100 items against the previous build: an unpacking
+    loop 115,000 to 80,000 instructions, an `enumerate` loop 167,000 to
+    121,000, a `d.items()` loop 178,000 to 144,000, a method yielding
+    `i, x` from `enumerate` 158,000 to 118,000, and `tuple(b for a, b
+    in pairs)` 37,000 to 22,000 (half of CPython's cost). The
+    battery and the fixtures are unchanged (geometric means 0.998 and
+    1.000). Still slow: these loops are 2.0 to 2.4 times CPython's
+    cost, and a body that calls (`yield str(x)`, `yield f(x)`,
+    `yield x.method()`) 1.6 to 2.8 times. A call can't join the native
+    step, which runs without the interpreter's switch and has no way to
+    leave part-way with an error pending, so those bodies take the
+    registered resume, about 360 instructions an item before the body
+    does any work. The recursive `yield from` of a tree walk is the
+    other generator gap (1.7 times CPython's cost on the
+    `generators_tree` fixture's walk): its profile is flat, about 990
+    instructions for each resume of a collapsed chain.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
