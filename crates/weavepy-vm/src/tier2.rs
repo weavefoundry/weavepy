@@ -448,6 +448,11 @@ struct DirectEntry {
     /// `true` = receiver-in-slot-0 shape ([`native_method_callable`]);
     /// `false` = all-scalar parameters ([`native_callable`]).
     method_shape: bool,
+    /// The leading locals a caller fills: the positional parameters, and
+    /// the keyword-only ones too when the body reads them at entry (a
+    /// caller that bound every parameter enters such a body; the
+    /// native-to-native lanes, which pass positionals only, never do).
+    nparams: usize,
 }
 
 /// Everything one successful compile produced (RFC 0069 — the pieces
@@ -2293,19 +2298,26 @@ impl JitState {
             };
             (a.clone(), a.code.clone())
         };
+        let argc = code.arg_count as usize;
+        let bound = argc + code.kwonly_count as usize;
         let method_shape = if native_callable(&art.cf, &code) {
-            Some(false)
+            Some((false, argc))
         } else if native_method_callable(&art.cf, &code) {
-            Some(true)
+            Some((true, argc))
+        } else if bound > argc && native_callable_n(&art.cf, &code, bound) {
+            // (Keyword-only parameters the body reads: a caller that
+            // bound them all fills their slots too.)
+            Some((false, bound))
         } else {
             None
         };
-        let out = method_shape.map(|method_shape| {
+        let out = method_shape.map(|(method_shape, nparams)| {
             StdRc::new(DirectEntry {
                 native: self.native_table_for(key),
                 method_native: self.method_native_table_for(key),
                 art,
                 method_shape,
+                nparams,
             })
         });
         if let Some(ce) = self.cache.get_mut(&key) {
@@ -2735,12 +2747,18 @@ fn marshalable_lane_ty(t: JitType) -> bool {
 /// - no cells (the analyzer rejects cell opcodes, so this is
 ///   defensive).
 fn native_callable(cf: &CompiledFrame, code: &CodeObject) -> bool {
+    native_callable_n(cf, code, code.arg_count as usize)
+}
+
+/// [`native_callable`] with the first `argc` locals as the parameters a
+/// caller fills (the positional ones, or those and the keyword-only ones
+/// after them).
+fn native_callable_n(cf: &CompiledFrame, code: &CodeObject, argc: usize) -> bool {
     // RFC 0070 WS2 — a compiled *generator* body is OSR-only: a call
     // must create the generator object, never run the body.
     if code.is_generator {
         return false;
     }
-    let argc = code.arg_count as usize;
     for j in 0..argc {
         match cf.local_types.get(j).copied().flatten() {
             Some(t) if marshalable_lane_ty(t) => {}
@@ -7499,6 +7517,12 @@ fn call_with_activation_shell<T>(
         tb_refs: std::sync::atomic::AtomicU32::new(0),
         departed: crate::object::Departed::default(),
     });
+    // The callers still waiting on the pending list (a lean activation
+    // whose builtin, `map` or a sort, called this one) are older than this
+    // activation: their shells go on the spine first, or a walk from the
+    // call below would find them above it (`sys._getframe()` answered the
+    // caller's frame, and the pop below took the caller's shell).
+    interp.flush_pending_callers();
     interp.frame_stack.borrow_mut().push(shell.clone());
     // Inspection of the shell's frame finds this activation's locals.
     let out = with_native_frame(&shell_locals, jf, || {
@@ -15338,7 +15362,6 @@ pub(crate) fn try_call_native_bound(
 ) -> Option<Result<Object, RuntimeError>> {
     if code.has_varargs
         || code.has_varkeywords
-        || code.kwonly_count != 0
         || !f.closure.is_empty()
         || code.is_generator
         || code.is_coroutine
@@ -15346,7 +15369,9 @@ pub(crate) fn try_call_native_bound(
     {
         return None;
     }
-    let args = bound.get(..code.arg_count as usize)?;
+    // (Every parameter is bound: the keyword-only ones follow the
+    // positional ones.)
+    let args = bound.get(..code.arg_count as usize + code.kwonly_count as usize)?;
     try_call_native_direct(interp, f, code, args)
 }
 
@@ -15386,7 +15411,10 @@ pub(crate) fn try_call_native_direct(
     if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
         return None;
     }
-    if args.len() != code.arg_count as usize {
+    // (The positional parameters, or every parameter: the keyword-only
+    // ones too, from a caller that bound them.)
+    let argc = code.arg_count as usize;
+    if args.len() != argc && args.len() != argc + code.kwonly_count as usize {
         return None;
     }
     let key = Rc::as_ptr(code).cast::<CodeObject>();
@@ -15401,6 +15429,9 @@ pub(crate) fn try_call_native_direct(
     if !cf.interp_entry {
         return None;
     }
+    // The slots the body takes from its caller (a keyword-only parameter
+    // it reads at entry must come bound).
+    let args = args.get(..entry.nparams)?;
     let method_shape = entry.method_shape;
     if method_shape && !matches!(args[0], Object::Instance(_)) {
         return None;

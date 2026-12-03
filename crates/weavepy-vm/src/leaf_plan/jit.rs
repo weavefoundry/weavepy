@@ -32,11 +32,17 @@ use weavepy_codegen::{
 use weavepy_compiler::{BinOpKind, CodeObject, CompareKind};
 
 /// Evaluations of a plan (per effect mode) before it is compiled. A
-/// compile costs millions of instructions and saves tens to hundreds per
-/// evaluation, so a plan compiles once interpreting it has cost about
-/// what compiling would (the rent-or-buy rule): a short run doesn't pay
-/// for code it never amortizes, and a long one loses little.
-const WARM_RUNS: u32 = 20_000;
+/// compile costs 0.5 to 0.8 million instructions for a five-op getter
+/// or a fifteen-op key function (measured under callgrind) and saves
+/// 350 to 430 per evaluation, so it pays for itself after some 1,700
+/// runs: a plan compiles once interpreting it has cost about what
+/// compiling would (the rent-or-buy rule), so a short run doesn't pay
+/// for code it never amortizes, and a long one loses little. (The
+/// estimate is the common case's. A plan that inlines callees costs up
+/// to 1.7 million, and one whose work is all property reads and calls
+/// saves next to nothing, the helpers being the interpreter's own:
+/// `fractions.Fraction.__str__` is both.)
+const WARM_RUNS: u32 = 2_500;
 
 /// How deep callee plans are compiled in line.
 const INLINE_DEPTH: u8 = 2;
@@ -69,11 +75,13 @@ pub(super) struct Native {
     /// The in-line callees' frame descriptors, which the code addresses,
     /// and what keeps their identity guards sound: a function's
     /// allocation stays reserved (so no other function takes its
-    /// address), and its code stays alive.
+    /// address), and its code stays alive. (Not the plan's own code,
+    /// which owns the plan: a count held here would keep the two alive
+    /// for good.)
     // Boxed: the code embeds each descriptor's address.
     #[allow(clippy::vec_box)]
     _frames: Vec<Box<Frame>>,
-    _keep: Vec<(crate::sync::Weak<PyFunction>, Rc<CodeObject>)>,
+    _keep: Vec<(crate::sync::Weak<PyFunction>, Option<Rc<CodeObject>>)>,
     /// The attribute and global sites' caches, which the code addresses.
     #[allow(clippy::vec_box)]
     _fields: Vec<Box<FieldCache>>,
@@ -1440,6 +1448,7 @@ fn compile_with(
             depth: 0,
             frames: Vec::new(),
             keep: Vec::new(),
+            own: std::ptr::from_ref(code),
             fields: Vec::new(),
             globals: Vec::new(),
             methods: Vec::new(),
@@ -1533,7 +1542,10 @@ struct Lower<'b> {
     // Boxed: the code embeds each descriptor's address.
     #[allow(clippy::vec_box)]
     frames: Vec<Box<Frame>>,
-    keep: Vec<(crate::sync::Weak<PyFunction>, Rc<CodeObject>)>,
+    keep: Vec<(crate::sync::Weak<PyFunction>, Option<Rc<CodeObject>>)>,
+    /// The code the plan being compiled belongs to (never counted in
+    /// `keep`: see `Native::_keep`).
+    own: *const CodeObject,
     #[allow(clippy::vec_box)]
     fields: Vec<Box<FieldCache>>,
     #[allow(clippy::vec_box)]
@@ -2157,7 +2169,7 @@ impl Lower<'_> {
         self.decline = self.b.create_block();
         let fr = self.b.ins().iadd_imm(self.ctx, i64::from(TOP_OFFSET));
         let fl = self.frame(plan, code, ext, fr, 0, None, Rc::as_ptr(f));
-        self.keep.push((Rc::downgrade(f), f.code()));
+        self.keep.push((Rc::downgrade(f), None));
         let flags = MemFlags::trusted();
         for k in 0..usize::from(plan.nargs) {
             let t = self.b.ins().load(types::I64, flags, argw, (16 * k) as i32);
@@ -3128,7 +3140,8 @@ impl Lower<'_> {
             }
             self.b.ins().jump(cfl.blocks[0], &[]);
             self.frames.push(frame);
-            self.keep.push((Rc::downgrade(&f), ccode.clone()));
+            let held = (!std::ptr::eq(Rc::as_ptr(&ccode), self.own)).then(|| ccode.clone());
+            self.keep.push((Rc::downgrade(&f), held));
             self.body(&cfl)?;
             self.b.switch_to_block(generic);
         }

@@ -5682,12 +5682,23 @@ impl Interpreter {
             // effects takes it too: `filter(attrgetter("ok"), rows)`).
             Object::Instance(inst) => {
                 let [a] = args else {
-                    return None;
+                    // (A `partial` takes any number: `reduce`'s pair.)
+                    return if Self::is_plain_partial(inst) {
+                        self.call_partial_leaf(inst, args)
+                    } else {
+                        None
+                    };
                 };
                 if let Some(v) =
                     Self::getter_part(inst).and_then(|shape| crate::part_value(&shape, a))
                 {
                     return Some(v);
+                }
+                // A placeholder-free `functools.partial` of a pure-leaf
+                // Python function: evaluated in place over its stored
+                // arguments, its stored keywords and the item.
+                if Self::is_plain_partial(inst) {
+                    return self.call_partial_leaf(inst, args);
                 }
                 // An `operator.methodcaller` whose method is a pure-leaf
                 // Python function of the item's plain class: evaluated in

@@ -416,6 +416,13 @@ fn partial_call(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     let Object::Tuple(stored) = &stored_args else {
         return Err(type_error("partial 'args' must be a tuple"));
     };
+    // A Python function with stored keywords and none from the call
+    // (`partial(scale, by=3)(x)`): bound by name straight onto its locals.
+    if let (Object::Function(f), Object::Dict(kw), true) = (&func, &stored_kw, kwargs.is_empty()) {
+        if let Some(r) = interp.call_python_partial(f, stored, &args[1..], kw) {
+            return r;
+        }
+    }
     let mut call_args: Vec<Object> = Vec::with_capacity(stored.len() + args.len() - 1);
     call_args.extend(stored.iter().cloned());
     call_args.extend_from_slice(&args[1..]);

@@ -73755,21 +73755,21 @@ impl Interpreter {
         {
             return None;
         }
-        let mut ptrs = [std::ptr::null::<Object>(); MAX_ARGS];
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
         for (p, a) in ptrs.iter_mut().zip(recv.into_iter().chain(args)) {
             *p = a;
         }
         // Trailing positional parameters the call leaves out take the
         // function's defaults (`map(scale, xs)` of `def scale(x,
-        // factor=2)`); keyword-only parameters and `**kwargs` are the
-        // full binder's, as are replaced `__defaults__`.
+        // factor=2)`), and its keyword-only parameters theirs (`def
+        // shift(x, *, by=1)`); `**kwargs` is the full binder's, as are
+        // replaced `__defaults__` and `__kwdefaults__`.
         let mut n = n;
         let nargs = code.arg_count as usize;
         if n < nargs {
             let defs = &f.defaults;
             let missing = nargs - n;
-            if code.kwonly_count != 0
-                || code.has_varkeywords
+            if code.has_varkeywords
                 || nargs > MAX_ARGS
                 || defs.len() < missing
                 || f.defaults_maybe_overridden()
@@ -73781,8 +73781,52 @@ impl Interpreter {
             }
             n = nargs;
         }
+        if code.kwonly_count != 0 {
+            n += code.kwonly_count as usize;
+            if code.has_varkeywords || n > ptrs.len() {
+                return None;
+            }
+            leaf_kwonly_defaults(f, code, &mut ptrs, 0)?;
+        }
         // (A warm callee's compiled plan is entered directly.)
         self.pure_leaf_call(code, f, &ptrs[..n], false, depth)
+    }
+
+    /// A native caller's call of the placeholder-free `functools.partial`
+    /// `inst` over `extra` (`map(partial(scale, by=3), xs)`, a `key=`
+    /// partial) when its function is a warm pure leaf: evaluated in place,
+    /// the stored positionals first and the stored keywords bound by name,
+    /// as the core loop's call of one is (see `leaf_bind_keywords`). `None`
+    /// leaves the call to the full machinery, nothing having happened (a
+    /// keyword that names no parameter, or one a positional fills, is the
+    /// full call's to raise).
+    pub(crate) fn call_partial_leaf(
+        &self,
+        inst: &crate::types::PyInstance,
+        extra: &[Object],
+    ) -> Option<Object> {
+        let depth = crate::recursion::current_depth();
+        if crate::trace::any_observers_active()
+            || !self.inline_calls_ok()
+            || depth >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+            let Object::Function(f) = func else {
+                return None;
+            };
+            // SAFETY: GIL-serialized raw read of the function's code cell;
+            // the partial holds the function.
+            let code = unsafe { &*f.code.as_ptr() };
+            if !code_is_pure_leaf(code) || !pure_leaf_warm(code) {
+                return None;
+            }
+            let mut ptrs = [std::ptr::null::<Object>(); 8];
+            let kws = kw.iter().map(|(k, v)| (&k.0, v));
+            let arity = Self::leaf_bind_keywords(f, code, stored, extra, kws, &mut ptrs)?;
+            self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
+        })
     }
 
     /// The full argument binder for [`Self::call_python_owned`]: CPython's
@@ -74221,6 +74265,14 @@ impl Interpreter {
             let mut positional = args;
             positional.resize(code.varnames.len(), Object::Unbound);
             positional
+        } else if let Some(positional) = self.lean_bind_owned(f, &code, &args, kwargs.is_empty()) {
+            // (The bound locals hold their own references.)
+            let mut args = args;
+            for v in args.drain(..).rev() {
+                self.release(v);
+            }
+            self.recycle_scratch(args);
+            positional
         } else {
             self.bind_python_args(
                 f,
@@ -74238,6 +74290,75 @@ impl Interpreter {
             )?
         };
         self.call_python_bound(f, code, positional)
+    }
+
+    /// The fast locals of a call of `f` with the positionals `args` and no
+    /// keywords that leaves parameters to their defaults (`def shift(v, *,
+    /// by=1)` called as `shift(v)`, from `map` or a `key=`), bound as the
+    /// core loop binds one (see [`Self::lean_bind_keywords`]: no name
+    /// lists, no scan bitmap). `None` for anything the full binder must
+    /// see: keywords (`plain` false), a missing argument, surplus
+    /// positionals, replaced defaults.
+    #[inline]
+    fn lean_bind_owned(
+        &mut self,
+        f: &Rc<PyFunction>,
+        code: &Rc<CodeObject>,
+        args: &[Object],
+        plain: bool,
+    ) -> Option<Vec<Object>> {
+        if !plain
+            || self.pending_raw_kwargs.borrow().is_some()
+            || (f.defaults_maybe_overridden()
+                && (f.slot("__defaults__").is_some() || f.slot("__kwdefaults__").is_some()))
+        {
+            return None;
+        }
+        let mut positional: Vec<Object> = self.pooled_scratch();
+        if Self::lean_bind_keywords(f, code, &[], args, std::iter::empty(), &mut positional)
+            .is_some()
+        {
+            fill_unbound(&mut positional, code.varnames.len());
+            return Some(positional);
+        }
+        positional.clear();
+        self.recycle_scratch(positional);
+        None
+    }
+
+    /// `f(*stored, *args, **kw)` for a `functools.partial`'s call of a
+    /// Python function with no call-site keywords: bound by name from the
+    /// stored dictionary as the core loop's keyword calls bind (no `String`
+    /// per keyword, no general binder), then run on those locals. `None`,
+    /// nothing run, for anything that binder declines (errors included:
+    /// the full call raises them).
+    pub(crate) fn call_python_partial(
+        &mut self,
+        f: &Rc<PyFunction>,
+        stored: &[Object],
+        args: &[Object],
+        kw: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Object, RuntimeError>> {
+        if self.pending_raw_kwargs.borrow().is_some()
+            || (f.defaults_maybe_overridden()
+                && (f.slot("__defaults__").is_some() || f.slot("__kwdefaults__").is_some()))
+        {
+            return None;
+        }
+        let code = f.code();
+        let mut positional: Vec<Object> = self.pooled_scratch();
+        let bound = {
+            let kw = kw.try_borrow().ok()?;
+            let kws = kw.iter().map(|(k, v)| (&k.0, v));
+            Self::lean_bind_keywords(f, &code, stored, args, kws, &mut positional)
+        };
+        if bound.is_none() {
+            positional.clear();
+            self.recycle_scratch(positional);
+            return None;
+        }
+        fill_unbound(&mut positional, code.varnames.len());
+        Some(self.call_python_bound(f, code, positional))
     }
 
     /// A keyword call of `f`: the positional `args`, then `kwvals` named by

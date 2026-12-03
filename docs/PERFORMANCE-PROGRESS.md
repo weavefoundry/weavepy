@@ -4666,6 +4666,47 @@ branch and pull request.
     slow: a generator's create, first resume and last resume (a
     one-yield generator in a `for` loop is 2.2 times CPython's cost),
     and a `for` loop over a view (1.8).
+  - Callbacks with defaults or keyword-only parameters, and
+    `functools.partial` objects with keywords, are bound without the
+    general argument binder when a builtin calls them (2026-12-03).
+    `map`, `filter`, `sorted`, `max` and the other native loops used to
+    send a callback such as `def f(v, scale=2, *, off=1)`, or
+    `partial(f, scale=3)`, through the full call path for every item:
+    a fresh argument vector, a keyword dictionary and a frame. A
+    callback that needs no frame now has its defaults, keyword-only
+    defaults included, bound in place and is evaluated in the loop; a
+    `partial`'s stored keywords are matched by name against the
+    function's parameters with no merged dictionary; a callback that
+    does need a frame (a loop in its body) is bound by the short binder
+    that fills defaults; and the second tier's direct entry takes
+    keyword-only parameters, which it used to refuse. Callback plans
+    are also compiled after 2,500 evaluations rather than 20,000: a
+    compile costs about what 1,700 to 4,000 evaluations of the
+    interpreted plan do. Against CPython: `list(map(f, xs))` with
+    `f(v, scale=2, *, off=1)` 3.19 to 1.16 times, with
+    `f(v, *, off=1)` 3.58 to 1.21, `sorted(xs, key=partial(f,
+    scale=3))` 2.38 to 0.65, `list(map(partial(f, scale=3), xs))` 2.46
+    to 0.67; for callbacks with a loop in the body, `map` with a
+    keyword-only default 3.29 to 1.97, `map` over a `partial` 2.56 to
+    1.57, `sorted` with a `partial` key 2.53 to 1.50, and calling the
+    `partial` from a Python loop 3.00 to 1.98; and `len(obj)` with a
+    Python `__len__`, between its 2,500th and 20,000th call, 1.44 to
+    0.75. Two fixes came with it. `sys._getframe()` inside a compiled
+    function that a native loop called answered the calling function's
+    frame, and left a stale frame behind, when the caller's own frame
+    hadn't been recorded yet; the caller's frame is now recorded first.
+    And a compiled plan no longer keeps its function's code alive after
+    the function is gone. One cost: the everyday battery's
+    `decimal_fraction_ops` reads 1.4% more instructions, because two
+    plans (`Rational.__float__` and `Fraction.__str__`) compile at
+    their 2,500th run for 1.7 million instructions each and then run no
+    faster than interpreted (their property reads and calls go through
+    the same helpers either way), 2,000 runs before the case ends; the
+    rest of the battery is unchanged (geometric mean 1.002). Still
+    slow: a callback with a loop in its body is 2.0 times CPython's
+    cost from `map` (the second tier's entry costs about 1,000
+    instructions a call), and a plan whose work is all property reads
+    and calls gains nothing from being compiled.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
