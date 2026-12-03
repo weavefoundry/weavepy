@@ -11078,14 +11078,33 @@ impl Interpreter {
             return None;
         };
         let cls = inst.cls_raw();
-        if cls.native_kind.get() == 0 {
-            return None;
-        }
         let name = match kind {
             0 => "__pos__",
             1 => "__neg__",
             _ => return None,
         };
+        if cls.native_kind.get() == 0 {
+            // An `int` or `float` subclass's instance that keeps its
+            // base's method (an `IntEnum` member): the payload's.
+            let payload = inst.native.get()?;
+            if !matches!(payload, Object::Int(_) | Object::Long(_) | Object::Float(_))
+                || cls.c_ext_ptr.get() != 0
+                || !cls.memo_verdict(crate::types::Verdict::NumConvPlain, name, || {
+                    matches!(
+                        cls.lookup_with_owner(name),
+                        Some((Object::Builtin(_), owner)) if owner.flags.is_builtin
+                    )
+                })
+            {
+                return None;
+            }
+            let op = if kind == 0 {
+                UnaryKind::Pos
+            } else {
+                UnaryKind::Neg
+            };
+            return unary_op(payload, op).ok();
+        }
         let Object::Builtin(b) = cls.lookup(name)? else {
             return None;
         };
@@ -11888,6 +11907,43 @@ impl Interpreter {
             inst,
             crate::types::AttrKey::vm(crate::types::vm_key::ITER_FN),
             "__iter__",
+        )
+    }
+
+    /// The plain Python function the class of instance `v` answers
+    /// `__aiter__` with (no native payload, no native or C class): a
+    /// compiled `async for` evaluates a leaf that returns the instance in
+    /// place.
+    pub(crate) fn aiter_dunder(v: &Object) -> Option<Rc<crate::object::PyFunction>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.native.get().is_some() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::AITER_FN),
+            "__aiter__",
+        )
+    }
+
+    /// The plain Python function the class of instance `v` answers
+    /// `__anext__` with (no native payload, no native or C class): a
+    /// compiled `async for` awaits a coroutine function's body directly.
+    pub(crate) fn anext_dunder(v: &Object) -> Option<Rc<crate::object::PyFunction>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.native.get().is_some() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::ANEXT_FN),
+            "__anext__",
         )
     }
 
@@ -15113,7 +15169,11 @@ impl Interpreter {
                         last = pc;
                         pc += 1 + ins.arg as usize;
                     }
-                    OpCode::Nop | OpCode::NotTaken | OpCode::Resume | OpCode::CopyFreeVars => {
+                    OpCode::Nop
+                    | OpCode::NotTaken
+                    | OpCode::Resume
+                    | OpCode::CopyFreeVars
+                    | OpCode::AsyncGenWrap => {
                         last = pc;
                         pc += 1;
                     }
@@ -31894,7 +31954,11 @@ impl Interpreter {
                     last = pc;
                     pc += 1 + ins.arg as usize;
                 }
-                OpCode::Nop | OpCode::NotTaken | OpCode::Resume | OpCode::CopyFreeVars => {
+                OpCode::Nop
+                | OpCode::NotTaken
+                | OpCode::Resume
+                | OpCode::CopyFreeVars
+                | OpCode::AsyncGenWrap => {
                     last = pc;
                     pc += 1;
                 }
@@ -34875,8 +34939,41 @@ impl Interpreter {
         let Object::Instance(inst) = v else {
             return None;
         };
-        if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
+        if crate::object::exotic_str_keys_possible() {
             return None;
+        }
+        // A value subclass's instance (an `IntEnum` or `StrEnum` member, a
+        // `str` subclass's): the hash remembered for it, or its payload's
+        // when its class keeps the base's `__hash__` and hashing the
+        // payload runs no code (a number, a string). Anything else of the
+        // kind is the full hash's.
+        if let Some(payload) = inst.native.get() {
+            if !matches!(
+                payload,
+                Object::Int(_)
+                    | Object::Long(_)
+                    | Object::Float(_)
+                    | Object::Str(_)
+                    | Object::Bytes(_)
+                    | Object::Tuple(_)
+            ) || inst.cls_raw().c_ext_ptr.get() != 0
+            {
+                return None;
+            }
+            if let Some(h) = inst.hash_cache.get() {
+                return Some(h);
+            }
+            // (A class made unhashable, `__hash__ = None` or an `__eq__`
+            // without one, raises on the full path.)
+            if matches!(payload, Object::Tuple(_))
+                || inst.class_dunder(crate::types::Dunder::Hash).is_none()
+                || crate::object::instance_has_custom_dunder(v, crate::types::Dunder::Hash)
+            {
+                return None;
+            }
+            let h = crate::object::py_hash_value(payload)?;
+            inst.hash_cache.store(h);
+            return Some(h);
         }
         // A natively served date or time value keeping its `__hash__`.
         if inst.cls_raw().native_kind.get() != 0 {
@@ -34956,12 +35053,18 @@ impl Interpreter {
         let (Object::Instance(a), Object::Instance(b)) = (stored, key) else {
             return None;
         };
-        if a.native.get().is_some()
-            || b.native.get().is_some()
-            || crate::object::exotic_str_keys_possible()
-            || crate::gil::free_threading_enabled()
-        {
+        if crate::object::exotic_str_keys_possible() || crate::gil::free_threading_enabled() {
             return None;
+        }
+        // Two value subclass instances that compare as their payloads do
+        // (enum members of an `int` or `str` mix-in, named tuples of
+        // plain values): the payloads' equality.
+        if a.native.get().is_some() || b.native.get().is_some() {
+            if let Some((x, y, _)) = Self::seq_cmp_payloads(stored, key, CompareKind::Eq) {
+                return plain_compare(x, y, CompareKind::Eq);
+            }
+            let (x, y) = Self::num_cmp_payloads(stored, key, CompareKind::Eq)?;
+            return plain_compare(&x, &y, CompareKind::Eq);
         }
         let cls = a.cls_raw();
         if !std::ptr::eq(cls, b.cls_raw()) {
@@ -36210,7 +36313,56 @@ impl Interpreter {
                 return self.leaf_instance_truth(recv).map(Object::Bool);
             }
             let is_float = Rc::ptr_eq(ty, &bt.float_);
-            if (is_float || Rc::ptr_eq(ty, &bt.int_)) && inst.native.get().is_none() {
+            let is_int = Rc::ptr_eq(ty, &bt.int_);
+            // A natively served value (a `Decimal`): its native method's
+            // pure half. An `int` or `float` subclass's instance that keeps
+            // its base's method (an `IntEnum` member): its payload's
+            // conversion, which that method comes to. (As above for an
+            // argument the call alone holds.)
+            if (is_float || is_int) && Rc::strong_count(inst) > 1 {
+                let name = if is_float { "__float__" } else { "__int__" };
+                let cls = inst.cls_raw();
+                if cls.native_kind.get() != 0 {
+                    let Some(Object::Builtin(b)) = cls.lookup(name) else {
+                        return None;
+                    };
+                    let Some(LeafKind::Fast(f)) = self.leaf_call_kind(&b) else {
+                        return None;
+                    };
+                    return match f(std::slice::from_ref(recv))?.ok()? {
+                        v @ Object::Float(_) if is_float => Some(v),
+                        v @ (Object::Int(_) | Object::Long(_)) if !is_float => Some(v),
+                        _ => None,
+                    };
+                }
+                if let Some(p @ (Object::Int(_) | Object::Long(_) | Object::Float(_))) =
+                    inst.native.get()
+                {
+                    if cls.c_ext_ptr.get() != 0
+                        || !cls.memo_verdict(crate::types::Verdict::NumConvPlain, name, || {
+                            matches!(
+                                cls.lookup_with_owner(name),
+                                Some((Object::Builtin(_), owner)) if owner.flags.is_builtin
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    return match (p, is_float) {
+                        (Object::Int(_) | Object::Long(_), false) => Some(p.clone()),
+                        (Object::Float(_), true) => Some(p.clone()),
+                        // (Exact while the `int` fits a `float`'s mantissa.)
+                        (Object::Int(i), true) if i.unsigned_abs() < 1 << 53 => {
+                            Some(Object::Float(*i as f64))
+                        }
+                        (Object::Float(x), false) if x.is_finite() && x.abs() < 9.0e15 => {
+                            Some(Object::Int(x.trunc() as i64))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            if (is_float || is_int) && inst.native.get().is_none() {
                 let (key, name) = if is_float {
                     (crate::types::vm_key::FLOAT_FN, "__float__")
                 } else {
@@ -43592,6 +43744,17 @@ impl Interpreter {
                     // handler below expects. The first drive uses the op's
                     // fixed payload; the popped `value` is forwarded so a
                     // re-drive (after an inner-await passthrough) resumes it.
+                    Object::AsyncGenAwait(a) if !crate::trace::any_observers_active() => {
+                        match self.step_agen_await_raw(a, value) {
+                            Ok(AgenAwaitStep::Passed(v)) => Ok(v),
+                            Ok(AgenAwaitStep::Done(v)) => {
+                                frame.push(v.unwrap_or(Object::None));
+                                frame.pc += ins.arg;
+                                return Ok(StepOutcome::Continue);
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     Object::AsyncGenAwait(a) => self.step_agen_await(a, value),
                     // A file is its own iterator (`yield from f` delegates to
                     // it directly), advanced like any plain iterator.
@@ -43688,6 +43851,12 @@ impl Interpreter {
                     frame.stack.last().cloned().ok_or_else(|| {
                         RuntimeError::Internal("GET_ANEXT empty stack".to_owned())
                     })?;
+                if let Object::AsyncGenerator(g) = &aiter {
+                    if let Some(r) = self.anext_in_place(frame, g, &aiter) {
+                        r?;
+                        return Ok(StepOutcome::Continue);
+                    }
+                }
                 let globals = frame.globals.clone();
                 let aw = self.get_anext(&aiter, &globals, true)?;
                 frame.push(aw);
@@ -53628,7 +53797,11 @@ impl Interpreter {
             return None;
         }
         let part = |o: &Object| match o {
-            Object::List(_) | Object::Tuple(_) | Object::Int(_) => Some(o.clone()),
+            Object::List(_)
+            | Object::Tuple(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Int(_) => Some(o.clone()),
             _ => Self::plain_seq_payload(o).cloned(),
         };
         let (x, y) = (part(a)?, part(b)?);
@@ -53636,14 +53809,16 @@ impl Interpreter {
             (&x, &y, op),
             (Object::List(_), Object::List(_), BinOpKind::Add)
                 | (Object::Tuple(_), Object::Tuple(_), BinOpKind::Add)
+                | (Object::Str(_), Object::Str(_), BinOpKind::Add)
+                | (Object::Bytes(_), Object::Bytes(_), BinOpKind::Add)
                 | (
-                    Object::List(_) | Object::Tuple(_),
+                    Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_),
                     Object::Int(_),
                     BinOpKind::Mult
                 )
                 | (
                     Object::Int(_),
-                    Object::List(_) | Object::Tuple(_),
+                    Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_),
                     BinOpKind::Mult
                 )
         )
@@ -53661,22 +53836,133 @@ impl Interpreter {
         };
         let payload = inst.native.get()?;
         let cls = inst.cls_raw();
-        let is_list = match payload {
-            Object::List(_) => true,
-            Object::Tuple(_) => false,
-            _ => return None,
-        };
-        if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+        if !matches!(
+            payload,
+            Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_)
+        ) || cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+        {
             return None;
         }
         cls.memo_verdict(crate::types::Verdict::SeqArithPlain, "", || {
             let bt = crate::builtin_types::builtin_types();
-            let base = if is_list { &bt.list_ } else { &bt.tuple_ };
+            let base = match payload {
+                Object::List(_) => &bt.list_,
+                Object::Tuple(_) => &bt.tuple_,
+                Object::Str(_) => &bt.str_,
+                _ => &bt.bytes_,
+            };
             ["__add__", "__mul__", "__rmul__"].iter().all(|name| {
                 matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
             }) && cls.lookup("__radd__").is_none()
         })
         .then_some(payload)
+    }
+
+    /// The list, tuple, `str` or `bytes` payload of `v` when it is an
+    /// instance of a subclass of one of those that compares as its
+    /// payload does (a named tuple, a `StrEnum` member): the class keeps
+    /// its base's six comparison methods (remembered per class version).
+    pub(crate) fn plain_cmp_payload(v: &Object) -> Option<&Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let payload = inst.native.get()?;
+        let cls = inst.cls_raw();
+        if !matches!(
+            payload,
+            Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_)
+        ) || cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+        {
+            return None;
+        }
+        cls.memo_verdict(crate::types::Verdict::SeqComparePlain, "", || {
+            let bt = crate::builtin_types::builtin_types();
+            let base = match payload {
+                Object::List(_) => &bt.list_,
+                Object::Tuple(_) => &bt.tuple_,
+                Object::Str(_) => &bt.str_,
+                _ => &bt.bytes_,
+            };
+            ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+                .iter()
+                .all(|name| {
+                    matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
+                })
+        })
+        .then_some(payload)
+    }
+
+    /// `a OP b` for a list, tuple, `str` or `bytes` subclass's instance
+    /// that compares as its payload does ([`Self::plain_cmp_payload`])
+    /// against another such instance or a plain value of its kind: the
+    /// payloads, to compare in their place, with the comparison to make of
+    /// them: the right operand's against the left's, mirrored, when the
+    /// right operand's class is a proper subclass of the left's, whose
+    /// reflected method runs first (so the items' own comparisons see the
+    /// right operand's first). `None` for any other pair.
+    #[inline]
+    fn seq_cmp_payloads<'a>(
+        a: &'a Object,
+        b: &'a Object,
+        op: CompareKind,
+    ) -> Option<(&'a Object, &'a Object, CompareKind)> {
+        if !matches!(a, Object::Instance(_)) && !matches!(b, Object::Instance(_)) {
+            return None;
+        }
+        let side = |v: &'a Object| match v {
+            Object::Instance(_) => Self::plain_cmp_payload(v),
+            Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_) => Some(v),
+            _ => None,
+        };
+        let (x, y) = match (a, b) {
+            // Two instances of one class (a sort's items): one verdict.
+            (Object::Instance(ia), Object::Instance(ib))
+                if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) =>
+            {
+                (side(a)?, ib.native.get()?)
+            }
+            _ => (side(a)?, side(b)?),
+        };
+        if !matches!(
+            (x, y),
+            (Object::Tuple(_), Object::Tuple(_))
+                | (Object::List(_), Object::List(_))
+                | (Object::Str(_), Object::Str(_))
+                | (Object::Bytes(_), Object::Bytes(_))
+        ) {
+            return None;
+        }
+        let reflected = match (a, b) {
+            (Object::Instance(ia), Object::Instance(ib)) => {
+                !std::ptr::eq(ia.cls_raw(), ib.cls_raw())
+                    && ib.cls_raw().is_subclass_of(ia.cls_raw())
+            }
+            (_, Object::Instance(_)) => true,
+            _ => false,
+        };
+        Some(if reflected {
+            (y, x, cmp_swapped(op))
+        } else {
+            (x, y, op)
+        })
+    }
+
+    /// `a OP b` (a comparison) where either is an `int` or `float`
+    /// subclass's instance whose class keeps its base's methods for `op`
+    /// (an `IntEnum` member; see [`Self::compare_number_payload`]) and the
+    /// other such an instance or a plain number: the numbers, to compare
+    /// in their place.
+    #[inline]
+    fn num_cmp_payloads(a: &Object, b: &Object, op: CompareKind) -> Option<(Object, Object)> {
+        if !matches!(a, Object::Instance(_)) && !matches!(b, Object::Instance(_)) {
+            return None;
+        }
+        Some((
+            Self::compare_number_payload(a, op)?,
+            Self::compare_number_payload(b, op)?,
+        ))
     }
 
     pub(crate) fn dict_merge_from(
@@ -55914,6 +56200,13 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
         coerce: bool,
     ) -> Result<Object, RuntimeError> {
+        let no_anext = |aiter: &Object| {
+            type_error(format!(
+                "'async for' received an object from __aiter__ that does not implement \
+                 __anext__: {}",
+                aiter.type_name_owned()
+            ))
+        };
         match aiter {
             Object::AsyncGenerator(_) => {
                 // A deferred `async_generator_asend` awaitable, like
@@ -55927,8 +56220,10 @@ impl Interpreter {
                     vec![Object::None],
                 ))
             }
-            Object::Instance(_) if instance_method(aiter, "__anext__").is_some() => {
-                let method = instance_method(aiter, "__anext__").expect("checked");
+            Object::Instance(_) => {
+                let Some(method) = instance_method(aiter, "__anext__") else {
+                    return Err(no_anext(aiter));
+                };
                 let res = self.call(&method, &[], &[], globals)?;
                 if coerce {
                     self.get_awaitable(res, 3)
@@ -55936,11 +56231,7 @@ impl Interpreter {
                     Ok(res)
                 }
             }
-            _ => Err(type_error(format!(
-                "'async for' received an object from __aiter__ that does not implement \
-                 __anext__: {}",
-                aiter.type_name_owned()
-            ))),
+            _ => Err(no_anext(aiter)),
         }
     }
 
@@ -57030,17 +57321,7 @@ impl Interpreter {
         let Object::AsyncGenerator(g) = &a.agen else {
             return None;
         };
-        // Mid-await suspension *or* the agen's own body executing right
-        // now (e.g. `await anext(me)` from inside the body) both count
-        // as "already running" in CPython's `ag_running_async` sense.
-        let mid_await = matches!(
-            &*g.state().borrow(),
-            GeneratorState::Suspended(frame) if !frame.agen_yielded_value
-        ) || matches!(
-            &*g.state().borrow(),
-            GeneratorState::Running | GeneratorState::Delegating(_)
-        );
-        if !mid_await {
+        if !Self::agen_running_async(g) {
             return None;
         }
         a.consumed.set(true);
@@ -57051,11 +57332,195 @@ impl Interpreter {
         }))
     }
 
+    /// Whether async generator `g` is "already running" in CPython's
+    /// `ag_running_async` sense: suspended mid-`await`, or its own body
+    /// executing right now (`await anext(me)` from inside the body).
+    fn agen_running_async(g: &Rc<PyGenerator>) -> bool {
+        match &*g.state().borrow() {
+            GeneratorState::Suspended(frame) => !frame.agen_yielded_value,
+            GeneratorState::Running | GeneratorState::Delegating(_) => true,
+            _ => false,
+        }
+    }
+
+    /// `GET_ANEXT` of the async generator `g` (`aiter`, atop `frame`'s
+    /// stack) together with the `LOAD_CONST None; SEND` that awaits it at
+    /// once (`async for`, an async comprehension), `frame.pc` just past the
+    /// `GET_ANEXT`: the generator resumes from here, as the first drive of
+    /// its deferred `asend(None)` awaitable resumes it
+    /// ([`Self::step_agen_await`]), with no awaitable made and no
+    /// `StopIteration` built to carry the item to the `END_SEND`, which the
+    /// item skips. A suspension on an inner `await` leaves what the `SEND`
+    /// would: the awaitable, driven once, and the value passed through, at
+    /// the `YIELD_VALUE`. `None` touched nothing (another shape, or an
+    /// observer that is owed the `StopIteration`).
+    fn anext_in_place(
+        &mut self,
+        frame: &mut Frame,
+        g: &Rc<PyGenerator>,
+        aiter: &Object,
+    ) -> Option<Result<(), RuntimeError>> {
+        let pc = frame.pc as usize - 1;
+        let exit = anext_send_exit(&frame.code, pc)?;
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        Some(self.anext_resume(g, aiter).map(|step| match step {
+            AnextStep::Item(v) => {
+                frame.push(v);
+                frame.pc = exit as u32 + 1;
+            }
+            AnextStep::Passed(aw, v) => {
+                frame.push(aw);
+                frame.push(v);
+                frame.pc = pc as u32 + 3;
+            }
+        }))
+    }
+
+    /// [`Self::anext_in_place`]'s resume of the async generator `g`
+    /// (`aiter`): its item, or what a suspension on an inner `await` passes
+    /// on; its end is `StopAsyncIteration`.
+    pub(crate) fn anext_resume(
+        &mut self,
+        g: &Rc<PyGenerator>,
+        aiter: &Object,
+    ) -> Result<AnextStep, RuntimeError> {
+        self.agen_init_hooks(aiter)?;
+        if Self::agen_running_async(g) {
+            return Err(crate::error::runtime_error(
+                "anext(): asynchronous generator is already running",
+            ));
+        }
+        match self.generator_resume(g, Object::None) {
+            Ok(GenResume::Yielded(v)) => {
+                if Self::agen_yielded_a_value(g) {
+                    return Ok(AnextStep::Item(v));
+                }
+                let aw = make_agen_await(
+                    aiter,
+                    crate::object::AgenAwaitKind::Send,
+                    vec![Object::None],
+                );
+                if let Object::AsyncGenAwait(a) = &aw {
+                    a.started.set(true);
+                }
+                Ok(AnextStep::Passed(aw, v))
+            }
+            Ok(GenResume::Returned(_)) => Err(stop_async_iteration()),
+            Err(RuntimeError::PyException(exc)) if exc.type_name() == "StopIteration" => {
+                Err(stop_async_iteration())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A compiled consumer's `SEND` at `pc` of `sw`'s running activation
+    /// `frame` (synced, the awaitable `a` on top, `sent` popped) to an
+    /// async generator's `asend` / `athrow` / `aclose` awaitable: its drive
+    /// ([`Self::step_agen_await_raw`]) with the activation waiting on the
+    /// pending list, or, `lazy`, running lazily (as
+    /// [`Self::core_native_body`] runs a builtin's body).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_body`]'s, `lazy` null or the running lazy
+    /// activation's state.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    pub(crate) unsafe fn core_agen_await(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        a: &Rc<crate::object::AsyncGenAwait>,
+        sent: Object,
+        lazy: *mut frame_jit::State,
+    ) -> Result<AgenAwaitStep, RuntimeError> {
+        frame.pc = pc as u32 + 1;
+        // SAFETY: the caller's contract (as `core_native_body`'s).
+        unsafe {
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let result = self.step_agen_await_raw(a, sent);
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            result
+        }
+    }
+
+    /// A compiled consumer's `GET_ANEXT` at `pc` of `sw`'s running
+    /// activation `frame` (synced, the async generator `g`, `aiter`, on
+    /// top), the shape [`Self::anext_in_place`] takes: the generator's
+    /// resume ([`Self::anext_resume`]) with the activation waiting on the
+    /// pending list, or, `lazy`, running lazily (as
+    /// [`Self::core_native_body`] runs a builtin's body).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_body`]'s, `lazy` null or the running lazy
+    /// activation's state.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    pub(crate) unsafe fn core_anext(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        g: &Rc<PyGenerator>,
+        aiter: &Object,
+        lazy: *mut frame_jit::State,
+    ) -> Result<AnextStep, RuntimeError> {
+        frame.pc = pc as u32 + 1;
+        // SAFETY: the caller's contract (as `core_native_body`'s).
+        unsafe {
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let result = self.anext_resume(g, aiter);
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            result
+        }
+    }
+
     fn step_agen_await(
         &mut self,
         a: &Rc<crate::object::AsyncGenAwait>,
         send_value: Object,
     ) -> Result<Object, RuntimeError> {
+        match self.step_agen_await_raw(a, send_value)? {
+            AgenAwaitStep::Passed(v) => Ok(v),
+            AgenAwaitStep::Done(None) => Err(stop_iteration()),
+            AgenAwaitStep::Done(Some(v)) => Err(stop_iteration_with(v)),
+        }
+    }
+
+    /// [`Self::step_agen_await`] with the awaitable's completion as a value
+    /// ([`AgenAwaitStep::Done`]) instead of the `StopIteration` that carries
+    /// it: what the `SEND` driving it wants.
+    fn step_agen_await_raw(
+        &mut self,
+        a: &Rc<crate::object::AsyncGenAwait>,
+        send_value: Object,
+    ) -> Result<AgenAwaitStep, RuntimeError> {
         use crate::object::AgenAwaitKind;
         if a.consumed.get() {
             return Err(Self::agen_await_reuse_error(a.kind));
@@ -57096,7 +57561,7 @@ impl Interpreter {
                         Object::AsyncGenerator(g) if g.is_finished()
                     ) {
                         a.consumed.set(true);
-                        return Err(stop_iteration());
+                        return Ok(AgenAwaitStep::Done(None));
                     }
                     let bt = crate::builtin_types::builtin_types();
                     let exc_inst = crate::builtin_types::make_exception_with_class(
@@ -57119,7 +57584,7 @@ impl Interpreter {
                 // drivable for the next resume.
                 if let Object::AsyncGenerator(g) = &a.agen {
                     if !Self::agen_yielded_a_value(g) {
-                        return Ok(value);
+                        return Ok(AgenAwaitStep::Passed(value));
                     }
                 }
                 a.consumed.set(true);
@@ -57130,10 +57595,9 @@ impl Interpreter {
                         "async generator ignored GeneratorExit",
                     ));
                 }
-                // The agen yielded a consumer value / the op completed:
-                // express completion as `StopIteration(value)` so the SEND
-                // handler short-circuits.
-                Err(stop_iteration_with(value))
+                // The agen yielded a consumer value / the op completed
+                // (`StopIteration(value)` to anything but a `SEND`).
+                Ok(AgenAwaitStep::Done(Some(value)))
             }
             // `StopAsyncIteration` (agen finished) and genuine exceptions
             // raised in the agen body propagate out of the await.
@@ -57149,7 +57613,7 @@ impl Interpreter {
                     )
                 {
                     // Clean exit: awaiting `aclose()` completes with None.
-                    return Err(stop_iteration());
+                    return Ok(AgenAwaitStep::Done(None));
                 }
                 Err(e)
             }
@@ -59240,6 +59704,19 @@ impl Interpreter {
         if let Some(r) = Self::seq_payload_binop(a, b, op) {
             return r;
         }
+        // An `int` or `float` subclass's instance that keeps its base's
+        // methods for the operator (an `IntEnum` member) with another, or
+        // with a plain number: the numbers' operation, which the base's
+        // method comes to (`sum`, `functools.reduce`, the `operator`
+        // functions).
+        if matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)) {
+            if let (Some(x), Some(y)) = (
+                Self::binop_number_payload(a, op),
+                Self::binop_number_payload(b, op),
+            ) {
+                return self.dispatch_binary_op(&x, &y, op, globals);
+            }
+        }
         // A natively served left operand (a `datetime`, `date`,
         // `timedelta` or `Decimal`): the operation in place, as compiled
         // code's `BINARY_OP` has it (`sum`, `functools.reduce`, the
@@ -60011,6 +60488,18 @@ impl Interpreter {
         if let Some(r) = native_scalar_compare(a, b, op) {
             return Ok(r);
         }
+        // A named tuple (or another list or tuple subclass that keeps its
+        // base's comparisons) against one, or a plain list or tuple: the
+        // payloads' comparison.
+        if let Some((x, y, op)) = Self::seq_cmp_payloads(a, b, op) {
+            return self.dispatch_compare_op(x, y, op, globals);
+        }
+        // Likewise an `IntEnum` member (or another `int` or `float`
+        // subclass's instance that keeps its base's comparisons) against
+        // one, or a plain number.
+        if let Some((x, y)) = Self::num_cmp_payloads(a, b, op) {
+            return self.dispatch_compare_op(&x, &y, op, globals);
+        }
         // A natively served pair (see `rich_compare_obj`), ahead of the
         // layers between here and there.
         if let Object::Instance(ia) = a {
@@ -60135,6 +60624,18 @@ impl Interpreter {
     ) -> Result<Object, RuntimeError> {
         if let Some(r) = plain_compare(a, b, op) {
             return Ok(Object::Bool(r));
+        }
+        // A named tuple (or another list or tuple subclass that keeps its
+        // base's comparisons) against one, or a plain list or tuple: the
+        // payloads' comparison, which the base's method comes to.
+        if let Some((x, y, op)) = Self::seq_cmp_payloads(a, b, op) {
+            return self.rich_compare_obj(x, y, op, globals);
+        }
+        // Likewise an `IntEnum` member (or another `int` or `float`
+        // subclass's instance that keeps its base's comparisons) against
+        // one, or a plain number.
+        if let Some((x, y)) = Self::num_cmp_payloads(a, b, op) {
+            return self.rich_compare_obj(&x, &y, op, globals);
         }
         // A natively served pair (two `datetime`s, `date`s, `time`s,
         // `timedelta`s or `Decimal`s): compared in place, as compiled
@@ -83696,6 +84197,42 @@ pub(crate) fn await_send_after(code: &CodeObject, pc: usize) -> Option<usize> {
         && send.op == OpCode::Send
         && send.arg & GEN_SEND == 0)
         .then_some(pc + 3)
+}
+
+/// The `END_SEND` that the `GET_ANEXT` at `pc` of `code` ends at when the
+/// `LOAD_CONST None; SEND` awaiting its awaitable at once follows it (an
+/// `async for`'s step, an async comprehension's): what an async generator's
+/// item skips to (see `Interpreter::anext_in_place`).
+pub(crate) fn anext_send_exit(code: &CodeObject, pc: usize) -> Option<usize> {
+    let (none, send) = (
+        code.instructions.get(pc + 1)?,
+        code.instructions.get(pc + 2)?,
+    );
+    let exit = pc + 3 + send.arg as usize;
+    (none.op == OpCode::LoadConst
+        && send.op == OpCode::Send
+        && matches!(code.constants.get(none.arg as usize), Some(Constant::None))
+        && code.instructions.get(exit).map(|i| i.op) == Some(OpCode::EndSend))
+    .then_some(exit)
+}
+
+/// How a drive of an `asend` / `athrow` / `aclose` awaitable ended (see
+/// `Interpreter::step_agen_await_raw`).
+pub(crate) enum AgenAwaitStep {
+    /// The generator suspended on an inner `await`: its value, passed on.
+    Passed(Object),
+    /// The operation completed: its value (`aclose`'s has none).
+    Done(Option<Object>),
+}
+
+/// How an async generator's resume for an `async for`'s step ended (see
+/// `Interpreter::anext_resume`).
+pub(crate) enum AnextStep {
+    /// Its own `yield`: the item.
+    Item(Object),
+    /// A suspension on an inner `await`: the `asend(None)` awaitable,
+    /// driven once, and the value passed through.
+    Passed(Object, Object),
 }
 
 /// Move the object at `src` to `dst` as one 16-byte copy: a move through

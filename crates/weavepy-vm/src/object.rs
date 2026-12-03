@@ -16633,6 +16633,14 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             {
                 return Some(identity_hash(obj));
             }
+            // An immutable value's subclass instance (a named tuple, a
+            // `str` or `int` subclass) hashed before: the same hash (its
+            // own `__hash__`'s, or its payload's, remembered below).
+            if native_is_immutable(inst.native.get()) {
+                if let Some(h) = inst.hash_cache.get() {
+                    return Some(h);
+                }
+            }
             // A Python `__hash__` that evaluates as a pure leaf (an `Enum`
             // member's, a frozen dataclass's): in place, ahead of the native
             // kinds below, none of which has one. (Recorded as the dispatch
@@ -16704,8 +16712,13 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
                 return h;
             }
             if let Some(native) = inst.native.get() {
-                // int/str/… subclass instance hashes as the wrapped value.
-                return py_hash_value(native);
+                // int/str/… subclass instance hashes as the wrapped value
+                // (remembered for one that can't change).
+                let h = py_hash_value(native);
+                if let (Some(h), true) = (h, native_is_immutable(Some(native))) {
+                    inst.hash_cache.store(h);
+                }
+                return h;
             }
             // Custom `__hash__` via the interpreter; `None` (no active
             // interpreter or only the inherited identity hash) falls through

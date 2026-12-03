@@ -272,6 +272,15 @@ pub(crate) enum Verdict {
     /// state is its instance dictionary and its slots' values (see
     /// `Interpreter::reduce_newobj_plain`); `name` unused.
     SlottedNewobj = 28,
+    /// The class, a `list`, `tuple`, `str` or `bytes` subclass, keeps its
+    /// base's six comparison methods: its instances compare as their
+    /// payloads do (see `Interpreter::plain_cmp_payload`); `name` unused.
+    SeqComparePlain = 29,
+    /// The class, an `int` or `float` subclass, keeps its base's
+    /// conversion method `name` (`__int__` or `__float__`): `int(x)` and
+    /// `float(x)` of its instances convert their payloads (see
+    /// `Interpreter::leaf_type_call`).
+    NumConvPlain = 30,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -883,6 +892,9 @@ pub(crate) mod vm_key {
     pub(crate) const NEXT_NATIVE: u32 = 101;
     /// Whether nothing on the MRO supplies `__str__`.
     pub(crate) const STR_ABSENT: u32 = 102;
+    /// A class's Python `__anext__`, for compiled `async for` loops' direct
+    /// awaits.
+    pub(crate) const ANEXT_FN: u32 = 103;
     /// Per comparison (eight): whether the class's method for it is
     /// `object`'s own.
     pub(crate) const CMP_OBJECT: u32 = 104;
@@ -909,6 +921,8 @@ pub(crate) mod vm_key {
     pub(crate) const STR_NATIVE: u32 = 120;
     /// Its native `__repr__` likewise (an exception's, `object`'s).
     pub(crate) const REPR_NATIVE: u32 = 121;
+    /// A class's Python `__aiter__`, for compiled `async for` loops.
+    pub(crate) const AITER_FN: u32 = 122;
     /// Per binary operator (sixteen), then per comparison (eight):
     /// whether an `int` or `float` subclass takes the operator's methods
     /// (forward and reflected, and no in-place one) from its built-in

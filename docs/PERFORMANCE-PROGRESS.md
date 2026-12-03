@@ -4332,6 +4332,57 @@ branch and pull request.
     to 16.37, `with decimal.localcontext(): pass` 11.19 to 9.27, and
     `json.loads(..., object_hook=f)` with a custom encoder's `dumps`
     1.46 to 1.23. The context objects themselves remain Python code.
+  - An instance of a `str`, `bytes`, `int`, `float`, list or tuple
+    subclass that keeps its base's methods (a named tuple, an `IntEnum`
+    or `StrEnum` member, a plain `class Name(str)`) reached every
+    builtin through the generic method protocol: a comparison looked up
+    `__lt__` on the class, built a bound method and called it, about
+    2,000 instructions where the payloads' own comparison takes a few
+    dozen. Comparisons, binary and unary operators, `int()` and
+    `float()`, hashing and equality as a dict key or set member now
+    work on the payloads directly when the class keeps the base's
+    methods for the operation (a verdict remembered per class version),
+    and an immutable payload's hash is remembered on the instance. A
+    subclass's instance on the right of a comparison still has its
+    reflected method run first, so the items of `[a] == L([b])` compare
+    `b` against `a` as CPython's do, and a subclass made unhashable
+    stays unhashable. Against CPython: `sorted(names); max(names);
+    min(names)` over a `str` subclass 11.51 to 2.03 times,
+    the same over an `int` subclass 11.55 to 3.87, a `float` subclass
+    12.86 to 3.90, an `IntEnum` 12.39 to 3.98 and a `StrEnum` 12.42 to
+    2.14; `sorted(named_tuples)` 6.95 to 1.59, `max` and `min` of them
+    6.23 to 1.78, `set(named_tuples)` 3.25 to 2.19, a tuple subclass's
+    sort and set 6.26 to 1.73; sets and dict comprehensions keyed by
+    such values 4.72 to 3.05; `bool`, `abs`, negation, `int()`,
+    `float()`, `str()` and `len()` of them 3.15 to 1.75; `+`, `*` and
+    `/` on them 2.07 to 1.23; and `int(dec); float(dec); round(dec)` of
+    a `Decimal` 2.63 to 1.87.
+  - Each step of an `async for` over an async generator built an
+    `asend` awaitable, drove it through the interpreter's `SEND`,
+    raised a `StopIteration` to carry the item back and caught it, and
+    a loop holding one was never compiled, because its step, its start
+    and its end all left compiled code. The step now resumes the
+    generator in place, in the interpreter and in compiled loops alike:
+    the item goes straight to the loop's target, and only a suspension
+    on an inner `await` makes the awaitable (already driven) for the
+    consumer to yield through. `GET_AITER` and `END_ASYNC_FOR` run in
+    compiled code, a class's coroutine `__anext__` is awaited as a
+    direct call is (no bound method or coroutine object unless
+    something needs one), and an `await` of an `asend`, `athrow` or
+    `aclose` awaitable (`await anext(g)`) is driven from compiled code
+    without the `StopIteration`. Against CPython, under `asyncio`:
+    `async for v in agen(10)` 3.62 to 1.49 times, the same with work in
+    the body 3.31 to 1.39, over a generator that awaits per item 2.80
+    to 1.37, over a generator wrapping a generator 3.71 to 1.57, over a
+    class with `__aiter__` and `__anext__` 3.12 to 1.16, an async list
+    comprehension 3.53 to 1.86, one with a condition 3.50 to 1.41, an
+    async dict comprehension 2.71 to 1.35, `await anext(g)` 3.18 to
+    1.15, and an awaiting consumer of an awaiting generator 2.77 to
+    1.21. Driven by hand, with no event loop, the ten-item loop went
+    from 3.34 to 0.92. What remains under `asyncio` is per generator,
+    not per item: the event loop's first-iteration hook and the weak
+    set it keeps the generator in, and `await g.asend(v); await
+    g.aclose()` (4.43 to 3.42).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

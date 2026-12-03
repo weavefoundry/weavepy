@@ -1209,6 +1209,9 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             | OpCode::DeleteSubscr
             | OpCode::GetAwaitable
             | OpCode::GetYieldFromIter
+            | OpCode::GetAnext
+            | OpCode::GetAiter
+            | OpCode::EndAsyncFor
             | OpCode::Send
             | OpCode::EndSend
             | OpCode::BuildSet
@@ -1274,6 +1277,8 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
                     ins_k.op,
                     OpCode::EndFor | OpCode::PopIter | OpCode::ReturnValue
                 ) => {}
+                // (Only a `throw()` into a suspended `await` reaches it.)
+                None if ins_k.op == OpCode::CleanupThrow => {}
                 // A resume ends at its yield whether or not the body runs
                 // natively: no round trip to pay for.
                 None if ins_k.op == OpCode::YieldValue
@@ -13369,8 +13374,25 @@ unsafe fn run_switched_directly(st: &mut State) -> bool {
 /// # Safety
 ///
 /// As `h_call`'s, with a non-null switch.
-#[inline(never)]
+#[inline(always)]
 unsafe fn lazy_await(st: &mut State, pc: usize, start: usize, len: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let send_pc = crate::await_send_after(&(*st.frame).code, pc)?;
+        lazy_await_to(st, send_pc, start, len)
+    }
+}
+
+/// [`lazy_await`] for the await whose `SEND` is at `send_pc`: a `CALL`'s
+/// that an await follows, or an `async for`'s step of a class's coroutine
+/// `__anext__` ([`anext_method`]), the callee and its arguments from
+/// `start` as a call's.
+///
+/// # Safety
+///
+/// As [`lazy_await`]'s.
+#[inline(never)]
+unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
         let base = st.stack;
@@ -13384,7 +13406,6 @@ unsafe fn lazy_await(st: &mut State, pc: usize, start: usize, len: usize) -> Opt
         let interp = &mut *st.interp.cast_mut();
         let sw = &mut *st.sw;
         let caller = &mut *st.frame;
-        let send_pc = crate::await_send_after(&caller.code, pc)?;
         let has_self = !matches!(&*base.add(start + 1), Object::Unbound);
         let nargs = len - start - 2 + usize::from(has_self);
         let nested = interp.recs.top();
@@ -19712,6 +19733,9 @@ unsafe extern "C" fn h_await_iter(st: *mut State, at: *mut Object, kind: u64) ->
                     .is_some_and(|s| matches!(s, crate::object::GeneratorState::Created(_))),
                 // A `types.coroutine` generator is its own.
                 Object::Generator(g) => g.code_ref().is_some_and(|c| c.is_iterable_coroutine),
+                // An async generator's `asend` / `athrow` / `aclose`
+                // awaitable is its own too.
+                Object::AsyncGenAwait(_) => true,
                 _ => false,
             }
         } else {
@@ -19795,6 +19819,12 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 }
             }
         }
+        if len >= 2
+            && !st.sw.is_null()
+            && matches!(&*st.stack.add(len - 2), Object::AsyncGenAwait(_))
+        {
+            return send_agen_await(st, pc as usize, len);
+        }
         if st.sw.is_null()
             || len < 2
             || !matches!(
@@ -19843,6 +19873,129 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 st.len = len;
                 return 0;
             }
+        }
+        RELOAD
+    }
+}
+
+/// [`h_send`]'s status for an awaitable's drive that raised in place
+/// ([`send_agen_await`]): `State::err`, the state past the `SEND`.
+const SEND_RAISED: u32 = 3;
+
+/// [`h_send`] to an async generator's `asend` / `athrow` / `aclose`
+/// awaitable below the sent value (`await anext(g)`, `await g.aclose()`):
+/// the awaitable is driven from here (`Interpreter::core_agen_await`), the
+/// frame synced as a native call's is (see [`native_body_here`]). Its
+/// completion leaves the result in the sent value's place as the `SEND`
+/// exits (`0`); a suspension on an inner `await` leaves the passed value
+/// there for the code's own `YIELD_VALUE` ([`SEND_YIELDED`]); a raise is
+/// the instruction's ([`SEND_RAISED`]); when the drive left the
+/// activation's code, the frame is left as the core loop's `SEND` would
+/// leave it (`RELOAD`). `1` declined, untouched.
+///
+/// # Safety
+///
+/// As [`h_send`]'s, with a non-null switch and the awaitable below the
+/// sent value.
+#[inline(never)]
+unsafe fn send_agen_await(st: &mut State, pc: usize, len: usize) -> u32 {
+    use crate::AgenAwaitStep;
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !(*st.sw).calls_ok
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.maybe_dead).get()
+            || crate::trace::any_observers_active()
+        {
+            return 1;
+        }
+        let base = st.stack;
+        let Object::AsyncGenAwait(a) = &*base.add(len - 2) else {
+            return 1;
+        };
+        let a = a.clone();
+        // The frame synced, as the core loop's arm syncs it: the sent
+        // value popped (it moves into the drive).
+        let sent = base.add(len - 1).read();
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len - 1);
+        let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
+        if !lazy {
+            settle(st);
+            *(*st.sw).last = st.last;
+        }
+        let sw = &mut *st.sw;
+        let interp = &mut *st.interp.cast_mut();
+        let r = interp.core_agen_await(
+            sw,
+            frame,
+            pc,
+            &a,
+            sent,
+            if lazy {
+                std::ptr::from_mut(st)
+            } else {
+                std::ptr::null_mut()
+            },
+        );
+        // (The stack's slot keeps the awaitable.)
+        drop(a);
+        let mut in_place = false;
+        if !st.lazy.is_null() {
+            in_place = sw.pending.is_none() && crate::hot_gates::loop_gen() == st.snap_gen;
+            if !in_place {
+                settle(st);
+            }
+        }
+        let sw = &mut *st.sw;
+        in_place = in_place
+            || (sw.pending.is_none()
+                && std::ptr::eq(sw.cur, st.frame)
+                && crate::hot_gates::loop_gen() == st.snap_gen);
+        if in_place {
+            return match r {
+                Ok(AgenAwaitStep::Passed(v)) => {
+                    base.add(len - 1).write(v);
+                    st.len = len;
+                    SEND_YIELDED
+                }
+                Ok(AgenAwaitStep::Done(v)) => {
+                    base.add(len - 1).write(v.unwrap_or(Object::None));
+                    st.len = len;
+                    0
+                }
+                Err(e) => {
+                    st.len = len - 1;
+                    st.pc = pc + 1;
+                    st.err = Some(e);
+                    SEND_RAISED
+                }
+            };
+        }
+        // The core loop goes on from the frame, left as its `SEND` leaves
+        // it.
+        let frame = &mut *st.frame;
+        match r {
+            Ok(AgenAwaitStep::Passed(v)) => {
+                base.add(len - 1).write(v);
+                frame.stack.set_len(len);
+                frame.pc = pc as u32 + 1;
+            }
+            Ok(AgenAwaitStep::Done(v)) => {
+                base.add(len - 1).write(v.unwrap_or(Object::None));
+                frame.stack.set_len(len);
+                frame.pc = pc as u32 + 1 + frame.code.instructions[pc].arg;
+            }
+            Err(e) => {
+                frame.stack.set_len(len - 1);
+                frame.pc = pc as u32 + 1;
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
+                return RELOAD;
+            }
+        }
+        *sw.last = pc;
+        if sw.pending.is_none() && (*sw.maybe_dead).get() {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
         }
         RELOAD
     }
@@ -20055,6 +20208,234 @@ unsafe extern "C" fn h_gen_return(st: *mut State, pc: u64, len: u64) -> u32 {
     }
 }
 
+/// [`h_anext`] of the plain instance atop the `len`-deep stack whose
+/// class's `__anext__` is a coroutine function with native code: its body
+/// runs as an awaited call's does ([`lazy_await_to`]), with no bound method
+/// and no coroutine made unless something needs it. `AWAITED` leaves
+/// `[None, result]` above the iterator for the `END_SEND`; `RELOAD` leaves
+/// the rest to the core loop, the frame at the `SEND` as the instructions
+/// would leave it; [`ANEXT_DECLINED`] touched nothing.
+///
+/// # Safety
+///
+/// As [`h_anext`]'s, its guards passed.
+#[inline(never)]
+unsafe fn anext_method(st: &mut State, pc: usize, len: usize) -> u32 {
+    // SAFETY: the caller's contract: two free slots above the iterator.
+    unsafe {
+        let base = st.stack;
+        let Some(f) = Interpreter::anext_dunder(&*base.add(len - 1)) else {
+            return ANEXT_DECLINED;
+        };
+        let code: &Rc<CodeObject> = &*f.code.as_ptr();
+        if !code.is_coroutine || code.is_async_generator {
+            return ANEXT_DECLINED;
+        }
+        // The operands as a call's: the function, then the instance as its
+        // first argument.
+        base.add(len).write(Object::Function(f));
+        base.add(len + 1)
+            .write(crate::clone_hot(&*base.add(len - 1)));
+        match lazy_await_to(st, pc + 2, len, len + 2) {
+            Some(r) => r,
+            None => {
+                drop(base.add(len + 1).read());
+                drop(base.add(len).read());
+                ANEXT_DECLINED
+            }
+        }
+    }
+}
+
+/// `GET_AITER` of the value at `at`: an async generator is its own
+/// iterator, and so is a plain instance whose class's `__aiter__` is a
+/// leaf that returns it (evaluated here) and whose class has a Python
+/// `__anext__`: `0`, the value standing as its iterator. Anything else
+/// declined (`1`), untouched.
+unsafe extern "C" fn h_get_aiter(st: *mut State, at: *const Object) -> u32 {
+    // SAFETY: the code passes its live state and an initialized stack slot;
+    // a leaf's evaluation runs no other Python code.
+    unsafe {
+        match &*at {
+            Object::AsyncGenerator(_) => 0,
+            v @ Object::Instance(inst) => {
+                let Some(f) = Interpreter::aiter_dunder(v) else {
+                    return 1;
+                };
+                if Interpreter::anext_dunder(v).is_none() {
+                    return 1;
+                }
+                match (*(*st).interp).call_pure_leaf_with(&f, Some(v), &[]) {
+                    // (The slot keeps it: a plain decrement.)
+                    Some(Object::Instance(r)) if Rc::ptr_eq(&r, inst) => 0,
+                    Some(other) => {
+                        (*(*st).interp).release(other);
+                        1
+                    }
+                    None => 1,
+                }
+            }
+            _ => 1,
+        }
+    }
+}
+
+/// `END_ASYNC_FOR` at the site's pc, the iterator at the site's slot and
+/// the exception above it: a `StopAsyncIteration` and the iterator leave
+/// the stack and are released (`0`), or a status (see [`LEFT_INTERP`]);
+/// any other exception is the core loop's to raise again.
+unsafe extern "C" fn h_end_async_for(st: *mut State, site: SlotWord) -> u32 {
+    // SAFETY: the code passes its live state and a site whose two stack
+    // slots are initialized.
+    unsafe {
+        let at = (*st).stack.add(site.slot());
+        if !crate::is_stop_async_iteration_obj(&*at.add(1))
+            || !droppable(&*at)
+            || !droppable(&*at.add(1))
+        {
+            return left(st, site.pc(), site.last(), site.slot() + 2);
+        }
+        crate::drop_hot_at(at.add(1));
+        crate::drop_hot_at(at);
+        if (*(*st).maybe_dead).get() {
+            return left_marked(st, site.pc(), site.slot());
+        }
+    }
+    0
+}
+
+/// [`h_anext`] declined, untouched.
+const ANEXT_DECLINED: u32 = 1;
+/// [`h_anext`]'s generator suspended on an inner `await`: the awaitable
+/// and the value passed through atop the stack, for the code's own
+/// `YIELD_VALUE`.
+const ANEXT_PASSED: u32 = 3;
+
+/// `GET_ANEXT` at `pc` of the running activation, its stack `len` deep
+/// with an async generator on top, in the shape whose `END_SEND` is at
+/// `exit` (see `crate::anext_send_exit`): the generator resumes from here
+/// (`Interpreter::core_anext`), the frame synced as a native call's is (see
+/// [`native_body_here`]). Its item is pushed for the code to go on past
+/// the `END_SEND` (`0`); a suspension on an inner `await` pushes the
+/// awaitable and the passed value for the code's own `YIELD_VALUE`
+/// ([`ANEXT_PASSED`]); a raise (the generator's end among them) is the
+/// instruction's (`RAISED`); when the resume left the activation's code,
+/// the frame is left as the core loop's instructions would leave it
+/// (`RELOAD`). [`ANEXT_DECLINED`] touched nothing (another iterator, an
+/// observer owed the `StopIteration`, a fast step).
+unsafe extern "C" fn h_anext(st: *mut State, pc: u64, len: u64, exit: u64) -> u32 {
+    use crate::AnextStep;
+    // SAFETY: the code passes its live state, one of its `GET_ANEXT`s and
+    // its stack depth (the iterator on top, with room for two more above
+    // it: the awaitable and the sent value of the `SEND` that follows).
+    unsafe {
+        let st = &mut *st;
+        let (pc, len, exit) = (pc as usize, len as usize, exit as usize);
+        if st.sw.is_null()
+            || !(*st.sw).calls_ok
+            || len + 2 > st.cap
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.maybe_dead).get()
+            || crate::trace::any_observers_active()
+        {
+            return ANEXT_DECLINED;
+        }
+        let base = st.stack;
+        if matches!(&*base.add(len - 1), Object::Instance(_)) {
+            return anext_method(st, pc, len);
+        }
+        let Object::AsyncGenerator(g) = &*base.add(len - 1) else {
+            return ANEXT_DECLINED;
+        };
+        // (The stack's slot keeps the generator alive while it runs.)
+        let aiter = crate::clone_hot(&*base.add(len - 1));
+        // The frame synced, as the core loop's arm syncs it.
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
+        if !lazy {
+            settle(st);
+            *(*st.sw).last = st.last;
+        }
+        let sw = &mut *st.sw;
+        let interp = &mut *st.interp.cast_mut();
+        let r = interp.core_anext(
+            sw,
+            frame,
+            pc,
+            g,
+            &aiter,
+            if lazy {
+                std::ptr::from_mut(st)
+            } else {
+                std::ptr::null_mut()
+            },
+        );
+        crate::drop_hot(aiter);
+        let mut in_place = false;
+        if !st.lazy.is_null() {
+            in_place = sw.pending.is_none() && crate::hot_gates::loop_gen() == st.snap_gen;
+            if !in_place {
+                settle(st);
+            }
+        }
+        let sw = &mut *st.sw;
+        in_place = in_place
+            || (sw.pending.is_none()
+                && std::ptr::eq(sw.cur, st.frame)
+                && crate::hot_gates::loop_gen() == st.snap_gen);
+        if in_place {
+            return match r {
+                Ok(AnextStep::Item(v)) => {
+                    base.add(len).write(v);
+                    st.len = len + 1;
+                    0
+                }
+                Ok(AnextStep::Passed(aw, v)) => {
+                    base.add(len).write(aw);
+                    base.add(len + 1).write(v);
+                    st.len = len + 2;
+                    ANEXT_PASSED
+                }
+                Err(e) => {
+                    st.len = len;
+                    st.pc = pc + 1;
+                    st.err = Some(e);
+                    RAISED
+                }
+            };
+        }
+        // The core loop goes on from the frame, left as its instructions
+        // leave it.
+        let frame = &mut *st.frame;
+        match r {
+            Ok(AnextStep::Item(v)) => {
+                base.add(len).write(v);
+                frame.stack.set_len(len + 1);
+                frame.pc = exit as u32 + 1;
+                *sw.last = exit;
+            }
+            Ok(AnextStep::Passed(aw, v)) => {
+                base.add(len).write(aw);
+                base.add(len + 1).write(v);
+                frame.stack.set_len(len + 2);
+                frame.pc = pc as u32 + 3;
+                *sw.last = pc + 2;
+            }
+            Err(e) => {
+                frame.stack.set_len(len);
+                frame.pc = pc as u32 + 1;
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
+                return RELOAD;
+            }
+        }
+        if sw.pending.is_none() && (*sw.maybe_dead).get() {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+        }
+        RELOAD
+    }
+}
+
 /// `END_SEND` on the slots at `at` (the delegate) and above it (the
 /// result): the result moves down over the delegate, which leaves by a
 /// plain decrement (`0`); anything else declined untouched.
@@ -20062,7 +20443,15 @@ unsafe extern "C" fn h_end_send(at: *mut Object) -> u32 {
     // SAFETY: the code passes two initialized slots atop its stack.
     unsafe {
         if !Interpreter::core_droppable(&*at) {
-            return 1;
+            // (An async generator's awaitable that was driven has nothing
+            // to warn of as it goes.)
+            let driven = matches!(
+                &*at,
+                Object::AsyncGenAwait(a) if a.started.get() || a.consumed.get()
+            ) && Interpreter::core_drops_plain();
+            if !driven {
+                return 1;
+            }
         }
         let v = at.add(1).read();
         crate::drop_hot(std::mem::replace(&mut *at, v));
@@ -21333,7 +21722,7 @@ fn op_ir(op: OpCode) -> u32 {
         OpCode::LoadAttr | OpCode::LoadGlobal => 6,
         OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::PushNull => 3,
         OpCode::LoadConst | OpCode::LoadSmallInt | OpCode::Nop | OpCode::NotTaken => 1,
-        OpCode::Resume => 0,
+        OpCode::Resume | OpCode::AsyncGenWrap => 0,
         _ => 12,
     }
 }
@@ -21734,6 +22123,13 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         if ins.op == OpCode::Send && next < n {
             starts[next] = true;
         }
+        // And past the `END_SEND` that an `async for`'s `GET_ANEXT` skips
+        // with an async generator's item (`h_anext`).
+        if ins.op == OpCode::GetAnext {
+            if let Some(exit) = crate::anext_send_exit(code, pc).filter(|&e| e + 1 < n) {
+                starts[exit + 1] = true;
+            }
+        }
         if let Some(t) = target {
             if t < n {
                 starts[t] = true;
@@ -22036,6 +22432,7 @@ fn native_op(op: OpCode) -> bool {
             | OpCode::NotTaken
             | OpCode::Resume
             | OpCode::CopyFreeVars
+            | OpCode::AsyncGenWrap
             | OpCode::LoadFast
             | OpCode::LoadFastBorrow
             | OpCode::LoadConst
@@ -22119,6 +22516,9 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         OpCode::UnaryOp => ins.arg <= 3,
         OpCode::RaiseVarargs => matches!(ins.arg, 1 | 2),
         OpCode::Reraise | OpCode::WithExceptStart => true,
+        // An `async for`'s step (`h_anext`), start and end.
+        OpCode::GetAnext => crate::anext_send_exit(code, pc).is_some(),
+        OpCode::GetAiter | OpCode::EndAsyncFor => true,
         // A prologue `MAKE_CELL`: the activation's cells are built with it.
         OpCode::MakeCell => prologue_cell(code, pc),
         // (A slot shared with a cell saves the cell itself.)
@@ -23315,7 +23715,11 @@ impl<'a> Lower<'a> {
             return r;
         }
         let cont = match ins.op {
-            OpCode::Nop | OpCode::NotTaken | OpCode::Resume | OpCode::CopyFreeVars => true,
+            OpCode::Nop
+            | OpCode::NotTaken
+            | OpCode::Resume
+            | OpCode::CopyFreeVars
+            | OpCode::AsyncGenWrap => true,
             OpCode::MakeCell if prologue_cell(self.code, pc) => true,
             OpCode::LoadFast | OpCode::LoadFastBorrow => self.load_fast(pc, ins.arg),
             OpCode::LoadConst if (ins.arg as usize) < self.ext.objects.len() => {
@@ -23974,6 +24378,110 @@ impl<'a> Lower<'a> {
                 self.check_released(pc + 1);
                 true
             }
+            // An async generator is its own async iterator, as is an
+            // instance whose `__aiter__` is a leaf returning it
+            // (`h_get_aiter`); anything else is the core loop's.
+            OpCode::GetAiter if self.depth >= 1 && !self.inlining() => {
+                self.flush();
+                let at = self.slot_addr(self.depth - 1);
+                let r = self
+                    .call(h_get_aiter as *const () as usize, &[self.st, at], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.set_last(pc);
+                true
+            }
+            // An `async for`'s end: the `StopAsyncIteration` and the
+            // iterator leave (`h_end_async_for`); another exception is the
+            // core loop's.
+            OpCode::EndAsyncFor if self.depth >= 2 && !self.inlining() => {
+                self.flush();
+                let site = SlotWord::new(0, self.depth - 2, pc, self.last_pc);
+                let w = self.b.ins().iconst(types::I64, site.0 as i64);
+                let r = self
+                    .call(h_end_async_for as *const () as usize, &[self.st, w], true)
+                    .expect("returns");
+                self.after_helper(r);
+                self.pop();
+                self.pop();
+                self.set_last(pc);
+                true
+            }
+            // An `async for`'s step of an async generator resumes it from
+            // here (`h_anext`): its item goes on past the `END_SEND`, and a
+            // suspension on an inner `await` at this code's own
+            // `YIELD_VALUE`; the block ends either way.
+            OpCode::GetAnext if self.depth >= 1 && !self.inlining() => {
+                let Some(exit) = crate::anext_send_exit(self.code, pc) else {
+                    self.exit(INTERP, pc);
+                    return false;
+                };
+                self.flush();
+                self.store_last();
+                let before = self.last_pc;
+                let depth = self.depth;
+                let pcv = self.b.ins().iconst(types::I64, pc as i64);
+                let len = self.b.ins().iconst(types::I64, depth as i64);
+                let exitv = self.b.ins().iconst(types::I64, exit as i64);
+                let r = self
+                    .call(
+                        h_anext as *const () as usize,
+                        &[self.st, pcv, len, exitv],
+                        true,
+                    )
+                    .expect("returns");
+                let item = self.b.create_block();
+                let other = self.b.create_block();
+                self.b.ins().brif(r, other, &[], item, &[]);
+                self.b.switch_to_block(item);
+                self.depth = depth + 1;
+                self.set_last(exit);
+                self.goto(exit + 1);
+                self.depth = depth;
+                self.b.switch_to_block(other);
+                let passed = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, r, i64::from(ANEXT_PASSED));
+                let passed_b = self.b.create_block();
+                let rest = self.b.create_block();
+                self.b.ins().brif(passed, passed_b, &[], rest, &[]);
+                self.b.switch_to_block(passed_b);
+                self.depth = depth + 2;
+                self.set_last(pc + 2);
+                self.goto(pc + 3);
+                self.depth = depth;
+                self.b.switch_to_block(rest);
+                // A class's `__anext__` awaited to its return
+                // (`anext_method`): on at the `END_SEND`.
+                if self.depths.get(exit).copied() == Some(depth as i64 + 2) {
+                    let awaited = self.b.ins().icmp_imm(IntCC::Equal, r, i64::from(AWAITED));
+                    let awaited_b = self.b.create_block();
+                    let rest = self.b.create_block();
+                    self.b.ins().brif(awaited, awaited_b, &[], rest, &[]);
+                    self.b.switch_to_block(awaited_b);
+                    self.depth = depth + 2;
+                    self.set_last(pc + 2);
+                    self.goto(exit);
+                    self.depth = depth;
+                    self.b.switch_to_block(rest);
+                }
+                let declined = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, r, i64::from(ANEXT_DECLINED));
+                let left = self.b.create_block();
+                let decl = self.b.create_block();
+                self.b.ins().brif(declined, decl, &[], left, &[]);
+                // Raised, or the core loop's from the synced frame.
+                self.b.switch_to_block(left);
+                self.leave(r);
+                self.b.switch_to_block(decl);
+                self.last_pc = before;
+                self.exit(INTERP, pc);
+                return false;
+            }
             // The delegate resumes as the running activation (`h_send`):
             // the block ends either way.
             OpCode::Send if self.depth >= 2 => {
@@ -24005,6 +24513,18 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(yielded);
                 self.set_last(pc);
                 self.goto(next);
+                self.b.switch_to_block(rest);
+                // An awaitable's drive raised in place (`send_agen_await`).
+                let raised = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, r, i64::from(SEND_RAISED));
+                let raised_b = self.b.create_block();
+                let rest = self.b.create_block();
+                self.b.ins().brif(raised, raised_b, &[], rest, &[]);
+                self.b.switch_to_block(raised_b);
+                let s = self.b.ins().iconst(types::I32, i64::from(RAISED));
+                self.leave(s);
                 self.b.switch_to_block(rest);
                 self.b.ins().brif(r, out, &[], returned, &[]);
                 // The delegate returned into this `SEND`: its result took the
