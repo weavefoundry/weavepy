@@ -260,9 +260,12 @@ pub fn c_referent(obj: &Object) -> Option<Option<Object>> {
 fn install_weak_tables(args: &[Object]) -> Result<Object, RuntimeError> {
     let (wkd, ws) = match args {
         [Object::Type(wkd), Object::Type(ws)] => (wkd, ws),
-        [Object::Type(wkd), Object::Type(ws), Object::Type(keyed)] => {
+        [Object::Type(wkd), Object::Type(ws), Object::Type(keyed), rest @ ..] => {
             // (A `WeakValueDictionary` store builds a `KeyedRef` in place.)
             keyed.pure_new.set(Some(keyedref_pure_new));
+            if let [Object::Type(wvd)] = rest {
+                note_removal_twin(TWIN_WVD, wvd, "remove");
+            }
             (wkd, ws)
         }
         _ => {
@@ -271,6 +274,8 @@ fn install_weak_tables(args: &[Object]) -> Result<Object, RuntimeError> {
             ))
         }
     };
+    note_removal_twin(TWIN_WKD, wkd, "remove");
+    note_removal_twin(TWIN_SET, ws, "_remove");
     let own = |cls: &Rc<TypeObject>, name: &str| cls.dict.borrow().get(&StrKey(name)).cloned();
     if let (Some(getitem), Some(get), Some(contains), Some(setitem)) = (
         own(wkd, "__getitem__"),
@@ -451,9 +456,10 @@ fn wkd_contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::Bool(wkd_lookup(recv, key)?.is_some())))
 }
 
-/// `wkd[key] = value` for a key already present: the value replaced, the
-/// stored reference kept (as a dict store under an equal key keeps it). A
-/// new key takes the Python method, which makes its reference.
+/// `wkd[key] = value`: for a key already present, the value replaced and
+/// the stored reference kept (as a dict store under an equal key keeps
+/// it); for a new key, the entry under the reference
+/// `ref(key, self._remove)` makes ([`new_member_ref`]).
 fn wkd_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv, key, value] = args else {
         return None;
@@ -461,14 +467,218 @@ fn wkd_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let (Object::Dict(d), hash) = weak_table_parts(recv, key)? else {
         return None;
     };
+    let found = d
+        .try_borrow()
+        .ok()?
+        .get_full(&ReferentProbe { key, hash })
+        .map(|(i, _, _)| i);
+    let Some(i) = found else {
+        let Object::Instance(inst) = recv else {
+            return None;
+        };
+        let r = new_member_ref(key, &own_attr(inst, "_remove")?, hash)?;
+        d.try_borrow_mut()
+            .ok()?
+            .insert_unique_hashed(hash, DictKey(r), value.clone());
+        return Some(Ok(Object::None));
+    };
     let old = {
         let mut d = d.try_borrow_mut().ok()?;
-        let (i, _, _) = d.get_full(&ReferentProbe { key, hash })?;
         let (_, slot) = d.get_index_mut(i)?;
         std::mem::replace(slot, value.clone())
     };
     drop(old);
     Some(Ok(Object::None))
+}
+
+/// The attribute `name` of the weak table `inst`, from its own dictionary.
+fn own_attr(inst: &PyInstance, name: &'static str) -> Option<Object> {
+    match inst.dict.published() {
+        Some(d) => d.try_borrow().ok()?.get(&StrKey(name)).cloned(),
+        None => inst
+            .dict
+            .split_cell()
+            .try_borrow()
+            .ok()?
+            .get_str(name)
+            .cloned(),
+    }
+}
+
+/// `ref(target, callback)` for a weak table's new entry, `target` hashing
+/// to `hash` by identity (see [`identity_keyed`]): an exact `ref` with its
+/// callback, its hash remembered as `ref.__hash__` remembers it (the entry
+/// stays discardable once the target is gone).
+fn new_member_ref(target: &Object, callback: &Object, hash: i64) -> Option<Object> {
+    if !supports_weakref(target) {
+        return None;
+    }
+    let r = make_ref_object_with_class(
+        target.clone(),
+        extract_callback(Some(callback)),
+        kind::REF,
+        None,
+    );
+    let Object::Instance(ri) = &r else {
+        return None;
+    };
+    ri.hash_cache.store(hash);
+    Some(r)
+}
+
+/// The weak tables' removal closures a callback may be (see
+/// [`removal_twin`]): `WeakSet.__init__`'s `_remove`, and
+/// `WeakKeyDictionary.__init__`'s and `WeakValueDictionary.__init__`'s
+/// `remove`.
+const TWIN_SET: usize = 0;
+const TWIN_WKD: usize = 1;
+const TWIN_WVD: usize = 2;
+
+/// Each twin's closure code and class, by address (`0` before
+/// [`install_weak_tables`] notes them). The code is kept alive, so its
+/// address stays its own.
+static TWIN_CODE: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static TWIN_CLASS: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+/// Note `cls`'s removal closure, the function `name` its `__init__`
+/// defines, as twin `which`.
+fn note_removal_twin(which: usize, cls: &Rc<TypeObject>, name: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let init = cls.dict.borrow().get(&StrKey("__init__")).cloned();
+    let Some(Object::Function(init)) = init else {
+        return;
+    };
+    let code = init.code();
+    let inner = code.constants.iter().find_map(|c| match c {
+        weavepy_compiler::Constant::Code(inner) if inner.name == name => Some(inner.clone()),
+        _ => None,
+    });
+    let Some(inner) = inner else {
+        return;
+    };
+    TWIN_CODE[which].store(std::sync::Arc::as_ptr(&inner) as usize, Relaxed);
+    TWIN_CLASS[which].store(Rc::as_ptr(cls) as usize, Relaxed);
+    // (Kept for good: a freed code object's address could become another
+    // function's.)
+    std::mem::forget(inner);
+}
+
+/// The callback `cb` of the dead weak reference `wr` when it is one of the
+/// weak tables' own removal closures (see [`TWIN_CODE`]), still closed over
+/// a table of the class it was written for: what the closure's body does,
+/// done here with no frame. A `WeakSet`'s discards `wr` from its `data`; a
+/// `WeakKeyDictionary`'s deletes `data[wr]`, a missing key being fine; a
+/// `WeakValueDictionary`'s removes `data[wr.key]` if that entry's
+/// reference is dead (`_remove_dead_weakref`). `true` when done (a table
+/// already gone has nothing to remove), `false`, nothing touched, for any
+/// other callback or a table in a shape the closure itself should see.
+pub(crate) fn removal_twin(cb: &Object, wr: &Object) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Object::Function(f) = cb else {
+        return false;
+    };
+    // SAFETY: a GIL-serialized read of the function's code cell.
+    let code = Rc::as_ptr(unsafe { &*f.code.as_ptr() }) as usize;
+    let Some(which) = TWIN_CODE.iter().position(|t| t.load(Relaxed) == code) else {
+        return false;
+    };
+    if code == 0 || crate::trace::any_observers_active() {
+        return false;
+    }
+    // `self = selfref()`: the table, or gone.
+    let Some(selfref) = f.defaults.first() else {
+        return false;
+    };
+    let table = match wrapper_referent(selfref) {
+        Some(Some(table)) => table,
+        Some(None) => return true,
+        None => return false,
+    };
+    let Object::Instance(inst) = &table else {
+        return false;
+    };
+    if std::ptr::from_ref(inst.cls_raw()) as usize != TWIN_CLASS[which].load(Relaxed) {
+        return false;
+    }
+    let Some(data) = own_attr(inst, "data") else {
+        return false;
+    };
+    let Object::Instance(dead) = wr else {
+        return false;
+    };
+    // The stored entry is `wr` itself: a dead reference equals only
+    // itself. (Anything else under its hash that isn't an exact `ref`
+    // could answer `==` its own way: the closure's to ask.)
+    let is_ref = |k: &Object| matches!(k, Object::Instance(i) if is_ref_type(&i.cls()));
+    match (which, &data) {
+        (TWIN_SET, Object::Set(s)) => {
+            let Some(hash) = dead.hash_cache.get() else {
+                return false;
+            };
+            let Ok(mut s) = s.try_borrow_mut() else {
+                return false;
+            };
+            let mut odd = false;
+            let at = s.find_by_hash(hash, |k| {
+                odd |= !is_ref(&k.0);
+                k.0.is_same(wr)
+            });
+            if odd {
+                return false;
+            }
+            let removed = at.and_then(|i| s.swap_remove_index(i));
+            drop(s);
+            drop(removed);
+            true
+        }
+        (TWIN_WKD, Object::Dict(d)) => {
+            let Some(hash) = dead.hash_cache.get() else {
+                return false;
+            };
+            let Ok(mut d) = d.try_borrow_mut() else {
+                return false;
+            };
+            let mut odd = false;
+            let at = d.find_by_hash(hash, |k| {
+                odd |= !is_ref(&k.0);
+                k.0.is_same(wr)
+            });
+            if odd {
+                return false;
+            }
+            let removed = at.and_then(|i| d.lazy_remove_index(i));
+            drop(d);
+            drop(removed);
+            true
+        }
+        (TWIN_WVD, Object::Dict(_)) => {
+            // `wr.key`, a key whose hash and equality run no code.
+            let key = dead
+                .slots
+                .try_borrow()
+                .ok()
+                .and_then(|s| s.get("key").cloned());
+            let Some(key) = key else {
+                return false;
+            };
+            if !matches!(
+                key,
+                Object::Str(_) | Object::Int(_) | Object::Bytes(_) | Object::Bool(_) | Object::None
+            ) {
+                return false;
+            }
+            remove_dead_weakref(&[data, key]).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// `WeakSet` membership of `item`, or `None` for a shape the Python
@@ -489,13 +699,32 @@ fn weakset_contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
     Some(Ok(Object::Bool(weakset_has(recv, item)?)))
 }
 
-/// `weakset.add(item)` of an item already present: nothing to do (the
-/// Python method's new reference would compare equal and be dropped).
+/// `weakset.add(item)`: nothing to do for an item already present (the
+/// Python method's new reference would compare equal and be dropped); a
+/// new one's reference, `ref(item, self._remove)` ([`new_member_ref`]),
+/// joins the set.
 fn weakset_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv, item] = args else {
         return None;
     };
-    weakset_has(recv, item)?.then_some(Ok(Object::None))
+    let (Object::Set(s), hash) = weak_table_parts(recv, item)? else {
+        return None;
+    };
+    let present = s
+        .try_borrow()
+        .ok()?
+        .get_full(&ReferentProbe { key: item, hash })
+        .is_some();
+    if !present {
+        let Object::Instance(inst) = recv else {
+            return None;
+        };
+        let r = new_member_ref(item, &own_attr(inst, "_remove")?, hash)?;
+        s.try_borrow_mut()
+            .ok()?
+            .insert_unique_hashed(hash, DictKey(r));
+    }
+    Some(Ok(Object::None))
 }
 
 fn wrapper_referent(obj: &Object) -> Option<Option<Object>> {

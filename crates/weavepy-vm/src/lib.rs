@@ -3020,6 +3020,11 @@ impl Interpreter {
             // audit hook.
             let _untraced = crate::trace::TracingSuppressGuard::enter();
             for (cb, wr) in callbacks {
+                // A weak table's own removal closure: what its body does,
+                // with no frame (see `weakref_real::removal_twin`).
+                if crate::stdlib::weakref_real::removal_twin(&cb, &wr) {
+                    continue;
+                }
                 let globals = self.builtins.clone();
                 if let Err(err) = self.call(&cb, std::slice::from_ref(&wr), &[], &globals) {
                     self.write_unraisable_fmt(&err, "calling weakref callback", &cb);

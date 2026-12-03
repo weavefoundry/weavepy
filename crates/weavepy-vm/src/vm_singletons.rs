@@ -269,11 +269,19 @@ pub fn has_pending_weakref_callbacks() -> bool {
         .unwrap_or(false)
 }
 
-/// Drain the pending weakref-callback queue.
+/// Drain the pending weakref-callback queue. The hot gate is lowered as
+/// [`drain_pending_finalizers`] lowers it (clear, drain, recheck): that
+/// drain, which runs first, re-raises the gate for the callbacks still
+/// parked here, and a gate left raised while they run would send every
+/// call they make down the slow paths.
 pub fn drain_pending_weakref_callbacks() -> Vec<(Object, Object)> {
+    crate::hot_gates::clear(crate::hot_gates::PENDING_FINALIZERS);
     let taken = PENDING_WEAKREF_CALLBACKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !taken.is_empty() {
         PENDING_FINALIZER_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
+    }
+    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        crate::hot_gates::set(crate::hot_gates::PENDING_FINALIZERS);
     }
     taken
 }

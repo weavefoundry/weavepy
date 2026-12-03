@@ -583,5 +583,6 @@ try:
 except ImportError:
     pass
 else:
-    _install_weak_tables(WeakKeyDictionary, WeakSet, KeyedRef)
+    _install_weak_tables(WeakKeyDictionary, WeakSet, KeyedRef,
+                         WeakValueDictionary)
     del _install_weak_tables

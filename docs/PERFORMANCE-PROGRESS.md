@@ -4383,6 +4383,28 @@ branch and pull request.
     not per item: the event loop's first-iteration hook and the weak
     set it keeps the generator in, and `await g.asend(v); await
     g.aclose()` (4.43 to 3.42).
+  - Weak reference callbacks ran with the interpreter's "pending
+    finalizers" gate still raised: the finalizer drain, which runs
+    first, re-raised it for the callbacks still queued, and the
+    callback drain never lowered it, so every callback and everything
+    it called took the slow call paths (a full frame, no lean
+    activation, tier 2's general entry). The callback drain now lowers
+    the gate as the finalizer drain does. The weak tables' own
+    bookkeeping also runs natively: `WeakSet.add` and
+    `WeakKeyDictionary.__setitem__` of a new item that hashes by
+    identity make the reference and insert it without their Python
+    methods' frames, and the tables' three removal closures (the
+    callbacks those references carry) have native twins that the
+    callback drain runs in their place when the closure is the
+    table's own and the table is of the class it was written for.
+    Against CPython: a `WeakSet` add and the item's death 4.60 to 1.81
+    times, a `WeakKeyDictionary` store and the key's death 5.10 to
+    2.37, a `WeakValueDictionary` store and the value's death 1.98 to
+    1.26, a reference with a Python callback 3.44 to 2.22, and, since
+    `asyncio` keeps every running async generator in a weak set, an
+    empty `async for` over a fresh generator 3.64 to 2.61, the ten-item
+    loop 1.57 to 1.34, a generator wrapping a generator 1.57 to 1.31
+    and an async comprehension with a condition 1.41 to 0.98.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
