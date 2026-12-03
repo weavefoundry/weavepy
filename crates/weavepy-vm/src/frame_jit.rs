@@ -14555,6 +14555,16 @@ unsafe extern "C" fn h_subscr_dunder(
                 crate::getitem_note(ext, pc, &f, &*st.stack.add(slot));
             }
         }
+        // `return self.items[key]`: the field's own item, with no call.
+        let at = st.stack.add(slot);
+        if droppable(&*at) && droppable(&*at.add(1)) {
+            if let Some(v) = Interpreter::delegate_subscr(&f, &*at, &*at.add(1)) {
+                crate::drop_hot_at(at.add(1));
+                crate::drop_hot_at(at);
+                at.write(v);
+                return 0;
+            }
+        }
         dunder_call(st, pc, slot, 2, f, site, None)
     }
 }

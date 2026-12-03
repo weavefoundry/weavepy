@@ -1547,6 +1547,50 @@ pub(super) fn stop_ends_step(
             || (interp.leaf_stop_index.get() && t.name.as_str() == "IndexError")))
 }
 
+/// Whether the miss of `a[b]` (see [`subscr`]) at the top of an
+/// evaluation of `code` ends the legacy sequence step
+/// [`Interpreter::seqiter_step`] is running as exhausted: an `int` past
+/// either end of a plain list, tuple or string raises the `IndexError`
+/// that ends the iteration (`return self.items[i]`), with no handler
+/// between the read and the iterator (a leaf has none) and nothing to
+/// observe the exception (the step is frameless).
+#[cold]
+#[inline(never)]
+pub(super) fn miss_ends_step(
+    interp: &Interpreter,
+    code: &CodeObject,
+    nest: u8,
+    args: &[*const Object],
+    a: V,
+    b: V,
+) -> bool {
+    if !interp.leaf_stop_index.get() {
+        return false;
+    }
+    let (want_code, want_it, _) = interp.leaf_stop.get();
+    if nest != 0
+        || want_code != std::ptr::from_ref(code) as usize
+        || args.first().map(|&a| a as usize) != Some(want_it)
+    {
+        return false;
+    }
+    let (V::R(c), V::I(i)) = (a, b) else {
+        return false;
+    };
+    // SAFETY: as `norm`.
+    let n = match unsafe { &*c } {
+        // SAFETY: a view that ends here.
+        Object::List(l) => match unsafe { l.peek() } {
+            Some(xs) => xs.len(),
+            None => return false,
+        },
+        Object::Tuple(t) => t.len(),
+        Object::Str(s) => crate::object::str_char_len(s),
+        _ => return false,
+    } as i64;
+    i >= n || i < -n
+}
+
 /// The value of `f`'s closure cell `idx`, borrowed: nothing an evaluation
 /// runs can rebind a cell (a leaf has no `STORE_DEREF`), and the function
 /// holds its closure. `None` for an empty cell (the read raises).
@@ -1821,7 +1865,22 @@ impl Interpreter {
                     cont,
                     invert,
                 } => set!(dst, V::B(contains(get!(item), get!(cont))? != invert)),
-                Op::Subscr { dst, a, b } => set!(dst, subscr(&mut owned, get!(a), get!(b))?),
+                Op::Subscr { dst, a, b } => {
+                    let (x, y) = (get!(a), get!(b));
+                    match subscr(&mut owned, x, y) {
+                        Some(v) => set!(dst, v),
+                        // (A legacy sequence step's end: see
+                        // `miss_ends_step`.)
+                        None if depth == 0
+                            && !FRESH
+                            && pend.n == 0
+                            && miss_ends_step(self, code, nest, args, x, y) =>
+                        {
+                            return Some(LeafRet::Owned(Object::Unbound));
+                        }
+                        None => return None,
+                    }
+                }
                 Op::Text { dst, src } => set!(dst, text(&mut owned, get!(src))?),
                 Op::Convert { dst, src, kind } => set!(dst, convert(&mut owned, get!(src), kind)?),
                 Op::Unpack { src, n } => unpack_ok(get!(src), n)?,

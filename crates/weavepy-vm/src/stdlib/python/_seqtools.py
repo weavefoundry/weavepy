@@ -202,6 +202,13 @@ class _ReversedIter:
         return (reversed, (self._seq,), self._index)
 
     def __setstate__(self, state):
-        if state < -1:
-            state = -1
-        self._index = state
+        # CPython's `reversed_setstate`: an exhausted iterator ignores the
+        # state; a live one clamps it to the sequence's span.
+        seq = self._seq
+        if seq is not None:
+            last = len(seq) - 1
+            if state < -1:
+                state = -1
+            elif state > last:
+                state = last
+            self._index = state

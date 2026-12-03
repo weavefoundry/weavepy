@@ -1095,6 +1095,10 @@ pub struct Interpreter {
     /// Whether that step also ends at a bare `raise IndexError` (a
     /// legacy `__getitem__` sequence's step, see `seqiter_step`).
     pub(crate) leaf_stop_index: std::cell::Cell<bool>,
+    /// The class (its address and attribute version) `make_iter` last
+    /// found to be a legacy sequence: no `__iter__` anywhere, a plain
+    /// Python `__getitem__` (see `Self::legacy_seq_iter`).
+    legacy_seq: std::cell::Cell<(usize, u64)>,
     /// The last builtin [`Interpreter::leaf_call_kind`] found a leaf kind
     /// for, the registry generation it looked under, and the kind. The weak
     /// handle keeps the address from being reused while it is remembered.
@@ -1368,6 +1372,7 @@ impl Default for Interpreter {
             leaf_miss: std::cell::Cell::new((0, 0)),
             leaf_stop: std::cell::Cell::new((0, 0, false)),
             leaf_stop_index: std::cell::Cell::new(false),
+            legacy_seq: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -1533,6 +1538,7 @@ impl Interpreter {
             leaf_miss: std::cell::Cell::new((0, 0)),
             leaf_stop: std::cell::Cell::new((0, 0, false)),
             leaf_stop_index: std::cell::Cell::new(false),
+            legacy_seq: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -36731,8 +36737,8 @@ impl Interpreter {
         use crate::types::{vm_key, AttrKey};
         // The legacy sequence protocol's iterator (`iter(seq)` of a class
         // with only `__getitem__`): its sequence's `__getitem__`, frameless.
-        if is_plain_seqiter(inst) {
-            return self.seqiter_step(inst);
+        if let Some(rev) = seqiter_kind(inst) {
+            return self.seqiter_step(inst, rev);
         }
         let f = Self::instance_dunder_function(inst, AttrKey::vm(vm_key::NEXT_FN), "__next__")?;
         let code = f.code();
@@ -36771,27 +36777,56 @@ impl Interpreter {
         }
     }
 
-    /// One step of `_seqtools._SeqIter` (`inst`), as its `__next__` takes
-    /// it, when its sequence is an instance whose class's `__getitem__` is
-    /// a warm pure leaf: the item at the iterator's index (the index
-    /// advanced), or the end at the body's bare `raise IndexError` or
-    /// `raise StopIteration` (the sequence then dropped, as CPython's
+    /// One step of `_seqtools._SeqIter` (or, `rev`, `_ReversedIter`)
+    /// `inst`, as its `__next__` takes it, when its sequence is an instance
+    /// whose class's `__getitem__` is a warm pure leaf: the item at the
+    /// iterator's index (the index moved on), or the end at the body's bare
+    /// `raise IndexError` or `raise StopIteration`, or at a plain
+    /// sequence's own index miss (the sequence then dropped, as CPython's
     /// `seqiterobject` clears it). `None`, nothing done, for anything else.
-    fn seqiter_step(&self, inst: &PyInstance) -> Option<Option<Object>> {
-        use crate::types::{vm_key, AttrKey};
-        // SAFETY: a view that ends before anything runs.
-        let (seq, index) = {
-            let slots = unsafe { inst.slots.peek() }?;
-            let seq = slots.get_hinted(0, "_seq")?.clone();
-            let Object::Int(i) = *slots.get_hinted(1, "_index")? else {
-                return None;
-            };
-            (seq, i)
-        };
-        let Object::Instance(sinst) = &seq else {
+    fn seqiter_step(&self, inst: &PyInstance, rev: bool) -> Option<Option<Object>> {
+        // SAFETY: views no code runs under: the evaluations below are
+        // pure, and the dropped sequence (whose release may run a
+        // finalizer) leaves after their last use.
+        let [seq_slot, index_slot] = unsafe { seqiter_fields(inst, rev) }?;
+        let Object::Int(index) = *index_slot else {
             return None;
         };
-        if index == i64::MAX || sinst.native.get().is_some() {
+        if index == i64::MAX || index == i64::MIN {
+            return None;
+        }
+        let r = if rev && index < 0 {
+            if !matches!(&*seq_slot, Object::Instance(_)) {
+                return None;
+            }
+            Object::Unbound
+        } else {
+            self.leaf_item(seq_slot, index, true)?
+                .unwrap_or(Object::Unbound)
+        };
+        if matches!(r, Object::Unbound) {
+            let old = std::mem::replace(seq_slot, Object::None);
+            drop(old);
+            return Some(None);
+        }
+        *index_slot = Object::Int(if rev { index - 1 } else { index + 1 });
+        Some(Some(r))
+    }
+
+    /// `seq[index]` (`index` not negative) of an instance whose class's
+    /// `__getitem__` is a warm pure leaf, evaluated frameless: the item,
+    /// or `Some(None)` where a plain sequence's own index miss ends the
+    /// evaluation (the read's `IndexError`, raised by `return
+    /// self.items[i]`). `None`, nothing done, for anything else. With
+    /// `ends` (a legacy sequence's iterator asking), the body's bare
+    /// `raise IndexError` or `raise StopIteration` answers `Some(None)`
+    /// too.
+    pub(crate) fn leaf_item(&self, seq: &Object, index: i64, ends: bool) -> Option<Option<Object>> {
+        use crate::types::{vm_key, AttrKey};
+        let Object::Instance(sinst) = seq else {
+            return None;
+        };
+        if sinst.native.get().is_some() {
             return None;
         }
         let f =
@@ -36805,35 +36840,187 @@ impl Interpreter {
             return None;
         }
         let at = Object::Int(index);
-        let stop = (
-            Rc::as_ptr(&code) as usize,
-            std::ptr::from_ref(&seq) as usize,
-            true,
-        );
+        if let Some(r) = Self::delegate_item(&code, seq, sinst, &at) {
+            return Some(r);
+        }
+        let args = [std::ptr::from_ref(seq), std::ptr::from_ref(&at)];
+        if !ends {
+            return self
+                .pure_leaf_call(&code, &f, &args, false, depth)
+                .map(Some);
+        }
+        let stop = (Rc::as_ptr(&code) as usize, args[0] as usize, true);
         let saved = (
             self.leaf_stop.replace(stop),
             self.leaf_stop_index.replace(true),
         );
-        let r = self.pure_leaf_call(
-            &code,
-            &f,
-            &[std::ptr::from_ref(&seq), std::ptr::from_ref(&at)],
-            false,
-            depth,
-        );
+        let r = self.pure_leaf_call(&code, &f, &args, false, depth);
         self.leaf_stop.set(saved.0);
         self.leaf_stop_index.set(saved.1);
-        let r = r?;
-        // SAFETY: as above (the pure body ran no code).
-        let slots = unsafe { inst.slots.peek_mut() }?;
-        if matches!(r, Object::Unbound) {
-            let s = slots.get_hinted_mut(0, "_seq")?;
-            drop(std::mem::replace(s, Object::None));
-            drop(seq);
-            return Some(None);
+        r.map(|v| (!matches!(v, Object::Unbound)).then_some(v))
+    }
+
+    /// `cont[key]` by [`Self::delegate_item`] for compiled code's
+    /// `BINARY_SUBSCR` of an instance whose class's `__getitem__` is `f`,
+    /// a warm pure leaf: the item, or `None` (nothing done) for anything
+    /// the call itself must answer.
+    #[cfg(feature = "jit")]
+    pub(crate) fn delegate_subscr(
+        f: &crate::object::PyFunction,
+        cont: &Object,
+        key: &Object,
+    ) -> Option<Object> {
+        let Object::Instance(inst) = cont else {
+            return None;
+        };
+        let code = f.code();
+        if code.instructions.len() != 6
+            || code.arg_count != 2
+            || inst.native.get().is_some()
+            || !pure_leaf_warm(&code)
+            || !code_is_pure_leaf(&code)
+            || crate::trace::any_observers_active()
+        {
+            return None;
         }
-        *slots.get_hinted_mut(1, "_index")? = Object::Int(index + 1);
-        Some(Some(r))
+        Self::delegate_item(&code, cont, inst, key).flatten()
+    }
+
+    /// `seq[key]` where `code`, the pure-leaf `__getitem__(self, key)` of
+    /// `seq`'s class, is `return self.<field>[key]` and the field (read as
+    /// the body's own attribute site reads it) holds a plain container
+    /// that answers with no code run: a list's or tuple's item at an
+    /// `int` (`Some(None)` past either end, the read's `IndexError`), or a
+    /// dict's at a natively hashed key it holds. `None` for any other
+    /// body, field or key.
+    #[inline]
+    fn delegate_item(
+        code: &CodeObject,
+        seq: &Object,
+        inst: &Rc<PyInstance>,
+        key: &Object,
+    ) -> Option<Option<Object>> {
+        let [resume, this, attr, at, sub, ret] = code.instructions.as_slice() else {
+            return None;
+        };
+        let local = |i: &weavepy_compiler::Instruction, n: u32| {
+            matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && i.arg == n
+        };
+        if resume.op != OpCode::Resume
+            || !local(this, 0)
+            || attr.op != OpCode::LoadAttr
+            || !local(at, 1)
+            || sub.op != OpCode::BinarySubscr
+            || ret.op != OpCode::ReturnValue
+        {
+            return None;
+        }
+        let ext = code_vm_ext(code)?;
+        let held;
+        // SAFETY: `seq` roots the receiver, and nothing runs before the
+        // item is retained.
+        let field = match unsafe { Self::leaf_cached_instance_field(ext, code, inst, 2, attr.arg) }
+        {
+            Some(v) => v,
+            None => {
+                held = Self::leaf_attr_resolve_site(code, inst, seq, 2, attr.arg)?;
+                &held
+            }
+        };
+        let at = |i: i64, n: usize| {
+            let n = n as i64;
+            let i = if i < 0 { i + n } else { i };
+            (0..n).contains(&i).then_some(i as usize)
+        };
+        let item = match (field, key) {
+            (Object::List(l), Object::Int(i)) => {
+                // SAFETY: a view that ends here.
+                let xs = unsafe { l.peek() }?;
+                at(*i, xs.len()).map(|i| clone_hot(&xs[i]))
+            }
+            (Object::Tuple(t), Object::Int(i)) => at(*i, t.len()).map(|i| clone_hot(&t[i])),
+            (Object::Dict(d), Object::Str(_) | Object::Int(_)) => {
+                let probe = crate::object::LeafProbe::new(key)?;
+                // SAFETY: a view that ends here (the probe runs no code).
+                let v = unsafe { d.peek() }?.get(&probe)?;
+                Some(clone_hot(v))
+            }
+            _ => return None,
+        };
+        // (An answer here is the leaf's own: it ends a run of the misses
+        // that would withdraw the verdict, see `note_leaf_miss`.)
+        if item.is_some() {
+            code.jit_hint.note_leaf_hit();
+        }
+        Some(item)
+    }
+
+    /// One step of a legacy sequence's iterator `inst` (see
+    /// [`Self::seqiter_step`], tried first), with no frame for the
+    /// helper's own `__next__` (CPython's is C): the sequence's
+    /// `__getitem__` at the iterator's index, an `IndexError` or a
+    /// `StopIteration` from it the end. `None`, nothing done, for a state
+    /// its `__next__` takes itself.
+    pub(crate) fn seqiter_next(
+        &mut self,
+        inst: &PyInstance,
+        rev: bool,
+    ) -> Option<Result<Option<Object>, RuntimeError>> {
+        if let Some(r) = self.seqiter_step(inst, rev) {
+            return Some(Ok(r));
+        }
+        // (An observer follows the helper's own `__next__`, as before.)
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        let (seq, index) = {
+            let slots = inst.slots.try_borrow().ok()?;
+            let seq = slots.get_hinted(0, "_seq")?.clone();
+            let Object::Int(i) = *slots.get_hinted(1, "_index")? else {
+                return None;
+            };
+            (seq, i)
+        };
+        // (The dropped sequence leaves once the borrow has ended: its
+        // release may run a finalizer.)
+        let clear = |inst: &PyInstance| {
+            let old = inst.slots.try_borrow_mut().ok().and_then(|mut s| {
+                Some(std::mem::replace(
+                    s.get_hinted_mut(0, "_seq")?,
+                    Object::None,
+                ))
+            });
+            drop(old);
+        };
+        if matches!(seq, Object::None) {
+            return Some(Ok(None));
+        }
+        if rev && index < 0 {
+            clear(inst);
+            return Some(Ok(None));
+        }
+        match self.subscr_get_public(&seq, &Object::Int(index)) {
+            Ok(v) => {
+                // (`self._index += 1` reads the index again: the call may
+                // have stepped the iterator; the reversed one stores the
+                // index it read before it.)
+                if let Ok(mut slots) = inst.slots.try_borrow_mut() {
+                    if let Some(at) = slots.get_hinted_mut(1, "_index") {
+                        if rev {
+                            *at = Object::Int(index.saturating_sub(1));
+                        } else if let Object::Int(now) = *at {
+                            *at = Object::Int(now.saturating_add(1));
+                        }
+                    }
+                }
+                Some(Ok(Some(v)))
+            }
+            Err(e) if ends_sequence(&e) => {
+                clear(inst);
+                Some(Ok(None))
+            }
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// `next(it)` or `next(it, default)` (the builtin's leaf operands) of
@@ -42368,7 +42555,14 @@ impl Interpreter {
                         }
                         Err(e) => return Err(e),
                     },
-                    Object::Instance(inst) => {
+                    Object::Instance(inst) => 'inst: {
+                        // A legacy sequence's iterator steps with no frame
+                        // of its own (and no `StopIteration` at its end).
+                        if let Some(rev) = seqiter_kind(inst) {
+                            if let Some(r) = self.seqiter_next(inst, rev) {
+                                break 'inst r?;
+                            }
+                        }
                         // Call __next__; treat StopIteration as exhaustion.
                         // (A Python `__next__`, cached on the class, is
                         // called with the instance, without a bound method.)
@@ -52681,6 +52875,9 @@ impl Interpreter {
                 .cloned(),
             _ => None,
         };
+        if let (Some(Object::Type(t)), "_ReversedIter") = (&cls, class_name) {
+            note_seqiter_class(t, true);
+        }
         match cls {
             Some(cls) => Ok(Some(self.call(&cls, args, kwargs, globals)?)),
             None => Ok(None),
@@ -56003,7 +56200,7 @@ impl Interpreter {
             _ => None,
         };
         if let Some(Object::Type(t)) = &cls {
-            note_seqiter_class(t);
+            note_seqiter_class(t, false);
         }
         match cls {
             Some(cls) => Ok(Some(self.call(
@@ -56051,6 +56248,19 @@ impl Interpreter {
                 self.call(&method, &[], &[], globals)
             }
             Object::Instance(_) => {
+                // A class remembered as a legacy sequence: its iterator,
+                // with none of the lookups below.
+                if let Object::Instance(inst) = v {
+                    let cls = inst.cls_raw();
+                    if self.legacy_seq.get()
+                        == (std::ptr::from_ref(cls) as usize, cls.attr_version.get())
+                        && inst.native.get().is_none()
+                    {
+                        if let Some(it) = seqiter_new(v) {
+                            return Ok(it);
+                        }
+                    }
+                }
                 // A list or tuple subclass inheriting `__iter__` (a named
                 // tuple's unpacking): its value's iterator, with no bound
                 // method and no call.
@@ -56171,6 +56381,20 @@ impl Interpreter {
                         ))
                         && instance_method(v, "__getitem__").is_some()
                     {
+                        // (Every check above was the class's alone: a
+                        // plain one with a Python `__getitem__` is
+                        // remembered.)
+                        let cls = inst.cls_raw();
+                        if !c_sequence
+                            && inst.native.get().is_none()
+                            && cls.native_kind.get() == 0
+                            && cls.c_ext_ptr.get() == 0
+                            && cls.attr_version.get() != 0
+                            && matches!(cls.lookup("__getitem__"), Some(Object::Function(_)))
+                        {
+                            self.legacy_seq
+                                .set((std::ptr::from_ref(cls) as usize, cls.attr_version.get()));
+                        }
                         if let Some(it) = self.make_seq_iterator(v, globals)? {
                             return Ok(it);
                         }
@@ -56567,6 +56791,13 @@ impl Interpreter {
             // ``next()`` must advance it with ``send(None)`` like a generator.
             Object::Coroutine(_) => self.gen_method_send(iter, Object::None).map(Some),
             Object::Instance(inst) => {
+                // A legacy sequence's iterator steps with no frame of its
+                // own.
+                if let Some(rev) = seqiter_kind(inst) {
+                    if let Some(r) = self.seqiter_next(inst, rev) {
+                        return r;
+                    }
+                }
                 // A Python `__next__` (cached on the class; it overrides a
                 // built-in iterator payload's): called with the instance,
                 // without a bound method.
@@ -59310,6 +59541,16 @@ impl Interpreter {
         fire: bool,
     ) -> Result<Option<Object>, RuntimeError> {
         let raw = !crate::trace::any_observers_active();
+        // A sequence walk steps on its frame (a folding resume would run
+        // its reads as calls).
+        #[cfg(feature = "jit")]
+        if fold.is_some() && raw {
+            match self.gen_walk_next(g) {
+                Some(gen_fast::GenNext::Yielded(v)) => return Ok(Some(v)),
+                Some(gen_fast::GenNext::Exhausted(_)) => return Ok(None),
+                _ => {}
+            }
+        }
         let result = if fold.is_none() {
             self.generator_next_raw(g, raw)
         } else {
@@ -87028,30 +87269,132 @@ fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
     });
 }
 
-/// `_seqtools._SeqIter` as [`Interpreter::make_seq_iterator`] last found
+/// `_seqtools._SeqIter` (and, second, `_ReversedIter`) as
+/// [`Interpreter::make_seq_iterator`] (`make_seqtools_iter`) last found
 /// it: the class's address and its attribute version then (unique in the
 /// process, so a patched or a different class at the address never
 /// matches).
-static SEQITER_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SEQITER_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEQITER_CLASS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+static SEQITER_VERSION: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn note_seqiter_class(t: &Rc<TypeObject>) {
+fn note_seqiter_class(t: &Rc<TypeObject>, rev: bool) {
     use std::sync::atomic::Ordering;
     let ver = t.attr_version.get();
     if ver != 0 {
-        SEQITER_VERSION.store(ver, Ordering::Relaxed);
-        SEQITER_CLASS.store(Rc::as_ptr(t) as usize, Ordering::Relaxed);
+        if SEQITER_CLASS[usize::from(rev)].load(Ordering::Relaxed) != Rc::as_ptr(t) as usize {
+            SEQITER_TYPES.with(|held| held.borrow_mut()[usize::from(rev)] = Some(t.clone()));
+        }
+        SEQITER_VERSION[usize::from(rev)].store(ver, Ordering::Relaxed);
+        SEQITER_CLASS[usize::from(rev)].store(Rc::as_ptr(t) as usize, Ordering::Relaxed);
     }
 }
 
-/// Whether `inst` is a `_SeqIter` of the class [`note_seqiter_class`]
-/// noted, unchanged since.
+thread_local! {
+    /// The two helper classes [`note_seqiter_class`] noted, held for
+    /// [`seqiter_new`].
+    static SEQITER_TYPES: crate::gil::ReleaseUnderGil<RefCell<[Option<Rc<TypeObject>>; 2]>> =
+        const { crate::gil::ReleaseUnderGil::new(RefCell::new([None, None])) };
+}
+
+/// A new `_SeqIter` over `seq` as its `__init__` leaves it (`_seq`, and
+/// `_index` at 0), built with no call: `None` when the class isn't the
+/// one noted, unchanged since, with its two slots laid out in that order.
+fn seqiter_new(seq: &Object) -> Option<Object> {
+    use std::sync::atomic::Ordering;
+    SEQITER_TYPES.with(|held| {
+        let held = held.try_borrow().ok()?;
+        let cls = held[0].as_ref()?;
+        if cls.attr_version.get() != SEQITER_VERSION[0].load(Ordering::Relaxed) {
+            return None;
+        }
+        let layout = cls.own_slot_layout()?;
+        let named = |k: usize, name: &str| {
+            matches!(layout.get(k), Some(DictKey(Object::Str(s))) if s.as_ref() == name)
+        };
+        if layout.len() != 2 || !named(0, "_seq") || !named(1, "_index") {
+            return None;
+        }
+        let inst = PyInstance::with_slots(
+            cls.clone(),
+            crate::types::SlotStorage::from_layout_array(
+                layout.clone(),
+                [seq.clone(), Object::Int(0)],
+            ),
+        );
+        let obj = Object::Instance(Rc::new(inst));
+        crate::gc_trace::track(&obj);
+        Some(obj)
+    })
+}
+
+/// Which of the legacy sequence protocol's iterators `inst` is, of a
+/// class [`note_seqiter_class`] noted, unchanged since: `false` a
+/// `_SeqIter` (`iter(seq)`), `true` a `_ReversedIter` (`reversed(seq)`).
 #[inline]
-fn is_plain_seqiter(inst: &PyInstance) -> bool {
+fn seqiter_kind(inst: &PyInstance) -> Option<bool> {
     use std::sync::atomic::Ordering;
     let cls = inst.cls_raw();
-    std::ptr::from_ref(cls) as usize == SEQITER_CLASS.load(Ordering::Relaxed)
-        && cls.attr_version.get() == SEQITER_VERSION.load(Ordering::Relaxed)
+    let at = std::ptr::from_ref(cls) as usize;
+    let rev = if at == SEQITER_CLASS[0].load(Ordering::Relaxed) {
+        false
+    } else if at == SEQITER_CLASS[1].load(Ordering::Relaxed) {
+        true
+    } else {
+        return None;
+    };
+    (cls.attr_version.get() == SEQITER_VERSION[usize::from(rev)].load(Ordering::Relaxed))
+        .then_some(rev)
+}
+
+/// The `__slots__` layouts of the two helper iterators, found led by
+/// `_seq` and `_index` (see `SlotStorage::leading_memo`).
+static SEQITER_LAYOUT: [crate::types::LayoutMemo; 2] = [
+    crate::types::LayoutMemo::new(),
+    crate::types::LayoutMemo::new(),
+];
+
+thread_local! {
+    /// The interned names of a helper iterator's two slots.
+    static SEQITER_KEYS: crate::gil::ReleaseUnderGil<[crate::shared_value::SharedStr; 2]> =
+        crate::gil::ReleaseUnderGil::new(["_seq", "_index"].map(|name| {
+            match crate::stdlib::sys::intern_name(name) {
+                Object::Str(s) => s,
+                _ => unreachable!("interned names are strs"),
+            }
+        }));
+}
+
+/// A helper iterator's `_seq` and `_index` slots (see [`seqiter_kind`]),
+/// in place, both set: `None` while anything borrows its slots or cells
+/// are shared across threads.
+///
+/// # Safety
+///
+/// The references must not outlive anything that could borrow the
+/// instance's slots (no Python code runs while they're used).
+#[inline(always)]
+#[allow(clippy::mut_from_ref)]
+unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2]> {
+    let memo = &SEQITER_LAYOUT[usize::from(rev)];
+    // SAFETY: the caller's contract.
+    if let Some(fields) = unsafe { inst.slots.peek_mut() }?.leading_memo_hit_mut(memo) {
+        return Some(fields);
+    }
+    SEQITER_KEYS.with(|keys| {
+        // SAFETY: the caller's contract (the view above has ended).
+        unsafe { inst.slots.peek_mut() }?.leading_memo_mut(memo, [&keys[0], &keys[1]])
+    })
+}
+
+/// Whether `e` ends a legacy sequence's iteration: an `IndexError` or a
+/// `StopIteration` (CPython's `iter_iternext` clears either).
+fn ends_sequence(e: &RuntimeError) -> bool {
+    let types = crate::builtin_types::builtin_types();
+    matches!(e, RuntimeError::PyException(exc) if matches!(&exc.instance,
+        Object::Instance(i) if i.cls_raw().is_subclass_of(&types.index_error)
+            || i.cls_raw().is_subclass_of(&types.stop_iteration)))
 }
 
 /// Whether `inst.name` is a `__slots__` member of its class (the data
@@ -92650,6 +92993,10 @@ struct CodeConstObjects {
     /// of this body resumes at by the short path (see
     /// `gen_fast::lean_pc`).
     pub(crate) gen_lean: std::sync::atomic::AtomicU64,
+    /// Where the code runs the sequence walk a suspended generator steps
+    /// without a resume (see `gen_fast::walk_site`): 0 not yet scanned,
+    /// 1 nowhere, else the walk's first pc plus 2.
+    pub(crate) gen_walk: std::sync::atomic::AtomicU32,
     /// Whether the code's `**kwargs` dict can outlive its call (see
     /// [`varkw_stays_local`]): 0 not yet scanned, 1 it can't, 2 it can.
     varkw_local: std::sync::atomic::AtomicU8,
@@ -97458,6 +97805,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 gen_fast: std::sync::atomic::AtomicU8::new(0),
                 gen_stalls: std::sync::atomic::AtomicU32::new(0),
                 gen_lean: std::sync::atomic::AtomicU64::new(0),
+                gen_walk: std::sync::atomic::AtomicU32::new(0),
                 varkw_local: std::sync::atomic::AtomicU8::new(0),
                 gen_start: std::sync::atomic::AtomicU32::new(0),
                 field_slots: SiteSlots::new(),

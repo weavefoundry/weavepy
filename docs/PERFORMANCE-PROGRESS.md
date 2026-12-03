@@ -4594,6 +4594,36 @@ branch and pull request.
     carries on with that source at the next step, and `batched` and
     `zip_longest` carried on after a source raised, where CPython's end
     for good.
+  - Sequences by `__getitem__`, and `collections.abc.Sequence`. A class
+    with `__getitem__` and no `__iter__` is iterated by a helper iterator
+    whose `__next__` was a Python frame that called `__getitem__` in
+    another. `zip`, `enumerate`, `map`, `reversed` and a `for` loop's
+    slow lane now step that iterator natively (forwards and reversed),
+    its two slots read in place, and a class once seen to be such a
+    sequence gets its iterator built with no lookups and no `__init__`
+    call. A `__getitem__` that is just `return self.items[key]` reads a
+    list, tuple or dict field with no call at all, from these steps and
+    from any compiled `obj[key]`; the list's own index miss ends the
+    iteration without an `IndexError` being built, raised and caught.
+    `Sequence.__iter__` is a generator (`v = self[i]; yield v; i += 1`):
+    a generator whose loop has that shape steps on its suspended frame
+    instead of being resumed, from its first item to its end, and stays
+    a generator (its frame, `send`, `throw` and `close` see every step).
+    Against CPython, over 40 items: `tuple(seq)` 2.46 to 1.03 times,
+    `sum(seq)` 2.36 to 0.93, `x in seq` 1.82 to 0.99, `list(zip(seq,
+    seq))` 4.38 to 1.49, `list(enumerate(seq))` 3.85 to 1.34,
+    `list(reversed(seq))` 4.38 to 1.46, `set`, `max`, `min`, `any` and
+    `all` together 2.41 to 1.09, and unpacking 2.46 to 1.07; a `for`
+    loop over a one-item sequence 7.25 to 1.10. For a `Sequence`
+    subclass: a `for` loop 2.74 to 1.12, `list(s)` 1.89 to 1.12, `in`,
+    `index` and `count` 1.90 to 1.02, and a one-item loop 2.90 to 0.99.
+    `UserList` stays at 1.66 (its `__getitem__` asks `isinstance(i,
+    slice)` first, about 340 instructions through the general call
+    lane), and a `__getitem__` that computes its item still pays about
+    500 instructions a call around its body. One fix came with it:
+    `reversed(seq).__setstate__(n)` now clamps `n` to the sequence's
+    span and does nothing once the iterator is exhausted, as CPython's
+    does.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

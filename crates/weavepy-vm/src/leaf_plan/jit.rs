@@ -255,6 +255,9 @@ pub(super) struct Ctx<'a> {
     owned: Owned,
     pend: Pending,
     nest: u8,
+    /// Set by a declining subscript whose index miss ends the legacy
+    /// sequence step the evaluation is (see `miss_ends_step`).
+    stop: bool,
 }
 
 impl Ctx<'_> {
@@ -375,6 +378,7 @@ fn enter<const EFFECT: bool>(
         owned: Owned::new(),
         pend: Pending::new(),
         nest,
+        stop: false,
     };
     // SAFETY: the code was compiled from `plan` with this signature; the
     // context and the argument words outlive the call, and the lifetime
@@ -397,6 +401,9 @@ fn enter<const EFFECT: bool>(
             {
                 return Some(None);
             }
+            return Some(Some(LeafRet::Owned(Object::Unbound)));
+        }
+        if ctx.stop {
             return Some(Some(LeafRet::Owned(Object::Unbound)));
         }
         return Some(None);
@@ -1088,7 +1095,23 @@ unsafe extern "C" fn h_subscr(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64,
             c.put(v);
             0
         }
-        None => 1,
+        None => {
+            // SAFETY: the evaluation's own frame is live.
+            let (code, _, _) = unsafe { c.top.parts() };
+            if c.pend.n == 0
+                && super::miss_ends_step(
+                    c.interp,
+                    code,
+                    c.nest,
+                    c.args,
+                    value(ta, pa),
+                    value(tb, pb),
+                )
+            {
+                c.stop = true;
+            }
+            1
+        }
     }
 }
 

@@ -4455,6 +4455,28 @@ impl SlotStorage {
         Some(std::array::from_fn(|i| &values[i]))
     }
 
+    /// [`Self::leading_memo_hit`], mutably.
+    #[inline(always)]
+    pub fn leading_memo_hit_mut<const N: usize>(
+        &mut self,
+        memo: &LayoutMemo,
+    ) -> Option<[&mut Object; N]> {
+        let SlotsMut::Fixed(layout, values) = self.view_mut() else {
+            return None;
+        };
+        if SharedSlice::word(layout) != memo.word() {
+            return None;
+        }
+        let values = values.get_mut(..N)?;
+        if values.iter().any(|v| matches!(v, Object::Unbound)) {
+            return None;
+        }
+        let base = values.as_mut_ptr();
+        // SAFETY: `N` distinct in-range values, borrowed from `self` for
+        // the result's lifetime.
+        Some(std::array::from_fn(|i| unsafe { &mut *base.add(i) }))
+    }
+
     /// [`Self::leading_memo`], mutably.
     #[inline(always)]
     pub fn leading_memo_mut<const N: usize>(
