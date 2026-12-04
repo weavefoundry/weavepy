@@ -2445,8 +2445,9 @@ fn os_fdopen(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     // SAFETY: the caller owns `fd` (typically from `os.open`/`os.pipe`); we
     // take ownership so the resulting file's lifetime governs the descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
-    let pf = PyFile::new(format!("<fdopen fd={fd}>"), mode, FileBackend::Disk(file));
-    pf.no_name.set(true);
+    // (`name` is the descriptor, as `open(fd)` reports it.)
+    let pf = PyFile::new(fd.to_string(), mode, FileBackend::Disk(file));
+    pf.name_is_fd.set(true);
     // CPython's `os.fdopen` *is* `io.open(fd, …)`: the text-layer
     // configuration (buffering / encoding / errors / newline) applies the
     // same way — fileinput's inplace mode fdopens its output with
@@ -2498,8 +2499,9 @@ fn os_fdopen(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
             ))
         }
     };
-    let pf = PyFile::new(format!("<fdopen fd={fd}>"), mode, FileBackend::Disk(file));
-    pf.no_name.set(true);
+    // (`name` is the descriptor, as `open(fd)` reports it.)
+    let pf = PyFile::new(fd.to_string(), mode, FileBackend::Disk(file));
+    pf.name_is_fd.set(true);
     let kw = |name: &str| kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let buffering = args.get(2).or_else(|| kw("buffering"));
     let encoding = args.get(3).or_else(|| kw("encoding"));

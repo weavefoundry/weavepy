@@ -7431,8 +7431,8 @@ fn unpack_text_cookie(cookie: &BigInt) -> (u64, BigInt, u64, bool, u64) {
 }
 
 pub struct PyFile {
-    pub name: String,
-    pub mode: String,
+    pub name: std::borrow::Cow<'static, str>,
+    pub mode: std::borrow::Cow<'static, str>,
     pub binary: bool,
     /// The faithful CPython io layer this stream presents (`type()` and
     /// `isinstance` identity); see [`IoKind`].
@@ -7580,7 +7580,7 @@ pub struct PyFile {
     /// (test_io.test_write_readline_races). `Arc` so the dup-ed `.buffer`
     /// sibling — which shares the OS file description and offset — shares the
     /// lock too.
-    pub fd_syscall_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub fd_syscall_lock: FdSyscallLock,
     /// Bytes read ahead of the logical stream position, served back before the
     /// backend on the next read: line reads fill it a block at a time (see
     /// [`PyFile::read_line_bytes`]), so the descriptor's offset runs ahead of
@@ -7593,8 +7593,34 @@ pub struct PyFile {
     pub read_ahead: RefCell<ReadAhead>,
 }
 
+/// A stream's [`PyFile::fd_syscall_lock`], made at its first use: an
+/// in-memory stream (`io.BytesIO()`, `io.StringIO()`) never issues a
+/// descriptor syscall, so it never pays for the shared allocation.
+#[derive(Default, Debug)]
+pub struct FdSyscallLock(std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<()>>>);
+
+impl FdSyscallLock {
+    /// The same lock, for a sibling stream over the same file description.
+    pub fn share(&self) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(self.0.get_or_init(Default::default).clone());
+        Self(cell)
+    }
+}
+
+impl std::ops::Deref for FdSyscallLock {
+    type Target = std::sync::Mutex<()>;
+    fn deref(&self) -> &std::sync::Mutex<()> {
+        self.0.get_or_init(Default::default)
+    }
+}
+
 impl PyFile {
-    pub fn new(name: impl Into<String>, mode: impl Into<String>, backend: FileBackend) -> Self {
+    pub fn new(
+        name: impl Into<std::borrow::Cow<'static, str>>,
+        mode: impl Into<std::borrow::Cow<'static, str>>,
+        backend: FileBackend,
+    ) -> Self {
         let mode_s = mode.into();
         let binary = mode_s.contains('b');
         let io_kind = IoKind::from_mode(&mode_s);
@@ -7630,7 +7656,7 @@ impl PyFile {
             text_incr: RefCell::new(None),
             blksize: crate::sync::Cell::new(DEFAULT_BUFFER_SIZE as i64),
             repr_class: RefCell::new(None),
-            fd_syscall_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            fd_syscall_lock: FdSyscallLock::default(),
             read_ahead: RefCell::new(ReadAhead::default()),
         }
     }
@@ -7884,7 +7910,7 @@ impl PyFile {
             }
         }
         if self.name_is_bytes.get() {
-            Some(Object::new_bytes(self.name.clone().into_bytes()))
+            Some(Object::new_bytes(self.name.as_bytes()))
         } else {
             Some(Object::from_str(self.name.clone()))
         }
@@ -7945,7 +7971,7 @@ impl PyFile {
                 // The dup-ed descriptor shares the OS file *description* —
                 // and thus the seek offset — with this stream, so raw
                 // syscalls on either object must serialize on one lock.
-                bf.fd_syscall_lock = self.fd_syscall_lock.clone();
+                bf.fd_syscall_lock = self.fd_syscall_lock.share();
                 if let Some(n) = self.name_override.borrow().as_ref() {
                     *bf.name_override.borrow_mut() = Some(n.clone());
                 }
@@ -7972,7 +7998,7 @@ impl PyFile {
     /// stream (`TextIOWrapper`) reports the mode string it was opened with.
     pub fn reported_mode(&self) -> String {
         if !self.binary {
-            return self.mode.clone();
+            return self.mode.to_string();
         }
         let m = &self.mode;
         let created = m.contains('x');
@@ -11226,6 +11252,17 @@ impl fmt::Debug for PyFile {
 impl Drop for PyFile {
     fn drop(&mut self) {
         crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
+        // An in-memory stream with nothing staged and no `.buffer` sibling
+        // (every `io.BytesIO()`/`io.StringIO()`) has no descriptor to warn
+        // about or close and nothing to flush. (`&mut self`: no borrow
+        // bookkeeping needed to look.)
+        if !matches!(self.backend.get_mut(), FileBackend::Disk(_))
+            && self.write_buf.get_mut().is_empty()
+            && self.binary_buffer_cache.get_mut().is_none()
+            && self.write_listed.get() == 0
+        {
+            return;
+        }
         // CPython's fileio/buffered/textio deallocators emit a
         // `ResourceWarning("unclosed file %R")` when an *open*, fd-backed
         // stream is reclaimed without an explicit `close()`/`with`

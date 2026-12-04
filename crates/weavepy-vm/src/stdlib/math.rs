@@ -1042,9 +1042,10 @@ fn math_gcd(args: &[Object]) -> Result<Object, RuntimeError> {
         _ => None,
     };
     // (Folded as they come, no list of them built.)
-    if let Some(g) = args.iter().try_fold(0u64, |a, o| {
-        small(o).map(|b| gcd_u128(u128::from(a), u128::from(b)) as u64)
-    }) {
+    if let Some(g) = args
+        .iter()
+        .try_fold(0u64, |a, o| small(o).map(|b| gcd_u64(a, b)))
+    {
         return Ok(i64::try_from(g).map_or_else(
             |_| Object::int_from_bigint(num_bigint::BigInt::from(g)),
             Object::Int,
@@ -1056,6 +1057,28 @@ fn math_gcd(args: &[Object]) -> Result<Object, RuntimeError> {
         acc = gcd_bigint(&acc, &v);
     }
     Ok(Object::int_from_bigint(acc))
+}
+
+/// Binary GCD of two words (half the work of [`gcd_u128`]'s steps).
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
 }
 
 /// Binary GCD of two machine words.
@@ -1123,6 +1146,25 @@ fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
     use num_traits::{Signed, Zero};
     if args.is_empty() {
         return Ok(Object::Int(1));
+    }
+    // Machine-word arguments whose least common multiple stays one: in
+    // words, no big integers built (a zero argument makes it zero).
+    let small = |o: &Object| match o {
+        Object::Int(i) => Some(i.unsigned_abs()),
+        Object::Bool(b) => Some(u64::from(*b)),
+        _ => None,
+    };
+    if args.iter().all(|o| small(o).is_some()) {
+        let word = args.iter().try_fold(1u64, |acc, o| {
+            let v = small(o)?;
+            if acc == 0 || v == 0 {
+                return Some(0);
+            }
+            (acc / gcd_u64(acc, v)).checked_mul(v)
+        });
+        if let Some(l) = word.and_then(|l| i64::try_from(l).ok()) {
+            return Ok(Object::Int(l));
+        }
     }
     let mut acc = index_bigint(&args[0])?.abs();
     for a in &args[1..] {

@@ -919,7 +919,7 @@ fn install_fileio_ctor(ty: &Rc<crate::types::TypeObject>) {
 
 /// An empty in-memory backing file for a memory-stream *subclass* (the base
 /// type's buffer is built directly in `__new__`).
-fn empty_mem_file(name: &str, mode: &str, backend: FileBackend) -> Rc<PyFile> {
+fn empty_mem_file(name: &'static str, mode: &'static str, backend: FileBackend) -> Rc<PyFile> {
     let f = PyFile::new(name, mode, backend);
     f.no_name.set(true);
     Rc::new(f)

@@ -5236,6 +5236,24 @@ branch and pull request.
     parentheses, in a script that defines a `NamedTuple` after the
     dataclass: `{FZ(i % 7): 1}` 9,604 to 5,647 (about 5,400);
     `hash(FZ(i, 1))` 6,091 to 4,671 (about 5,250).
+  - In-memory streams' set-up and teardown, and `math.gcd` and
+    `math.lcm` of machine words. Every stream allocated a
+    lock for its descriptor syscalls and two strings for its name and
+    mode, and its destructor settled a `.buffer` sibling and flushed
+    staged bytes through borrow-checked cells. The lock is now made at
+    its first use, which an in-memory stream never reaches; built-in
+    names and modes are kept as static strings; and the destructor of a
+    stream with no descriptor, nothing staged, and no sibling returns
+    after clearing its weak references. `gcd` of words ran its binary
+    GCD in 128-bit arithmetic, and `lcm` built big integers for every
+    argument; both now stay in 64-bit words while the result fits one.
+    Also fixed: `os.fdopen(fd).name`
+    read back as a `property` object instead of `fd`, as `open(fd)`
+    reports it. On macOS, in instructions per iteration, the previous
+    build to this one with CPython's figure in parentheses:
+    `b = io.BytesIO(); b.write(b"abc"); b.getvalue()` 3,295 to 2,720
+    (about 1,955); `math.gcd(i, 360) + math.lcm(4, 6)` 2,982 to 1,197
+    (about 1,480).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
