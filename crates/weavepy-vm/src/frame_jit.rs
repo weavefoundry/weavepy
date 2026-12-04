@@ -19776,10 +19776,23 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             }
             // (A `functools.partial`'s own `__call__` over a pure leaf
             // first: see `Interpreter::partial_leaf_kw`.)
-            Object::Builtin(_) if matches!(&ops[1], Object::Instance(_)) => interp
-                .partial_leaf_kw(ops, argc)
-                .or_else(|| Interpreter::core_native_kw_call(ops, argc))
-                .or_else(|| Interpreter::core_dict_update_kw(ops, argc)),
+            Object::Builtin(b)
+                if matches!(&ops[1], Object::Instance(_))
+                    && crate::stdlib::functools_mod::is_partial_call(b) =>
+            {
+                interp
+                    .partial_leaf_kw(ops, argc)
+                    .or_else(|| Interpreter::core_native_kw_call(ops, argc))
+            }
+            // (`s.replace(a, b, count=1)`: keywords naming the next
+            // parameters in order make the positional call, run as `CALL`'s
+            // leaf lane runs it, ahead of any registered keyword half; see
+            // `Interpreter::core_method_kw_positional`.)
+            Object::Builtin(b) if crate::builtin_method_kw_params(&ops[1], b.name).is_some() => {
+                interp
+                    .core_method_kw_positional(ops, argc)
+                    .or_else(|| Interpreter::core_native_kw_call(ops, argc))
+            }
             Object::BoundMethod(_) | Object::Builtin(_) => {
                 Interpreter::core_native_kw_call(ops, argc)
                     .or_else(|| Interpreter::core_dict_update_kw(ops, argc))

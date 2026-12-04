@@ -12296,13 +12296,45 @@ fn new_str_split_list(items: Vec<Object>) -> Object {
 }
 
 /// `str.split`'s and `str.rsplit`'s keywords: `sep` and `maxsplit` only.
-fn split_keywords(name: &str, kwargs: &[(String, Object)]) -> Result<(), RuntimeError> {
-    match kwargs.iter().find(|(k, _)| k != "sep" && k != "maxsplit") {
-        Some((k, _)) => Err(type_error(format!(
-            "{name}() got an unexpected keyword argument '{k}'"
-        ))),
-        None => Ok(()),
+fn split_keywords(
+    name: &str,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<(), RuntimeError> {
+    if kwargs.is_empty() {
+        return Ok(());
     }
+    // (CPython's argument parser counts first, then names.)
+    let positional = args.len().saturating_sub(1);
+    let total = positional + kwargs.len();
+    if total > 2 {
+        let what = if positional == 0 {
+            "keyword arguments"
+        } else {
+            "arguments"
+        };
+        return Err(type_error(format!(
+            "{name}() takes at most 2 {what} ({total} given)"
+        )));
+    }
+    for (k, _) in kwargs {
+        // (`args` holds the receiver first: `sep` is argument 1.)
+        let pos = match k.as_str() {
+            "sep" => 1,
+            "maxsplit" => 2,
+            _ => {
+                return Err(type_error(format!(
+                    "{name}() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        };
+        if args.len() > pos {
+            return Err(type_error(format!(
+                "argument for {name}() given by name ('{k}') and position ({pos})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `s.split(sep=None, maxsplit=-1)`'s keyword half (see
@@ -12391,7 +12423,7 @@ pub(crate) fn int_to_bytes_kw_fast(args: &[Object]) -> Option<Result<Object, Run
 
 fn str_split(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     str_arity("split", args, 0, 2)?;
-    split_keywords("split", kwargs)?;
+    split_keywords("split", args, kwargs)?;
     let s = str_self(args)?;
     let sep = arg_or_kw(args, 1, kwargs, "sep");
     let maxsplit = split_maxsplit(arg_or_kw(args, 2, kwargs, "maxsplit"))?;
@@ -13481,7 +13513,7 @@ fn str_rsplit_whitespace(s: &str, maxsplit: i64) -> Vec<Object> {
 
 fn str_rsplit(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     str_arity("rsplit", args, 0, 2)?;
-    split_keywords("rsplit", kwargs)?;
+    split_keywords("rsplit", args, kwargs)?;
     let s = str_self(args)?;
     let s = s.as_ref();
     let sep = arg_or_kw(args, 1, kwargs, "sep");
@@ -18330,17 +18362,13 @@ fn bytes_split_args(
     name: &str,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, i64), RuntimeError> {
     let data = bytes_data(args)?;
+    split_keywords(name, args, kwargs)?;
     let mut sep_obj = args.get(1).cloned();
     let mut maxsplit_obj = args.get(2).cloned();
     for (k, v) in kwargs {
         match k.as_str() {
             "sep" => sep_obj = Some(v.clone()),
-            "maxsplit" => maxsplit_obj = Some(v.clone()),
-            other => {
-                return Err(type_error(format!(
-                    "{name}() got an unexpected keyword argument '{other}'"
-                )))
-            }
+            _ => maxsplit_obj = Some(v.clone()),
         }
     }
     let sep = match sep_obj {

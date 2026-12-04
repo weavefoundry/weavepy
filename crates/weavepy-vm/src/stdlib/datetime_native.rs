@@ -2294,7 +2294,8 @@ fn date_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     for (i, v) in rest.iter().enumerate() {
-        if matches!(v, Object::None) {
+        // (`Unbound`: a keyword call's gap.)
+        if matches!(v, Object::None | Object::Unbound) {
             continue;
         }
         let v = as_int(v)?;
@@ -2533,23 +2534,11 @@ fn format_offset(out: &mut Vec<u8>, off: i128, sep: &[u8]) {
     }
 }
 
-/// `datetime.isoformat(sep='T', timespec='auto')`, positional form.
-fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let (x, rest) = a.split_first()?;
-    let sep = match rest.first() {
-        None => 'T',
-        Some(Object::Str(s)) => {
-            let mut cs = s.chars();
-            let c = cs.next()?;
-            if cs.next().is_some() {
-                return None;
-            }
-            c
-        }
-        Some(_) => return None,
-    };
-    let spec = match rest.get(1) {
-        None => "auto",
+/// The `timespec` names `isoformat` takes, the omitted one (`Unbound`, a
+/// keyword call's gap) as `auto`.
+fn timespec_of(v: Option<&Object>) -> Option<&'static str> {
+    Some(match v {
+        None | Some(Object::Unbound) => "auto",
         Some(Object::Str(s)) => match &**s {
             "auto" => "auto",
             "hours" => "hours",
@@ -2560,7 +2549,56 @@ fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
             _ => return None,
         },
         Some(_) => return None,
+    })
+}
+
+/// `_format_time(hh, mm, ss, us, timespec)`.
+fn push_clock(out: &mut Vec<u8>, hh: i64, mm: i64, ss: i64, us: i64, spec: &str) {
+    match spec {
+        "hours" => push_num(out, hh, 2),
+        "minutes" => {
+            push_num(out, hh, 2);
+            out.push(b':');
+            push_num(out, mm, 2);
+        }
+        "milliseconds" => {
+            push_hms(out, hh, mm, ss);
+            out.push(b'.');
+            push_num(out, us / 1000, 3);
+        }
+        "microseconds" => {
+            push_hms(out, hh, mm, ss);
+            out.push(b'.');
+            push_num(out, us, 6);
+        }
+        "seconds" => push_hms(out, hh, mm, ss),
+        _ => {
+            push_hms(out, hh, mm, ss);
+            if us != 0 {
+                out.push(b'.');
+                push_num(out, us, 6);
+            }
+        }
+    }
+}
+
+/// `datetime.isoformat(sep='T', timespec='auto')`, positional form (an
+/// `Unbound` argument is an omitted one).
+fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    let sep = match rest.first() {
+        None | Some(Object::Unbound) => 'T',
+        Some(Object::Str(s)) => {
+            let mut cs = s.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            c
+        }
+        Some(_) => return None,
     };
+    let spec = timespec_of(rest.get(1))?;
     if rest.len() > 2 {
         return None;
     }
@@ -2573,43 +2611,28 @@ fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let mut out = Vec::with_capacity(40);
     push_ymd(&mut out, f.y, f.m, f.d);
     out.extend_from_slice(sep.encode_utf8(&mut [0; 4]).as_bytes());
-    match spec {
-        "hours" => push_num(&mut out, f.hh, 2),
-        "minutes" => {
-            push_num(&mut out, f.hh, 2);
-            out.push(b':');
-            push_num(&mut out, f.mm, 2);
-        }
-        "milliseconds" => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            out.push(b'.');
-            push_num(&mut out, f.us / 1000, 3);
-        }
-        "microseconds" => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            out.push(b'.');
-            push_num(&mut out, f.us, 6);
-        }
-        "seconds" => push_hms(&mut out, f.hh, f.mm, f.ss),
-        _ => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            if f.us != 0 {
-                out.push(b'.');
-                push_num(&mut out, f.us, 6);
-            }
-        }
-    }
+    push_clock(&mut out, f.hh, f.mm, f.ss, f.us, spec);
     if let Tz::Fixed(off) = tz {
         format_offset(&mut out, off, b":");
     }
     Some(Ok(text_object(&out)))
 }
 
-/// `time.isoformat()` (and `str(t)`) with the default `timespec`: the
-/// fields, the microseconds when there are any, and a fixed zone's
-/// offset.
+/// `str(t)`: [`time_isoformat_spec`] with the default `timespec`.
 fn time_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let [x] = a else { return None };
+    let [_] = a else { return None };
+    time_isoformat_spec(a)
+}
+
+/// `time.isoformat(timespec='auto')`, positional form (an `Unbound`
+/// argument is an omitted one): the fields to the `timespec`, and a fixed
+/// zone's offset.
+fn time_isoformat_spec(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    if rest.len() > 1 {
+        return None;
+    }
+    let spec = timespec_of(rest.first())?;
     let st = state_of(x)?;
     let f = time_fields(inst(x, KIND_TIME)?, st)?;
     if !f.valid() {
@@ -2617,11 +2640,7 @@ fn time_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     let tz = tz_of(&f.tz, st)?;
     let mut out = Vec::with_capacity(24);
-    push_hms(&mut out, f.hh, f.mm, f.ss);
-    if f.us != 0 {
-        out.push(b'.');
-        push_num(&mut out, f.us, 6);
-    }
+    push_clock(&mut out, f.hh, f.mm, f.ss, f.us, spec);
     if let Tz::Fixed(off) = tz {
         format_offset(&mut out, off, b":");
     }
@@ -3024,7 +3043,7 @@ fn dt_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
 fn dt_astimezone(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let (x, rest) = a.split_first()?;
     let target = match rest {
-        [] | [Object::None] => None,
+        [] | [Object::None | Object::Unbound] => None,
         [t] => Some(t),
         _ => return None,
     };
@@ -3645,14 +3664,17 @@ fn with_interp<R>(
 /// One native method: its name, the class kind it lives on, and the
 /// pure fast half.
 /// A keyword call of a native method whose fast half takes its optional
-/// parameters by position, `None` standing for an omitted one: the
-/// positional argument list (receiver first), or `None` for the replaced
-/// Python method (unknown or repeated names, other methods).
+/// parameters by position, `None` standing for an omitted one (`Unbound`
+/// where the method tells an omitted one from `None`): `fast` on the
+/// positional argument list (receiver first), built on the stack, or
+/// `None` for the replaced Python method (unknown or repeated names,
+/// other methods, or a fast half that declines).
 fn kw_positional(
     key: (u8, &'static str),
     a: &[Object],
     kw: &[(String, Object)],
-) -> Option<Vec<Object>> {
+    fast: Fast,
+) -> Option<Result<Object, RuntimeError>> {
     let params: &[&str] = match key {
         (KIND_DATE, "replace") => &["year", "month", "day"],
         (KIND_DATETIME, "replace") => &[
@@ -3667,16 +3689,20 @@ fn kw_positional(
         ],
         (KIND_DATETIME, "astimezone" | "now") => &["tz"],
         (KIND_DATETIME, "fromtimestamp") => &["timestamp", "tz"],
+        (KIND_DATETIME, "isoformat") => &["sep", "timespec"],
+        (KIND_TIME, "isoformat") => &["timespec"],
         _ => return None,
     };
     let (recv, pos) = a.split_first()?;
-    if pos.len() > params.len() {
+    let n = params.len() + 1;
+    if pos.len() > params.len() || n > 9 {
         return None;
     }
-    let mut out = Vec::with_capacity(params.len() + 1);
-    out.push(recv.clone());
-    out.extend(pos.iter().cloned());
-    out.resize(params.len() + 1, Object::Unbound);
+    let mut out: [Object; 9] = std::array::from_fn(|_| Object::Unbound);
+    out[0] = recv.clone();
+    for (o, v) in out[1..].iter_mut().zip(pos) {
+        *o = v.clone();
+    }
     for (name, v) in kw {
         let ix = params.iter().position(|p| p == name)? + 1;
         if !matches!(out[ix], Object::Unbound) {
@@ -3684,15 +3710,43 @@ fn kw_positional(
         }
         out[ix] = v.clone();
     }
-    // (A datetime's `replace` tells an omitted `tzinfo` from `None`.)
-    if key != (KIND_DATETIME, "replace") {
-        for o in &mut out {
+    // (A datetime's `replace` tells an omitted `tzinfo` from `None`, and
+    // `isoformat` an omitted `sep` or `timespec` from a given `None`.)
+    if !matches!(
+        key,
+        (KIND_DATETIME, "replace" | "isoformat") | (KIND_TIME, "isoformat")
+    ) {
+        for o in &mut out[..n] {
             if matches!(o, Object::Unbound) {
                 *o = Object::None;
             }
         }
     }
-    Some(out)
+    fast(&out[..n])
+}
+
+/// The parameters of a native method whose fast half takes keyword calls
+/// with an omitted parameter `Unbound` (see `leaf_builtins::register_fast_kw`;
+/// `?` marks an optional one). `fold`, keyword-only, isn't listed: a call
+/// naming it takes the replaced Python method.
+fn kw_names(key: (u8, &'static str)) -> Option<crate::leaf_builtins::KwNames> {
+    Some(match key {
+        (KIND_DATETIME, "isoformat") => &["?sep", "?timespec"],
+        (KIND_TIME, "isoformat") => &["?timespec"],
+        (KIND_DATE, "replace") => &["?year", "?month", "?day"],
+        (KIND_DATETIME, "replace") => &[
+            "?year",
+            "?month",
+            "?day",
+            "?hour",
+            "?minute",
+            "?second",
+            "?microsecond",
+            "?tzinfo",
+        ],
+        (KIND_DATETIME, "astimezone") => &["?tz"],
+        _ => return None,
+    })
 }
 
 struct Spec {
@@ -3743,7 +3797,7 @@ const SPECS: &[Spec] = &[
     Spec {
         kind: KIND_TIME,
         name: "isoformat",
-        fast: time_isoformat,
+        fast: time_isoformat_spec,
         classmethod: false,
     },
     Spec {
@@ -4236,7 +4290,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
                     if let Some(r) = fast(a) {
                         return r;
                     }
-                } else if let Some(r) = kw_positional(key, a, kw).and_then(|a| fast(&a)) {
+                } else if let Some(r) = kw_positional(key, a, kw, fast) {
                     return r;
                 }
                 let f = st_kw.orig.get(&key).cloned().unwrap_or(Object::None);
@@ -4244,6 +4298,11 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             })),
         });
         crate::leaf_builtins::register_fast(&b, fast);
+        // (Its keyword calls bind in place, an omitted parameter
+        // `Unbound`: see `Interpreter::core_native_kw_call`.)
+        if let Some(names) = kw_names(key) {
+            crate::leaf_builtins::register_fast_kw(&b, names, fast);
+        }
         let value = if spec.classmethod {
             classmethods.push((
                 spec.kind,

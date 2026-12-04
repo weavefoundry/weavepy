@@ -16377,9 +16377,24 @@ impl Interpreter {
                             // keywords (`od.popitem(last=False)`).
                             // (A `functools.partial`'s own `__call__` over
                             // a pure leaf first: see `partial_leaf_kw`.)
-                            Object::Builtin(_) if matches!(&ops[1], Object::Instance(_)) => self
-                                .partial_leaf_kw(ops, argc)
-                                .or_else(|| Self::core_native_kw_call(ops, argc)),
+                            Object::Builtin(b)
+                                if matches!(&ops[1], Object::Instance(_))
+                                    && crate::stdlib::functools_mod::is_partial_call(b) =>
+                            {
+                                self.partial_leaf_kw(ops, argc)
+                                    .or_else(|| Self::core_native_kw_call(ops, argc))
+                            }
+                            // (`s.replace(a, b, count=1)`, `n.to_bytes(4,
+                            // byteorder="big")`: keywords naming the next
+                            // parameters in order make the positional call,
+                            // on the operands where they are, ahead of any
+                            // registered keyword half, which binds by name.)
+                            Object::Builtin(b)
+                                if builtin_method_kw_params(&ops[1], b.name).is_some() =>
+                            {
+                                self.core_method_kw_positional(ops, argc)
+                                    .or_else(|| Self::core_native_kw_call(ops, argc))
+                            }
                             Object::BoundMethod(_) | Object::Builtin(_) => {
                                 Self::core_native_kw_call(ops, argc)
                             }
@@ -30416,17 +30431,17 @@ impl Interpreter {
         params: leaf_builtins::KwNames,
         names: &[Object],
         argc: usize,
-    ) -> Option<([u8; 4], usize)> {
+    ) -> Option<([u8; KW_MAX], usize)> {
         // (A parameter named `*name` is keyword-only: no positional binds
         // it, and the half takes `Unbound` where the call leaves it out. One
         // named `?name` is optional the same way but may come positionally,
         // and one named `/name` is positional-only: no keyword binds it.)
         let keyword_only = |p: &str| p.starts_with('*');
         let optional = |p: &str| p.starts_with('*') || p.starts_with('?');
-        if params.len() > 4 || params.iter().take(argc).any(|p| keyword_only(p)) {
+        if params.len() > KW_MAX || params.iter().take(argc).any(|p| keyword_only(p)) {
             return None;
         }
-        let mut bound: [Option<u8>; 4] = [None; 4];
+        let mut bound: [Option<u8>; KW_MAX] = [None; KW_MAX];
         for (i, slot) in bound.iter_mut().enumerate().take(argc) {
             *slot = Some(2 + i as u8);
         }
@@ -30443,12 +30458,12 @@ impl Interpreter {
                 };
                 bare == name
             })?;
-            if i >= 4 || bound[i].is_some() {
+            if i >= KW_MAX || bound[i].is_some() {
                 return None;
             }
             bound[i] = Some((2 + argc + j) as u8);
         }
-        let mut map = [KW_UNBOUND; 4];
+        let mut map = [KW_UNBOUND; KW_MAX];
         let n = if params.iter().any(|p| optional(p)) {
             for (i, p) in params.iter().enumerate() {
                 match bound[i] {
@@ -30498,7 +30513,10 @@ impl Interpreter {
             return None;
         };
         let kwc = names.len();
-        if ops.len() != argc + kwc + 3 || argc + kwc > 4 || crate::trace::any_observers_active() {
+        if ops.len() != argc + kwc + 3
+            || argc + kwc > KW_MAX
+            || crate::trace::any_observers_active()
+        {
             return None;
         }
         // The site's binding: each bound parameter's operand (an index into
@@ -30514,7 +30532,7 @@ impl Interpreter {
         // Bitwise views of the receiver and the bound arguments, never
         // dropped: the leaf half reads them (and clones what it keeps), and
         // nothing it runs can reach the operands they alias.
-        let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 5];
+        let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; KW_MAX + 1];
         let first = usize::from(recv.is_some());
         if let Some(recv) = recv {
             // SAFETY: a borrowed copy of the live receiver.
@@ -74663,6 +74681,41 @@ impl Interpreter {
         })
     }
 
+    /// `CALL_KW` of a builtin type's method on its exact receiver (`ops`:
+    /// the method, the receiver, `argc` positionals, the keyword values and
+    /// the names tuple) whose keywords name, in order, the parameters after
+    /// the positional ones ([`builtin_method_kw_params`]): the positional
+    /// call's result, as `CALL`'s leaf lane runs it on the operands where
+    /// they are (the receiver, positionals and keyword values are its
+    /// arguments in order). `None`, nothing done, for anything else, for a
+    /// builtin the leaf registry doesn't vouch for or whose admission
+    /// declines the arguments, and for an error (the full call raises it).
+    pub(crate) fn core_method_kw_positional(&self, ops: &[Object], argc: usize) -> Option<Object> {
+        let (Object::Builtin(b), recv, Some(Object::Tuple(names))) =
+            (ops.first()?, ops.get(1)?, ops.last())
+        else {
+            return None;
+        };
+        let params = builtin_method_kw_params(recv, b.name)?;
+        if !b.binds_instance
+            || names.is_empty()
+            || ops.len() != argc + names.len() + 3
+            || argc + names.len() > params.len()
+            || !names.iter().enumerate().all(|(j, n)| {
+                let p = params[argc + j];
+                !p.starts_with('/') && matches!(n, Object::Str(s) if s.as_ref() == p)
+            })
+        {
+            return None;
+        }
+        let args = &ops[1..ops.len() - 1];
+        if !Self::core_all_droppable(args) {
+            return None;
+        }
+        let kind = self.leaf_call_kind(b)?;
+        self.leaf_builtin_call(kind, b, args)?.ok()
+    }
+
     /// The full argument binder for [`Self::call_python_owned`]: CPython's
     /// `initialize_locals` order (positional move, keyword loop with its
     /// unexpected-keyword / multiple-values errors, too-many-positional,
@@ -86966,6 +87019,10 @@ type CoreNext = (
 /// call leaves out.
 const KW_UNBOUND: u8 = u8::MAX;
 
+/// The most parameters a registered keyword half binds (`datetime.replace`
+/// takes eight).
+const KW_MAX: usize = 8;
+
 /// A keyword call site's binding to a registered builtin's leaf half, as
 /// [`kw_bind_memo`] remembers it.
 struct KwBind {
@@ -86975,7 +87032,7 @@ struct KwBind {
     names: Object,
     argc: usize,
     generation: u64,
-    map: [u8; 4],
+    map: [u8; KW_MAX],
     n: usize,
     fast: leaf_builtins::Fast,
 }
@@ -87002,8 +87059,8 @@ fn kw_bind_memo(
     b: &Rc<crate::object::BuiltinFn>,
     names: &Object,
     argc: usize,
-    plan: impl FnOnce() -> Option<([u8; 4], usize, leaf_builtins::Fast)>,
-) -> Option<([u8; 4], usize, leaf_builtins::Fast)> {
+    plan: impl FnOnce() -> Option<([u8; KW_MAX], usize, leaf_builtins::Fast)>,
+) -> Option<([u8; KW_MAX], usize, leaf_builtins::Fast)> {
     thread_local! {
         static MEMO: std::cell::RefCell<KwBindMemo> =
             const { std::cell::RefCell::new(KwBindMemo([const { None }; 4])) };
@@ -95676,6 +95733,30 @@ pub(crate) fn builtin_kw_positional(ty: &Rc<TypeObject>, argc: usize, names: &Ob
             let p = params[argc + j];
             !p.starts_with('/') && matches!(n, Object::Str(s) if s.as_ref() == p)
         })
+}
+
+/// The parameters of a builtin type's method on its exact receiver
+/// `recv` whose keyword calls [`Interpreter::core_method_kw_positional`]
+/// maps to positions (a `/` marks a positional-only one), as CPython's
+/// signatures name them. Keyword-only ones (`int.to_bytes`'s `signed`)
+/// aren't listed, so a call naming one isn't mapped.
+#[inline]
+pub(crate) fn builtin_method_kw_params(
+    recv: &Object,
+    name: &str,
+) -> Option<&'static [&'static str]> {
+    let text = matches!(recv, Object::Str(_));
+    let bytes = matches!(recv, Object::Bytes(_) | Object::ByteArray(_));
+    // (`str.split`, `rsplit`, `splitlines`, `encode` and `bytes.decode`
+    // aren't listed: their registered keyword halves, which
+    // `Interpreter::core_native_kw_call` binds, serve them as cheaply.)
+    Some(match name {
+        "split" | "rsplit" if bytes => &["sep", "maxsplit"],
+        "expandtabs" if text || bytes => &["tabsize"],
+        "replace" if text => &["/old", "/new", "count"],
+        "to_bytes" if matches!(recv, Object::Int(_) | Object::Long(_)) => &["length", "byteorder"],
+        _ => return None,
+    })
 }
 
 /// The parameters of the builtin types whose keyword calls

@@ -5020,6 +5020,42 @@ branch and pull request.
     entry, about 1,000 instructions a call. One known divergence left
     alone: `super().__call__()` in a `partial` subclass passes the wrong
     first argument.
+  - Keyword calls of builtin and `datetime` methods. A keyword call of
+    a builtin type's method on its exact receiver whose keywords name,
+    in order, the parameters after its positional arguments
+    (`s.replace(a, b, count=1)`, `n.to_bytes(4, byteorder="big")`,
+    `b.split(sep=b",")`, `s.expandtabs(tabsize=4)`) is its positional
+    call: the receiver, positionals and keyword values already sit on
+    the stack in that order, so the method's leaf body runs on them in
+    place, as a positional call's does, with no keyword pairs built. The
+    methods that already had a keyword half (`str.split`, `encode`,
+    `splitlines`, `bytes.decode`) keep it. The keyword binder for
+    registered native halves takes eight parameters instead of four, and
+    `datetime`'s natives register theirs: `datetime.replace`,
+    `date.replace`, `astimezone`, and `isoformat` of a `datetime` (`sep`,
+    `timespec`) or a `time` (`timespec`), which before called the
+    `_pydatetime` method whenever a keyword was given. The binder that
+    remains for the others builds its argument list on the stack.
+    `str.split`, `rsplit` and `bytes.split` now raise CPython's
+    `TypeError`s for too many arguments and for a parameter given by
+    position and by name (`s.split(",", sep=",")` returned a list).
+    `tests/regrtest/test_builtin_method_keyword_positions.py` checks the
+    methods, gaps and reordered keywords, errors and their messages, and
+    the `datetime` keywords, `fold` and time zones. On macOS, in
+    instructions per call, the previous build to this one with CPython's
+    figure in parentheses: `dt.isoformat(sep=" ")` 22,681 to 2,052
+    (8,760); `dt.isoformat(timespec="seconds")` 22,754 to 2,118 (9,674);
+    `t.isoformat(timespec="minutes")` 9,542 to 1,508 (4,905);
+    `dt.replace(hour=5)` 2,561 to 1,485 (1,288), and with two keywords
+    2,884 to 1,544 (1,441); `b.split(sep=b",")` 2,866 to 1,629 (1,282);
+    `s.expandtabs(tabsize=4)` 1,636 to 968 (866); `s.replace(",", ";",
+    count=1)` 1,920 to 1,505 (1,353); `i.to_bytes(4, byteorder="big")`
+    1,345 to 992 (1,060). The calls the existing keyword halves serve
+    cost 1% to 6% more (`s.encode(encoding="utf-8")` 942 to 999 against
+    CPython's 1,196) from the wider binder and the checks ahead of it.
+    Still slower: a keyword call that maps to positions still pays about
+    400 instructions in `CALL_KW`'s helper and the checks over a
+    positional call compiled code makes directly.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
