@@ -4811,6 +4811,45 @@ branch and pull request.
     instructions against CPython's 1,130, spread over some twenty
     functions with none above 270; and a plain `raise ValueError("x")`
     caught in the same frame is 2,970 against 1,820.
+  - Exceptions that leave a compiled callee (2026-12-03). A callee
+    entered directly from compiled code runs without a frame record
+    until something asks for one, and a raise that left it was one of
+    those things: the callee registered itself, the caller did too, and
+    the interpreter's unwinder took both apart. A callee that raises
+    while still unregistered is now unwound where it stands: its locals
+    move into the shell its traceback entry keeps, the entry is linked,
+    the record goes back to rest, and the caller sees the raise as if
+    one of its own operations had failed, so its handler (or its own
+    caller's) runs with no exit. A caller that has no frame record yet
+    keeps the shell's back link pending until it gets one. Generators,
+    inlined bodies, traced code, constructors' paired `__new__` and
+    `__init__` runs, and a callee whose own handler covers the raise
+    take the old path. An inlined body whose callee keeps raising now
+    counts as an exit, so the site stops inlining it. On top of that,
+    `hasattr(obj, name)` and three-argument `getattr` call a Python
+    `__getattr__` hook directly and read its `AttributeError` as the
+    answer: when nothing else holds the error, it's dropped with no
+    traceback entry and the hook's locals are released at once, as
+    CPython's own probe does. `next(obj)` calls a Python `__next__`
+    directly, a hook's `AttributeError` keeps `name` and `obj` when it
+    surfaces from a plain read, and `StopIteration` is built without
+    the general constructor. In instructions per call, the previous
+    build to this one with CPython's figure in parentheses: one raising
+    frame under a `try` 6,430 to 5,190 (3,490); two frames 9,540 to
+    6,570 (4,950); four frames with loops in their bodies 15,960 to
+    11,430 (8,200); a raising `__init__` 7,350 to 6,170 (3,850); a
+    raising `__eq__` 6,270 to 5,120 (3,400); `hasattr` on a hook that
+    raises 8,670 to 3,530 (3,600); `getattr(h, "zz", None)` 9,830 to
+    3,770 (3,670); `hasattr` on a hook that answers 3,030 to 1,280
+    (1,340); and `next(it)` on a Python iterator at its end 9,380 to
+    5,660 (3,480). The battery's `exceptions_ops` drops 7%. Still slow:
+    a hook shaped `try: return self._d[name]` / `except KeyError: raise
+    AttributeError(name)` registers at its own catch and takes the old
+    path (`hasattr` on it 9,770 against 5,590); `next(obj)` without a
+    default pays for a raising `__next__` twice (a side-effect-free
+    attempt that declines, then the call); each unwound frame still
+    costs about 1,400 instructions; and a raise caught in the same
+    frame is unchanged.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

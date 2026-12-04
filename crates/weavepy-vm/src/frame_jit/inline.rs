@@ -3232,20 +3232,15 @@ unsafe extern "C" fn h_inline_left(st: *mut State, site: *const InlineSite, r: u
     }
 }
 
-/// An inlined body stops at `pc` with `depth` operands, its last instruction
-/// `last` and the status `status`: its and its callers' activations built.
-/// `RELOAD`, always.
-unsafe fn leave_body(
-    st: &mut State,
-    site: *const InlineSite,
-    depth: usize,
-    pc: usize,
-    last: usize,
-    status: u32,
-) -> u32 {
-    // SAFETY: the callers' contract.
+/// The body at `site` leaves for the core loop: a site that keeps leaving
+/// takes the ordinary call from now on.
+///
+/// # Safety
+///
+/// `site` is a live site.
+unsafe fn note_exit(site: *const InlineSite) {
+    // SAFETY: the caller's contract.
     unsafe {
-        // A site that keeps leaving takes the ordinary call from now on.
         let root = root_site(site);
         let exits = root.exits.get().saturating_add(1);
         root.exits.set(exits);
@@ -3259,6 +3254,23 @@ unsafe fn leave_body(
                 );
             }
         }
+    }
+}
+
+/// An inlined body stops at `pc` with `depth` operands, its last instruction
+/// `last` and the status `status`: its and its callers' activations built.
+/// `RELOAD`, always.
+unsafe fn leave_body(
+    st: &mut State,
+    site: *const InlineSite,
+    depth: usize,
+    pc: usize,
+    last: usize,
+    status: u32,
+) -> u32 {
+    // SAFETY: the callers' contract.
+    unsafe {
+        note_exit(site);
         crate::burst_stats::note_call(crate::burst_stats::CALL_INLINE_EXIT);
         bind_levels(st, site, depth, pc, false);
         let sw = &mut *st.sw;
@@ -3435,6 +3447,10 @@ pub(super) unsafe fn spill(st: &mut State) -> *mut crate::Frame {
     unsafe {
         let call = &*std::mem::replace(&mut st.inl_call, std::ptr::null());
         st.inl_gone = true;
+        // (The body goes on in the core loop from here, as after any other
+        // exit: a callee that registers call after call, one that raises
+        // or catches, costs the site its place.)
+        note_exit(call.site);
         let count = call.start - (*call.site).base;
         bind_levels(st, call.site, count, call.pc + 1, true)
     }

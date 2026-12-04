@@ -8942,6 +8942,7 @@ impl Interpreter {
         act.init_inst = None;
         act.lru = None;
         act.new_init = None;
+        act.back_for = None;
         if self.inline_pool.len() < INLINE_POOL_CAP {
             push_fast(&mut self.inline_pool, act);
         }
@@ -9515,6 +9516,14 @@ impl Interpreter {
             (Some(MethodOp::Str), Ok(v)) => str_result(v),
             (Some(MethodOp::Repr), Ok(v)) => repr_result(v),
             (Some(MethodOp::Hash), Ok(v)) => self.normalize_hash_result(v),
+            (Some(MethodOp::HasAttr), Ok(v)) => {
+                self.release(v);
+                Ok(Object::Bool(true))
+            }
+            (Some(MethodOp::HasAttr), Err(e)) if self.is_attribute_error(&e) => {
+                Ok(Object::Bool(false))
+            }
+            (Some(MethodOp::GetAttrOr(d)), Err(e)) if self.is_attribute_error(&e) => Ok(d),
             (Some(MethodOp::Inplace(op, a, b)), Ok(v))
                 if v.is_same(&crate::vm_singletons::not_implemented()) =>
             {
@@ -44902,6 +44911,125 @@ impl Interpreter {
         err
     }
 
+    /// [`Self::quiet_unwind`] for an activation nothing ever looked at (a
+    /// lazily running direct callee: no shell, nothing on the spine or the
+    /// switch), which `exc` leaves at `raise_pc` with no handler covering
+    /// it and nothing observing frames. What the unwind leaves behind is
+    /// made directly: the traceback's entry for the activation, and a
+    /// shell that stands for it as a departed one's does (see
+    /// `FrameShell::depart`), holding its code, namespaces and locals
+    /// storage. `frame` takes fresh storage, empty. The shell's caller
+    /// link is the caller's to set.
+    pub(crate) fn unwind_unseen(
+        &mut self,
+        frame: &mut Frame,
+        exc: &mut PyException,
+        raise_pc: u32,
+    ) -> Rc<crate::object::FrameShell> {
+        use crate::object::FrameSlot;
+        self.chain_fresh_exception(exc);
+        let lineno = frame
+            .code
+            .linetable
+            .get(raise_pc as usize)
+            .copied()
+            .unwrap_or(0);
+        let pooled = self.frame_locals_pool.borrow_mut().pop();
+        let fresh = match pooled.or_else(crate::object::take_spare_locals) {
+            Some(rc) => rc,
+            None => Rc::new(RefCell::new(Vec::new())),
+        };
+        let locals = std::mem::replace(
+            &mut frame.locals,
+            frame_slots::FrameLocals::from_shared(fresh),
+        )
+        .into_shared();
+        // (The frame's handles are uncounted or its own: the shell takes
+        // counts of its own.)
+        let code = FrameSlot::new(frame.code.clone());
+        let locals = FrameSlot::new(locals);
+        let cells = FrameSlot::new(frame.cells.clone());
+        let globals = FrameSlot::new(frame.globals.clone());
+        let builtins = FrameSlot::new(frame.builtins.clone());
+        let pooled = self.frame_shell_pool.borrow_mut().pop();
+        let mut pooled = pooled.or_else(crate::object::take_spare_shell);
+        let shell = match pooled.as_mut().and_then(Rc::get_mut) {
+            Some(m) => {
+                m.code = code;
+                m.locals = locals;
+                m.cells = cells;
+                m.globals = globals;
+                m.builtins = builtins;
+                m.builtins_obj = frame.builtins_obj().cloned();
+                m.class_namespace = frame.class_namespace().cloned();
+                m.class_namespace_obj = frame.class_namespace_obj().cloned();
+                m.is_gen = false;
+                *m.gen_owner.get_mut() = frame.gen_owner.weak();
+                m.lasti = std::sync::atomic::AtomicU32::new(raise_pc);
+                m.has_materialized = std::sync::atomic::AtomicBool::new(false);
+                *m.materialized.get_mut() = None;
+                pooled.expect("checked above")
+            }
+            None => Rc::new(crate::object::FrameShell {
+                code,
+                locals,
+                cells,
+                globals,
+                builtins,
+                builtins_obj: frame.builtins_obj().cloned(),
+                class_namespace: frame.class_namespace().cloned(),
+                class_namespace_obj: frame.class_namespace_obj().cloned(),
+                is_gen: false,
+                gen_owner: RefCell::new(frame.gen_owner.weak()),
+                lasti: std::sync::atomic::AtomicU32::new(raise_pc),
+                has_materialized: std::sync::atomic::AtomicBool::new(false),
+                materialized: RefCell::new(None),
+                tb_refs: std::sync::atomic::AtomicU32::new(0),
+                departed: crate::object::Departed::default(),
+            }),
+        };
+        exc.traced = true;
+        Self::link_traceback(exc, PyTraceback::new_lazy(shell.clone(), lineno, raise_pc));
+        shell
+    }
+
+    /// The shell of the running activation `frame`, when it is the spine's
+    /// top one.
+    #[inline]
+    pub(crate) fn spine_top_for(&self, frame: &Frame) -> Option<Rc<crate::object::FrameShell>> {
+        // SAFETY: only this thread mutates its spine, and the read runs no
+        // code (as `append_traceback`'s).
+        let stack = unsafe { &*self.frame_stack.as_ptr() };
+        stack
+            .last()
+            .filter(|s| Rc::ptr_eq(&s.locals, frame.locals.shared()) && !s.has_departed())
+            .cloned()
+    }
+
+    /// The activation `act`, just registered, gets its shell for the
+    /// callee that departed while it ran lazily (see
+    /// [`InlineAct::back_for`]).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resolve_back_for(&mut self, act: &mut InlineAct) {
+        let Some((departed, call_pc)) = act.back_for.take() else {
+            return;
+        };
+        if act.act.shell.is_none() {
+            // SAFETY: the activation's own frame, which nothing else
+            // touches while its helper runs.
+            let frame = unsafe { &mut *act.act.frame };
+            self.settle_lazy();
+            self.flush_lean_cold(frame, &mut act.act);
+        }
+        if let Some(shell) = act.act.shell.as_ref() {
+            shell
+                .lasti
+                .store(call_pc, std::sync::atomic::Ordering::Relaxed);
+            departed.depart(Some(shell));
+        }
+    }
+
     /// Whether an inline activation returning with `shell` needs nothing
     /// of the full epilogue: no frame object yet and no handled-exception
     /// entries left above its entry depth (`inline_finish`'s second arm).
@@ -45133,6 +45261,13 @@ impl Interpreter {
                 }
             }
         };
+        Self::link_traceback(exc, new_tb);
+    }
+
+    /// Make `new_tb` the head of `exc`'s traceback, the chain so far under
+    /// it.
+    #[inline]
+    fn link_traceback(exc: &PyException, new_tb: PyTraceback) {
         let new_tb = Rc::new(new_tb);
         // CPython chains outward: the catching frame ends up at the
         // *head*; `tb_next` walks toward the raise site. Each
@@ -73707,6 +73842,23 @@ impl Interpreter {
             }
             return obj;
         }
+        // `StopIteration` or `StopIteration(value)` (a Python `__next__`'s
+        // end): `value` goes in with `args`, in one step.
+        if families & !(EXC_CUSTOM_INIT | EXC_FAM_GROUP | exc_family_bit("StopIteration")) == 0
+            && cls.fresh_slots().is_empty_default()
+        {
+            let value = args.first().cloned().unwrap_or(Object::None);
+            let slots = crate::types::SlotStorage::exception(
+                Object::tuple_from_slice(args),
+                [("value", value)],
+            );
+            let inst = PyInstance::with_slots(cls, slots);
+            let obj = Object::Instance(Rc::new(inst));
+            if args.iter().any(|x| !crate::gc_trace::is_atomic(x)) {
+                crate::gc_trace::track(&obj);
+            }
+            return obj;
+        }
         let mro_has = |name: &str| families & exc_family_bit(name) != 0;
         let is_stop_iteration = mro_has("StopIteration");
         let inst = PyInstance::new(cls.clone());
@@ -84725,6 +84877,13 @@ pub(crate) enum MethodOp {
     /// `hash(obj)`'s Python `__hash__`: its result must be an integer, and
     /// becomes the hash (see [`Interpreter::normalize_hash_result`]).
     Hash,
+    /// `hasattr(obj, name)`'s Python `__getattr__` (see
+    /// `frame_jit::attr_probe_call`): any result is `True`, and an
+    /// `AttributeError` it raises is `False`.
+    HasAttr,
+    /// `getattr(obj, name, default)`'s Python `__getattr__`: an
+    /// `AttributeError` it raises is the default.
+    GetAttrOr(Object),
 }
 
 /// A `__str__` result `r` as `str(obj)` takes it: a string (a `str`
@@ -84913,6 +85072,13 @@ struct InlineAct {
     /// result goes on to the class's `__init__` as `type_call` runs it,
     /// not straight to the caller.
     new_init: Option<Box<NewInit>>,
+    /// A callee of this activation that an exception ended while both ran
+    /// lazily (see `Interpreter::unwind_unseen`): its departed shell,
+    /// whose caller link waits for this activation's own shell, and the
+    /// call's pc. This activation's own departure gives it one, or its
+    /// registration (`Interpreter::resolve_back_for`); a record with one
+    /// pending never returns cleanly.
+    back_for: Option<(Rc<crate::object::FrameShell>, u32)>,
 }
 
 /// The rest of a constructor call whose Python `__new__` an inline
@@ -85051,6 +85217,7 @@ impl InlineAct {
             chain: None,
             lru: None,
             new_init: None,
+            back_for: None,
         });
         act.act.frame = std::ptr::from_mut::<Frame>(&mut act.frame);
         act

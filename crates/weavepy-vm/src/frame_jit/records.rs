@@ -79,6 +79,12 @@ pub(super) enum MethodOp<'a> {
     Repr,
     /// `hash(obj)`'s `__hash__`: its result must be an integer.
     Hash,
+    /// `hasattr(obj, name)`'s `__getattr__`: any result is `True`, an
+    /// `AttributeError` `False`.
+    HasAttr,
+    /// `getattr(obj, name, default)`'s `__getattr__`: an `AttributeError`
+    /// is the default.
+    GetAttrOr(&'a Object),
 }
 
 impl MethodOp<'_> {
@@ -99,6 +105,8 @@ impl MethodOp<'_> {
             MethodOp::Str => crate::MethodOp::Str,
             MethodOp::Repr => crate::MethodOp::Repr,
             MethodOp::Hash => crate::MethodOp::Hash,
+            MethodOp::HasAttr => crate::MethodOp::HasAttr,
+            MethodOp::GetAttrOr(d) => crate::MethodOp::GetAttrOr(d.clone()),
         }
     }
 }
@@ -1616,7 +1624,7 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
     // SAFETY: the caller's contract.
     unsafe {
         let act = &mut *rec.st.lazy;
-        if act.init_inst.is_some() || act.lru.is_some() {
+        if act.init_inst.is_some() || act.lru.is_some() || act.back_for.is_some() {
             return None;
         }
         let ni: &crate::NewInit = act.new_init.as_deref()?;
@@ -1803,7 +1811,8 @@ impl DirectRec {
         unsafe {
             let act = &*self.st.lazy;
             let made = &*self.st.stack;
-            (act.init_inst.is_none() || matches!(made, Object::None))
+            act.back_for.is_none()
+                && (act.init_inst.is_none() || matches!(made, Object::None))
                 && act.new_init.as_ref().is_none_or(|ni| {
                     // An instance of the class itself whose `__init__` is
                     // `object`'s, which a `__new__` override skips.
@@ -1831,12 +1840,195 @@ impl DirectRec {
     }
 }
 
+/// [`leave`] for a callee that never registered, whose raise none of its
+/// handlers covers, while nothing observes frames: its unwinding done here
+/// (`Interpreter::unwind_unseen`: the traceback's entry, and a departed
+/// shell that keeps its locals), the record back at rest, and the error
+/// the caller's to catch (`RAISED`, its state past the call) or the core
+/// loop's (`RELOAD`, a finalizer or a breaker being due). The departed
+/// shell's caller link is the caller's shell, or waits for it on a caller
+/// that runs lazily too (`InlineAct::back_for`). `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`leave`]'s, the callee's native code having returned `RAISED`.
+#[inline(never)]
+unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let act = rec.st.lazy;
+        if act.is_null()
+            || rec.st.gen_lazy
+            || !rec.st.inl_call.is_null()
+            || rec.st.inl_gone
+            || rec.st.wait_pc != usize::MAX
+            || !rec.st.fold.is_null()
+            || rec.st.pc == 0
+            || st.sw.is_null()
+            || !st.inl_call.is_null()
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let act = &mut *act;
+        if act.new_init.is_some() || act.lru.is_some() || act.owns_cells || act.lazy_coro {
+            return None;
+        }
+        let fr = &mut *rec.frame;
+        let interp = &mut *st.interp.cast_mut();
+        let raise_pc = rec.st.pc as u32 - 1;
+        if fr.locals.is_shared()
+            || interp.exc_info_len() != rec.exc_depth
+            || !matches!(
+                &rec.st.err,
+                Some(crate::RuntimeError::PyException(e)) if !e.suppress_tb_once
+            )
+            || crate::find_handler(&fr.code.exception_table, raise_pc).is_some()
+        {
+            return None;
+        }
+        // A probe's hook (`hasattr`, `getattr` with a default) raised an
+        // `AttributeError` nothing else holds: the probe drops it, so no
+        // traceback is built for it and the frame's locals go now. The
+        // record's result is left unbound for the probe to read as the
+        // miss (see `super::attr_probe_call`).
+        if matches!(op, Some(MethodOp::HasAttr | MethodOp::GetAttrOr(_)))
+            && act.back_for.is_none()
+            && !rec.extra
+            && matches!(
+                &rec.st.err,
+                Some(crate::RuntimeError::PyException(e))
+                    if matches!(&e.instance, Object::Instance(i)
+                        if Rc::strong_count(i) == 1
+                            && std::ptr::eq(
+                                i.cls_raw(),
+                                Rc::as_ptr(&crate::builtin_types::builtin_types().attribute_error),
+                            ))
+            )
+        {
+            let err = rec.st.err.take();
+            let n = rec.st.len;
+            rec.st.len = 0;
+            fr.stack.set_len(0);
+            crate::release_run(rec.st.stack, n);
+            crate::release_activation_locals(fr, false);
+            let dc = &*st.depth_cell;
+            dc.set(dc.get() - 1);
+            drop(err);
+            rec.st.stack.write(Object::Unbound);
+            let r = finish_rest(st, rec);
+            if r != 0 {
+                if let Some(op) = op {
+                    super::op_after_reload(st, op);
+                }
+            }
+            return Some(r);
+        }
+        let (pc, start) = (rec.call.pc(), rec.call.start());
+        let caller_frame = &mut *st.frame;
+        // An attribute hook's error takes the read's name and receiver on
+        // the way (as `Interpreter::attr_hook_context` gives them): the
+        // receiver, held across the unwinding.
+        let ins = caller_frame.code.instructions.get(pc as usize)?;
+        let hook = if ins.op == weavepy_compiler::OpCode::LoadAttr && fr.code.arg_count == 2 {
+            match fr.locals.slots().first() {
+                Some(recv @ Object::Instance(_)) => caller_frame
+                    .code
+                    .names
+                    .get(ins.arg as usize)
+                    .map(|name| (recv.clone(), name)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // The caller's shell, or a caller that has none to have yet.
+        let caller_shell = if st.lazy.is_null() {
+            if !std::ptr::eq((*st.sw).cur, st.frame) {
+                return None;
+            }
+            Some(interp.spine_top_for(caller_frame)?)
+        } else {
+            if !st.in_rec || st.gen_lazy || (*st.lazy).back_for.is_some() {
+                return None;
+            }
+            None
+        };
+        // Committed.
+        let Some(crate::RuntimeError::PyException(mut exc)) = rec.st.err.take() else {
+            std::hint::unreachable_unchecked()
+        };
+        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc);
+        if let Some((departed, _)) = act.back_for.take() {
+            departed.depart(Some(&shell));
+        }
+        match &caller_shell {
+            Some(caller) => {
+                caller.lasti.store(pc, std::sync::atomic::Ordering::Relaxed);
+                shell.depart(Some(caller));
+            }
+            None => {
+                shell.depart(None);
+                (*st.lazy).back_for = Some((shell.clone(), pc));
+                let caller_rec = &mut *std::ptr::from_mut(st).cast::<DirectRec>();
+                caller_rec.extra = true;
+                st.clean = false;
+            }
+        }
+        drop(shell);
+        drop(caller_shell);
+        // The record back at rest, on the frame's fresh locals.
+        rec.locals = fr.locals.storage();
+        rec.locals_count = crate::rc::strong_word(Rc::as_ptr(fr.locals.shared()));
+        let n = rec.st.len;
+        rec.st.len = 0;
+        fr.stack.set_len(0);
+        rec.note_buffers();
+        rec.extra = false;
+        rec.st.clean = true;
+        let dc = &*st.depth_cell;
+        dc.set(dc.get() - 1);
+        if let Some(last) = rec.call.last() {
+            st.last = last;
+        }
+        // What the call still held: its operands, a constructor's instance,
+        // the function.
+        crate::release_run(rec.st.stack, n);
+        if let Some(inst) = act.init_inst.take() {
+            interp.release(inst);
+        }
+        let callable = st.stack.add(start).read();
+        interp.release(callable);
+        let err = crate::RuntimeError::PyException(exc);
+        if let Some((recv, name)) = hook {
+            interp.attr_error_context(&err, &recv, name);
+            interp.release(recv);
+        }
+        if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+            caller_frame.stack.set_len(start);
+            caller_frame.pc = pc + 1;
+            super::settle(st);
+            (*st.sw).pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(err)));
+            return Some(super::RELOAD);
+        }
+        st.err = Some(err);
+        st.len = start;
+        st.pc = pc as usize + 1;
+        Some(super::RAISED)
+    }
+}
+
 /// [`leave`] when the return isn't clean.
 #[cold]
 #[inline(never)]
 unsafe fn left_uncleanly(st: &mut State, rec: &mut DirectRec, status: u32, op: Op<'_>) -> u32 {
     // SAFETY: as `leave`'s.
     unsafe {
+        if status == super::RAISED {
+            if let Some(r) = raise_unseen(st, rec, op) {
+                return r;
+            }
+        }
         super::register_lazy(&mut rec.st);
         let (pc, start) = (rec.call.pc(), rec.call.start());
         let callee = rec.st.frame;

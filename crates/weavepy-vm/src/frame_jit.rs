@@ -2904,6 +2904,17 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
             records::MethodOp::Hash => interp.normalize_hash_result(v),
+            // (Unbound: the hook's swallowed `AttributeError`, see
+            // `records::raise_unseen`.)
+            records::MethodOp::HasAttr => {
+                let found = !matches!(v, Object::Unbound);
+                interp.release(v);
+                Ok(Object::Bool(found))
+            }
+            records::MethodOp::GetAttrOr(d) => Ok(match v {
+                Object::Unbound => d.clone(),
+                v => v,
+            }),
             records::MethodOp::Contains(invert) => {
                 let globals = frame.globals.clone();
                 interp
@@ -16364,6 +16375,9 @@ pub(crate) unsafe fn register_lazy(st: &mut State) {
         sw.scratch = usize::MAX;
         sw.last = &raw mut sw.scratch;
         st.lazy_depth = (*sw.inl).len();
+        if (*act).back_for.is_some() {
+            interp.resolve_back_for(&mut *act);
+        }
         // A native body running from here: the activation waits on the
         // pending list, as if it had registered first.
         if st.wait_pc != usize::MAX {
@@ -16939,9 +16953,15 @@ unsafe fn direct_done<const PUSHED: bool>(
         if status == RELOAD || status == DIRECT_RET {
             // Returned into the caller, nothing pending: done. Otherwise
             // whoever switched last synced what runs next.
+            // (A probe's answer the delivery settled is the core loop's
+            // to go on with: its helper reads only the hook's own result.)
             if sw.pending.is_none()
                 && std::ptr::eq(sw.cur, st.frame)
                 && caller.stack.len() == start + 1
+                && !matches!(
+                    op,
+                    Some(records::MethodOp::HasAttr | records::MethodOp::GetAttrOr(_))
+                )
             {
                 st.len = start + 1;
                 return 0;
@@ -18309,6 +18329,9 @@ unsafe fn call_leaf_in_place(
             if r.is_none() && site.direct != 0 && !hit && b.name == METHODCALLER_CALL {
                 return methodcaller_direct(s, site, pc as usize, start, lenu);
             }
+            if r.is_none() && site.direct != 0 && hit && site.argc != 1 {
+                return attr_probe_call(s, site, pc as usize, start, lenu);
+            }
             if r.is_none() && site.direct != 0 && hit && bound_args.is_none() {
                 let which = match site.kind {
                     Some(LeafKind::Len) => OneArgDunder::Len,
@@ -18316,6 +18339,7 @@ unsafe fn call_leaf_in_place(
                     _ if b.name == "iter" => OneArgDunder::Iter,
                     _ if b.name == "format" => OneArgDunder::Format,
                     _ if b.name == "hash" => OneArgDunder::Hash,
+                    _ if b.name == "next" => OneArgDunder::Next,
                     _ => OneArgDunder::Repr,
                 };
                 return len_call(s, site, pc as usize, start, lenu, which);
@@ -18355,6 +18379,10 @@ enum OneArgDunder {
     /// `hash(obj)`, whose result `Interpreter::normalize_hash_result`
     /// settles.
     Hash,
+    /// `next(obj)` with no default, whose `__next__` no leaf step took
+    /// (one that raises, say): the exception leaves the method as any
+    /// direct callee's does.
+    Next,
 }
 
 /// [`call_leaf_in_place`]'s `len(obj)` (`repr(obj)`, `abs(obj)`,
@@ -18412,7 +18440,7 @@ unsafe fn len_call(
         let settle = |v: Object| match which {
             OneArgDunder::Repr => crate::repr_result(v),
             OneArgDunder::Len => crate::coerce_len_result(v).map(Object::Int),
-            OneArgDunder::Abs => Ok(v),
+            OneArgDunder::Abs | OneArgDunder::Next => Ok(v),
             OneArgDunder::Iter => crate::iter_result_check(&v).map(|()| v),
             OneArgDunder::Format => crate::str_result(v),
             OneArgDunder::Hash => (*interp).normalize_hash_result(v),
@@ -18427,6 +18455,7 @@ unsafe fn len_call(
             OneArgDunder::Iter => dunder(crate::types::vm_key::ITER_FN, "__iter__"),
             OneArgDunder::Format => Interpreter::instance_format_str_function(inst),
             OneArgDunder::Hash => dunder(crate::types::vm_key::HASH, "__hash__"),
+            OneArgDunder::Next => dunder(crate::types::vm_key::NEXT_FN, "__next__"),
         }?;
         {
             // SAFETY: GIL-serialized raw read of the function's code cell.
@@ -18441,8 +18470,12 @@ unsafe fn len_call(
             {
                 return None;
             }
-            // A warm pure leaf evaluates in place (see `str_call`).
-            if crate::code_is_pure_leaf(fc) && crate::pure_leaf_warm(fc) {
+            // A warm pure leaf evaluates in place (see `str_call`; a
+            // `__next__` already declined its step).
+            if which != OneArgDunder::Next
+                && crate::code_is_pure_leaf(fc)
+                && crate::pure_leaf_warm(fc)
+            {
                 let depth = crate::recursion::current_depth();
                 if depth >= crate::recursion::recursion_limit() || !droppable(&*at.add(2)) {
                     return None;
@@ -18465,7 +18498,7 @@ unsafe fn len_call(
         let op = match which {
             OneArgDunder::Repr => Some(records::MethodOp::Repr),
             OneArgDunder::Len => Some(records::MethodOp::Len),
-            OneArgDunder::Abs => None,
+            OneArgDunder::Abs | OneArgDunder::Next => None,
             OneArgDunder::Iter => Some(records::MethodOp::Iter),
             OneArgDunder::Format => Some(records::MethodOp::Str),
             OneArgDunder::Hash => Some(records::MethodOp::Hash),
@@ -18508,6 +18541,142 @@ unsafe fn len_call(
             }
             Some(r) => {
                 drop(builtin);
+                Some(r)
+            }
+        }
+    }
+}
+
+/// [`call_leaf_in_place`]'s `hasattr(obj, name)` or `getattr(obj, name,
+/// default)` (the `CALL` at `pc`, the builtin at `start` on a `lenu`-deep
+/// stack) of an instance the default lookup certainly misses whose class's
+/// `__getattr__` is a Python function: the hook called directly
+/// ([`direct_call`]) as `[hook, obj, name]`, its result the probe's
+/// (`True`, or the value), and an `AttributeError` it raises the probe's
+/// miss (`False`, or the default) with nothing unwound for it where the
+/// callee never registered (see `records::raise_unseen`). As
+/// [`call_leaf_in_place`]'s, `Some(RELOAD)` too (the core loop settles the
+/// activation: see `records::MethodOp::HasAttr`).
+///
+/// # Safety
+///
+/// As [`call_leaf_in_place`]'s, with a non-null switch and the site's
+/// direct-call cache.
+#[inline(never)]
+unsafe fn attr_probe_call(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: usize,
+    start: usize,
+    lenu: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = s.stack.add(start);
+        let argc = lenu - start - 2;
+        let probe = argc == 2;
+        if !matches!(&*at.add(1), Object::Unbound) {
+            return None;
+        }
+        let Object::Instance(inst) = &*at.add(2) else {
+            return None;
+        };
+        let Object::Str(name) = &*at.add(3) else {
+            return None;
+        };
+        if crate::object::exotic_str_keys_possible()
+            || !Interpreter::default_getattribute(inst.cls_raw())
+            || !crate::default_lookup_misses(&*at.add(2), name, true)
+        {
+            return None;
+        }
+        let hook = Interpreter::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::GETATTR_FN),
+            "__getattr__",
+        )?;
+        {
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let hc = &*hook.code.as_ptr();
+            if hc.arg_count != 2
+                || hc.kwonly_count != 0
+                || hc.has_varargs
+                || hc.has_varkeywords
+                || hc.is_generator
+                || hc.is_coroutine
+                || hc.is_async_generator
+            {
+                return None;
+            }
+        }
+        // `[probe, NULL, obj, name(, default)]` becomes the method call
+        // `[hook, obj, name]`, the default held here.
+        let default = (!probe).then(|| at.add(4).read());
+        let op = match &default {
+            None => records::MethodOp::HasAttr,
+            Some(d) => records::MethodOp::GetAttrOr(d),
+        };
+        let builtin = at.read();
+        at.write(Object::Function(hook));
+        at.add(1).write(at.add(2).read());
+        at.add(2).write(at.add(3).read());
+        let dsite = &mut *(site.direct as *mut DirectSite);
+        // (The probe's answer for the hook's: `miss` its `AttributeError`.)
+        let answer = |miss: bool, v: Option<Object>, default: Option<Object>| match (miss, default)
+        {
+            (true, None) => Object::Bool(false),
+            (true, Some(d)) => d,
+            (false, None) => {
+                drop(v);
+                Object::Bool(true)
+            }
+            (false, Some(d)) => {
+                drop(d);
+                v.unwrap_or(Object::None)
+            }
+        };
+        match direct_call_out(s, pc, start, start + 3, dsite, Some(op)) {
+            None => {
+                let f = at.read();
+                at.add(3).write(at.add(2).read());
+                at.add(2).write(at.add(1).read());
+                at.add(1).write(Object::Unbound);
+                at.write(builtin);
+                if let Some(d) = default {
+                    at.add(4).write(d);
+                }
+                if let Object::Function(f) = &f {
+                    let fc = f.code();
+                    if let Some(ext) = crate::code_vm_ext(&fc) {
+                        ext.frame_jit
+                            .warm_switched(&fc, ext, fc.varnames.len().max(2));
+                    }
+                }
+                drop(f);
+                None
+            }
+            Some(0) => {
+                drop(builtin);
+                let v = at.read();
+                let miss = matches!(v, Object::Unbound);
+                at.write(answer(miss, Some(v), default));
+                s.len = start + 1;
+                Some(0)
+            }
+            Some(RAISED)
+                if s.err
+                    .as_ref()
+                    .is_some_and(|e| (*s.interp).is_attribute_error(e)) =>
+            {
+                drop(builtin);
+                drop(s.err.take());
+                at.write(answer(true, None, default));
+                s.len = start + 1;
+                Some(0)
+            }
+            Some(r) => {
+                drop(builtin);
+                drop(default);
                 Some(r)
             }
         }
@@ -21319,6 +21488,18 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
     unsafe {
         let st = &mut *st;
         if st.sw.is_null() {
+            return RAISED;
+        }
+        // A record's callee nothing looked at yet, with no handler for the
+        // raise: its call's end unwinds it as it stands (see
+        // `records::raise_unseen`).
+        if !st.lazy.is_null()
+            && st.in_rec
+            && !st.gen_lazy
+            && st.inl_call.is_null()
+            && st.pc != 0
+            && crate::find_handler(&(&*st.frame).code.exception_table, st.pc as u32 - 1).is_none()
+        {
             return RAISED;
         }
         let Some(err) = st.err.take() else {
@@ -29832,16 +30013,25 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        // `len(obj)`, `repr(obj)`, `abs(obj)`, `iter(obj)`, `format(obj)`
-        // and `hash(obj)` call a Python `__len__`, `__repr__`, `__abs__`,
-        // `__iter__`, `__str__` (for `object.__format__`) or `__hash__`
-        // directly (see `len_call`).
-        let direct = if argc == 1
-            && (matches!(kind, Some(LeafKind::Len))
-                || (matches!(kind, Some(LeafKind::Fast(_)))
-                    && !f.binds_instance
-                    && matches!(f.name, "repr" | "abs" | "iter" | "format" | "hash"))
-                || f.name == METHODCALLER_CALL)
+        // `len(obj)`, `repr(obj)`, `abs(obj)`, `iter(obj)`, `format(obj)`,
+        // `hash(obj)` and `next(obj)` call a Python `__len__`, `__repr__`,
+        // `__abs__`, `__iter__`, `__str__` (for `object.__format__`),
+        // `__hash__` or `__next__` directly (see `len_call`).
+        // `hasattr(obj, name)` and `getattr(obj, name, default)` call a
+        // Python `__getattr__` directly (see `attr_probe_call`).
+        let probe = !f.binds_instance
+            && match kind {
+                Some(LeafKind::Fast(_)) => f.name == "hasattr" && argc == 2,
+                Some(LeafKind::GetAttr) => f.name == "getattr" && argc == 3,
+                _ => false,
+            };
+        let direct = if probe
+            || argc == 1
+                && (matches!(kind, Some(LeafKind::Len))
+                    || (matches!(kind, Some(LeafKind::Fast(_)))
+                        && !f.binds_instance
+                        && matches!(f.name, "repr" | "abs" | "iter" | "format" | "hash" | "next"))
+                    || f.name == METHODCALLER_CALL)
         {
             let d: Box<DirectSite> = Box::default();
             let at = std::ptr::from_ref::<DirectSite>(&d) as usize;
