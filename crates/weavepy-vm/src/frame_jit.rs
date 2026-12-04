@@ -13554,6 +13554,74 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
     0
 }
 
+/// A `BUILD_MAP` of `n` pairs fused with the `DICT_UPDATE` that merges
+/// the new dict into the one below it (`{**d, "k": v}`): the pairs, from
+/// `at + 1`, go straight into the dict at `at`, in order, a repeated key's
+/// value replaced, with no dict built for them. `1`, the stack untouched,
+/// unless the target is an exact dict that every pair's key (a `str`, a
+/// machine `int` or a finite `float`) probes natively, a stored key of
+/// another kind with an equal hash leaving it to the general path, and no
+/// dict watcher is set.
+unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
+    use crate::object::DictKey;
+    let n = n as usize;
+    // SAFETY: the code passes the target slot and the `2n` initialized
+    // slots above it; a pair leaves the stack (read out) only once it is
+    // committed, and the probes run no code.
+    unsafe {
+        let Object::Dict(target) = &*at else {
+            return 1;
+        };
+        if crate::capi_watchers::dicts_active() {
+            return 1;
+        }
+        let Ok(mut t) = target.try_borrow_mut() else {
+            return 1;
+        };
+        let key = |j: usize| at.add(1 + 2 * j);
+        // (The first pair is decided below, before anything moves; the
+        // later ones here, against the keys the dict holds now. A pair
+        // that then meets an earlier pair's key with an equal hash
+        // compares with it natively in the general insert.)
+        if !(1..n).all(|j| t.find_object_hashing(&*key(j)).is_some()) {
+            return 1;
+        }
+        // (Once: a stamped access, as every dict store makes.)
+        let m: &mut crate::object::DictMap = &mut t;
+        let mut replaced = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        let mut r = 0;
+        for j in 0..n {
+            let (k, v) = (key(j), key(j).add(1));
+            let old = match m.find_object_hashing(&*k) {
+                None if j == 0 => return 1,
+                None => m.insert(DictKey(k.read()), v.read()),
+                Some((_, Ok(i))) => {
+                    // (The stored key stays; the pair's, a `str` or
+                    // number, is released.)
+                    drop(k.read());
+                    Some(std::mem::replace(m.value_at_unchecked_mut(i), v.read()))
+                }
+                Some((hash, Err(pos))) => {
+                    if !m.push_native(pos, hash, || DictKey(k.read()), || v.read()) {
+                        m.insert_unique_hashed(hash, DictKey(k.read()), v.read());
+                    }
+                    None
+                }
+            };
+            if let Some(old) = old {
+                replaced[r].write(old);
+                r += 1;
+            }
+        }
+        drop(t);
+        // (A replaced value is released once the borrow ends.)
+        for v in &replaced[..r] {
+            crate::drop_hot(v.assume_init_read());
+        }
+    }
+    0
+}
+
 unsafe extern "C" fn h_build_map(at: *mut Object, n: u64) -> u32 {
     let n = n as usize;
     // SAFETY: the code passes `2n` initialized stack slots.
@@ -22160,6 +22228,16 @@ unsafe extern "C" fn h_extend_to_tuple(at: *mut Object) -> u32 {
     }
 }
 
+/// Whether the `BUILD_MAP` at `pc` of `code` makes 1 to 8 pairs that the
+/// next instruction, a plain `DICT_UPDATE`, merges into the dict below
+/// them (`{**d, "k": v}`): one step through [`h_map_into`].
+fn fused_map_update_at(code: &CodeObject, pc: usize) -> bool {
+    let op = |pc: usize| code.instructions.get(pc).map(|i| (i.op, i.arg));
+    matches!(op(pc), Some((OpCode::BuildMap, 1..=8)))
+        && matches!(op(pc + 1), Some((OpCode::DictUpdate, 0)))
+        && pc + 2 < code.instructions.len()
+}
+
 /// Whether the `LIST_EXTEND` at `pc` of `code` spreads one source into a
 /// list the `LIST_TO_TUPLE` after it converts, which [`h_extend_to_tuple`]
 /// fuses.
@@ -23322,6 +23400,10 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         }
         // A fused spread continues after its `LIST_TO_TUPLE`.
         if fused_extend_tuple_at(code, pc) {
+            starts[pc + 2] = true;
+        }
+        // A fused map merge continues after its `DICT_UPDATE`.
+        if fused_map_update_at(code, pc) {
             starts[pc + 2] = true;
         }
         // A fused attribute store continues after its `STORE_ATTR`.
@@ -30729,6 +30811,25 @@ impl<'a> Lower<'a> {
     fn build_map(&mut self, pc: usize, n: usize) -> bool {
         if 2 * n > self.depth {
             self.exit(INTERP, pc);
+            return false;
+        }
+        // `{**d, "k": v}`: the pairs merged into the dict below at once
+        // (the core loop runs both instructions when the helper declines).
+        if fused_map_update_at(self.code, pc)
+            && 2 * n < self.depth
+            && self.starts.get(pc + 2).copied().unwrap_or(false)
+        {
+            self.flush();
+            let at = self.slot_addr(self.depth - 2 * n - 1);
+            let nv = self.b.ins().iconst(types::I64, n as i64);
+            let r = self
+                .call(h_map_into as *const () as usize, &[at, nv], true)
+                .expect("returns");
+            let out = self.exit_with(pc, &[], INTERP);
+            self.branch_out(r, out);
+            self.depth -= 2 * n;
+            self.set_last(pc + 1);
+            self.goto(pc + 2);
             return false;
         }
         self.flush();

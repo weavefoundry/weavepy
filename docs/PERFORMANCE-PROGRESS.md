@@ -5056,6 +5056,32 @@ branch and pull request.
     Still slower: a keyword call that maps to positions still pays about
     400 instructions in `CALL_KW`'s helper and the checks over a
     positional call compiled code makes directly.
+  - Dict displays that merge and then list pairs, and `bytes` of text.
+    In `{**d, "k": v}` the compiler builds the listed pairs into a
+    second dict and merges it into the first; compiled code now puts
+    the pairs straight into the merged dict, in order, a listed key
+    replacing a merged one's value in place, with no second dict. Each
+    key, a `str`, a machine `int` or a finite `float`, probes the dict
+    natively; a stored key of another kind with an equal hash (`True`
+    against `1`), a dict watcher, or a target that isn't an exact dict
+    leaves both steps to the general path. `bytes(text, encoding[,
+    errors])` and `bytearray(...)` of the same arguments encode through
+    `str.encode`'s leaf for UTF-8, ASCII and Latin-1 and their aliases,
+    where before they took the general constructor; text a codec can't
+    encode, other codecs, and keywords still take it, so errors and
+    handlers are CPython's. `tests/regrtest/test_dict_merge_then_pairs.py`
+    and `tests/regrtest/test_bytes_from_text_codecs.py` check order,
+    repeated and equal keys of mixed types, released values, other
+    mappings, codecs, error handlers, subclasses and keywords. On macOS,
+    in instructions per iteration, the previous build to this one with
+    CPython's figure in parentheses: `{**d, "d": 4}` of three keys 2,760
+    to 1,854 (1,691); with two pairs, one replacing, 3,135 to 2,040
+    (2,101); of twenty keys 3,750 to 2,710 (2,370); `bytes(s, "utf-8")`
+    4,721 to 991 (1,286); `bytes(s, "latin-1")` of non-ASCII text 4,035
+    to 1,176 (1,328); `bytearray(s, "ascii")` 4,212 to 1,329 (1,835).
+    Still slower: `{**d}` copies the table at its exact size, so the
+    first listed key regrows it, and the empty display dict costs about
+    120 instructions to build.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

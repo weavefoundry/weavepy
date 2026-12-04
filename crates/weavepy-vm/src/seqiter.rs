@@ -4045,6 +4045,16 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
             [Object::Bytes(b)] => b.to_vec(),
             [Object::ByteArray(b)] => b.try_borrow().ok()?.clone(),
+            // `bytes(text, "utf-8")`: `text.encode(...)`'s plain codecs,
+            // every character encodable (anything else, the full
+            // constructor's).
+            [Object::Str(_), Object::Str(_)] | [Object::Str(_), Object::Str(_), Object::Str(_)] => {
+                match crate::builtins::str_encode_leaf(args)?.ok()? {
+                    v @ Object::Bytes(_) if bytes => return Some(v),
+                    Object::Bytes(b) => b.to_vec(),
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         return Some(if bytes {
