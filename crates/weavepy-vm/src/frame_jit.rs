@@ -12055,7 +12055,14 @@ unsafe fn builtin_attr_read(
     let name: &str = code
         .names
         .get(code.instructions[site.pc as usize].arg as usize)?;
-    if name.starts_with("__") {
+    // (Of the dunders, only the container protocol's methods, which the
+    // full read binds the same way: `quoter = d.__getitem__`.)
+    if name.starts_with("__")
+        && !matches!(
+            name,
+            "__getitem__" | "__setitem__" | "__delitem__" | "__contains__" | "__len__" | "__iter__"
+        )
+    {
         return None;
     }
     // SAFETY: the interpreter outlives the code it runs.

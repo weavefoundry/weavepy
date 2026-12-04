@@ -764,6 +764,45 @@ impl Interpreter {
                 }
             }
         }
+        // `map(d.__getitem__, xs)` of a dict or a dict subclass's
+        // (`urllib.parse.quote`'s byte quoter): each item found in the
+        // table by the native probe, as `dict.__getitem__`'s leaf half finds
+        // it; an item that misses (a subclass's `__missing__` may serve it)
+        // or that the probe can't key takes the full call.
+        let table = match &func {
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Builtin(b)
+                    if matches!(self.leaf_call_kind(b), Some(LeafKind::Fast(f))
+                        if f as usize
+                            == crate::builtins::dict_getitem_leaf as crate::leaf_builtins::Fast as usize) =>
+                {
+                    crate::builtins::leaf_dict_of(&bm.receiver).cloned()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(d) = table {
+            loop {
+                let v = match self.seq_step_source(&source, globals) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                };
+                let hit = crate::object::LeafProbe::new(&v)
+                    .and_then(|p| d.try_borrow().ok()?.get(&p).cloned());
+                match hit {
+                    Some(r) => {
+                        self.release_item(v);
+                        out.push(r);
+                    }
+                    None => match self.seq_call1(&func, v, globals) {
+                        Ok(r) => out.push(r),
+                        Err(e) => return stop(e),
+                    },
+                }
+            }
+        }
         // A callback that reads one part of each item
         // (`map(itemgetter(1), pairs)`, `map(attrgetter("x"), objs)`, a
         // lambda doing either), its shape read once: each item's part,

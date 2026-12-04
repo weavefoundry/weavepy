@@ -14199,6 +14199,9 @@ fn str_center(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `str.expandtabs(tabsize=8)` — `tabsize` is positional-or-keyword in
 /// CPython's clinic signature (test/string_tests.py passes it by name).
 fn str_expandtabs_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if kwargs.is_empty() {
+        return str_expandtabs(args);
+    }
     let mut full = args.to_vec();
     for (k, v) in kwargs {
         if k != "tabsize" {
@@ -14243,7 +14246,7 @@ fn str_expandtabs(args: &[Object]) -> Result<Object, RuntimeError> {
             )));
         }
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + tabsize.min(64) * 2);
     let mut col = 0usize;
     for ch in s.chars() {
         match ch {
@@ -14253,9 +14256,7 @@ fn str_expandtabs(args: &[Object]) -> Result<Object, RuntimeError> {
                 } else {
                     tabsize - (col % tabsize)
                 };
-                for _ in 0..pad {
-                    out.push(' ');
-                }
+                out.extend(std::iter::repeat_n(' ', pad));
                 col += pad;
             }
             '\n' | '\r' => {
@@ -15651,7 +15652,7 @@ fn dict_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
 /// The dict a `dict.__getitem__`/`__setitem__` leaf half serves: an exact
 /// dict, or the native payload of a dict-subclass instance.
 #[inline]
-fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
+pub(crate) fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
     match recv {
         Object::Dict(d) => Some(d),
         Object::Instance(inst) => match inst.native.get()? {
@@ -17963,6 +17964,20 @@ fn bytes_affix_fast(args: &[Object], prefix: bool) -> Option<Result<Object, Runt
         match affix {
             Object::Bytes(n) => Some(with(n)),
             Object::ByteArray(n) => Some(with(&n.try_borrow().ok()?)),
+            // A tuple of `bytes` (`name.endswith((b".py", b".txt"))`); any
+            // other item leaves it to the full method.
+            Object::Tuple(parts) => {
+                let mut hit = false;
+                for p in parts.iter() {
+                    let Object::Bytes(n) = p else {
+                        return None;
+                    };
+                    if !hit && with(n) {
+                        hit = true;
+                    }
+                }
+                Some(hit)
+            }
             _ => None,
         }
     };
@@ -18034,6 +18049,12 @@ fn bytes_match_prefix_suffix(
     match target {
         Object::Tuple(parts) => {
             for item in parts.iter() {
+                if let Object::Bytes(n) = item {
+                    if test(n) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 let needle = bytes_argview(item).map_err(|_| {
                     type_error(format!(
                         "tuple for {name} must only contain bytes-like objects, \
@@ -18047,6 +18068,7 @@ fn bytes_match_prefix_suffix(
             }
             Ok(false)
         }
+        Object::Bytes(n) => Ok(test(n)),
         _ => {
             let needle = bytes_argview(target).map_err(|_| {
                 type_error(format!(

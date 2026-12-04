@@ -5294,6 +5294,24 @@ branch and pull request.
     (about 1,050); NFD of `"café"` 2,278 to 2,143 (about 1,920);
     `fnmatch.fnmatchcase("module_x.py", "mod*.py")` 6,178 to 3,950
     (about 3,750).
+  - Container dunders read as values, and a few bytes and str methods.
+    The compiled attribute read of an exact `list`, `dict`, `set` or
+    `str` declined every dunder name, so `quoter = d.__getitem__` went
+    through the full handler, which made the frame real and sent the
+    function's return down the slow path; the container protocol's
+    methods (`__getitem__`, `__setitem__`, `__delitem__`, `__contains__`,
+    `__len__`, `__iter__`) now bind in place as the full read binds
+    them. `map(d.__getitem__, xs)` over a dict or a dict subclass
+    (`urllib.parse.quote`'s byte quoter) finds each item in the table
+    with the native probe, leaving a miss to the full call (and a
+    subclass's `__missing__`). `b.endswith(tuple)` copied each
+    candidate into a new buffer and declined the leaf half;
+    `s.expandtabs()` copied its arguments and grew its output a
+    character at a time. On macOS, in instructions per iteration, the
+    previous build to this one with CPython's figure in parentheses:
+    `b"abc.txt".endswith((b".py", b".txt"))` 1,171 to 523 (about 716);
+    `"a\tb\tc".expandtabs(4)` 1,276 to 844 (about 1,030);
+    `urllib.parse.quote("a b/c?d")` 16,412 to 15,771 (about 11,300).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
