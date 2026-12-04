@@ -3386,11 +3386,11 @@ fn small_py_callee(f: &Object) -> bool {
 /// Whether a guarded call of `f` (a `CallPy`) evaluates it frameless (see
 /// `wpjit_call_py`), given that tier 2 hasn't compiled it as a scalar leaf
 /// (which native code enters directly): a loop-free plain function short
-/// enough for [`small_py_callee`] that the frameless evaluator takes and
-/// that isn't one of its tiny shapes (answered in a few dozen
-/// instructions). The rest of its kind cost several hundred instructions
-/// a call, where the frame JIT lowers a short callee in line. (A callee
-/// with loops runs as tier 2's own native code.)
+/// enough for [`small_py_callee`] that the frameless evaluator takes.
+/// Such a call costs several hundred instructions from native code, its
+/// tiny shapes (an argument's field, a constant) included, where the frame
+/// JIT lowers a short callee in line. (A callee with loops runs as tier
+/// 2's own native code.)
 fn frameless_py_callee(f: &Object) -> bool {
     let Object::Function(func) = f else {
         return false;
@@ -3399,10 +3399,7 @@ fn frameless_py_callee(f: &Object) -> bool {
         return false;
     }
     let code = func.code.borrow();
-    code.jit_hint.loop_free(&code)
-        && crate::code_is_pure_leaf_pub(&code)
-        && crate::code_vm_ext_existing(&code)
-            .is_none_or(|ext| ext.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) < 3)
+    code.jit_hint.loop_free(&code) && crate::code_is_pure_leaf_pub(&code)
 }
 
 /// RFC 0073 WS2 — the dict-lane probe: `(key lane, value lane)` of
@@ -8421,6 +8418,11 @@ unsafe fn wpjit_call_method_inner(
         // here exactly as the interpreter's `LOAD_ATTR` would.
         native_stat(|s| s.method_guard_misses.set(s.method_guard_misses.get() + 1));
         ctx.dirty = true;
+        // A generic resolution and call: a loop whose receivers keep
+        // missing the burned class (a site seeing two classes in turn)
+        // is judged like any other driver around generic calls, and
+        // handed back to tier 1's per-site method caches.
+        ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
         let bound = match interp.load_attr_public(&recv, &entry.name) {
             Err(err) => {
                 ctx.raised = Some(err);

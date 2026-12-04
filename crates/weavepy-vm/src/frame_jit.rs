@@ -10543,6 +10543,10 @@ fn slot_note(code: &CodeObject, recv: &Object, pc: usize, cache: *const SlotCach
     }
 }
 
+/// How many receiver classes an [`AttrSite`] remembers a field for besides
+/// its code's shared field slot.
+const FIELD_MORE: usize = 3;
+
 /// A `LOAD_ATTR` site of compiled code: what [`h_attr_local`] and
 /// [`h_attr_stack`] need, so that the code passes one pointer.
 pub(crate) struct AttrSite {
@@ -10559,10 +10563,11 @@ pub(crate) struct AttrSite {
     property: bool,
     /// The site's field cache, if the code has any.
     field: *const FieldSlot,
-    /// A second receiver class's field, as `field` holds one: a split
-    /// instance's position for the class version (`0`, none), which the
-    /// site's polymorphic entries proved (see [`attr_hit`]).
-    field2: Cell<(u64, u32)>,
+    /// Other receiver classes' fields, as `field` holds one, newest first:
+    /// a split instance's position for the class version (`0`, none),
+    /// which the site's polymorphic entries proved, or a `__slots__`
+    /// member's place (see [`field_remember`]).
+    field2: [Cell<(u64, u32)>; FIELD_MORE],
     /// A property's direct call's cache, when nothing virtual lies below
     /// the receiver (the call can raise or switch); null otherwise.
     direct: *mut DirectSite,
@@ -10605,10 +10610,11 @@ pub(crate) struct AttrSite {
     /// as a value last (see [`builtin_attr_read`]): the receiver's kind
     /// and the method.
     builtin_attr: std::cell::RefCell<Option<(u8, Rc<crate::object::BuiltinFn>)>>,
-    /// The pure leaf getter of a property the site last read in place (see
-    /// [`site_property_leaf`]): the class version it read for, the getter
-    /// function and its code, and the property's getter cell.
-    prop_leaf: Cell<(u64, usize, usize, usize)>,
+    /// The pure leaf getters of a property the site last read in place,
+    /// latest first (see [`site_property_leaf`]): the class version each
+    /// read for, the getter function and its code, and the property's
+    /// getter cell.
+    prop_leaf: [Cell<(u64, usize, usize, usize)>; PROP_LEAVES],
     /// Where an instance with a published dict (one `copy`, `pickle` or
     /// `vars()` made) last had the site's name: its class's version and
     /// the dict position (see [`pub_hit`]).
@@ -10666,14 +10672,9 @@ unsafe fn attr_hit<'a>(site: &'a AttrSite, recv: &'a Object) -> Option<&'a Objec
         match recv {
             Object::Instance(inst) => {
                 let ver = inst.cls_raw().attr_version.get();
-                if !site.field.is_null() {
-                    let (want, idx) = (*site.field).get();
-                    if want == ver && want != 0 && idx & crate::SLOT_FIELD != 0 {
-                        let v = inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize);
-                        if v.is_some() {
-                            return v;
-                        }
-                    }
+                let v = slot_field_hit(site, inst);
+                if v.is_some() {
+                    return v;
                 }
                 let c = &site.cache;
                 if c.cver.get() == ver && ver != 0 {
@@ -10734,7 +10735,7 @@ unsafe fn field_hit_slow<'a>(
                             .split_field(ix as usize)
                             .is_some_and(|f| std::ptr::eq(f, v))
                     {
-                        site.field2.set((ver, ix));
+                        field_remember(site, ver, ix);
                     }
                     return Some(v);
                 }
@@ -11463,15 +11464,96 @@ unsafe fn field_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> 
         if want == ver && want != 0 && idx & crate::SLOT_FIELD == 0 {
             return inst.split_field(idx as usize);
         }
-        let (want, idx) = site.field2.get();
-        if want == ver && want != 0 {
-            return inst.split_field(idx as usize);
+        if ver != 0 {
+            for e in &site.field2 {
+                let (want, idx) = e.get();
+                if want == ver && idx & crate::SLOT_FIELD == 0 {
+                    return inst.split_field(idx as usize);
+                }
+            }
         }
         if inst.dict.published().is_some() {
             return pub_hit(site, inst);
         }
         None
     }
+}
+
+/// Remember, for `site`, that instances of the class at version `ver` keep
+/// the site's attribute at `idx` (a split position, or with
+/// [`crate::SLOT_FIELD`] a `__slots__` member's place in the class's
+/// layout). A site holds a few such entries, its code's shared field slot
+/// and [`FIELD_MORE`] of its own: the new entry goes first among its own,
+/// and the oldest of them, displaced, moves to the shared slot. A site
+/// that reads a handful of classes in turn so settles with one in each
+/// place, whatever the shared slot held (nothing, where the code only ever
+/// ran in line or frameless; a class version since retired); with a
+/// single entry of its own, simply replaced, a site alternating between
+/// two classes missed on every read.
+///
+/// # Safety
+///
+/// The site's field slot, if it has one, is live.
+#[inline]
+unsafe fn field_remember(site: &AttrSite, ver: u64, idx: u32) {
+    let mut carry = (ver, idx);
+    for e in &site.field2 {
+        carry = e.replace(carry);
+        // (An empty place, or the class's own older entry: nothing to
+        // carry further.)
+        if carry.0 == 0 || carry.0 == ver {
+            return;
+        }
+    }
+    if !site.field.is_null() {
+        // SAFETY: the caller's contract.
+        unsafe { (*site.field).set(carry) };
+    }
+}
+
+/// A set `__slots__` member that neither of `site`'s entries names for the
+/// instance's class (a site's second or later receiver class: the inline
+/// cache, the slot cache and the shared field slot each hold one class,
+/// and nothing re-specializes a site that compiled code or the frameless
+/// evaluator runs), resolved as the default lookup resolves it: the class
+/// finds the name's member descriptor first (see
+/// [`crate::slot_member_class`]), and the instance, laid out over its
+/// class's layout, holds a value there. The position is remembered (see
+/// [`field_remember`]). `None` for anything else, an unset member (whose
+/// `AttributeError` is the full path's) included. Without it, each such
+/// read went through the whole miss chain and a lookup by name, some 1,300
+/// instructions.
+///
+/// # Safety
+///
+/// As [`attr_hit`].
+#[inline(never)]
+unsafe fn slot_field_resolve<'a>(
+    site: &AttrSite,
+    inst: &'a crate::types::PyInstance,
+) -> Option<&'a Object> {
+    let cls = inst.cls_raw();
+    if cls.slot_layout.get().is_none_or(Option::is_none) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || cls.native_kind.get() != 0 || crate::object::exotic_str_keys_possible() {
+        return None;
+    }
+    // SAFETY: the site's code is live.
+    let code = unsafe { &*site.code };
+    let name = code
+        .names
+        .get(code.instructions[site.pc as usize].arg as usize)?;
+    if matches!(name.as_str(), "__weakref__" | "__dict__") || !crate::slot_member_class(cls, name) {
+        return None;
+    }
+    let (i, _) = inst.laid_out_position(name)?;
+    // SAFETY: the caller's contract.
+    let v = unsafe { inst.laid_out_slot(i as usize) }?;
+    // SAFETY: as above.
+    unsafe { field_remember(site, ver, i | crate::SLOT_FIELD) };
+    Some(v)
 }
 
 /// The value at the position [`AttrSite::pub_hint`] remembers in `inst`'s
@@ -11654,17 +11736,32 @@ unsafe fn slot_field_hit<'a>(
     site: &AttrSite,
     inst: &'a crate::types::PyInstance,
 ) -> Option<&'a Object> {
-    if site.field.is_null() {
+    let ver = inst.cls_raw().attr_version.get();
+    if ver == 0 {
         return None;
     }
-    // SAFETY: the site's field slot lives as long as the code does.
-    let (want, idx) = unsafe { (*site.field).get() };
-    if want == 0 || want != inst.cls_raw().attr_version.get() || idx & crate::SLOT_FIELD == 0 {
-        return None;
+    if !site.field.is_null() {
+        // SAFETY: the site's field slot lives as long as the code does.
+        let (want, idx) = unsafe { (*site.field).get() };
+        if want == ver && idx & crate::SLOT_FIELD != 0 {
+            // SAFETY: as in `h_attr_local_slot`: the position was noted for
+            // this class at this version (`slot_field_note`), over its own
+            // layout.
+            let v = unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) };
+            if v.is_some() {
+                return v;
+            }
+        }
     }
-    // SAFETY: as in `h_attr_local_slot`: the position was noted for this
-    // class at this version (`slot_field_note`), over its own layout.
-    unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) }
+    // (The site's other classes: see `field_remember`.)
+    for e in &site.field2 {
+        let (want, idx) = e.get();
+        if want == ver && idx & crate::SLOT_FIELD != 0 {
+            // SAFETY: as above (`slot_field_resolve` proved the position).
+            return unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) };
+        }
+    }
+    None
 }
 
 /// A named tuple's field (a data descriptor: no instance shadows it), as
@@ -11711,6 +11808,12 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A `__slots__` member either of the site's entries names
+                // for the class (its second receiver class's).
+                if let Some(v) = slot_field_hit(site, inst) {
+                    (*st).stack.add(slot).write(crate::clone_hot(v));
+                    return 0;
+                }
                 // A property whose pure leaf getter the site ran for this
                 // class version (a data descriptor: it wins over every
                 // read below), evaluated ahead of the memos that can't
@@ -11769,6 +11872,12 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                 // a read cost about a thousand instructions (a site reading
                 // `action.dest` over three action classes).
                 if let Some(v) = field_hit_slow(site, inst) {
+                    (*st).stack.add(slot).write(crate::clone_hot(v));
+                    return 0;
+                }
+                // A `__slots__` member of a class the site hasn't read it
+                // from, likewise.
+                if let Some(v) = slot_field_resolve(site, inst) {
                     (*st).stack.add(slot).write(crate::clone_hot(v));
                     return 0;
                 }
@@ -12749,7 +12858,9 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 // `attr_local_slow` reads it first (a receiver whose
                 // release could run code takes the lanes below).
                 if droppable(&*at) {
-                    if let Some(v) = field_hit_slow(site, inst) {
+                    if let Some(v) =
+                        field_hit_slow(site, inst).or_else(|| slot_field_resolve(site, inst))
+                    {
                         let v = crate::clone_hot(v);
                         crate::drop_hot(std::mem::replace(&mut *at, v));
                         return 0;
@@ -15800,8 +15911,18 @@ unsafe fn site_property_leaf(
         let Object::Instance(inst) = &*at else {
             return false;
         };
-        let (ver, f, code, cell) = site.prop_leaf.get();
-        if ver == 0 || inst.cls_raw().attr_version.get() != ver {
+        let ver = inst.cls_raw().attr_version.get();
+        let (held, f, code, cell) = site.prop_leaf[0].get();
+        let (f, code, cell) = if held == ver {
+            (f, code, cell)
+        } else {
+            let (held, f, code, cell) = site.prop_leaf[1].get();
+            if held != ver {
+                return false;
+            }
+            (f, code, cell)
+        };
+        if ver == 0 {
             return false;
         }
         if !matches!(&*(cell as *const Object), Object::Function(g) if Rc::as_ptr(g) as usize == f)
@@ -15833,14 +15954,19 @@ unsafe fn site_property_leaf(
 fn site_property_note(site: &AttrSite, ver: u64) {
     // SAFETY: the site's code and extension are live.
     let ext = unsafe { &*site.ext };
-    if let Some((f, held, cell)) = crate::property_site_getter(ext, site.pc as usize) {
-        if held == ver {
-            let code = Rc::as_ptr(&f.code()) as usize;
-            site.prop_leaf
-                .set((ver, Rc::as_ptr(&f) as usize, code, cell as usize));
+    if let Some((f, cell)) = crate::property_site_getter_at(ext, site.pc as usize, ver) {
+        let code = Rc::as_ptr(&f.code()) as usize;
+        let new = (ver, Rc::as_ptr(&f) as usize, code, cell as usize);
+        // (A site reading two classes in turn keeps both.)
+        let old = site.prop_leaf[0].replace(new);
+        if old.0 != ver {
+            site.prop_leaf[1].set(old);
         }
     }
 }
+
+/// Classes whose property getter a site keeps (see `AttrSite::prop_leaf`).
+const PROP_LEAVES: usize = 2;
 
 /// [`h_property`]'s flag (in `local`) for a call that wants the site's
 /// cached getter only.
@@ -28843,7 +28969,7 @@ impl<'a> Lower<'a> {
             last: self.last_pc.map_or(NO_LAST, |l| l as u32),
             property: !in_line && crate::property_site(self.ext, pc),
             field: field.map_or(std::ptr::null(), std::ptr::from_ref),
-            field2: Cell::new((0, 0)),
+            field2: [const { Cell::new((0, 0)) }; FIELD_MORE],
             direct,
             cache: SlotCache::default(),
             class_attr: Cell::new(false),
@@ -28858,7 +28984,7 @@ impl<'a> Lower<'a> {
             no_shadow_keys: Cell::new(0),
             no_shadow_limit: Cell::new(0),
             builtin_attr: std::cell::RefCell::new(None),
-            prop_leaf: Cell::new((0, 0, 0, 0)),
+            prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
             pub_hint: Cell::new((0, 0)),
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),

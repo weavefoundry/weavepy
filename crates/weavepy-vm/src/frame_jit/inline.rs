@@ -551,25 +551,33 @@ fn callees_at(
     depths: &[i64],
     pc: usize,
 ) -> Vec<(Rc<crate::object::PyFunction>, bool, usize)> {
-    let mut found = crate::call_site_callees(ext, pc);
+    // (A method the call site recorded too is one of the method site's
+    // classes, not one more.)
+    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
+    for (f, has_self) in crate::call_site_callees(ext, pc) {
+        let c = f.code();
+        if !seen
+            .iter()
+            .any(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
+        {
+            seen.push((f, has_self, 0));
+        }
+    }
     let start = call_start(code, ext, pc, depths[pc]);
     if let Some(attr) = call_method_pc(code, depths, pc, start) {
-        found.extend(
-            crate::method_site_callees(ext, attr)
-                .into_iter()
-                .map(|f| (f, true)),
-        );
-    }
-    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
-    for (f, has_self) in found {
-        let c = f.code();
-        match seen
-            .iter_mut()
-            .find(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
-        {
-            Some(entry) => entry.2 += 1,
-            None => seen.push((f, has_self, 1)),
+        for (f, classes) in crate::method_site_callees(ext, attr) {
+            let c = f.code();
+            match seen
+                .iter_mut()
+                .find(|(g, s, _)| *s && Rc::ptr_eq(&g.code(), &c))
+            {
+                Some(entry) => entry.2 += classes,
+                None => seen.push((f, true, classes)),
+            }
         }
+    }
+    for entry in &mut seen {
+        entry.2 = entry.2.max(1);
     }
     seen
 }
@@ -1530,7 +1538,10 @@ impl<'a> Lower<'a> {
         for plan in plans.iter().filter(|p| binds_in_place(p, &items, 0)) {
             let next = self.b.create_block();
             let mut caches = Vec::new();
-            for _ in 0..plan.classes.min(2) {
+            // (One to spare at a site that has seen a single class: a
+            // second class arriving later then costs one miss, not one
+            // per call.)
+            for _ in 0..plan.classes.clamp(2, METHOD_GUARD_CLASSES) {
                 let mut cache: Box<MethodCache> = Box::default();
                 caches.push(std::ptr::from_mut::<MethodCache>(&mut cache));
                 self.method_caches.push(cache);
@@ -1592,7 +1603,11 @@ impl<'a> Lower<'a> {
     /// The guards of a fused method call: the receiver an instance of a class
     /// one of the caches read, which holds no dictionary and no value that
     /// could shadow the method (a mismatch of either kind goes to `slow`).
-    /// The values to test: the site's being off, and a value false.
+    /// The values to test: the site's being off, and a value false. (A body
+    /// has a cache for each class its site recorded, up to
+    /// [`METHOD_GUARD_CLASSES`]: with fewer than the site's classes, the
+    /// last cache changes hands on every miss, and each miss is a method
+    /// load and an ordinary call.)
     fn method_guards(
         &mut self,
         recv: Item,
@@ -1628,17 +1643,30 @@ impl<'a> Lower<'a> {
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, other, 0);
         let ckeys = self.b.ins().load(types::I64, FLAGS, c, MC_KEYS);
         let before = self.b.ins().uload32(FLAGS, c, MC_BEFORE);
-        let (stale, ckeys, before) = if let Some(&second) = caches.get(1) {
-            let c2 = self.b.ins().iconst(ptr, second);
+        let (stale, ckeys, before) = if caches.len() > 1 {
+            // (The first cache that reads the version decides: the walk
+            // runs from the last to the first.)
+            let (&last, rest) = caches[1..].split_last().expect("more than one");
+            let c2 = self.b.ins().iconst(ptr, last);
             let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
-            let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
-            let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            let mut hit = self.b.ins().icmp(IntCC::Equal, ver, want2);
+            let mut keys_at = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+            let mut before_at = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            for &other in rest.iter().rev() {
+                let c2 = self.b.ins().iconst(ptr, other);
+                let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
+                let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+                let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+                let same = self.b.ins().icmp(IntCC::Equal, ver, want2);
+                keys_at = self.b.ins().select(same, keys2, keys_at);
+                before_at = self.b.ins().select(same, before2, before_at);
+                hit = self.b.ins().bor(hit, same);
+            }
             let first = self.b.ins().icmp(IntCC::Equal, ver, want);
-            let second = self.b.ins().icmp(IntCC::Equal, ver, want2);
-            let hit = self.b.ins().bor(first, second);
+            let hit = self.b.ins().bor(hit, first);
             let stale = self.b.ins().bxor_imm(hit, 1);
-            let ckeys = self.b.ins().select(first, ckeys, keys2);
-            let before = self.b.ins().select(first, before, before2);
+            let ckeys = self.b.ins().select(first, ckeys, keys_at);
+            let before = self.b.ins().select(first, before, before_at);
             (stale, ckeys, before)
         } else {
             (self.b.ins().icmp(IntCC::NotEqual, ver, want), ckeys, before)
@@ -2933,6 +2961,10 @@ pub(super) unsafe extern "C" fn h_inline_store_attr(
     }
 }
 
+/// The receiver classes a fused method call's body guards in line (see
+/// `Lower::method_guards`): as many as a method site records.
+const METHOD_GUARD_CLASSES: usize = 4;
+
 /// A fused method call's slow path loaded the method at `callee`, its
 /// receiver above it: if it's one of the bodies' functions, called on an
 /// instance, the guards take the receiver's class from now on.
@@ -3139,6 +3171,16 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
         if let Some(v) = attr_hit(s, &*at) {
             (*st).stack.add(slot).write(crate::clone_hot(v));
             return 0;
+        }
+        // A polymorphic site's other classes, ahead of the miss chain: an
+        // instance field the site's table places, or a `__slots__` member.
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) =
+                super::field_hit_slow(s, inst).or_else(|| super::slot_field_resolve(s, inst))
+            {
+                (*st).stack.add(slot).write(crate::clone_hot(v));
+                return 0;
+            }
         }
         let r = attr_miss(st, s, at, true);
         if r != CALL_DECLINED {

@@ -4898,6 +4898,64 @@ branch and pull request.
     but unused name, bodies with attribute reads, calls or augmented
     assignments, and errors the runtime's own functions build
     (`[].pop()`, `next(it)`, `int("x")`).
+  - Sites that see a few classes, and loops the loop tier ran worse
+    (2026-12-03). Two groups of fixes, found by timing one-line loops
+    over objects of one, two and three classes. First, which tier runs
+    a loop. The loop tier (tier 2) steps a list of objects at a cost per
+    element that only typed work or a call it enters natively repays,
+    and it already declined loops whose only call was to a short
+    function it evaluates without a frame. That rule left out the
+    smallest functions (`return o.a`, a constant, an argument), so `for
+    o in xs: t += rd(o)` stayed in tier 2 at more than twice the frame
+    JIT's cost; they're now counted like any other frameless callee.
+    Tier 2 also burns one receiver class into a method call. A receiver
+    of another class took a generic resolution and call of about 3,000
+    instructions, every time, and nothing counted it: a loop
+    alternating between two classes ran that way for good. Such misses
+    now count toward the same call-density verdict that retires a loop
+    making too many generic calls, and the frame JIT takes the code.
+    Second, per-site caches that held one entry. A compiled attribute
+    read kept one class's field position of its own beside the code's
+    shared one, replaced on every miss, so a site alternating between
+    two classes missed on every read; it now keeps three, the displaced
+    one moving down, and resolves a `__slots__` member once per class
+    instead of taking the whole miss chain and a lookup by name. A
+    property site remembered one getter to run in place, and only the
+    one its slot held first; it remembers two. A getter's own `self.a`,
+    read for the second class, went through the general resolution; it
+    now reads the position the site's polymorphic entries give, which
+    hold `__slots__` members too. And a method call lowered in line
+    guarded two receiver classes at most, the third taking a method
+    load and an ordinary call each time while the last guard changed
+    hands; it guards as many as the site recorded, up to four, and a
+    site's classes are counted once each (the count used to add up the
+    same class from three tables).
+    `tests/regrtest/test_poly_field_slot_sites.py` checks these reads
+    against CPython's answers for unset and deleted slots, a member
+    replaced on the class, a subclass that declares the slot again,
+    published dicts, `__getattr__` and `__getattribute__` hooks, a
+    reassigned `__class__`, and one to seven classes at a site. In
+    instructions per iteration, the previous build to this one with
+    CPython's figure in parentheses: `t += rd(o)` over a list of
+    objects 860 to 320 (560); `out.append(rd(o))` 920 to 540 (550);
+    `[rd(o) for o in xs]` 935 to 340 (500); a call of a function with
+    an object argument in a `range` loop 850 to 280 (635); a slot read
+    in a loop over two classes 2,020 to 385 (555), and a plain
+    attribute 470 to 235 (545); a slot read in a callee over two
+    classes 1,180 to 420 (760), and over three 1,200 to 445 (850); a
+    property over two classes 1,025 to 500 (910) in the loop and 1,320
+    to 795 (1,120) in a callee, slotted 1,670 to 540 (920) and 1,950 to
+    835 (1,130); a method call over two classes 1,770 to 330 (860) in
+    the loop and, over three in a callee, 1,240 to 460 (1,175). Loops
+    that tier 2 enters natively (scalar helpers, methods with loops of
+    their own) are unchanged, and so are the bench fixtures and the
+    suite (0.9996 and 1.0001 with the first change alone). Still
+    slower than it should be: the second class at a property site runs
+    its getter through the frameless evaluator where the first is
+    lowered in line, and a site with more classes than its guards pays
+    a method load and a call for each miss. One divergence found and
+    left alone: a subclass that declares a base's slot name again
+    shares the base's storage, where CPython keeps two.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

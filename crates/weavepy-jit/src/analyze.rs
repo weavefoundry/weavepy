@@ -1004,10 +1004,9 @@ pub const PY_CALLEE_GLOBAL: u32 = 1 << 31;
 
 /// With [`PY_CALLEE_GLOBAL`], asks instead whether a guarded call of the
 /// global (a `CallPy`) runs its callee through the embedder's frameless
-/// evaluator: a short function that tier 2 hasn't compiled and that isn't
-/// one of the evaluator's tiny shapes. Such a call costs several hundred
-/// instructions, as a dynamic one does (see [`crate::engine`]'s
-/// `call_bound`).
+/// evaluator: a short function that tier 2 hasn't compiled. Such a call
+/// costs several hundred instructions, as a dynamic one does (see
+/// [`crate::engine`]'s `call_bound`).
 pub const PY_CALLEE_FRAMELESS: u32 = 1 << 30;
 
 /// Whether the callee of a dynamic call is a Python function: a local's

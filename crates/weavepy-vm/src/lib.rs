@@ -27274,6 +27274,41 @@ impl Interpreter {
         self.pure_leaf_eval::<false, false>(code_rc, f, &args[..arity])
     }
 
+    /// [`Self::leaf_cached_instance_field`] for a class the site's cache
+    /// isn't for: the instance's own value at the position the site's
+    /// polymorphic entries give for the class's version (see [`AttrPoly`]),
+    /// where the name still sits. An entry is recorded only by a full
+    /// lookup that found the name in an instance's dict with no data
+    /// descriptor of the class ahead of it, which holds for as long as the
+    /// class reads that version; an instance value wins over anything else
+    /// the class has. (A getter read for two classes in turn otherwise
+    /// takes the general resolution for every read of the second.)
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::leaf_cached_instance_field`]'s.
+    #[inline(never)]
+    unsafe fn leaf_poly_field<'a>(
+        ext: &CodeConstObjects,
+        code: &CodeObject,
+        inst: &'a PyInstance,
+        cache_pc: u32,
+        name_idx: u32,
+    ) -> Option<&'a Object> {
+        let ver = inst.cls_raw().attr_version.get();
+        let ix = ext.attr_poly_slot(cache_pc as usize)?.index(ver)?;
+        if ix & SLOT_FIELD != 0 {
+            // A `__slots__` member's place in the class's layout (see
+            // `leaf_attr_resolve_site`), while the instance is laid out
+            // over it and holds a value there.
+            // SAFETY: the caller keeps this rooted read callback-free.
+            return unsafe { inst.laid_out_slot((ix & !SLOT_FIELD) as usize) };
+        }
+        // SAFETY: as above.
+        let (key, value) = unsafe { inst.attr_peek_index(ix as usize) }?;
+        slot_name_matches_in(&ext.name_objs, code, name_idx, key).then_some(value)
+    }
+
     /// Borrow a guarded instance-dictionary or slot cache hit. `names` is
     /// the code's interned name objects (see [`slot_name_matches_in`]).
     ///
@@ -27303,14 +27338,22 @@ impl Interpreter {
             return Some(v);
         }
         let names: &[Object] = &ext.name_objs;
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0 {
+            return None;
+        }
         let (key_idx, cached, is_slot) = match code.caches.get(cache_pc) {
             IC::LoadAttrInstance { key_idx, ver } => (key_idx, ver, false),
             IC::LoadAttrSlot { key_idx, ver } => (key_idx, ver, true),
-            _ => return None,
+            // (A site the interpreter never specialized has no entries.)
+            IC::Empty => return None,
+            // A site whose cache gave way to a second class (a cooldown).
+            // SAFETY: forwarded contract.
+            _ => return unsafe { Self::leaf_poly_field(ext, code, inst, cache_pc, name_idx) },
         };
-        let cls = inst.cls_raw();
-        if cls.native_kind.get() != 0 || cls.attr_version.get() != cached {
-            return None;
+        if cls.attr_version.get() != cached {
+            // SAFETY: forwarded contract.
+            return unsafe { Self::leaf_poly_field(ext, code, inst, cache_pc, name_idx) };
         }
         if !is_slot {
             // SAFETY: the caller keeps this rooted read callback-free.
@@ -39239,6 +39282,23 @@ impl Interpreter {
                 && !crate::object::exotic_str_keys_possible()
                 && slot_member_class(inst.cls_raw(), name)
             {
+                // A site past its first class remembers the member's place
+                // for this one (see `leaf_poly_field`: the class finds the
+                // member first for as long as it reads this version, and a
+                // layout's positions never change). No other reader of the
+                // entries takes a position with the flag for a dict's.
+                let cls = inst.cls_raw();
+                let ver = cls.attr_version.get();
+                if ver != 0
+                    && cls.native_kind.get() == 0
+                    && !matches!(code.caches.get(cache_pc), IC::Empty)
+                {
+                    if let (Some(p), Some((i, _))) =
+                        (code_attr_poly(code, cache_pc), inst.laid_out_position(name))
+                    {
+                        p.record(ver, i | SLOT_FIELD);
+                    }
+                }
                 return inst
                     .slot_get(name)
                     .filter(|v| !matches!(v, Object::Unbound));
@@ -95582,13 +95642,24 @@ pub(crate) fn call_site_callees(
 }
 
 /// The live Python functions the method load at `pc` has resolved for a
-/// receiver it passes as `self`, latest first.
+/// receiver it passes as `self`, latest first, each with the number of
+/// receiver classes the site recorded it for (the site's two tables each
+/// record a class once: the larger count).
 #[cfg(feature = "jit")]
 pub(crate) fn method_site_callees(
     ext: &CodeConstObjects,
     pc: usize,
-) -> Vec<Rc<crate::object::PyFunction>> {
-    let mut out = Vec::new();
+) -> Vec<(Rc<crate::object::PyFunction>, usize)> {
+    let mut out: Vec<(Rc<crate::object::PyFunction>, [usize; 2])> = Vec::new();
+    let mut add = |f: Rc<crate::object::PyFunction>, table: usize| {
+        if let Some(entry) = out.iter_mut().find(|(g, _)| Rc::ptr_eq(g, &f)) {
+            entry.1[table] += 1;
+        } else {
+            let mut counts = [0; 2];
+            counts[table] = 1;
+            out.push((f, counts));
+        }
+    };
     // SAFETY: GIL-serialized; the borrows end here.
     unsafe {
         if let Some(site) = ext.leaf_sites.get(pc) {
@@ -95599,24 +95670,30 @@ pub(crate) fn method_site_callees(
             );
             for data in entries {
                 if let Some(f) = data.func.upgrade() {
-                    out.push(f);
+                    add(f, 0);
                 }
             }
         }
         if let Some(slot) = ext.method_slot(pc) {
             if let (_, MethodSlotFn::Py(f)) = &*slot.0.get() {
-                out.extend(f.upgrade());
+                if let Some(f) = f.upgrade() {
+                    add(f, 1);
+                }
             }
             if let Some(poly) = (*slot.1.get()).as_ref() {
                 for (_, f, unbound) in &poly.entries {
                     if !*unbound {
-                        out.extend(f.upgrade());
+                        if let Some(f) = f.upgrade() {
+                            add(f, 1);
+                        }
                     }
                 }
             }
         }
     }
-    out
+    out.into_iter()
+        .map(|(f, counts)| (f, counts[0].max(counts[1])))
+        .collect()
 }
 
 /// Have the JIT's code-generation worker run `hook` whenever it runs out of
@@ -95830,6 +95907,35 @@ pub(crate) fn property_site_getter(
         let (f, _) = slot.getter(*ver)?;
         let cell = (*g.prop.as_ptr()).fget.as_ptr().cast_const();
         Some((f, *ver, cell))
+    }
+}
+
+/// The `property` getter the `LOAD_ATTR` at `pc` keeps for the class at
+/// `ver` (the one it last ran, or an earlier one for another class), and
+/// where the property holds its getter, if all of it is alive.
+#[cfg(feature = "jit")]
+pub(crate) fn property_site_getter_at(
+    ext: &CodeConstObjects,
+    pc: usize,
+    ver: u64,
+) -> Option<(Rc<crate::object::PyFunction>, *const Object)> {
+    let slot = ext.method_slot(pc)?;
+    if ver == 0 {
+        return None;
+    }
+    // SAFETY: GIL-serialized; the borrows end here. The class holds the
+    // property while its version stands.
+    unsafe {
+        let g = match &*slot.0.get() {
+            (v, MethodSlotFn::Getter(g)) if *v == ver => g,
+            _ => {
+                let poly = (*slot.1.get()).as_deref()?;
+                &poly.getters.iter().find(|(v, _)| *v == ver)?.1
+            }
+        };
+        let (f, _) = g.peek()?;
+        let cell = (*g.prop.as_ptr()).fget.as_ptr().cast_const();
+        Some((MethodSlot::held(f), cell))
     }
 }
 
