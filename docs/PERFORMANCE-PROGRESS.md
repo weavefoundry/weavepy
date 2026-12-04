@@ -4985,6 +4985,41 @@ branch and pull request.
     977 (731); `sorted(xs, key=f)` 907 to 824 (757); `max(xs,
     key=f)` 775 to 698 (742); a `for` over `map(f, xs)` 1,007 to 904
     (733); a `csv.DictReader` row 12,164 to 11,529 (12,215).
+  - A decorator's wrapper that only forwards its arguments to its one
+    free variable (`def wrapper(*args, **kwargs): return fn(*args,
+    **kwargs)`, or `fn(*a)`), decided once per code object, runs as its
+    target when that target is a pure leaf: a compiled call site caches
+    it as it caches a frameless leaf, and `map()`, `filter()`,
+    `sorted()` and the other native callers call the target in place.
+    Nothing can observe the wrapper's missing frame: the target's
+    evaluation declines anything that would raise (the full call then
+    raises it through the wrapper, which the traceback names), and no
+    trace or profile hook may be set. A keyword call of a
+    placeholder-free `functools.partial` over a pure leaf (`p(x,
+    c=1)`) binds the stored keywords and the call's by name, the call's
+    overriding, and evaluates in place, with no `String` per keyword and
+    no frame. A native callback that can't run as a pure call (a
+    function whose body calls something) skips the pure lanes' probes.
+    `tests/regrtest/test_forwarding_wrapper_callbacks.py` checks errors
+    raised through the wrapper, a rebound or empty cell, a wrapper that
+    calls itself, builtin, method and class targets, a replaced
+    `__code__`, methods, keyword calls, and trace and profile hooks;
+    `tests/regrtest/test_partial_leaf_keyword_calls.py` checks
+    overrides, keywords naming positional parameters, missing,
+    unexpected and duplicate arguments, declined operands, replaced
+    code and keyword defaults, subclasses, placeholders and a trace
+    hook. On macOS, in instructions per call, the previous build to this
+    one with CPython's figure in parentheses: `partial(fk, b=5)(i,
+    c=1)` 7,563 to 1,516 (3,287), and with the call overriding `b`
+    7,480 to 1,505 (3,255); a `functools.wraps` wrapper called from a
+    loop 2,331 to 822 (1,813); `list(map(wrapper, xs))` 3,805 to 1,150
+    (1,794) per item, and over two sources 4,983 to 1,235 (1,919);
+    `map()` over a callback with a loop 3,550 to 3,357 (1,635), and
+    over one that appends to a list 2,833 to 2,651 (763). Still slower: a wrapper over a function that isn't a leaf runs both
+    frames, and a callback with a call in its body pays tier 2's direct
+    entry, about 1,000 instructions a call. One known divergence left
+    alone: `super().__call__()` in a `partial` subclass passes the wrong
+    first argument.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

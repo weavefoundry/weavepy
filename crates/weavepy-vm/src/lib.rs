@@ -16375,6 +16375,11 @@ impl Interpreter {
                             }
                             // A native method's leaf half that also takes
                             // keywords (`od.popitem(last=False)`).
+                            // (A `functools.partial`'s own `__call__` over
+                            // a pure leaf first: see `partial_leaf_kw`.)
+                            Object::Builtin(_) if matches!(&ops[1], Object::Instance(_)) => self
+                                .partial_leaf_kw(ops, argc)
+                                .or_else(|| Self::core_native_kw_call(ops, argc)),
                             Object::BoundMethod(_) | Object::Builtin(_) => {
                                 Self::core_native_kw_call(ops, argc)
                             }
@@ -26924,6 +26929,16 @@ impl Interpreter {
         // bookkeeping sends the call that makes the callee due to the
         // framed path, see `Self::leaf_call_entry`.)
         if !(pure || effect) {
+            // A forwarding wrapper the site cached (see
+            // `frame_jit::site_forward_fits`): its target's evaluation.
+            if missing == 0 && code_rc.has_varargs && Self::core_all_droppable(ops) {
+                let first = if matches!(ops.get(1)?, Object::Unbound) {
+                    2
+                } else {
+                    1
+                };
+                return self.forward_pure_call(f, &ops[first..], true);
+            }
             return None;
         }
         if missing > 0
@@ -74596,6 +74611,58 @@ impl Interpreter {
         })
     }
 
+    /// A keyword call (`p(x, c=1)`) of a placeholder-free
+    /// `functools.partial` whose function is a warm pure leaf, as
+    /// [`Self::call_partial_leaf`] makes a positional one: `ops` is the
+    /// partial's native `__call__`, the instance in the self slot (see
+    /// `core_instance_callee`), `argc` positionals, the keyword values and
+    /// the names tuple. The call's keywords override stored ones of the
+    /// same name, as `{**self.keywords, **keywords}` merges them, and all
+    /// are bound by name with no `String` made. `None`, nothing done, for
+    /// anything else and for anything the leaf binder or the evaluation
+    /// declines (errors included: the full call raises them).
+    pub(crate) fn partial_leaf_kw(&self, ops: &[Object], argc: usize) -> Option<Object> {
+        let (Object::Builtin(b), Object::Instance(inst), Some(Object::Tuple(names))) =
+            (ops.first()?, ops.get(1)?, ops.last())
+        else {
+            return None;
+        };
+        if !crate::stdlib::functools_mod::is_partial_call(b) {
+            return None;
+        }
+        let depth = crate::recursion::current_depth();
+        if ops.len() != argc + names.len() + 3
+            || crate::trace::any_observers_active()
+            || !self.inline_calls_ok()
+            || depth >= crate::recursion::recursion_limit()
+            || !Self::core_all_droppable(ops)
+        {
+            return None;
+        }
+        let pos = &ops[2..2 + argc];
+        let vals = &ops[2 + argc..ops.len() - 1];
+        let same = |a: &Object, b: &Object| matches!((a, b), (Object::Str(x), Object::Str(y)) if **x == **y);
+        crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+            let Object::Function(f) = func else {
+                return None;
+            };
+            // SAFETY: GIL-serialized raw read of the function's code cell;
+            // the partial holds the function.
+            let code = unsafe { &*f.code.as_ptr() };
+            if !code_is_pure_leaf(code) || !pure_leaf_warm(code) {
+                return None;
+            }
+            let kws = kw
+                .iter()
+                .map(|(k, v)| (&k.0, v))
+                .filter(|(k, _)| !names.iter().any(|n| same(k, n)))
+                .chain(names.iter().zip(vals));
+            let mut ptrs = [std::ptr::null::<Object>(); 8];
+            let arity = Self::leaf_bind_keywords(f, code, stored, pos, kws, &mut ptrs)?;
+            self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
+        })
+    }
+
     /// The full argument binder for [`Self::call_python_owned`]: CPython's
     /// `initialize_locals` order (positional move, keyword loop with its
     /// unexpected-keyword / multiple-values errors, too-many-positional,
@@ -94697,6 +94764,9 @@ struct CodeConstObjects {
     /// What a one-parameter body reads from its argument and returns, if
     /// that is all it does (see [`lambda_part`]).
     part_shape: std::sync::OnceLock<Option<PartShape>>,
+    /// Whether the whole body passes its arguments on to its one free
+    /// variable (see [`code_forwards`]).
+    forwards: std::sync::OnceLock<bool>,
     /// Whether every return is `return None` (see
     /// [`code_returns_only_none`]): `0` not yet decided, `1` no, `2` yes.
     returns_none: std::sync::atomic::AtomicU8,
@@ -99396,6 +99466,72 @@ pub(crate) fn lambda_part(f: &crate::object::PyFunction) -> Option<PartShape> {
         .clone()
 }
 
+/// Whether `code`'s whole body passes its arguments on to its one free
+/// variable, a decorator's wrapper: `def w(*a): return fn(*a)` or `def
+/// w(*args, **kwargs): return fn(*args, **kwargs)`. Decided once per code
+/// object.
+pub(crate) fn code_forwards(code: &CodeObject) -> bool {
+    code_vm_ext(code).is_some_and(|ext| *ext.forwards.get_or_init(|| forward_shape(code)))
+}
+
+/// Whether `code`'s whole body reads one part of its one argument (see
+/// [`lambda_part`]), decided once.
+pub(crate) fn code_reads_part(code: &CodeObject) -> bool {
+    code_vm_ext(code).is_some_and(|ext| {
+        ext.part_shape
+            .get_or_init(|| part_shape_of(code, ext))
+            .is_some()
+    })
+}
+
+/// [`code_forwards`]'s decision for `code`.
+fn forward_shape(code: &CodeObject) -> bool {
+    if code.arg_count != 0
+        || code.kwonly_count != 0
+        || !code.has_varargs
+        || code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || code.freevars.len() != 1
+        || !code.cellvars.is_empty()
+        || code.varnames.len() != 1 + usize::from(code.has_varkeywords)
+    {
+        return false;
+    }
+    let ins = &code.instructions;
+    let start = ins
+        .iter()
+        .take_while(|i| matches!(i.op, OpCode::CopyFreeVars | OpCode::Resume | OpCode::Nop))
+        .count();
+    let local = |i: &weavepy_compiler::Instruction, n: u32| {
+        matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && i.arg == n
+    };
+    // (The frame's one cell is the free variable: any `LOAD_DEREF` reads it.)
+    match ins.get(start..) {
+        Some([d, null, a, m, k, merge, call, ret]) if code.has_varkeywords => {
+            d.op == OpCode::LoadDeref
+                && null.op == OpCode::PushNull
+                && local(a, 0)
+                && m.op == OpCode::BuildMap
+                && m.arg == 0
+                && local(k, 1)
+                && merge.op == OpCode::DictUpdate
+                && merge.arg == 1
+                && call.op == OpCode::CallEx
+                && ret.op == OpCode::ReturnValue
+        }
+        Some([d, null, a, null2, call, ret]) if !code.has_varkeywords => {
+            d.op == OpCode::LoadDeref
+                && null.op == OpCode::PushNull
+                && local(a, 0)
+                && null2.op == OpCode::PushNull
+                && call.op == OpCode::CallEx
+                && ret.op == OpCode::ReturnValue
+        }
+        _ => false,
+    }
+}
+
 /// [`lambda_part`]'s decision for `code`.
 fn part_shape_of(code: &CodeObject, ext: &CodeConstObjects) -> Option<PartShape> {
     if code.arg_count != 1
@@ -99533,6 +99669,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 leaf_sites: SiteSlots::new(),
                 leaf_plan: std::sync::OnceLock::new(),
                 part_shape: std::sync::OnceLock::new(),
+                forwards: std::sync::OnceLock::new(),
                 returns_none: std::sync::atomic::AtomicU8::new(0),
                 store_init: std::sync::OnceLock::new(),
                 calls: std::sync::atomic::AtomicU8::new(0),

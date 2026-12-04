@@ -16414,6 +16414,11 @@ unsafe extern "C" fn h_call_site(
 /// its positional ones given (the keyword-only ones take their defaults).
 /// How many positional ones take defaults.
 fn site_leaf_fits(f: &crate::object::PyFunction, code: &CodeObject, nargs: usize) -> Option<usize> {
+    // (A leaf takes no `*args`: a decorator's wrapper that only forwards
+    // to a pure leaf evaluates as its target, see `site_forward_fits`.)
+    if code.has_varargs {
+        return site_forward_fits(f, code).then_some(0);
+    }
     let missing = (code.arg_count as usize).checked_sub(nargs)?;
     (crate::fn_is_leaf(f)
         && !code.has_varargs
@@ -16421,6 +16426,28 @@ fn site_leaf_fits(f: &crate::object::PyFunction, code: &CodeObject, nargs: usize
         && crate::leaf_arity(code) <= 8
         && Interpreter::leaf_code_ok(code))
     .then_some(missing)
+}
+
+/// Whether a site may evaluate a call of `f` (running `code`) as its
+/// target's (`Interpreter::forward_pure_call`): a wrapper that only
+/// forwards its arguments (see [`crate::code_forwards`]) to a function
+/// whose code is a pure leaf now. (A wrapper over anything else keeps its
+/// own body: declines would cost its site an activation each.)
+fn site_forward_fits(f: &crate::object::PyFunction, code: &CodeObject) -> bool {
+    if !crate::code_forwards(code) {
+        return false;
+    }
+    let Some(Object::Cell(cell)) = f.closure.first() else {
+        return false;
+    };
+    // SAFETY: a read that runs no code.
+    match unsafe { cell.peek() } {
+        Some(Object::Function(g)) => crate::code_is_pure_leaf_pub(
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            unsafe { &*g.code.as_ptr() },
+        ),
+        _ => false,
+    }
 }
 
 /// A `CALL`'s (its operands from `start` up a `len`-deep stack) callee,
@@ -16666,7 +16693,10 @@ unsafe fn direct_call<const CALL: bool>(
             // several leaves, as an operator table's lambdas, takes them all,
             // caching the first two.)
             let cached = CALL && (site.leaf_key == key || site.alt_leaf_key == key);
-            let body_first = CALL && {
+            // (A forwarding wrapper over a pure leaf evaluates as its
+            // target rather than running its own body.)
+            let forwards = CALL && code_rc.has_varargs && (cached || site_forward_fits(f, code_rc));
+            let body_first = CALL && !forwards && {
                 let has = direct_body(f, code_rc, nargs).is_some();
                 if !has && crate::fn_is_leaf(f) {
                     if let Some(ext) = crate::code_vm_ext(code_rc) {
@@ -19744,6 +19774,12 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             {
                 Interpreter::core_native_method_kw(ops, argc)
             }
+            // (A `functools.partial`'s own `__call__` over a pure leaf
+            // first: see `Interpreter::partial_leaf_kw`.)
+            Object::Builtin(_) if matches!(&ops[1], Object::Instance(_)) => interp
+                .partial_leaf_kw(ops, argc)
+                .or_else(|| Interpreter::core_native_kw_call(ops, argc))
+                .or_else(|| Interpreter::core_dict_update_kw(ops, argc)),
             Object::BoundMethod(_) | Object::Builtin(_) => {
                 Interpreter::core_native_kw_call(ops, argc)
                     .or_else(|| Interpreter::core_dict_update_kw(ops, argc))

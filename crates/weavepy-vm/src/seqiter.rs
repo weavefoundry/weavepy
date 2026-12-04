@@ -177,9 +177,13 @@ impl Interpreter {
         v: Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
-        if let Some(r) = self.pure_callback(func, std::slice::from_ref(&v), true) {
-            self.release(v);
-            return Ok(r);
+        // (A Python function that can't run as a pure callback, one whose
+        // body calls something say, goes straight to its call.)
+        if pure_callback_maybe(func) {
+            if let Some(r) = self.pure_callback(func, std::slice::from_ref(&v), true) {
+                self.release(v);
+                return Ok(r);
+            }
         }
         // (The arguments' vector comes from the scratch pool, which the
         // bound call returns it to.)
@@ -5697,10 +5701,47 @@ pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
     };
     // SAFETY: a function's code is only replaced under the GIL, and the
     // reference ends here.
-    crate::code_is_pure_leaf(unsafe { &*f.code.as_ptr() })
+    let code = unsafe { &*f.code.as_ptr() };
+    crate::code_is_pure_leaf(code) || crate::code_forwards(code) || crate::code_reads_part(code)
 }
 
 impl Interpreter {
+    /// [`Self::pure_callback`] of a forwarding wrapper `f` (see
+    /// [`crate::code_forwards`]: a decorator's `def w(*args, **kwargs):
+    /// return fn(*args, **kwargs)`) called positionally: its target's
+    /// pure call over the same arguments, with no frame for the wrapper.
+    /// Nothing observes the elided frame: the target's evaluation runs no
+    /// code and declines anything that would raise (the full call then
+    /// raises it, through the wrapper), and no hook may be set. The
+    /// target is a pure leaf or another pure callback, never a further
+    /// wrapper.
+    pub(crate) fn forward_pure_call(
+        &self,
+        f: &crate::object::PyFunction,
+        args: &[Object],
+        effects: bool,
+    ) -> Option<Object> {
+        // SAFETY: a function's code is only replaced under the GIL, and
+        // nothing here runs code that could replace it.
+        let code = unsafe { &*f.code.as_ptr() };
+        if !crate::code_forwards(code)
+            || crate::trace::any_observers_active()
+            || crate::recursion::current_depth() + 1 >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let Some(Object::Cell(cell)) = f.closure.first() else {
+            return None;
+        };
+        // SAFETY: a read; the calls below run no code that could rebind
+        // the cell.
+        match unsafe { cell.peek() }? {
+            Object::Function(g) => self.call_pure_leaf_with(g, None, args),
+            Object::Unbound => None,
+            target => self.pure_callback(target, args, effects),
+        }
+    }
+
     /// [`Self::release`] for an adapter's item: a scalar's is nothing,
     /// with no call.
     #[inline(always)]
@@ -5774,10 +5815,14 @@ impl Interpreter {
                         Some(shape) => {
                             crate::part_value(&shape, x).or_else(|| self.call_pure_leaf(f, args))
                         }
-                        None => self.call_pure_leaf(f, args),
+                        None => self
+                            .call_pure_leaf(f, args)
+                            .or_else(|| self.forward_pure_call(f, args, effects)),
                     }
                 }
-                _ => self.call_pure_leaf(f, args),
+                _ => self
+                    .call_pure_leaf(f, args)
+                    .or_else(|| self.forward_pure_call(f, args, effects)),
             },
             // (As the core loop's leaf builtin lane admits them: a function,
             // or a method bound to its exact builtin receiver.)
