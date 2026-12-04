@@ -1375,8 +1375,8 @@ fn lru_flush_deferred() -> Result<(), RuntimeError> {
 /// `args`, settled natively without running Python code: the hit, or the
 /// exact miss the caller may run the wrapped function for in place (see
 /// [`LruProbe`]), or `None`, nothing touched, for the full call. The core
-/// loop and the frame JIT try it at a `CALL` of an instance: a sole exact
-/// `int` or `str` argument of an untyped wrapper, while nothing else holds
+/// loop and the frame JIT try it at a `CALL` of an instance: native
+/// positional arguments (of a typed wrapper too), while nothing else holds
 /// its state.
 #[inline]
 pub(crate) fn lru_probe(inst: &crate::types::PyInstance, args: &[Object]) -> Option<LruProbe> {
@@ -1387,18 +1387,30 @@ pub(crate) fn lru_probe(inst: &crate::types::PyInstance, args: &[Object]) -> Opt
         return None;
     }
     match args {
-        // A sole exact `int` or `str` is its own key.
-        [key @ (Object::Int(_) | Object::Str(_))] => {
-            lru_probe_with::<_, true>(inst, &crate::object::LeafProbe::new(key)?, || key.clone())
-        }
+        // A sole exact `int` or `str` is its own key (an untyped wrapper's).
+        [key @ (Object::Int(_) | Object::Str(_))] => lru_probe_with::<_, true>(
+            inst,
+            |typed| CallProbe::sole(key, typed),
+            |typed| sole_key(key, typed),
+        ),
         // Other native positional arguments key on their tuple, probed
         // without building it unless the call misses.
-        [_, ..] if args.len() <= LRU_ARGS_MAX => {
-            lru_probe_with::<_, true>(inst, &ArgsProbe::new(args, &[], &[])?, || {
-                Object::tuple_from_slice(args)
-            })
-        }
+        [_, ..] if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, true>(
+            inst,
+            |typed| CallProbe::args(args, typed),
+            |typed| lru_make_key(args, &[], typed),
+        ),
         _ => None,
+    }
+}
+
+/// The key of a sole exact `int` or `str` argument: itself, or with its
+/// class for a typed wrapper.
+fn sole_key(key: &Object, typed: bool) -> Object {
+    if typed {
+        lru_make_key(std::slice::from_ref(key), &[], true)
+    } else {
+        key.clone()
     }
 }
 
@@ -1423,16 +1435,16 @@ fn lru_hit(inst: &crate::types::PyInstance, args: &[Object]) -> Option<Object> {
         return None;
     }
     let probe = match args {
-        [key @ (Object::Int(_) | Object::Str(_))] => {
-            lru_probe_with::<_, false>(inst, &crate::object::LeafProbe::new(key)?, || {
-                unreachable!("no miss is run")
-            })
-        }
-        [_, ..] if args.len() <= LRU_ARGS_MAX => {
-            lru_probe_with::<_, false>(inst, &ArgsProbe::new(args, &[], &[])?, || {
-                unreachable!("no miss is run")
-            })
-        }
+        [key @ (Object::Int(_) | Object::Str(_))] => lru_probe_with::<_, false>(
+            inst,
+            |typed| CallProbe::sole(key, typed),
+            |_| unreachable!("no miss is run"),
+        ),
+        [_, ..] if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, false>(
+            inst,
+            |typed| CallProbe::args(args, typed),
+            |_| unreachable!("no miss is run"),
+        ),
         _ => None,
     };
     match probe? {
@@ -1481,8 +1493,15 @@ pub(crate) fn lru_hit_kw(
     {
         return None;
     }
-    let probe = ArgsProbe::new(args, names, values)?;
-    match lru_probe_with::<_, false>(inst, &probe, || unreachable!("no miss is run"))? {
+    match lru_probe_with::<_, false>(
+        inst,
+        |typed| {
+            (!typed)
+                .then(|| ArgsProbe::new(args, names, values))
+                .flatten()
+        },
+        |_| unreachable!("no miss is run"),
+    )? {
         LruProbe::Hit(value) => Some(value),
         LruProbe::Miss(..) => None,
     }
@@ -1625,13 +1644,174 @@ impl ExactProbe for ArgsProbe<'_> {
     }
 }
 
-/// [`lru_probe`] of the key `probe` stands for (`key` makes it), with a
-/// miss to run in place when `MISS` (else `None`, nothing touched).
+/// The most positional arguments a typed wrapper's call is probed with
+/// natively.
+const LRU_TYPED_MAX: usize = 4;
+
+/// A builtin class the typed key admits natively: it hashes and compares by
+/// identity (see [`identity_item`]).
+#[inline]
+fn identity_class(cls: &Rc<crate::types::TypeObject>) -> bool {
+    let builtins = crate::builtin_types::builtin_types();
+    Rc::ptr_eq(cls, &builtins.str_)
+        || Rc::ptr_eq(cls, &builtins.int_)
+        || Rc::ptr_eq(cls, &builtins.bytes_)
+        || Rc::ptr_eq(cls, &builtins.tuple_)
+        || (!cls.flags.is_builtin && crate::object::type_hash_is_identity(cls))
+}
+
+/// A typed wrapper's key for positional `args` (the arguments, then each
+/// one's class), probed in place as [`ArgsProbe`] probes an untyped one.
+struct TypedArgsProbe<'a> {
+    args: &'a [Object],
+    classes: [Option<Rc<crate::types::TypeObject>>; LRU_TYPED_MAX],
+    hash: i64,
+    foreign: std::cell::Cell<bool>,
+}
+
+impl<'a> TypedArgsProbe<'a> {
+    #[inline]
+    fn new(args: &'a [Object]) -> Option<Self> {
+        if args.len() > LRU_TYPED_MAX {
+            return None;
+        }
+        let mut classes: [Option<Rc<crate::types::TypeObject>>; LRU_TYPED_MAX] = Default::default();
+        let mut hash = crate::object::TupleHasher::new();
+        for a in args {
+            hash.push(item_hash(a, 1)?);
+        }
+        for (slot, a) in classes.iter_mut().zip(args) {
+            let cls = crate::builtins::class_of(a);
+            if !identity_class(&cls) {
+                return None;
+            }
+            // (As `identity_hash` hashes a class.)
+            hash.push(crate::object::pointer_hash(Rc::as_ptr(&cls).cast()));
+            *slot = Some(cls);
+        }
+        Some(Self {
+            args,
+            classes,
+            hash: hash.finish(2 * args.len()),
+            foreign: std::cell::Cell::new(false),
+        })
+    }
+}
+
+impl crate::dictmap::Probe for TypedArgsProbe<'_> {
+    #[inline(always)]
+    fn probe_hash(&self) -> i64 {
+        self.hash
+    }
+
+    fn probe_eq(&self, stored: &DictKey) -> bool {
+        let n = self.args.len();
+        match &stored.0 {
+            // Item by item, as the tuple's own comparison goes.
+            Object::Tuple(items) if items.len() == 2 * n => {
+                for (arg, item) in self.args.iter().zip(items.iter()) {
+                    match item_eq(arg, item, 1) {
+                        Some(true) => {}
+                        Some(false) => return false,
+                        None => {
+                            self.foreign.set(true);
+                            return false;
+                        }
+                    }
+                }
+                for (cls, item) in self.classes.iter().zip(items[n..].iter()) {
+                    match (cls, item) {
+                        (Some(c), Object::Type(t)) if Rc::ptr_eq(c, t) => {}
+                        (_, Object::Type(t)) if identity_class(t) => return false,
+                        _ => {
+                            self.foreign.set(true);
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Object::Int(_)
+            | Object::Long(_)
+            | Object::Str(_)
+            | Object::WStr(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_) => false,
+            _ => {
+                self.foreign.set(true);
+                false
+            }
+        }
+    }
+}
+
+/// The probe of a positional call's key: an untyped wrapper's sole scalar
+/// or argument tuple, or a typed wrapper's tuple with the classes.
+enum CallProbe<'a> {
+    Leaf(crate::object::LeafProbe<'a>),
+    Args(ArgsProbe<'a>),
+    Typed(TypedArgsProbe<'a>),
+}
+
+impl<'a> CallProbe<'a> {
+    #[inline(always)]
+    fn sole(key: &'a Object, typed: bool) -> Option<Self> {
+        if typed {
+            TypedArgsProbe::new(std::slice::from_ref(key)).map(CallProbe::Typed)
+        } else {
+            crate::object::LeafProbe::new(key).map(CallProbe::Leaf)
+        }
+    }
+
+    #[inline(always)]
+    fn args(args: &'a [Object], typed: bool) -> Option<Self> {
+        if typed {
+            TypedArgsProbe::new(args).map(CallProbe::Typed)
+        } else {
+            ArgsProbe::new(args, &[], &[]).map(CallProbe::Args)
+        }
+    }
+}
+
+impl crate::dictmap::Probe for CallProbe<'_> {
+    #[inline(always)]
+    fn probe_hash(&self) -> i64 {
+        match self {
+            CallProbe::Leaf(p) => p.probe_hash(),
+            CallProbe::Args(p) => p.probe_hash(),
+            CallProbe::Typed(p) => p.probe_hash(),
+        }
+    }
+
+    #[inline(always)]
+    fn probe_eq(&self, stored: &DictKey) -> bool {
+        match self {
+            CallProbe::Leaf(p) => p.probe_eq(stored),
+            CallProbe::Args(p) => p.probe_eq(stored),
+            CallProbe::Typed(p) => p.probe_eq(stored),
+        }
+    }
+}
+
+impl ExactProbe for CallProbe<'_> {
+    #[inline(always)]
+    fn exact(&self) -> bool {
+        match self {
+            CallProbe::Leaf(p) => p.miss_is_exact(),
+            CallProbe::Args(p) => !p.foreign.get(),
+            CallProbe::Typed(p) => !p.foreign.get(),
+        }
+    }
+}
+
+/// [`lru_probe`] of the key the probe `make` makes stands for (`key` makes
+/// it; both are told whether the wrapper is typed), with a miss to run in
+/// place when `MISS` (else `None`, nothing touched).
 #[inline(always)]
 fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     inst: &crate::types::PyInstance,
-    probe: &P,
-    key: impl FnOnce() -> Object,
+    make: impl FnOnce(bool) -> Option<P>,
+    key: impl FnOnce(bool) -> Object,
 ) -> Option<LruProbe> {
     let keys = lru_keys();
     // SAFETY: reads that run no code. The slots of a wrapper are set once
@@ -1647,9 +1827,11 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     // thread's included: it declines once cells are shared).
     let (data, bytes) = unsafe { (cache.peek()?, state.peek_mut()?) };
     let (limit, flags) = lru_state::mode(bytes)?;
-    if limit == 0 || flags & (lru_state::TYPED | lru_state::FALLBACK) != 0 {
+    if limit == 0 || flags & lru_state::FALLBACK != 0 {
         return None;
     }
+    let typed = flags & lru_state::TYPED != 0;
+    let probe = &make(typed)?;
     let found = data.get_index_of(probe);
     if !probe.exact() {
         return None;
@@ -1671,7 +1853,7 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
             func.clone(),
             LruPending {
                 wrapper: Object::Unbound,
-                key: key(),
+                key: key(typed),
                 hash: probe.probe_hash(),
                 _depth: depth,
             },

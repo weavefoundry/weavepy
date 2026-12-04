@@ -292,7 +292,11 @@ fn arg_unistr_codepoints(args: &[Object], fname: &str) -> Result<Vec<u32>, Runti
     // anywhere str is (RFC 0076 WS1).
     fn cps(o: &Object) -> Option<Vec<u32>> {
         match o {
-            Object::Str(s) => Some(s.chars().map(|c| c as u32).collect()),
+            Object::Str(s) => {
+                let mut v = Vec::with_capacity(s.len());
+                v.extend(s.chars().map(|c| c as u32));
+                Some(v)
+            }
             Object::WStr(cps) => Some(cps.to_vec()),
             Object::Instance(inst) => inst.native.get().and_then(cps),
             _ => None,
@@ -301,6 +305,17 @@ fn arg_unistr_codepoints(args: &[Object], fname: &str) -> Result<Vec<u32>, Runti
     args.get(1)
         .and_then(cps)
         .ok_or_else(|| type_error(format!("{fname}() unistr must be str")))
+}
+
+/// The quick check over a `str` (or a `str` subclass's text) argument.
+fn quick_normalized_arg(form: &str, o: Option<&Object>) -> bool {
+    match o {
+        Some(Object::Str(s)) => ucd::quick_normalized(form, s),
+        Some(Object::Instance(inst)) => {
+            matches!(inst.native.get(), Some(Object::Str(s)) if ucd::quick_normalized(form, s))
+        }
+        _ => false,
+    }
 }
 
 fn arg_form<'a>(args: &'a [Object], fname: &str) -> Result<&'a str, RuntimeError> {
@@ -322,6 +337,18 @@ fn impl_normalize(args: &[Object], old: bool) -> Result<Object, RuntimeError> {
     if !matches!(form, "NFC" | "NFD" | "NFKC" | "NFKD") {
         return Err(value_error("invalid normalization form"));
     }
+    // CPython returns the input itself (a subclass's as a plain `str`) when
+    // the quick check says it's already in the current version's form.
+    if !old && quick_normalized_arg(form, args.get(1)) {
+        return Ok(match &args[1] {
+            Object::Instance(inst) => inst
+                .native
+                .get()
+                .cloned()
+                .unwrap_or_else(|| args[1].clone()),
+            o => o.clone(),
+        });
+    }
     let cps = arg_unistr_codepoints(args, "normalize")?;
     let out = ucd::normalize(form, &cps, old);
     Ok(Object::str_from_codepoints(out))
@@ -331,6 +358,9 @@ fn impl_is_normalized(args: &[Object], old: bool) -> Result<Object, RuntimeError
     let form = arg_form(args, "is_normalized")?;
     if !matches!(form, "NFC" | "NFD" | "NFKC" | "NFKD") {
         return Err(value_error("invalid normalization form"));
+    }
+    if !old && quick_normalized_arg(form, args.get(1)) {
+        return Ok(Object::Bool(true));
     }
     let cps = arg_unistr_codepoints(args, "is_normalized")?;
     Ok(Object::Bool(ucd::normalize(form, &cps, old) == cps))

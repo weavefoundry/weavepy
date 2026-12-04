@@ -429,6 +429,11 @@ const NORM_CORRECTIONS_32: &[(u32, u32)] = &[
 ];
 
 fn decompose_cp(cp: u32, compat: bool, old: bool, out: &mut Vec<u32>) {
+    // Nothing below U+00A0 decomposes, canonically or otherwise.
+    if cp < 0xA0 {
+        out.push(cp);
+        return;
+    }
     if old {
         if let Ok(i) = NORM_CORRECTIONS_32.binary_search_by_key(&cp, |&(c, _)| c) {
             decompose_cp(NORM_CORRECTIONS_32[i].1, compat, old, out);
@@ -454,6 +459,10 @@ fn decompose_cp(cp: u32, compat: bool, old: bool, out: &mut Vec<u32>) {
 }
 
 fn combining_of(cp: u32, old: bool) -> u8 {
+    // The first nonzero combining class is U+0300's.
+    if cp < 0x300 {
+        return 0;
+    }
     if cp < 0x0011_0000 {
         record(cp, old).combining()
     } else {
@@ -547,6 +556,98 @@ fn compose(cps: &mut Vec<u32>, old: bool) {
         i = j;
     }
     *cps = out;
+}
+
+/// Code points that some composition pair takes as its second element,
+/// including the Hangul vowel and trailing jamo.
+fn is_composition_second(cp: u32) -> bool {
+    static SECONDS: OnceLock<std::collections::HashSet<u32>> = OnceLock::new();
+    if (V_BASE..V_BASE + V_COUNT).contains(&cp) || (T_BASE + 1..T_BASE + T_COUNT).contains(&cp) {
+        return true;
+    }
+    SECONDS
+        .get_or_init(|| comp_index().keys().map(|&(_, b)| b).collect())
+        .contains(&cp)
+}
+
+/// Whether the current-version `form` leaves `cp` as is wherever it sits in
+/// a run of such code points: a starter that maps to itself, and for the
+/// composing forms one whose decomposition starts with a starter and which
+/// can't join the code point before it.
+fn quick_yes_one(form: usize, cp: u32) -> bool {
+    let (compat, compose_after) = (form & 1 == 1, form < 2);
+    if combining_of(cp, false) != 0 {
+        return false;
+    }
+    let mut d = Vec::with_capacity(4);
+    decompose_cp(cp, compat, false, &mut d);
+    if !compose_after {
+        return d.len() == 1 && d[0] == cp;
+    }
+    if is_composition_second(cp) || is_composition_second(d[0]) || combining_of(d[0], false) != 0 {
+        return false;
+    }
+    canonical_order(&mut d, false);
+    compose(&mut d, false);
+    d.len() == 1 && d[0] == cp
+}
+
+/// Per-form bitsets over the Basic Multilingual Plane, filled 256 code
+/// points at a time on first use.
+struct QuickTable {
+    words: [[std::sync::atomic::AtomicU64; 4]; 256],
+    ready: [std::sync::atomic::AtomicBool; 256],
+}
+
+impl QuickTable {
+    const fn new() -> Self {
+        QuickTable {
+            words: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256],
+            ready: [const { std::sync::atomic::AtomicBool::new(false) }; 256],
+        }
+    }
+}
+
+static QUICK: [QuickTable; 4] = [const { QuickTable::new() }; 4];
+
+fn quick_yes_bmp(form: usize, cp: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    let t = &QUICK[form];
+    let block = (cp >> 8) as usize;
+    if !t.ready[block].load(Ordering::Acquire) {
+        for w in 0..4u32 {
+            let mut bits = 0u64;
+            for k in 0..64u32 {
+                if quick_yes_one(form, ((block as u32) << 8) | (w << 6) | k) {
+                    bits |= 1 << k;
+                }
+            }
+            t.words[block][w as usize].store(bits, Ordering::Relaxed);
+        }
+        t.ready[block].store(true, Ordering::Release);
+    }
+    let low = cp & 0xFF;
+    t.words[block][(low >> 6) as usize].load(Ordering::Relaxed) >> (low & 63) & 1 == 1
+}
+
+/// CPython's `is_normalized_quickcheck` answering "yes": the current
+/// version's `form` (NFC/NFD/NFKC/NFKD) leaves `s` unchanged. `false`
+/// means "maybe".
+pub fn quick_normalized(form: &str, s: &str) -> bool {
+    let form = match form {
+        "NFC" => 0,
+        "NFKC" => 1,
+        "NFD" => 2,
+        "NFKD" => 3,
+        _ => return false,
+    };
+    if s.is_ascii() {
+        return true;
+    }
+    s.chars().all(|c| {
+        let cp = c as u32;
+        cp < 0x80 || (cp < 0x1_0000 && quick_yes_bmp(form, cp))
+    })
 }
 
 /// Normalize a code-point sequence. `form` must be one of

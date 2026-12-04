@@ -5277,6 +5277,23 @@ branch and pull request.
     (about 5,670); `memoryview(buf).cast("I")[3]` 5,726 to 3,583 (about
     2,500); `"héllo".encode("utf-16")` 2,268 to 753 (about 950);
     `str(uuid)` about 10,300 to 9,400 (about 6,700).
+  - Text that's already normalized, and typed `lru_cache` hits.
+    `unicodedata.normalize` and `is_normalized` decomposed and recomposed
+    every string; they now answer CPython's quick check first, from
+    per-form bitsets over the Basic Multilingual Plane filled 256 code
+    points at a time, and return the input itself (a `str` subclass's as
+    a plain `str`) when it passes. The full path skips the database for
+    code points too low to decompose or carry a combining class. A
+    `typed=True` `lru_cache` wrapper's call (`fnmatch`'s pattern cache)
+    built and hashed its key tuple in the full wrapper; the native probe
+    now keys up to four positional arguments and their classes in place,
+    as it keys an untyped wrapper's. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses: `unicodedata.normalize("NFC", "café")` 3,773 to 613
+    (about 814); `is_normalized("NFC", "naïve résumé")` 9,034 to 692
+    (about 1,050); NFD of `"café"` 2,278 to 2,143 (about 1,920);
+    `fnmatch.fnmatchcase("module_x.py", "mod*.py")` 6,178 to 3,950
+    (about 3,750).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
