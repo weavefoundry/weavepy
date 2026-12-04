@@ -5078,12 +5078,35 @@ fn sort_by_kind<T>(
                 return Ok(false);
             };
             for (x, y) in a.iter().zip(b.iter()) {
-                if !x.eq_value(y) {
-                    return crate::compare_op(x, y, C::Lt);
+                match plain_elem_order(x, y) {
+                    Some(std::cmp::Ordering::Equal) => {}
+                    Some(o) => return Ok(o == std::cmp::Ordering::Less),
+                    None => {
+                        if !x.eq_value(y) {
+                            return crate::compare_op(x, y, C::Lt);
+                        }
+                    }
                 }
             }
             Ok(a.len() < b.len())
         }),
+    }
+}
+
+/// How two of [`plain_kind`]'s tuple elements order when they're of one
+/// kind: two ints or bools by value, two strings in code-point order
+/// (their UTF-8 bytes'). `None` for a string beside a number, which the
+/// interpreter's comparison settles (it raises).
+#[inline]
+fn plain_elem_order(x: &Object, y: &Object) -> Option<std::cmp::Ordering> {
+    let int = |o: &Object| match o {
+        Object::Int(i) => Some(*i),
+        Object::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    };
+    match (x, y) {
+        (Object::Str(a), Object::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        _ => Some(int(x)?.cmp(&int(y)?)),
     }
 }
 

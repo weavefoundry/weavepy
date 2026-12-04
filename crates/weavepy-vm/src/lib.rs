@@ -102028,6 +102028,47 @@ fn bigint_true_div(x: &num_bigint::BigInt, y: &num_bigint::BigInt) -> f64 {
     }
 }
 
+/// [`bignum_op`]'s `+`, `-`, `*`, `//` and `%` of two ints that each fit in
+/// 128 bits, when the result does too (`None` otherwise, and for a zero
+/// divisor, whose error the slow path raises): CPython's floor semantics,
+/// a machine int when the result fits one.
+fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
+    use BinOpKind as B;
+    if !matches!(op, B::Add | B::Sub | B::Mult | B::FloorDiv | B::Mod) {
+        return None;
+    }
+    let wide = |o: &Object| match o {
+        Object::Long(x) => x.to_i128(),
+        _ => o.as_i64().map(i128::from),
+    };
+    let (x, y) = (wide(a)?, wide(b)?);
+    let r = match op {
+        B::Add => x.checked_add(y)?,
+        B::Sub => x.checked_sub(y)?,
+        B::Mult => x.checked_mul(y)?,
+        B::FloorDiv => {
+            let q = x.checked_div(y)?;
+            if x % y != 0 && ((x < 0) != (y < 0)) {
+                q - 1
+            } else {
+                q
+            }
+        }
+        _ => {
+            let r = x.checked_rem(y)?;
+            if r != 0 && ((r < 0) != (y < 0)) {
+                r + y
+            } else {
+                r
+            }
+        }
+    };
+    Some(match i64::try_from(r) {
+        Ok(v) => Object::Int(v),
+        Err(_) => Object::int_from_bigint(num_bigint::BigInt::from(r)),
+    })
+}
+
 /// Bignum-aware integer arithmetic for `int`-flavoured operands.
 /// Both inputs are guaranteed `int`/`long`/`bool` by the caller; the
 /// fast path stays in `i64` until an overflow forces promotion.
@@ -102075,6 +102116,14 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             return Ok(Object::Int((low & *y as u64) as i64));
         }
         _ => {}
+    }
+
+    // Both within 128 bits (a machine-int product past 64 bits, and what
+    // is made of it: `(n * n * n) // d`): the arithmetic in `i128`, the
+    // result a machine int when it fits, where promoting both sides
+    // allocated each and grew the result.
+    if let Some(out) = i128_op(a, b, op) {
+        return Ok(out);
     }
 
     // Slow path: promote both sides to BigInt.

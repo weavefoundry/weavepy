@@ -679,6 +679,10 @@ fn itemgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         };
         Some(Ok(match &items[..] {
             [item] => get(item)?,
+            // (Two or three, the common record keys: the tuple built from
+            // an array, with no vector between.)
+            [a, b] => Object::new_tuple_array([get(a)?, get(b)?]),
+            [a, b, c] => Object::new_tuple_array([get(a)?, get(b)?, get(c)?]),
             many => Object::new_tuple(many.iter().map(get).collect::<Option<Vec<_>>>()?),
         }))
     }

@@ -18464,6 +18464,17 @@ fn bytes_split_plain(data: &[u8], sep: Option<&[u8]>) -> Object {
                 parts.push(piece(&data[start..i]));
             }
         }
+        // One byte (`b.split(b" ")`): the matches counted in one pass to
+        // size the list, then the pieces cut between them in another.
+        Some(&[b]) => {
+            parts.reserve_exact(memchr::memchr_iter(b, data).count() + 1);
+            let mut start = 0;
+            for at in memchr::memchr_iter(b, data) {
+                parts.push(piece(&data[start..at]));
+                start = at + 1;
+            }
+            parts.push(piece(&data[start..]));
+        }
         Some(sep) => {
             let mut start = 0;
             while let Some(rel) = bytes_search(&data[start..], sep) {

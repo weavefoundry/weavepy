@@ -5158,6 +5158,20 @@ branch and pull request.
     `S.replace("o", "0")` 1,350 to 907 (1,285); `dict(D, extra=1)` 4,349
     to 2,168 (1,806); `sorted(D, key=D.__getitem__)` of nine keys 8,495
     to 6,572 (5,123); `list(islice(count(), 5))` 6,137 to 4,887 (3,562).
+  - Wide integers, one-byte splits, tuple sort keys, and two-item
+    `itemgetter`s. Arithmetic on integers past 64 bits whose operands and
+    result fit 128 (`+`, `-`, `*`, `//`, `%`) runs in native 128-bit
+    arithmetic instead of promoting both sides to arbitrary precision.
+    `bytes.split` of a one-byte separator counts the matches with
+    `memchr` to size the list, then cuts the pieces between them. Sorting
+    by tuple keys compares string and integer elements directly rather
+    than through the generic equality and ordering protocol, and
+    `itemgetter(a, b)` and `itemgetter(a, b, c)` build their tuple from a
+    fixed array. On macOS, in instructions per iteration, the previous
+    build to this one with CPython's figure in parentheses: `(I * I * I)
+    // 12345` of a nine-digit `I` 2,672 to 1,811 (about 1,550); `B.split(b"
+    ")` 3,902 to 3,416 (about 3,400); `sorted(PAIRS,
+    key=itemgetter(1, 0))` of nine pairs 20,785 to 12,563 (15,670).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
