@@ -5124,6 +5124,40 @@ branch and pull request.
     ten characters 10,208 to 6,445 (7,146); `dict(zip(L, text))` 10,368
     to 6,631 (7,221). Still slower: constructing the dataclass in a
     tier-2 loop, which most of that comparison loop now is.
+  - One-character replacements, `dict(d, k=v)`, sort keys read from a
+    dict, `list(islice(...))`, and the dict-subclass merge rule. A sweep
+    of 66 common one-line operations against CPython (instructions per
+    iteration under Callgrind) found these four the furthest behind.
+    `s.replace("o", "0")`, one ASCII character for another, listed every
+    match before building the result; it now copies the text once and
+    changes each match in place, as CPython's `replace_1char_inplace`
+    does (`tests/regrtest/test_str_replace_one_byte.py`). `dict(d, k=v)`
+    of an exact dict went through the class call, a keyword vector of
+    owned strings and a scratch dict; a compiled call now copies `d`'s
+    table once and puts each keyword's name in with the native probe
+    (`tests/regrtest/test_dict_copy_with_keywords.py`).
+    `sorted(xs, key=d.__getitem__)` and `key=d.get` of an exact dict
+    called the leaf half once an item; the keys now come from one view
+    of the table (`tests/regrtest/test_sorted_dict_value_keys.py`).
+    `list(islice(src, stop))` over a source whose steps run no code (a
+    `count`, `cycle`, `chain` or plain cursor) took each item through the
+    general collector and its end through two declined steps; the items
+    up to the stop now come in one pass and the end is set where the
+    general step sets it, the source let go
+    (`tests/regrtest/test_islice_list_drain.py`). Checking `dict(D(...))`
+    against CPython turned up a merge-rule difference: CPython's
+    `dict_merge` reads a dict subclass's table whenever the subclass
+    keeps dict's `__iter__`, whatever its own `keys` and `__getitem__`,
+    but `dict(x)`, `dict(x, k=v)`, `{**x}`, `f(**x)`, `d.update(x)` and a
+    subclass's construction from `x` called an overridden `keys()` or
+    `__getitem__`; they now read the table under CPython's rule
+    (`tests/regrtest/test_dict_subclass_merge_rule.py`). Still different:
+    `d | x` and `d |= x` read the table of a subclass that overrides
+    `__iter__`. On macOS, in instructions per iteration, the previous
+    build to this one with CPython's figure in parentheses:
+    `S.replace("o", "0")` 1,350 to 907 (1,285); `dict(D, extra=1)` 4,349
+    to 2,168 (1,806); `sorted(D, key=D.__getitem__)` of nine keys 8,495
+    to 6,572 (5,123); `list(islice(count(), 5))` 6,137 to 4,887 (3,562).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

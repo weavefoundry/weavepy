@@ -12905,6 +12905,52 @@ fn str_replace_exact(recv: &SharedStr, from: &str, to: &str, limit: usize) -> Op
         }
     }
     let (h, n) = (recv.as_bytes(), from.as_bytes());
+    // One ASCII byte for another (`s.replace("o", "0")`): the text copied
+    // once and each match changed in place, as CPython's
+    // `replace_1char_inplace` does (an ASCII byte is never inside a
+    // multibyte character, so the result is the same characters).
+    if let ([f], [t]) = (n, to.as_bytes()) {
+        if f.is_ascii() && t.is_ascii() {
+            let (f, t) = (*f, *t);
+            let first = match memchr::memchr(f, h) {
+                Some(at) if limit > 0 => at,
+                _ => return Some(Object::Str(recv.clone())),
+            };
+            let size = h.len();
+            let chars = SharedStr::is_ascii(recv).then_some(size);
+            let fill = |out: &mut crate::shared_value::TextWriter<'_>| {
+                // SAFETY: all `size` bytes are written: the copy first.
+                unsafe {
+                    out.push_with(size, |buf| {
+                        std::ptr::copy_nonoverlapping(
+                            h.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>(),
+                            size,
+                        );
+                        let out =
+                            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size);
+                        let (mut at, mut done) = (first, 0);
+                        loop {
+                            out[at] = t;
+                            done += 1;
+                            if done == limit {
+                                break;
+                            }
+                            match memchr::memchr(f, &h[at + 1..]) {
+                                Some(off) => at += 1 + off,
+                                None => break,
+                            }
+                        }
+                    });
+                }
+            };
+            // SAFETY: the same characters, an ASCII byte for an ASCII
+            // byte; `chars` given only when every byte is ASCII.
+            return Some(Object::Str(unsafe {
+                SharedStr::build_unchecked(size, chars, fill)
+            }));
+        }
+    }
     let mut hits = Hits {
         inline: [0; 32],
         len: 0,

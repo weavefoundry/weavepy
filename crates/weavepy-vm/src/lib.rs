@@ -16398,10 +16398,11 @@ impl Interpreter {
                             Object::BoundMethod(_) | Object::Builtin(_) => {
                                 Self::core_native_kw_call(ops, argc)
                             }
-                            // `dict(k=v, ...)`: the keywords' own names are
-                            // the keys (see `core_dict_kw`).
+                            // `dict(k=v, ...)`, `dict(d, k=v, ...)`: the
+                            // keywords' own names are the keys (see
+                            // `core_dict_kw`).
                             Object::Type(ty)
-                                if argc == 0 && Rc::ptr_eq(ty, &builtin_types().dict_) =>
+                                if argc <= 1 && Rc::ptr_eq(ty, &builtin_types().dict_) =>
                             {
                                 Self::core_dict_kw(ops)
                             }
@@ -30374,10 +30375,57 @@ impl Interpreter {
         let (Object::Unbound, Some(Object::Tuple(names))) = (ops.get(1)?, ops.last()) else {
             return None;
         };
-        if ops.len() != names.len() + 3 {
+        match ops.len().checked_sub(names.len() + 3)? {
+            0 => Self::dict_of_keywords(names, &ops[2..2 + names.len()]),
+            1 => Self::dict_copy_with_keywords(&ops[2], names, &ops[3..3 + names.len()]),
+            _ => None,
+        }
+    }
+
+    /// `dict(d, k=v, ...)` of an exact dict `d`: its table copied once, as
+    /// CPython's merge copies an exact dict's, and each keyword's name put
+    /// in as its key, the probe settled natively. `None` for another first
+    /// argument, a name that isn't a `str`, a probe that would compare by
+    /// `__eq__`, or while an allocation observer or a due collection wants
+    /// the full handler.
+    fn dict_copy_with_keywords(
+        src: &Object,
+        names: &[Object],
+        values: &[Object],
+    ) -> Option<Object> {
+        let Object::Dict(src) = src else {
+            return None;
+        };
+        if names.len() != values.len()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || gc_trace::auto_collect_due()
+        {
             return None;
         }
-        Self::dict_of_keywords(names, &ops[2..2 + names.len()])
+        let mut d = src.try_borrow().ok()?.clone();
+        for (name, v) in names.iter().zip(values) {
+            if !matches!(name, Object::Str(_)) {
+                return None;
+            }
+            let probe = crate::object::LeafProbe::new(name)?;
+            match d.probe_entry(&probe) {
+                crate::dictmap::ProbeEntry::Occupied(e) => {
+                    // (The value it replaces is the source's too: only a
+                    // count goes.)
+                    drop(std::mem::replace(e.into_mut(), v.clone()));
+                }
+                crate::dictmap::ProbeEntry::Vacant(e) => {
+                    if !probe.miss_is_exact() {
+                        return None;
+                    }
+                    e.insert(DictKey(name.clone()), v.clone());
+                }
+            }
+        }
+        let obj = Object::Dict(Rc::new(RefCell::new(d)));
+        gc_trace::track_built(&obj);
+        Some(obj)
     }
 
     /// The dictionary `dict(**{n: v ...})` makes of a call's keyword
@@ -43510,10 +43558,17 @@ impl Interpreter {
                 let is_kw_merge = ins.arg & 1 != 0;
                 let depth = (ins.arg >> 1) as usize + 1;
                 let other = frame.pop()?;
-                // A mapping that only wraps one dict reads as that dict.
-                let other = match self.thin_mapping_dict(&other, true) {
-                    Some(d) => Object::Dict(d),
-                    None => other,
+                // A mapping that only wraps one dict reads as that dict; so
+                // does a dict subclass's instance that keeps dict's
+                // `__iter__`, whose table CPython's `dict_merge` reads
+                // whatever its own `keys` and `__getitem__`.
+                let other = if let Some(d) = Self::plain_dict_payload(&other) {
+                    Object::Dict(d.clone())
+                } else {
+                    match self.thin_mapping_dict(&other, true) {
+                        Some(d) => Object::Dict(d),
+                        None => other,
+                    }
                 };
                 // For the call-site splat, CPython prefixes the duplicate
                 // keyword TypeError with `PyObject_FunctionStr(func)` —
@@ -53051,19 +53106,19 @@ impl Interpreter {
         }
         // A subclass of `dict` (`class C(dict)`) wraps a native dict; copy
         // its entries directly rather than walking keys via subscript —
-        // but only when the subclass doesn't override the iteration order
-        // (`keys` / `__iter__`). CPython's `dict_merge` fast path is gated
-        // the same way after bpo-34320: `dict(OrderedDict(...))` (whose
-        // `keys` walks the linked list, reflecting `move_to_end`) and a
-        // subclass with reversed `keys` must go through the mapping
-        // protocol below (test_dict `test_dict_copy_order`).
+        // but only when the subclass keeps dict's `__iter__`. CPython's
+        // `dict_merge` fast path is gated the same way after bpo-34320
+        // (`tp_iter == dict_iter`, its own `keys` and `__getitem__`
+        // unread): `dict(OrderedDict(...))` (whose iteration walks the
+        // linked list, reflecting `move_to_end`) and a subclass with a
+        // reversed `__iter__` go through the mapping protocol below
+        // (test_dict `test_dict_copy_order`).
         if let Some(Object::Dict(inner)) = inst.native.get() {
             let overrides_order = inst.cls().mro.borrow().iter().any(|t| {
                 !t.flags.is_builtin
-                    && (t.dict.borrow().contains_key(&crate::object::StrKey("keys"))
-                        || t.dict
-                            .borrow()
-                            .contains_key(&crate::object::StrKey("__iter__")))
+                    && t.dict
+                        .borrow()
+                        .contains_key(&crate::object::StrKey("__iter__"))
             });
             if !overrides_order {
                 return Ok(Some(Object::Dict(Rc::new(RefCell::new(
@@ -55474,10 +55529,11 @@ impl Interpreter {
     }
 
     /// The dict payload of `v` when it is a `dict` subclass's instance
-    /// that reads as its payload does: a `defaultdict`, a `Counter` or a
-    /// plain subclass that overrides none of `__iter__`, `keys` and
-    /// `__getitem__` (remembered per class version). CPython's
-    /// `dict_merge` reads any such source straight off its table.
+    /// that merges as its payload does: a `defaultdict`, a `Counter` or a
+    /// plain subclass that keeps dict's `__iter__` (remembered per class
+    /// version). CPython's `dict_merge` reads any such source straight off
+    /// its table (`tp_iter == dict_iter`), whatever its own `keys` and
+    /// `__getitem__`.
     pub(crate) fn plain_dict_payload(v: &Object) -> Option<&Rc<RefCell<DictData>>> {
         let Object::Instance(inst) = v else {
             return None;
@@ -55491,16 +55547,6 @@ impl Interpreter {
         }
         cls.memo_verdict(crate::types::Verdict::DictPayloadPlain, "", || {
             cls.dunder(crate::types::Dunder::Iter).builtin_owner()
-                && cls.dunder(crate::types::Dunder::GetItem).dict_owner()
-                && {
-                    let own = crate::builtin_types::builtin_types()
-                        .dict_
-                        .dict
-                        .borrow()
-                        .get(&crate::object::StrKey("keys"))
-                        .cloned();
-                    matches!((cls.lookup("keys"), own), (Some(a), Some(b)) if a.is_same(&b))
-                }
         })
         .then_some(d)
     }

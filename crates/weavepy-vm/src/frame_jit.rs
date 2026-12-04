@@ -19865,10 +19865,10 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
                 Interpreter::core_native_kw_call(ops, argc)
                     .or_else(|| Interpreter::core_dict_update_kw(ops, argc))
             }
-            // `dict(k=v, ...)`: the keywords' own names are the keys, as the
-            // core loop's arm builds it.
+            // `dict(k=v, ...)`, `dict(d, k=v, ...)`: the keywords' own names
+            // are the keys, as the core loop's arm builds it.
             Object::Type(ty)
-                if argc == 0 && Rc::ptr_eq(ty, &crate::builtin_types::builtin_types().dict_) =>
+                if argc <= 1 && Rc::ptr_eq(ty, &crate::builtin_types::builtin_types().dict_) =>
             {
                 Interpreter::core_dict_kw(ops)
             }

@@ -350,7 +350,19 @@ impl Interpreter {
             Some(LazyIterKind::Grouper { .. }) => (false, false, false, true),
             _ => (false, false, false, false),
         };
+        // SAFETY: as above.
+        let islice = matches!(
+            unsafe { l.state.peek() },
+            Some(LazyIterKind::Islice {
+                stop: Some(_),
+                done: false,
+                ..
+            })
+        );
         if grouper && grouper_drain(l, out) {
+            return Ok(true);
+        }
+        if islice && islice_drain(l, out) {
             return Ok(true);
         }
         // `zip` over generators (`list(zip(gen_a, gen_b))`): each row's
@@ -3109,6 +3121,76 @@ pub(crate) fn lazy_hot_step_in_line(st: &mut LazyIterKind) -> Option<Object> {
     Some(item)
 }
 
+/// `list(islice(src, ..., stop))` over a source whose steps run no code (a
+/// plain cursor, `count`, `cycle`, `chain`): every item up to the stop
+/// taken as [`lazy_hot_step_in_line`] takes them, in one view, then the
+/// end the general step reaches there (the adapter done, its source let
+/// go, as CPython's `islice_next` clears it). `false` once a step needs
+/// the general loop, the items taken so far in `out` and the state as
+/// those steps left it.
+fn islice_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
+    let source = {
+        // SAFETY: nothing below runs code; the view ends with this block.
+        let Some(st) = (unsafe { l.state.peek_mut() }) else {
+            return false;
+        };
+        loop {
+            let LazyIterKind::Islice {
+                pos,
+                next_idx,
+                stop: Some(stop),
+                done: false,
+                ..
+            } = st
+            else {
+                return false;
+            };
+            // (The general step's end: nothing left to skip, and the stop
+            // reached.)
+            if *pos >= *next_idx && *pos >= *stop {
+                break;
+            }
+            match lazy_hot_step_in_line(st) {
+                Some(v) => out.push(v),
+                None => return false,
+            }
+        }
+        let LazyIterKind::Islice { source, done, .. } = st else {
+            return false;
+        };
+        *done = true;
+        std::mem::replace(source, Object::None)
+    };
+    // (Released once the view has ended.)
+    drop(source);
+    true
+}
+
+/// The sort keys `key=d.__getitem__` (`get` false) or `key=d.get` gives
+/// `items` over the exact dict `d`: each item's value, found by the native
+/// probe under one view of the table (a `get` miss no stored key could
+/// equal is `None`). `None` for an item whose lookup could run code, or a
+/// `__getitem__` miss (its `KeyError` is the full call's).
+fn dict_value_keys(d: &Rc<RefCell<DictData>>, items: &[Object], get: bool) -> Option<Vec<Object>> {
+    if crate::trace::any_observers_active() {
+        return None;
+    }
+    // SAFETY: nothing below runs code (the probes compare natively, and a
+    // decline drops only clones the table also holds); the view ends with
+    // this call.
+    let m = unsafe { d.peek() }?;
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        let probe = crate::object::LeafProbe::new(item)?;
+        match m.get(&probe) {
+            Some(v) => keys.push(crate::clone_hot(v)),
+            None if get && probe.miss_is_exact() => keys.push(Object::None),
+            None => return None,
+        }
+    }
+    Some(keys)
+}
+
 /// [`lazy_hot_step_in_line`], out of line.
 #[inline(never)]
 fn lazy_hot_step(st: &mut LazyIterKind) -> Option<Object> {
@@ -4860,6 +4942,18 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     };
     if let Some((b, recv)) = leaf {
         if let Some(kind) = interp.leaf_call_kind(b) {
+            // `key=d.__getitem__` or `key=d.get` of an exact dict
+            // (`sorted(d, key=d.get)`): one view of its table, each item's
+            // value found by the native probe.
+            if let Some(Object::Dict(d)) = recv {
+                let get = matches!(kind, LeafKind::DictGet);
+                if get
+                    || matches!(kind, LeafKind::Fast(f)
+                        if f as usize == crate::builtins::dict_getitem_leaf as crate::leaf_builtins::Fast as usize)
+                {
+                    return dict_value_keys(d, items, get);
+                }
+            }
             let mut keys = Vec::with_capacity(items.len());
             for item in items {
                 let k = match recv {
