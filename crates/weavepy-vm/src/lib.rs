@@ -24469,12 +24469,15 @@ impl Interpreter {
                         let v = at.checked_mul(step)?.checked_add(start)?;
                         Object::Int(i64::try_from(v).ok()?)
                     }
-                    // A live, plain view of bytes another owner holds (its
-                    // release here frees nothing): the byte.
+                    // A live view another owner holds, or whose release
+                    // runs nothing (over bytes, a `bytearray`, or views
+                    // of them): the byte of a plain view, the element of
+                    // a 1-D view of a simple format (`cast("I")`).
                     (Object::MemoryView(mv), Object::Int(i))
-                        if Rc::strong_count(mv) > 1 && !mv.released.get() =>
+                        if !mv.released.get()
+                            && (Rc::strong_count(mv) > 1 || mv_frees_quietly(mv, 0)) =>
                     {
-                        Object::Int(i64::from(mv_plain_byte(mv, *i)?))
+                        mv_leaf_item(mv, *i)?
                     }
                     // (A tuple key's probe takes only ints and strings,
                     // which compare and drop without running code.)
@@ -53569,6 +53572,9 @@ impl Interpreter {
         if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
             return Ok(items);
         }
+        if let Some(items) = crate::stdlib::struct_mod::unpack_iter_items(v) {
+            return Ok(items);
+        }
         // A deque's items (`list(d)`, `sorted(d)`), copied off its backing
         // list with no iterator made.
         if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
@@ -54716,6 +54722,16 @@ impl Interpreter {
                         let res = check(&[Object::Type(cls.clone()), obj.clone()])?;
                         return Ok(Object::Bool(res.is_truthy()));
                     }
+                    // A plain function (`typing._ProtocolMeta`'s): called
+                    // with the class first, as its bound method would be,
+                    // without building one.
+                    if let Object::Function(f) = &hook {
+                        let res = self.call_dunder_function(
+                            f.clone(),
+                            &[Object::Type(cls.clone()), obj.clone()],
+                        )?;
+                        return Ok(Object::Bool(res.is_truthy()));
+                    }
                     // `dispatch` (not `new`) so a descriptor-wrapped hook
                     // honours its `__get__`: pandas builds `ABCSeries` etc.
                     // from a metaclass whose `__instancecheck__` is a
@@ -54891,6 +54907,15 @@ impl Interpreter {
                     // native `_abc_subclasscheck`: called directly.
                     if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, true) {
                         let res = check(&[Object::Type(info_cls.clone()), cls.clone()])?;
+                        return Ok(Object::Bool(res.is_truthy()));
+                    }
+                    // A plain function: called with the class first, as
+                    // its bound method would be, without building one.
+                    if let Object::Function(f) = &hook {
+                        let res = self.call_dunder_function(
+                            f.clone(),
+                            &[Object::Type(info_cls.clone()), cls.clone()],
+                        )?;
                         return Ok(Object::Bool(res.is_truthy()));
                     }
                     // `dispatch` so a `@classmethod` (pandas' ABC shims) or
@@ -84247,6 +84272,65 @@ fn mv_plain_byte(mv: &crate::object::PyMemoryView, i: i64) -> Option<u8> {
     }
     mv.buffer
         .with_read(|all| all.get(start + at as usize).copied())
+}
+
+/// Whether freeing `mv` runs no code: its buffer is bytes or a
+/// `bytearray`'s (whose export count drops natively), and what it holds of
+/// its exporter is bytes, a `bytearray`, or a view that is itself freed
+/// quietly or kept alive elsewhere.
+fn mv_frees_quietly(mv: &crate::object::PyMemoryView, depth: u32) -> bool {
+    use crate::object::MemoryViewBuffer;
+    if !matches!(
+        mv.buffer,
+        MemoryViewBuffer::Bytes(_) | MemoryViewBuffer::ByteArray(_)
+    ) {
+        return false;
+    }
+    // SAFETY: a guard-free read that ends at once (nothing here runs code);
+    // a cell borrowed mutably reads as not quiet.
+    match unsafe { mv.exporter.peek() } {
+        Some(None | Some(Object::Bytes(_) | Object::ByteArray(_))) => true,
+        Some(Some(Object::MemoryView(inner))) => {
+            Rc::strong_count(inner) > 1 || (depth < 4 && mv_frees_quietly(inner, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// `view[i]` of a live view: the byte of a plain view
+/// ([`mv_plain_byte`]), or the element of a 1-D view of a simple format
+/// (`memoryview(b).cast("I")[i]`) as CPython's `memory_subscript` unpacks
+/// it, for an index in range. `None` for anything else, which the full
+/// subscript answers or refuses.
+fn mv_leaf_item(mv: &crate::object::PyMemoryView, i: i64) -> Option<Object> {
+    if let Some(b) = mv_plain_byte(mv, i) {
+        return Some(Object::Int(i64::from(b)));
+    }
+    if mv.zero_dim.get() {
+        return None;
+    }
+    // SAFETY: guard-free reads, each ending at once (nothing here runs
+    // code); a cell borrowed mutably reads as declined.
+    let (n, fmt) = unsafe {
+        if !mv.suboffsets.peek()?.is_empty() {
+            return None;
+        }
+        let n = match mv.shape.peek()?.as_slice() {
+            [] => mv.len.get() / mv.itemsize.get().max(1),
+            [n] => *n,
+            _ => return None,
+        };
+        (n, mv_adjust_fmt(mv.format.peek()?.as_str()).ok()?)
+    };
+    if !matches!(
+        fmt,
+        'b' | 'B' | '?' | 'h' | 'H' | 'i' | 'I' | 'l' | 'q' | 'n' | 'L' | 'Q' | 'N' | 'f' | 'd'
+    ) {
+        return None;
+    }
+    let at = if i < 0 { i.checked_add(n as i64)? } else { i };
+    let idx = usize::try_from(at).ok().filter(|&k| k < n)?;
+    mv.read_element(&[idx], |b| mv_unpack_single(fmt, b).ok())?
 }
 
 /// The sub-view `sub` as an object. It inherits the exporter edge, so it

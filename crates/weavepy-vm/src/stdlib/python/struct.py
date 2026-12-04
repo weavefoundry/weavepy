@@ -248,6 +248,8 @@ class unpack_iterator:
 
     def __next__(self):
         if self._offset >= self._len:
+            # (The buffer's export ends with the iteration.)
+            self._buffer = b""
             raise StopIteration
         result = unpack_from(self._fmt, self._buffer, self._offset)
         self._offset += self._size
@@ -283,6 +285,11 @@ def _make_unpack_iterator(fmt, buffer, size):
             "iterative unpacking requires a buffer of a multiple of "
             f"{size} bytes"
         )
+    # A `bytearray` is held through a view, an export that keeps it from
+    # being resized until the iteration ends, as CPython's iterator holds
+    # its buffer.
+    if type(buffer) is bytearray:
+        buffer = memoryview(buffer)
     # Bypass the guard `__new__` to build the (otherwise unconstructable)
     # iterator, exactly as the C type does internally.
     it = object.__new__(unpack_iterator)

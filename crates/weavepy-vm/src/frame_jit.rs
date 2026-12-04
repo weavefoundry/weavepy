@@ -7591,8 +7591,27 @@ unsafe extern "C" fn h_subscr_ref(
         let at = (*st).stack.add(len as usize - 2);
         let owned = (flags & 0xff) as u32;
         // A slice (`xs[a:b]`) is the container lane's: the index lanes
-        // below have nothing for it.
-        if matches!(&*key, Object::Slice(_)) {
+        // below have nothing for it. A string's, with whole-number bounds
+        // and no step (`x[:8]`, `x[i:j]`), is cut here: neither operand's
+        // release runs code.
+        if let Object::Slice(slc) = &*key {
+            if let Object::Str(s) = &*cont {
+                if matches!(slc.step, Object::None)
+                    && matches!(slc.start, Object::None | Object::Int(_))
+                    && matches!(slc.stop, Object::None | Object::Int(_))
+                {
+                    if let Ok(v) = crate::str_subscript_slice(s, slc) {
+                        if owned & 2 != 0 {
+                            crate::drop_hot_at(key);
+                        }
+                        if owned & 1 != 0 {
+                            crate::drop_hot_at(cont);
+                        }
+                        at.write(v);
+                        return len - 1;
+                    }
+                }
+            }
             own_operands(at, &[cont, key], owned);
             return h_container(st, ins, code, pc, len, flags >> 8);
         }

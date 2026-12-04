@@ -1216,6 +1216,10 @@ fn array_parts(recv: &Object) -> Option<(u8, Rc<RefCell<Vec<u8>>>)> {
 static ARRAY_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ARRAY_ITER_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UNPACK_ITER_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The `unpack_iterator` class's address and its native `__next__`'s, set
+/// when `_unpack_iterator_methods` serves them (see [`unpack_iter_items`]).
+static UNPACK_ITER_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNPACK_ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `inst`'s slot values when it is laid out over the layout `known` names.
 fn known_slots<'a>(
@@ -1561,6 +1565,76 @@ fn array_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         Object::new_bytearray(joined)
     };
     array_over(a, va, run).map(Ok)
+}
+
+/// The chunks still to come of an `unpack_iterator` whose class keeps its
+/// own `__iter__` and native `__next__`, as stepping it to its end would
+/// give them, for the containers that collect an iterable
+/// (`list(struct.iter_unpack(...))`): read in one pass, the iterator left
+/// at its end. `None` (the iterator untouched) for anything else.
+pub(crate) fn unpack_iter_items(recv: &Object) -> Option<Vec<Object>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Object::Instance(it) = recv else {
+        return None;
+    };
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != UNPACK_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    match cls.lookup("__iter__") {
+        Some(Object::Function(f)) if f.code().qualname == "unpack_iterator.__iter__" => {}
+        _ => return None,
+    }
+    match cls.lookup("__next__") {
+        Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == UNPACK_ITER_NEXT.load(Relaxed) => {}
+        _ => return None,
+    }
+    let layout = cls.own_slot_layout().filter(|layout| {
+        crate::shared_value::SharedSlice::word(layout) == UNPACK_ITER_LAYOUT.load(Relaxed)
+    })?;
+    let mut slots = it.slots.try_borrow_mut().ok()?;
+    let [Object::Str(fmt), buffer, _, Object::Int(offset), Object::Int(len)] =
+        slots.values_for_layout_mut(layout)?
+    else {
+        return None;
+    };
+    let cf = compiled_for(fmt)?;
+    let (start, end) = (usize::try_from(*offset).ok()?, usize::try_from(*len).ok()?);
+    if cf.size == 0 {
+        return None;
+    }
+    let read = |buf: &[u8]| -> Option<Vec<Object>> {
+        if end > buf.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(end.saturating_sub(start) / cf.size);
+        let mut at = start;
+        while at < end {
+            if at.checked_add(cf.size)? > buf.len() {
+                return None;
+            }
+            out.push(cf.unpack_tuple_at(buf, at).ok()?);
+            at += cf.size;
+        }
+        Some(out)
+    };
+    let items = match &*buffer {
+        Object::Bytes(b) => read(b)?,
+        Object::ByteArray(b) => read(&b.try_borrow().ok()?)?,
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            mv.with_bytes(read)?
+        }
+        _ => return None,
+    };
+    if start < end {
+        *offset += (items.len() * cf.size) as i64;
+    }
+    // (At its end: the buffer's export ends, as the step that finds the
+    // end ends it.)
+    if !matches!(buffer, Object::Bytes(_)) {
+        *buffer = Object::new_bytes(Vec::new());
+    }
+    Some(items)
 }
 
 /// The items of an instance of the `array` class itself (whose `__iter__`
@@ -2311,7 +2385,11 @@ fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
     };
     if *offset >= *len {
         // (The end raises natively: the Python method's raise is a frame
-        // and an exception unwound through it.)
+        // and an exception unwound through it.) The buffer's export ends
+        // with the iteration, as CPython's iterator releases it.
+        if !matches!(buffer, Object::Bytes(_)) {
+            *buffer = Object::new_bytes(Vec::new());
+        }
         return Some(Err(crate::error::stop_iteration()));
     }
     let cf = compiled_for(fmt)?;
@@ -2434,10 +2512,18 @@ fn unpack_iterator_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+    let next = fast_method(cls, "__next__", unpack_iter_next_fast, orig, false);
+    if let Object::Builtin(b) = &next {
+        UNPACK_ITER_NEXT.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        UNPACK_ITER_CLASS.store(
+            Rc::as_ptr(cls) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let mut out = vec![Object::new_tuple(vec![
         Object::Type(cls.clone()),
         Object::from_static("__next__"),
-        fast_method(cls, "__next__", unpack_iter_next_fast, orig, false),
+        next,
     ])];
     let hint = cls
         .dict
@@ -3070,14 +3156,12 @@ fn b_native_iter_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
 /// the Python function's `_make_unpack_iterator` builds it. Anything else
 /// (a view, another buffer, an error to raise) is the Python function's.
 fn iter_unpack_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let [Object::Str(fmt), buffer @ (Object::Bytes(_) | Object::ByteArray(_))] = a else {
+    // (A `bytearray` is the Python constructor's: it holds the buffer
+    // through a view, an export that keeps it from being resized.)
+    let [Object::Str(fmt), buffer @ Object::Bytes(b)] = a else {
         return None;
     };
-    let len = match buffer {
-        Object::Bytes(b) => b.len(),
-        Object::ByteArray(b) => b.try_borrow().ok()?.len(),
-        _ => return None,
-    };
+    let len = b.len();
     let size = compiled_for(fmt)?.size;
     if size == 0 || len % size != 0 {
         return None;

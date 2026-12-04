@@ -15739,6 +15739,24 @@ pub(crate) fn str_encode_leaf(args: &[Object]) -> Option<Result<Object, RuntimeE
     }
     let ascii = crate::shared_value::SharedStr::is_ascii(s);
     let s: &str = s;
+    // UTF-16 and UTF-32 by the spellings code writes (CPython's encoder
+    // shortcuts them too): a `str` has no lone surrogate, so every
+    // character encodes and no handler is consulted.
+    if let Some(Object::Str(name)) = rest.first() {
+        use crate::stdlib::codecs_engine::{utf16_encode_str, utf32_encode_str};
+        let wide = match &**name {
+            "utf-16" | "utf_16" | "utf16" => Some(utf16_encode_str(s, 0)),
+            "utf-16-le" | "utf-16le" | "utf_16_le" => Some(utf16_encode_str(s, -1)),
+            "utf-16-be" | "utf-16be" | "utf_16_be" => Some(utf16_encode_str(s, 1)),
+            "utf-32" | "utf_32" | "utf32" => Some(utf32_encode_str(s, 0)),
+            "utf-32-le" | "utf-32le" | "utf_32_le" => Some(utf32_encode_str(s, -1)),
+            "utf-32-be" | "utf-32be" | "utf_32_be" => Some(utf32_encode_str(s, 1)),
+            _ => None,
+        };
+        if let Some(bytes) = wide {
+            return Some(Ok(Object::new_bytes(bytes)));
+        }
+    }
     // (The text's own bytes are copied once, straight into the result.)
     let bytes = match plain_codec(rest.first())? {
         PlainCodec::Utf8 => return Some(Ok(bytes_from_slice(s.as_bytes()))),

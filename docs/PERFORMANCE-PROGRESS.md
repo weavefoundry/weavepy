@@ -5254,6 +5254,29 @@ branch and pull request.
     `b = io.BytesIO(); b.write(b"abc"); b.getvalue()` 3,295 to 2,720
     (about 1,955); `math.gcd(i, 360) + math.lcm(4, 6)` 2,982 to 1,197
     (about 1,480).
+  - Typed buffer reads, wide encodings, and string slices in compiled
+    code. `list(struct.iter_unpack(...))` stepped its iterator once per
+    chunk through the full iterator protocol; a collecting container now
+    reads every chunk still to come in one pass while the iterator's
+    class keeps its own methods. `view[i]` of a 1-D view with a simple
+    format (`memoryview(b).cast("I")[i]`) left the frame JIT at every
+    read, since only plain byte views had an in-place arm; it now reads
+    the element in place when freeing the view runs no code. `s.encode`
+    to UTF-16 or UTF-32 by a common spelling took the full codec path,
+    which normalized the name twice; the leaf encoder now takes them.
+    A string slice with whole-number bounds and no step (`x[:8]`) is cut
+    in the compiled code's subscript helper instead of the generic
+    container path, and `isinstance` and `issubclass` call a metaclass's
+    plain-function `__instancecheck__` or `__subclasscheck__` (as
+    `typing.Protocol`'s is) without building a bound method. Also fixed:
+    a `struct.iter_unpack` iterator over a `bytearray` keeps it from
+    being resized until the iteration ends, as CPython's holds its
+    buffer. On macOS, in instructions per iteration, the previous build
+    to this one with CPython's figure in parentheses:
+    `list(struct.iter_unpack("<I", buf))` of 10 items 13,986 to 7,319
+    (about 5,670); `memoryview(buf).cast("I")[3]` 5,726 to 3,583 (about
+    2,500); `"héllo".encode("utf-16")` 2,268 to 753 (about 950);
+    `str(uuid)` about 10,300 to 9,400 (about 6,700).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
