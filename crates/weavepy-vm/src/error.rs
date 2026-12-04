@@ -263,11 +263,11 @@ pub fn type_error(message: impl Into<String>) -> RuntimeError {
             );
         }
     }
-    RuntimeError::PyException(PyException::from_builtin("TypeError", message))
+    of_class(|bt| &bt.type_error, message)
 }
 
 pub fn value_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("ValueError", message))
+    of_class(|bt| &bt.value_error, message)
 }
 
 pub fn name_error(message: impl Into<String>) -> RuntimeError {
@@ -373,11 +373,11 @@ pub fn key_error_object(key: crate::object::Object) -> RuntimeError {
 }
 
 pub fn index_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("IndexError", message))
+    of_class(|bt| &bt.index_error, message)
 }
 
 pub fn zero_division_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("ZeroDivisionError", message))
+    of_class(|bt| &bt.zero_division_error, message)
 }
 
 /// `LookupError` — CPython raises this (not `ValueError`) for unknown
@@ -398,7 +398,7 @@ pub fn memory_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn overflow_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("OverflowError", message))
+    of_class(|bt| &bt.overflow_error, message)
 }
 
 /// `UnicodeEncodeError` carrying the canonical `(encoding, object, start,
@@ -457,7 +457,23 @@ pub fn recursion_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn stop_iteration() -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("StopIteration", ""))
+    of_class(|bt| &bt.stop_iteration, "")
+}
+
+/// An exception of the built-in class `class` picks, with `message` (none
+/// for an empty one): the common kinds' constructors, with no lookup of
+/// the class by name.
+#[inline]
+fn of_class(
+    class: impl FnOnce(
+        &crate::builtin_types::BuiltinTypes,
+    ) -> &crate::sync::Rc<crate::types::TypeObject>,
+    message: impl Into<String>,
+) -> RuntimeError {
+    let class = class(crate::builtin_types::builtin_types()).clone();
+    RuntimeError::PyException(PyException::new(
+        crate::builtin_types::make_exception_with_class(class, message),
+    ))
 }
 
 /// `StopAsyncIteration` (PEP 525) — raised by async iterators to
@@ -491,7 +507,7 @@ pub fn not_implemented_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn runtime_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("RuntimeError", message))
+    of_class(|bt| &bt.runtime_error, message)
 }
 
 pub fn assertion_error(message: impl Into<String>) -> RuntimeError {

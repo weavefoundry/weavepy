@@ -34509,27 +34509,34 @@ impl Interpreter {
     /// else.
     pub(crate) fn exc_str_leaf(inst: &Rc<PyInstance>) -> Option<Object> {
         let cls = inst.cls_raw();
-        if !cls.flags.is_exception
-            || inst.native.get().is_some()
-            || !Self::class_lacks(
-                cls,
-                crate::types::AttrKey::vm(crate::types::vm_key::FORMAT_LACKS),
-                "__format__",
-            )
-            || Self::instance_dunder_function(
-                inst,
-                crate::types::AttrKey::vm(crate::types::vm_key::STR_FN),
-                "__str__",
-            )
-            .is_some()
-        {
+        if !cls.flags.is_exception || inst.native.get().is_some() {
             return None;
         }
-        let b = Self::instance_native_str(inst)?;
-        if !crate::builtin_types::is_base_exception_str(&b) {
+        // (The class's part of the answer, once per class version.)
+        if !cls.memo_verdict(crate::types::Verdict::ExcBaseStr, "", || {
+            Self::exc_base_str_class(inst)
+        }) {
             return None;
         }
         crate::builtin_types::exc_str_text(inst, true)?.ok()
+    }
+
+    /// Whether `inst`'s exception class takes `str()` from
+    /// `BaseException.__str__` and `format()` from `object.__format__`
+    /// (see [`Self::exc_str_leaf`]).
+    fn exc_base_str_class(inst: &Rc<PyInstance>) -> bool {
+        Self::class_lacks(
+            inst.cls_raw(),
+            crate::types::AttrKey::vm(crate::types::vm_key::FORMAT_LACKS),
+            "__format__",
+        ) && Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::STR_FN),
+            "__str__",
+        )
+        .is_none()
+            && Self::instance_native_str(inst)
+                .is_some_and(|b| crate::builtin_types::is_base_exception_str(&b))
     }
 
     /// [`Self::instance_native_str`] of `__repr__` (an exception's,
@@ -36602,6 +36609,15 @@ impl Interpreter {
         }
         let fns = self.leaf_fns();
         if Rc::ptr_eq(ty, &fns.str_ty) {
+            // (`str(e)` of an exception that keeps `BaseException.__str__`,
+            // ahead of the lookups a plain instance's `__str__` takes.)
+            if let [Object::Instance(inst)] = args {
+                if inst.cls_raw().flags.is_exception {
+                    if let Some(v) = Self::exc_str_leaf(inst) {
+                        return Some(v);
+                    }
+                }
+            }
             // `str(x)` of a native scalar is its text: no `__str__`
             // lookup, no instance, no constructor protocol.
             return match args {
@@ -45990,6 +46006,7 @@ impl Interpreter {
     /// instruction `done.call_pc`), when it is leaving with an exception:
     /// held across the activation's unwinding for
     /// [`Self::attr_hook_context`]. `None` for any other activation.
+    #[inline]
     fn attr_hook_receiver(caller: &Frame, done: &InlineAct, raised: bool) -> Option<Object> {
         if !raised || done.gen.is_some() {
             return None;
@@ -46015,6 +46032,7 @@ impl Interpreter {
     /// called the hook (`recv`: see [`Self::attr_hook_receiver`]): an
     /// `AttributeError` takes the read's name and receiver, as the full
     /// read's does (see [`Self::attr_error_context`]).
+    #[inline]
     fn attr_hook_context(
         &mut self,
         caller: &Frame,
@@ -46022,9 +46040,20 @@ impl Interpreter {
         result: &Result<Object, RuntimeError>,
         recv: Option<Object>,
     ) {
-        let Some(recv) = recv else {
-            return;
-        };
+        if let Some(recv) = recv {
+            self.attr_hook_context_for(caller, call_pc, result, recv);
+        }
+    }
+
+    /// [`Self::attr_hook_context`] for a hook's receiver `recv`.
+    #[inline(never)]
+    fn attr_hook_context_for(
+        &mut self,
+        caller: &Frame,
+        call_pc: usize,
+        result: &Result<Object, RuntimeError>,
+        recv: Object,
+    ) {
         if let Err(err) = result {
             let name = caller
                 .code
@@ -50789,7 +50818,21 @@ impl Interpreter {
                 // attribute resolution synthesises it from the slot. Consult
                 // that before giving up so `len(np.dtype('f8'))` answers `0`
                 // (pandas' `Series.__init__` does `if len(data.dtype):` to
-                // detect compound dtypes).
+                // detect compound dtypes). A number, `None` or a function
+                // has none to find: `len(5)` raises its `TypeError`
+                // without building the lookup's `AttributeError` first.
+                if matches!(
+                    v,
+                    Object::Int(_)
+                        | Object::Long(_)
+                        | Object::Float(_)
+                        | Object::Bool(_)
+                        | Object::None
+                        | Object::Function(_)
+                        | Object::Builtin(_)
+                ) {
+                    return Err(e);
+                }
                 if let Ok(lenf) = self.load_attr_public(v, "__len__") {
                     let r = self.call(&lenf, &[], &[], globals)?;
                     return coerce_len_result(r).map(Object::Int);

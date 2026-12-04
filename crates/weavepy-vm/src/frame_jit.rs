@@ -2475,8 +2475,26 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
         if s.grow_local != NO_GROW && str_grow_local(st, s) {
             return 0;
         }
-        if h_binop((*st).stack.add(s.slot as usize), s.arg) == 0 {
-            return 0;
+        match h_binop((*st).stack.add(s.slot as usize), s.arg) {
+            0 => return 0,
+            // Two ints whose operation raised (a division by zero, a
+            // negative shift count): the error it kept, raised through
+            // this code's handlers at a site that may raise (nothing
+            // virtual below the operands, not an inlined body).
+            KERNEL_RAISED => {
+                if let Some(e) = kernel_err_take() {
+                    if !s.direct.is_null() && !(*st).sw.is_null() {
+                        // (Numbers: nothing to release.)
+                        let st = &mut *st;
+                        st.err = Some(e);
+                        st.len = s.slot as usize;
+                        st.pc = s.pc as usize + 1;
+                        st.last = s.pc as usize;
+                        return RAISED;
+                    }
+                }
+            }
+            _ => {}
         }
         binop_method(st, s)
     }
@@ -2492,8 +2510,73 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
             if r != CALL_DECLINED {
                 return r;
             }
+            if let Some(r) = binop_number_error(st, s) {
+                return r;
+            }
         }
         left(st, s.pc, s.last, s.slot as usize + 2)
+    }
+}
+
+/// [`binop_method`]'s `a // 0`, `a / 0`, `a % 0`, `a << -1` and `0 ** -1` of two
+/// exact numbers (a site that may raise: nothing virtual below the
+/// operands, not an inlined body): the error the full operation answers,
+/// which runs no code, raised through this code's handlers (`RAISED`, the
+/// operands gone, the state past the instruction) instead of leaving for
+/// the core loop to compute it. `None` touches nothing.
+#[cold]
+#[inline(never)]
+unsafe fn binop_number_error(st: *mut State, s: &BinopSite) -> Option<u32> {
+    // SAFETY: as `h_binop_site`'s.
+    unsafe {
+        let st = &mut *st;
+        if st.sw.is_null() {
+            return None;
+        }
+        let at = st.stack.add(s.slot as usize);
+        let (a, b) = (&*at, &*at.add(1));
+        let kind: BinOpKind = std::mem::transmute(s.arg as u8);
+        let number = |o: &Object| matches!(o, Object::Int(_) | Object::Bool(_) | Object::Float(_));
+        let raises = match kind {
+            BinOpKind::Div | BinOpKind::FloorDiv | BinOpKind::Mod => {
+                number(a)
+                    && match *b {
+                        Object::Int(0) | Object::Bool(false) => true,
+                        Object::Float(x) => x == 0.0,
+                        _ => false,
+                    }
+            }
+            BinOpKind::LShift | BinOpKind::RShift => {
+                matches!(a, Object::Int(_) | Object::Bool(_))
+                    && matches!(*b, Object::Int(n) if n < 0)
+            }
+            // (`0 ** -1`.)
+            BinOpKind::Pow => {
+                matches!(*a, Object::Int(0) | Object::Bool(false))
+                    && matches!(*b, Object::Int(n) if n < 0)
+            }
+            _ => false,
+        };
+        if !raises {
+            return None;
+        }
+        let interp = &mut *st.interp.cast_mut();
+        let globals = &(*st.frame).globals;
+        let r = if s.arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0 {
+            interp.dispatch_inplace_op(a, b, kind, globals)
+        } else {
+            interp.dispatch_binary_op(a, b, kind, globals)
+        };
+        // (An answer after all is the core loop's to compute again.)
+        let Err(e) = r else {
+            return None;
+        };
+        // (Numbers: nothing to release.)
+        st.err = Some(e);
+        st.len = s.slot as usize;
+        st.pc = s.pc as usize + 1;
+        st.last = s.pc as usize;
+        Some(RAISED)
     }
 }
 
@@ -5753,9 +5836,10 @@ unsafe extern "C" fn h_set_add(set: *const Object, value: *const Object, owned: 
 /// `str` receiver (its tag checked by the caller), with the arguments the
 /// site passes (null past them) read in place, and the method's builtin
 /// `f` (for the kernels that run its body): `0` the result written to the
-/// free slot `out`, anything else declined untouched (the call then runs
-/// as before). A kernel runs no Python code, raises nothing, and releases
-/// nothing that could run a finalizer.
+/// free slot `out`, [`KERNEL_RAISED`] the method's body raised (the error
+/// kept for the caller, see [`kernel_err_take`]), anything else declined
+/// untouched (the call then runs as before). A kernel runs no Python
+/// code and releases nothing that could run a finalizer.
 type Kernel = unsafe extern "C" fn(
     out: *mut Object,
     recv: *const Object,
@@ -5798,9 +5882,55 @@ fn kernel_for(tag: u64, kind: crate::LeafKind, nargs: usize) -> Option<Kernel> {
     })
 }
 
+/// A [`Kernel`]'s status when the method's body raised: the operands
+/// untouched, the error waiting in [`KERNEL_ERR`].
+const KERNEL_RAISED: u32 = 2;
+
+thread_local! {
+    /// The error of the last method body a [`Kernel`] ran that raised
+    /// (see [`run_body`]): the kernel's caller takes it at once, to raise
+    /// it where the call stands ([`kernel_err_take`]) or to drop it where
+    /// the full call runs instead ([`h_kernel_forget`]). The body ran
+    /// once either way: without this, `"abc".index("z")` under a `try`
+    /// built its `ValueError` twice, once for the kernel to drop.
+    static KERNEL_ERR: std::cell::Cell<Option<crate::RuntimeError>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The error a kernel that answered [`KERNEL_RAISED`] left.
+fn kernel_err_take() -> Option<crate::RuntimeError> {
+    KERNEL_ERR.try_with(std::cell::Cell::take).ok().flatten()
+}
+
+/// A kernel answered [`KERNEL_RAISED`] where the full call runs instead
+/// (an inlined body): its error dropped.
+unsafe extern "C" fn h_kernel_forget() {
+    drop(kernel_err_take());
+}
+
+/// A kernel answered [`KERNEL_RAISED`] at the `CALL` at `pc`, the frame's
+/// stack `len` deep and written out (a stack receiver still on it, for
+/// the unwinding to release: it was checked droppable): `RAISED` its
+/// error in the state, past the call; `1` (no error kept) for the full
+/// call.
+unsafe extern "C" fn h_kernel_raised(st: *mut State, pc: u32, len: u32) -> u32 {
+    let Some(e) = kernel_err_take() else {
+        return 1;
+    };
+    // SAFETY: the code passes its live state.
+    unsafe {
+        let st = &mut *st;
+        st.last = pc as usize;
+        st.pc = pc as usize + 1;
+        st.len = len as usize;
+        st.err = Some(e);
+    }
+    RAISED
+}
+
 /// The method's own body on bitwise views of the operands (as the core
-/// loop's leaf call runs it): `0` its result written to `out`, anything
-/// else (an error, which the full call raises) declined.
+/// loop's leaf call runs it): `0` its result written to `out`,
+/// [`KERNEL_RAISED`] its error kept for the caller.
 ///
 /// # Safety
 ///
@@ -5839,7 +5969,13 @@ unsafe fn run_body(
                 out.write(v);
                 0
             }
-            Err(_) => 1,
+            Err(e) => {
+                if KERNEL_ERR.try_with(|c| c.set(Some(e))).is_ok() {
+                    KERNEL_RAISED
+                } else {
+                    1
+                }
+            }
         }
     }
 }
@@ -7503,8 +7639,9 @@ unsafe extern "C" fn h_store_subscr_ref(
 /// numbers; strings' concatenation, repetition and `%` formatting; two
 /// tuples' or lists' concatenation, and a list's in-place `+=`; a
 /// natively served instance's operator):
-/// `0` the result at `at` (the operands released), anything else declined
-/// untouched.
+/// `0` the result at `at` (the operands released), [`KERNEL_RAISED`] two
+/// ints' operation raised (untouched, the error kept: the caller takes it
+/// at once with [`kernel_err_take`]), anything else declined untouched.
 unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
     // SAFETY: the code passes two initialized stack slots, and a kind the
     // compiler emitted (`BinOpKind` is `repr(u8)`).
@@ -7561,9 +7698,19 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
         let r = match (a, b) {
             // Ints past the machine word, and big ints: the full handler's
             // bignum arithmetic (exact ints run no Python; an error, a
-            // division by zero say, is the core loop's to raise).
+            // division by zero say, is kept for the caller to raise, so
+            // that it's built once).
             (Object::Int(_) | Object::Long(_), Object::Int(_) | Object::Long(_)) => {
-                crate::core_bignum_op(a, b, kind).ok()
+                match crate::core_bignum_op(a, b, kind) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        return if KERNEL_ERR.try_with(|c| c.set(Some(e))).is_ok() {
+                            KERNEL_RAISED
+                        } else {
+                            1
+                        };
+                    }
+                }
             }
             (Object::Str(_), _) | (Object::Int(_), Object::Str(_)) => {
                 Interpreter::core_str_binop(a, b, kind)
@@ -7750,12 +7897,17 @@ fn number_payload_binop(a: &Object, b: &Object, op: BinOpKind, inplace: bool) ->
     // the second is released, otherwise both are untouched.
     unsafe {
         let at = pair.as_mut_ptr().cast::<Object>();
-        if h_binop(at, kind) == 0 {
-            Some(at.read())
-        } else {
-            ManuallyDrop::drop(&mut pair[0]);
-            ManuallyDrop::drop(&mut pair[1]);
-            None
+        match h_binop(at, kind) {
+            0 => Some(at.read()),
+            r => {
+                // (An error it kept is the full operation's to raise.)
+                if r == KERNEL_RAISED {
+                    drop(kernel_err_take());
+                }
+                ManuallyDrop::drop(&mut pair[0]);
+                ManuallyDrop::drop(&mut pair[1]);
+                None
+            }
         }
     }
 }
@@ -15768,11 +15920,17 @@ unsafe extern "C" fn h_call_ctor(
         // (a loop that grew hot in its first call), which it notes now.
         let start = len as usize - argc - 2;
         if let Object::Type(t) = &*s.stack.add(start) {
-            if t.flags.is_builtin
-                && matches!(&*s.stack.add(start + 1), Object::Unbound)
-                && !s.sw.is_null()
+            // (A filled self slot is the first argument: a failing
+            // `assert cond, message` calls `AssertionError` with its
+            // message there.)
+            let first = if matches!(&*s.stack.add(start + 1), Object::Unbound) {
+                start + 2
+            } else {
+                start + 1
+            };
+            if t.flags.is_builtin && (first == start + 2 || t.flags.is_exception) && !s.sw.is_null()
             {
-                let args = std::slice::from_raw_parts(s.stack.add(start + 2), argc);
+                let args = std::slice::from_raw_parts(s.stack.add(first), len as usize - first);
                 let interp = &*s.interp;
                 if let Some(v) = interp
                     .leaf_type_call(t, args)
@@ -17869,22 +18027,57 @@ unsafe extern "C" fn h_call_kernel(
     // SAFETY: as `h_call`'s; the site is this `CALL`'s, and the code holds
     // its builtin.
     unsafe {
-        if call_kernel_in_place(&mut *st, &*site, len as usize) {
-            return 0;
+        match call_kernel_in_place(&mut *st, &*site, len as usize) {
+            0 => return 0,
+            KERNEL_RAISED => {
+                if let Some(r) = kernel_raise_in_place(&mut *st, &*site, pc, len as usize) {
+                    return r;
+                }
+            }
+            _ => {}
         }
         h_call(st, code, ext, pc, len)
     }
 }
 
+/// [`call_kernel_in_place`] answered [`KERNEL_RAISED`] at the `CALL` at
+/// `pc`: the operands released and the error in the state, past the call
+/// (`RAISED`), as [`call_leaf_in_place`] raises a leaf body's. `None`
+/// (no error kept) touches nothing.
+///
+/// # Safety
+///
+/// As [`h_call_kernel`]'s.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn kernel_raise_in_place(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: u64,
+    lenu: usize,
+) -> Option<u32> {
+    let e = kernel_err_take()?;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let start = lenu - site.argc - 2;
+        crate::release_operands(&*s.interp, s.stack.add(start), lenu - start);
+        s.len = start;
+        s.pc = pc as usize + 1;
+        s.err = Some(e);
+    }
+    Some(RAISED)
+}
+
 /// The kernel of the builtin `site` settled on, on the operands up a
-/// `lenu`-deep stack: `true` with the result in place, `false` declined
-/// untouched.
+/// `lenu`-deep stack: `0` with the result in place, [`KERNEL_RAISED`] its
+/// body raised (untouched, the error kept: see [`kernel_raise_in_place`]),
+/// anything else declined untouched.
 ///
 /// # Safety
 ///
 /// As [`h_call_kernel`]'s.
 #[inline(always)]
-unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -> bool {
+unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
         let start = lenu - site.argc - 2;
@@ -17927,11 +18120,15 @@ unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -
                     }
                 };
                 let mut out = std::mem::MaybeUninit::<Object>::uninit();
-                if kernel(out.as_mut_ptr(), recv, arg(1), arg(2), site.f) == 0 {
-                    crate::release_operands(&*s.interp, base.add(start), lenu - start);
-                    base.add(start).write(out.assume_init());
-                    s.len = start + 1;
-                    return true;
+                match kernel(out.as_mut_ptr(), recv, arg(1), arg(2), site.f) {
+                    0 => {
+                        crate::release_operands(&*s.interp, base.add(start), lenu - start);
+                        base.add(start).write(out.assume_init());
+                        s.len = start + 1;
+                        return 0;
+                    }
+                    KERNEL_RAISED => return KERNEL_RAISED,
+                    _ => {}
                 }
                 // `set.add` of an instance whose class's `__hash__` evaluates
                 // frameless (see `set_add_leaf_hashed`).
@@ -17942,7 +18139,7 @@ unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -
                     crate::release_operands(&*s.interp, base.add(start), lenu - start);
                     base.add(start).write(Object::None);
                     s.len = start + 1;
-                    return true;
+                    return 0;
                 }
                 // `dict.get` likewise (see `dict_get_leaf_hashed`).
                 if site.kind == Some(K::DictGet) {
@@ -17950,12 +18147,12 @@ unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -
                         crate::release_operands(&*s.interp, base.add(start), lenu - start);
                         base.add(start).write(v);
                         s.len = start + 1;
-                        return true;
+                        return 0;
                     }
                 }
             }
         }
-        false
+        1
     }
 }
 
@@ -18540,6 +18737,13 @@ unsafe fn str_call(
         let Object::Instance(inst) = &*at.add(2) else {
             return None;
         };
+        // (An exception that keeps `BaseException.__str__`: its text, on
+        // one remembered verdict.)
+        if inst.cls_raw().flags.is_exception {
+            if let Some(v) = Interpreter::exc_str_leaf(inst) {
+                return Some(text_in_place(s, pc, start, v));
+            }
+        }
         // (A `str` subclass that keeps `str`'s own `__str__`: its payload,
         // on one remembered verdict, ahead of the kinds below.)
         if let Some(v) =
@@ -25500,10 +25704,8 @@ impl<'a> Lower<'a> {
         let r = self
             .call(kernel as *const () as usize, &[out, recv, a, b, fp], true)
             .expect("returns");
-        let ran = self.b.create_block();
-        self.b.ins().brif(r, declined, &[], ran, &[]);
+        self.kernel_status(r, declined, call_pc);
         // Ran: the result in the receiver's slot, as after the `CALL`.
-        self.b.switch_to_block(ran);
         let (depth, last) = (self.depth, self.last_pc);
         self.push(Item::Mem(slot));
         self.set_last(call_pc);
@@ -25512,6 +25714,51 @@ impl<'a> Lower<'a> {
         self.last_pc = last;
         self.vs.clear();
         self.b.switch_to_block(declined);
+    }
+
+    /// After a [`Kernel`] returned `r` for the `CALL` at `call_pc` (the
+    /// stack written out, as deep as `self.depth`): go on in a fresh block
+    /// where it ran; where its body raised ([`KERNEL_RAISED`]) raise the
+    /// error it kept through this code's handlers ([`h_kernel_raised`]),
+    /// or in an inlined body, which raises only through its caller's
+    /// paths, drop it for the full call at `declined`; there for anything
+    /// else too.
+    fn kernel_status(&mut self, r: Value, declined: Block, call_pc: usize) {
+        let ran = self.b.create_block();
+        let not_ran = self.b.create_block();
+        self.b.set_cold_block(not_ran);
+        self.b.ins().brif(r, not_ran, &[], ran, &[]);
+        self.b.switch_to_block(not_ran);
+        let raised = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, r, i64::from(KERNEL_RAISED));
+        let raise_b = self.b.create_block();
+        self.b.set_cold_block(raise_b);
+        self.b.ins().brif(raised, raise_b, &[], declined, &[]);
+        self.b.switch_to_block(raise_b);
+        if self.inlining() {
+            self.call(h_kernel_forget as *const () as usize, &[], false);
+            self.b.ins().jump(declined, &[]);
+        } else {
+            let pcv = self.b.ins().iconst(types::I32, call_pc as i64);
+            let lenv = self.b.ins().iconst(types::I32, self.depth as i64);
+            let s = self
+                .call(
+                    h_kernel_raised as *const () as usize,
+                    &[self.st, pcv, lenv],
+                    true,
+                )
+                .expect("returns");
+            let is_raise = self.b.ins().icmp_imm(IntCC::Equal, s, i64::from(RAISED));
+            let leave_b = self.b.create_block();
+            self.b.set_cold_block(leave_b);
+            self.b.ins().brif(is_raise, leave_b, &[], declined, &[]);
+            self.b.switch_to_block(leave_b);
+            let s = self.b.ins().iconst(types::I32, i64::from(RAISED));
+            self.leave(s);
+        }
+        self.b.switch_to_block(ran);
     }
 
     /// `LOAD_FAST x; x.m(<local, constant or small int arguments>); CALL`
@@ -28611,11 +28858,9 @@ impl<'a> Lower<'a> {
         let r = self
             .call(kernel as *const () as usize, &[out, recv, a, b, fp], true)
             .expect("returns");
-        let ran = self.b.create_block();
-        self.b.ins().brif(r, declined, &[], ran, &[]);
+        self.kernel_status(r, declined, call_pc);
         // Ran: the receiver released and the result moved into its slot,
         // as after the `CALL`.
-        self.b.switch_to_block(ran);
         let recv = self.slot_addr(slot);
         let out = self.slot_addr(slot + 1);
         let pcv = self.b.ins().iconst(types::I32, call_pc as i64);

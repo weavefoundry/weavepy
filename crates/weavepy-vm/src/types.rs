@@ -285,6 +285,11 @@ pub(crate) enum Verdict {
     /// the default attribute access with neither `__bool__` nor `__len__`
     /// (see `instance_always_true`); `name` unused.
     AlwaysTrue = 31,
+    /// `name` empty: the exception class's `str()` is
+    /// `BaseException.__str__` and its `format()` `object.__format__`
+    /// (see `Interpreter::exc_str_leaf`). `name` `"k"`: the class is a
+    /// `KeyError`, whose lone argument that method shows by its `repr`.
+    ExcBaseStr = 32,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

@@ -3164,8 +3164,16 @@ unsafe extern "C" fn h_inline_builtin(
     unsafe {
         let s = &mut *st;
         let site = &*site;
-        if site.kernel.is_some() && call_kernel_in_place(s, site, len as usize) {
-            return 0;
+        if site.kernel.is_some() {
+            match call_kernel_in_place(s, site, len as usize) {
+                0 => return 0,
+                super::KERNEL_RAISED => {
+                    if let Some(r) = super::kernel_raise_in_place(s, site, pc, len as usize) {
+                        return r;
+                    }
+                }
+                _ => {}
+            }
         }
         if site.kind.is_some_and(crate::LeafKind::runs_in_core) {
             if let Some(r) = call_leaf_in_place(s, site, pc, len as usize) {

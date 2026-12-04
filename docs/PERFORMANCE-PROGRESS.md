@@ -4776,6 +4776,41 @@ branch and pull request.
     exception; a generator expression that reads a non-leaf property of
     each item is 2.1 to 2.6 times; and `str.join` over a generator
     keeps a fixed cost of about 2,000 instructions.
+  - Errors raised by built-in operations inside compiled code
+    (2026-12-03). A sweep of 36 raise-and-catch shapes showed that an
+    explicit `raise` already stayed in compiled code, but an error from
+    a built-in method (`"abc".index("z")`, `[].pop()`), from a number
+    operator (`1 // 0`, a negative shift count, zero to a negative
+    power), from `len()` of an object without a length, from `next()`
+    on an exhausted iterator or from a failing `assert` left it: the
+    operation declined, the interpreter ran it again to build the
+    error, and the loop re-entered compiled code at the handler. The
+    method kernels now hand their error back with a status of its own,
+    and the call site raises it in place, so the handler runs with no
+    exit; an inlined body that can't raise there drops the kept error
+    and declines as before. Integer division and the other number
+    operators keep the error their first attempt built instead of
+    computing it twice. `len()` of a number, `None` or a function
+    answers its `TypeError` without a lookup of `__len__`; `next()` on
+    a plain cursor at its end builds `StopIteration` directly; and
+    `assert cond, message` builds its `AssertionError` in the
+    constructor lane. `str(e)` and `format(e)` of an exception whose
+    class keeps `BaseException.__str__` read `args` on one verdict per
+    class. The common error constructors no longer find their class by
+    name. Against the previous build, in instructions per
+    raise-and-catch with CPython's figure in parentheses:
+    `"abc".index("z")` 4,660 to 3,100 (2,280); `1 // (i - i)` 5,100 to
+    2,960 (2,180); `len(5)` 7,650 to 4,560 (2,900); `next(it)` at the
+    end 3,400 to 2,760 (1,820); a failing `assert` 3,800 to 3,000
+    (1,930); and `str(e)` in a handler 4,360 to 3,710 (2,170). Four
+    messages now match CPython's: `str.index`, `find` and `count` name
+    themselves and the argument's type, the strip methods say "strip
+    arg must be None or str", `divmod()` of operands that don't divide
+    names `divmod()`, and `len()` names an instance's class. Still
+    slow: every frame an exception leaves costs about 2,900
+    instructions against CPython's 1,130, spread over some twenty
+    functions with none above 270; and a plain `raise ValueError("x")`
+    caught in the same frame is 2,970 against 1,820.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

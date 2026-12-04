@@ -4912,7 +4912,10 @@ pub(crate) fn exc_str_text(
             // is ``"'x'"`` not ``'x'``. We special-case KeyError here
             // because the runtime constructs them from Rust and we
             // can't easily install a per-subclass ``__str__``.
-            if inst_rc.cls().is_subclass_of(&builtin_types().key_error) {
+            let cls = inst_rc.cls_raw();
+            if cls.memo_verdict(crate::types::Verdict::ExcBaseStr, "k", || {
+                cls.is_subclass_of(&builtin_types().key_error)
+            }) {
                 Object::from_str(single.repr())
             } else if matches!(single, Object::Str(_) | Object::WStr(_)) {
                 // `str(args[0])` of a str IS args[0] — round-

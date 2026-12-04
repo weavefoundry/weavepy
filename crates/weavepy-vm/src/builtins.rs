@@ -11723,7 +11723,25 @@ pub(crate) fn b_divmod(args: &[Object]) -> Result<Object, RuntimeError> {
             ]));
         }
     }
-    let q = crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::FloorDiv)?;
+    let q = match crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::FloorDiv) {
+        Ok(q) => q,
+        // (Operands `//` doesn't take: the error names `divmod()`.)
+        Err(_)
+            if !args.iter().all(|a| {
+                matches!(
+                    a,
+                    Object::Int(_) | Object::Long(_) | Object::Float(_) | Object::Bool(_)
+                )
+            }) =>
+        {
+            return Err(type_error(format!(
+                "unsupported operand type(s) for divmod(): '{}' and '{}'",
+                args[0].type_name_owned(),
+                args[1].type_name_owned()
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     let r = crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::Mod)?;
     Ok(Object::new_tuple_array([q, r]))
 }
@@ -12151,7 +12169,7 @@ fn str_strip(args: &[Object]) -> Result<Object, RuntimeError> {
         None | Some(Object::None) => s.trim_matches(crate::unicode_case::is_space).to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("strip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("strip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_matches(|c| set.contains(&c)).to_owned()
         }
@@ -13248,13 +13266,32 @@ pub(crate) fn substr_count(hay: &str, needle: &str) -> usize {
     count
 }
 
+/// CPython's argument error for a search method `name` of `str` whose
+/// substring `arg` isn't a `str` (`None` is named as itself).
+#[cold]
+fn str_arg1_error(name: &str, arg: Option<&Object>) -> RuntimeError {
+    type_error(format!(
+        "{name}() argument 1 must be str, not {}",
+        match arg {
+            None | Some(Object::None) => "None".to_owned(),
+            Some(arg) => arg.type_name_owned(),
+        }
+    ))
+}
+
 fn str_find(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("find", args, 1, 3)?;
+    str_find_as(args, "find")
+}
+
+/// `str.find`'s search for the method `name` (`find`, or `index`, which
+/// names itself in the argument error), its arity checked.
+fn str_find_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("find() expected str")),
+        None => return Err(str_arg1_error(name, args.get(1))),
     };
     // One ASCII probe for the whole call, O(1) from the receiver's
     // memoised count.
@@ -13375,7 +13412,7 @@ fn str_lstrip(args: &[Object]) -> Result<Object, RuntimeError> {
             .to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("lstrip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("lstrip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_start_matches(|c| set.contains(&c)).to_owned()
         }
@@ -13396,7 +13433,7 @@ fn str_rstrip(args: &[Object]) -> Result<Object, RuntimeError> {
         None | Some(Object::None) => s.trim_end_matches(crate::unicode_case::is_space).to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("rstrip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("rstrip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_end_matches(|c| set.contains(&c)).to_owned()
         }
@@ -13616,11 +13653,16 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
 
 fn str_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("rfind", args, 1, 3)?;
+    str_rfind_as(args, "rfind")
+}
+
+/// `str.rfind`'s search for the method `name` (see [`str_find_as`]).
+fn str_rfind_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("rfind() expected str")),
+        None => return Err(str_arg1_error(name, args.get(1))),
     };
     let (total_chars, ascii) = recv_char_len(args, s);
     let Some((start, end)) = str_search_window(args, total_chars as i64) else {
@@ -13653,7 +13695,7 @@ fn str_index(args: &[Object]) -> Result<Object, RuntimeError> {
     // test_userstring.test_find_etc_raise_correct_error_messages)
     // before delegating to the `find` engine.
     str_arity("index", args, 1, 3)?;
-    let pos = str_find(args)?;
+    let pos = str_find_as(args, "index")?;
     match pos {
         Object::Int(-1) => Err(value_error("substring not found")),
         other => Ok(other),
@@ -13662,7 +13704,7 @@ fn str_index(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn str_rindex(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("rindex", args, 1, 3)?;
-    let pos = str_rfind(args)?;
+    let pos = str_rfind_as(args, "rindex")?;
     match pos {
         Object::Int(-1) => Err(value_error("substring not found")),
         other => Ok(other),
@@ -13675,7 +13717,7 @@ fn str_count(args: &[Object]) -> Result<Object, RuntimeError> {
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("count() expected str")),
+        None => return Err(str_arg1_error("count", args.get(1))),
     };
     // One ASCII probe for the whole call, as `str.find` does.
     let (total_chars, ascii) = recv_char_len(args, s);

@@ -12337,6 +12337,31 @@ impl PyIterator {
         }
     }
 
+    /// Whether this is a plain cursor (a list's with no owner, a tuple's,
+    /// a range's, a `str`'s or `bytes`') with no item left: its next step
+    /// runs no code and reports the end.
+    pub(crate) fn plain_at_end(&self) -> bool {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.is_some_and(|xs| *index >= xs.len())
+            }
+            PyIterator::Tuple { items, index } => *index >= items.len(),
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => !((*step > 0 && current < stop) || (*step < 0 && current > stop)),
+            PyIterator::Str { s, index } => *index >= s.len(),
+            PyIterator::Bytes { data, index } => *index >= data.len(),
+            _ => false,
+        }
+    }
+
     /// [`Self::pure_peek`] and [`Self::pure_skip`] in one, for the plain
     /// cursors (a list's with no owner, a tuple's, a range's): the next
     /// item, stepped past. `None`, changing nothing, when there is none or
@@ -15299,7 +15324,7 @@ impl Object {
                     }
                     Err(type_error(format!(
                         "object of type '{}' has no len()",
-                        self.type_name()
+                        self.type_name_owned()
                     )))
                 }
             },
@@ -15312,7 +15337,7 @@ impl Object {
             Object::Foreign(s) => Ok(crate::foreign::length(s)?.max(0) as usize),
             _ => Err(type_error(format!(
                 "object of type '{}' has no len()",
-                self.type_name()
+                self.type_name_owned()
             ))),
         }
     }

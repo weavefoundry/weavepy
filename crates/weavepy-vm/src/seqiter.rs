@@ -2166,6 +2166,19 @@ pub(crate) fn next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
                 None if matches!(cursor, PyIterator::DictKeys { .. }) => {
                     crate::Interpreter::core_dict_next_item(cursor)?
                 }
+                // A plain cursor at its end: the step the full call takes
+                // (which runs no code), then the default or the
+                // `StopIteration` it answers.
+                None if cursor.plain_at_end() => match cursor.next_value_checked() {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        return Some(match args {
+                            [_, default] => Ok(default.clone()),
+                            _ => Err(crate::error::stop_iteration()),
+                        })
+                    }
+                    Err(e) => return Some(Err(e)),
+                },
                 None => return None,
             }
         }
