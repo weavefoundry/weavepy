@@ -341,6 +341,10 @@ pub(crate) struct State {
     /// `FoldSink`): a yield it takes resumes the body in place, without
     /// leaving the native code. Null for none.
     pub(crate) fold: *const crate::FoldSink,
+    /// A raise's helper already ran the clause that catches it (see
+    /// [`blind_raise`]), the state at the instruction after the clause:
+    /// [`h_catch`] has nothing left to do.
+    pub(crate) caught: bool,
 }
 
 const S_LOCALS: i32 = 0;
@@ -4297,6 +4301,7 @@ unsafe fn lazy_state(
             wait_pending: None,
             outer_lazy: 0,
             fold: std::ptr::null(),
+            caught: false,
         }
     }
 }
@@ -4856,6 +4861,7 @@ pub(crate) unsafe fn core_lazy_resume(
             wait_pending: None,
             outer_lazy: 0,
             fold: std::ptr::null(),
+            caught: false,
         };
         let st = &mut st;
         let arg = frame.code.instructions[pc].arg;
@@ -6837,6 +6843,9 @@ unsafe fn subscr_raise_missing(st: &mut State, pc: u64, len: usize) -> Option<u6
             crate::drop_hot_at(st.stack.add(len - 2));
             st.len = len - 2;
             st.pc = pc as usize + 1;
+            if blind_raise(st, &crate::builtin_types::builtin_types().index_error) {
+                return Some(CONTAINER_RAISED);
+            }
             st.err = Some(crate::error::index_error(what));
             return Some(CONTAINER_RAISED);
         }
@@ -6857,13 +6866,36 @@ unsafe fn subscr_raise_missing(st: &mut State, pc: u64, len: usize) -> Option<u6
         if !missing {
             return None;
         }
-        let err = crate::error::key_error_object(k.clone());
+        let key = k.clone();
         crate::drop_hot_at(st.stack.add(len - 1));
         crate::drop_hot_at(st.stack.add(len - 2));
         st.len = len - 2;
         st.pc = pc as usize + 1;
-        st.err = Some(err);
+        if blind_raise(st, &crate::builtin_types::builtin_types().key_error) {
+            return Some(CONTAINER_RAISED);
+        }
+        st.err = Some(crate::error::key_error_object(key));
         Some(CONTAINER_RAISED)
+    }
+}
+
+/// `PUSH_EXC_INFO`, `CHECK_EXC_MATCH` or `POP_EXCEPT` (`kind` 0, 1 or 2)
+/// on a `len`-deep stack, as [`h_container`] runs them
+/// (`Interpreter::core_exc_op`) but with no dispatch on the way: a
+/// handler's three instructions, on every exception compiled code catches.
+/// The new depth, or `u64::MAX` declined untouched.
+unsafe extern "C" fn h_exc_op(st: *mut State, kind: u64, len: u64) -> u64 {
+    // SAFETY: the code passes its live state and its stack depth.
+    unsafe {
+        let st = &mut *st;
+        let interp = &mut *st.interp.cast_mut();
+        let (base, len, cap) = (st.stack, len as usize, st.cap);
+        let n = match kind {
+            0 => interp.exc_op(OpCode::PushExcInfo, base, len, cap),
+            1 => interp.exc_op(OpCode::CheckExcMatch, base, len, cap),
+            _ => interp.exc_op(OpCode::PopExcept, base, len, cap),
+        };
+        n.map_or(u64::MAX, |n| n as u64)
     }
 }
 
@@ -11369,6 +11401,25 @@ unsafe fn attr_miss_raise(
         {
             return None;
         }
+        // A clause that can't observe the `AttributeError` catches it
+        // (see `blind_raise`): none is built. The clause cuts the stack,
+        // so all of it has to be on the frame's (the site's `direct`
+        // says so: see `Lower::load_attr_shared`). (A receiver the stack
+        // alone holds would die after the clause's body instead of before
+        // it: that one raises as before.)
+        if !site.direct.is_null() && (local || held_elsewhere(recv)) {
+            let keep = (!local).then(|| at.read());
+            st.len = site.slot as usize;
+            st.pc = site.pc as usize + 1;
+            if blind_raise(st, &crate::builtin_types::builtin_types().attribute_error) {
+                drop(keep);
+                return Some(RAISED);
+            }
+            if let Some(keep) = keep {
+                at.write(keep);
+            }
+        }
+        let recv = &*at;
         let name_obj = (&*site.ext).name_objs.get(ins.arg as usize);
         let err = match crate::certain_miss_error_obj(recv, name, name_obj) {
             crate::RuntimeError::PyException(mut exc) => {
@@ -13578,6 +13629,7 @@ unsafe fn run_switched_directly(st: &mut State) -> bool {
             wait_pending: None,
             outer_lazy: 0,
             fold: std::ptr::null(),
+            caught: false,
         };
         interp.recs.set_top(nested.add(1));
         let status = native.run(&mut cst);
@@ -13759,6 +13811,7 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             wait_pending: None,
             outer_lazy: 0,
             fold: std::ptr::null(),
+            caught: false,
         };
         interp.recs.set_top(nested.add(1));
         let outer = interp.lazy_top.get();
@@ -16791,6 +16844,7 @@ unsafe fn direct_run_pushed(
             wait_pending: None,
             outer_lazy: 0,
             fold: std::ptr::null(),
+            caught: false,
         };
         interp.recs.set_top(nested.add(1));
         let status = native.run_direct(&mut cst, from);
@@ -21323,6 +21377,27 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
         if !exc_ok || !cause_ok {
             return CALL_DECLINED;
         }
+        // `raise X` or `raise X(...)` under a clause that can't observe
+        // the exception (see `blind_raise`): a built-in class is never
+        // instantiated, and an instance nothing else holds is released
+        // after the clause's body with no context or traceback given it.
+        if n == 1 {
+            let cls: Option<*const crate::types::TypeObject> = match &*st.stack.add(len - 1) {
+                Object::Instance(i) if Rc::strong_count(i) == 1 => Some(i.cls_raw()),
+                Object::Type(t) => Some(Rc::as_ptr(t)),
+                _ => None,
+            };
+            if let Some(cls) = cls {
+                let arg = st.stack.add(len - 1).read();
+                st.len = len - 1;
+                st.pc = pc as usize + 1;
+                if blind_raise(st, &*cls) {
+                    (*st.interp.cast_mut()).release(arg);
+                    return RAISED;
+                }
+                st.stack.add(len - 1).write(arg);
+            }
+        }
         let cause = (n == 2).then(|| st.stack.add(len - 1).read());
         let arg = st.stack.add(len - n).read();
         let interp = &mut *st.interp.cast_mut();
@@ -21477,6 +21552,79 @@ unsafe extern "C" fn h_delete_fast(st: *mut State, slot: *mut Object) -> u32 {
     }
 }
 
+/// The exception in `st.err`, raised by the instruction before `st.pc`,
+/// caught by a clause of the running activation that can't observe it
+/// (see `Interpreter::blind_catch`), when nothing else holds it: the
+/// clause's body run and the exception released, as the clause's
+/// `POP_EXCEPT` releases it, with no traceback entry, no frame record and
+/// none of the handler's own instructions. `0` the state past the clause,
+/// `MARKED` the same with a finalizer queued; `None` touched nothing.
+#[inline(never)]
+unsafe fn blind_caught(st: &mut State) -> Option<u32> {
+    // SAFETY: per `h_catch`.
+    unsafe {
+        let Some(RuntimeError::PyException(exc)) = &st.err else {
+            return None;
+        };
+        let Object::Instance(inst) = &exc.instance else {
+            return None;
+        };
+        if Rc::strong_count(inst) != 1 {
+            return None;
+        }
+        let cls: *const crate::types::TypeObject = inst.cls_raw();
+        let (len, end) = (*st.interp).blind_catch(
+            &mut *st.frame,
+            st.locals,
+            st.stack,
+            st.len,
+            st.cap,
+            st.pc as u32 - 1,
+            &*cls,
+        )?;
+        st.len = len;
+        st.pc = end as usize + 1;
+        st.last = end as usize;
+        if let Some(RuntimeError::PyException(mut exc)) = st.err.take() {
+            let instance = std::mem::replace(&mut exc.instance, Object::None);
+            (*st.interp.cast_mut()).release(instance);
+        }
+        Some(if (*st.maybe_dead).get() { MARKED } else { 0 })
+    }
+}
+
+/// An exception of the built-in class `cls` that the instruction before
+/// `st.pc` is about to raise, the stack `st.len` deep, when a clause that
+/// can't observe it catches it (see `Interpreter::blind_catch`): the
+/// clause's body run with no exception built. `true` leaves the state
+/// past the clause and marks it caught, for the raise's status to reach
+/// [`h_catch`] as any raise's does; `false` touched nothing.
+#[inline(never)]
+unsafe fn blind_raise(st: &mut State, cls: &crate::types::TypeObject) -> bool {
+    if !st.inl_call.is_null() || st.sw.is_null() || st.pc == 0 {
+        return false;
+    }
+    // SAFETY: per the raising helper (its live state).
+    unsafe {
+        let Some((len, end)) = (*st.interp).blind_catch(
+            &mut *st.frame,
+            st.locals,
+            st.stack,
+            st.len,
+            st.cap,
+            st.pc as u32 - 1,
+            cls,
+        ) else {
+            return false;
+        };
+        st.len = len;
+        st.pc = end as usize + 1;
+        st.last = end as usize;
+        st.caught = true;
+        true
+    }
+}
+
 /// The exception a helper raised (`RAISED`, `st` synced past the raising
 /// instruction) caught by a handler of the running activation, as the
 /// quiet loop catches it (`Interpreter::quiet_catch`): `0` the state at
@@ -21487,6 +21635,13 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
     // SAFETY: the code passes its live state.
     unsafe {
         let st = &mut *st;
+        // A clause that ignores its exception, already run (see
+        // `blind_raise`): what its body released may have queued a
+        // finalizer.
+        if st.caught {
+            st.caught = false;
+            return if (*st.maybe_dead).get() { MARKED } else { 0 };
+        }
         if st.sw.is_null() {
             return RAISED;
         }
@@ -21501,6 +21656,11 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
             && crate::find_handler(&(&*st.frame).code.exception_table, st.pc as u32 - 1).is_none()
         {
             return RAISED;
+        }
+        if st.inl_call.is_null() && st.pc != 0 {
+            if let Some(r) = blind_caught(st) {
+                return r;
+            }
         }
         let Some(err) = st.err.take() else {
             return RAISED;
@@ -21520,7 +21680,7 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         let mut tmp = None;
         let (_, _, shell) = sw.activation(depth, &mut tmp);
         let raise_pc = st.pc - 1;
-        match interp.quiet_catch(frame, &mut *shell.cast::<crate::QuietShell<'_>>(), err) {
+        match interp.quiet_catch_seen(frame, &mut *shell.cast::<crate::QuietShell<'_>>(), err) {
             Ok(()) => {
                 *sw.last = raise_pc;
                 st.pc = frame.pc as usize;
@@ -23022,10 +23182,17 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
             }
         }
     }
-    // A handler, entered from a helper's raise (see `h_catch`).
+    // A handler, entered from a helper's raise (see `h_catch`); one that
+    // ignores its exception is left at the instruction after its clause
+    // (see `Interpreter::blind_catch`).
     for h in &code.exception_table {
         if (h.handler as usize) < n {
             starts[h.handler as usize] = true;
+        }
+        if let Some(b) = crate::blind_handler(code, h) {
+            if (b.end as usize + 1) < n {
+                starts[b.end as usize + 1] = true;
+            }
         }
     }
     for (pc, s) in starts.iter_mut().enumerate() {
@@ -26821,6 +26988,20 @@ impl<'a> Lower<'a> {
             self.call_typed(
                 h_super_attr as *const () as usize,
                 &[self.st, ins, code, pcv, len, at],
+                Some(types::I64),
+            )
+            .expect("returns")
+        } else if let Some(kind) = match self.code.instructions[pc].op {
+            OpCode::PushExcInfo => Some(0),
+            OpCode::CheckExcMatch => Some(1),
+            OpCode::PopExcept => Some(2),
+            _ => None,
+        } {
+            // A handler's own instructions, by their helper.
+            let kind = self.b.ins().iconst(types::I64, kind);
+            self.call_typed(
+                h_exc_op as *const () as usize,
+                &[self.st, kind, len],
                 Some(types::I64),
             )
             .expect("returns")

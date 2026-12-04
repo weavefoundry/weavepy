@@ -240,6 +240,7 @@ impl DirectRecs {
                     wait_pending: None,
                     outer_lazy: 0,
                     fold: std::ptr::null(),
+                    caught: false,
                 },
                 frame: std::ptr::null_mut(),
                 locals: std::ptr::null_mut(),
@@ -1603,6 +1604,9 @@ unsafe fn leave(st: &mut State, rec: &mut DirectRec, status: u32, op: Op<'_>) ->
         // first. (The record stays this level's until that's done: anything
         // the core loop's paths run nests above it.)
         let r = left_uncleanly(st, rec, status, op);
+        // (An inlined body's frames built during this call were this
+        // call's: the record's next call starts without them.)
+        rec.st.inl_gone = false;
         interp.recs.set_top(rec_at);
         r
     }
@@ -1924,6 +1928,13 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             }
             return Some(r);
         }
+        // A plain call whose caller catches the raise in a clause that
+        // can't observe it (see `blind_swallow`).
+        if op.is_none() && act.back_for.is_none() && !rec.extra && act.init_inst.is_none() {
+            if let Some(r) = blind_swallow(st, rec) {
+                return Some(r);
+            }
+        }
         let (pc, start) = (rec.call.pc(), rec.call.start());
         let caller_frame = &mut *st.frame;
         // An attribute hook's error takes the read's name and receiver on
@@ -2014,6 +2025,72 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         st.err = Some(err);
         st.len = start;
         st.pc = pc as usize + 1;
+        Some(super::RAISED)
+    }
+}
+
+/// [`raise_unseen`] for a plain `CALL` whose caller catches the raise in
+/// a clause that can't observe the exception (see
+/// `Interpreter::blind_catch`), when nothing else holds it: no traceback
+/// entry and no shell are built for the callee. The caller's clause runs
+/// first, then the callee's stack, the exception and the callee's locals
+/// go, in the order the unwinding, the clause's `POP_EXCEPT` and the
+/// traceback's end would have released them. The caller's state is left
+/// past the clause and marked caught (`RAISED`, for `super::h_catch` to
+/// go on from); `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`raise_unseen`]'s, past its checks.
+#[inline(never)]
+unsafe fn blind_swallow(st: &mut State, rec: &mut DirectRec) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Some(crate::RuntimeError::PyException(e)) = &rec.st.err else {
+            return None;
+        };
+        let Object::Instance(inst) = &e.instance else {
+            return None;
+        };
+        if Rc::strong_count(inst) != 1 {
+            return None;
+        }
+        let cls: *const crate::types::TypeObject = inst.cls_raw();
+        let (pc, start) = (rec.call.pc(), rec.call.start());
+        let caller_frame = &mut *st.frame;
+        if caller_frame.code.instructions.get(pc as usize)?.op != weavepy_compiler::OpCode::Call {
+            return None;
+        }
+        let interp = &mut *st.interp.cast_mut();
+        // (The caller's stack still holds the callable at `start`: the
+        // catch releases it with whatever else lies above the handler's
+        // depth.)
+        let (len, end) = interp.blind_catch(
+            caller_frame,
+            st.locals,
+            st.stack,
+            start + 1,
+            st.cap,
+            pc,
+            &*cls,
+        )?;
+        let fr = &mut *rec.frame;
+        let err = rec.st.err.take();
+        let n = rec.st.len;
+        rec.st.len = 0;
+        fr.stack.set_len(0);
+        crate::release_run(rec.st.stack, n);
+        if let Some(crate::RuntimeError::PyException(mut exc)) = err {
+            let instance = std::mem::replace(&mut exc.instance, Object::None);
+            interp.release(instance);
+        }
+        crate::release_activation_locals(fr, false);
+        let dc = &*st.depth_cell;
+        dc.set(dc.get() - 1);
+        st.len = len;
+        st.pc = end as usize + 1;
+        st.last = end as usize;
+        st.caught = true;
         Some(super::RAISED)
     }
 }

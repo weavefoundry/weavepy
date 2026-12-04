@@ -4850,6 +4850,54 @@ branch and pull request.
     attempt that declines, then the call); each unwound frame still
     costs about 1,400 instructions; and a raise caught in the same
     frame is unchanged.
+  - `except` clauses that can't see their exception (2026-12-03). A
+    clause such as `except KeyError: x = None`, `except (A, B): pass`,
+    `except E: continue` or a bare `except:` with a body of constants,
+    local reads and local stores has no way to look at what it caught:
+    it binds no name, and nothing in its body can ask for the current
+    exception, raise, or run other code. Such a clause, when it's the
+    first of its `try`, now runs with nothing pushed and nothing built.
+    A code object's handlers are classified once. At a raise, the
+    classes the clause names are read through the handler's own
+    `LOAD_GLOBAL` sites (or its closure cells or locals) and checked to
+    be exception classes, the locals the body reads are checked to be
+    bound, and the stack is cut and the body's few stores are done in
+    place; execution resumes after the clause's `POP_EXCEPT`. Three
+    places use it. A caught exception that nothing else holds is
+    released after the body, as `POP_EXCEPT` would release it, with no
+    traceback entry, no frame record and none of the handler's
+    instructions run; the interpreter's catch does the same. A missing
+    dict key, an index out of range, a missing attribute and a `raise`
+    of an exception class or a fresh instance check for such a clause
+    before the error is built, context chained or message formatted,
+    and build nothing when one catches it. And a raise that leaves a
+    callee entered directly from compiled code is swallowed at the
+    caller's `CALL` when the caller's clause is blind, with no
+    traceback entry or shell for the callee. The lane declines whenever
+    the difference could show: under tracing or profiling, when a store
+    in the body would release the last reference to an object that may
+    have a finalizer (CPython runs that finalizer with the exception
+    still current), when a class the clause names isn't an exception
+    class, and when compiled code hasn't written its whole operand
+    stack to the frame. `tests/regrtest/test_blind_except_clauses.py`
+    checks the lane against CPython's answers for finalizers, weak
+    references, rebinding of the caught class, nested clauses,
+    closures and tracing. In instructions per iteration, the previous
+    build to this one with CPython's figure in parentheses: `x = d[k]` under `except KeyError: x = None` 2,710 to
+    1,040 (1,840); the same with `pass` 2,640 to 970 (1,850); with
+    `continue` 2,680 to 850 (1,810); `xs[3]` under `except IndexError`
+    3,000 to 950 (1,860); a tuple of two classes 3,050 to 1,100
+    (2,190); a function shaped `try: return d[k]` / `except KeyError:
+    return None` 4,500 to 1,330 (2,410); a missing attribute under
+    `except AttributeError: pass` 4,710 to 1,880 (4,320); a raising
+    callee under `except E: pass` 5,400 to 3,390 (3,370); and `raise
+    ValueError("x")` caught in the same frame 3,020 to 1,910 (1,830).
+    The battery's `exceptions_ops` drops 20%. Of the 2,764 handlers in
+    the standard library, 37% have this shape. Not covered: clauses
+    after the first, classes named by attribute (`os.error`), a bound
+    but unused name, bodies with attribute reads, calls or augmented
+    assignments, and errors the runtime's own functions build
+    (`[].pop()`, `next(it)`, `int("x")`).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

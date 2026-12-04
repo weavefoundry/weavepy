@@ -8296,6 +8296,7 @@ impl Interpreter {
                 wait_pending: None,
                 outer_lazy: 0,
                 fold: std::ptr::null(),
+                caught: false,
             };
             let status = native.run_direct(&mut st, pc);
             // (`frame` again: the helpers reach the frame through `st`.)
@@ -13992,6 +13993,7 @@ impl Interpreter {
                             wait_pending: None,
                             outer_lazy: 0,
                             fold: std::ptr::null(),
+                            caught: false,
                         });
                         nst.len = len;
                         nst.pc = pc;
@@ -23511,7 +23513,25 @@ impl Interpreter {
         len: usize,
         cap: usize,
     ) -> Option<usize> {
-        match ins.op {
+        // SAFETY: the caller's contract.
+        unsafe { self.exc_op(ins.op, base, len, cap) }
+    }
+
+    /// [`Self::core_exc_op`] by opcode (compiled code's helper names the
+    /// instruction itself: see `frame_jit::h_exc_op`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_exc_op`]'s.
+    #[inline(always)]
+    pub(crate) unsafe fn exc_op(
+        &mut self,
+        op: OpCode,
+        base: *mut Object,
+        len: usize,
+        cap: usize,
+    ) -> Option<usize> {
+        match op {
             OpCode::PushExcInfo => {
                 // SAFETY: `len > 0` is checked first.
                 if len == 0
@@ -44811,6 +44831,252 @@ impl Interpreter {
         }
     }
 
+    /// What the `LOAD_GLOBAL` at `pc` of `frame`'s code (whose tables are
+    /// `ext`) would load, when the site's stamp or its inline cache
+    /// answers: nothing is looked up by name and nothing runs.
+    #[inline]
+    fn global_peek(
+        &self,
+        frame: &Frame,
+        ext: &CodeConstObjects,
+        pc: usize,
+        arg: u32,
+    ) -> Option<Object> {
+        use weavepy_compiler::InlineCache as IC;
+        let Some(slot) = ext.stamp_slot(pc) else {
+            return self.leaf_global(&frame.code, &frame.globals, &frame.builtins, pc, arg);
+        };
+        // SAFETY (raw dict reads): as in `leaf_global`.
+        let (gdict, bdict) = (frame.globals.as_ptr(), frame.builtins.as_ptr());
+        let gid = specialize::rc_id(&frame.globals);
+        let g_stamp = unsafe { (*gdict).mutation_stamp() };
+        let stamp = slot.get();
+        let held = slot.value();
+        if held != 0
+            && stamp[0] == gid
+            && stamp[1] == g_stamp
+            && if held & 1 == 0 {
+                stamp[2] == 0
+            } else {
+                !self.globals_missing_gate() && stamp[2] == unsafe { (*bdict).mutation_stamp() }
+            }
+        {
+            // SAFETY: the dicts are as they were when the value was read
+            // (see `StampSlot::value`).
+            return Some(unsafe { &*((held & !1) as *const Object) }.clone());
+        }
+        // The inline cache's entry under the stamp, recorded (as the core
+        // loop's arm records it); anything else re-proves the stamp.
+        let (hit, builtin) = match frame.code.caches.get(pc as u32) {
+            IC::LoadGlobalModule {
+                globals_id,
+                key_idx,
+            } if globals_id == gid && stamp == [gid, g_stamp, 0] => {
+                (unsafe { (*gdict).get_index(key_idx as usize) }, false)
+            }
+            IC::LoadGlobalBuiltin {
+                builtins_id,
+                key_idx,
+            } if builtins_id == specialize::rc_id(&frame.builtins)
+                && !self.globals_missing_gate()
+                && stamp == [gid, g_stamp, unsafe { (*bdict).mutation_stamp() }] =>
+            {
+                (unsafe { (*bdict).get_index(key_idx as usize) }, true)
+            }
+            _ => return self.leaf_global(&frame.code, &frame.globals, &frame.builtins, pc, arg),
+        };
+        let (_, v) = hit?;
+        slot.set_value(v, builtin);
+        Some(v.clone())
+    }
+
+    /// An exception of class `cls`, raised by the instruction at
+    /// `raise_pc` of `frame` with `len` slots left on its stack, caught by
+    /// a clause that can't observe it (see [`blind_handler`]) when nothing
+    /// else can either (no trace or monitoring callback): the stack cut
+    /// to the handler's depth and the clause's body run, with no
+    /// exception pushed, matched or popped. Returns the stack's depth
+    /// past the clause's `POP_EXCEPT` and that instruction's pc; `None`
+    /// touched nothing (no such clause, a class it doesn't catch, a name
+    /// the site's cache can't answer, an unbound local the body reads, or
+    /// a local it overwrites whose value would die there: its finalizer
+    /// would see the exception being handled).
+    ///
+    /// The caller owns the exception, if one was built, and releases it
+    /// afterwards, as the clause's `POP_EXCEPT` would have.
+    ///
+    /// # Safety
+    ///
+    /// `locals` and `stack` are the running activation's (`frame`'s), the
+    /// stack's first `len` slots initialized and `cap` allocated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn blind_catch(
+        &self,
+        frame: &mut Frame,
+        locals: *mut Object,
+        stack: *mut Object,
+        len: usize,
+        cap: usize,
+        raise_pc: u32,
+        cls: &crate::types::TypeObject,
+    ) -> Option<(usize, u32)> {
+        if crate::trace::any_observers_active() || !Self::core_drops_plain() {
+            return None;
+        }
+        let code: &CodeObject = &frame.code;
+        let ext = code_vm_ext(code)?;
+        let idx = code
+            .exception_table
+            .iter()
+            .position(|h| raise_pc >= h.start && raise_pc < h.end)?;
+        let blind = (*blind_handlers(code, ext).get(idx)?)?;
+        let depth = code.exception_table[idx].depth as usize;
+        if len < depth {
+            return None;
+        }
+        if blind.nnames != 0 {
+            if frame
+                .rare
+                .as_ref()
+                .is_some_and(|r| r.builtins_obj.is_some())
+            {
+                return None;
+            }
+            // Every name is looked up and checked, as `CHECK_EXC_MATCH`
+            // checks a tuple's every item.
+            let base = &builtin_types().base_exception;
+            let mut matched = false;
+            for pc in blind.names..blind.names + blind.nnames {
+                let ins = code.instructions[pc as usize];
+                let named = match ins.op {
+                    OpCode::LoadGlobal => self.global_peek(frame, ext, pc as usize, ins.arg)?,
+                    // SAFETY: a read between two instructions.
+                    OpCode::LoadDeref => {
+                        unsafe { frame.cells.get(ins.arg as usize)?.peek() }?.clone()
+                    }
+                    // SAFETY: one of the activation's fast locals.
+                    _ => unsafe { &*locals.add(ins.arg as usize) }.clone(),
+                };
+                let Object::Type(t) = named else {
+                    return None;
+                };
+                if std::ptr::eq(cls, Rc::as_ptr(&t)) {
+                    matched = true;
+                    continue;
+                }
+                if !t.flags.is_exception && !t.is_subclass_of(base) {
+                    return None;
+                }
+                matched = matched || cls.is_subclass_of(&t);
+            }
+            if !matched {
+                return None;
+            }
+        }
+        let body = &code.instructions[blind.body as usize..blind.end as usize];
+        let consts: &[Object] = &ext.objects;
+        // SAFETY (the locals read and written below): the body's
+        // instructions name the activation's own fast locals.
+        let mut n = depth + 1;
+        let mut peak = n;
+        for ins in body {
+            match ins.op {
+                OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                    if matches!(unsafe { &*locals.add(ins.arg as usize) }, Object::Unbound) {
+                        return None;
+                    }
+                    n += 1;
+                }
+                OpCode::LoadConst => {
+                    consts.get(ins.arg as usize)?;
+                    n += 1;
+                }
+                OpCode::LoadDeref => {
+                    // SAFETY: a read between two instructions.
+                    let v = unsafe { frame.cells.get(ins.arg as usize)?.peek() }?;
+                    if matches!(v, Object::Unbound) {
+                        return None;
+                    }
+                    n += 1;
+                }
+                OpCode::LoadSmallInt => n += 1,
+                OpCode::StoreFast => {
+                    let old = unsafe { &*locals.add(ins.arg as usize) };
+                    let stays = crate::gc_trace::is_atomic(old)
+                        || old.strong_word().is_some_and(|w| {
+                            // SAFETY: the local owns a reference to the
+                            // live allocation.
+                            unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+                        });
+                    if !stays {
+                        return None;
+                    }
+                    n -= 1;
+                }
+                OpCode::PopTop => n -= 1,
+                _ => {}
+            }
+            peak = peak.max(n);
+        }
+        if peak > cap {
+            return None;
+        }
+        // The raise's unwind to the handler's depth, then the body over
+        // the slot the previous exception would have taken.
+        // SAFETY: slots below `len` are initialized; the body's pushes
+        // stay under `cap`, and its pops take what it pushed (the
+        // analysis simulated them).
+        unsafe {
+            for i in (depth..len).rev() {
+                drop(stack.add(i).read());
+            }
+            if let Some(e) = frame.exc.as_mut() {
+                e.pending_lasti = None;
+                e.cleanup_lasti = None;
+            }
+            stack.add(depth).write(Object::None);
+            let mut n = depth + 1;
+            for ins in body {
+                match ins.op {
+                    OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                        stack.add(n).write((*locals.add(ins.arg as usize)).clone());
+                        n += 1;
+                    }
+                    OpCode::LoadConst => {
+                        stack.add(n).write(consts[ins.arg as usize].clone());
+                        n += 1;
+                    }
+                    OpCode::LoadDeref => {
+                        let v = frame.cells[ins.arg as usize].peek().cloned();
+                        stack.add(n).write(v.unwrap_or(Object::None));
+                        n += 1;
+                    }
+                    OpCode::LoadSmallInt => {
+                        stack.add(n).write(Object::Int(i64::from(ins.arg)));
+                        n += 1;
+                    }
+                    OpCode::StoreFast => {
+                        n -= 1;
+                        let v = stack.add(n).read();
+                        drop(std::mem::replace(&mut *locals.add(ins.arg as usize), v));
+                    }
+                    OpCode::PopTop => {
+                        n -= 1;
+                        drop(stack.add(n).read());
+                    }
+                    OpCode::Swap => {
+                        std::ptr::swap(stack.add(n - 1), stack.add(n - ins.arg as usize));
+                    }
+                    _ => {}
+                }
+            }
+            // The clause's `POP_EXCEPT`.
+            n -= 1;
+            drop(stack.add(n).read());
+            Some((n, blind.end))
+        }
+    }
+
     /// The quiet loop's exception path: `err`, raised by the instruction
     /// before `frame.pc` in the running activation, goes to this frame's
     /// handler without leaving the loop, exactly as the general loop's
@@ -44821,6 +45087,58 @@ impl Interpreter {
     /// through the general loop as before.
     #[inline(never)]
     fn quiet_catch(
+        &mut self,
+        frame: &mut Frame,
+        shell: &mut QuietShell<'_>,
+        err: RuntimeError,
+    ) -> Result<(), RuntimeError> {
+        // A clause that can't observe the exception, when nothing else
+        // holds it (see `blind_catch`): its body runs here and the
+        // exception goes as the clause's `POP_EXCEPT` would release it.
+        if let RuntimeError::PyException(exc) = &err {
+            if let Object::Instance(inst) = &exc.instance {
+                if Rc::strong_count(inst) == 1 {
+                    let cls: *const crate::types::TypeObject = inst.cls_raw();
+                    let raise_pc = frame.pc.wrapping_sub(1);
+                    // SAFETY: the frame's own locals and stack, with no
+                    // borrow of either live; the class outlives its
+                    // instance, which `err` holds.
+                    let caught = unsafe {
+                        let locals = frame.locals.storage().as_mut_ptr();
+                        let (stack, len, cap) = (
+                            frame.stack.as_mut_ptr(),
+                            frame.stack.len(),
+                            frame.stack.capacity(),
+                        );
+                        self.blind_catch(frame, locals, stack, len, cap, raise_pc, &*cls)
+                    };
+                    if let Some((n, end)) = caught {
+                        // SAFETY: `blind_catch` left `n` initialized slots.
+                        unsafe { frame.stack.set_len(n) };
+                        frame.pc = end + 1;
+                        if let RuntimeError::PyException(mut exc) = err {
+                            let instance = std::mem::replace(&mut exc.instance, Object::None);
+                            self.release(instance);
+                        }
+                        // SAFETY: the flag is this thread's.
+                        if unsafe { (*gc_trace::maybe_dead_flag()).get() } {
+                            self.flush_lean(frame, shell)
+                                .lasti
+                                .store(end, std::sync::atomic::Ordering::Relaxed);
+                            self.drain_if_maybe_dead();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.quiet_catch_seen(frame, shell, err)
+    }
+
+    /// [`Self::quiet_catch`] past its blind lane (compiled code tried that
+    /// lane itself: see `frame_jit::h_catch`).
+    #[inline(never)]
+    fn quiet_catch_seen(
         &mut self,
         frame: &mut Frame,
         shell: &mut QuietShell<'_>,
@@ -93425,6 +93743,129 @@ fn find_handler(table: &[ExcHandler], pc: u32) -> Option<&ExcHandler> {
     table.iter().find(|h| pc >= h.start && pc < h.end)
 }
 
+/// An `except` clause that never looks at the exception it catches (see
+/// [`blind_handler`]).
+#[derive(Clone, Copy)]
+pub(crate) struct BlindHandler {
+    /// The classes the clause names, each by a `LOAD_GLOBAL`, a
+    /// `LOAD_DEREF` or a `LOAD_FAST`, from this pc on (none: a bare
+    /// `except:`).
+    names: u32,
+    nnames: u32,
+    /// The clause's body, up to its `POP_EXCEPT` at `end`.
+    body: u32,
+    pub(crate) end: u32,
+}
+
+/// The most instructions a blind clause's body runs.
+const BLIND_BODY: usize = 12;
+
+/// Whether the handler `h` of `code` is a first `except` clause that
+/// can't observe the exception it catches: it names its classes by
+/// global, closure variable or local (or is bare), doesn't bind the
+/// exception, and its body only moves constants, locals and closure
+/// variables' values (`pass`, `x = default`, `continue`, `return -1`).
+/// Nothing runs between the raise and the clause's
+/// `POP_EXCEPT` that could read the exception, its traceback or
+/// `sys.exception()`, so a raise such a clause catches needs none of
+/// them (see `Interpreter::blind_catch`).
+pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHandler> {
+    if h.push_lasti {
+        return None;
+    }
+    let at = |pc: usize| code.instructions.get(pc).copied();
+    let mut pc = h.handler as usize;
+    if at(pc)?.op != OpCode::PushExcInfo {
+        return None;
+    }
+    pc += 1;
+    let names = pc;
+    while matches!(
+        at(pc)?.op,
+        OpCode::LoadGlobal | OpCode::LoadDeref | OpCode::LoadFast | OpCode::LoadFastBorrow
+    ) {
+        pc += 1;
+    }
+    let nnames = pc - names;
+    if nnames > 0 {
+        if nnames > 1 {
+            let b = at(pc)?;
+            if b.op != OpCode::BuildTuple || b.arg as usize != nnames {
+                return None;
+            }
+            pc += 1;
+        }
+        if at(pc)?.op != OpCode::CheckExcMatch || at(pc + 1)?.op != OpCode::PopJumpIfFalse {
+            return None;
+        }
+        pc += 2;
+        if at(pc)?.op == OpCode::NotTaken {
+            pc += 1;
+        }
+    }
+    if at(pc)?.op != OpCode::PopTop {
+        return None;
+    }
+    pc += 1;
+    let body = pc;
+    // The body's stack over the previous exception's slot (`true`).
+    let mut sim = vec![true];
+    loop {
+        let ins = at(pc)?;
+        match ins.op {
+            OpCode::Nop | OpCode::NotTaken => {}
+            OpCode::LoadConst
+            | OpCode::LoadSmallInt
+            | OpCode::LoadFast
+            | OpCode::LoadFastBorrow
+            | OpCode::LoadDeref => {
+                sim.push(false);
+            }
+            OpCode::StoreFast | OpCode::PopTop => {
+                if sim.pop() != Some(false) {
+                    return None;
+                }
+            }
+            OpCode::Swap => {
+                let (n, d) = (sim.len(), ins.arg as usize);
+                if d < 2 || d > n {
+                    return None;
+                }
+                sim.swap(n - 1, n - d);
+            }
+            OpCode::PopExcept => {
+                if sim.pop() != Some(true) {
+                    return None;
+                }
+                break;
+            }
+            _ => return None,
+        }
+        pc += 1;
+        if pc - body > BLIND_BODY {
+            return None;
+        }
+    }
+    Some(BlindHandler {
+        names: names as u32,
+        nnames: nnames as u32,
+        body: body as u32,
+        end: pc as u32,
+    })
+}
+
+/// [`blind_handler`] of each of `code`'s handlers, decided once (`ext` is
+/// `code`'s).
+#[inline]
+fn blind_handlers<'a>(code: &CodeObject, ext: &'a CodeConstObjects) -> &'a [Option<BlindHandler>] {
+    ext.blind.get_or_init(|| {
+        code.exception_table
+            .iter()
+            .map(|h| blind_handler(code, h))
+            .collect()
+    })
+}
+
 /// RFC 0053 WS5 — whether a callable fires CPython's `c_call` /
 /// `c_return` / `c_exception` profile events: built-in functions and
 /// bound native methods (`PyCFunction_Check` in `ceval.c`). Classes,
@@ -94087,6 +94528,9 @@ struct CodeConstObjects {
     /// [`site_ranks`]), which index the per-site tables below, or
     /// [`NO_SITE`]; built with the first of those tables.
     site_ranks: std::sync::OnceLock<std::sync::Arc<[u16]>>,
+    /// Which of the code's handlers ignore their exception (see
+    /// [`blind_handlers`]), by exception-table entry.
+    blind: std::sync::OnceLock<Box<[Option<BlindHandler>]>>,
     /// RFC 0077 WS4: the resolved method per `LoadAttrMethod` site (see
     /// [`MethodSlot`]). Allocated on the first method-shape hit in this
     /// code object.
@@ -98939,6 +99383,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                     })
                     .collect(),
                 site_ranks: std::sync::OnceLock::new(),
+                blind: std::sync::OnceLock::new(),
                 method_slots: SiteSlots::new(),
                 stamp_slots: SiteSlots::new(),
                 attr_poly: SiteSlots::new(),
