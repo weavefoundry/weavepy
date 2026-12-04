@@ -13651,9 +13651,10 @@ unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
     0
 }
 
-unsafe extern "C" fn h_build_map(at: *mut Object, n: u64) -> u32 {
+unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32 {
     let n = n as usize;
-    // SAFETY: the code passes `2n` initialized stack slots.
+    // SAFETY: the code passes its live state and `2n` initialized stack
+    // slots.
     unsafe {
         if crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
@@ -13662,12 +13663,13 @@ unsafe extern "C" fn h_build_map(at: *mut Object, n: u64) -> u32 {
             return 1;
         }
         // Keys that are natively served values (a `date`, a `datetime`, a
-        // `Decimal`) beside `str` and `int` ones: each by its native hash,
-        // while no two hashes agree (an equal pair is the core loop's to
-        // settle).
+        // `Decimal`) or instances whose `__hash__` is a pure leaf (a frozen
+        // dataclass's) beside `str` and `int` ones: each by its native or
+        // leaf hash, which runs no code, while no two hashes agree (an
+        // equal pair is the core loop's to settle).
         let native_key =
             |k: &Object| matches!(k, Object::Instance(i) if i.cls_raw().native_kind.get() != 0);
-        if (0..n).any(|j| native_key(&*at.add(2 * j))) {
+        if (0..n).any(|j| matches!(&*at.add(2 * j), Object::Instance(_))) {
             let mut hashes = [0i64; 8];
             if n > hashes.len() {
                 return 1;
@@ -13682,6 +13684,10 @@ unsafe extern "C" fn h_build_map(at: *mut Object, n: u64) -> u32 {
                             None => return 1,
                         }
                     }
+                    k @ Object::Instance(_) => match (*(*st).interp).leaf_instance_hash(k) {
+                        Some(h) => h,
+                        None => return 1,
+                    },
                     _ => return 1,
                 };
                 if hashes[..j].contains(&h) {
@@ -30865,7 +30871,7 @@ impl<'a> Lower<'a> {
         let at = self.slot_addr(self.depth - 2 * n);
         let nv = self.b.ins().iconst(types::I64, n as i64);
         let r = self
-            .call(h_build_map as *const () as usize, &[at, nv], true)
+            .call(h_build_map as *const () as usize, &[self.st, at, nv], true)
             .expect("returns");
         let out = self.exit_with(pc, &[], INTERP);
         self.branch_out(r, out);

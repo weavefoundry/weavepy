@@ -46515,13 +46515,15 @@ impl Interpreter {
 
     /// One ask of the `__missing__` gate while it is up: a program that
     /// runs no finalizers (a loop that releases nothing reaches no drain)
-    /// may never notice the last owner die, so every 1,024th ask prunes
-    /// the owners nothing holds. Letting one go only queues what its
+    /// may never notice the last owner die, so every 32nd ask prunes the
+    /// owners no code runs with. (Soon enough that a pure leaf whose
+    /// builtin reads decline while the gate is up keeps its verdict: 64
+    /// declines revoke it for good.) Letting one go only queues what its
     /// release finalizes, which the next safe point drains.
     #[inline(never)]
     fn globals_missing_ask(&self) {
         let n = self.globals_missing_asks.get();
-        if n >= 1024 {
+        if n >= 32 {
             self.globals_missing_asks.set(0);
             self.prune_globals_missing_hooks();
             gc_trace::mark_maybe_dead();
@@ -46594,8 +46596,14 @@ impl Interpreter {
                 return true;
             };
             // The instance's own slot is the "unreferenced" baseline for
-            // the dict, and this table's for the instance.
-            Rc::strong_count(d) > 1 || Rc::strong_count(inst) > 1
+            // the dict. Code runs with the dict as its globals only while
+            // a function or frame holds it (a new `exec` or function over
+            // the instance registers it again), so an owner whose dict
+            // nothing else holds serves no lookup, however many hold the
+            // instance: `annotationlib`'s `_StringifierDict` stays alive
+            // in a cycle with the stringifiers it made, which this
+            // table's reference would keep from any collection.
+            Rc::strong_count(d) > 1
         });
         // With no owner left, builtin lookups take their fast paths again
         // (a `@dataclass` whose annotations needed `annotationlib`'s

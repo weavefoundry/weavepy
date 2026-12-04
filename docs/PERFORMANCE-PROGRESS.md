@@ -5216,6 +5216,26 @@ branch and pull request.
     `super().__init__` 3,353 to 2,907 (about 2,200); `OD.move_to_end(k);
     OD.move_to_end(k, last=False)` 2,730 to 2,515 (about 1,550); `AR[3] +
     AR[-1] + len(AR)` 1,994 to 1,871 (about 1,000).
+  - Dict displays with instance keys, and the gate a dict subclass's
+    `__missing__` raises over builtin lookups. `typing.NamedTuple`
+    evaluates its annotations under `annotationlib`'s `_StringifierDict`,
+    whose `__missing__` may serve builtin names, so builtin reads take
+    their slow paths while it is registered. It stayed registered for
+    good: the stringifiers it makes hold it in a cycle, and the table's
+    own reference kept any collection from freeing it. Meanwhile a pure
+    leaf's builtin reads declined, and 64 declines revoke a leaf for
+    good, so a frozen dataclass defined before a `NamedTuple` lost its
+    pure `__hash__` (`hash((self.a, self.b))`) and every hash of it ran a
+    frame. An owner is now dropped once no function or frame holds its
+    dict, however many hold the owner itself (code runs with the globals
+    only through one), and the gate prunes every 32nd ask rather than
+    every 1,024th. The frame JIT's `BUILD_MAP` also takes instance keys
+    whose `__hash__` is a pure leaf, while no two keys' hashes agree,
+    instead of leaving the compiled code. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses, in a script that defines a `NamedTuple` after the
+    dataclass: `{FZ(i % 7): 1}` 9,604 to 5,647 (about 5,400);
+    `hash(FZ(i, 1))` 6,091 to 4,671 (about 5,250).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
