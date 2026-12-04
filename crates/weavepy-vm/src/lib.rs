@@ -93454,8 +93454,22 @@ fn format_float_scientific(f: f64, prec: usize, upper: bool, p: &ParsedSpec) -> 
     if f.is_infinite() {
         return finish_special(f < 0.0, if upper { "INF" } else { "inf" }, p);
     }
-    // Rust gives e.g. "1.230000e2"; CPython wants "1.230000e+02".
-    let core = normalize_exponent(&exp_exact(f.abs(), prec), upper);
+    // Rust gives e.g. "1.230000e2"; CPython wants "1.230000e+02" (built
+    // so from the shortest digits where they settle it).
+    let core = match exp_digits(f.abs(), prec) {
+        Some((digits, exp)) => {
+            let mut out = String::with_capacity(prec + 8);
+            push_exp_mantissa(&mut out, &digits, prec);
+            out.push(if upper { 'E' } else { 'e' });
+            out.push(if exp < 0 { '-' } else { '+' });
+            if exp.unsigned_abs() < 10 {
+                out.push('0');
+            }
+            out.push_str(itoa::Buffer::new().format(exp.unsigned_abs()));
+            out
+        }
+        None => normalize_exponent(&format!("{:.*e}", prec, f.abs()), upper),
+    };
     let core = if p.alt {
         ensure_decimal_point(&core)
     } else {
@@ -93525,34 +93539,226 @@ fn format_float_general(f: f64, prec: usize, upper: bool, p: &ParsedSpec) -> Str
 /// normal double is under a unit of its 16th digit, so the padded digits
 /// are the nearest), with no exact, big-number formatting.
 fn exp_exact(mag: f64, after: usize) -> String {
-    // The shortest digits first, padded, for a value with a short exact
-    // binary expansion (`0.5`, `100.0`), whose exact digits sit on a
-    // rounding boundary the fast exact algorithm can't settle; any other
-    // value's shortest form is long (`1234.5678`), so its exact digits
-    // come straight from one formatting.
-    let short_mantissa = (mag.to_bits() & ((1 << 52) - 1)).trailing_zeros() >= 24;
-    if after < 15 && (mag == 0.0 || (mag.is_normal() && short_mantissa)) {
-        let short = format!("{mag:e}");
-        if let Some(k) = short.find('e') {
-            let (mant, exp) = (&short[..k], &short[k..]);
-            let mut digits = mant.bytes().filter(u8::is_ascii_digit);
-            let count = mant.bytes().filter(u8::is_ascii_digit).count();
-            if let Some(first) = digits.next() {
-                if count <= after + 1 {
-                    let mut out = String::with_capacity(after + 2 + exp.len());
-                    out.push(char::from(first));
-                    if after > 0 {
-                        out.push('.');
-                        out.extend(digits.map(char::from));
-                        out.extend(std::iter::repeat_n('0', after + 1 - count));
-                    }
-                    out.push_str(exp);
-                    return out;
+    match exp_digits(mag, after) {
+        Some((digits, exp)) => {
+            let mut out = String::with_capacity(after + 8);
+            push_exp_mantissa(&mut out, &digits, after);
+            out.push('e');
+            out.push_str(itoa::Buffer::new().format(exp));
+            out
+        }
+        None => format!("{:.*e}", after, mag),
+    }
+}
+
+/// `d.ddd`, the first `after + 1` of `digits`, the point left out when
+/// none follow it.
+fn push_exp_mantissa(out: &mut String, digits: &[u8; 18], after: usize) {
+    out.push(char::from(digits[0]));
+    if after > 0 {
+        out.push('.');
+        // SAFETY: ASCII digits.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&digits[1..=after]) });
+    }
+}
+
+/// The digits of `mag` (not negative) to `after` places after the point
+/// in exponent form, and the exponent: in integer arithmetic where it
+/// fits, else from the shortest form where that settles it; `None` leaves
+/// it to the general formatter.
+fn exp_digits(mag: f64, after: usize) -> Option<([u8; 18], i32)> {
+    exp_digits_word(mag, after).or_else(|| exp_shortest_digits(mag, after))
+}
+
+/// [`exp_digits`] in 128-bit integer arithmetic, for the common shapes
+/// (at most 17 significant digits of a normal magnitude from about
+/// `1e-20` to `1e38`), as [`fixed_core_word`] formats fixed-point: the
+/// float is `m * 2**e` exactly, so `mag * 10**k` is an exact fraction
+/// whose floor gives the digits, rounded half to even on the exact
+/// remainder. The decimal exponent is estimated from the binary one and
+/// settled on that floor having `after + 1` digits.
+fn exp_digits_word(mag: f64, after: usize) -> Option<([u8; 18], i32)> {
+    if after > 16 || !mag.is_normal() {
+        return None;
+    }
+    let bits = mag.to_bits();
+    let m = u128::from((bits & ((1u64 << 52) - 1)) | 1 << 52);
+    let e = ((bits >> 52) & 0x7ff) as i32 - 1075;
+    let p10 = |n: i32| 10u128.checked_pow(u32::try_from(n).ok()?);
+    // `floor(mag * 10**k)`, and whether the exact rest rounds it up.
+    let scaled = |k: i32| -> Option<(u128, bool)> {
+        let (num, den) = match (k >= 0, e >= 0) {
+            (true, true) => {
+                let n = m.checked_mul(p10(k)?)?;
+                if n.leading_zeros() <= e.unsigned_abs() {
+                    return None;
+                }
+                return Some((n << e, false));
+            }
+            (true, false) => {
+                let n = m.checked_mul(p10(k)?)?;
+                let sh = e.unsigned_abs();
+                if sh >= 128 {
+                    return None;
+                }
+                let (q, r, half) = (n >> sh, n & ((1u128 << sh) - 1), 1u128 << (sh - 1));
+                return Some((q, r > half || (r == half && q & 1 == 1)));
+            }
+            (false, true) => {
+                if m.leading_zeros() <= e.unsigned_abs() {
+                    return None;
+                }
+                (m << e, p10(-k)?)
+            }
+            (false, false) => {
+                let (d, sh) = (p10(-k)?, e.unsigned_abs());
+                if d.leading_zeros() <= sh {
+                    return None;
+                }
+                (m, d << sh)
+            }
+        };
+        let (q, r) = (num / den, num % den);
+        let rest = den - r;
+        Some((q, r > rest || (r == rest && q & 1 == 1)))
+    };
+    let lo = 10u128.pow(after as u32);
+    let hi = lo * 10;
+    // (`78913 / 2**18` is just under log10(2): the estimate is off by one
+    // at most, either way.)
+    let mut exp = ((e + 52) * 78913) >> 18;
+    let mut tries = 0;
+    let (q, up) = loop {
+        tries += 1;
+        if tries > 4 {
+            return None;
+        }
+        let (q, up) = scaled(after as i32 - exp)?;
+        if q >= hi {
+            exp += 1;
+        } else if q < lo {
+            exp -= 1;
+        } else {
+            break (q, up);
+        }
+    };
+    let mut q = q + u128::from(up);
+    if q == hi {
+        // (`9.9996` to `1.000`, a place up.)
+        q = lo;
+        exp += 1;
+    }
+    // (Below `10**17`: a machine word's digits.)
+    let mut v = u64::try_from(q).ok()?;
+    let mut digits = [b'0'; 18];
+    for d in digits[..=after].iter_mut().rev() {
+        *d = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    Some((digits, exp))
+}
+
+/// A float's shortest form (`3.14159e0`), written into a stack buffer.
+struct ShortestBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl std::fmt::Write for ShortestBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// The digits of `mag` (zero, or a normal float) to `after` places after
+/// the point in exponent form, and the exponent, from its shortest form
+/// (the nearest of the shortest strings that read back as `mag`), which
+/// settles the exact rounding in most cases far more cheaply than the
+/// exact algorithm, whose fast half fails often (`3.14159` to four digits)
+/// and whose bignum half is slow. `None` where they don't settle it:
+///
+/// - Shortest digits no more than those asked for are the answer padded
+///   with zeros, while `after` is below 15: half a unit in the last digit
+///   asked for then exceeds half an ulp, the most `mag` and its shortest
+///   digits differ by.
+/// - More digits are rounded, unless the dropped ones are exactly `5` (a
+///   tie in the digits, which `mag` itself may not be). A rounding
+///   boundary strictly between `mag` and its digits would be a string no
+///   longer than them, nearer to `mag`, that reads back as `mag`, which
+///   the shortest and nearest digits rule out; so rounding the digits
+///   rounds `mag`.
+fn exp_shortest_digits(mag: f64, after: usize) -> Option<([u8; 18], i32)> {
+    use std::fmt::Write;
+    if !(mag == 0.0 || mag.is_normal()) {
+        return None;
+    }
+    let mut short = ShortestBuf {
+        buf: [0; 32],
+        len: 0,
+    };
+    write!(short, "{mag:e}").ok()?;
+    let short = &short.buf[..short.len];
+    let k = short.iter().position(|&c| c == b'e')?;
+    let (neg, exp_digits) = match &short[k + 1..] {
+        [b'-', rest @ ..] => (true, rest),
+        rest => (false, rest),
+    };
+    let mut exp: i32 = 0;
+    for &c in exp_digits {
+        exp = exp * 10 + i32::from(c.wrapping_sub(b'0'));
+    }
+    if neg {
+        exp = -exp;
+    }
+    // (At most 17 shortest digits; the answer has at most 15 when padded,
+    // and fewer than the shortest when rounded.)
+    let mut digits = [b'0'; 18];
+    let mut n = 0;
+    for &d in &short[..k] {
+        if d != b'.' {
+            *digits.get_mut(n)? = d;
+            n += 1;
+        }
+    }
+    let want = after + 1;
+    if n == 0 {
+        return None;
+    }
+    if n <= want {
+        if after >= 15 {
+            return None;
+        }
+    } else {
+        let tail = &digits[want..n];
+        if tail == b"5" {
+            return None;
+        }
+        if tail[0] >= b'5' {
+            let mut i = want;
+            loop {
+                if i == 0 {
+                    // (`9.99` to `1.00`, a place up.)
+                    digits[0] = b'1';
+                    exp += 1;
+                    break;
+                }
+                i -= 1;
+                if digits[i] == b'9' {
+                    digits[i] = b'0';
+                } else {
+                    digits[i] += 1;
+                    break;
                 }
             }
         }
     }
-    format!("{:.*e}", after, mag)
+    Some((digits, exp))
 }
 
 fn general_core(mag: f64, prec: usize, upper: bool, exp_hi: i32) -> String {

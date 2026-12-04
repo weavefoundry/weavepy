@@ -14477,11 +14477,12 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
     let kind: weavepy_compiler::CompareKind =
         unsafe { std::mem::transmute((arg & !weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG) as u8) };
     // An answer no Python code computes (see `plain_compare`: numbers,
-    // strings, tuples of them), off the borrowed operands, as
+    // strings, tuples of them), or a plain instance's comparison method
+    // that is a warm pure leaf, off the borrowed operands, as
     // `wpjit_dyn_binop`'s leaf results: no guard can have changed, so
     // none is rechecked.
     // SAFETY: native code staged both operands.
-    if let Some(t) = unsafe { dyn_leaf_compare(jf, ctx, kind) } {
+    if let Some(t) = unsafe { dyn_leaf_compare(jf, ctx, interp, kind) } {
         if to_bool {
             jf.ret_bits = u64::from(t);
             return 0;
@@ -14543,6 +14544,7 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
 unsafe fn dyn_leaf_compare(
     jf: &JitFrame,
     ctx: &CallCtx,
+    interp: &mut crate::Interpreter,
     kind: weavepy_compiler::CompareKind,
 ) -> Option<bool> {
     // SAFETY: per the function contract.
@@ -14557,6 +14559,30 @@ unsafe fn dyn_leaf_compare(
     let (mut ta, mut tb) = (None, None);
     let a = staged_ref(a_bits, a_tag, &ctx.pins, &mut ta)?;
     let b = staged_ref(b_bits, b_tag, &ctx.pins, &mut tb)?;
+    // A plain instance's own method (see
+    // `Interpreter::compare_instance_dunder`), a warm pure leaf, evaluated
+    // on the operands where they are, as the frame JIT's `compare_leaf`
+    // evaluates it: only a `bool` answer is taken (anything else,
+    // `NotImplemented` among them, is the full protocol's, which may run
+    // the method again: a pure leaf has no effects).
+    if let Object::Instance(_) = a {
+        if let Some(f) = crate::Interpreter::compare_instance_dunder(a, b, kind) {
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let code = unsafe { &*f.code.as_ptr() };
+            if code.arg_count != 2
+                || !crate::code_is_pure_leaf(code)
+                || !crate::pure_leaf_warm(code)
+                || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+            {
+                return None;
+            }
+            let ptrs: [*const Object; 2] = [a, b];
+            return match interp.pure_leaf_eval::<false, false>(code, &f, &ptrs)? {
+                Object::Bool(r) => Some(r),
+                _ => None,
+            };
+        }
+    }
     crate::plain_compare(a, b, kind)
 }
 

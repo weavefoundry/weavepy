@@ -5067,9 +5067,15 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
     }
     // SAFETY: two distinct cells, as above.
     let (ia, ib) = unsafe { (ca.peek_mut()?, cb.peek_mut()?) };
+    // What a cursor has left: items, or a string's characters.
+    #[derive(Clone, Copy)]
+    enum Src<'a> {
+        Items(&'a [Object]),
+        Text(&'a str),
+    }
     // A cursor's items from its position, and whether finishing it frees
     // nothing.
-    fn rest(it: &PyIterator) -> Option<(&[Object], bool)> {
+    fn rest(it: &PyIterator) -> Option<(Src<'_>, bool)> {
         match it {
             PyIterator::List {
                 items,
@@ -5078,26 +5084,69 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
             } => {
                 // SAFETY: a read that runs no code.
                 let v = unsafe { items.peek() }?;
-                Some((v.get(*index..).unwrap_or(&[]), Rc::strong_count(items) > 1))
+                Some((
+                    Src::Items(v.get(*index..).unwrap_or(&[])),
+                    Rc::strong_count(items) > 1,
+                ))
             }
-            PyIterator::Tuple { items, index } => Some((items.get(*index..).unwrap_or(&[]), true)),
+            PyIterator::Tuple { items, index } => {
+                Some((Src::Items(items.get(*index..).unwrap_or(&[])), true))
+            }
+            // (`zip("abc", values)`: each character a one-character
+            // string; finishing it frees only text.)
+            PyIterator::Str { s, index } => Some((Src::Text(s.get(*index..)?), true)),
             _ => None,
         }
     }
+    // The items of a source, its characters made strings.
+    enum Items<'a> {
+        Slice(std::slice::Iter<'a, Object>),
+        Chars(std::str::Chars<'a>),
+    }
+    impl Iterator for Items<'_> {
+        type Item = Object;
+        #[inline]
+        fn next(&mut self) -> Option<Object> {
+            match self {
+                Items::Slice(it) => it.next().cloned(),
+                Items::Chars(it) => it.next().map(Object::from_char),
+            }
+        }
+    }
+    fn items(s: Src<'_>) -> Items<'_> {
+        match s {
+            Src::Items(v) => Items::Slice(v.iter()),
+            Src::Text(t) => Items::Chars(t.chars()),
+        }
+    }
     let ((xs, a_free), (ys, b_free)) = (rest(ia)?, rest(ib)?);
-    let n = xs.len().min(ys.len());
-    let first_ends = xs.len() <= ys.len();
+    // (A string's characters counted only as far as the other source
+    // reaches, and one past it.)
+    let bound = match (xs, ys) {
+        (Src::Items(v), Src::Items(w)) => v.len().min(w.len()),
+        (Src::Items(v), _) | (_, Src::Items(v)) => v.len(),
+        _ => MAX_PAIRS,
+    }
+    .min(MAX_PAIRS);
+    let len = |s: Src<'_>| match s {
+        Src::Items(v) => v.len(),
+        Src::Text(t) => t.chars().take(bound + 1).count(),
+    };
+    let (la, lb) = (len(xs), len(ys));
+    let n = la.min(lb);
+    let first_ends = la <= lb;
     if n > MAX_PAIRS || !(if first_ends { a_free } else { b_free }) {
         return None;
     }
-    let keys = &xs[..n];
-    if !keys.iter().all(|k| plain_hashable(k, 0)) {
-        return None;
+    if let Src::Items(v) = xs {
+        if !v[..n].iter().all(|k| plain_hashable(k, 0)) {
+            return None;
+        }
     }
     let mut data = crate::object::DictData::default();
     data.reserve(n);
-    for (k, v) in keys.iter().zip(&ys[..n]) {
-        data.insert(crate::object::DictKey(k.clone()), v.clone());
+    for (k, v) in items(xs).zip(items(ys)).take(n) {
+        data.insert(crate::object::DictKey(k), v);
     }
     // (Keys that mostly repeated leave most of the room unused.)
     if n > 64 && data.len() * 4 < n {
@@ -5107,6 +5156,13 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
     // finds the second finished.)
     let advance = |it: &mut PyIterator, by: usize| match it {
         PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } => *index += by,
+        PyIterator::Str { s, index } => {
+            *index += s[*index..]
+                .chars()
+                .take(by)
+                .map(char::len_utf8)
+                .sum::<usize>();
+        }
         _ => {}
     };
     if first_ends {

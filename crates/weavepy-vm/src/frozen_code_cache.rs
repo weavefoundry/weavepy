@@ -293,18 +293,35 @@ impl weavepy_compiler::CodeBytes for Payload {
             return;
         }
         read(weavepy_compiler::CodeBytes::bytes(self));
+        // (Every [`LINUX_READS_PER_DROP`]th read: a run reads most bodies in
+        // bursts from one module, and dropping the pages after each read
+        // faults them back in for the next.)
         #[cfg(target_os = "linux")]
-        // SAFETY: a read-only file mapping: dropping its page table entries
-        // loses nothing, and the next read faults the pages back in.
-        unsafe {
-            libc::madvise(
-                self.map.as_ptr().cast_mut().cast(),
-                self.map.len(),
-                libc::MADV_DONTNEED,
-            );
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static READS: AtomicU32 = AtomicU32::new(0);
+            if READS.fetch_add(1, Ordering::Relaxed) % LINUX_READS_PER_DROP
+                == LINUX_READS_PER_DROP - 1
+            {
+                // SAFETY: a read-only file mapping: dropping its page table
+                // entries loses nothing, and the next read faults the pages
+                // back in.
+                unsafe {
+                    libc::madvise(
+                        self.map.as_ptr().cast_mut().cast(),
+                        self.map.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
         }
     }
 }
+
+/// The body reads between drops of a mapping's pages on Linux (see
+/// `Payload::read`).
+#[cfg(target_os = "linux")]
+const LINUX_READS_PER_DROP: u32 = 64;
 
 #[cfg(target_os = "macos")]
 impl Drop for Payload {

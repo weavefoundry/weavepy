@@ -5082,6 +5082,48 @@ branch and pull request.
     Still slower: `{**d}` copies the table at its exact size, so the
     first listed key regrows it, and the empty display dict costs about
     120 instructions to build.
+  - Exponent formatting, tier-2 instance comparisons, `dict(zip(text,
+    ...))`, and code-cache page drops on Linux. A float in exponent form
+    (`format(x, ".3e")`, `"%e"`, `E`, and the `g` forms that choose it)
+    took Rust's exact formatter, whose fast half fails often (`3.14159`
+    to four digits) and whose bignum fallback costs over a thousand
+    instructions; its digits now come from 128-bit integer arithmetic,
+    as fixed-point already did: the float is `m * 2**e` exactly, so
+    `x * 10**k` is an exact fraction whose floor gives the digits,
+    rounded half to even on the exact remainder, the decimal exponent
+    estimated from the binary one and settled on the digit count. Up to
+    17 significant digits of magnitudes from about `1e-20` to `1e38` take
+    it; others take the shortest digits where those settle the rounding,
+    else the old formatter. `tests/regrtest/test_float_exponent_format.py`
+    checks the result against the exact value rounded with `Fraction`,
+    and 200,000 random floats in 19 formats matched CPython's output
+    byte for byte. A comparison in a loop tier 2 compiles, of a plain
+    instance whose class's comparison method is a warm pure leaf (a
+    dataclass's `__eq__` or ordering), now evaluates the leaf on the
+    operands where they are, as the frame JIT's comparison site does,
+    instead of the general rich comparison
+    (`tests/regrtest/test_tier2_instance_compare_leaf.py`).
+    `dict(zip(keys, values))` built in one step only from lists and
+    tuples; a string source now joins them, each character a
+    one-character string, the iterators left where the general zip
+    leaves them (`tests/regrtest/test_dict_zip_text_sources.py`). On
+    Linux the frozen code cache dropped its mapping's pages after every
+    function body it read, so the next read faulted them back in; it
+    now drops them every 64 reads, as macOS already did, which cuts
+    start-up (`weavepy -c pass`) from 12.6 to 10.7 ms and the everyday
+    battery's `argparse_ops` by 5%, `logging_ops` by 5% and
+    `email_html_ops` by 2% (container medians of 15 interleaved runs)
+    for 0.3 MB more peak memory at start-up and 2 to 4 MB in the larger
+    runs. On macOS, in instructions per iteration, the previous build to
+    this one with CPython's figure in parentheses: `format(x, ".3e")`
+    4,008 to 1,801 (3,226); `"%.6e" % (0.1 + 0.2)` 4,179 to 3,124
+    (3,210); `f"{z:.2E}"` 2,525 to 1,780 (3,029); `format(y, ".4g")`
+    3,818 to 2,076 (2,450); `a == DC(1, 2)` of a dataclass in a tier-2
+    loop 4,470 to 3,407 (2,627); `a < OD(1, i)` of an ordered one 5,000
+    to 4,063 (3,187); `dict(zip("abc", L))` 5,576 to 3,983 (4,201); of
+    ten characters 10,208 to 6,445 (7,146); `dict(zip(L, text))` 10,368
+    to 6,631 (7,221). Still slower: constructing the dataclass in a
+    tier-2 loop, which most of that comparison loop now is.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
