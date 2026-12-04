@@ -418,7 +418,12 @@ fn enter<const EFFECT: bool>(
     }
     let v = value(ctx.out[0], ctx.out[1]);
     // In place: registers point into the scratch, which must not move.
-    Some(interp.plan_finish::<EFFECT>(code, ext, plan, &ctx.owned, &mut ctx.pend, v))
+    let r = interp.plan_finish::<EFFECT>(code, ext, plan, &ctx.owned, &mut ctx.pend, v);
+    // (Usually nothing is held or buffered: no drop call then.)
+    if ctx.owned.n == 0 && ctx.pend.n == 0 {
+        std::mem::forget(ctx);
+    }
+    Some(r)
 }
 
 // ---- helpers (the interpreter's operations, for native code) ----------

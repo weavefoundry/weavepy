@@ -4956,6 +4956,35 @@ branch and pull request.
     a method load and a call for each miss. One divergence found and
     left alone: a subclass that declares a base's slot name again
     shares the base's storage, where CPython keeps two.
+  - A native adapter's call of a warm Python leaf function (`map(f,
+    xs)`, `filter(f, xs)`, `sorted(xs, key=f)`, `max(xs, key=f)`)
+    enters the function's compiled leaf code with its checks made in
+    one place: the function's current code is a warm general leaf
+    called with exactly its parameters, its frameless evaluations
+    haven't given up, and no trace hook is set. A call the code
+    declines counts as a miss and takes the full call, as before.
+    `list(map(f, xs))` and `map(f, xs, ys)` over plain sequences step
+    each item with one view of the cursor, release scalar items with
+    no call, and run a two-source map of a Python function in bulk,
+    as the builtin lane already did; `sum()` of a native adapter takes
+    each step that runs no code straight, without the general
+    iterator layers. The previous change's lane for a polymorphic
+    attribute read also skipped a published dict's hint and scanned
+    the other classes' entries on every read, which cost
+    `csv.DictReader` 400 instructions a row; it now consults the hint
+    first. `tests/regrtest/test_warm_leaf_adapter_callbacks.py` checks
+    declined and raising items, a `__code__` swapped between drains
+    and mid-drain, replaced defaults, `StopIteration` from the
+    callback, unequal and strict sources, the same iterator given
+    twice, generator sources, heap items, and a trace hook. On macOS,
+    in instructions per item, the previous build to this one with
+    CPython's figure in parentheses: `list(map(f, xs))` 959 to 777
+    (767); `list(map(f, xs, ys))` 1,279 to 987 (862), and of a lambda
+    1,379 to 988 (914); `sum(map(f, xs, ys))` 1,254 to 1,043 (779);
+    `starmap` 1,160 to 1,068 (773); `list(filter(f, xs))` 1,069 to
+    977 (731); `sorted(xs, key=f)` 907 to 824 (757); `max(xs,
+    key=f)` 775 to 698 (742); a `for` over `map(f, xs)` 1,007 to 904
+    (733); a `csv.DictReader` row 12,164 to 11,529 (12,215).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

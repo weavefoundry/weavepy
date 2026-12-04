@@ -12362,6 +12362,28 @@ impl PyIterator {
         }
     }
 
+    /// Whether [`Self::pure_next`] has an item to give.
+    #[inline(always)]
+    pub fn pure_has_next(&self) -> bool {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.is_some_and(|xs| *index < xs.len())
+            }
+            PyIterator::Tuple { items, index } => *index < items.len(),
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => (*step > 0 && current < stop) || (*step < 0 && current > stop),
+            _ => false,
+        }
+    }
+
     /// [`Self::pure_peek`] and [`Self::pure_skip`] in one, for the plain
     /// cursors (a list's with no owner, a tuple's, a range's): the next
     /// item, stepped past. `None`, changing nothing, when there is none or

@@ -10729,11 +10729,15 @@ unsafe fn field_hit_slow<'a>(
             if let Some((k, v)) = inst.attr_peek_index(ix as usize) {
                 if crate::slot_name_matches(code, name, k) {
                     // A split instance's position is its class's name's,
-                    // for every instance at this version.
-                    if inst.dict.published().is_none()
-                        && inst
-                            .split_field(ix as usize)
-                            .is_some_and(|f| std::ptr::eq(f, v))
+                    // for every instance at this version; a published
+                    // dict's is its hint's (see `pub_hit`, which checks
+                    // the entry again), so the site's next read stops
+                    // short of here.
+                    if published {
+                        site.pub_hint.set((ver, ix));
+                    } else if inst
+                        .split_field(ix as usize)
+                        .is_some_and(|f| std::ptr::eq(f, v))
                     {
                         field_remember(site, ver, ix);
                     }
@@ -10751,6 +10755,7 @@ unsafe fn field_hit_slow<'a>(
             if want == ver {
                 if let Some((k, v)) = inst.attr_peek_index(key_idx as usize) {
                     if crate::slot_name_matches(code, name, k) {
+                        site.pub_hint.set((ver, key_idx));
                         return Some(v);
                     }
                 }
@@ -11464,6 +11469,11 @@ unsafe fn field_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> 
         if want == ver && want != 0 && idx & crate::SLOT_FIELD == 0 {
             return inst.split_field(idx as usize);
         }
+        // (A published dict's fields are its hint's: the entries below
+        // place split fields.)
+        if inst.dict.published().is_some() {
+            return pub_hit(site, inst);
+        }
         if ver != 0 {
             for e in &site.field2 {
                 let (want, idx) = e.get();
@@ -11471,9 +11481,6 @@ unsafe fn field_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> 
                     return inst.split_field(idx as usize);
                 }
             }
-        }
-        if inst.dict.published().is_some() {
-            return pub_hit(site, inst);
         }
         None
     }
@@ -11753,7 +11760,12 @@ unsafe fn slot_field_hit<'a>(
             }
         }
     }
-    // (The site's other classes: see `field_remember`.)
+    // (The site's other classes: see `field_remember`. Only
+    // `slot_field_resolve` leaves a member's entry, for a class with a
+    // layout.)
+    if inst.cls_raw().slot_layout.get().is_none_or(Option::is_none) {
+        return None;
+    }
     for e in &site.field2 {
         let (want, idx) = e.get();
         if want == ver && idx & crate::SLOT_FIELD != 0 {

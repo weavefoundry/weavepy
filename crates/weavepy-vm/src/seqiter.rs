@@ -152,8 +152,12 @@ impl Interpreter {
     ) -> Result<Option<Object>, RuntimeError> {
         if let Object::Iter(c) = it {
             let mut cur = c.borrow_mut();
-            // (A list's or tuple's cursor with an item left: the item, in
-            // one view; the end and every other cursor, the full step.)
+            // (A list's, tuple's or range's cursor with an item left: the
+            // item, in one view; the end and every other cursor, the full
+            // step.)
+            if let Some(v) = cur.pure_next() {
+                return Ok(Some(v));
+            }
             if let Some(v) = cur.pure_peek() {
                 cur.pure_skip();
                 return Ok(Some(v));
@@ -580,16 +584,24 @@ impl Interpreter {
             _ => None,
         };
         if let Some((b, kind, x, y, first, strict)) = pair_leaf {
-            while let (Some(a), Some(c)) = (cursor_peek(&x), cursor_peek(&y)) {
-                if cursor_advance(&x).is_none() || cursor_advance(&y).is_none() {
-                    break;
-                }
-                let args = [a, c];
+            loop {
+                let args = match cursor_pair_next(&x, &y) {
+                    Some((a, c)) => [a, c],
+                    // (A `str`'s or `bytes`' cursor, peeked then stepped.)
+                    None => match (cursor_peek(&x), cursor_peek(&y)) {
+                        (Some(a), Some(c))
+                            if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
+                        {
+                            [a, c]
+                        }
+                        _ => break,
+                    },
+                };
                 let r = match self.leaf_builtin_call(kind, &b, &args) {
                     Some(Ok(r)) => {
                         let [a, c] = args;
-                        self.release(a);
-                        self.release(c);
+                        self.release_item(a);
+                        self.release_item(c);
                         Ok(r)
                     }
                     // (Both items are taken: the full call answers them.)
@@ -603,6 +615,59 @@ impl Interpreter {
             }
             // (The first source's end, a plain cursor's, ends a map that
             // isn't strict, as `zip`'s does: see `lazy_stops_quietly`.)
+            return Ok(!strict && cursor_at_end(&first));
+        }
+        // `map(f, xs, ys)` of a Python leaf function over two plain cursors
+        // (`map(lambda a, b: a * b, xs, ys)`), as the builtin's lane above
+        // runs: each pair through the leaf in place (its native code, once
+        // warm), a pair it declines through the full call.
+        let pair_fn = match &*l.state.borrow() {
+            LazyIterKind::Map {
+                func: func @ Object::Function(_),
+                iters,
+                strict,
+                ..
+            } if pure_callback_maybe(func) => match iters.as_slice() {
+                [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => {
+                    Some((func.clone(), x.clone(), y.clone(), first.clone(), *strict))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((func, x, y, first, strict)) = pair_fn {
+            if let Some(n) = x.try_borrow().ok().and_then(|c| c.remaining()) {
+                out.reserve(n);
+            }
+            loop {
+                let args = match cursor_pair_next(&x, &y) {
+                    Some((a, c)) => [a, c],
+                    // (A `str`'s or `bytes`' cursor, peeked then stepped.)
+                    None => match (cursor_peek(&x), cursor_peek(&y)) {
+                        (Some(a), Some(c))
+                            if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
+                        {
+                            [a, c]
+                        }
+                        _ => break,
+                    },
+                };
+                let r = match self.pure_callback_fn(&func, &args, true) {
+                    Some(r) => {
+                        let [a, c] = args;
+                        self.release_item(a);
+                        self.release_item(c);
+                        Ok(r)
+                    }
+                    // (Both items are taken: the full call answers them.)
+                    None => self.call(&func, &args, &[], globals),
+                };
+                match r {
+                    Ok(r) => out.push(r),
+                    Err(e) if is_stop_iteration(&e) => return Ok(true),
+                    Err(e) => return Err(e),
+                }
+            }
             return Ok(!strict && cursor_at_end(&first));
         }
         let (func, source, filter) = match &*l.state.borrow() {
@@ -964,6 +1029,36 @@ impl Interpreter {
                         Ok(r)
                     }
                     _ => self.seq_call1(&func, v, globals),
+                };
+                match r {
+                    Ok(r) => out.push(r),
+                    Err(e) => return stop(e),
+                }
+            }
+        }
+        // A Python function (`list(map(f, xs))`): each item straight
+        // through a warm leaf's native code; an item it declines takes
+        // the full call, and a function that isn't such a leaf (now, or
+        // any more) the general callback's lanes.
+        #[cfg(feature = "jit")]
+        if let Object::Function(f) = &func {
+            loop {
+                let v = match self.seq_step_source(&source, globals) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(true),
+                    Err(e) => return stop(e),
+                };
+                let r = match self.leaf_fast_call(f, None, std::slice::from_ref(&v), true) {
+                    Some(Some(r)) => {
+                        self.release_item(v);
+                        Ok(r)
+                    }
+                    Some(None) => {
+                        let mut args = self.pooled_scratch();
+                        args.push(v);
+                        self.call_python_owned(f, args, Vec::new())
+                    }
+                    None => self.seq_call1(&func, v, globals),
                 };
                 match r {
                     Ok(r) => out.push(r),
@@ -5560,6 +5655,26 @@ fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
     unsafe { c.peek() }?.pure_peek()
 }
 
+/// The next items of two distinct plain cursors (a list's, a tuple's or a
+/// range's each), both stepped past: `None`, neither touched, unless both
+/// have one.
+#[inline]
+fn cursor_pair_next(
+    x: &Rc<RefCell<PyIterator>>,
+    y: &Rc<RefCell<PyIterator>>,
+) -> Option<(Object, Object)> {
+    // SAFETY: reads and steps that run no code, on two distinct cells (the
+    // callers' check); the views end with this call.
+    let (cx, cy) = unsafe { (x.peek_mut()?, y.peek_mut()?) };
+    if !cy.pure_has_next() {
+        return None;
+    }
+    let a = cx.pure_next()?;
+    // (Promised just above.)
+    let c = cy.pure_next().unwrap_or(Object::None);
+    Some((a, c))
+}
+
 /// Step past the item [`cursor_peek`] found.
 #[inline]
 fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
@@ -5586,6 +5701,31 @@ pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
 }
 
 impl Interpreter {
+    /// [`Self::release`] for an adapter's item: a scalar's is nothing,
+    /// with no call.
+    #[inline(always)]
+    fn release_item(&self, v: Object) {
+        if v.strong_word().is_none() {
+            std::mem::forget(v);
+        } else {
+            self.release(v);
+        }
+    }
+
+    /// [`Self::pure_callback`] for an adapter's step, a Python function's
+    /// warm leaf entered first and directly (see
+    /// [`Self::leaf_fast_call`]).
+    #[inline(always)]
+    fn pure_callback_fn(&self, func: &Object, args: &[Object], effects: bool) -> Option<Object> {
+        #[cfg(feature = "jit")]
+        if let Object::Function(f) = func {
+            if let Some(r) = self.leaf_fast_call(f, None, args, args.len() == 1) {
+                return r;
+            }
+        }
+        self.pure_callback(func, args, effects)
+    }
+
     /// `func(*args)` for an adapter's callback when the call runs no Python
     /// code: a warm pure-leaf function or a bound method over one (evaluated
     /// in place, as the core loop calls one), a registered leaf builtin or a
@@ -5624,12 +5764,19 @@ impl Interpreter {
         match func {
             // (A lambda that reads one part of its argument, read here.)
             Object::Function(f) => match args {
-                [x] => match crate::lambda_part(f) {
-                    Some(shape) => {
-                        crate::part_value(&shape, x).or_else(|| self.call_pure_leaf(f, args))
+                [x] => {
+                    // (A warm leaf that reads no part: its native code.)
+                    #[cfg(feature = "jit")]
+                    if let Some(r) = self.leaf_fast_call(f, None, args, true) {
+                        return r;
                     }
-                    None => self.call_pure_leaf(f, args),
-                },
+                    match crate::lambda_part(f) {
+                        Some(shape) => {
+                            crate::part_value(&shape, x).or_else(|| self.call_pure_leaf(f, args))
+                        }
+                        None => self.call_pure_leaf(f, args),
+                    }
+                }
                 _ => self.call_pure_leaf(f, args),
             },
             // (As the core loop's leaf builtin lane admits them: a function,
@@ -6216,13 +6363,13 @@ impl Interpreter {
             LazyIterKind::Map { func, iters, .. } => match iters.as_slice() {
                 [Object::Iter(c)] => {
                     let v = cursor_peek(c)?;
-                    let r = self.pure_callback(func, std::slice::from_ref(&v), true)?;
+                    let r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
                     cursor_advance(c)?;
                     Some(Some(r))
                 }
                 [Object::Iter(a), Object::Iter(b)] if !Rc::ptr_eq(a, b) => {
                     let args = [cursor_peek(a)?, cursor_peek(b)?];
-                    let r = self.pure_callback(func, &args, true)?;
+                    let r = self.pure_callback_fn(func, &args, true)?;
                     cursor_advance(a)?;
                     cursor_advance(b)?;
                     Some(Some(r))
@@ -6238,7 +6385,9 @@ impl Interpreter {
                     Object::None => scalar_truth(&v)?,
                     Object::Type(t) if Rc::ptr_eq(t, &builtin_types().bool_) => scalar_truth(&v)?,
                     // (The truth test may yet decline: no effects.)
-                    f => scalar_truth(&self.pure_callback(f, std::slice::from_ref(&v), false)?)?,
+                    f => {
+                        scalar_truth(&self.pure_callback_fn(f, std::slice::from_ref(&v), false)?)?
+                    }
                 };
                 cursor_advance(c)?;
                 if keep {
@@ -6255,7 +6404,7 @@ impl Interpreter {
                 let Object::Tuple(t) = &v else {
                     return None;
                 };
-                let r = self.pure_callback(func, t, true)?;
+                let r = self.pure_callback_fn(func, t, true)?;
                 cursor_advance(c)?;
                 Some(Some(r))
             }

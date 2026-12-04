@@ -54203,6 +54203,22 @@ impl Interpreter {
             }
             return Ok(total.finish());
         }
+        // A native adapter (`sum(map(f, xs, ys))`): each step that runs no
+        // code taken straight, the rest through the adapter's full step.
+        if let Object::LazyIter(l) = &iter {
+            loop {
+                let x = match self.lazy_core_next(l) {
+                    Some(Some(x)) => x,
+                    Some(None) => break,
+                    None => match self.lazy_iter_next(l, globals)? {
+                        Some(x) => x,
+                        None => break,
+                    },
+                };
+                total.add(self, x)?;
+            }
+            return Ok(total.finish());
+        }
         // Stream the live iterator. Addition can mutate the source or
         // raise, so don't consume later elements or request a length hint.
         while let Some(x) = self.iter_next(&iter, globals)? {
@@ -74483,6 +74499,12 @@ impl Interpreter {
         args: &[Object],
     ) -> Option<Object> {
         const MAX_ARGS: usize = 6;
+        // (A warm general leaf called with exactly its parameters: its
+        // native code, every check made once.)
+        #[cfg(feature = "jit")]
+        if let Some(r) = self.leaf_fast_call(f, recv, args, false) {
+            return r;
+        }
         // SAFETY: a function's code is only replaced under the GIL, and
         // nothing here runs code that could replace it.
         let code = unsafe { &*f.code.as_ptr() };

@@ -1694,6 +1694,86 @@ impl Interpreter {
         Some(r)
     }
 
+    /// A native caller's positional call of `f` (after `recv`, when
+    /// given) straight in its plan's native code, when `f`'s code is a
+    /// warm general pure leaf called with exactly its parameters: the
+    /// checks `Interpreter::call_pure_leaf_with` and
+    /// `Interpreter::pure_leaf_call` make, each made once and in one
+    /// place (a callback's call, `map(f, xs)` or `key=f`, is then the
+    /// native code and little else). The outer `None` leaves the call to
+    /// that path, nothing decided (with `part`, a code whose part shape
+    /// isn't settled as none too: see `lambda_part`); otherwise the
+    /// result, or `None` inside having done nothing observable.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    pub(crate) fn leaf_fast_call(
+        &self,
+        f: &crate::object::PyFunction,
+        recv: Option<&Object>,
+        args: &[Object],
+        part: bool,
+    ) -> Option<Option<Object>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MAX_ARGS: usize = 6;
+        // SAFETY: a function's code is only replaced under the GIL, and
+        // nothing here runs code that could replace it.
+        let code = unsafe { &*f.code.as_ptr() };
+        let n = args.len() + usize::from(recv.is_some());
+        if code.jit_hint.pure_leaf() != Some(true)
+            || n != code.arg_count as usize
+            || n > MAX_ARGS
+            || code.jit_hint.lean_entries() <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
+        {
+            return None;
+        }
+        let ext = crate::code_vm_ext_existing(code)?;
+        if ext.pure_leaf.load(Relaxed) != 2 || (part && !matches!(ext.part_shape.get(), Some(None)))
+        {
+            return None;
+        }
+        let plan = ext.leaf_plan.get()?.as_deref()?;
+        if n != usize::from(plan.nargs) || n != crate::leaf_arity(code) {
+            return None;
+        }
+        // (A code whose evaluations gave up counts its skips and retries
+        // on the general path.)
+        let tries = ext.leaf_tries.load(Relaxed);
+        let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+        if (bails >= crate::LEAF_BAIL_LIMIT && bails > done)
+            || crate::trace::any_observers_active()
+            || !self.inline_calls_ok()
+        {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
+        let mut k = 0;
+        if let Some(r) = recv {
+            ptrs[0] = r;
+            k = 1;
+        }
+        for a in args {
+            ptrs[k] = a;
+            k += 1;
+        }
+        let depth = crate::recursion::current_depth();
+        let r = match jit::run_compiled::<false>(self, code, ext, plan, f, &ptrs[..n], depth)? {
+            Some(LeafRet::Borrowed(v)) => to_object(v),
+            Some(LeafRet::Owned(o)) => Some(o),
+            None => None,
+        };
+        let bump = if r.is_some() {
+            code.jit_hint.note_leaf_hit();
+            1
+        } else {
+            code.jit_hint.note_leaf_miss();
+            1 << 32
+        };
+        if bails < u64::from(u32::MAX) && done < u64::from(u32::MAX) {
+            ext.leaf_tries.store(tries + bump, Relaxed);
+        }
+        Some(r)
+    }
+
     /// [`Self::leaf_run`] with its result borrowed when the caller may
     /// (see [`LeafRet`]).
     #[inline(never)]
