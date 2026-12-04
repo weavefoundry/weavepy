@@ -1862,6 +1862,33 @@ impl<V> Table<V> {
             return;
         }
         let (lo, hi) = (from.min(to), from.max(to));
+        // A run that is a good share of the table (`move_to_end(k,
+        // last=False)` of a small dict): one pass over the slots, each
+        // renumbered by its old index alone, with no probe and no list of
+        // places.
+        if (hi - lo + 1) * 4 > self.nslots() {
+            let (lo1, hi1) = (lo as u64 + 1, hi as u64 + 1);
+            let (from1, to1) = (from as u64 + 1, to as u64 + 1);
+            for s in self.slot_words_mut() {
+                let ix = *s & IX_MASK;
+                if (lo1..=hi1).contains(&ix) {
+                    let new = if ix == from1 {
+                        to1
+                    } else if from < to {
+                        ix - 1
+                    } else {
+                        ix + 1
+                    };
+                    *s = (*s & !IX_MASK) | new;
+                }
+            }
+            if from < to {
+                self.entries[from..=to].rotate_left(1);
+            } else {
+                self.entries[to..=from].rotate_right(1);
+            }
+            return;
+        }
         // Locate every affected slot before renumbering any.
         let at: Vec<usize> = (lo..=hi)
             .map(|k| self.slot_of(self.entries[k].hash, k))

@@ -2151,16 +2151,19 @@ fn array_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv, Object::Int(index)] = args else {
         return None;
     };
-    let (typecode, buf) = array_parts(recv)?;
-    let size = array_item_size(typecode)?;
-    let buf = buf.try_borrow().ok()?;
-    let n = (buf.len() / size) as i64;
-    let at = if *index < 0 { *index + n } else { *index };
-    if !(0..n).contains(&at) {
-        return None;
-    }
-    let off = at as usize * size;
-    array_item_read(typecode, &buf[off..off + size]).map(Ok)
+    // (The buffer borrowed where the slots hold it: no count taken.)
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        let n = (buf.len() / size) as i64;
+        let at = if *index < 0 { *index + n } else { *index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        array_item_read(typecode, &buf[off..off + size])
+    })
+    .map(Ok)
 }
 
 /// `a[i:j] = b` for another array of the same typecode: the run's bytes
@@ -2199,18 +2202,19 @@ fn array_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv, Object::Int(index), value] = args else {
         return None;
     };
-    let (typecode, buf) = array_parts(recv)?;
-    let mut packed = [0u8; 8];
-    let size = array_item_write(typecode, value, &mut packed)?;
-    let mut buf = buf.try_borrow_mut().ok()?;
-    let n = (buf.len() / size) as i64;
-    let at = if *index < 0 { *index + n } else { *index };
-    if !(0..n).contains(&at) {
-        return None;
-    }
-    let off = at as usize * size;
-    buf[off..off + size].copy_from_slice(&packed[..size]);
-    Some(Ok(Object::None))
+    with_array(recv, |typecode, buf| {
+        let mut packed = [0u8; 8];
+        let size = array_item_write(typecode, value, &mut packed)?;
+        let mut buf = buf.try_borrow_mut().ok()?;
+        let n = (buf.len() / size) as i64;
+        let at = if *index < 0 { *index + n } else { *index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        buf[off..off + size].copy_from_slice(&packed[..size]);
+        Some(Ok(Object::None))
+    })
 }
 
 /// `a.append(v)` for a plain value the item holds, while no view of the
@@ -2236,10 +2240,11 @@ fn array_len_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv] = args else {
         return None;
     };
-    let (typecode, buf) = array_parts(recv)?;
-    let size = array_item_size(typecode)?;
-    let n = buf.try_borrow().ok()?.len() / size;
-    Some(Ok(Object::Int(n as i64)))
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let n = buf.try_borrow().ok()?.len() / size;
+        Some(Ok(Object::Int(n as i64)))
+    })
 }
 
 /// An array iterator's next item while it has one (its end, and an

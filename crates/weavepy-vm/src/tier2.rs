@@ -7660,6 +7660,31 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
         native_table = ctx.native.clone();
     }
 
+    // A class whose `__init__` only stores its parameters, which the
+    // interpreter or the frame JIT proved: the instance built with its
+    // fields in place, as they build it, with no `__init__` frame. No
+    // Python code runs, so no guard can have moved.
+    if expect_tag == SlotTag::ObjPin as u32 {
+        if let Some((Object::Type(ty), _)) = ctx.callees.get(token as usize) {
+            let pins = &ctx.pins;
+            let inst = interp.store_init_call(ty, argc as usize, ctx.depth_cell, |j| {
+                // SAFETY: native code wrote `argc` entries (`j` counts
+                // from 1).
+                let (bits, tag) = unsafe { (*jf.call_args.add(j - 1), *jf.call_tags.add(j - 1)) };
+                unpack_pins(bits, tag, pins)
+            });
+            if let Some(inst) = inst {
+                if let Some(bits) = obj_ret_bits(&inst, &mut ctx.pins, &mut ctx.pin_memo) {
+                    jf.ret_bits = bits;
+                    jf.ret_tag = expect_tag;
+                    return CallStatus::Ok as i64;
+                }
+                ctx.parked = Some(inst);
+                return CallStatus::Boxed as i64;
+            }
+        }
+    }
+
     // Interpreter path: arbitrary Python runs on behalf of this
     // activation, so burned-in resolutions must be revalidated after
     // the call (RFC 0067 WS1's dirtiness discipline).

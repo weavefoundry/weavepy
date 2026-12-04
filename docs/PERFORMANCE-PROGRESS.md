@@ -5193,6 +5193,29 @@ branch and pull request.
     a[2:5] = [0]; del a[0]` 4,562 to 3,731 (about 2,250). With the JITs
     on: `json.loads` of a three-key object 16,146 to 15,833 (about
     15,100).
+  - Constructors in tier 2, fresh instances' fields, and two container
+    methods. A loop that both builds an instance and compares it
+    (`DC(i) == DCI`) is one tier 2 compiles, and its constructor call went
+    through the generic `instantiate` and a lean `__init__` frame, about
+    2,000 instructions more than the frame JIT's. Tier 2 now builds an
+    instance whose `__init__` only stores its parameters as the frame JIT
+    does, filling the fields in place with no `__init__` frame. Reading a
+    field of a fresh instance (`P(i).a`), whose release is its last, took
+    the slow helper's ten other checks before the same field read; that
+    read now comes first, and every early answer of the slow helper runs
+    a finalizer or a weak reference's callback the release queued before
+    the next instruction (a polymorphic site's answer ran `__del__` late).
+    `array` subscripts and `len()` read the buffer where the array holds
+    it, with no count taken, and `OrderedDict.move_to_end(k, last=False)`
+    renumbers a run that is a good share of the table in one pass over
+    its slots. On macOS, in instructions per iteration, the previous
+    build to this one with CPython's figure in parentheses: `DC(i) == DCI`
+    of a dataclass 4,692 to 2,842 (about 2,900); the same of a plain class
+    with its own `__eq__` 5,492 to 3,289 (about 3,050); `t += P(i).a`
+    2,268 to 1,519 (about 1,500); `t += D(i).a` through
+    `super().__init__` 3,353 to 2,907 (about 2,200); `OD.move_to_end(k);
+    OD.move_to_end(k, last=False)` 2,730 to 2,515 (about 1,550); `AR[3] +
+    AR[-1] + len(AR)` 1,994 to 1,871 (about 1,000).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

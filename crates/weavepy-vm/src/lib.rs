@@ -22844,20 +22844,127 @@ impl Interpreter {
         callee_slot: usize,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> bool {
+        let args = self_slot + 1;
+        let Some(inst) = self.store_init_build(
+            ty,
+            plan,
+            init,
+            code,
+            prove,
+            argc,
+            missing,
+            depth_cell,
+            |j, last| {
+                let slot = &mut frame.stack[args + j - 1];
+                if last {
+                    std::mem::replace(slot, Object::Unbound)
+                } else {
+                    slot.clone()
+                }
+            },
+        ) else {
+            return false;
+        };
+        // The class, the self slot and the arguments the stores left.
+        // SAFETY: the operands leave the stack, each released once.
+        unsafe {
+            let base = frame.stack.as_ptr();
+            let n = frame.stack.len();
+            frame.stack.set_len(callee_slot);
+            for k in callee_slot..n {
+                let o = base.add(k).read();
+                if !matches!(o, Object::Unbound) {
+                    self.release(o);
+                }
+            }
+        }
+        frame.stack.push(inst);
+        true
+    }
+
+    /// Tier 2's call of the class `ty` with `argc` arguments, `arg(j)`
+    /// the `j`th (from 1), when its `__init__` only stores them (see
+    /// [`Self::core_store_init`], whose proved plan it needs): the fresh
+    /// instance, with no `__init__` frame and no Python code run. `None`
+    /// touches nothing.
+    pub(crate) fn store_init_call(
+        &self,
+        ty: &Rc<TypeObject>,
+        argc: usize,
+        depth_cell: *const std::cell::Cell<usize>,
+        arg: impl Fn(usize) -> Object,
+    ) -> Option<Object> {
+        // (The checks the frame JIT's lane makes, see `ctor_store_init`.)
+        if ty.flags.is_builtin
+            || self.lean_snapshot().is_none()
+            || !self.inline_calls_ok()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Self::metaclass_calls_like_type(ty)
+        {
+            return None;
+        }
+        // SAFETY: a guard-free read of the memoized plan, cloned before
+        // anything runs.
+        let plan = match unsafe { ty.instance_plan.peek() }.and_then(Option::as_ref) {
+            Some((ver, plan))
+                if *ver == ty.attr_version.get()
+                    && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1 =>
+            {
+                plan.clone()
+            }
+            _ => return None,
+        };
+        let (init, init_code) = plan.lean_init.as_ref()?;
+        // SAFETY: GIL-serialized raw read of the function's code cell; only
+        // the pointer is compared.
+        if !std::ptr::eq(
+            unsafe { Rc::as_ptr(&*init.code.as_ptr()) },
+            Rc::as_ptr(init_code),
+        ) {
+            return None;
+        }
+        let missing = Self::missing_defaults(init, init_code, argc + 1)?;
+        self.store_init_build(
+            ty,
+            &plan,
+            init,
+            init_code,
+            false,
+            argc,
+            missing,
+            depth_cell,
+            |j, _| arg(j),
+        )
+    }
+
+    /// [`Self::core_store_init`]'s instance, its arguments from `arg(j,
+    /// last)`, the `j`th (from 1), taken on its last use.
+    #[allow(clippy::too_many_arguments)]
+    fn store_init_build(
+        &self,
+        ty: &Rc<TypeObject>,
+        plan: &crate::types::InstancePlan,
+        init: &Rc<crate::object::PyFunction>,
+        code: &Rc<CodeObject>,
+        prove: bool,
+        argc: usize,
+        missing: usize,
+        depth_cell: *const std::cell::Cell<usize>,
+        mut arg: impl FnMut(usize, bool) -> Object,
+    ) -> Option<Object> {
         let Some(shape) = code_store_init(code) else {
             // (No store-only shape, for this class version's `__init__`.)
             if prove {
                 plan.store_init
                     .store(2, std::sync::atomic::Ordering::Relaxed);
             }
-            return false;
+            return None;
         };
-        let Some(slots) = code_vm_ext(code)
+        let slots = code_vm_ext(code)
             .filter(|e| e.field_slots.is_allocated())
-            .map(|e| e.field_slots.view())
-        else {
-            return false;
-        };
+            .map(|e| e.field_slots.view())?;
         let ver = ty.attr_version.get();
         if argc + 1 + missing != code.arg_count as usize
             || ty.flags.is_builtin
@@ -22869,7 +22976,7 @@ impl Interpreter {
             // SAFETY: this thread's own depth cell.
             || unsafe { (*depth_cell).get() } >= crate::recursion::recursion_limit()
         {
-            return false;
+            return None;
         }
         // A class that lays its `__slots__` members out: each store's site
         // must have last stored a distinct member of this class version's
@@ -22900,9 +23007,9 @@ impl Interpreter {
                         if let Some(proving) = proving {
                             proving.store(2, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return false;
+                        return None;
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
             // (The positions hold for this class version: its plan's.)
@@ -22917,9 +23024,9 @@ impl Interpreter {
                     Some((v, idx)) if v == ver && idx == k as u32 => {}
                     Some((v, _)) if v == ver => {
                         proving.store(2, std::sync::atomic::Ordering::Relaxed);
-                        return false;
+                        return None;
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
         }
@@ -22929,13 +23036,13 @@ impl Interpreter {
             .iter()
             .any(|&(_, src)| matches!(src, StoreSrc::Const(c) if c as usize >= consts.len()))
         {
-            return false;
+            return None;
         }
         let keys = match laid_out {
             Some(_) => None,
             None => match ty.shared_keys.get() {
                 Some(keys) if keys.len() >= shape.stores.len() => Some(keys),
-                _ => return false,
+                _ => return None,
             },
         };
         // A fresh container is made as `BUILD_LIST`/`BUILD_MAP` would make
@@ -22946,7 +23053,7 @@ impl Interpreter {
                 || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
                 || gc_trace::auto_collect_due())
         {
-            return false;
+            return None;
         }
         // Committed.
         let (inst, _) = self.alloc_plain_instance_obj(ty);
@@ -22961,7 +23068,6 @@ impl Interpreter {
         }
         // The parameters: the instance, the arguments (moved out of the
         // stack on their last use), then the defaults.
-        let args = self_slot + 1;
         let mut left = [0u8; 8];
         left[..shape.uses.len()].copy_from_slice(&shape.uses);
         let defaults = &init.defaults[init.defaults.len() - missing..];
@@ -22975,12 +23081,7 @@ impl Interpreter {
                     let j = j as usize;
                     left[j] -= 1;
                     if j <= argc {
-                        let slot = &mut frame.stack[args + j - 1];
-                        if left[j] == 0 {
-                            std::mem::replace(slot, Object::Unbound)
-                        } else {
-                            slot.clone()
-                        }
+                        arg(j, left[j] == 0)
                     } else {
                         defaults[j - argc - 1].clone()
                     }
@@ -23081,24 +23182,10 @@ impl Interpreter {
                 }
             }
         }
-        // The class, the self slot and the arguments the stores left.
-        // SAFETY: the operands leave the stack, each released once.
-        unsafe {
-            let base = frame.stack.as_ptr();
-            let n = frame.stack.len();
-            frame.stack.set_len(callee_slot);
-            for k in callee_slot..n {
-                let o = base.add(k).read();
-                if !matches!(o, Object::Unbound) {
-                    self.release(o);
-                }
-            }
-        }
-        frame.stack.push(inst);
         if let Some(proving) = proving {
             proving.store(1, std::sync::atomic::Ordering::Relaxed);
         }
-        true
+        Some(inst)
     }
 
     fn core_leaf_init(

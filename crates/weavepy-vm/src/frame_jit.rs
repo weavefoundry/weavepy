@@ -12802,6 +12802,25 @@ unsafe fn receiver_leaves(at: *mut Object, v: Object) -> bool {
     false
 }
 
+/// [`attr_stack_slow`]'s `0` for a read whose receiver left, or, when the
+/// receiver's release may have queued a finalizer or a weak reference's
+/// callback, the exit that runs it before the next instruction (as the
+/// core loop's release would).
+///
+/// # Safety
+///
+/// As [`attr_stack_slow`]'s.
+#[inline(always)]
+unsafe fn read_done(st: *mut State, site: &AttrSite, slot: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if (*(*st).maybe_dead).get() {
+            return left_marked(st, site.pc, slot + 1);
+        }
+    }
+    0
+}
+
 /// [`h_attr_stack`] past its commonest shape.
 #[inline(never)]
 unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u32 {
@@ -12814,16 +12833,26 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             Object::Frame(_) | Object::Code(_) => {
                 if let Some(v) = frame_code_attr(st, site, &*at) {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // The fast helper's own field hits, for a receiver this
+                // read releases for the last time (`P(i).a` of a fresh
+                // instance): the instance goes as the core loop's release
+                // takes it, a finalizer its death queued running before
+                // the next instruction (as below).
+                if let Some(v) = field_hit(site, inst).or_else(|| slot_field_hit(site, inst)) {
+                    if receiver_leaves(at, crate::clone_hot(v)) {
+                        return read_done(st, site, slot);
+                    }
+                }
                 // A property whose pure leaf getter the site ran for this
                 // class version, as `attr_local_slow` takes it first.
                 if site_property_leaf(&mut *st, site, at, false) {
-                    return 0;
+                    return read_done(st, site, slot);
                 }
                 // A natively served value's public field (`d.year` of a
                 // global or of an attribute's value), as `attr_local_slow`
@@ -12831,14 +12860,14 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 if inst.cls_raw().native_kind.get() != 0 {
                     if let Some(v) = native_field_read(site, inst) {
                         if receiver_leaves(at, v) {
-                            return 0;
+                            return read_done(st, site, slot);
                         }
                     }
                 }
                 // A named tuple's field, as `attr_local_slow` takes it first.
                 if let Some(v) = tuple_stamp_hit(site, inst) {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 // A read the class's Python `__getattr__` answered before,
@@ -12852,7 +12881,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                         (*(*st).interp).leaf_getattr_hook_known(&*at, name, code, arg)
                     }) {
                         crate::drop_hot(std::mem::replace(&mut *at, v));
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 if ver != 0 && site.py_hook_call.get() == ver {
@@ -12863,7 +12892,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 // An exception's pseudo-slot, as `attr_local_slow` reads it.
                 if let Some(v) = exc_slot_known(site, inst) {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 // A polymorphic site's third class and on, as
@@ -12875,7 +12904,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     {
                         let v = crate::clone_hot(v);
                         crate::drop_hot(std::mem::replace(&mut *at, v));
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 // A plain class value the site memoized for the class (no
@@ -12888,14 +12917,14 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                         .and_then(|s| crate::tuple_field_hit(s, inst))
                 }) {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 if let Some(v) =
                     inst_dict_known(site, inst).or_else(|| inst_builtin_bound(site, inst, &*at))
                 {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
                 let v = class_poly_hit(site, inst, &*at)
@@ -12908,7 +12937,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     });
                 if let Some(v) = v {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
             }
@@ -12916,7 +12945,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             Object::Type(cls) => {
                 if let Some(v) = type_attr_memo(site, cls) {
                     if receiver_leaves(at, v) {
-                        return 0;
+                        return read_done(st, site, slot);
                     }
                 }
             }
