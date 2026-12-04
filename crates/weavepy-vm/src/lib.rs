@@ -23174,10 +23174,12 @@ impl Interpreter {
         match c {
             Object::List(items) => {
                 let items = items.try_borrow().ok()?;
-                // (A contiguous slice copies its run straight out.)
+                // (A contiguous slice copies its run straight out: the
+                // words copied in bulk and the counts taken after, not a
+                // per-element clone.)
                 let run = if matches!(sl.step, Object::None | Object::Int(1)) {
                     let (lo, hi) = Self::slice_bounds(sl, items.len())?;
-                    items[lo..hi.max(lo)].to_vec()
+                    crate::object::cloned_vec(&items[lo..hi.max(lo)])
                 } else {
                     slice_seq(&items, sl).ok()?
                 };
@@ -24888,7 +24890,8 @@ impl Interpreter {
                             _ => unreachable!("checked above"),
                         };
                         let mid_end = items.len() - after;
-                        let mid = Object::new_list(items[before..mid_end].to_vec());
+                        let mid =
+                            Object::new_list(crate::object::cloned_vec(&items[before..mid_end]));
                         gc_trace::track_built(&mid);
                         let mut k = len - 1;
                         for x in items[mid_end..].iter().rev() {
@@ -29932,12 +29935,16 @@ impl Interpreter {
     /// `__dict__` is the default member. Valid while the class's attribute
     /// version holds.
     pub(crate) fn managed_dict_attr(cls: &TypeObject) -> bool {
+        // (The two lookups by name memoized: the interpreter asks at every
+        // `x.__dict__` read, 280 instructions a read otherwise.)
         cls.has_managed_dict()
             && Self::default_getattribute(cls)
-            && cls.lookup("__getattr__").is_none()
-            && cls
-                .lookup("__dict__")
-                .is_some_and(|m| crate::builtins::class_of(&m).name == "member_descriptor")
+            && cls.memo_verdict(crate::types::Verdict::ManagedDict, "", || {
+                cls.lookup("__getattr__").is_none()
+                    && cls
+                        .lookup("__dict__")
+                        .is_some_and(|m| crate::builtins::class_of(&m).name == "member_descriptor")
+            })
     }
 
     /// `f.name` or `f.name = v` (`ins`, a `LOAD_ATTR` without the method
@@ -32838,7 +32845,7 @@ impl Interpreter {
                     for x in items[mid_end..].iter().rev() {
                         stack.push(x.clone());
                     }
-                    let mid = Object::new_list(items[before..mid_end].to_vec());
+                    let mid = Object::new_list(crate::object::cloned_vec(&items[before..mid_end]));
                     gc_trace::track_built(&mid);
                     stack.push(mid);
                     for x in items[..before].iter().rev() {
@@ -33183,6 +33190,47 @@ impl Interpreter {
                             let slot = &mut xs[i as usize];
                             let v = std::mem::replace(value_slot, Object::Unbound);
                             std::mem::replace(slot, v)
+                        }
+                        // `xs[a:b] = ys` with constant bounds (the compiler
+                        // folds them into one slice constant): the splice
+                        // `STORE_SLICE`'s arm makes, for a step-less slice
+                        // of int or omitted bounds and an exact list or
+                        // tuple value, which stays in its slot.
+                        (Object::List(dst), Object::Slice(sl))
+                            if matches!(sl.step, Object::None) =>
+                        {
+                            let bound = |o: &Object| match o {
+                                Object::None => Some(None),
+                                Object::Int(i) => Some(Some(*i)),
+                                _ => None,
+                            };
+                            let (Some(start), Some(stop)) = (bound(&sl.start), bound(&sl.stop))
+                            else {
+                                break;
+                            };
+                            let items: Vec<Object> = match &*value_slot {
+                                Object::Tuple(t) => crate::object::cloned_vec(t),
+                                Object::List(l) => match l.try_borrow() {
+                                    Ok(l) => l.clone(),
+                                    Err(_) => break,
+                                },
+                                _ => break,
+                            };
+                            let Ok(mut d) = dst.try_borrow_mut() else {
+                                break;
+                            };
+                            let len = d.len() as i64;
+                            let clamp = |i: Option<i64>, dflt: i64| {
+                                let i = i.unwrap_or(dflt);
+                                let i = if i < 0 { i + len } else { i };
+                                i.clamp(0, len) as usize
+                            };
+                            let a = clamp(start, 0);
+                            let b = clamp(stop, len).max(a);
+                            let removed: Vec<Object> = d.splice(a..b, items).collect();
+                            drop(d);
+                            drop(removed);
+                            Object::Unbound
                         }
                         (Object::Dict(cell), key) => {
                             if crate::capi_watchers::dicts_active() {
@@ -43510,7 +43558,7 @@ impl Interpreter {
                 // Pushed top-down so the next STOREs pop in source order.
                 // Stack layout after: [..., tail_last, ..., tail_first, middle_list, head_last, ..., head_first]
                 let mid_end = items.len() - after;
-                let middle: Vec<Object> = items[before..mid_end].to_vec();
+                let middle: Vec<Object> = crate::object::cloned_vec(&items[before..mid_end]);
                 // Tail: push reversed so STORE_FAST pops in source order.
                 for x in items[mid_end..].iter().rev() {
                     frame.push(x.clone());
@@ -99617,22 +99665,24 @@ fn forward_call_shape(code: &CodeObject, pc: usize) -> bool {
     )
 }
 
-/// Whether the instructions from `pc` could open a simple call's
-/// argument run (see `Interpreter::core_simple_args`): each of the first
-/// two is a plain operand load or the `CALL` itself. A cheap filter for
-/// the fused pure-call paths, which then scan the whole run.
+/// Whether the instructions from `pc` are a simple call's argument run
+/// (see `Interpreter::core_simple_args`): at most eight plain operand
+/// loads, then the `CALL` that takes exactly them. A filter for the fused
+/// pure-call paths, which bind the run (and check its locals) after it:
+/// a run that ends otherwise (a `CALL_KW`, an attribute load, an
+/// operator) is declined here, in a few instructions, rather than by the
+/// fused path's own scan (110 a call).
 #[inline(always)]
 fn simple_args_prefix(instrs: &[weavepy_compiler::Instruction], pc: usize) -> bool {
-    let simple = |i: Option<&weavepy_compiler::Instruction>| {
-        i.is_some_and(|i| {
-            matches!(
-                i.op,
-                OpCode::LoadFast | OpCode::LoadConst | OpCode::LoadSmallInt | OpCode::Call
-            )
-        })
-    };
-    let first = instrs.get(pc);
-    simple(first) && (first.is_some_and(|i| i.op == OpCode::Call) || simple(instrs.get(pc + 1)))
+    let mut n = 0u32;
+    for i in instrs.get(pc..).unwrap_or_default().iter().take(9) {
+        match i.op {
+            OpCode::LoadFast | OpCode::LoadConst | OpCode::LoadSmallInt => n += 1,
+            OpCode::Call => return i.arg == n,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether a pure leaf's calls may skip the lean activation now: with

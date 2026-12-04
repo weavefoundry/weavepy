@@ -290,6 +290,10 @@ pub(crate) enum Verdict {
     /// (see `Interpreter::exc_str_leaf`). `name` `"k"`: the class is a
     /// `KeyError`, whose lone argument that method shows by its `repr`.
     ExcBaseStr = 32,
+    /// The class's instances read `x.__dict__` as their own managed dict:
+    /// no `__getattr__`, and the default `__dict__` member (see
+    /// `Interpreter::managed_dict_attr`); `name` unused.
+    ManagedDict = 33,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

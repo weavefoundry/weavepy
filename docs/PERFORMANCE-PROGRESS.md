@@ -5172,6 +5172,27 @@ branch and pull request.
     // 12345` of a nine-digit `I` 2,672 to 1,811 (about 1,550); `B.split(b"
     ")` 3,902 to 3,416 (about 3,400); `sorted(PAIRS,
     key=itemgetter(1, 0))` of nine pairs 20,785 to 12,563 (15,670).
+  - Interpreter paths found by sweeping one-line cases with both JIT
+    tiers off, where warm-up code runs, and the `json.loads` key memo.
+    The interpreter's fused call of a small pure function first checks
+    that the whole argument run is plain loads ending in the `CALL`, so a
+    keyword call or one with a computed argument no longer scans the run
+    and declines (about 110 instructions a call). Reading `obj.__dict__`
+    remembers, per class version, that the class's instances read their
+    own dict, instead of looking up `__getattr__` and `__dict__` by name
+    on every read. `xs[a:b] = ys` with literal bounds, which compiles to a
+    store of one slice constant, splices in the interpreter's leaf arms
+    instead of the full step. A contiguous list slice and the starred
+    middle of an unpacking copy their items in bulk. The JSON decoder
+    files each key under its own randomized string hash, computed once and
+    kept on the new key for the dict insert, instead of SipHashing it
+    twice more in a separate set. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses, interpreted: `fd(i, b=3)` 1,335 to 1,178 (about 655);
+    `OB.__dict__.get("zz", 0)` 2,083 to 1,663 (about 720); `a = L[:];
+    a[2:5] = [0]; del a[0]` 4,562 to 3,731 (about 2,250). With the JITs
+    on: `json.loads` of a three-key object 16,146 to 15,833 (about
+    15,100).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

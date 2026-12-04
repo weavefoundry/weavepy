@@ -721,6 +721,14 @@ impl SharedStr {
         storage.hash.store(h, Ordering::Relaxed);
         h
     }
+    /// Record `h`, which must be `py_str_hash` of this text, as its
+    /// memoised `hash(s)` (a builder that hashed the text before making
+    /// the string, so the first dict insert doesn't hash it again).
+    #[inline]
+    pub fn prime_hash(this: &Self, h: i64) {
+        debug_assert_eq!(h, crate::object::py_str_hash(this));
+        this.0.storage().hash.store(h, Ordering::Relaxed);
+    }
     /// The memoised `hash(s)` if it has been computed.
     #[inline]
     pub fn known_hash(this: &Self) -> Option<i64> {

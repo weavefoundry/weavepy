@@ -1078,29 +1078,53 @@ fn parse_object<C: JsonChar>(
 /// Only immutable string storage can enter the decoder's key memo.
 /// Separate tables allow lookup with borrowed input text before allocating
 /// a string. Escaped spellings still share the same canonical storage.
+///
+/// UTF-8 keys are filed under their `hash(key)`: computed once, from the
+/// input text, and kept on the new key string, so the dict insert that
+/// follows reuses it (a keyed set hashed each new key twice more, about
+/// 90 instructions apiece). The hash is the interpreter's own randomized
+/// one, so a document can't flood the table; two keys that share a hash
+/// keep the first in the memo and give the second a string of its own.
 #[derive(Default)]
 struct KeyMemo {
-    utf8: HashSet<SharedStr>,
+    utf8: crate::fasthash::FxHashMap<i64, SharedStr>,
     wide: HashSet<SharedSlice<u32>>,
 }
 
 impl KeyMemo {
     fn utf8(&mut self, text: &str) -> Object {
-        if let Some(existing) = self.utf8.get(text) {
-            return Object::Str(existing.clone());
+        use std::collections::hash_map::Entry;
+        let h = crate::object::py_str_hash(text);
+        match self.utf8.entry(h) {
+            Entry::Occupied(e) if e.get().as_str() == text => Object::Str(e.get().clone()),
+            Entry::Occupied(_) => {
+                let value = SharedStr::from(text);
+                SharedStr::prime_hash(&value, h);
+                Object::Str(value)
+            }
+            Entry::Vacant(e) => {
+                let value = SharedStr::from(text);
+                SharedStr::prime_hash(&value, h);
+                e.insert(value.clone());
+                Object::Str(value)
+            }
         }
-        let value: SharedStr = SharedStr::from(text);
-        self.utf8.insert(value.clone());
-        Object::Str(value)
     }
 
     fn intern(&mut self, value: Object) -> Object {
         match value {
             Object::Str(text) => {
-                if let Some(existing) = self.utf8.get(text.as_ref()) {
-                    return Object::Str(existing.clone());
+                let h = SharedStr::hash_cached(&text);
+                match self.utf8.entry(h) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if e.get().as_str() == text.as_str() {
+                            return Object::Str(e.get().clone());
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(text.clone());
+                    }
                 }
-                self.utf8.insert(text.clone());
                 Object::Str(text)
             }
             Object::WStr(cps) => {
