@@ -381,12 +381,22 @@ fn held<'a, T: 'static>(obj: &'a Object, name: &'static str) -> Option<&'a T> {
     let Object::Instance(inst) = obj else {
         return None;
     };
-    let addr = |s: &crate::types::SlotStorage| match s.get_hinted(0, LOCK_SLOT) {
-        Some(Object::Builtin(b)) if std::ptr::eq(b.name, name) => match (b.call)(&[]) {
+    // The first slot's value, its key unread: a builtin named by the
+    // keeper's static is a keeper wherever it sits (only `keeper` builds
+    // one, and only a lock's hidden slot holds it), and a lock lays its
+    // slot out first.
+    let addr = |s: &crate::types::SlotStorage| {
+        let b = match s.get_index(0) {
+            Some((_, Object::Builtin(b))) if std::ptr::eq(b.name, name) => b,
+            _ => match s.get(LOCK_SLOT) {
+                Some(Object::Builtin(b)) if std::ptr::eq(b.name, name) => b,
+                _ => return None,
+            },
+        };
+        match (b.call)(&[]) {
             Ok(Object::Int(addr)) => Some(addr as usize),
             _ => None,
-        },
-        _ => None,
+        }
     };
     // SAFETY: a read of one slot that runs no code (the keeper's call
     // only answers an address).

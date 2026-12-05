@@ -3058,32 +3058,26 @@ impl TypeObject {
             s: name,
             hash: type_cache::py_hash_of(name, h),
         };
-        let mro = self.mro.borrow();
-        for (i, owner) in mro.iter().enumerate() {
-            let d = owner.dict.borrow();
-            if let Some((dict_idx, _, v)) = d.get_full(&key) {
-                // Introspection-only entries (RFC 0056 WS4) are invisible
-                // to dispatch — keep walking as if absent. Only in
-                // *builtin* dicts, where the docs surface pass installed
-                // them: a user class that aliases one
-                // (`__str__ = object.__str__`) means it, per CPython.
-                if owner.flags.is_builtin && crate::descr_registry::is_surface_only(v) {
-                    continue;
-                }
-                let v = v.clone();
-                drop(d);
-                type_cache::fill(
-                    ty,
-                    ver,
-                    name,
-                    h,
-                    type_cache::Hit::At {
-                        mro_idx: i as u32,
-                        dict_idx: dict_idx as u32,
-                    },
-                );
-                return Some((v, i));
-            }
+        // The MRO's dictionaries probed through guard-free views where
+        // they are free: nothing in the walk runs code (an exact-`str`
+        // probe, a clone), and every view ends before the fill.
+        // SAFETY: as above; the view ends with the walk.
+        let found = match unsafe { self.mro.peek() } {
+            Some(mro) => mro_walk(mro, &key),
+            None => mro_walk(&self.mro.borrow(), &key),
+        };
+        if let Some((i, dict_idx, v)) = found {
+            type_cache::fill(
+                ty,
+                ver,
+                name,
+                h,
+                type_cache::Hit::At {
+                    mro_idx: i as u32,
+                    dict_idx: dict_idx as u32,
+                },
+            );
+            return Some((v, i));
         }
         type_cache::fill(ty, ver, name, h, type_cache::Hit::Absent);
         None
@@ -6104,4 +6098,43 @@ mod slot_storage_tests {
         assert_eq!(slots.get("first").and_then(Object::as_i64), Some(4));
         assert_eq!(cloned.get("first").and_then(Object::as_i64), Some(5));
     }
+}
+
+/// [`TypeObject::lookup_cached`]'s walk of a type-cache miss: the first of
+/// `mro`'s dictionaries that holds `key`, its MRO position and dictionary
+/// index with the value. Each dictionary is read through a guard-free view
+/// where one is free (the probe compares exact `str` keys and runs no
+/// code).
+#[inline(always)]
+fn mro_walk(
+    mro: &[Rc<TypeObject>],
+    key: &crate::object::StrKeyHashed<'_>,
+) -> Option<(usize, usize, Object)> {
+    #[inline(always)]
+    fn entry(
+        d: &DictData,
+        owner: &TypeObject,
+        key: &crate::object::StrKeyHashed<'_>,
+    ) -> Option<(usize, Object)> {
+        let (dict_idx, _, v) = d.get_full(key)?;
+        // Introspection-only entries (RFC 0056 WS4) are invisible to
+        // dispatch — keep walking as if absent. Only in *builtin* dicts,
+        // where the docs surface pass installed them: a user class that
+        // aliases one (`__str__ = object.__str__`) means it, per CPython.
+        if owner.flags.is_builtin && crate::descr_registry::is_surface_only(v) {
+            return None;
+        }
+        Some((dict_idx, v.clone()))
+    }
+    for (i, owner) in mro.iter().enumerate() {
+        // SAFETY: a read that runs no code, ended before the next.
+        let hit = match unsafe { owner.dict.peek() } {
+            Some(d) => entry(d, owner, key),
+            None => entry(&owner.dict.borrow(), owner, key),
+        };
+        if let Some((dict_idx, v)) = hit {
+            return Some((i, dict_idx, v));
+        }
+    }
+    None
 }

@@ -1651,6 +1651,29 @@ impl crate::types::PyInstance {
         u32::try_from(i).ok()
     }
 
+    /// [`Self::attr_position_str`] of a name whose Python hash is `hash`
+    /// (a `str` object's memoised one): a split layout's miss answers from
+    /// the names' filter, without comparing each name.
+    pub fn attr_position_hashed(&self, name: &str, hash: i64) -> Option<u32> {
+        let i = match self.dict.published() {
+            Some(d) => {
+                let probe = crate::object::LeafNameProbe::new(name, hash);
+                let i = d.try_borrow().ok()?.get_index_of(&probe);
+                if probe.saw_exotic() {
+                    return None;
+                }
+                i?
+            }
+            None => self
+                .dict
+                .split_cell()
+                .try_borrow()
+                .ok()?
+                .position_hashed(name, hash)?,
+        };
+        u32::try_from(i).ok()
+    }
+
     /// How many attributes are set (either layout, no materializing).
     pub fn attr_count(&self) -> usize {
         match self.dict.published() {

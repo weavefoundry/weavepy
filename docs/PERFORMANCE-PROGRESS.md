@@ -5609,6 +5609,18 @@ branch and pull request.
     slot as an address, where each read looked the slot up. Code generation
     for deltablue's fixture (work 50, under callgrind) went from 140M to
     133M instructions, and the whole run from 1,019M to 1,007M (-1.3%).
+  - Instance attribute lookups by name find a split dict's entry by the
+    name's cached hash, whose filter answers a name no instance of the class
+    set (a method name, the usual miss) without comparing every key: the
+    leaf read's instance-dict probe (configparser's parser objects hold some
+    25 attributes, and a miss cost 272 instructions), `getattr` and
+    `setattr` by name. A dunder read off a class classifies the name once
+    where it asked the same table twice; a type-cache miss walks the MRO's
+    dictionaries through guard-free views; and a lock's native state is
+    read off its first slot without comparing the slot's key. Under
+    callgrind configparser's battery case went from 966M to 957M
+    instructions and argparse's from 640M to 631M; on macOS configparser
+    reads -0.6% and threading_queue -1.5%.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

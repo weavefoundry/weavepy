@@ -38277,7 +38277,7 @@ impl Interpreter {
             }
             return match cls.lookup(name) {
                 None => {
-                    if let Some(v) = inst.attr_get_str(name) {
+                    if let Some(v) = inst.attr_get_hashed(name, SharedStr::hash_cached(name_obj)) {
                         return Some(v);
                     }
                     if probe
@@ -38299,7 +38299,10 @@ impl Interpreter {
                     | Object::Str(_)
                     | Object::Bytes(_)
                     | Object::Tuple(_)),
-                ) => Some(inst.attr_get_str(name).unwrap_or(v)),
+                ) => Some(
+                    inst.attr_get_hashed(name, SharedStr::hash_cached(name_obj))
+                        .unwrap_or(v),
+                ),
                 Some(Object::Function(_) | Object::Builtin(_)) if probe => Some(Object::Bool(true)),
                 Some(_) => None,
             };
@@ -38330,7 +38333,7 @@ impl Interpreter {
             // A plain class value: the instance's own first (its place
             // remembered, as below), the class's only without one.
             Some(InstGetattrClass::Shadowed) => {
-                if let Some(v) = inst.attr_get_str(name) {
+                if let Some(v) = inst.attr_get_hashed(name, SharedStr::hash_cached(name_obj)) {
                     if let Some((_, 0)) = entry {
                         note_instance_getattr_place(cls, name, inst);
                     }
@@ -38396,7 +38399,7 @@ impl Interpreter {
         ) {
             return None;
         }
-        if let Some(v) = inst.attr_get_str(name) {
+        if let Some(v) = inst.attr_get_hashed(name, SharedStr::hash_cached(name_obj)) {
             if let Some((InstGetattrClass::Nothing, 0)) = entry {
                 note_instance_getattr_place(cls, name, inst);
             }
@@ -38569,12 +38572,15 @@ impl Interpreter {
             }
             return Found(Object::interned_str(&cls.name), false);
         }
-        if name.starts_with("__")
-            && !Self::type_dunder_transparent(name)
-            && !matches!(name, "__format__" | "__new_member__")
-            && !Self::type_dunder_unclaimed(cls, name)
-        {
-            return Decline;
+        if name.starts_with("__") {
+            // (Classified once: both questions ask the same list.)
+            let class = Self::type_dunder_class(name);
+            if class != Some(true)
+                && !matches!(name, "__format__" | "__new_member__")
+                && !(class != Some(false) && Self::type_dunder_unclaimed_rest(cls, name))
+            {
+                return Decline;
+            }
         }
         if !Self::plain_metaclass(cls) {
             // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
@@ -38772,7 +38778,7 @@ impl Interpreter {
             drop(std::mem::replace(slot, value.clone()));
             return Some(Ok(Object::None));
         }
-        if let Some(i) = inst.attr_position_str(name) {
+        if let Some(i) = inst.attr_position_hashed(name, SharedStr::hash_cached(name)) {
             // SAFETY: the view ends before the store below.
             let (_, old) = unsafe { inst.attr_peek_index(i as usize) }?;
             // (A last reference's release may queue a finalizer, which the
@@ -39792,9 +39798,12 @@ impl Interpreter {
             }
             None => {
                 let split = inst.dict.split_cell().try_borrow().ok()?;
-                let ix = match code_name_obj(code, name_idx) {
-                    Some(Object::Str(n)) => split.position(n),
-                    _ => split.position_str(name.as_str()),
+                // By the name's cached hash: a method name no instance of
+                // the class ever set (the usual miss here) answers from the
+                // names' filter, where a scan compared every name.
+                let ix = match code_name_key(code, name_idx) {
+                    Some(k) => split.position_hashed(k.s, k.hash),
+                    None => split.position_str(name.as_str()),
                 };
                 if let Some(ix) = ix {
                     return Some((
@@ -40438,7 +40447,7 @@ impl Interpreter {
     /// Which of the two dunder lists `name` is on: `Some(true)` the
     /// transparent ones (see [`Self::type_dunder_transparent`]),
     /// `Some(false)` the ones `type` claims (see
-    /// [`Self::type_dunder_unclaimed`]), `None` neither. One hashed probe:
+    /// [`Self::type_dunder_unclaimed_rest`]), `None` neither. One hashed probe:
     /// `getattr(cls, "__name__")` asks for every call, and matching the
     /// name against the lists in turn cost it some forty comparisons.
     fn type_dunder_class(name: &str) -> Option<bool> {
@@ -40527,12 +40536,10 @@ impl Interpreter {
     /// class's own MRO: the class's metaclass is `type`, which defines no
     /// attribute of that name, and `load_attr_type` doesn't serve it from
     /// outside the dicts (`__dataclass_fields__`, `__slots__`,
-    /// `__match_args__`).
-    fn type_dunder_unclaimed(cls: &TypeObject, name: &str) -> bool {
-        Self::type_dunder_class(name) != Some(false)
-            && !name.starts_with("__weavepy")
-            && Self::plain_metaclass(cls)
-            && Self::type_lacks(name)
+    /// `__match_args__`). Only the checks past the lists: the caller
+    /// classified the name ([`Self::type_dunder_class`]) as not claimed.
+    fn type_dunder_unclaimed_rest(cls: &TypeObject, name: &str) -> bool {
+        !name.starts_with("__weavepy") && Self::plain_metaclass(cls) && Self::type_lacks(name)
     }
 
     /// Whether `type` (with `object` behind it) defines no attribute
