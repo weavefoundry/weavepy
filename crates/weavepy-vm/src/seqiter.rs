@@ -984,6 +984,28 @@ impl Interpreter {
             _ => None,
         };
         if let Some((b, kind)) = leaf {
+            // (A list's, tuple's or range's own cursor, `map(len, words)`:
+            // each item stepped off it in place, with no checked borrow;
+            // its end, the loop's below.)
+            if let Object::Iter(c) = &source {
+                loop {
+                    // SAFETY: a step that runs no code, ending here.
+                    let Some(v) = (unsafe { c.peek_mut() }).and_then(PyIterator::pure_next) else {
+                        break;
+                    };
+                    let r = match self.leaf_builtin_call(kind, &b, std::slice::from_ref(&v)) {
+                        Some(Ok(r)) => {
+                            self.release(v);
+                            Ok(r)
+                        }
+                        _ => self.seq_call1(&func, v, globals),
+                    };
+                    match r {
+                        Ok(r) => out.push(r),
+                        Err(e) => return stop(e),
+                    }
+                }
+            }
             loop {
                 let v = match self.seq_step_source(&source, globals) {
                     Ok(Some(v)) => v,

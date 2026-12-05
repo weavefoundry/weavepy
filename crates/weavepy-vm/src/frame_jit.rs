@@ -20902,6 +20902,33 @@ const SEND_YIELDED: u32 = 2;
 /// `END_SEND` (`0`), or a fast step's yield ([`SEND_YIELDED`]); anything
 /// else (another delegate, or a generator's fast step, which never
 /// switches) declined untouched.
+/// The most `yield from` items [`h_send`] folds into a draining
+/// consumer's sink in one call.
+const SEND_FOLD_RUN: u32 = 256;
+
+/// The sink of the draining consumer driving `st`'s frame, where its
+/// yields fold (see [`h_gen_yield`]).
+///
+/// The frame must be the switch's running one *and* this code's own: a
+/// generator resumed lazily from the drained one (`for x in inner` in its
+/// body) runs on the same switch before it registers, and its items
+/// belong to that resume, not the consumer.
+///
+/// # Safety
+///
+/// `st` is the live state of compiled code.
+#[inline]
+unsafe fn send_fold_sink(st: &State) -> Option<crate::FoldSink> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if st.sw.is_null() || st.gen_lazy || !(*(*st.sw).inl).is_empty() {
+            return None;
+        }
+        let (ff, sink) = (*st.interp).sum_fold?;
+        (ff == (*st.sw).cur as usize && ff == st.frame as usize).then_some(sink)
+    }
+}
+
 unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
     // SAFETY: the code passes its live state and its stack depth (the
     // delegate and the sent value on top).
@@ -20916,13 +20943,34 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
             if let (Object::Iter(rc), Object::None) =
                 (&*st.stack.add(len - 2), &*st.stack.add(len - 1))
             {
-                if let Some(cur) = rc.peek_mut() {
-                    if let Some(v) = cur.pure_peek() {
+                // (A draining consumer's sink, `sum(g)` say, where this
+                // frame's yields fold: up to `SEND_FOLD_RUN` items in a row
+                // fold into it here, as the `YIELD_VALUE` after this would
+                // fold each, with no yield and resume between them. The
+                // run is bounded so the resume's checkpoint still comes.)
+                let mut fold = send_fold_sink(st).map(|sink| (sink, SEND_FOLD_RUN));
+                while let Some(cur) = rc.peek_mut() {
+                    let Some(v) = cur.pure_next().or_else(|| {
+                        let v = cur.pure_peek()?;
                         cur.pure_skip();
-                        st.stack.add(len - 1).write(v);
-                        st.len = len;
-                        return SEND_YIELDED;
+                        Some(v)
+                    }) else {
+                        break;
+                    };
+                    let mut v = std::mem::ManuallyDrop::new(v);
+                    if let Some((sink, left @ 1..)) = &mut fold {
+                        if sink.fold(std::ptr::from_mut(&mut *v)) {
+                            *left -= 1;
+                            continue;
+                        }
                     }
+                    st.stack
+                        .add(len - 1)
+                        .write(std::mem::ManuallyDrop::into_inner(v));
+                    st.len = len;
+                    return SEND_YIELDED;
+                }
+                if let Some(cur) = rc.peek_mut() {
                     // A plain dict's entries (`yield from` a mapping whose
                     // `__iter__` is its dict's), or its end.
                     match cur.dict_step_quiet(true) {

@@ -8100,7 +8100,9 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
         // construction (test_badcmp `set([BadCmp(), BadCmp()])`).
         let mut it = args[0].make_iter()?;
         let mut out = crate::object::SetData::default();
-        while let Some(v) = it.next_value() {
+        // (A list's, tuple's or range's cursor steps in place; its end, and
+        // every other iterator, take the full step.)
+        while let Some(v) = it.pure_next().or_else(|| it.next_value()) {
             let key = set_insert_key(&v)?;
             crate::object::key_cmp_scope(|| out.insert(key))?;
         }
@@ -12115,6 +12117,16 @@ fn ascii_case_result(args: &[Object], case: crate::unicode_case::AsciiCase) -> O
     };
     if !SharedStr::is_ascii(s) {
         return None;
+    }
+    // (An exact `str` already in the case `lower()` or `upper()` maps to:
+    // itself, as CPython may return it, with nothing built.)
+    let unchanged = match case {
+        crate::unicode_case::AsciiCase::Lower => !s.as_bytes().iter().any(u8::is_ascii_uppercase),
+        crate::unicode_case::AsciiCase::Upper => !s.as_bytes().iter().any(u8::is_ascii_lowercase),
+        _ => false,
+    };
+    if unchanged {
+        return Some(args[0].clone());
     }
     // SAFETY: an ASCII case mapping of ASCII text is ASCII of the same
     // length, all of it written (see `ascii_case_into`).

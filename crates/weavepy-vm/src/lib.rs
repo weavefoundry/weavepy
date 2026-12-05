@@ -35548,10 +35548,6 @@ impl Interpreter {
                 return Some(h);
             }
         }
-        // An enum member keeping `Enum.__hash__`: its name's hash.
-        if let Some(h) = Self::enum_hash(inst) {
-            return Some(h);
-        }
         // (The function memoized for the class's version, as the full
         // hash reads it.)
         let f = Self::instance_dunder_function(
@@ -35560,6 +35556,12 @@ impl Interpreter {
             "__hash__",
         )?;
         let code = f.code();
+        // An enum member keeping `Enum.__hash__`: its name's hash.
+        if code.qualname == "Enum.__hash__" {
+            if let Some(h) = Self::enum_hash(inst) {
+                return Some(h);
+            }
+        }
         if !code_is_pure_leaf(&code)
             || !pure_leaf_warm(&code)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()

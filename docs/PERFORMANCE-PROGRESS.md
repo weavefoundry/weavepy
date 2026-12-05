@@ -5392,6 +5392,25 @@ branch and pull request.
     `list(OrderedDict.fromkeys(W))` 25,166 to 12,382 (about 11,100);
     `deque(L, maxlen=5).appendleft(i)` 8,921 to 2,761 (about 6,900);
     `math.isclose(1.0, 1.0000001)` 695 to 497 (about 590).
+  - Draining loops that step a cursor in place. A builtin callee with a
+    native half (`len`, `str.lower`) mapped or used as a sort key over a
+    list, tuple or range calls that half per item and steps the source's
+    cursor directly, where each item used to take the full iterator step
+    and call. `str.lower()` and `str.upper()` of an ASCII string with
+    nothing to change return the string itself. A generator resting in
+    `yield from` over a list's, tuple's or range's cursor, drained by
+    `sum`, `any`, `all`, `list` or `set.update`, hands runs of up to 256
+    items straight to the consumer with no yield and resume between
+    them. `set(xs)` of a list, tuple or range steps its cursor in place,
+    and an instance's hash checks for `Enum.__hash__` only after finding
+    the class's memoized `__hash__`, so other classes skip the enum
+    test. On macOS, in instructions per iteration, the previous build to
+    this one with CPython's figure in parentheses:
+    `sum(g(10))` of a `yield from range(n)` generator 7,220 to 5,873
+    (about 5,440); `set(VS)` of ten slotted instances with a Python
+    `__hash__` 18,044 to 17,035 (about 14,700);
+    `sorted(W, key=str.lower)` 8,826 to 7,759 (about 7,900);
+    `list(map(len, W))` 6,122 to 5,629 (about 4,510).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
