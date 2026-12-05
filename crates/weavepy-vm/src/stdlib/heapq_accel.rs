@@ -38,12 +38,19 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let mut all: Vec<Object> = Vec::new();
         macro_rules! reg {
             ($name:literal, $f:expr) => {{
-                let f = Object::Builtin(Rc::new(BuiltinFn {
+                reg!($name, $f, None::<crate::leaf_builtins::Fast>)
+            }};
+            ($name:literal, $f:expr, $fast:expr) => {{
+                let b = Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: false,
                     call: Box::new($f),
                     call_kw: None,
-                }));
+                });
+                if let Some(fast) = $fast {
+                    crate::leaf_builtins::register_fast(&b, fast);
+                }
+                let f = Object::Builtin(b);
                 crate::descr_registry::register_module(&f, "_heapq");
                 d.insert(DictKey(Object::from_static($name)), f);
                 // `from _heapq import *` only exports the public names.
@@ -52,8 +59,16 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 }
             }};
         }
-        reg!("heappush", heappush);
-        reg!("heappop", heappop);
+        reg!(
+            "heappush",
+            heappush,
+            Some(heappush_fast as crate::leaf_builtins::Fast)
+        );
+        reg!(
+            "heappop",
+            heappop,
+            Some(heappop_fast as crate::leaf_builtins::Fast)
+        );
         reg!("heapify", heapify);
         reg!("heapreplace", heapreplace);
         reg!("heappushpop", heappushpop);
@@ -292,6 +307,78 @@ fn heappush_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError
 
 fn heappush(args: &[Object]) -> Result<Object, RuntimeError> {
     heappush_impl(args, false)
+}
+
+/// `heappush`'s leaf half: when every comparison the push makes (the new
+/// item against each parent up its path) is one [`native_item_lt`]
+/// settles, they're made first, touching nothing, and then the item goes
+/// in; anything else declines untouched for the full body.
+fn heappush_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::List(l), item] = args else {
+        return None;
+    };
+    let mut h = l.try_borrow_mut().ok()?;
+    let end = h.len();
+    let mut pos = end;
+    while pos > 0 {
+        let parent = (pos - 1) >> 1;
+        if !native_item_lt(item, &h[parent])? {
+            break;
+        }
+        pos = parent;
+    }
+    h.push(item.clone());
+    let mut at = end;
+    while at > pos {
+        let parent = (at - 1) >> 1;
+        h.swap(at, parent);
+        at = parent;
+    }
+    Some(Ok(Object::None))
+}
+
+/// `heappop`'s leaf half: the comparisons the pop makes (between the
+/// children down the path `siftup` takes, then the last item against the
+/// items it moved up) all on items still in their places, so they're made
+/// first, touching nothing, when [`native_item_lt`] settles each; then
+/// the items move. Anything else (an empty heap, which raises) declines
+/// untouched.
+fn heappop_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::List(l)] = args else {
+        return None;
+    };
+    let mut h = l.try_borrow_mut().ok()?;
+    let n = h.len();
+    if n <= 1 {
+        return h.pop().map(Ok);
+    }
+    let end = n - 1;
+    // The path down from the root: at each step the smaller child (ties
+    // go right).
+    let mut path = [0usize; 64];
+    let mut m = 0;
+    let mut pos = 0;
+    while pos < end >> 1 {
+        let mut c = 2 * pos + 1;
+        if c + 1 < end && !native_item_lt(&h[c], &h[c + 1])? {
+            c += 1;
+        }
+        pos = c;
+        m += 1;
+        *path.get_mut(m)? = c;
+    }
+    // The last item climbs back past each moved-up item it's below.
+    let mut stop = m;
+    while stop > 0 && native_item_lt(&h[end], &h[path[stop]])? {
+        stop -= 1;
+    }
+    let last = h.pop()?;
+    let out = std::mem::replace(&mut h[0], Object::None);
+    for k in 0..stop {
+        h.swap(path[k], path[k + 1]);
+    }
+    h[path[stop]] = last;
+    Some(Ok(out))
 }
 
 fn heappop_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError> {

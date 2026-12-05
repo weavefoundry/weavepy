@@ -1,8 +1,9 @@
 """Comparison methods that compare two tuples they build on the spot.
 
 `return (self.x, self.y) < (o.x, o.y)` (and the one- and three-item
-forms, as `dataclass(order=True)` writes them) compares the items
-without building either tuple once the method is hot. Every operator,
+forms, as `dataclass(order=True)` writes them, and the same with two
+list literals) compares the items without building either sequence once
+the method is hot. Every operator,
 mixed numbers, strings, items that can't be ordered, expressions and
 walrus stores inside the tuples, and the sorts and searches that call
 these methods must all keep CPython's results.
@@ -89,6 +90,32 @@ class Three:
         return (self.x, self.y, self.z) == (o.x, o.y, o.z)
 
     __hash__ = None
+
+
+class Lists:
+    def __init__(self, p, q):
+        self.p = p
+        self.q = q
+
+    def __lt__(self, o):
+        return [self.p, self.q] < [o.p, o.q]
+
+    def __le__(self, o):
+        return [self.p] <= [o.p]
+
+    def __eq__(self, o):
+        return [self.p, self.q, 0] == [o.p, o.q, 0]
+
+    __hash__ = None
+
+
+class Mixed:
+    def __init__(self, p, q):
+        self.p = p
+        self.q = q
+
+    def __lt__(self, o):
+        return [self.p, self.q] < (o.p, o.q)
 
 
 @dataclasses.dataclass(order=True)
@@ -178,6 +205,22 @@ class PairCompareTests(unittest.TestCase):
             self.assertTrue(DC3(1, "a", 2.0) <= c)
             with self.assertRaises(TypeError):
                 c < d
+
+    def test_list_literals(self):
+        data = [(i * 7 % 11, i * 5 % 3) for i in range(300)]
+        objs = [Lists(*t) for t in data]
+        for _ in range(20):
+            got = [(o.p, o.q) for o in sorted(objs)]
+        self.assertEqual(got, sorted(data))
+        a, b = Lists(1, "x"), Lists(1, 2)
+        for _ in range(500):
+            self.assertTrue(Lists(1, 2) <= Lists(1, 0))
+            self.assertTrue(Lists(1, 2.0) == Lists(1, 2))
+            self.assertFalse(a == b)
+            with self.assertRaises(TypeError):
+                a < b
+            with self.assertRaises(TypeError):
+                Mixed(1, 2) < Mixed(1, 3)
 
     def test_walrus_store_between(self):
         objs = [Walrus(i % 4, i % 3) for i in range(200)]

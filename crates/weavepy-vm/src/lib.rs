@@ -57520,6 +57520,9 @@ impl Interpreter {
                 // (a comparison may mutate it): one element handle at a
                 // time, the borrow released before each comparison.
                 Object::List(items) => {
+                    // (An instance's pure-leaf `__eq__`, resolved once for
+                    // the scan: see `seq_contains_rich`.)
+                    let eq_fn = Self::instance_eq_leaf(item);
                     let mut i = 0usize;
                     loop {
                         let x = {
@@ -57529,16 +57532,25 @@ impl Interpreter {
                                 None => break false,
                             }
                         };
-                        if self.seq_member_eq(&x, item, globals)? {
+                        let hit = match self.member_eq_leaf(eq_fn.as_ref(), &x, item) {
+                            Some(hit) => hit,
+                            None => self.seq_member_eq(&x, item, globals)?,
+                        };
+                        if hit {
                             break true;
                         }
                         i += 1;
                     }
                 }
                 Object::Tuple(items) => {
+                    let eq_fn = Self::instance_eq_leaf(item);
                     let mut found = false;
                     for x in items.iter() {
-                        if self.seq_member_eq(x, item, globals)? {
+                        let hit = match self.member_eq_leaf(eq_fn.as_ref(), x, item) {
+                            Some(hit) => hit,
+                            None => self.seq_member_eq(x, item, globals)?,
+                        };
+                        if hit {
                             found = true;
                             break;
                         }
@@ -57585,6 +57597,52 @@ impl Interpreter {
         self.seq_contains_rich(std::slice::from_ref(x), item, globals)
     }
 
+    /// A plain instance's `__eq__` function and its class, for comparing
+    /// it as a pure leaf with members of that exact class (see
+    /// [`Self::member_eq_leaf`]).
+    fn instance_eq_leaf(
+        item: &Object,
+    ) -> Option<(*const crate::types::TypeObject, Rc<PyFunction>)> {
+        match item {
+            Object::Instance(inst) if inst.native.get().is_none() => {
+                Self::instance_dunder_function(
+                    inst,
+                    crate::types::AttrKey::vm(crate::types::vm_key::EQ_FN),
+                    "__eq__",
+                )
+                .map(|f| (std::ptr::from_ref(inst.cls_raw()), f))
+            }
+            _ => None,
+        }
+    }
+
+    /// `x == item` as a container's membership test takes it, when it
+    /// settles without the full protocol: the same object, or `x` of the
+    /// class of `eq_fn` ([`Self::instance_eq_leaf`] of `item`) whose
+    /// `__eq__` evaluates as a pure leaf to a `bool`. `None` otherwise (a
+    /// pure leaf has no effects to repeat).
+    #[inline]
+    fn member_eq_leaf(
+        &mut self,
+        eq_fn: Option<&(*const crate::types::TypeObject, Rc<PyFunction>)>,
+        x: &Object,
+        item: &Object,
+    ) -> Option<bool> {
+        if x.is_same(item) {
+            return Some(true);
+        }
+        let ((cls, f), Object::Instance(xi)) = (eq_fn?, x) else {
+            return None;
+        };
+        if !std::ptr::eq(xi.cls_raw(), *cls) || xi.native.get().is_some() {
+            return None;
+        }
+        match self.call_pure_leaf_with(f, Some(x), std::slice::from_ref(item)) {
+            Some(Object::Bool(b)) => Some(b),
+            _ => None,
+        }
+    }
+
     fn seq_contains_rich(
         &mut self,
         items: &[Object],
@@ -57597,32 +57655,12 @@ impl Interpreter {
         // (element, item) pair as `list.__contains__` calls it. Any answer
         // but a `bool` goes through the full protocol (a pure leaf has no
         // effects to repeat).
-        let eq_fn = match item {
-            Object::Instance(inst) if inst.native.get().is_none() => {
-                Self::instance_dunder_function(
-                    inst,
-                    crate::types::AttrKey::vm(crate::types::vm_key::EQ_FN),
-                    "__eq__",
-                )
-                .map(|f| (std::ptr::from_ref(inst.cls_raw()), f))
-            }
-            _ => None,
-        };
+        let eq_fn = Self::instance_eq_leaf(item);
         for x in items {
-            if x.is_same(item) {
-                return Ok(true);
-            }
-            if let (Some((cls, f)), Object::Instance(xi)) = (&eq_fn, x) {
-                if std::ptr::eq(xi.cls_raw(), *cls) && xi.native.get().is_none() {
-                    if let Some(Object::Bool(b)) =
-                        self.call_pure_leaf_with(f, Some(x), std::slice::from_ref(item))
-                    {
-                        if b {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                }
+            match self.member_eq_leaf(eq_fn.as_ref(), x, item) {
+                Some(true) => return Ok(true),
+                Some(false) => continue,
+                None => {}
             }
             // Escalate to the full rich-comparison protocol whenever either
             // operand can carry custom `__eq__` semantics the native

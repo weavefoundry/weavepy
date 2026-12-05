@@ -173,6 +173,20 @@ pub(super) fn items_compare(s: [V; 3], t: [V; 3], n: u8, kind: CompareKind) -> O
     ))
 }
 
+/// What a `Tuple` op, or a `Seq` op building a list of one to three
+/// items, builds: its register, its item registers (the first repeated
+/// past `n`), `n`, and whether it's a list.
+fn built_items(op: Op) -> Option<(u8, [u8; 3], u8, bool)> {
+    match op {
+        Op::Tuple { dst, a, b, c, n } => Some((dst, [a, b, c], n, false)),
+        Op::Seq { at, n, list: true } if (1..=3).contains(&n) => {
+            let item = |k: u8| if k < n { at.checked_add(k) } else { Some(at) };
+            Some((at, [at, item(1)?, item(2)?], n, true))
+        }
+        _ => None,
+    }
+}
+
 /// Registers a plan may address: the locals, then the operand stack.
 const REGS: usize = 32;
 
@@ -814,25 +828,18 @@ impl Builder<'_> {
     }
 
     /// At a `COMPARE_OP` (bytecode `pc`) of registers `a` and `b`: when
-    /// each is a tuple of the same length a `Tuple` op built, the second
-    /// the op just emitted and the ops since the first straight-line code
+    /// each is a tuple (or each a list) of the same length a `Tuple` op
+    /// (a `Seq` op) built, the second the op just emitted and the ops since the first straight-line code
     /// that renaming can move (no jump, branch or jump target between),
     /// replace the first with nothing and the second with an
     /// [`Op::ItemsCompare`] into `dst`. The ops between move up past the
     /// registers the first tuple's items may sit in, so those stay put.
     /// Whether it fused.
     fn fuse_items_compare(&mut self, pc: usize, dst: u8, a: u8, b: u8, kind: u8) -> bool {
-        let Some(&Op::Tuple {
-            dst: bd,
-            a: b0,
-            b: b1,
-            c: b2,
-            n,
-        }) = self.ops.last()
+        let Some((bd, [b0, b1, b2], items, blist)) = self.ops.last().copied().and_then(built_items)
         else {
             return false;
         };
-        let items = n;
         let n = self.ops.len();
         if bd != b || a >= b {
             return false;
@@ -843,17 +850,12 @@ impl Builder<'_> {
         else {
             return false;
         };
-        let Op::Tuple {
-            a: a0,
-            b: a1,
-            c: a2,
-            n: an,
-            ..
-        } = self.ops[ai]
-        else {
+        let Some((_, [a0, a1, a2], an, alist)) = built_items(self.ops[ai]) else {
             return false;
         };
-        if an != items {
+        // (Two lists, or two tuples, of one length: their comparisons are
+        // the same item by item.)
+        if an != items || alist != blist {
             return false;
         }
         // (The first tuple's items sit in locals or the `items` registers

@@ -3406,14 +3406,14 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
         .map_err(|e| crate::error::io_error_to_py_named(&e, Some(&dir_path)))?
         .filter_map(|r| r.ok())
         .map(|entry| {
-            let fs_path = os_text(entry.path().as_os_str()).into_owned();
-            let (name_obj, path_obj) = if bytes_mode {
-                (dir_entry_name_bytes(&entry), dir_entry_path_bytes(&entry))
-            } else {
+            let (name_obj, path_obj, fs_path) = if bytes_mode {
                 (
-                    Object::from_str(os_text(&entry.file_name())),
-                    Object::from_str(fs_path.as_str()),
+                    dir_entry_name_bytes(&entry),
+                    dir_entry_path_bytes(&entry),
+                    os_text(entry.path().as_os_str()).into_owned(),
                 )
+            } else {
+                scandir_entry_str(&dir_path, &entry)
             };
             // CPython caches the inode from the directory read, so
             // `DirEntry.inode()` keeps working after the entry is unlinked
@@ -3428,6 +3428,40 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
         })
         .collect();
     Ok(build_scandir_iterator(entries))
+}
+
+/// A `str`-mode entry's name and path, as `os_text` gives the entry's
+/// `file_name()` and `path()`, and the path's text: on Unix the directory
+/// `dir` read joined to the name, validating only the name (`dir` is text
+/// already).
+fn scandir_entry_str(dir: &str, entry: &std::fs::DirEntry) -> (Object, Object, String) {
+    #[cfg(unix)]
+    {
+        let name = entry.file_name();
+        let name = os_text(&name);
+        let mut text = String::with_capacity(dir.len() + 1 + name.len());
+        text.push_str(dir);
+        // (As `Path::join` adds a separator.)
+        if !dir.ends_with('/') {
+            text.push('/');
+        }
+        text.push_str(&name);
+        (
+            Object::from_str(&name),
+            Object::from_str(text.as_str()),
+            text,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        let text = os_text(entry.path().as_os_str()).into_owned();
+        (
+            Object::from_str(os_text(&entry.file_name())),
+            Object::from_str(text.as_str()),
+            text,
+        )
+    }
 }
 
 /// An OS string as text, as `to_string_lossy` gives it: validated as UTF-8
@@ -3744,12 +3778,9 @@ pub(crate) fn dir_entry_type() -> Rc<crate::types::TypeObject> {
                 binds_instance: true,
                 call: Box::new(|args| {
                     let name = match args.first() {
-                        Some(Object::Instance(i)) => i
-                            .dict_cell()
-                            .borrow()
-                            .get(&DictKey(Object::from_static("name")))
-                            .cloned()
-                            .unwrap_or(Object::None),
+                        Some(Object::Instance(i)) => {
+                            entry_get(i, &entry_keys().name).unwrap_or(Object::None)
+                        }
                         _ => Object::None,
                     };
                     Ok(Object::from_str(format!("<DirEntry {}>", name.repr())))
@@ -3855,6 +3886,85 @@ fn entry_self(args: &[Object]) -> Result<&Rc<crate::types::PyInstance>, RuntimeE
     }
 }
 
+/// A `DirEntry`'s attribute `key` (one of [`entry_keys`]), read where it
+/// sits without making the instance's dictionary.
+fn entry_get(inst: &crate::types::PyInstance, key: &DictKey) -> Option<Object> {
+    match &key.0 {
+        Object::Str(name) => inst.attr_get_str(name),
+        _ => None,
+    }
+}
+
+/// Store a `DirEntry`'s attribute `key` (one of [`entry_keys`]) as an
+/// instance's own assignment would: in the class's shared layout while
+/// the entries store their names in one order (so a method call on an
+/// entry stays on the compiled method cache, which proves no instance
+/// value shadows the method through that layout), else in the
+/// instance's dictionary.
+fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
+    let Object::Str(name) = &key.0 else {
+        return;
+    };
+    match inst.split_store(name, value) {
+        Ok(old) => drop(old),
+        Err(value) => {
+            inst.dict_cell().borrow_mut().insert(key.clone(), value);
+        }
+    }
+}
+
+/// A fresh `DirEntry` holding `items`, its attributes in the order they
+/// are stored (see [`entry_set`]). The longest run that matches the
+/// class's shared layout from its start goes down at once, the rest
+/// through the stores.
+fn new_dir_entry(items: &mut [(&DictKey, Option<Object>)]) -> crate::types::PyInstance {
+    let cls = dir_entry_type();
+    let inst = crate::types::PyInstance::new(cls.clone());
+    let mut filled = 0;
+    if inst.c_body.get() == 0 && !crate::gil::free_threading_enabled() {
+        if let Some(keys) = cls.shared_keys.get() {
+            let same = |k: &DictKey, want: &DictKey| match (&k.0, &want.0) {
+                (Object::Str(a), Object::Str(b)) => {
+                    crate::shared_value::SharedStr::ptr_eq(a, b) || a.as_str() == b.as_str()
+                }
+                _ => false,
+            };
+            let m = items
+                .iter()
+                .enumerate()
+                .take_while(|(i, (want, _))| keys.get(*i).is_some_and(|k| same(k, want)))
+                .count();
+            if m > 0 {
+                if inst.deferred.get()
+                    && !items[..m]
+                        .iter()
+                        .all(|(_, v)| v.as_ref().is_none_or(Object::is_gc_atomic))
+                {
+                    inst.ensure_gc_tracked();
+                }
+                // SAFETY: the instance is fresh and unshared.
+                if let Some(split) = unsafe { inst.dict.split_peek_mut() } {
+                    split.reserve_for(|| cls.shared_keys.share(), items.len().max(keys.len()));
+                    if split.fill_fresh(
+                        keys,
+                        || cls.shared_keys.share(),
+                        m,
+                        |k| items[k].1.take().unwrap_or(Object::None),
+                    ) {
+                        filled = m;
+                    }
+                }
+            }
+        }
+    }
+    for (key, value) in &mut items[filled..] {
+        if let Some(value) = value.take() {
+            entry_set(&inst, key, value);
+        }
+    }
+    inst
+}
+
 /// Where a `DirEntry` is on the file system: a path, or a name under an
 /// open directory.
 enum EntryPlace {
@@ -3866,13 +3976,14 @@ enum EntryPlace {
 impl EntryPlace {
     fn of(inst: &crate::types::PyInstance) -> Result<Self, RuntimeError> {
         let keys = entry_keys();
-        let d = inst.dict_cell().borrow();
-        let Some(Object::Str(fs)) = d.get(&keys.fs).or_else(|| d.get(&keys.path)) else {
+        let Some(Object::Str(fs)) =
+            entry_get(inst, &keys.fs).or_else(|| entry_get(inst, &keys.path))
+        else {
             return Err(type_error("DirEntry is missing its path"));
         };
         #[cfg(unix)]
-        if let Some(Object::Int(fd)) = d.get(&keys.dir_fd) {
-            return Ok(Self::Under(*fd as libc::c_int, fs.to_string()));
+        if let Some(Object::Int(fd)) = entry_get(inst, &keys.dir_fd) {
+            return Ok(Self::Under(fd as libc::c_int, fs.to_string()));
         }
         Ok(Self::Path(fs.to_string()))
     }
@@ -3921,8 +4032,8 @@ fn entry_kind_of(ft: std::fs::FileType) -> i64 {
 /// entry is a link to follow, or the file system didn't say.
 fn entry_is(args: &[Object], follow: bool, want: i64) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    let read = match inst.dict_cell().borrow().get(&entry_keys().kind) {
-        Some(Object::Int(kind)) => *kind,
+    let read = match entry_get(inst, &entry_keys().kind) {
+        Some(Object::Int(kind)) => kind,
         _ => ENTRY_UNKNOWN,
     };
     let kind = match read {
@@ -3936,8 +4047,8 @@ fn entry_is(args: &[Object], follow: bool, want: i64) -> Result<Object, RuntimeE
 /// `DirEntry.is_symlink()`: always the link itself, never its target.
 fn entry_is_symlink(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    let read = match inst.dict_cell().borrow().get(&entry_keys().kind) {
-        Some(Object::Int(kind)) => *kind,
+    let read = match entry_get(inst, &entry_keys().kind) {
+        Some(Object::Int(kind)) => kind,
         _ => ENTRY_UNKNOWN,
     };
     let kind = match read {
@@ -3951,8 +4062,8 @@ fn entry_is_symlink(args: &[Object]) -> Result<Object, RuntimeError> {
 /// survives the entry being unlinked; an `lstat` only when there is none.
 fn entry_inode(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    if let Some(ino @ Object::Int(_)) = inst.dict_cell().borrow().get(&entry_keys().ino) {
-        return Ok(ino.clone());
+    if let Some(ino @ Object::Int(_)) = entry_get(inst, &entry_keys().ino) {
+        return Ok(ino);
     }
     Ok(Object::Int(match EntryPlace::of(inst)? {
         EntryPlace::Path(path) => dir_entry_inode(&path),
@@ -3970,14 +4081,13 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
     let keys = entry_keys();
     let (cached, is_link) = {
-        let d = inst.dict_cell().borrow();
         let is_link = !matches!(
-            d.get(&keys.kind),
+            entry_get(inst, &keys.kind),
             Some(Object::Int(ENTRY_DIR | ENTRY_FILE | ENTRY_OTHER))
         );
         let follow = follow && is_link;
         let key = if follow { &keys.stat } else { &keys.lstat };
-        (d.get(key).cloned(), is_link)
+        (entry_get(inst, key), is_link)
     };
     if let Some(result) = cached {
         return Ok(result);
@@ -3989,9 +4099,7 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
         EntryPlace::Under(fd, name) => fstatat_stat_result(fd, &name, follow, None)?,
     };
     let key = if follow { &keys.stat } else { &keys.lstat };
-    inst.dict_cell()
-        .borrow_mut()
-        .insert(key.clone(), result.clone());
+    entry_set(inst, key, result.clone());
     Ok(result)
 }
 
@@ -3999,11 +4107,7 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
 /// for a `bytes` one), which is what lets `shutil.copytree` recurse with an
 /// entry as its source.
 fn entry_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
-    entry_self(args)?
-        .dict_cell()
-        .borrow()
-        .get(&entry_keys().path)
-        .cloned()
+    entry_get(entry_self(args)?, &entry_keys().path)
         .ok_or_else(|| type_error("DirEntry is missing its path"))
 }
 
@@ -4067,22 +4171,28 @@ fn build_dir_entry(
     kind: i64,
     cached_inode: Option<i64>,
 ) -> Object {
-    use crate::types::PyInstance;
     let keys = entry_keys();
-    let inst = PyInstance::new(dir_entry_type());
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(keys.name.clone(), name);
-        if !matches!(path, Object::Str(_)) {
-            d.insert(keys.fs.clone(), Object::from_str(fs_path));
+    // (In one order for every entry: name, path, kind, then what only
+    // some entries have.)
+    let fs = (!matches!(path, Object::Str(_))).then(|| Object::from_str(fs_path));
+    let mut items = [
+        (&keys.name, Some(name)),
+        (&keys.path, Some(path)),
+        (&keys.kind, Some(Object::Int(kind))),
+        (&keys.ino, cached_inode.map(Object::Int)),
+        (&keys.fs, fs),
+    ];
+    // (Absent ones close the run: their names hold other values' places.)
+    let n = match (cached_inode.is_some(), items[4].1.is_some()) {
+        (true, true) => 5,
+        (true, false) => 4,
+        (false, false) => 3,
+        (false, true) => {
+            items.swap(3, 4);
+            4
         }
-        d.insert(keys.path.clone(), path);
-        d.insert(keys.kind.clone(), Object::Int(kind));
-        if let Some(ino) = cached_inode {
-            d.insert(keys.ino.clone(), Object::Int(ino));
-        }
-    }
-    Object::Instance(Rc::new(inst))
+    };
+    Object::Instance(Rc::new(new_dir_entry(&mut items[..n])))
 }
 
 /// Read every entry of the directory referred to by `fd` as `(name, inode)`
@@ -4194,19 +4304,16 @@ fn fstatat_mode(dir_fd: libc::c_int, name: &str, follow: bool) -> std::io::Resul
 /// open across them, as CPython's caller does.
 #[cfg(unix)]
 fn build_dir_entry_fd(name: String, dir_fd: libc::c_int, kind: i64, inode: i64) -> Object {
-    use crate::types::PyInstance;
     let keys = entry_keys();
-    let inst = PyInstance::new(dir_entry_type());
     let name = Object::from_str(name);
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(keys.name.clone(), name.clone());
-        d.insert(keys.path.clone(), name);
-        d.insert(keys.dir_fd.clone(), Object::Int(i64::from(dir_fd)));
-        d.insert(keys.kind.clone(), Object::Int(kind));
-        d.insert(keys.ino.clone(), Object::Int(inode));
-    }
-    Object::Instance(Rc::new(inst))
+    let mut items = [
+        (&keys.name, Some(name.clone())),
+        (&keys.path, Some(name)),
+        (&keys.kind, Some(Object::Int(kind))),
+        (&keys.ino, Some(Object::Int(inode))),
+        (&keys.dir_fd, Some(Object::Int(i64::from(dir_fd)))),
+    ];
+    Object::Instance(Rc::new(new_dir_entry(&mut items)))
 }
 
 /// `DirEntry.stat(follow_symlinks=True)` — a full `stat_result` for the entry,

@@ -5426,6 +5426,30 @@ branch and pull request.
     33,700); `min(VS)` 18,956 to 11,896 (about 15,200); `sorted` of ten
     two-field `order=True` dataclasses 37,543 to 21,802 (about 37,400),
     of three-field ones 42,363 to 25,700 (about 41,000).
+  - Heaps, list comparisons, membership by `__eq__` and directory
+    entries without the generic paths. `heapq.heappush` and `heappop`
+    have native halves that compiled code calls in place: they dry-run
+    the comparisons a sift would make (ints, floats, strings and tuples
+    of them), then move the items, and decline untouched for anything
+    else. The leaf-plan fusion of two freshly built tuples now takes
+    list literals of one to three items too (`[self.x, self.y] <
+    [o.x, o.y]`). `x in seq` and `seq.count(x)`/`seq.index(x)` of an
+    instance whose `__eq__` is a short pure method resolve it once and
+    call it on each member of the item's own class. An `os.DirEntry`
+    keeps its attributes in its class's shared layout, laid down at
+    once in one order, and `scandir` builds each entry's path text by
+    joining the directory to the validated name instead of building a
+    path, validating it, and copying it. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses: `heappush` into an empty list 1,482 to 1,175 (1,025);
+    a push and pop on a 1,000-int heap 3,109 to 2,066 (4,979), on a
+    500-tuple heap 4,327 to 3,239 (8,943); filling and draining a
+    four-item heap 7,616 to 5,057 (5,371); comparing two lists of
+    instances 116,567 to 24,814 (57,155); `in` over instances with a
+    pure `__eq__` 6,203 to 5,612 (5,455). Under callgrind on Linux,
+    `os.listdir`, `os.walk` and a `scandir` pass over the benchmark
+    directory went from 802,000 to 607,000 instructions (CPython 3.13
+    377,000).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
