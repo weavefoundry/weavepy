@@ -5411,6 +5411,21 @@ branch and pull request.
     `__hash__` 18,044 to 17,035 (about 14,700);
     `sorted(W, key=str.lower)` 8,826 to 7,759 (about 7,900);
     `list(map(len, W))` 6,122 to 5,629 (about 4,510).
+  - Tuple comparisons in comparison methods without the tuples. A leaf
+    plan that builds two tuples of one to three items and compares them
+    (`return (self.x, self.y) < (o.x, o.y)`, as `dataclass(order=True)`
+    writes its methods) now compares the items directly: the first
+    tuple's op is dropped, the ops between move up past its items'
+    registers, and the second becomes one comparison op, which settles
+    two unequal leading ints in line and anything else in a helper with
+    the plain tuple comparison's rules. Fusion needs straight-line code
+    between the two tuples, no jump target there, and no store into a
+    local the first tuple read. On macOS, in instructions per iteration,
+    the previous build to this one with CPython's figure in parentheses:
+    `sorted(VS)` of ten slotted instances 35,101 to 19,259 (about
+    33,700); `min(VS)` 18,956 to 11,896 (about 15,200); `sorted` of ten
+    two-field `order=True` dataclasses 37,543 to 21,802 (about 37,400),
+    of three-field ones 42,363 to 25,700 (about 41,000).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

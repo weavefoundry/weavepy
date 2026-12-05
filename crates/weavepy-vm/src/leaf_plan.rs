@@ -143,6 +143,36 @@ fn tuple_compare(s: &[Object], t: &[Object], kind: CompareKind) -> Option<bool> 
     })
 }
 
+/// The first `n` of `s` against the first `n` of `t`, as
+/// [`tuple_compare`] takes two tuples of that length: the same items take
+/// part (scalars and strings; two operands that are the same object count
+/// as equal, as CPython's identity test has them).
+#[inline]
+pub(super) fn items_compare(s: [V; 3], t: [V; 3], n: u8, kind: CompareKind) -> Option<bool> {
+    for (x, y) in s.into_iter().zip(t).take(usize::from(n)) {
+        if let (V::R(p), V::R(q)) = (x, y) {
+            if std::ptr::eq(p, q) {
+                continue;
+            }
+            // SAFETY: as `norm` (live registers, nothing running).
+            if !matches!(unsafe { (&*p, &*q) }, (Object::Str(_), Object::Str(_))) {
+                return None;
+            }
+        }
+        if !compare(x, y, CompareKind::Eq)? {
+            return match kind {
+                CompareKind::Eq => Some(false),
+                CompareKind::NotEq => Some(true),
+                _ => compare(x, y, kind),
+            };
+        }
+    }
+    Some(matches!(
+        kind,
+        CompareKind::LtE | CompareKind::Eq | CompareKind::GtE
+    ))
+}
+
 /// Registers a plan may address: the locals, then the operand stack.
 const REGS: usize = 32;
 
@@ -383,6 +413,21 @@ enum Op {
         c: u8,
         n: u8,
     },
+    /// `regs[dst] = (regs[a0], ..) <kind> (regs[b0], ..)`, the first `n`
+    /// (one to three) registers of each, as a comparison of two tuples
+    /// (see [`items_compare`]) building neither: two `BUILD_TUPLE n`s a
+    /// `COMPARE_OP` reads.
+    ItemsCompare {
+        dst: u8,
+        a0: u8,
+        a1: u8,
+        a2: u8,
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        n: u8,
+        kind: u8,
+    },
 }
 
 impl Op {
@@ -395,6 +440,7 @@ impl Op {
             | Op::Deref { dst, .. }
             | Op::Attr { dst, .. }
             | Op::Compare { dst, .. }
+            | Op::ItemsCompare { dst, .. }
             | Op::Is { dst, .. }
             | Op::Truth { dst, .. }
             | Op::Unary { dst, .. }
@@ -425,6 +471,71 @@ impl Op {
             | Op::StoreAttr { .. }
             | Op::StoreItem { .. } => [None, None],
         }
+    }
+
+    /// This op with every register `r` it names replaced by `f(r)`, for
+    /// the ops that name only single registers (no runs); `None` for any
+    /// other op or when `f` refuses a register.
+    fn map_regs(self, f: impl Fn(u8) -> Option<u8>) -> Option<Op> {
+        Some(match self {
+            Op::Move { dst, src } => Op::Move {
+                dst: f(dst)?,
+                src: f(src)?,
+            },
+            Op::Const { dst, k } => Op::Const { dst: f(dst)?, k },
+            Op::Global { dst, pc } => Op::Global { dst: f(dst)?, pc },
+            Op::Deref { dst, idx } => Op::Deref { dst: f(dst)?, idx },
+            Op::Attr { dst, src, pc, name } => Op::Attr {
+                dst: f(dst)?,
+                src: f(src)?,
+                pc,
+                name,
+            },
+            Op::Compare { dst, a, b, kind } => Op::Compare {
+                dst: f(dst)?,
+                a: f(a)?,
+                b: f(b)?,
+                kind,
+            },
+            Op::Is { dst, a, b, invert } => Op::Is {
+                dst: f(dst)?,
+                a: f(a)?,
+                b: f(b)?,
+                invert,
+            },
+            Op::Truth { dst, src } => Op::Truth {
+                dst: f(dst)?,
+                src: f(src)?,
+            },
+            Op::Unary { dst, src, kind } => Op::Unary {
+                dst: f(dst)?,
+                src: f(src)?,
+                kind,
+            },
+            Op::Binary { dst, a, b, kind } => Op::Binary {
+                dst: f(dst)?,
+                a: f(a)?,
+                b: f(b)?,
+                kind,
+            },
+            Op::Subscr { dst, a, b } => Op::Subscr {
+                dst: f(dst)?,
+                a: f(a)?,
+                b: f(b)?,
+            },
+            Op::Text { dst, src } => Op::Text {
+                dst: f(dst)?,
+                src: f(src)?,
+            },
+            Op::Tuple { dst, a, b, c, n } => Op::Tuple {
+                dst: f(dst)?,
+                a: f(a)?,
+                b: f(b)?,
+                c: f(c)?,
+                n,
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -702,6 +813,111 @@ impl Builder<'_> {
         (locals && operands && class).then_some((s1, s2, p1, p2, n1))
     }
 
+    /// At a `COMPARE_OP` (bytecode `pc`) of registers `a` and `b`: when
+    /// each is a tuple of the same length a `Tuple` op built, the second
+    /// the op just emitted and the ops since the first straight-line code
+    /// that renaming can move (no jump, branch or jump target between),
+    /// replace the first with nothing and the second with an
+    /// [`Op::ItemsCompare`] into `dst`. The ops between move up past the
+    /// registers the first tuple's items may sit in, so those stay put.
+    /// Whether it fused.
+    fn fuse_items_compare(&mut self, pc: usize, dst: u8, a: u8, b: u8, kind: u8) -> bool {
+        let Some(&Op::Tuple {
+            dst: bd,
+            a: b0,
+            b: b1,
+            c: b2,
+            n,
+        }) = self.ops.last()
+        else {
+            return false;
+        };
+        let items = n;
+        let n = self.ops.len();
+        if bd != b || a >= b {
+            return false;
+        }
+        let Some(ai) = self.ops[..n - 1]
+            .iter()
+            .rposition(|op| op.writes().contains(&Some(a)))
+        else {
+            return false;
+        };
+        let Op::Tuple {
+            a: a0,
+            b: a1,
+            c: a2,
+            n: an,
+            ..
+        } = self.ops[ai]
+        else {
+            return false;
+        };
+        if an != items {
+            return false;
+        }
+        // (The first tuple's items sit in locals or the `items` registers
+        // from `a`; what the ops between write moves above those.)
+        let by = items - 1;
+        let read = [a0, a1, a2];
+        let read = &read[..usize::from(items)];
+        let jumps = self.ops[ai..].iter().any(|op| {
+            matches!(
+                op,
+                Op::Jump { .. } | Op::BranchIf { .. } | Op::BranchNone { .. }
+            )
+        });
+        let landing = self
+            .targets
+            .keys()
+            .any(|&t| t <= pc && self.starts.get(t).is_some_and(|&s| usize::from(s) > ai));
+        if jumps || landing {
+            return false;
+        }
+        // (Registers above `a` move up `by`; the tuple's own register,
+        // read nowhere now, may not appear.)
+        let top = std::cell::Cell::new(0usize);
+        let shift = |r: u8| match r.cmp(&a) {
+            std::cmp::Ordering::Less => Some(r),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => {
+                let r = r.checked_add(by).filter(|&r| usize::from(r) < REGS)?;
+                top.set(top.get().max(usize::from(r) + 1));
+                Some(r)
+            }
+        };
+        let mut moved = Vec::with_capacity(n - 1 - ai);
+        for op in &self.ops[ai + 1..n - 1] {
+            let Some(op) = op.map_regs(shift) else {
+                return false;
+            };
+            // (A walrus store into a local the first tuple read.)
+            if op.writes().iter().flatten().any(|r| read.contains(r)) {
+                return false;
+            }
+            moved.push(op);
+        }
+        let (Some(b0), Some(b1), Some(b2)) = (shift(b0), shift(b1), shift(b2)) else {
+            return false;
+        };
+        self.top.set(self.top.get().max(top.get()));
+        self.ops[ai] = Op::Move { dst: a, src: a };
+        self.ops.truncate(ai + 1);
+        self.ops.extend(moved);
+        self.ops.push(Op::ItemsCompare {
+            dst,
+            a0,
+            a1,
+            a2,
+            b0,
+            b1,
+            b2,
+            n: items,
+            kind,
+        });
+        true
+    }
+
     /// At a one-argument `CALL` (bytecode `pc`): the `Tuple` op just
     /// emitted, when it built the argument and the callee is the global
     /// `hash` loaded (with its empty self slot) in straight-line code since
@@ -872,7 +1088,9 @@ impl Builder<'_> {
                 if kind > CompareKind::GtE as u8 {
                     return None;
                 }
-                self.ops.push(Op::Compare { dst, a, b, kind });
+                if !self.fuse_items_compare(pc, dst, a, b, kind) {
+                    self.ops.push(Op::Compare { dst, a, b, kind });
+                }
             }
             // (`x in self.items`, a `__contains__`'s body.)
             OpCode::ContainsOp => {
@@ -1895,6 +2113,24 @@ impl Interpreter {
                             _ => return None,
                         },
                     };
+                    set!(dst, V::B(r));
+                }
+                Op::ItemsCompare {
+                    dst,
+                    a0,
+                    a1,
+                    a2,
+                    b0,
+                    b1,
+                    b2,
+                    n,
+                    kind,
+                } => {
+                    // SAFETY: the translation checked `kind` names a
+                    // comparison.
+                    let kind: CompareKind = unsafe { std::mem::transmute(kind) };
+                    let s = [get!(a0), get!(a1), get!(a2)];
+                    let r = items_compare(s, [get!(b0), get!(b1), get!(b2)], n, kind)?;
                     set!(dst, V::B(r));
                 }
                 Op::Is { dst, a, b, invert } => {

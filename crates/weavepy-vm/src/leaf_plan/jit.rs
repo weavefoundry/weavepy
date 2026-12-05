@@ -18,8 +18,9 @@
 //! natively too once the callee's own plan is compiled).
 
 use super::{
-    binary, compare, hash_items, is_same, new_container, new_slice, new_tuple, norm, plan_store,
-    same_plain_class, subscr, truth, unary, LeafPlan, LeafRet, Op, Owned, Pending, NEST, V,
+    binary, compare, hash_items, is_same, items_compare, new_container, new_slice, new_tuple, norm,
+    plan_store, same_plain_class, subscr, truth, unary, LeafPlan, LeafRet, Op, Owned, Pending,
+    NEST, V,
 };
 use crate::object::{Object, PyFunction};
 use crate::sync::Rc;
@@ -787,6 +788,31 @@ unsafe extern "C" fn h_method(
         _ => {}
     }
     0
+}
+
+/// `0`/`1` for [`items_compare`]'s result, `2` to decline. `n_kind` is
+/// the item count and, above it, the comparison.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn h_items_compare(
+    ta0: u64,
+    pa0: u64,
+    ta1: u64,
+    pa1: u64,
+    ta2: u64,
+    pa2: u64,
+    tb0: u64,
+    pb0: u64,
+    tb1: u64,
+    pb1: u64,
+    tb2: u64,
+    pb2: u64,
+    n_kind: u32,
+) -> u32 {
+    // SAFETY: the translation checked `kind` names a comparison.
+    let kind: CompareKind = unsafe { std::mem::transmute((n_kind >> 8) as u8) };
+    let s = [value(ta0, pa0), value(ta1, pa1), value(ta2, pa2)];
+    let t = [value(tb0, pb0), value(tb1, pb1), value(tb2, pb2)];
+    items_compare(s, t, n_kind as u8, kind).map_or(2, u32::from)
 }
 
 /// `0`/`1` for the comparison's result, `2` to decline. `kind_depth` is
@@ -2605,6 +2631,61 @@ impl Lower<'_> {
                 let r = self.call(
                     h_compare as *const () as usize,
                     &[self.ctx, ta, pa, tb, pb, k],
+                );
+                let bit = self.bit_or_decline(r);
+                self.b.ins().jump(merge, &[bit.into()]);
+                self.b.switch_to_block(merge);
+                let bit = self.b.block_params(merge)[0];
+                self.set_bool(fl, dst, bit);
+            }
+            Op::ItemsCompare {
+                dst,
+                a0,
+                a1,
+                a2,
+                b0,
+                b1,
+                b2,
+                n,
+                kind,
+            } => {
+                let cc = match kind {
+                    k if k == CompareKind::Lt as u8 => IntCC::SignedLessThan,
+                    k if k == CompareKind::LtE as u8 => IntCC::SignedLessThanOrEqual,
+                    k if k == CompareKind::Eq as u8 => IntCC::Equal,
+                    k if k == CompareKind::NotEq as u8 => IntCC::NotEqual,
+                    k if k == CompareKind::Gt as u8 => IntCC::SignedGreaterThan,
+                    k if k == CompareKind::GtE as u8 => IntCC::SignedGreaterThanOrEqual,
+                    _ => return None,
+                };
+                let (ta0, pa0) = self.get(fl, a0);
+                let (ta1, pa1) = self.get(fl, a1);
+                let (ta2, pa2) = self.get(fl, a2);
+                let (tb0, pb0) = self.get(fl, b0);
+                let (tb1, pb1) = self.get(fl, b1);
+                let (tb2, pb2) = self.get(fl, b2);
+                // Two first items that are unequal ints decide in line;
+                // anything else takes the helper.
+                let ia = self.b.ins().icmp_imm(IntCC::Equal, ta0, T_I as i64);
+                let ib = self.b.ins().icmp_imm(IntCC::Equal, tb0, T_I as i64);
+                let ne = self.b.ins().icmp(IntCC::NotEqual, pa0, pb0);
+                let both = self.b.ins().band(ia, ib);
+                let fast = self.b.ins().band(both, ne);
+                let first = self.b.create_block();
+                let slow = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.append_block_param(merge, types::I8);
+                self.b.ins().brif(fast, first, &[], slow, &[]);
+                self.b.switch_to_block(first);
+                let bit = self.b.ins().icmp(cc, pa0, pb0);
+                self.b.ins().jump(merge, &[bit.into()]);
+                self.b.switch_to_block(slow);
+                let k = self.u32c(u32::from(n) | u32::from(kind) << 8);
+                let r = self.call(
+                    h_items_compare as *const () as usize,
+                    &[
+                        ta0, pa0, ta1, pa1, ta2, pa2, tb0, pb0, tb1, pb1, tb2, pb2, k,
+                    ],
                 );
                 let bit = self.bit_or_decline(r);
                 self.b.ins().jump(merge, &[bit.into()]);
