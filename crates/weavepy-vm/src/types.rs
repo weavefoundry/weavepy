@@ -1467,6 +1467,11 @@ pub struct TypeObject {
     /// native adapter directly (see `stdlib::itertools_mod::native_new`):
     /// the adapter's kind. A subclass has its own (zero) value.
     pub lazy_ctor: Cell<u8>,
+    /// The class version at which the frame JIT's constructor path found
+    /// its calls to run a framed `__init__` that compiled code enters
+    /// directly (see `frame_jit::records::ctor_enter`); `0` (no version)
+    /// until then.
+    pub framed_ctor: Cell<u64>,
     /// For an exact builtin type whose call, for some arguments, runs no
     /// Python code and has no effect beyond building the object
     /// (`io.BytesIO()`, `threading.Lock()`, `object()`): that call, or
@@ -1652,6 +1657,52 @@ pub struct InstancePlan {
     /// order, once its stores proved them for this class version (see
     /// `Interpreter::core_store_init`).
     pub slot_members: std::sync::OnceLock<Box<[u8]>>,
+    /// `user_new` is a Python `__new__` that only allocates (see
+    /// [`TrivialNew`]).
+    pub trivial_new: Option<Box<TrivialNew>>,
+}
+
+/// How many reads a trivial `__new__`'s remembered reassignment
+/// rechecks (see [`TrivialNew::swap_memo`]).
+pub const SWAP_READS: usize = 6;
+
+/// A Python `__new__` whose whole body is `return object.__new__(cls)`,
+/// after an optional `if cls is X: cls = Y` (`pathlib`'s paths), of a
+/// class with a Python `__init__` (see [`InstancePlan::trivial_new`]).
+/// While `object` (and `X`) still resolve as when it was matched, `X`
+/// isn't the class called and the call binds, the call goes by
+/// [`Self::plan`], the class's plan with `object.__new__` in its place
+/// (`Interpreter::call_plan`): the function would return a fresh instance
+/// of the class, which its `__init__` then initializes.
+#[derive(Debug)]
+pub struct TrivialNew {
+    /// The code object the shape was read from (its address).
+    pub code: usize,
+    /// `object`'s index in the code's names.
+    pub object_name: u32,
+    /// `X`'s, for the `if cls is X: cls = Y` form.
+    pub swap: Option<u32>,
+    /// Where that form's reassignment starts and where it ends (the
+    /// `object.__new__` line), see `Interpreter::trivial_new_retarget`.
+    pub swap_body: (u32, u32),
+    /// The reassignment's last pick (`Interpreter::trivial_new_retarget`):
+    /// the function's globals and builtins stamps and the global-value
+    /// epoch it was made at, the verdict (`0` none yet, `1` no pick, `2`
+    /// a pick), the class picked (its address), and how many values the
+    /// reading read (`u64::MAX`: one it can't recheck) and where:
+    /// [`SWAP_READS`] entries of the dict (`0` the globals, `1` the
+    /// builtins, else a module dict's address), that dict's stamp (a
+    /// module's), the position and the value's identity.
+    pub swap_memo: [std::sync::atomic::AtomicU64; 6 + 4 * SWAP_READS],
+    /// The positional parameter count (`cls` included) a call has to
+    /// match; `None` for `(cls, *args)` (with or without `**kwargs`).
+    pub fixed: Option<u32>,
+    /// The class's plan as though `__new__` were `object.__new__`.
+    pub plan: Rc<InstancePlan>,
+    /// The function's globals and builtins stamps at which its names
+    /// were last looked up (`0`s: never), then where `object` and `X`
+    /// were found (see `Interpreter::trivial_new_locate`).
+    pub memo: [std::sync::atomic::AtomicU64; 4],
 }
 
 /// How a fresh instance's `native` payload is provisioned (see
@@ -1944,6 +1995,7 @@ impl TypeObject {
             shared_keys: crate::sync::LazyArc::new(),
             native_kind: Cell::new(0),
             lazy_ctor: Cell::new(0),
+            framed_ctor: Cell::new(0),
             pure_new: Cell::new(None),
             pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),

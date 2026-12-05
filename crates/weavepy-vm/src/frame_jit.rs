@@ -1569,6 +1569,8 @@ struct Tags {
     instance: u8,
     /// A Python function's (see [`direct_call`]).
     function: u8,
+    /// A class's (see [`records::ctor_enter`]).
+    class: u8,
     /// A bound method's (see [`h_unpack_bound`]).
     bound: u8,
     /// A list's tag.
@@ -1681,6 +1683,9 @@ fn tags() -> Option<Tags> {
         cell: tag(&cell),
         instance: tag(&inst),
         function: tag(&func),
+        class: tag(&Object::Type(
+            crate::builtin_types::builtin_types().object_.clone(),
+        )),
         bound: tag(&Object::BoundMethod(Rc::new(
             crate::object::BoundMethod::new(Object::None, func.clone()),
         ))),
@@ -16447,6 +16452,7 @@ unsafe fn ctor_store_init(
         let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
             return false;
         };
+        let plan = interp.call_plan(plan, ty, argc);
         if *ver != ty.attr_version.get()
             || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
         {
@@ -16607,8 +16613,47 @@ unsafe extern "C" fn h_call_site(
             return h_call_ctor(st, code, ext, pc_argc, len);
         } else if crate::stdlib::functools_mod::is_lru_wrapper(callee) {
             return h_call_instance(st, code, ext, pc_argc, len, site);
+        } else if let (Object::Builtin(b), 1) = (callee, argc) {
+            if crate::is_object_new(b) {
+                if let Some(r) = object_new_here(st, len as usize - 3) {
+                    return r;
+                }
+            }
         }
         h_call(st, code, ext, pc_argc & u64::from(u32::MAX), len)
+    }
+}
+
+/// `object.__new__(cls)` (the callee at `start`, its self slot empty) of
+/// a class whose memoized plan proved the call the plain allocation (as
+/// `object_new` reads it, a user `__new__`'s usual last step): the
+/// instance, in the callee's slot. `None` touched nothing (a collection
+/// due, an allocation observer, or a class whose last reference the
+/// call holds).
+#[inline(never)]
+unsafe fn object_new_here(st: *mut State, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract: three operand slots from `start`.
+    unsafe {
+        let at = (*st).stack.add(start);
+        let (Object::Unbound, Object::Type(cls)) = (&*at.add(1), &*at.add(2)) else {
+            return None;
+        };
+        if !crate::object_new_plain_memo(cls)
+            || Rc::strong_count(cls) < 2
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || crate::gc_trace::auto_collect_due()
+        {
+            return None;
+        }
+        let (inst, _) = (*(*st).interp).alloc_plain_instance_obj(cls);
+        // The class (not its last reference) and the builtin (the type's
+        // own, as long-lived) leave.
+        crate::drop_hot(at.add(2).read());
+        crate::drop_hot(at.replace(inst));
+        (*st).len = start + 1;
+        Some(0)
     }
 }
 
@@ -19556,6 +19601,30 @@ unsafe extern "C" fn h_call_native(
         };
         if !hit || s.sw.is_null() {
             return h_call(st, code, ext, pc, len);
+        }
+        // `super().__init__(message)` of an exception, `BaseException`'s:
+        // its `args` (and a `StopIteration`'s `value`) stored in place.
+        if crate::builtin_types::is_exc_init(site.f) {
+            if let Object::Instance(_) = &*base.add(start + 1) {
+                let ops = std::slice::from_raw_parts(base.add(start), lenu - start);
+                if Interpreter::core_all_droppable(ops) {
+                    match crate::builtin_types::exc_init(&ops[1..]) {
+                        Ok(v) => {
+                            crate::release_run(base.add(start), lenu - start);
+                            base.add(start).write(v);
+                            s.len = start + 1;
+                            return 0;
+                        }
+                        Err(e) => {
+                            crate::release_run(base.add(start), lenu - start);
+                            s.len = start;
+                            s.pc = pcu + 1;
+                            s.err = Some(e);
+                            return RAISED;
+                        }
+                    }
+                }
+            }
         }
         // `x.__reduce_ex__(proto)` of a plain instance (`copy`'s,
         // `pickle`'s): the default reduction, in place.
@@ -30522,8 +30591,10 @@ impl<'a> Lower<'a> {
 
     /// The `CALL` at `pc` of `argc` arguments, straight to the callee's
     /// native code (see [`records`]) when the callee is a function with a
-    /// direct entry. The block its status goes to, which takes it as a
-    /// parameter; lowering goes on for anything else.
+    /// direct entry, or a class whose construction runs a framed
+    /// `__init__` with one (see [`records::ctor_enter`]). The block its
+    /// status goes to, which takes it as a parameter; lowering goes on for
+    /// anything else.
     fn direct_native_call(&mut self, pc: usize, argc: usize) -> Block {
         let joined = self.b.create_block();
         self.b.append_block_param(joined, types::I32);
@@ -30531,6 +30602,18 @@ impl<'a> Lower<'a> {
         let slow = self.b.create_block();
         let start = self.depth - argc - 2;
         let callee = self.slot_addr(start);
+        // A class goes to its own helper, a function's stays lean.
+        let tag = self.tag_at(callee);
+        let is_class = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.class));
+        let class_b = self.b.create_block();
+        let other_b = self.b.create_block();
+        let got = self.b.create_block();
+        self.b.append_block_param(got, self.ptr);
+        self.b.append_block_param(got, self.ptr);
+        self.b.ins().brif(is_class, class_b, &[], other_b, &[]);
         let sig = *self.enter_sig.get_or_insert_with(|| {
             let conv = records::ENTER_CONV.unwrap_or(self.b.func.signature.call_conv);
             let mut sig = Signature::new(conv);
@@ -30541,19 +30624,23 @@ impl<'a> Lower<'a> {
             sig.returns.push(AbiParam::new(self.ptr));
             self.b.import_signature(sig)
         });
-        let helper = self.b.ins().iconst(
-            self.ptr,
-            records::h_direct_enter_regs as *const () as usize as i64,
-        );
-        let call = self.b.ins().iconst(
-            types::I64,
-            records::CallAt::new(pc, start, argc, self.last_pc).bits(),
-        );
-        let inst = self
-            .b
-            .ins()
-            .call_indirect(sig, helper, &[self.st, callee, call]);
-        let (cst, entry) = (self.b.inst_results(inst)[0], self.b.inst_results(inst)[1]);
+        let call_bits = records::CallAt::new(pc, start, argc, self.last_pc).bits();
+        for (block, helper) in [
+            (other_b, records::h_direct_enter_regs as *const () as usize),
+            (class_b, records::ctor_enter_regs as *const () as usize),
+        ] {
+            self.b.switch_to_block(block);
+            let helper = self.b.ins().iconst(self.ptr, helper as i64);
+            let call = self.b.ins().iconst(types::I64, call_bits);
+            let inst = self
+                .b
+                .ins()
+                .call_indirect(sig, helper, &[self.st, callee, call]);
+            let (cst, entry) = (self.b.inst_results(inst)[0], self.b.inst_results(inst)[1]);
+            self.b.ins().jump(got, &[cst.into(), entry.into()]);
+        }
+        self.b.switch_to_block(got);
+        let (cst, entry) = (self.b.block_params(got)[0], self.b.block_params(got)[1]);
         self.b.ins().brif(cst, run, &[], slow, &[]);
         self.b.switch_to_block(run);
         let sig = self.sig(&[self.ptr], Some(types::I32));

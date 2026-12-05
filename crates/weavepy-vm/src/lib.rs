@@ -22151,11 +22151,10 @@ impl Interpreter {
         // SAFETY: as above.
         let proven = unsafe { ty.instance_plan.peek() }
             .and_then(Option::as_ref)
-            .filter(|(v, plan)| {
-                *v == ty.attr_version.get()
-                    && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1
-            })
-            .and_then(|(_, plan)| {
+            .filter(|(v, _)| *v == ty.attr_version.get())
+            .map(|(_, plan)| self.call_plan(plan, ty, argc))
+            .filter(|plan| plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1)
+            .and_then(|plan| {
                 let (init, code) = plan.lean_init.as_ref()?;
                 // SAFETY: GIL-serialized raw read of the function's code
                 // cell; only the pointer is compared.
@@ -22234,6 +22233,16 @@ impl Interpreter {
                 return true;
             }
         }
+        // (`Path(...)`: a call of the class its `__new__` picks.)
+        if plan.trivial_new.is_some() {
+            if let Some(m) = self.trivial_new_retarget(&plan, &ty, argc) {
+                frame.stack[callee_slot] = Object::Type(m);
+                return self.core_new_n(sw, pc, argc, snap_gen);
+            }
+        }
+        // (A `__new__` that only allocates: as though it were
+        // `object.__new__`.)
+        let plan = self.call_plan(&plan, &ty, argc).clone();
         // A class with a plain Python `__new__` (`pathlib`'s paths).
         if let Some(Object::Function(new_f)) = &plan.user_new {
             let new_f = new_f.clone();
@@ -23043,7 +23052,21 @@ impl Interpreter {
                         proving.store(2, std::sync::atomic::Ordering::Relaxed);
                         return None;
                     }
-                    _ => return None,
+                    _ => {
+                        // A store through a data descriptor of this class
+                        // version (a property's setter) never records a
+                        // position.
+                        let at = code.instructions[pc as usize].arg as usize;
+                        if code
+                            .names
+                            .get(at)
+                            .and_then(|name| ty.lookup(name))
+                            .is_some_and(|a| self.is_data_descriptor(&a))
+                        {
+                            proving.store(2, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return None;
+                    }
                 }
             }
         }
@@ -23256,6 +23279,7 @@ impl Interpreter {
             Some(done) => {
                 // Every return is `return None` (checked above).
                 drop(done);
+                code.jit_hint.note_leaf_hit();
                 frame.stack.truncate(callee_slot);
                 frame.stack.push(inst);
                 true
@@ -23263,8 +23287,10 @@ impl Interpreter {
             None => {
                 // A declined `__init__` may have stored into the instance
                 // before it stopped; nothing else ever saw it, so it goes
-                // (the framed call starts over on a fresh one).
+                // (the framed call starts over on a fresh one). One that
+                // keeps declining stops being tried.
                 drop(inst);
+                code.jit_hint.note_leaf_miss();
                 false
             }
         }
@@ -73077,7 +73103,7 @@ impl Interpreter {
     /// The flag reports whether the instance was tracked now (and so
     /// counts toward an automatic collection).
     #[inline]
-    fn alloc_plain_instance_obj(&self, cls: &Rc<TypeObject>) -> (Object, bool) {
+    pub(crate) fn alloc_plain_instance_obj(&self, cls: &Rc<TypeObject>) -> (Object, bool) {
         if cls.native_kind.get() != 0 {
             // A natively served class's instances are never tracked
             // (see `stdlib::datetime_native`).
@@ -73225,9 +73251,404 @@ impl Interpreter {
         plan
     }
 
+    /// The plan a call of `ty` with `argc` positional arguments (and no
+    /// keywords) goes by: `plan` (the class's current one), or, while the
+    /// class's trivial `__new__` holds for the call (see
+    /// [`crate::types::TrivialNew`]), the plan with `object.__new__` in
+    /// its place.
+    #[inline(always)]
+    pub(crate) fn call_plan<'a>(
+        &self,
+        plan: &'a Rc<crate::types::InstancePlan>,
+        ty: &TypeObject,
+        argc: usize,
+    ) -> &'a Rc<crate::types::InstancePlan> {
+        match plan.trivial_new.as_deref() {
+            Some(tn) if self.trivial_new_holds(plan, tn, ty, argc) => &tn.plan,
+            _ => plan,
+        }
+    }
+
+    /// Whether `plan`'s trivial `__new__` `tn` holds for a call of `ty`
+    /// with `argc` positional arguments (see [`Self::call_plan`]): the
+    /// function still runs the code matched, the call binds, nothing
+    /// observes calls, and the names resolve as matched, read where
+    /// [`Self::trivial_new_locate`] found them.
+    #[inline(never)]
+    fn trivial_new_holds(
+        &self,
+        plan: &crate::types::InstancePlan,
+        tn: &crate::types::TrivialNew,
+        ty: &TypeObject,
+        argc: usize,
+    ) -> bool {
+        let Some(Object::Function(f)) = &plan.user_new else {
+            return false;
+        };
+        if tn.fixed.is_some_and(|n| n as usize != argc + 1) || crate::trace::any_observers_active()
+        {
+            return false;
+        }
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: GIL-serialized raw reads of the function's code cell and
+        // namespaces; nothing runs while the references live.
+        unsafe {
+            if Rc::as_ptr(&*f.code.as_ptr()) as usize != tn.code {
+                return false;
+            }
+            let (g, b) = (&*f.globals.as_ptr(), &*f.builtins.as_ptr());
+            if (tn.memo[0].load(relaxed) != g.mutation_stamp()
+                || tn.memo[1].load(relaxed) != b.mutation_stamp())
+                && !self.trivial_new_locate(f, tn, g, b)
+            {
+                return false;
+            }
+            let at = |loc: u64| -> Option<&Object> {
+                let i = usize::try_from((loc >> 1).checked_sub(1)?).ok()?;
+                let found = if loc & 1 == 0 {
+                    g.get_index(i)
+                } else {
+                    b.get_index(i)
+                };
+                found.map(|(_, v)| v)
+            };
+            matches!(at(tn.memo[2].load(relaxed)),
+                Some(Object::Type(o)) if Rc::ptr_eq(o, &builtin_types().object_))
+                && (tn.swap.is_none()
+                    || at(tn.memo[3].load(relaxed)).is_some_and(
+                        |x| !matches!(x, Object::Type(t) if std::ptr::eq(Rc::as_ptr(t), ty)),
+                    ))
+        }
+    }
+
+    /// For a call of `ty` (`argc` positional arguments) whose plan's
+    /// trivial `__new__` takes its `if cls is X: cls = ...` branch (`X` is
+    /// `ty`, `pathlib.Path`): the class the reassignment picks, when it
+    /// only reads names and module attributes and compares strings, and
+    /// the class is a subclass of `ty` whose `__new__` is the same
+    /// function (`PosixPath`). The call is then that class's call: the
+    /// function would allocate an instance of it, and `__init__` is its.
+    /// The pick stands while what it read does (see
+    /// [`crate::types::TrivialNew::swap_memo`]).
+    #[inline(never)]
+    pub(crate) fn trivial_new_retarget(
+        &self,
+        plan: &crate::types::InstancePlan,
+        ty: &Rc<TypeObject>,
+        argc: usize,
+    ) -> Option<Rc<TypeObject>> {
+        let tn = plan.trivial_new.as_deref()?;
+        tn.swap?;
+        let Some(Object::Function(f)) = &plan.user_new else {
+            return None;
+        };
+        if tn.fixed.is_some_and(|n| n as usize != argc + 1) || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let sm = &tn.swap_memo;
+        // SAFETY: GIL-serialized raw reads; nothing runs while they're
+        // used. A remembered module dict is alive: its module is the value
+        // an earlier read found, unchanged.
+        let picked = unsafe {
+            if Rc::as_ptr(&*f.code.as_ptr()) as usize != tn.code {
+                return None;
+            }
+            let (g, b) = (&*f.globals.as_ptr(), &*f.builtins.as_ptr());
+            let key = [
+                g.mutation_stamp(),
+                b.mutation_stamp(),
+                crate::object::global_value_epoch(),
+            ];
+            let verdict = sm[3].load(relaxed);
+            let same =
+                verdict != 0 && sm[0].load(relaxed) == key[0] && sm[1].load(relaxed) == key[1];
+            if same && sm[2].load(relaxed) == key[2] {
+                sm[4].load(relaxed) as usize as *const TypeObject
+            } else if same && verdict == 2 && Self::swap_reads_stand(sm, g, b) {
+                // (A value stored in place elsewhere moved the epoch.)
+                sm[2].store(key[2], relaxed);
+                sm[4].load(relaxed) as usize as *const TypeObject
+            } else {
+                let mut reads = [[0u64; 4]; crate::types::SWAP_READS];
+                let mut n = 0usize;
+                let m = self.trivial_new_swap_read(f, tn, ty, &mut reads, &mut n);
+                let picked = m.as_ref().map_or(std::ptr::null(), Rc::as_ptr);
+                let head = [
+                    key[0],
+                    key[1],
+                    key[2],
+                    if m.is_some() { 2 } else { 1 },
+                    picked as usize as u64,
+                    n as u64,
+                ];
+                for (w, v) in sm
+                    .iter()
+                    .zip(head.into_iter().chain(reads.into_iter().flatten()))
+                {
+                    w.store(v, relaxed);
+                }
+                picked
+            }
+        };
+        if picked.is_null() {
+            return None;
+        }
+        // SAFETY: the class is bound where the reassignment read it.
+        let m = unsafe {
+            Rc::increment_strong_count(picked);
+            Rc::from_raw(picked)
+        };
+        // (Its own call runs the same function, past the reassignment.)
+        let m_plan = self.instance_plan(&m);
+        (m.is_subclass_of(ty)
+            && matches!(&m_plan.user_new, Some(Object::Function(g)) if Rc::ptr_eq(g, f)))
+        .then_some(m)
+    }
+
+    /// Whether the values a remembered reading read (see
+    /// [`crate::types::TrivialNew::swap_memo`]) are where they were,
+    /// with the function's globals `g` and builtins `b` keyed as they
+    /// were.
+    ///
+    /// # Safety
+    ///
+    /// GIL-serialized; nothing runs meanwhile.
+    unsafe fn swap_reads_stand(
+        sm: &[std::sync::atomic::AtomicU64],
+        g: &DictData,
+        b: &DictData,
+    ) -> bool {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let n = sm[5].load(relaxed);
+        if n > crate::types::SWAP_READS as u64 {
+            return false;
+        }
+        // SAFETY: the caller's contract; a module dict is read only after
+        // the read that found its module stood.
+        unsafe {
+            (0..n as usize).all(|k| {
+                let e = &sm[6 + 4 * k..10 + 4 * k];
+                let d: &DictData = match e[0].load(relaxed) {
+                    0 => g,
+                    1 => b,
+                    p => {
+                        let d = &*(*(p as usize as *const RefCell<DictData>)).as_ptr();
+                        if d.mutation_stamp() != e[1].load(relaxed) {
+                            return false;
+                        }
+                        d
+                    }
+                };
+                usize::try_from(e[2].load(relaxed))
+                    .ok()
+                    .and_then(|i| d.get_index(i))
+                    .is_some_and(|(_, v)| {
+                        v.strong_word().map_or(0, |w| w as usize as u64) == e[3].load(relaxed)
+                    })
+            })
+        }
+    }
+
+    /// [`Self::trivial_new_retarget`]'s reading of the reassignment: the
+    /// class it picks (a strict subclass of `ty`), each value it read
+    /// noted in `reads` (`n` of them; more than fit, or one without an
+    /// identity, sets `n` past them, see
+    /// [`crate::types::TrivialNew::swap_memo`]).
+    #[cold]
+    #[inline(never)]
+    fn trivial_new_swap_read(
+        &self,
+        f: &crate::object::PyFunction,
+        tn: &crate::types::TrivialNew,
+        ty: &Rc<TypeObject>,
+        reads: &mut [[u64; 4]; crate::types::SWAP_READS],
+        n: &mut usize,
+    ) -> Option<Rc<TypeObject>> {
+        // (A dict subclass's `__missing__` or `__getitem__` could answer.)
+        if self.globals_missing_gate() {
+            return None;
+        }
+        let code = f.code();
+        // (A read past the room, or of a value without an identity, can't
+        // be rechecked.)
+        let note = |reads: &mut [[u64; 4]; crate::types::SWAP_READS],
+                    n: &mut usize,
+                    at: u64,
+                    stamp: u64,
+                    i: usize,
+                    v: &Object| {
+            match (reads.get_mut(*n), v.strong_word()) {
+                (Some(e), Some(w)) if *n != usize::MAX => {
+                    *e = [at, stamp, i as u64, w as usize as u64];
+                    *n += 1;
+                }
+                _ => *n = usize::MAX,
+            }
+        };
+        let lookup = |idx: u32,
+                      reads: &mut [[u64; 4]; crate::types::SWAP_READS],
+                      n: &mut usize|
+         -> Option<Object> {
+            let key = crate::object::StrKey(code.names.get(idx as usize)?.as_str());
+            for (at, d) in [(0, &f.globals), (1, &f.builtins)] {
+                let d = d.borrow();
+                if let Some(i) = d.get_index_of(&key) {
+                    let v = d.get_index(i)?.1.clone();
+                    note(reads, n, at, 0, i, &v);
+                    return Some(v);
+                }
+            }
+            None
+        };
+        // `object` and `X` as the function reads them.
+        let (Some(Object::Type(object)), Some(Object::Type(x))) =
+            (lookup(tn.object_name, reads, n), lookup(tn.swap?, reads, n))
+        else {
+            return None;
+        };
+        if !Rc::ptr_eq(&object, &builtin_types().object_) || !Rc::ptr_eq(&x, ty) {
+            return None;
+        }
+        // The reassignment, run on a small stack of the values it reads.
+        let (start, end) = (tn.swap_body.0 as usize, tn.swap_body.1 as usize);
+        let ins = &code.instructions;
+        let mut stack: Vec<Object> = Vec::with_capacity(4);
+        let mut pc = start;
+        let mut picked = None;
+        for _ in 0..32 {
+            if pc >= end {
+                break;
+            }
+            let i = *ins.get(pc)?;
+            pc += 1;
+            match i.op {
+                OpCode::Resume | OpCode::Nop | OpCode::NotTaken => {}
+                OpCode::LoadGlobal => stack.push(lookup(i.arg, reads, n)?),
+                OpCode::LoadAttr => {
+                    let name = code.names.get(i.arg as usize)?.as_str();
+                    let Some(Object::Module(m)) = stack.pop() else {
+                        return None;
+                    };
+                    // (A module's own namespace; the module type's
+                    // attributes are dunders.)
+                    if name.starts_with("__") {
+                        return None;
+                    }
+                    let d = m.dict.borrow();
+                    let at = d.get_index_of(&crate::object::StrKey(name))?;
+                    let v = d.get_index(at)?.1.clone();
+                    let dict = Rc::as_ptr(&m.dict) as usize as u64;
+                    note(reads, n, dict, d.mutation_stamp(), at, &v);
+                    drop(d);
+                    stack.push(v);
+                }
+                OpCode::LoadConst => match code.constants.get(i.arg as usize)? {
+                    weavepy_compiler::Constant::Str(s) => stack.push(Object::from_str(s)),
+                    _ => return None,
+                },
+                OpCode::CompareOp => {
+                    let kind = i.arg & !weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG;
+                    let (Some(Object::Str(b)), Some(Object::Str(a))) = (stack.pop(), stack.pop())
+                    else {
+                        return None;
+                    };
+                    let eq = a.as_str() == b.as_str();
+                    stack.push(Object::Bool(match kind {
+                        k if k == weavepy_compiler::CompareKind::Eq as u32 => eq,
+                        k if k == weavepy_compiler::CompareKind::NotEq as u32 => !eq,
+                        _ => return None,
+                    }));
+                }
+                OpCode::PopJumpIfFalse | OpCode::PopJumpIfTrue => {
+                    let Some(Object::Bool(v)) = stack.pop() else {
+                        return None;
+                    };
+                    if v == (i.op == OpCode::PopJumpIfTrue) {
+                        pc += i.arg as usize;
+                    }
+                }
+                OpCode::JumpForward => pc += i.arg as usize,
+                OpCode::StoreFast if i.arg == 0 && stack.len() == 1 => {
+                    picked = stack.pop();
+                    // (What's left up to the `object.__new__` line does
+                    // nothing.)
+                    if !ins
+                        .get(pc..end)?
+                        .iter()
+                        .all(|i| matches!(i.op, OpCode::Resume | OpCode::Nop | OpCode::NotTaken))
+                    {
+                        return None;
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let Some(Object::Type(m)) = picked else {
+            return None;
+        };
+        (!Rc::ptr_eq(&m, ty) && m.is_subclass_of(ty)).then_some(m)
+    }
+
+    /// Where `tn`'s names (`object`, `X`) are bound in `f`'s globals or
+    /// builtins (`g`, `b`), remembered with the two namespaces' stamps: a
+    /// value stored in place leaves them standing and the reads at those
+    /// positions see it. `false` (nothing remembered) when a dict
+    /// subclass's hooks could answer instead.
+    #[cold]
+    #[inline(never)]
+    fn trivial_new_locate(
+        &self,
+        f: &crate::object::PyFunction,
+        tn: &crate::types::TrivialNew,
+        g: &DictData,
+        b: &DictData,
+    ) -> bool {
+        if self.globals_missing_gate() {
+            return false;
+        }
+        let code = f.code();
+        // (`(position + 1) << 1`, the low bit for the builtins; `0`
+        // unbound.)
+        let locate = |idx: Option<u32>| -> u64 {
+            let Some(name) = idx.and_then(|i| code.names.get(i as usize)) else {
+                return 0;
+            };
+            let key = crate::object::StrKey(name.as_str());
+            match g.get_index_of(&key) {
+                Some(i) => (i as u64 + 1) << 1,
+                None => b.get_index_of(&key).map_or(0, |i| (i as u64 + 1) << 1 | 1),
+            }
+        };
+        let memo = [
+            g.mutation_stamp(),
+            b.mutation_stamp(),
+            locate(Some(tn.object_name)),
+            locate(tn.swap),
+        ];
+        for (m, v) in tn.memo.iter().zip(memo) {
+            m.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Resolve everything about `type(cls).__call__` that is a pure
     /// function of the class dict / MRO (see [`crate::types::InstancePlan`]).
     fn build_instance_plan(&self, cls: &Rc<TypeObject>) -> crate::types::InstancePlan {
+        self.build_instance_plan_as(cls, false)
+    }
+
+    /// [`Self::build_instance_plan`], as though the class's `__new__` were
+    /// `object.__new__` when `default_new` (a trivial `__new__`'s plan,
+    /// see [`crate::types::TrivialNew`]).
+    #[allow(clippy::self_only_used_in_recursion)]
+    fn build_instance_plan_as(
+        &self,
+        cls: &Rc<TypeObject>,
+        default_new: bool,
+    ) -> crate::types::InstancePlan {
         use crate::types::NativeKind;
         // PEP 3119 abstract guard (see `instantiate` for the rationale).
         let abstract_error = cls.lookup("__abstractmethods__").and_then(|abstracts| {
@@ -73304,7 +73725,7 @@ impl Interpreter {
                 }
                 _ => false,
             };
-        let user_new = if is_object_new {
+        let user_new = if is_object_new || default_new {
             None
         } else {
             new_fn.map(|found| match found {
@@ -73319,6 +73740,8 @@ impl Interpreter {
                 other => other,
             })
         };
+
+        let is_object_new = is_object_new || default_new;
 
         // Native payload classification (the per-args construction stays
         // in `instantiate`).
@@ -73517,6 +73940,33 @@ impl Interpreter {
             && !cls.is_subclass_of(&bt.module_)
             && !cls.is_subclass_of(&bt.generic_alias_);
 
+        // A Python `__new__` that only allocates, before a Python
+        // `__init__`: the plan as though it were `object.__new__`, for the
+        // calls `Self::call_plan` finds it holds for.
+        let trivial_new = match &user_new {
+            Some(Object::Function(f))
+                if !default_new
+                    && object_new_plain
+                    && !init_from_object
+                    && matches!(init_fn, Some(Object::Function(_))) =>
+            {
+                let code = f.code();
+                trivial_new_shape(&code).map(|(object_name, swap, swap_body, fixed)| {
+                    Box::new(crate::types::TrivialNew {
+                        code: Rc::as_ptr(&code) as usize,
+                        object_name,
+                        swap,
+                        swap_body,
+                        swap_memo: Default::default(),
+                        fixed,
+                        plan: Rc::new(self.build_instance_plan_as(cls, true)),
+                        memo: Default::default(),
+                    })
+                })
+            }
+            _ => None,
+        };
+
         crate::types::InstancePlan {
             abstract_error,
             user_new,
@@ -73534,6 +73984,7 @@ impl Interpreter {
             object_new_plain,
             store_init: std::sync::atomic::AtomicU8::new(0),
             slot_members: std::sync::OnceLock::new(),
+            trivial_new,
         }
     }
 
@@ -88157,7 +88608,7 @@ fn native_subclass_own_repr(inst: &crate::types::PyInstance) -> bool {
 /// proved `object.__new__(cls)` the plain allocation (as `object_new`
 /// reads it): no abstract methods, built-in base or special allocator.
 #[inline]
-fn object_new_plain_memo(cls: &TypeObject) -> bool {
+pub(crate) fn object_new_plain_memo(cls: &TypeObject) -> bool {
     // SAFETY: a guard-free read of the memoized plan; nothing runs before
     // its last use.
     unsafe { cls.instance_plan.peek() }
@@ -88243,7 +88694,7 @@ fn is_object_init(b: &crate::object::BuiltinFn) -> bool {
 }
 
 /// Whether `b` is `object.__new__` (the process-wide builtin).
-fn is_object_new(b: &Rc<crate::object::BuiltinFn>) -> bool {
+pub(crate) fn is_object_new(b: &Rc<crate::object::BuiltinFn>) -> bool {
     thread_local! {
         static OBJECT_NEW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -99067,6 +99518,84 @@ const FAST_METHOD: u8 = 5;
 const FAST_ATTR: u8 = 6;
 const FAST_ATTR_CHAIN: u8 = 7;
 const FAST_STORE_ATTR: u8 = 8;
+
+/// A Python `__new__`'s code when its whole body is
+/// `return object.__new__(cls)`, after an optional
+/// `if cls is X: cls = Y`, and it takes positional arguments alone (see
+/// [`crate::types::TrivialNew`]): `object`'s and `X`'s name indices, where
+/// the reassignment starts and ends, and the positional parameter count a
+/// call has to match (`None` for `*args`).
+fn trivial_new_shape(code: &CodeObject) -> Option<(u32, Option<u32>, (u32, u32), Option<u32>)> {
+    use weavepy_compiler::Instruction;
+    if code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || code.arg_count == 0
+        || code.kwonly_count != 0
+        || (code.has_varargs && code.arg_count != 1)
+        || !code.cellvars.is_empty()
+    {
+        return None;
+    }
+    let ins = &code.instructions;
+    // The next instruction at or past `pc` that does something.
+    let next = |pc: &mut usize| -> Option<Instruction> {
+        loop {
+            let i = *ins.get(*pc)?;
+            *pc += 1;
+            if !matches!(
+                i.op,
+                OpCode::Resume | OpCode::Nop | OpCode::NotTaken | OpCode::CopyFreeVars
+            ) {
+                return Some(i);
+            }
+        }
+    };
+    let cls = |i: &Instruction| {
+        matches!(
+            i.op,
+            OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::LoadFastCheck
+        ) && i.arg == 0
+    };
+    let name = |idx: u32| code.names.get(idx as usize).map(|n| n.as_str());
+    let mut pc = 0;
+    let mut first = next(&mut pc)?;
+    let mut swap = None;
+    let mut swap_body = (0, 0);
+    // (`cls is X` jumps past the reassignment when false, the only path
+    // the lane takes: the branch's body never runs, whatever it is.)
+    if cls(&first) {
+        let x = next(&mut pc)?;
+        let is = next(&mut pc)?;
+        let jump = next(&mut pc)?;
+        if x.op != OpCode::LoadGlobal
+            || is.op != OpCode::IsOp
+            || is.arg != 0
+            || jump.op != OpCode::PopJumpIfFalse
+        {
+            return None;
+        }
+        let body = pc;
+        pc += jump.arg as usize;
+        swap = Some(x.arg);
+        swap_body = (u32::try_from(body).ok()?, u32::try_from(pc).ok()?);
+        first = next(&mut pc)?;
+    }
+    let method = next(&mut pc)?;
+    let arg = next(&mut pc)?;
+    let call = next(&mut pc)?;
+    let ret = next(&mut pc)?;
+    let shape = matches!(first.op, OpCode::LoadGlobal | OpCode::LoadGlobalPushNull)
+        && name(first.arg) == Some("object")
+        && matches!(method.op, OpCode::LoadMethodAttr | OpCode::LoadAttr)
+        && name(method.arg) == Some("__new__")
+        && cls(&arg)
+        && call.op == OpCode::Call
+        && call.arg == 1
+        && ret.op == OpCode::ReturnValue;
+    let fixed = (!code.has_varargs).then_some(code.arg_count);
+    shape.then_some((first.arg, swap, swap_body, fixed))
+}
 
 /// A leaf's parameter count: its positional parameters, its keyword-only
 /// ones, then its `**kwargs` dictionary when it has one (bound by keyword

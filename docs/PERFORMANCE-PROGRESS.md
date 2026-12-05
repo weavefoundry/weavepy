@@ -5450,6 +5450,51 @@ branch and pull request.
     `os.listdir`, `os.walk` and a `scandir` pass over the benchmark
     directory went from 802,000 to 607,000 instructions (CPython 3.13
     377,000).
+  - Constructors without their generic halves. Compiled code enters a
+    class whose `__init__` runs in a frame (neither store-only nor a
+    leaf) as it enters a function: a stamp on the class says the
+    verdict holds for its version, the callee's tag picks the
+    constructor entry, which allocates the instance and binds it as
+    `self`, and the record hands it back in one step when `__init__`
+    returns `None`, its function released in place. An exception class
+    with a Python `__init__` qualifies too, its `args` seeded from the
+    call at allocation as `BaseException.__new__` seeds them, and
+    compiled code's call of `BaseException.__init__`
+    (`super().__init__(msg)`) stores the new `args` in place. An
+    `__init__` that stores through a property's setter or another data
+    descriptor is settled as no store-only build, and a leaf `__init__`
+    that keeps declining loses its leaf verdict, so warm callers stop
+    trying both before entering it framed. Compiled direct entries take
+    callees with `*args` (and no `**kwargs` or keyword-only
+    parameters), moving the surplus into the tuple, so
+    `__init__(self, *args)` qualifies too. `object.__new__(cls)` called
+    inside a running `__new__` allocates in place. A Python `__new__`
+    whose whole body is `return object.__new__(cls)`, after an optional
+    `if cls is X: cls = ...` (`pathlib`'s paths), no longer runs: while
+    `object` and `X` still resolve where they did (read by position
+    under the namespaces' stamps), the call binds positionally and
+    nothing observes calls, the class goes by a second plan with
+    `object.__new__` in its place, so its `__init__` takes the
+    store-only, leaf and direct paths. When `cls is X` holds for the
+    class called (`Path(...)`), a reassignment that only reads names and
+    module attributes and compares strings is read once, and the call
+    becomes a call of the subclass it picks when that subclass's
+    `__new__` is the same function. The pick stands while each value the
+    reading read is still where it was and the same object, so a
+    module-level loop, whose stores move the value epoch, rechecks a few
+    entries instead of reading the reassignment again. A class whose
+    instances need a finalizer doesn't take the constructor entry, and
+    an entry declined after the allocation (a collection fell due) puts
+    the call back as it was. On macOS, in instructions per iteration,
+    the previous build to this one with CPython's figure in parentheses:
+    raising and catching an exception whose class has an `__init__`
+    5,445 to 3,630 (3,544); a constructor storing through a property
+    setter 2,998 to 2,097 (1,898); `B("x")` with
+    `__new__(cls, *args, **kwargs)` returning `object.__new__(cls)` and
+    `__init__(self, *args)` 5,039 to 2,208 (3,273), a subclass of it
+    5,030 to 2,156 (3,289); the same with a positional `__new__`
+    3,907 to 1,644 (2,789); `__init__(self, *args)` alone 2,804 to
+    2,088 (1,791).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

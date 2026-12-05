@@ -4778,6 +4778,16 @@ fn syntax_basename(filename: &Object) -> String {
 /// on the instance so every subclass — built-in or user-defined
 /// — exposes `e.args` automatically. Module-scope so the docs surface
 /// pass (RFC 0056 WS4) can mint per-exception-type mirrors of it.
+/// The address of `BaseException.__init__`'s builtin (see [`exc_init`]),
+/// for compiled code's lane (`frame_jit::h_call_native`).
+static EXC_INIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `f` is `BaseException.__init__`'s builtin.
+#[inline]
+pub(crate) fn is_exc_init(f: *const crate::BuiltinFn) -> bool {
+    f as usize == EXC_INIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn exc_init(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let inst = args
@@ -5193,14 +5203,19 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         })
     }
     let mut dict = base_exception.dict.borrow_mut();
+    let init = Rc::new(BuiltinFn {
+        name: "__init__",
+        binds_instance: true,
+        call: Box::new(exc_init),
+        call_kw: Some(Box::new(exc_init_kw)),
+    });
+    EXC_INIT.store(
+        Rc::as_ptr(&init) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__init__")),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__init__",
-            binds_instance: true,
-            call: Box::new(exc_init),
-            call_kw: Some(Box::new(exc_init_kw)),
-        })),
+        Object::Builtin(init),
     );
     dict.insert(
         DictKey(Object::from_static("__setstate__")),

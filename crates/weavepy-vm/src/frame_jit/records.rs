@@ -448,6 +448,10 @@ struct Shape(u32);
 
 impl Shape {
     const CLOSURE: u32 = 1 << 31;
+    /// The code takes `*args` (and neither `**kwargs` nor keyword-only
+    /// parameters): its local after the positional parameters is the
+    /// tuple of the surplus.
+    const VARARGS: u32 = 1 << 17;
 
     #[inline(always)]
     fn params(self) -> usize {
@@ -456,7 +460,7 @@ impl Shape {
 
     #[inline(always)]
     fn room(self) -> u32 {
-        self.0 >> 4 & 0x3fff
+        self.0 >> 4 & 0x1fff
     }
 
     #[inline(always)]
@@ -468,6 +472,18 @@ impl Shape {
     fn closure(self) -> bool {
         self.0 & Self::CLOSURE != 0
     }
+
+    #[inline(always)]
+    fn varargs(self) -> bool {
+        self.0 & Self::VARARGS != 0
+    }
+}
+
+/// Whether `code`'s only extended parameter is `*args` (see
+/// [`Shape::VARARGS`]).
+#[inline]
+fn varargs_only(code: &CodeObject) -> bool {
+    code.has_varargs && !code.has_varkeywords && code.kwonly_count == 0
 }
 
 /// The most arguments [`h_direct_enter`] moves.
@@ -482,7 +498,7 @@ pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usi
     let hint = &code.jit_hint;
     let nlocals = code.varnames.len();
     let room = nlocals.max(native.need);
-    if packed & super::EXTENDED_BIT as usize != 0
+    if (packed & super::EXTENDED_BIT as usize != 0 && !varargs_only(code))
         || !code.cellvars.is_empty()
         || !native.chunks.is_empty()
         || !native.enters_at(0)
@@ -498,7 +514,8 @@ pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usi
     let shape = code.arg_count
         | (room as u32) << 4
         | (nlocals as u32) << 18
-        | if closure { Shape::CLOSURE } else { 0 };
+        | if closure { Shape::CLOSURE } else { 0 }
+        | if code.has_varargs { Shape::VARARGS } else { 0 };
     hint.set_direct(native.func as usize, shape);
 }
 
@@ -599,7 +616,7 @@ pub(super) unsafe extern "C" fn h_direct_enter(
         }
         let has_self = !matches!(&*slot.add(1), Object::Unbound);
         let n = call.argc() + usize::from(has_self);
-        if n != shape.params() || shape.closure() {
+        if n != shape.params() || shape.0 & (Shape::CLOSURE | Shape::VARARGS) != 0 {
             return enter_more(st, slot, call, entry);
         }
         // Committed. (The native code's entry marks the other locals unbound
@@ -649,8 +666,9 @@ pub(super) const ENTER_CONV: Option<weavepy_codegen::CallConv> =
         None
     };
 
-/// [`h_direct_enter`] for a callee `entry` with defaults to take or a closure
-/// to read, or with the wrong number of arguments, the other checks passed.
+/// [`h_direct_enter`] for a callee `entry` with defaults to take, a closure
+/// to read or a `*args` tuple to make, or with the wrong number of
+/// arguments, the other checks passed.
 ///
 /// # Safety
 ///
@@ -676,10 +694,10 @@ unsafe extern "C" fn enter_more(
         let interp = &*s.interp;
         let rec = &mut *interp.recs.top();
         let params = shape.params();
-        if n > params {
+        if n > params && !shape.varargs() {
             return NOT_ENTERED;
         }
-        let missing = params - n;
+        let missing = params.saturating_sub(n);
         let defaults = &(*fp).defaults;
         if missing != 0
             && (crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES != 0
@@ -700,7 +718,20 @@ unsafe extern "C" fn enter_more(
         let dc = &*s.depth_cell;
         dc.set(dc.get() + 1);
         let dst = rec.st.locals;
-        move_args(slot.add(2 - usize::from(has_self)), dst, n);
+        let src = slot.add(2 - usize::from(has_self));
+        move_args(src, dst, n.min(params));
+        // (The surplus moves into the tuple.)
+        if shape.varargs() {
+            let star = if n > params {
+                Object::Tuple(crate::tuple_storage::TupleStorage::from_moved_raw(
+                    src.add(params),
+                    n - params,
+                ))
+            } else {
+                Object::new_tuple(Vec::new())
+            };
+            dst.add(params).write(star);
+        }
         if missing != 0 {
             let defaults = defaults.as_ptr().add(defaults.len() - missing);
             let shared = crate::sync::release_gates() != 0;
@@ -734,6 +765,203 @@ unsafe extern "C" fn enter_more(
             st: &raw mut rec.st,
             entry,
         }
+    }
+}
+
+/// Whether [`h_direct_enter`] enters the function `fp` (running `code_rc`)
+/// with `n` positional arguments, the instance among them: the checks it
+/// and [`enter_more`] make before committing, made first.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s.
+#[inline(always)]
+unsafe fn direct_enters(
+    s: &State,
+    fp: *const crate::object::PyFunction,
+    code_rc: &CodeObject,
+    n: usize,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let shape = Shape(code_rc.jit_hint.direct_shape());
+        let rec = &*(*s.interp).recs.top();
+        if code_rc.jit_hint.direct_entry() == 0
+            || rec.st.lazy.is_null()
+            || s.no_direct
+            || rec.room < shape.room()
+            || crate::hot_gates::loop_gen() != s.snap_gen
+            || (*s.depth_cell).get() + 1 > crate::recursion::recursion_limit()
+        {
+            return false;
+        }
+        let params = shape.params();
+        if n == params && !shape.closure() {
+            return true;
+        }
+        let missing = params.saturating_sub(n);
+        let defaults = &(*fp).defaults;
+        (n <= params || shape.varargs())
+            && (missing == 0
+                || (crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES == 0
+                    && defaults.len() >= missing
+                    && !(*fp).defaults_maybe_overridden()))
+            && (!shape.closure() || (*fp).closure_cells.get().is_some())
+    }
+}
+
+/// Whether a class whose plan is `plan` constructs through a framed
+/// `__init__` (running `code`) that compiled code enters directly: no
+/// Python `__new__`, a plain allocation, an `__init__` with neither a
+/// store-only nor a leaf form (verdicts that never turn; an exception's
+/// construction takes neither) and with a direct entry (see
+/// [`ctor_enter`]).
+#[inline]
+fn ctor_framed(plan: &crate::types::InstancePlan, code: &CodeObject) -> bool {
+    code.jit_hint.direct_entry() != 0
+        && plan.user_new.is_none()
+        && plan.abstract_error.is_none()
+        && matches!(plan.native, crate::types::NativeKind::Plain)
+        && (plan.seeds_exception_args
+            || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 2
+                // (An `__init__` with `*args` runs as no leaf.)
+                && (varargs_only(code)
+                    || code.jit_hint.pure_leaf() == Some(false) && !code.jit_hint.effect_leaf()))
+}
+
+/// [`h_direct_enter`]'s counterpart for a `CALL` of a Python class (at
+/// `slot`, its self slot empty), which compiled code calls for a callee
+/// with a class's tag,
+/// whose memoized plan settled on running a plain `__init__` in a frame of
+/// its own (no Python `__new__`, and neither a store-only nor a leaf form,
+/// verdicts that never turn) that has a direct entry: the instance made,
+/// and the `__init__` entered on the call's operands as [`ctor_direct`]
+/// enters it, the caller taking the instance when it returns `None` (see
+/// [`DirectRec::finish_extra`]). The compiled code's call then costs what
+/// a function's does. Null touched nothing.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s.
+#[inline(never)]
+pub(super) unsafe extern "C" fn ctor_enter(
+    st: *mut State,
+    slot: *mut Object,
+    call: CallAt,
+) -> Entered {
+    // SAFETY: the caller's contract.
+    unsafe {
+        // A class `ctor_direct` found to construct through a framed
+        // `__init__` with a direct entry, at its current version: most
+        // classes decline on this alone.
+        match &*slot {
+            Object::Type(ty) if ty.framed_ctor.get() == ty.attr_version.get() => {
+                ctor_enter_framed(st, slot, call)
+            }
+            _ => NOT_ENTERED,
+        }
+    }
+}
+
+/// [`ctor_enter`] as compiled code calls it on Windows (see
+/// [`h_direct_enter_regs`]).
+///
+/// # Safety
+///
+/// As `ctor_enter`'s.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) unsafe extern "sysv64" fn ctor_enter_regs(
+    st: *mut State,
+    slot: *mut Object,
+    call: CallAt,
+) -> Entered {
+    // SAFETY: per the caller.
+    unsafe { ctor_enter(st, slot, call) }
+}
+
+/// [`ctor_enter`] as compiled code calls it.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub(super) use ctor_enter as ctor_enter_regs;
+
+/// [`ctor_enter`] past its stamp check.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s, with a class at `slot`.
+#[inline(never)]
+unsafe extern "C" fn ctor_enter_framed(st: *mut State, slot: *mut Object, call: CallAt) -> Entered {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &*st;
+        let (Object::Type(ty), Object::Unbound) = (&*slot, &*slot.add(1)) else {
+            return NOT_ENTERED;
+        };
+        // The plan's verdicts first: most classes decline on them.
+        // SAFETY: a guard-free read of the memoized plan; nothing runs
+        // before its last use.
+        let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
+            return NOT_ENTERED;
+        };
+        let plan = (*s.interp).call_plan(plan, ty, call.argc());
+        let Some((init, code)) = plan.lean_init.as_ref() else {
+            return NOT_ENTERED;
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell; only
+        // the pointer is compared.
+        if *ver != ty.attr_version.get()
+            || !ctor_framed(plan, code)
+            || !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
+        {
+            return NOT_ENTERED;
+        }
+        let interp = &mut *s.interp.cast_mut();
+        // (The class leaves the slot below: never its last reference.)
+        if s.sw.is_null()
+            || ty.flags.is_builtin
+            || ty.native_kind.get() != 0
+            || Rc::strong_count(ty) < 2
+            || (*s.maybe_dead).get()
+            || interp.recs.full_at(interp.recs.top())
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || crate::gc_trace::auto_collect_due()
+            || ty.instances_need_finalize()
+            || !direct_enters(s, Rc::as_ptr(init), code, call.argc() + 1)
+            || !Interpreter::metaclass_calls_like_type(ty)
+        {
+            return NOT_ENTERED;
+        }
+        // Committed: the instance made (no collection is due), the function
+        // in the class's slot and the instance in the self slot, entered as
+        // a method call of them, which the checks above proved it takes.
+        let init = Rc::clone(init);
+        let (inst, _) = interp.alloc_lean_instance_obj(ty, &plan.native);
+        // (An exception's `args` are the call's, as `BaseException.__new__`
+        // seeds them.)
+        if plan.seeds_exception_args {
+            let args = std::slice::from_raw_parts(slot.add(2), call.argc());
+            Interpreter::seed_exception_args(&inst, args.iter().cloned());
+        }
+        slot.add(1).write(inst.clone());
+        let cls = slot.replace(Object::Function(init));
+        let rec_at = interp.recs.top();
+        let entered = h_direct_enter(st, slot, call);
+        if entered.st.is_null() {
+            // An allocation above raised a gate (a collection due) that
+            // ended the generation the checks saw: the call goes back as it
+            // was, its fresh instance (no finalizer) gone unseen.
+            crate::drop_hot(slot.replace(cls));
+            crate::drop_hot(slot.add(1).replace(Object::Unbound));
+            drop(inst);
+            return NOT_ENTERED;
+        }
+        let rec = &mut *rec_at;
+        std::ptr::write(&raw mut (*rec.st.lazy).init_inst, Some(inst));
+        rec.extra = true;
+        rec.st.clean = false;
+        crate::drop_hot(cls);
+        entered
     }
 }
 
@@ -776,7 +1004,19 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
         if *ver != ty.attr_version.get() {
             return None;
         }
+        let outer = Rc::as_ptr(plan);
+        let plan = interp.call_plan(plan, ty, argc);
+        // (Whether the plan with `object.__new__` stands in, which nothing
+        // below changes.)
+        let shadow = !std::ptr::eq(Rc::as_ptr(plan), outer);
         if plan.user_new.is_some() {
+            // (`Path(...)`: a call of the class its `__new__` picks.)
+            if plan.trivial_new.is_some() {
+                if let Some(m) = interp.trivial_new_retarget(plan, ty, argc) {
+                    crate::drop_hot(slot.replace(Object::Type(m)));
+                    return ctor_direct(st, call, len);
+                }
+            }
             return new_direct(st, call, len);
         }
         // What runs on the frame alone (a store-only or leaf `__init__`, the
@@ -795,6 +1035,10 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
             return None;
         };
         let (_, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
+        let plan = match &plan.trivial_new {
+            Some(tn) if shadow => &tn.plan,
+            _ => plan,
+        };
         let (init, code) = plan.lean_init.as_ref()?;
         // SAFETY: GIL-serialized raw read of the function's code cell; only
         // the pointer is compared.
@@ -819,6 +1063,15 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
         let dc = &*st.depth_cell;
         if dc.get() + 1 > crate::recursion::recursion_limit() {
             return None;
+        }
+        // (Compiled callers enter it straight from here on, see
+        // `ctor_enter`, once it's past the warm-up hooks.)
+        if code.jit_hint.direct_entry() == 0 && (!extended || varargs_only(code)) {
+            let packed = missing | if cells { super::CELLS_BIT as usize } else { 0 };
+            note_direct(code, native, packed);
+        }
+        if ty.framed_ctor.get() != ty.attr_version.get() && ctor_framed(plan, code) {
+            ty.framed_ctor.set(ty.attr_version.get());
         }
         // Committed: the frame as the core loop's arm has it at the call,
         // the instance made (a collection it sets off may run finalizers).
@@ -1541,6 +1794,11 @@ unsafe fn finalizers_after(st: &mut State, call: CallAt, interp: &mut Interprete
 unsafe fn left_slowly(s: &mut State, rec: &mut DirectRec, status: u32) -> u32 {
     // SAFETY: as `h_direct_leave`'s.
     unsafe {
+        if status == super::DIRECT_RET && rec.extra {
+            if let Some(r) = ctor_left(s, rec) {
+                return r;
+            }
+        }
         let status = rec.unpack(status);
         if status == super::INTERP {
             // An entry that got nowhere counts against the entry.
@@ -1551,6 +1809,81 @@ unsafe fn left_slowly(s: &mut State, rec: &mut DirectRec, status: u32) -> u32 {
             }
         }
         leave(s, rec, status, None)
+    }
+}
+
+/// [`left_slowly`] for a constructor's `__init__` (see
+/// [`ctor_enter_framed`]) that returned `None`: [`leave`]'s clean finish
+/// with nothing else to do, the instance taking the call's slot and the
+/// function released as [`h_direct_leave`] releases it. `None` touched
+/// nothing.
+///
+/// # Safety
+///
+/// As `h_direct_leave`'s, the record's return a `DIRECT_RET`.
+#[inline(always)]
+unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *s.interp.cast_mut();
+        if rec.st.lazy.is_null() || rec.st.len != 1 {
+            return None;
+        }
+        let act = &mut *rec.st.lazy;
+        if act.init_inst.is_none()
+            || !matches!(&*rec.st.stack, Object::None)
+            || act.back_for.is_some()
+            || act.new_init.is_some()
+            || act.lru.is_some()
+            || (*rec.frame).locals.is_shared()
+            || interp.countdown_out(2)
+            || crate::hot_gates::loop_gen() != rec.st.snap_gen
+        {
+            return None;
+        }
+        interp.lazy_top.set(rec.outer);
+        let frame = &mut *rec.frame;
+        frame.stack.set_len(0);
+        let owns_cells = act.owns_cells;
+        crate::release_activation_locals(frame, owns_cells);
+        if owns_cells {
+            act.owns_cells = false;
+            drop(std::ptr::read(&raw const frame.cells));
+        }
+        let dc = &*s.depth_cell;
+        dc.set(dc.get() - 1);
+        // (Over the `None` it returned.)
+        rec.st.stack.write(act.init_inst.take()?);
+        rec.extra = false;
+        rec.st.clean = true;
+        let slot = s.stack.add(rec.call.start());
+        if !matches!(&*slot, Object::Function(_))
+            || crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES != 0
+        {
+            return Some(finish_rest(s, rec));
+        }
+        // (A function's second word is its count's address; the class
+        // holds it.)
+        let word = &**slot.cast::<*const std::sync::atomic::AtomicUsize>().add(1);
+        if crate::sync::release_gates() != 0 {
+            if !crate::rc::release_unless_last(word) {
+                return Some(finish_rest(s, rec));
+            }
+        } else {
+            let c = word.load(std::sync::atomic::Ordering::Relaxed);
+            if c == 1 {
+                return Some(finish_rest(s, rec));
+            }
+            word.store(c - 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        slot.write(rec.st.stack.read());
+        interp.gil_countdown -= 1;
+        interp.recs.set_top(std::ptr::from_mut(rec));
+        if (*s.maybe_dead).get() && s.inl_call.is_null() {
+            return Some(finalizers_after(s, rec.call, interp));
+        }
+        s.len = rec.call.start() + 1;
+        Some(0)
     }
 }
 
