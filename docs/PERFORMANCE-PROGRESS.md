@@ -5633,6 +5633,25 @@ branch and pull request.
     property from 13,743 to 10,136, and an unset slot's caught miss from
     6,711 to 5,350; on macOS the battery's `pathlib_ops` reads 0.92 of the
     previous build's instructions.
+  - A class attribute that holds a module (`pathlib`'s `parser`, read
+    three times a path parse) is a class memo compiled code reads in line,
+    while no module has a class of its own. `cls(*args)` of a natively
+    served class (`datetime(*args)` in `_strptime`) builds the value in
+    place rather than exiting compiled code. A slot member that compiled
+    code proved unset raises without asking again whether the name is
+    missing, and only a member unset in the laid-out block counts (a
+    natively built `Decimal` keeps its fields in another form). The
+    interpreter's attribute site skips its resolution for a property whose
+    getter the site cached, a Python class method read off its class is
+    cached at the site as a native one is, and iterating an instance whose
+    `__iter__` is a Python function no longer looks the name up to test
+    for an `OrderedDict`. Under callgrind `Path.name` went from 22,703 to
+    20,497 instructions, `datetime(*args)` from 4,386 to 1,387, an unset
+    slot's caught miss from 5,350 to 4,890, an interpreted property read
+    from 1,604 to 953, an interpreted `Cls.method()` of a class method
+    from 2,035 to 1,742, and `iter()` of a class with a Python `__iter__`
+    from 1,980 to 1,663; on macOS `pathlib_ops` reads 0.95 and
+    `datetime_time_ops` 0.94 of the previous build's instructions.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

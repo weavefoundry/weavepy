@@ -31098,6 +31098,16 @@ impl Interpreter {
                     return Some(v);
                 }
             }
+            // A property the site cached for this class at its version:
+            // the `LOAD_ATTR` arm's offload evaluates or calls its getter,
+            // so the full resolution below would only decline (it cost an
+            // interpreted read ~780 instructions first).
+            if let Some(ms) = ext.method_slot(attr_pc) {
+                // SAFETY: a read between two instructions; nothing outlives it.
+                if unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }.is_some() {
+                    return None;
+                }
+            }
         }
         if let Object::BoundMethod(bm) = local {
             return Self::leaf_bound_method_read(code, bm, name_idx);
@@ -40038,8 +40048,8 @@ impl Interpreter {
                 return Some(Self::clone_operand(v));
             }
         }
-        // A native class method this site last bound (see below), under
-        // a metaclass version no real one has.
+        // A class method (native or Python) this site last bound (see
+        // below), under a metaclass version no real one has.
         if let Some(Object::ClassMethod(cm)) =
             slot.and_then(|s| s.class_value(ver, NATIVE_CLASSMETHOD_META))
         {
@@ -40202,11 +40212,22 @@ impl Interpreter {
                 Some(v)
             }
             LeafAttr::Value(v) => Some(v),
-            // A class method, bound to the class.
-            LeafAttr::ClassMethod(f) => Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
-                Object::Type(cls.clone()),
-                Object::Function(f),
-            )))),
+            // A class method, bound to the class. The site remembers the
+            // class's entry, as it does a native one's above (an
+            // interpreted `cls.helper()` resolved it in full each call).
+            LeafAttr::ClassMethod(f) => {
+                if let (Some(s), Some(entry)) = (slot, cls.lookup(name)) {
+                    if matches!(&entry, Object::ClassMethod(cm)
+                        if matches!(cm.func(), Object::Function(g) if Rc::ptr_eq(&g, &f)))
+                    {
+                        s.set_class_value(ver, NATIVE_CLASSMETHOD_META, &entry);
+                    }
+                }
+                Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
+                    Object::Type(cls.clone()),
+                    Object::Function(f),
+                ))))
+            }
             // A native method or a property read off the class is the
             // descriptor itself (`descriptor_get` with no instance). The
             // site remembers a native one as it does a non-binding native
@@ -99593,7 +99614,7 @@ impl MethodSlot {
 }
 
 /// The metaclass version under which a `LOAD_ATTR` site's method slot
-/// remembers a class's native class method entry (see
+/// remembers a class's class method entry, native or Python (see
 /// `leaf_load_type_attr`): no real version reaches it, so the plain class
 /// value reads (`core_class_value`) never see the descriptor.
 const NATIVE_CLASSMETHOD_META: u64 = u64::MAX;

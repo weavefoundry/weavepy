@@ -3,7 +3,8 @@
 functions that catch an exception and return, with their callers: getters
 that run as calls, an unset member's `AttributeError` (with a `__getattr__`,
 after the class changes, over subclasses' layouts), and frames a kept
-traceback or `sys._getframe` reaches after the return."""
+traceback or `sys._getframe` reaches after the return; and modules a
+class holds, read through the class (`cls.parser`)."""
 
 import sys
 import unittest
@@ -329,6 +330,112 @@ class CatchAndReturn(unittest.TestCase):
         for _ in range(1000):
             self.assertEqual(E().outer(), "AttributeError")
         self.assertIsNone(sys.exception())
+
+
+class PropertySitesBeforeCompiling(unittest.TestCase):
+    """A local receiver's property read at a site that cached the getter,
+    in loops short enough to stay interpreted."""
+
+    def test_instance_dict_entry_of_the_same_name(self):
+        class P:
+            @property
+            def v(self):
+                return "property"
+
+        p = P()
+        p.__dict__["v"] = "instance"
+        for _ in range(300):
+            self.assertEqual(p.v, "property")
+        del P.v
+        self.assertEqual(p.v, "instance")
+
+    def test_property_replaced_and_restored(self):
+        class P:
+            @property
+            def v(self):
+                return 1
+
+        prop = P.__dict__["v"]
+        p = P()
+        got = []
+        for i in range(300):
+            if i == 100:
+                P.v = 2
+            elif i == 200:
+                P.v = prop
+            got.append(p.v)
+        self.assertEqual(got, [1] * 100 + [2] * 100 + [1] * 100)
+
+    def test_two_classes_at_one_site(self):
+        class A:
+            @property
+            def v(self):
+                return "a"
+
+        class B:
+            def __init__(self):
+                self.v = "b field"
+
+        class C:
+            @property
+            def v(self):
+                return "c"
+
+        a, b, c = A(), B(), C()
+        for _ in range(200):
+            for o, want in ((a, "a"), (b, "b field"), (c, "c")):
+                self.assertEqual(o.v, want)
+
+    def test_getattribute_subclass(self):
+        class P:
+            @property
+            def v(self):
+                return "property"
+
+        class Q(P):
+            def __getattribute__(self, name):
+                return "hook" if name == "v" else object.__getattribute__(self, name)
+
+        p, q = P(), Q()
+        for _ in range(300):
+            self.assertEqual(p.v, "property")
+            self.assertEqual(q.v, "hook")
+
+    def test_getter_raises(self):
+        class P:
+            @property
+            def v(self):
+                raise KeyError("k")
+
+        p = P()
+        for _ in range(300):
+            with self.assertRaises(KeyError):
+                p.v
+
+
+class ClassHeldModules(unittest.TestCase):
+    def test_module_attribute_through_class(self):
+        import posixpath
+        import ntpath
+
+        class Flavour:
+            parser = posixpath
+
+            @classmethod
+            def seps(cls):
+                return cls.parser.sep, cls.parser.altsep
+
+        for _ in range(2000):
+            self.assertEqual(Flavour.seps(), ("/", None))
+        Flavour.parser = ntpath
+        self.assertEqual(Flavour.seps(), ("\\", "/"))
+
+        class Sub(Flavour):
+            parser = posixpath
+
+        for _ in range(500):
+            self.assertEqual(Sub.seps(), ("/", None))
+            self.assertEqual(Flavour.seps(), ("\\", "/"))
 
 
 if __name__ == "__main__":

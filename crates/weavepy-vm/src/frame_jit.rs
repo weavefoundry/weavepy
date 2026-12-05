@@ -11453,7 +11453,7 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         }
         // A certain miss (an unset `__slots__` member among them) raises in
         // place, as the full handler would, whatever else the site can do.
-        if let Some(r) = attr_miss_raise(st, site, at, local) {
+        if let Some(r) = attr_miss_raise(st, site, at, local, false) {
             return r;
         }
         if site.direct.is_null() {
@@ -11652,7 +11652,9 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
 /// without running code (see `attr_certainly_missing`): its
 /// `AttributeError` raised here, as the full handler would raise it, a
 /// stack receiver gone (`RAISED`, the error in `st` for the catch block).
-/// `None`, untouched, for anything else.
+/// `None`, untouched, for anything else. `known`: the caller proved the
+/// miss (an unset `__slots__` member, see [`slot_unset_known`]), which
+/// isn't looked up again.
 ///
 /// # Safety
 ///
@@ -11663,6 +11665,7 @@ unsafe fn attr_miss_raise(
     site: &AttrSite,
     at: *mut Object,
     local: bool,
+    known: bool,
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
@@ -11681,7 +11684,7 @@ unsafe fn attr_miss_raise(
         let recv = &*at;
         if !matches!(recv, Object::Instance(_))
             || (!local && !droppable(recv))
-            || !crate::attr_certainly_missing(recv, name)
+            || !(known || crate::attr_certainly_missing(recv, name))
         {
             return None;
         }
@@ -11864,7 +11867,13 @@ unsafe fn slot_unset_known(site: &AttrSite, inst: &crate::types::PyInstance) -> 
         // class at this version, over its own layout.
         want == ver
             && idx & crate::SLOT_FIELD != 0
-            && unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) }.is_none()
+            // Unset in the laid-out block itself: storage in another form
+            // (a natively built `Decimal`'s) reads `None` from
+            // `laid_out_slot` though the member is set.
+            && matches!(
+                unsafe { inst.laid_out_slot_any((idx & !crate::SLOT_FIELD) as usize) },
+                Some(Object::Unbound)
+            )
     };
     // SAFETY: the site's field slot lives as long as the code does.
     (!site.field.is_null() && unset(unsafe { (*site.field).get() }))
@@ -12218,7 +12227,7 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                 }
                 // An unset one: the raise, at once.
                 if slot_unset_known(site, inst) {
-                    if let Some(r) = attr_miss_raise(st, site, at, true) {
+                    if let Some(r) = attr_miss_raise(st, site, at, true, true) {
                         return r;
                     }
                 }
@@ -12713,12 +12722,21 @@ fn type_attr_memo(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             && m.ver == ver
             && ver != 0
             && m.meta == meta_version(cls)
-            && !matches!(*m.val, Object::Unbound) =>
+            && !matches!(*m.val, Object::Unbound)
+            && module_memo_stands(&m.val) =>
         {
             Some(memo_value(&m.val, cls))
         }
         _ => None,
     }
+}
+
+/// Whether a class memo's value stands as the class's read: anything but a
+/// module once some module got a class of its own (`module.__class__ =
+/// Sub`, whose `__get__` would bind it), which no class version follows.
+#[inline(always)]
+fn module_memo_stands(val: &Object) -> bool {
+    !matches!(val, Object::Module(_)) || !crate::object::module_classes_possible()
 }
 
 /// The read of a class's memoized value: the value itself, or, for a
@@ -12905,7 +12923,12 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
     let meta = meta_version(cls);
     if let Ok(memo) = site.type_attr.try_borrow() {
         if let Some(m) = memo.as_ref() {
-            if m.cls == p && m.ver == ver && ver != 0 && m.meta == meta {
+            if m.cls == p
+                && m.ver == ver
+                && ver != 0
+                && m.meta == meta
+                && module_memo_stands(&m.val)
+            {
                 // (`Unbound`: a read this path declined under that version.)
                 return (!matches!(*m.val, Object::Unbound)).then(|| memo_value(&m.val, cls));
             }
@@ -13072,6 +13095,10 @@ fn type_attr_resolve(
         {
             Object::Instance(i)
         }
+        // A module (`cls.parser`, `pathlib`'s `posixpath`, read three times
+        // a path parse), which `ModuleType` makes no descriptor of: while
+        // no module has a class of its own (see `module_memo_stands`).
+        m @ Object::Module(_) if !crate::object::module_classes_possible() => m,
         _ => return None,
     };
     if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -13263,7 +13290,7 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     }
                 } else if slot_unset_known(site, inst) {
                     // An unset `__slots__` member: the raise, at once.
-                    if let Some(r) = attr_miss_raise(st, site, at, false) {
+                    if let Some(r) = attr_miss_raise(st, site, at, false, true) {
                         return r;
                     }
                 }
@@ -20632,7 +20659,16 @@ unsafe fn spread_ctor(st: &mut State, pc: usize, start: usize) -> Option<u32> {
         let Object::Type(ty) = &*base.add(start) else {
             return None;
         };
-        ty.instance_plan.peek().and_then(Option::as_ref)?;
+        // (A natively served class's constructor, as `h_call` runs a
+        // `CALL`'s: `datetime(*args)` in `_strptime`, which took the core
+        // loop's lane and registered its callers.)
+        let native = !ty.flags.is_builtin
+            && (ty.native_kind.get() != 0
+                || ty.pure_new.get().is_some()
+                || ty.lazy_ctor.get() != 0);
+        if !native {
+            ty.instance_plan.peek().and_then(Option::as_ref)?;
+        }
         let n = match &*base.add(start + 2) {
             Object::Tuple(t) => t.len(),
             Object::List(l) => l.try_borrow().ok()?.len(),
@@ -20650,6 +20686,24 @@ unsafe fn spread_ctor(st: &mut State, pc: usize, start: usize) -> Option<u32> {
         };
         for (k, v) in items.iter().enumerate() {
             base.add(start + 2 + k).write(crate::clone_hot(v));
+        }
+        if native {
+            let ops = std::slice::from_raw_parts(base.add(start), len - start);
+            if let Some(v) = Interpreter::core_native_ctor_kw(ops, n, false) {
+                crate::release_run(base.add(start), len - start);
+                base.add(start).write(v);
+                st.len = start + 1;
+                drop(spread);
+                return Some(0);
+            }
+            if ty.instance_plan.peek().and_then(Option::as_ref).is_none() {
+                for k in 0..n {
+                    drop(base.add(start + 2 + k).read());
+                }
+                base.add(start + 2).write(spread);
+                base.add(start + 3).write(Object::Unbound);
+                return None;
+            }
         }
         match records::ctor_direct(st, records::CallAt::new(pc, start, n, None), len) {
             Some(r) => {
@@ -22998,7 +23052,10 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 // (`for k, v in od.items()`), likewise; and an `xml.etree`
                 // element (`for child in elem`), which has no `__iter__`:
                 // the iterator that reads its children as `elem[i]` does.
-                if droppable(v) {
+                // (A class whose `__iter__` is a Python function has none
+                // of these: its memo answers that before the lanes' class
+                // tests, the `OrderedDict` one a lookup by name.)
+                if droppable(v) && !inst.class_dunder(crate::types::Dunder::Iter).is_function() {
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
                         .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
                         .or_else(|| crate::stdlib::collections_odict::iter_lane(v))
