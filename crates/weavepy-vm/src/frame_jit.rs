@@ -11215,6 +11215,22 @@ unsafe fn native_field_read(site: &AttrSite, inst: &crate::types::PyInstance) ->
 unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: bool) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
+        // An exact container's method read as a value (`j2lenget =
+        // j2len.get` in `difflib`'s inner loop): the site's memo, ahead of
+        // the checks below, none of which such a receiver meets.
+        if matches!(
+            &*at,
+            Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Str(_)
+        ) {
+            if let Some(v) = builtin_attr_read(st, site, &*at, local) {
+                if local {
+                    (*st).stack.add(site.slot as usize).write(v);
+                } else {
+                    crate::drop_hot(std::mem::replace(&mut *at, v));
+                }
+                return 0;
+            }
+        }
         // (A live frame's line with the running activation's own
         // instruction, as `h_property`'s frame read has it.)
         let running = match &*at {
@@ -11818,11 +11834,41 @@ unsafe fn slot_field_resolve<'a>(
         return None;
     }
     let (i, _) = inst.laid_out_position(name)?;
-    // SAFETY: the caller's contract.
-    let v = unsafe { inst.laid_out_slot(i as usize) }?;
+    // (An unset member's position too: its next miss raises at once, see
+    // `slot_unset_known`.)
     // SAFETY: as above.
     unsafe { field_remember(site, ver, i | crate::SLOT_FIELD) };
-    Some(v)
+    // SAFETY: the caller's contract.
+    unsafe { inst.laid_out_slot(i as usize) }
+}
+
+/// Whether `site` read a `__slots__` member of `inst`'s class at its
+/// version (its position remembered by [`slot_field_resolve`]) that
+/// `inst` hasn't set: a certain miss unless the class has a `__getattr__`
+/// (a `try: self._tail_cached` / `except AttributeError:` read of
+/// `pathlib`'s). Such a read went through every probe of the slow helpers
+/// and a class lookup before it raised.
+///
+/// # Safety
+///
+/// As [`slot_field_hit`]'s.
+#[inline(never)]
+unsafe fn slot_unset_known(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.get();
+    if ver == 0 || cls.dunder(crate::types::Dunder::GetAttr).present() {
+        return false;
+    }
+    let unset = |(want, idx): (u64, u32)| {
+        // SAFETY: as in `slot_field_hit`: the position was noted for this
+        // class at this version, over its own layout.
+        want == ver
+            && idx & crate::SLOT_FIELD != 0
+            && unsafe { inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) }.is_none()
+    };
+    // SAFETY: the site's field slot lives as long as the code does.
+    (!site.field.is_null() && unset(unsafe { (*site.field).get() }))
+        || site.field2.iter().any(|e| unset(e.get()))
 }
 
 /// The value at the position [`AttrSite::pub_hint`] remembers in `inst`'s
@@ -12160,11 +12206,21 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property that runs as an activation, called first.
+                if let Some(r) = getter_first(st, site, at, true) {
+                    return r;
+                }
                 // A `__slots__` member either of the site's entries names
                 // for the class (its second receiver class's).
                 if let Some(v) = slot_field_hit(site, inst) {
                     (*st).stack.add(slot).write(crate::clone_hot(v));
                     return 0;
+                }
+                // An unset one: the raise, at once.
+                if slot_unset_known(site, inst) {
+                    if let Some(r) = attr_miss_raise(st, site, at, true) {
+                        return r;
+                    }
                 }
                 // A property whose pure leaf getter the site ran for this
                 // class version (a data descriptor: it wins over every
@@ -13186,6 +13242,16 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property that runs as an activation, called first.
+                if let Some(r) = getter_first(st, site, at, false) {
+                    if r == CALL_DECLINED {
+                        return left(st, site.pc, site.last, slot + 1);
+                    }
+                    if r == 0 && (*(*st).maybe_dead).get() {
+                        return left_marked(st, site.pc, slot + 1);
+                    }
+                    return r;
+                }
                 // The fast helper's own field hits, for a receiver this
                 // read releases for the last time (`P(i).a` of a fresh
                 // instance): the instance goes as the core loop's release
@@ -13194,6 +13260,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 if let Some(v) = field_hit(site, inst).or_else(|| slot_field_hit(site, inst)) {
                     if receiver_leaves(at, crate::clone_hot(v)) {
                         return read_done(st, site, slot);
+                    }
+                } else if slot_unset_known(site, inst) {
+                    // An unset `__slots__` member: the raise, at once.
+                    if let Some(r) = attr_miss_raise(st, site, at, false) {
+                        return r;
                     }
                 }
                 // A property whose pure leaf getter the site ran for this
@@ -16152,6 +16223,60 @@ unsafe extern "C" fn h_property(
     }
 }
 
+/// A read at `site` of the instance at `at` (a local's when `local`) whose
+/// class the site's method slot holds a `property` getter for at its
+/// version, a getter that isn't a pure leaf (one runs in place on the
+/// lanes that evaluate it): called now, directly, ahead of the field and
+/// class probes of the slow helpers, none of which can answer (a property
+/// is a data descriptor). Before, a property read on a class with
+/// `__slots__` (`Path.name`, `self._tail` in `pathlib`) went through every
+/// slot and field probe to reach `attr_miss`'s call. `None` touched
+/// nothing.
+///
+/// # Safety
+///
+/// As [`attr_miss`]'s.
+#[inline]
+unsafe fn getter_first(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if (*st).sw.is_null() || site.direct.is_null() {
+            return None;
+        }
+        let Object::Instance(inst) = &*at else {
+            return None;
+        };
+        let ms = (*site.ext).method_slot(site.pc as usize)?;
+        if !ms.holds_getter() {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        if ver == 0 || !Interpreter::default_getattribute(cls) {
+            return None;
+        }
+        if crate::code_is_pure_leaf(ms.getter_peek(ver)?.1) {
+            return None;
+        }
+        let (getter, _) = ms.getter(ver)?;
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        property_call(
+            &mut *st,
+            pc,
+            slot,
+            at,
+            u64::from(local),
+            site.direct,
+            getter,
+        )
+    }
+}
+
 /// [`h_property`]'s call of `getter`, the `property` getter the site
 /// cached for the receiver's class, directly ([`direct_call_out`]): its
 /// status, or `None` declined untouched.
@@ -17576,7 +17701,13 @@ unsafe fn direct_done<const PUSHED: bool>(
             let clean = cst.len == 1
                 && !st.inl_gone
                 && inl.last().is_some_and(|a| {
-                    a.act.shell.is_none()
+                    // (A shell the callee got catching an exception, or as
+                    // a registered caller of one that did, retires here as
+                    // `core_return` retires it, while nothing observes it.)
+                    a.act
+                        .shell
+                        .as_deref()
+                        .is_none_or(|s| interp.shell_pops_quietly(s, a.exc_depth))
                         && (cframe.code.cellvars.is_empty() || a.owns_cells)
                         && (a.init_inst.is_none() || matches!(&*cst.stack, Object::None))
                         && a.new_init.is_none()
@@ -17595,6 +17726,13 @@ unsafe fn direct_done<const PUSHED: bool>(
                     sw.entry_dead = true;
                 }
                 let v = done.init_inst.take().unwrap_or(v);
+                let had_shell = match done.act.shell.take() {
+                    Some(shell) => {
+                        interp.retire_quiet_shell(shell, cframe, cst.pc);
+                        true
+                    }
+                    None => false,
+                };
                 crate::release_activation_locals(cframe, done.owns_cells);
                 drop(done.guard.take());
                 // A `functools.lru_cache` miss's function returned: its
@@ -17606,7 +17744,12 @@ unsafe fn direct_done<const PUSHED: bool>(
                 // SAFETY: moved out once; the parked slot treats the field
                 // as stale (see `inline_deliver`).
                 let callable = std::ptr::read(&raw const done.callable);
-                if done.owns_cells {
+                // (A frame that caught an exception carries the handler
+                // path's state, which only the full park resets.)
+                if had_shell {
+                    done.clean = false;
+                    interp.inline_park(done);
+                } else if done.owns_cells {
                     done.clean = true;
                     interp.inline_park_clean(done);
                 } else {

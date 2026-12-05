@@ -5621,6 +5621,18 @@ branch and pull request.
     callgrind configparser's battery case went from 966M to 957M
     instructions and argparse's from 640M to 631M; on macOS configparser
     reads -0.6% and threading_queue -1.5%.
+  - Compiled reads of a property on a slotted class (`pathlib.PurePath`'s
+    `name`, `parent` and `_tail`) call the cached getter first, where they
+    probed every slot and field lane before reaching it. A slot member the
+    site saw unset at the class's version raises its `AttributeError` at
+    once, without walking the miss chain. A registered callee that returns
+    with a lean shell retires the shell in place rather than going through
+    the core loop's return, and a list, dict, set or str receiver's miss
+    asks the builtin attribute table first. Under callgrind `Path.name`
+    went from 26,295 to 22,703 instructions, a slotted property over a
+    property from 13,743 to 10,136, and an unset slot's caught miss from
+    6,711 to 5,350; on macOS the battery's `pathlib_ops` reads 0.92 of the
+    previous build's instructions.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
