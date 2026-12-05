@@ -641,8 +641,12 @@ fn iter_self(args: &[Object]) -> Result<Object, RuntimeError> {
 /// stepped when the step runs no code. `None` for anything else (an
 /// adapter itself, a step that needs the interpreter, the end).
 fn core_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let [Object::Instance(inst)] = args else {
-        return None;
+    let inst = match args {
+        [Object::Instance(inst)] => inst,
+        // An exact object is its own core (`c.__next__()`, `nx()` of a
+        // bound `__next__`).
+        [Object::LazyIter(l)] => return crate::seqiter::itertools_pure_next(l)?.map(Ok),
+        _ => return None,
     };
     let cls = inst.cls_raw();
     if !cls.memo_verdict(crate::types::Verdict::CoreInDict, "", || {

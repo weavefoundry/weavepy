@@ -5354,6 +5354,27 @@ branch and pull request.
     `itertools.cycle(L)`'s `it.__next__()` 5,184 to 1,045 (about 670);
     `zip(L, L).__next__()` 5,484 to 2,913 (about 2,600);
     `map(abs, L).__next__()` 4,969 to 2,573 (about 1,870).
+  - Iterator steps called as methods, and a few builders. A native
+    iterator's `__next__` and an exact `itertools` object's (whose leaf
+    half only took the instances that wrap one) now step in place when
+    the step runs no code, so `nx = it.__next__; nx()` and
+    `it.__next__()` skip the full native call. `bytes(range(n))`
+    computes its bytes from the range rather than listing its ints
+    first; `list(islice(...))` with a bound sizes its list once; a loop
+    over a tuple built in place whose items are lists or tuples of plain
+    values (`for xs in ([1, 2], [3])`) frees it in compiled code rather
+    than leaving at its end; `str.join` of a native iterator
+    (`"".join(reversed(s))`) skips the generic call's checks, and an
+    empty separator writes nothing between parts; `bytearray.hex()`
+    reads the buffer without exporting it. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses: `itertools.cycle(L)`'s `it.__next__()` 1,074 to 567
+    (about 670); a bound `nx()` of it 921 to 354 (about 420);
+    `iter(L).__next__()` 1,489 to 1,212 (about 1,050);
+    `bytes(range(10))` 4,618 to 3,459 (about 2,760);
+    `list(islice(count(), 5))` 4,947 to 4,726 (about 3,610);
+    `"".join(reversed("abcdef"))` 4,110 to 3,660 (about 3,380);
+    `bytearray(b"abc").hex()` 2,298 to 1,627 (about 1,760).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

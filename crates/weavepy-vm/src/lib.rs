@@ -18847,14 +18847,20 @@ impl Interpreter {
                 None
             };
             let args = std::slice::from_raw_parts(base.add(first), len - first);
-            // `bytes.join` of a list or tuple (of `bytes`, or its error)
-            // reads the parts in place: no iteration for the dispatch to
-            // drive.
+            // `bytes.join` or `str.join` of a list, a tuple or a native
+            // iterator (`"".join(reversed(s))`) reads the parts in place:
+            // no iteration for the dispatch to drive.
             let joins_in_place = via_call
                 && !b.is_null()
                 && (*b).name == "join"
                 && (*b).call_kw.is_none()
-                && matches!(args, [Object::Bytes(_), Object::List(_) | Object::Tuple(_)]);
+                && matches!(
+                    args,
+                    [
+                        Object::Bytes(_) | Object::Str(_),
+                        Object::List(_) | Object::Tuple(_) | Object::Iter(_)
+                    ]
+                );
             let result = if joins_in_place {
                 ((*b).call)(args)
             } else if via_call {

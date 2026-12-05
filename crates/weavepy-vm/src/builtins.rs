@@ -512,6 +512,21 @@ std::thread_local! {
 }
 
 /// [`lookup_method`] through the per-kind memo.
+/// The fast half of a native iterator's `__next__`: the next item when the
+/// step runs no code; an exhausted iterator (whose `StopIteration` is the
+/// full call's) and any other step decline.
+fn iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Iter(it)] = args else {
+        return None;
+    };
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let c = unsafe { it.peek_mut() }?;
+    if !c.pure_ready() {
+        return None;
+    }
+    c.next_value().map(Ok)
+}
+
 fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
     let memo = METHOD_MEMO.get_or_init(|| RefCell::new(Vec::new()));
     // (The memo is one cache for the process: a lookup that finds it in
@@ -539,6 +554,13 @@ fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
             "tell" => crate::leaf_builtins::register_fast(b, file_tell_fast),
             "seek" => crate::leaf_builtins::register_fast(b, file_seek_fast),
             _ => {}
+        }
+    }
+    // A native iterator's step that runs no code (`it.__next__()`, `nx()`
+    // of a bound `__next__`).
+    if let (Object::Iter(_), Some(Object::Builtin(b))) = (obj, &found) {
+        if name == "__next__" {
+            crate::leaf_builtins::register_fast(b, iter_next_fast);
         }
     }
     // A set's `add` and `update` of values that hash and compare natively.
@@ -8223,6 +8245,31 @@ fn bytes_of_plain_ints(src: &Object) -> Option<Vec<u8>> {
     match src {
         Object::List(l) => pack(&l.try_borrow().ok()?),
         Object::Tuple(t) => pack(t),
+        // A range of byte values (`bytes(range(256))`), computed in place:
+        // at most 256 steps before a value leaves the byte range.
+        Object::Range(r) if r.big.is_none() => {
+            let (start, stop, step) = (
+                i64::try_from(r.start).ok()?,
+                i64::try_from(r.stop).ok()?,
+                i64::try_from(r.step).ok()?,
+            );
+            let span = if step > 0 {
+                i128::from(stop) - i128::from(start)
+            } else {
+                i128::from(start) - i128::from(stop)
+            };
+            let len = (span.max(0) + i128::from(step).abs() - 1) / i128::from(step).abs().max(1);
+            let mut out = Vec::with_capacity(len.clamp(0, 256) as usize);
+            let mut v = start;
+            while (step > 0 && v < stop) || (step < 0 && v > stop) {
+                if !(0..=255).contains(&v) {
+                    return None;
+                }
+                out.push(v as u8);
+                v = v.checked_add(step)?;
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -12688,10 +12735,15 @@ fn join_exact_strings(items: &[Object], sep: &SharedStr) -> Option<Object> {
         if let Some(first) = items.next() {
             out.push(first);
         }
-        // The usual one-byte separator (`" "`, `","`) is stored directly.
+        // The usual one-byte separator (`" "`, `","`) is stored directly,
+        // and an empty one (`"".join(parts)`) not at all.
         if let [byte] = *sep.as_bytes() {
             for item in items {
                 out.push_byte(byte);
+                out.push(item);
+            }
+        } else if sep.is_empty() {
+            for item in items {
                 out.push(item);
             }
         } else {
@@ -17782,6 +17834,13 @@ fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     // string's own allocation.
     if let ([Object::Bytes(b)], []) = (args, kwargs) {
         return Ok(Object::Str(hex_ascii(b)));
+    }
+    // A `bytearray`'s likewise, read under its borrow (nothing runs while
+    // the digits are written, so no export need guard it).
+    if let ([Object::ByteArray(b)], []) = (args, kwargs) {
+        if let Ok(data) = b.try_borrow() {
+            return Ok(Object::Str(hex_ascii(&data)));
+        }
     }
     // `b.hex(":")`: one ASCII separator between every byte's digits.
     if let ([Object::Bytes(b), Object::Str(sep)], []) = (args, kwargs) {

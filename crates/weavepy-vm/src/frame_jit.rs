@@ -5192,7 +5192,7 @@ unsafe extern "C" fn h_for_iter_rest(
                 // tuple of names, `for k in key[:-1]`.)
                 if unique
                     && crate::shared_value::ThinArc::strong_count(items) == 1
-                    && !items.iter().all(|x| plain_scalar(x) || held_elsewhere(x))
+                    && !items.iter().all(frees_quietly)
                 {
                     return 3;
                 }
@@ -5261,7 +5261,7 @@ unsafe extern "C" fn h_for_iter_rest(
                         *index >= items.len()
                             && (!unique
                                 || crate::shared_value::ThinArc::strong_count(items) > 1
-                                || items.iter().all(|x| plain_scalar(x) || held_elsewhere(x)))
+                                || items.iter().all(frees_quietly))
                     }
                     PyIterator::Range { .. } => unique,
                     // A str's or bytes' cursor: immutable data whose release
@@ -5581,6 +5581,25 @@ fn plain_scalar(x: &Object) -> bool {
         x,
         Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None | Object::Str(_)
     )
+}
+
+/// Whether a container's release of its reference to `x` frees nothing
+/// that could finalize: a plain scalar, a value another owner holds, or
+/// (while nothing observes releases) a list or tuple of plain scalars
+/// that goes with it (`for xs in ([1, 2], [3])`).
+fn frees_quietly(x: &Object) -> bool {
+    if plain_scalar(x) || held_elsewhere(x) {
+        return true;
+    }
+    if crate::sync::release_gates() != 0 {
+        return false;
+    }
+    match x {
+        // SAFETY: a read that runs no code; the view ends here.
+        Object::List(l) => unsafe { l.peek() }.is_some_and(|v| v.iter().all(plain_scalar)),
+        Object::Tuple(t) => t.iter().all(plain_scalar),
+        _ => false,
+    }
 }
 
 /// [`fused_store_at`]'s local where the `FOR_ITER`'s cache says its

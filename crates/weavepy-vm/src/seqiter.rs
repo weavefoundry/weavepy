@@ -3185,6 +3185,19 @@ fn islice_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
         let Some(st) = (unsafe { l.state.peek_mut() }) else {
             return false;
         };
+        // (Room for the items the bound leaves, up to a cap: the source
+        // may end sooner.)
+        if let LazyIterKind::Islice {
+            next_idx,
+            stop: Some(stop),
+            step,
+            done: false,
+            ..
+        } = st
+        {
+            let left = stop.saturating_sub(*next_idx).div_ceil((*step).max(1));
+            out.reserve(left.min(1024) as usize);
+        }
         loop {
             let LazyIterKind::Islice {
                 pos,
