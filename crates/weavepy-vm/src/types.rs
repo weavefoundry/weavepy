@@ -1473,6 +1473,11 @@ pub struct TypeObject {
     /// `None` for arguments it leaves to the full constructor (see
     /// `seqiter::builtin_ctor_pure`). A subclass has its own (empty) one.
     pub pure_new: Cell<Option<PureNew>>,
+    /// The names of [`Self::pure_new`]'s positional parameters, in order,
+    /// for a class whose calls may name them as keywords
+    /// (`deque(xs, maxlen=5)`): such a call is that constructor's with the
+    /// keyword values in place (see `Interpreter::core_pure_new_kw`).
+    pub pure_new_kw: Cell<Option<&'static &'static [&'static str]>>,
     /// Non-zero for an exact `_collections` class the interpreter serves
     /// natively: `_tuplegetter`, whose instances the attribute paths read
     /// as tuple items (`stdlib::collections_native::DESCR_TUPLEGETTER`),
@@ -1940,6 +1945,7 @@ impl TypeObject {
             native_kind: Cell::new(0),
             lazy_ctor: Cell::new(0),
             pure_new: Cell::new(None),
+            pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
             native_ext: std::sync::OnceLock::new(),
             abc_state: std::sync::OnceLock::new(),

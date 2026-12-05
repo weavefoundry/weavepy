@@ -19956,6 +19956,16 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             }
         }
         Interpreter::core_instance_callee(base.add(start));
+        // A pure constructor's parameters named (`deque(xs, maxlen=5)`).
+        if matches!(&*base.add(start), Object::Type(ty) if ty.pure_new_kw.get().is_some()) {
+            let ops = std::slice::from_raw_parts(base.add(start), len - start);
+            if let Some(r) = Interpreter::core_pure_new_kw(ops, argc) {
+                crate::release_run(base.add(start), len - start);
+                base.add(start).write(r);
+                st.len = start + 1;
+                return 0;
+            }
+        }
         // A plain class whose `__init__` has native code: the instance made
         // and the `__init__` entered directly, its keywords bound.
         if matches!(&*base.add(start), Object::Type(ty) if ty.native_kind.get() == 0)

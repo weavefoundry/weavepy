@@ -16372,6 +16372,10 @@ impl Interpreter {
                             {
                                 Self::core_native_ctor_kw(ops, argc, true)
                             }
+                            // (A pure constructor's parameters named.)
+                            Object::Type(ty) if ty.pure_new_kw.get().is_some() => {
+                                Self::core_pure_new_kw(ops, argc)
+                            }
                             // A native method of an exact `decimal.Decimal`
                             // (see `stdlib::decimal_native::method_kw`).
                             Object::Builtin(_)
@@ -30322,6 +30326,34 @@ impl Interpreter {
             return None;
         }
         crate::stdlib::datetime_native::construct_names(cls, args, names, values)?.ok()
+    }
+
+    /// `cls(*args, **kwargs)` (the core loop's `CALL_KW` operands) of a
+    /// class with a pure constructor whose keywords name its next
+    /// positional parameters, in order (`deque(xs, maxlen=5)`, see
+    /// [`TypeObject::pure_new_kw`]): that constructor's call with the
+    /// keyword values in their places (they follow the positional
+    /// arguments on the stack). `None` for anything else.
+    #[inline(never)]
+    pub(crate) fn core_pure_new_kw(ops: &[Object], argc: usize) -> Option<Object> {
+        let (Object::Type(cls), Object::Unbound, Object::Tuple(names)) =
+            (ops.first()?, ops.get(1)?, ops.last()?)
+        else {
+            return None;
+        };
+        let pure = cls.pure_new.get()?;
+        let params = *cls.pure_new_kw.get()?;
+        let all = ops.get(2..ops.len() - 1)?;
+        if all.len() != argc + names.len()
+            || all.len() > params.len()
+            || !names
+                .iter()
+                .zip(&params[argc..])
+                .all(|(n, p)| matches!(n, Object::Str(s) if s.as_ref() == *p))
+        {
+            return None;
+        }
+        pure(cls, all)
     }
 
     /// `cls(value)` of an enum class whose metaclass's `__call__` and

@@ -5375,6 +5375,23 @@ branch and pull request.
     `list(islice(count(), 5))` 4,947 to 4,726 (about 3,610);
     `"".join(reversed("abcdef"))` 4,110 to 3,660 (about 3,380);
     `bytearray(b"abc").hex()` 2,298 to 1,627 (about 1,760).
+  - Collections constructors without their Python bodies. `OrderedDict(d)`
+    of an exact dict whose keys hash natively copies the dict's table
+    whole for both the payload and the order, and
+    `OrderedDict.fromkeys(xs)` of a list, tuple or string returns that
+    constructor's result over `dict.fromkeys(xs)`, where it used to make
+    an empty instance and call `update`. The checks behind `list(od)`,
+    the native constructor's `__init__` test, and the deque test that
+    `list()` makes of every instance are remembered per class version.
+    Classes with a native constructor can now list its parameter names,
+    so a call that names them in order (`deque(xs, maxlen=5)`) builds
+    natively too, rather than running `deque.__init__`. `math.isclose`
+    of two floats or ints at the default tolerances compares them at
+    once. On macOS, in instructions per iteration, the previous build
+    to this one with CPython's figure in parentheses:
+    `list(OrderedDict.fromkeys(W))` 25,166 to 12,382 (about 11,100);
+    `deque(L, maxlen=5).appendleft(i)` 8,921 to 2,761 (about 6,900);
+    `math.isclose(1.0, 1.0000001)` 695 to 497 (about 590).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

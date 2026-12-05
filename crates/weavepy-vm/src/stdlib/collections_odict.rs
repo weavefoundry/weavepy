@@ -478,6 +478,14 @@ pub(crate) fn exact_view_entries(view: &PyInstance) -> Option<Vec<Object>> {
         .collect()
 }
 
+/// The version token of the `OrderedDict` class last found by
+/// [`exact_keys`] to keep the native `__iter__` and `__len__`.
+static KEYS_LANE_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The version token of the `OrderedDict` class last found by
+/// [`od_pure_new`] to keep the module's `__init__`.
+static PURE_INIT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `list(od)` of an exact `OrderedDict` whose class keeps the native
 /// `__iter__` (and the dict's `__len__`, no `__length_hint__`): its keys
 /// in order, as its iterator gives them (cloning them runs no code).
@@ -487,10 +495,13 @@ pub(crate) fn exact_keys(inst: &PyInstance) -> Option<Vec<Object>> {
     if cls.collections_kind.get() != KIND_ODICT || inst.native.get().is_none() {
         return None;
     }
-    if !native_iter(cls, 0)
-        || !matches!(cls.lookup("__len__"), Some(Object::Builtin(_)))
-        || inst.slots.try_borrow_mut().is_err()
-    {
+    let ver = cls.attr_version.get();
+    let kept = (ver != 0 && ver == KEYS_LANE_VER.load(std::sync::atomic::Ordering::Relaxed))
+        || (native_iter(cls, 0) && matches!(cls.lookup("__len__"), Some(Object::Builtin(_))) && {
+            KEYS_LANE_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
+            true
+        });
+    if !kept || inst.slots.try_borrow_mut().is_err() {
         return None;
     }
     let order = order_of(inst);
@@ -742,6 +753,7 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     receiver(args, "update")?;
     let pairs: Vec<(Object, Object)> = match other {
+        Object::Dict(d) if od_dict_into(od, d) => return Ok(Object::Bool(true)),
         Object::Dict(d) => d
             .borrow()
             .iter()
@@ -854,6 +866,58 @@ fn od_clone_into(dst: &Object, src: &PyInstance, src_main: &Rc<RefCell<DictData>
         }
         **dm = crate::object::DictMap::clone(&sm);
         **dord = crate::object::DictMap::clone(&so);
+    }
+    crate::object::dict_watch_bump(dst_main);
+    crate::object::dict_mutation_event(dst_main);
+    crate::object::dict_watch_bump(&dst_order);
+    true
+}
+
+/// [`od_clone_into`] from an exact `dict` (`OrderedDict.fromkeys`'s,
+/// `OrderedDict(d)`'s): for an empty `dst` and keys that hash and compare
+/// natively, the payload copied whole and the order a copy of it with
+/// every value `None`, in the dict's order. `false`, nothing changed, for
+/// anything else.
+fn od_dict_into(dst: &Object, src: &Rc<RefCell<DictData>>) -> bool {
+    let Object::Instance(dst_inst) = dst else {
+        return false;
+    };
+    if crate::capi_watchers::dicts_active() {
+        return false;
+    }
+    let Some(Object::Dict(dst_main)) = dst_inst.native.get() else {
+        return false;
+    };
+    if Rc::ptr_eq(dst_main, src) {
+        return false;
+    }
+    let dst_order = order_of(dst_inst);
+    {
+        let (Ok(sm), Ok(mut dm), Ok(mut dord)) = (
+            src.try_borrow(),
+            dst_main.try_borrow_mut(),
+            dst_order.try_borrow_mut(),
+        ) else {
+            return false;
+        };
+        let native_key = |k: &Object| match k {
+            Object::Str(_) | Object::Int(_) | Object::Bytes(_) => true,
+            other => crate::object::LeafProbe::new(other).is_some(),
+        };
+        if sm.is_empty()
+            || !dm.is_empty()
+            || !dord.is_empty()
+            || !sm.keys().all(|k| native_key(&k.0))
+        {
+            return false;
+        }
+        **dm = crate::object::DictMap::clone(&sm);
+        let mut order = crate::object::DictMap::clone(&sm);
+        // (The source still holds every value: these releases free nothing.)
+        for v in order.values_mut() {
+            *v = Object::None;
+        }
+        **dord = order;
     }
     crate::object::dict_watch_bump(dst_main);
     crate::object::dict_mutation_event(dst_main);
@@ -1051,23 +1115,20 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     // (`od.copy()`), with keys that compare natively: the entries in
     // order, stored as `__init__`'s `self[key] = value` stores them (each
     // by the store's leaf half, which declines any other key).
-    let pairs: Option<Vec<(Object, Object)>> = match args {
-        [] => None,
+    let mut pairs: Option<Vec<(Object, Object)>> = match args {
+        [] | [Object::Dict(_)] => None,
         [Object::List(l)] => Some(od_pairs(&l.try_borrow().ok()?)?),
         [Object::Tuple(t)] => Some(od_pairs(t)?),
-        [Object::Dict(d)] => Some(
-            d.try_borrow()
-                .ok()?
-                .iter()
-                .map(|(k, v)| (k.0.clone(), v.clone()))
-                .collect(),
-        ),
         [src @ Object::Instance(_)] => Some(ordered_entries(src)?),
         _ => return None,
     };
-    match cls.lookup("__init__") {
-        Some(Object::Function(f)) if f.code().qualname == "OrderedDict.__init__" => {}
-        _ => return None,
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != PURE_INIT_VER.load(std::sync::atomic::Ordering::Relaxed) {
+        match cls.lookup("__init__") {
+            Some(Object::Function(f)) if f.code().qualname == "OrderedDict.__init__" => {}
+            _ => return None,
+        }
+        PURE_INIT_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
     }
     let inst = Rc::new(PyInstance::with_native(cls.clone(), Object::new_dict()));
     let obj = Object::Instance(inst);
@@ -1080,6 +1141,20 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
                 return Some(obj);
             }
         }
+    }
+    // (An exact dict's tables copied whole, or its entries stored in
+    // order.)
+    if let [Object::Dict(d)] = args {
+        if od_dict_into(&obj, d) {
+            return Some(obj);
+        }
+        pairs = Some(
+            d.try_borrow()
+                .ok()?
+                .iter()
+                .map(|(k, v)| (k.0.clone(), v.clone()))
+                .collect(),
+        );
     }
     // (A store the leaf declines leaves the unseen instance to be dropped
     // and the full constructor to run.)

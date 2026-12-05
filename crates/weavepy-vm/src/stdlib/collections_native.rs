@@ -301,8 +301,18 @@ fn iterates_natively(inst: &crate::types::PyInstance) -> bool {
     }
     let cls = inst.cls_raw();
     let ver = cls.attr_version.get();
-    ver == NATIVE_ITER_VER.load(Relaxed) || iterates_natively_slow(cls, ver)
+    if ver == NATIVE_ITER_VER.load(Relaxed) {
+        return true;
+    }
+    if ver != 0 && ver == FOREIGN_ITER_VER.load(Relaxed) {
+        return false;
+    }
+    iterates_natively_slow(cls, ver)
 }
+
+/// The version token of the class last found NOT to keep the deque's
+/// `__iter__` and `__len__` (`list(od)` asks of an `OrderedDict` first).
+static FOREIGN_ITER_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cold]
 #[inline(never)]
@@ -315,6 +325,8 @@ fn iterates_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
         && is("__len__", DEQUE_LEN.with(std::cell::Cell::get));
     if ok {
         NATIVE_ITER_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        FOREIGN_ITER_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
     }
     ok
 }
@@ -2001,8 +2013,14 @@ fn install_deque(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("install_deque() expects a class"));
     };
     cls.pure_new.set(Some(deque_pure_new));
+    static PARAMS: &[&str] = &["iterable", "maxlen"];
+    cls.pure_new_kw.set(Some(&PARAMS));
     Ok(Object::None)
 }
+
+/// The version token of the deque class last found by [`deque_pure_new`]
+/// to keep `_collections`' `__init__` and slot layout.
+static PURE_NEW_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `deque()`, `deque(xs)` or `deque(xs, maxlen)` of a list or tuple (a
 /// range or str too, without a bound), of the exact class while its
@@ -2042,18 +2060,23 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
         }
         _ => return None,
     };
-    match cls.lookup("__init__") {
-        Some(Object::Function(f)) if f.code().qualname == "deque.__init__" => {}
-        _ => return None,
-    }
     let layout = cls.own_slot_layout()?;
-    if layout.len() != SLOTS.len()
-        || !layout
-            .iter()
-            .zip(SLOTS)
-            .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
-    {
-        return None;
+    // (Both checks remembered for the class version last found to pass.)
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != PURE_NEW_VER.load(std::sync::atomic::Ordering::Relaxed) {
+        match cls.lookup("__init__") {
+            Some(Object::Function(f)) if f.code().qualname == "deque.__init__" => {}
+            _ => return None,
+        }
+        if layout.len() != SLOTS.len()
+            || !layout
+                .iter()
+                .zip(SLOTS)
+                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+        {
+            return None;
+        }
+        PURE_NEW_VER.store(ver, std::sync::atomic::Ordering::Relaxed);
     }
     let data = Object::new_list(items);
     crate::gc_trace::track_built(&data);

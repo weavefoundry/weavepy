@@ -1230,6 +1230,20 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         }
     }
 
+    // Two plain numbers at the default tolerances: compared at once.
+    if kwargs.is_empty() {
+        let plain = |o: &Object| match *o {
+            Object::Float(f) => Some(f),
+            // (Exactly as `float(i)` rounds it.)
+            Object::Int(i) => Some(i as f64),
+            _ => None,
+        };
+        if let [x, y] = args {
+            if let (Some(a), Some(b)) = (plain(x), plain(y)) {
+                return Ok(Object::Bool(isclose_f64(a, b, 1e-9, 0.0)));
+            }
+        }
+    }
     if args.len() > 2 {
         return Err(type_error(format!(
             "isclose() takes at most 2 positional arguments ({} given)",
@@ -1274,16 +1288,20 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     if rel_tol < 0.0 || abs_tol < 0.0 {
         return Err(value_error("tolerances must be non-negative"));
     }
+    Ok(Object::Bool(isclose_f64(a, b, rel_tol, abs_tol)))
+}
+
+/// `math.isclose`'s comparison of `a` and `b` at non-negative tolerances.
+fn isclose_f64(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
     #[allow(clippy::float_cmp)]
     if a == b {
-        return Ok(Object::Bool(true));
+        return true;
     }
     if a.is_infinite() || b.is_infinite() {
-        return Ok(Object::Bool(false));
+        return false;
     }
     let diff = (b - a).abs();
-    let result = diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol;
-    Ok(Object::Bool(result))
+    diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol
 }
 
 // ---------------------------------------------------------------------
