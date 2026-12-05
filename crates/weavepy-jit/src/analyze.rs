@@ -897,14 +897,27 @@ struct Carve {
 /// activation, so every one of those analyses would carve the same loops
 /// first: the embedder keeps this with the code object and each starts
 /// from it (see [`Probes::carved`]). Steps taken for what inference found
-/// aren't kept, nor any step after one.
+/// aren't kept, nor any step after one. Apart from that, it keeps the
+/// headers of the loops carved out for an opcode tier 2 never compiles,
+/// whatever the steps around them.
 #[derive(Debug, Default)]
-pub struct Carved(Option<Box<CarveState>>);
+pub struct Carved(Option<Box<CarveState>>, Vec<usize>);
 
 impl Carved {
     /// How many carving steps are kept.
     pub fn steps(&self) -> usize {
         self.0.as_ref().map_or(0, |state| state.steps)
+    }
+
+    /// Whether the loop headed at `head` was carved out for an opcode tier
+    /// 2 never compiles: no later analysis compiles it.
+    pub fn excludes_for_code(&self, head: usize) -> bool {
+        self.1.contains(&head)
+    }
+
+    /// The headers [`Self::excludes_for_code`] answers for.
+    pub fn code_heads(&self) -> &[usize] {
+        &self.1
     }
 }
 
@@ -1148,6 +1161,18 @@ fn analyze_impl(
                 if steps < MAX_CARVE_STEPS
                     && carve_step(code, &forest, &mut carve, &mut cold, &e, probes.carve_env) =>
             {
+                if let (JitVerdict::UnsupportedOpcode(_), Some(carved), Some(p)) = (
+                    &e,
+                    probes.carved.as_deref_mut(),
+                    FAIL_PC.with(std::cell::Cell::get),
+                ) {
+                    if let Some(k) = innermost_loop(&forest, p) {
+                        let head = forest[k].head;
+                        if !carve.env.contains(&head) && !carved.1.contains(&head) {
+                            carved.1.push(head);
+                        }
+                    }
+                }
                 steps += 1;
                 planning &= in_plan;
                 first_err.get_or_insert(e);

@@ -961,6 +961,12 @@ impl GcState {
     /// collector already holds it. `false` leaves it to eager registration.
     #[inline]
     fn nurse_own<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &crate::Rc<T>) -> bool {
+        self.nurse_ref(set, obj)
+    }
+
+    /// [`Self::nurse_own`] given the object itself (alive, in an `Rc`).
+    #[inline(always)]
+    fn nurse_ref<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &T) -> bool {
         // SAFETY: nothing below runs code while the set is borrowed.
         let Some(young) = (unsafe { set.peek_mut() }) else {
             // A flush is walking the set, or cells are shared.
@@ -971,7 +977,7 @@ impl GcState {
             return true;
         }
         slot.set(YOUNG_BIT | young.0.len() as u32);
-        young.0.push(crate::Rc::as_ptr(obj));
+        young.0.push(std::ptr::from_ref(obj));
         self.note_gen0_alloc();
         true
     }
@@ -4131,6 +4137,16 @@ pub fn track_deferred_owner(owner: usize) {
     // never seen it.
     inst.deferred.set(false);
     track(&Object::Instance(inst));
+}
+
+/// [`track`] for the deferred instance `inst` once its records are
+/// cleared (see `PyInstance::ensure_gc_tracked`): into the young set
+/// directly when it's open, as `track` puts it there.
+#[inline]
+pub(crate) fn track_cleared_instance(inst: &crate::types::PyInstance) {
+    if !GC_STATE.nurse_ref(&GC_STATE.young, inst) {
+        track_deferred_owner(std::ptr::from_ref(inst) as usize);
+    }
 }
 
 /// True while a collection (mark/sweep or weakref-only pass) is in

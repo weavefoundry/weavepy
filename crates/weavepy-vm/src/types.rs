@@ -1472,6 +1472,10 @@ pub struct TypeObject {
     /// directly (see `frame_jit::records::ctor_enter`); `0` (no version)
     /// until then.
     pub framed_ctor: Cell<u64>,
+    /// The class version at which the frame JIT's constructor path built
+    /// an instance store-only (see `frame_jit::records::ctor_enter`); `0`
+    /// (no version) until then.
+    pub store_ctor: Cell<u64>,
     /// For an exact builtin type whose call, for some arguments, runs no
     /// Python code and has no effect beyond building the object
     /// (`io.BytesIO()`, `threading.Lock()`, `object()`): that call, or
@@ -1996,6 +2000,7 @@ impl TypeObject {
             native_kind: Cell::new(0),
             lazy_ctor: Cell::new(0),
             framed_ctor: Cell::new(0),
+            store_ctor: Cell::new(0),
             pure_new: Cell::new(None),
             pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
@@ -5486,7 +5491,7 @@ impl PyInstance {
             }
         }
         self.deferred.set(false);
-        crate::gc_trace::track_deferred_owner(std::ptr::from_ref(self) as usize);
+        crate::gc_trace::track_cleared_instance(self);
     }
 
     /// A value is about to be stored outside the `__dict__` (a slot):

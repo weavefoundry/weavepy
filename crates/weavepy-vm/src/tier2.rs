@@ -489,6 +489,9 @@ struct Artifacts {
     /// Whether the body works on floats in their lanes (a float local,
     /// field or return, or a `math` intrinsic): see [`float_work`].
     float_work: bool,
+    /// The loops the analysis carved out for an opcode tier 2 never
+    /// compiles (see [`carved_loop_for_code`]).
+    carved_for_code: Vec<usize>,
 }
 
 /// Whether `cf` keeps floats unboxed: a float local, field site or
@@ -2114,6 +2117,7 @@ impl JitState {
                         callee_entries: Cell::new(0),
                         callee_roundtrips: Cell::new(0),
                         float_work,
+                        carved_for_code: carved.code_heads().to_vec(),
                     });
                     // RFC 0067 WS1 — a fresh compile can flip a
                     // `None` native-callee slot in *other* frames'
@@ -17819,6 +17823,29 @@ pub(crate) fn gave_up_often(code: &CodeObject) -> bool {
                 .is_some_and(|entry| {
                     entry.failed_compiles >= FAILED_COMPILES_HANDOVER
                         && !matches!(entry.tier, Tier::Compiled(_))
+                })
+        })
+    })
+}
+
+/// Whether tier 2 has carved the loop headed at `head` out of its plan
+/// for an opcode it never compiles (see
+/// [`weavepy_jit::Carved::excludes_for_code`]), or compiled the code with
+/// that loop left interpreted for the same reason: it will never run that
+/// loop natively.
+pub(crate) fn carved_loop_for_code(code: &CodeObject, head: usize) -> bool {
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| match &entry.tier {
+                    Tier::Cold => entry.carved.excludes_for_code(head),
+                    Tier::Compiled(a) => {
+                        u32::try_from(head).is_ok_and(|h| {
+                            a.cf.stayed_heads.contains(&h) && !a.cf.env_heads.contains(&h)
+                        }) && a.carved_for_code.contains(&head)
+                    }
+                    Tier::NotJitable => false,
                 })
         })
     })

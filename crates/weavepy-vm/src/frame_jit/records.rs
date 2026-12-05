@@ -571,6 +571,18 @@ const NOT_ENTERED: Entered = Entered {
     entry: 0,
 };
 
+/// [`ctor_enter`]'s state word for a construction it finished itself
+/// (see [`CTOR_DONE`]).
+pub(super) const CTOR_DONE_ST: usize = 1;
+
+/// [`ctor_enter`] built the instance itself: it's in the class's slot, the
+/// call's operands gone, as a direct call's clean return leaves its
+/// result (status `0`), with nothing to run.
+const CTOR_DONE: Entered = Entered {
+    st: CTOR_DONE_ST as *mut State,
+    entry: 0,
+};
+
 /// A `CALL`'s callee entered from compiled code, the function at `slot` on
 /// the stack and `call` the `CALL`'s own: its arguments bound and its record
 /// armed, for the code to call the native code and pass the status to
@@ -858,8 +870,104 @@ pub(super) unsafe extern "C" fn ctor_enter(
             Object::Type(ty) if ty.framed_ctor.get() == ty.attr_version.get() => {
                 ctor_enter_framed(st, slot, call)
             }
+            Object::Type(ty) if ty.store_ctor.get() == ty.attr_version.get() => {
+                if ctor_store_lean(st, slot, call) {
+                    CTOR_DONE
+                } else {
+                    NOT_ENTERED
+                }
+            }
             _ => NOT_ENTERED,
         }
+    }
+}
+
+/// [`ctor_enter`] for a class stamped store-only at its version (see
+/// `TypeObject::store_ctor`): `frame_jit::ctor_store_init`'s
+/// construction, from the class's slot, without the general call's
+/// dispatch before it. `true` built the instance into the class's slot
+/// (`st.len` past it); `false` touched nothing.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s, with a class at `slot`.
+#[inline(never)]
+unsafe fn ctor_store_lean(st: *mut State, slot: *mut Object, call: CallAt) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &mut *st;
+        let (Object::Type(ty), Object::Unbound) = (&*slot, &*slot.add(1)) else {
+            return false;
+        };
+        let interp = &*s.interp;
+        let argc = call.argc();
+        // (The checks `ctor_store_init` makes; the class leaves the slot
+        // below, never its last reference.)
+        if s.sw.is_null()
+            || Rc::strong_count(ty) < 2
+            || interp.lean_snapshot() != Some(s.snap_gen)
+            || !interp.inline_calls_ok()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Interpreter::metaclass_calls_like_type(ty)
+        {
+            return false;
+        }
+        // SAFETY: a guard-free read of the memoized plan; the class (held
+        // by the slot) keeps it, and nothing below changes the class.
+        let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
+            return false;
+        };
+        let plan = interp.call_plan(plan, ty, argc);
+        if *ver != ty.attr_version.get()
+            || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
+        {
+            return false;
+        }
+        let Some((init, init_code)) = plan.lean_init.as_ref() else {
+            return false;
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell; only
+        // the pointer is compared.
+        if !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(init_code)) {
+            return false;
+        }
+        let Some(missing) = Interpreter::missing_defaults(init, init_code, argc + 1) else {
+            return false;
+        };
+        let args = slot.add(2);
+        let Some(inst) = interp.store_init_build(
+            ty,
+            plan,
+            init,
+            init_code,
+            false,
+            argc,
+            missing,
+            s.depth_cell,
+            |j, last| {
+                let a = args.add(j - 1);
+                if last {
+                    std::ptr::replace(a, Object::Unbound)
+                } else {
+                    (*a).clone()
+                }
+            },
+        ) else {
+            return false;
+        };
+        // The arguments the stores left, then the class (the self slot is
+        // empty).
+        for k in 0..argc {
+            let o = args.add(k).read();
+            if !matches!(o, Object::Unbound) {
+                interp.release(o);
+            }
+        }
+        crate::drop_hot(std::ptr::replace(slot, inst));
+        s.len = call.start() + 1;
+        true
     }
 }
 
@@ -937,6 +1045,20 @@ unsafe extern "C" fn ctor_enter_framed(st: *mut State, slot: *mut Object, call: 
         // a method call of them, which the checks above proved it takes.
         let init = Rc::clone(init);
         let (inst, _) = interp.alloc_lean_instance_obj(ty, &plan.native);
+        // Room for the class's names, which the constructor's stores then
+        // append in line (see `Lower::field_store_in_line`).
+        // (A pooled instance keeps its last tenant's.)
+        if let Object::Instance(i) = &inst {
+            // SAFETY: the instance is fresh and unshared.
+            if let Some(split) = i.dict.split_cell().peek_mut().filter(|s| !s.has_block()) {
+                if let (None, Some(keys)) = (
+                    ty.slot_layout.get().and_then(Option::as_ref),
+                    ty.shared_keys.get(),
+                ) {
+                    split.reserve_for(|| ty.shared_keys.share(), keys.len());
+                }
+            }
+        }
         // (An exception's `args` are the call's, as `BaseException.__new__`
         // seeds them.)
         if plan.seeds_exception_args {

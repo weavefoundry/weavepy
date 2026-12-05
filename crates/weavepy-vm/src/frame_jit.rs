@@ -860,10 +860,22 @@ impl Slot {
             let taken_for_calls = left == 0
                 && (looped || no_call_entry || crate::tier2::missed_call_entry(code))
                 && self.call_waits.fetch_add(1, Ordering::Relaxed) + 1 >= waits;
-            // (Nor is code tier 2 keeps failing to compile its to keep.)
-            let left_to_tier2 =
-                left < LEFT_TO_TIER2 && !taken_for_calls && !crate::tier2::gave_up_often(code);
-            if left_to_tier2 || crate::tier2::holds_compiled(code) {
+            // (Nor is code tier 2 keeps failing to compile its to keep, nor
+            // a loop it carved out of its plan for the loop's own code, a
+            // `with` block's `LOAD_SPECIAL`: no later attempt compiles it.)
+            let carved_out = match at {
+                Heat::BackEdge(pc) => code.instructions.get(pc).is_some_and(|ins| {
+                    (pc + 1)
+                        .checked_sub(ins.arg as usize)
+                        .is_some_and(|head| crate::tier2::carved_loop_for_code(code, head))
+                }),
+                _ => false,
+            };
+            let left_to_tier2 = left < LEFT_TO_TIER2
+                && !taken_for_calls
+                && !carved_out
+                && !crate::tier2::gave_up_often(code);
+            if left_to_tier2 || (!carved_out && crate::tier2::holds_compiled(code)) {
                 if stats::enabled() {
                     let kind = if left > 0 { "loop" } else { "call" };
                     eprintln!("frame jit: {} left to tier 2 ({kind})", code.qualname);
@@ -1227,6 +1239,8 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             | OpCode::GetAiter
             | OpCode::EndAsyncFor
             | OpCode::StoreGlobal
+            | OpCode::LoadName
+            | OpCode::StoreName
             | OpCode::MatchSequence
             | OpCode::MatchMapping
             | OpCode::GetLen
@@ -8737,6 +8751,20 @@ fn module_store_leaf(m: &Rc<crate::object::PyModule>, key: &Object, value: &Obje
     true
 }
 
+/// The write barrier of an in-line store into the instance at `recv`
+/// (see `Lower::field_store_in_line`): tracked by the collector from here
+/// on, as `PyInstance::note_slot_store` tracks one.
+///
+/// # Safety
+///
+/// `recv` is an initialized slot holding an instance.
+unsafe extern "C" fn h_track_instance(recv: *const Object) {
+    // SAFETY: the caller's contract.
+    if let Object::Instance(i) = unsafe { &*recv } {
+        i.ensure_gc_tracked();
+    }
+}
+
 /// `LOAD_FAST x` (the `pc`th instruction of `code`) and `x.attr = v`
 /// after it, with `v` at stack `slot`, as the core loop's fused arm runs
 /// it: `0` stored (the value left the stack), anything else declined
@@ -9370,6 +9398,9 @@ unsafe fn global_miss(st: *mut State, c: *mut GlobalCache) -> u32 {
                 site.last,
             )
         };
+        if (*c).name {
+            return name_miss(st, c);
+        }
         let r = h_load_global(
             st,
             code as *const CodeObject,
@@ -9387,6 +9418,85 @@ unsafe fn global_miss(st: *mut State, c: *mut GlobalCache) -> u32 {
             FUSED => LEFT_DISPATCH,
             _ => left(st, pc, last, len as usize),
         }
+    }
+}
+
+/// [`h_global`]'s miss at a module scope's `LOAD_NAME`: with no namespace
+/// in front of the globals, the name found in the globals, then the
+/// builtins, as the core loop's arm probes them, and the cache filled as
+/// [`h_load_global`] fills it. Anything else (a namespace, a miss, which
+/// raises, a key the probe can't compare) is the core loop's.
+#[cold]
+#[inline(never)]
+unsafe fn name_miss(st: *mut State, c: *mut GlobalCache) -> u32 {
+    // SAFETY: as `h_global`'s; the dict reads are the core loop's arm's
+    // (no borrow is held while bytecode runs, and nothing here runs code).
+    unsafe {
+        let site = &mut *c;
+        let code = &*(site.code as *const CodeObject);
+        let frame = &*(*st).frame;
+        let interp = &*(*st).interp;
+        let out = |st| left(st, site.pc, site.last, site.len as usize);
+        if frame.rare.is_some() || code.is_class_body {
+            return out(st);
+        }
+        let Some(probe) =
+            crate::code_name_leaf_probe(code, code.instructions[site.pc as usize].arg)
+        else {
+            return out(st);
+        };
+        let (gdict, bdict) = (frame.globals.as_ptr(), frame.builtins.as_ptr());
+        let (hit, builtin) = match (*gdict).get_index_of(&probe) {
+            Some(i) => ((*gdict).get_index(i), false),
+            None if !interp.globals_missing_gate() => (
+                (*bdict)
+                    .get_index_of(&probe)
+                    .and_then(|i| (*bdict).get_index(i)),
+                true,
+            ),
+            None => (None, true),
+        };
+        let (Some((_, v)), false) = (hit, probe.saw_exotic()) else {
+            return out(st);
+        };
+        site.len_of = 0;
+        site.cls_attr = false;
+        site.globals = std::ptr::addr_of!((*(*st).frame).globals)
+            .cast::<u64>()
+            .read();
+        site.gstamp = (*gdict).mutation_stamp();
+        site.gdata = gdict as u64;
+        (site.builtins, site.bstamp, site.bdata) = if builtin {
+            let b = std::ptr::addr_of!((*(*st).frame).builtins)
+                .cast::<u64>()
+                .read();
+            (b, (*bdict).mutation_stamp(), bdict as u64)
+        } else {
+            (0, 0, 0)
+        };
+        site.value = std::ptr::from_ref(v) as u64;
+        (*st)
+            .stack
+            .add(site.len as usize)
+            .write(crate::clone_hot(v));
+        PUSHED
+    }
+}
+
+/// `STORE_NAME` at a module scope: [`h_store_global`]'s store, with no
+/// namespace in front of the globals; anything else declined untouched.
+unsafe extern "C" fn h_store_name(
+    st: *mut State,
+    code: *const CodeObject,
+    name: u64,
+    at: *mut Object,
+) -> u32 {
+    // SAFETY: as `h_store_global`'s.
+    unsafe {
+        if (*(*st).frame).rare.is_some() || (*code).is_class_body {
+            return 1;
+        }
+        h_store_global(st, code, name, at)
     }
 }
 
@@ -9418,6 +9528,8 @@ pub(crate) struct GlobalCache {
     /// The site fuses the class's `Cls.CONST` its `LOAD_ATTR` reads (see
     /// `h_load_global`).
     cls_attr: bool,
+    /// The site is a module scope's `LOAD_NAME` (see [`name_miss`]).
+    name: bool,
 }
 
 /// Where the frame's namespaces, the interpreter's missing-globals flag
@@ -16489,6 +16601,8 @@ unsafe fn ctor_store_init(
         );
         if done {
             st.len = start + 1;
+            // (Compiled code's class dispatch builds the next one.)
+            ty.store_ctor.set(ty.attr_version.get());
         }
         done
     }
@@ -24035,6 +24149,8 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         OpCode::GetAiter | OpCode::EndAsyncFor => true,
         // A module global's store (`h_store_global`).
         OpCode::StoreGlobal => true,
+        // A module scope's names (`h_global`, `h_store_name`).
+        OpCode::LoadName | OpCode::StoreName => !code.is_class_body,
         // A `match` statement's probes (`h_match_probe`, `h_match_keys`,
         // `h_match_class`).
         OpCode::MatchSequence
@@ -25602,6 +25718,7 @@ impl<'a> Lower<'a> {
             OpCode::ContainsOp => return self.contains(pc, ins.arg),
             OpCode::LoadAttr => return self.load_attr(pc, ins.arg),
             OpCode::LoadGlobal => return self.load_global(pc),
+            OpCode::LoadName if !self.inlining() => return self.load_name(pc),
             OpCode::PushNull => {
                 let s = self.depth;
                 let dst = self.slot_addr(s);
@@ -25975,17 +26092,18 @@ impl<'a> Lower<'a> {
             // A module global's store, as the core loop's arm makes it
             // (`h_store_global`): the frame's own globals, so not an
             // inlined body's.
-            OpCode::StoreGlobal if self.depth >= 1 && !self.inlining() => {
+            OpCode::StoreGlobal | OpCode::StoreName if self.depth >= 1 && !self.inlining() => {
                 let s = self.top_to_mem();
                 let at = self.slot_addr(s);
                 let code = self.code_ptr();
                 let name = self.b.ins().iconst(types::I64, i64::from(ins.arg));
+                let helper = if ins.op == OpCode::StoreName {
+                    h_store_name as *const () as usize
+                } else {
+                    h_store_global as *const () as usize
+                };
                 let r = self
-                    .call(
-                        h_store_global as *const () as usize,
-                        &[self.st, code, name, at],
-                        true,
-                    )
+                    .call(helper, &[self.st, code, name, at], true)
                     .expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
                 self.branch_out(r, out);
@@ -29630,6 +29748,34 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// A module scope's `LOAD_NAME` at `pc`: a global's load through
+    /// [`h_global`], its cache marked for [`name_miss`].
+    fn load_name(&mut self, pc: usize) -> bool {
+        let s = self.depth;
+        let cache: Box<GlobalCache> = Box::new(GlobalCache {
+            code: std::ptr::from_ref(self.code) as u64,
+            ext: std::ptr::from_ref(self.ext) as u64,
+            pc: pc as u32,
+            nlocals: self.nlocals as u32,
+            len: s as u64,
+            last: self.last_pc.map_or(NO_LAST, |l| l as u32),
+            name: true,
+            ..GlobalCache::default()
+        });
+        let c = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref::<GlobalCache>(&cache) as i64);
+        self.global_caches.push(cache);
+        let r = self
+            .call(h_global as *const () as usize, &[self.st, c], true)
+            .expect("returns");
+        self.after_helper(r);
+        self.push(Item::Mem(s));
+        self.set_last(pc);
+        true
+    }
+
     /// `LOAD_ATTR` with the method flag through [`h_method`]: the
     /// method and its self slot in place of the receiver.
     fn load_method(&mut self, pc: usize) -> bool {
@@ -30192,8 +30338,16 @@ impl<'a> Lower<'a> {
         let deferred = self.b.ins().uload8(types::I32, FLAGS, inst, deferred_at);
         let tracked = self.b.ins().icmp_imm(IntCC::Equal, deferred, 0);
         let ok = self.b.ins().bor(plain_new, tracked);
-        let barrier = self.b.ins().icmp_imm(IntCC::Equal, ok, 0);
-        self.branch_out(barrier, helper);
+        // The write barrier: a container stored into an instance the
+        // collector doesn't track yet tracks it first (`h_track_instance`).
+        let barrier = self.b.create_block();
+        let stored = self.b.create_block();
+        self.b.ins().brif(ok, stored, &[], barrier, &[]);
+        self.b.set_cold_block(barrier);
+        self.b.switch_to_block(barrier);
+        self.call(h_track_instance as *const () as usize, &[recv], false);
+        self.b.ins().jump(stored, &[]);
+        self.b.switch_to_block(stored);
         if release_recv {
             // The receiver's reference goes by a plain decrement: another
             // owner holds the instance.
@@ -30637,6 +30791,21 @@ impl<'a> Lower<'a> {
                 .ins()
                 .call_indirect(sig, helper, &[self.st, callee, call]);
             let (cst, entry) = (self.b.inst_results(inst)[0], self.b.inst_results(inst)[1]);
+            if block == class_b {
+                // A construction finished in the helper (see
+                // `records::CTOR_DONE`): the instance in the class's slot.
+                let done = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cst, records::CTOR_DONE_ST as i64);
+                let fin = self.b.create_block();
+                let cont = self.b.create_block();
+                self.b.ins().brif(done, fin, &[], cont, &[]);
+                self.b.switch_to_block(fin);
+                let zero = self.b.ins().iconst(types::I32, 0);
+                self.b.ins().jump(joined, &[zero.into()]);
+                self.b.switch_to_block(cont);
+            }
             self.b.ins().jump(got, &[cst.into(), entry.into()]);
         }
         self.b.switch_to_block(got);

@@ -593,6 +593,21 @@ impl SplitValues {
         if self.block.is_some() || cap == 0 {
             return;
         }
+        self.reserve_new(keys, cap);
+    }
+
+    /// Whether the values have a block (values, or a recycled one).
+    #[inline]
+    pub(crate) fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// [`Self::reserve_for`] past its checks.
+    #[inline(never)]
+    fn reserve_new(&mut self, keys: impl FnOnce() -> Rc<SharedKeys>, cap: usize) {
+        if self.block.is_some() || cap == 0 {
+            return;
+        }
         let layout = Self::layout(cap);
         // SAFETY: a nonzero-size layout (the header alone has a size).
         #[allow(clippy::cast_ptr_alignment)]

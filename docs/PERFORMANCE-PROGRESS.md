@@ -5495,6 +5495,32 @@ branch and pull request.
     5,030 to 2,156 (3,289); the same with a positional `__new__`
     3,907 to 1,644 (2,789); `__init__(self, *args)` alone 2,804 to
     2,088 (1,791).
+  - Module-scope and `with` loops in compiled code, and constructors from
+    the class's slot. A module's body (or `exec(code, g)`) compiles: with no
+    namespace in front of its globals, `LOAD_NAME` is a global's load
+    through the same cache, filled by a probe of the globals and then the
+    builtins, and `STORE_NAME` is a global's store; a frame with a namespace
+    of its own (a class body, `exec`'s locals) leaves both to the core loop.
+    A class whose calls build store-only is stamped at its version, and
+    compiled code's class dispatch builds the instance itself, the call done
+    without the general call's helpers. An instance the constructor entry
+    makes for a framed `__init__` has room for its class's names before
+    `__init__` runs, so its stores append in line, and an in-line store of a
+    container into an instance the collector doesn't track yet tracks it
+    through a small helper and stays in line; that tracking puts the
+    instance in the young set directly. A loop tier 2 carves out of its plan
+    for an opcode it never compiles (a `with` block's `LOAD_SPECIAL`),
+    whether it compiled the function's other loops or nothing, goes to the
+    frame JIT at the loop's first trigger instead of after sixteen (about
+    80,000 iterations interpreted). On macOS, in instructions per iteration,
+    the previous build to this one with CPython's figure in parentheses: at
+    module level, a constructor call 3,040 to 1,657 (1,625), a function call
+    1,328 to 417 (1,076), a method call 1,595 to 721 (1,064), an attribute
+    update 999 to 513 (848); in a function, `A(i)` storing one attribute
+    1,647 to 1,368 (1,229), a dataclass constructor 2,014 to 1,431 (1,554),
+    a constructor that builds and appends to a list 2,724 to 2,418 (1,832);
+    `with cm:` on a Python context manager in a loop 2,929 to 1,023 (1,207),
+    and after a numeric loop tier 2 compiled 3,191 to 1,022 (1,531).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
