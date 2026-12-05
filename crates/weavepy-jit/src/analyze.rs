@@ -7948,6 +7948,17 @@ fn emit_instr(
         }
         OpCode::StoreFast => {
             let top = *stack.last().ok_or(JitVerdict::StackUnderflow)?;
+            // A store the fixpoint never typed (its value has no lane: an
+            // operation that only ever raised before it, say) has no
+            // managed variable to store into.
+            if local_types
+                .get(ins.arg as usize)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                return Err(JitVerdict::TypeUnknown);
+            }
             // RFC 0070 WS1 — `x = None` on an object-lane local: the
             // `None` constant never had a native slot, so materialize
             // it (machine value `-1`) and store it like any value.

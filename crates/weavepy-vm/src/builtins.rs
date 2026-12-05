@@ -16117,9 +16117,9 @@ pub(crate) fn dict_getitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
 
 /// `dict.pop(key[, default])`'s leaf half: a `str`/`int` key removed by
 /// exact native equality (its stored key releases without running code),
-/// or the default for a miss no stored key could equal. A miss without a
-/// default (the `KeyError`), and anything that could run Python, takes the
-/// full path.
+/// or for a miss no stored key could equal the default, or the
+/// `KeyError` without one. Anything that could run Python takes the full
+/// path.
 pub(crate) fn dict_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let (recv, key, default) = match args {
         [recv, key] => (recv, key, None),
@@ -16140,7 +16140,10 @@ pub(crate) fn dict_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeErr
             drop(k);
             Some(Ok(v))
         }
-        None if probe.miss_is_exact() => default.map(|d| Ok(d.clone())),
+        None if probe.miss_is_exact() => Some(match default {
+            Some(d) => Ok(d.clone()),
+            None => Err(crate::error::key_error_object(key.clone())),
+        }),
         None => None,
     }
 }

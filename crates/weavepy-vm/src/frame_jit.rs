@@ -2434,6 +2434,9 @@ pub(crate) struct BinopSite {
     direct: *mut DirectSite,
     /// Whether to try a comparison method.
     dunder: bool,
+    /// Whether an error raises through the code's handlers (not in an
+    /// inlined body): the code writes anything virtual out on the status.
+    raisable: bool,
     /// For `x = x + t` (or `x += t`) of a local `x` whose store comes
     /// next: `x`'s index, so that a `str` nothing else holds grows in
     /// place (see [`str_grow_local`]); `NO_GROW` otherwise.
@@ -2505,11 +2508,12 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
             0 => return 0,
             // Two ints whose operation raised (a division by zero, a
             // negative shift count): the error it kept, raised through
-            // this code's handlers at a site that may raise (nothing
-            // virtual below the operands, not an inlined body).
+            // this code's handlers at a site that may raise (not an
+            // inlined body; anything virtual below the operands is
+            // written out on the status).
             KERNEL_RAISED => {
                 if let Some(e) = kernel_err_take() {
-                    if !s.direct.is_null() && !(*st).sw.is_null() {
+                    if s.raisable && !(*st).sw.is_null() {
                         // (Numbers: nothing to release.)
                         let st = &mut *st;
                         st.err = Some(e);
@@ -2536,6 +2540,8 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
             if r != CALL_DECLINED {
                 return r;
             }
+        }
+        if s.raisable {
             if let Some(r) = binop_number_error(st, s) {
                 return r;
             }
@@ -2545,8 +2551,7 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
 }
 
 /// [`binop_method`]'s `a // 0`, `a / 0`, `a % 0`, `a << -1` and `0 ** -1` of two
-/// exact numbers (a site that may raise: nothing virtual below the
-/// operands, not an inlined body): the error the full operation answers,
+/// exact numbers (a site that may raise: not an inlined body): the error the full operation answers,
 /// which runs no code, raised through this code's handlers (`RAISED`, the
 /// operands gone, the state past the instruction) instead of leaving for
 /// the core loop to compute it. `None` touches nothing.
@@ -7685,6 +7690,33 @@ unsafe extern "C" fn h_subscr_ref(
             }
         }
         h_container(st, ins, code, pc, len, flags >> 8)
+    }
+}
+
+/// The raise of a subscript [`h_subscr_ref`] declined under virtual
+/// items, once the code wrote them out: a dict's missing key or a
+/// sequence's index out of range (see [`subscr_raise_missing`]), its two
+/// operands owned atop the `len`-deep stack. Nonzero raised (the error in
+/// `st`, `st.len` and `st.pc` past the instruction), zero untouched.
+///
+/// # Safety
+///
+/// `st` is the code's live state, `pc` one of its `BINARY_SUBSCR`s, its
+/// whole stack on the frame's.
+unsafe extern "C" fn h_subscr_raise(st: *mut State, pc: u64, len: u64) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let st = &mut *st;
+        let len = len as usize;
+        if len < 2
+            || !matches!(
+                &*st.stack.add(len - 2),
+                Object::Dict(_) | Object::List(_) | Object::Tuple(_) | Object::Str(_)
+            )
+        {
+            return 0;
+        }
+        u32::from(subscr_raise_missing(st, pc, len).is_some())
     }
 }
 
@@ -22109,6 +22141,21 @@ unsafe extern "C" fn h_with_except_start(
             Some(r) => r,
             None => {
                 crate::release_run(base.add(len), 5);
+                // A leaf has no body until it's hot (the core loop evaluates
+                // it frameless): this exit warms it, as compiled code's
+                // calls of a leaf do, so it's entered directly once it has.
+                if let Object::Function(f) = &*base.add(len - 5) {
+                    let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+                    if crate::fn_is_leaf(f) {
+                        if let Some(ext) = crate::code_vm_ext(code_rc) {
+                            ext.frame_jit.warm_switched(
+                                code_rc,
+                                ext,
+                                code_rc.varnames.len().max(4),
+                            );
+                        }
+                    }
+                }
                 CALL_DECLINED
             }
         }
@@ -27509,6 +27556,7 @@ impl<'a> Lower<'a> {
             last: self.last_pc.map_or(NO_LAST, |l| l as u32),
             direct,
             dunder,
+            raisable: !in_line,
             // (An inlined body's locals aren't in the state's array.)
             grow_local: if in_line { NO_GROW } else { grow_local },
         });
@@ -27883,6 +27931,37 @@ impl<'a> Lower<'a> {
             self.b.ins().brif(declined, out, &[], leave, &[]);
             self.b.switch_to_block(leave);
             self.leave(d);
+            self.b.switch_to_block(ok);
+        } else if !raisable
+            && !self.inlining()
+            && self.code.instructions[pc].op == OpCode::BinarySubscr
+            && n == 2
+        {
+            // A dict's missing key or a sequence's index out of range under
+            // virtual items: the virtual stack written out (on this path
+            // only), the raise is the handlers' (see `h_subscr_raise`).
+            let miss = self.b.create_block();
+            let ok = self.b.create_block();
+            self.b.ins().brif(declined, miss, &[], ok, &[]);
+            self.b.set_cold_block(miss);
+            self.b.switch_to_block(miss);
+            let (vs, depth) = (self.vs.clone(), self.depth);
+            self.flush();
+            let raised = self
+                .call(
+                    h_subscr_raise as *const () as usize,
+                    &[self.st, pcv, lenv],
+                    true,
+                )
+                .expect("returns");
+            let raise_b = self.b.create_block();
+            let back = self.exit_with(pc, &restore, INTERP);
+            self.b.ins().brif(raised, raise_b, &[], back, &[]);
+            self.b.switch_to_block(raise_b);
+            let s = self.b.ins().iconst(types::I32, i64::from(RAISED));
+            self.leave(s);
+            self.vs = vs;
+            self.depth = depth;
             self.b.switch_to_block(ok);
         } else {
             self.branch_out(declined, out);

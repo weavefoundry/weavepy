@@ -5534,6 +5534,29 @@ branch and pull request.
     of delegation 1,383 to 1,318 (847), a `__slots__` constructor storing a
     `str` 1,842 to 1,603 (1,324) and one calling a function for its second
     field 1,853 to 1,637 (1,451).
+  - A blind `except` clause (one that never looks at its exception, see
+    above) may add, subtract or multiply ints or floats in its body
+    (`except KeyError: missed += 1`): the run-time check computes the
+    body's numbers, an overflow or any other operand declining. A subscript
+    whose dict misses or whose index is out of range under values still
+    pending below it (`t += d[k]`, `f(x, d[k])`) raises in compiled code,
+    the pending values written out on that path only; so does a division
+    by zero of two numbers (`t += i // z`), which before left for the core
+    loop to compute again and build a second exception. `d.pop(k)`'s
+    native half raises the `KeyError` of a key the dict doesn't hold
+    instead of declining at each of three tiers. Compiled code's
+    `WITH_EXCEPT_START` warms a pure `__exit__` with no native body yet
+    (`contextlib.suppress`'s), so it's entered directly once warm. And
+    tier 2 no longer panics lowering a store whose value never got a type
+    (`x = 1 + d[k]` where the subscript only ever raised): it declines the
+    function. On macOS, in instructions per iteration, the previous build
+    to this one with CPython's figure in parentheses, each caught by an
+    `except` clause adding one to a counter: `raise ValueError` 3,010 to
+    1,324 (2,022), `t += d[i]` with `except KeyError: pass` 2,863 to 1,228
+    (2,011), `max(i, d[i])` 3,944 to 1,911 (2,291), with a `finally` 3,891
+    to 1,899 (2,496), `t += i // 0` 5,509 to 3,036 (2,640), `d.pop(i)`
+    4,127 to 2,528 (2,283), `with suppress(KeyError): t += d[i]` 8,360 to
+    6,490 (5,252).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

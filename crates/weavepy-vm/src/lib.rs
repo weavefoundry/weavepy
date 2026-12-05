@@ -45334,21 +45334,34 @@ impl Interpreter {
         }
         let body = &code.instructions[blind.body as usize..blind.end as usize];
         let consts: &[Object] = &ext.objects;
-        // SAFETY (the locals read and written below): the body's
-        // instructions name the activation's own fast locals.
-        let mut n = depth + 1;
-        let mut peak = n;
+        // The body's stack as numbers (for its arithmetic), over the
+        // previous exception's slot, and what it stores, which later loads
+        // in it read (the analysis bounds both by the body's length).
+        let mut vals = [BlindVal::Other; BLIND_BODY + 2];
+        let mut k = 1usize;
+        let mut stored = [(u32::MAX, BlindVal::Other); BLIND_BODY];
+        let mut nstored = 0usize;
+        let mut peak = depth + 1;
+        // SAFETY (the locals read below): the body's instructions name the
+        // activation's own fast locals.
         for ins in body {
             match ins.op {
                 OpCode::LoadFast | OpCode::LoadFastBorrow => {
-                    if matches!(unsafe { &*locals.add(ins.arg as usize) }, Object::Unbound) {
-                        return None;
-                    }
-                    n += 1;
+                    vals[k] = match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
+                        Some(&(_, v)) => v,
+                        None => {
+                            let v = unsafe { &*locals.add(ins.arg as usize) };
+                            if matches!(v, Object::Unbound) {
+                                return None;
+                            }
+                            BlindVal::of(v)
+                        }
+                    };
+                    k += 1;
                 }
                 OpCode::LoadConst => {
-                    consts.get(ins.arg as usize)?;
-                    n += 1;
+                    vals[k] = BlindVal::of(consts.get(ins.arg as usize)?);
+                    k += 1;
                 }
                 OpCode::LoadDeref => {
                     // SAFETY: a read between two instructions.
@@ -45356,26 +45369,46 @@ impl Interpreter {
                     if matches!(v, Object::Unbound) {
                         return None;
                     }
-                    n += 1;
+                    vals[k] = BlindVal::Other;
+                    k += 1;
                 }
-                OpCode::LoadSmallInt => n += 1,
+                OpCode::LoadSmallInt => {
+                    vals[k] = BlindVal::Int(i64::from(ins.arg));
+                    k += 1;
+                }
+                OpCode::BinaryOp => {
+                    k -= 1;
+                    vals[k - 1] = blind_arith(ins.arg, vals[k - 1], vals[k])?;
+                }
                 OpCode::StoreFast => {
-                    let old = unsafe { &*locals.add(ins.arg as usize) };
-                    let stays = crate::gc_trace::is_atomic(old)
-                        || old.strong_word().is_some_and(|w| {
-                            // SAFETY: the local owns a reference to the
-                            // live allocation.
-                            unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
-                        });
-                    if !stays {
-                        return None;
+                    k -= 1;
+                    // A second store into one local replaces what the first
+                    // stored: only a number of its arithmetic (nothing
+                    // holds a value it moved once the store drops it).
+                    match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
+                        Some((_, BlindVal::Int(_) | BlindVal::Float(_))) => {}
+                        Some(_) => return None,
+                        None => {
+                            let old = unsafe { &*locals.add(ins.arg as usize) };
+                            let stays = crate::gc_trace::is_atomic(old)
+                                || old.strong_word().is_some_and(|w| {
+                                    // SAFETY: the local owns a reference to
+                                    // the live allocation.
+                                    unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+                                });
+                            if !stays {
+                                return None;
+                            }
+                        }
                     }
-                    n -= 1;
+                    stored[nstored] = (ins.arg, vals[k]);
+                    nstored += 1;
                 }
-                OpCode::PopTop => n -= 1,
+                OpCode::PopTop => k -= 1,
+                OpCode::Swap => vals.swap(k - 1, k - ins.arg as usize),
                 _ => {}
             }
-            peak = peak.max(n);
+            peak = peak.max(depth + k);
         }
         if peak > cap {
             return None;
@@ -45413,6 +45446,14 @@ impl Interpreter {
                     OpCode::LoadSmallInt => {
                         stack.add(n).write(Object::Int(i64::from(ins.arg)));
                         n += 1;
+                    }
+                    OpCode::BinaryOp => {
+                        // (Two numbers, checked above: nothing to release.)
+                        n -= 1;
+                        let (a, b) = (stack.add(n - 1).read(), stack.add(n).read());
+                        let r = blind_arith(ins.arg, BlindVal::of(&a), BlindVal::of(&b))
+                            .map_or(Object::None, BlindVal::object);
+                        stack.add(n - 1).write(r);
                     }
                     OpCode::StoreFast => {
                         n -= 1;
@@ -94993,7 +95034,9 @@ const BLIND_BODY: usize = 12;
 /// can't observe the exception it catches: it names its classes by
 /// global, closure variable or local (or is bare), doesn't bind the
 /// exception, and its body only moves constants, locals and closure
-/// variables' values (`pass`, `x = default`, `continue`, `return -1`).
+/// variables' values (`pass`, `x = default`, `continue`, `return -1`) and
+/// adds, subtracts or multiplies them (`missed += 1`; see
+/// [`blind_arith`]).
 /// Nothing runs between the raise and the clause's
 /// `POP_EXCEPT` that could read the exception, its traceback or
 /// `sys.exception()`, so a raise such a clause catches needs none of
@@ -95055,6 +95098,14 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
                     return None;
                 }
             }
+            OpCode::BinaryOp => {
+                if !matches!(ins.arg & !weavepy_compiler::BINARY_OP_INPLACE_FLAG, 0..=2)
+                    || sim.pop() != Some(false)
+                    || sim.last() != Some(&false)
+                {
+                    return None;
+                }
+            }
             OpCode::Swap => {
                 let (n, d) = (sim.len(), ins.arg as usize);
                 if d < 2 || d > n {
@@ -95081,6 +95132,58 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
         body: body as u32,
         end: pc as u32,
     })
+}
+
+/// A value a blind clause's body moves, as its run-time check sees it:
+/// only numbers take part in arithmetic.
+#[derive(Clone, Copy)]
+enum BlindVal {
+    Int(i64),
+    Float(f64),
+    Other,
+}
+
+impl BlindVal {
+    fn of(o: &Object) -> Self {
+        match o {
+            Object::Int(i) => Self::Int(*i),
+            Object::Float(f) => Self::Float(*f),
+            _ => Self::Other,
+        }
+    }
+
+    fn object(self) -> Object {
+        match self {
+            Self::Int(i) => Object::Int(i),
+            Self::Float(f) => Object::Float(f),
+            Self::Other => Object::None,
+        }
+    }
+}
+
+/// A blind clause's `BINARY_OP` (`arg`: `+`, `-` or `*`, in place or not)
+/// of two ints that doesn't overflow, or of two floats: what the full
+/// operation answers, running no code. `None` for anything else (the
+/// clause isn't run blind).
+fn blind_arith(arg: u32, a: BlindVal, b: BlindVal) -> Option<BlindVal> {
+    let kind = arg & !weavepy_compiler::BINARY_OP_INPLACE_FLAG;
+    match (a, b) {
+        (BlindVal::Int(x), BlindVal::Int(y)) => match kind {
+            0 => x.checked_add(y),
+            1 => x.checked_sub(y),
+            2 => x.checked_mul(y),
+            _ => None,
+        }
+        .map(BlindVal::Int),
+        (BlindVal::Float(x), BlindVal::Float(y)) => match kind {
+            0 => Some(x + y),
+            1 => Some(x - y),
+            2 => Some(x * y),
+            _ => None,
+        }
+        .map(BlindVal::Float),
+        _ => None,
+    }
 }
 
 /// [`blind_handler`] of each of `code`'s handlers, decided once (`ext` is
