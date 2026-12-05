@@ -1182,7 +1182,8 @@ fn chases_pointers(tfunc: &TFunc) -> bool {
                     }
                 }
                 TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
-                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err() =>
+                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
                 {
                     typed += call_weight();
                 }
@@ -1211,7 +1212,10 @@ fn chases_pointers(tfunc: &TFunc) -> bool {
 /// typed arithmetic, or a typed Python call (which tier 2 makes natively:
 /// `richards`' `for t in tasks: t.run()` ran half again as long in the
 /// frame JIT), keeps tier 2. Only the loop's own blocks count: a call that
-/// built the list (`[P(i) for i in range(n)]`) doesn't repay its steps.
+/// built the list (`[P(i) for i in range(n)]`) doesn't repay its steps,
+/// nor does a call of a small pure leaf method, whose body the frame JIT
+/// puts in line where tier 2 runs it in the leaf evaluator (`for o in
+/// objs: t += o.pick()` ran at a third of tier 2's cost in the frame JIT).
 fn steps_objects(tfunc: &TFunc) -> bool {
     use crate::ir::{TOp, TTerm};
     use crate::value::JitType;
@@ -1224,7 +1228,8 @@ fn steps_objects(tfunc: &TFunc) -> bool {
             .flat_map(|b| &b.stmts)
             .map(|s| match s.op {
                 TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
-                    if tfunc.py_dyn_calls.binary_search(&s.pc).is_err() =>
+                    if tfunc.py_dyn_calls.binary_search(&s.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&s.pc).is_err() =>
                 {
                     call_weight()
                 }

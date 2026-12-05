@@ -5578,6 +5578,21 @@ branch and pull request.
     the attribute read runs as before. Deltablue reads such constants in
     every constraint's methods: on macOS its fixture went from 1,192M to
     1,146M instructions (-4.0%), with about 1% fewer cycles.
+  - A loop whose only Python calls are small pure leaves (64 instructions
+    or fewer) now counts as short when tier 2 measures its iterations, as a
+    loop with no calls did: the frame JIT puts such callees in line where
+    tier 2 runs them through the leaf evaluator. Code whose loops ran 16
+    iterations or fewer a call skips tier 2's framed entry in the core loop
+    too, not only from compiled callers, and tier 2's element-step rule no
+    longer counts a small pure leaf's call as typed work. Polymorphic
+    split-field reads (a site that sees two to four classes) have helpers of
+    their own: the class version picks the position among the site's three
+    entries and its code's field slot, straight off the instance's split
+    values, where every read took the monomorphic helper's miss chain. A
+    `for o in objs: t += o.pick()` step over 16 objects went from 34,317 to
+    8,026 instructions a call (CPython 14,445), `o.total()` from 28,655 to
+    8,130 (13,814), and deltablue's fixture from 419M to 411M instructions
+    on macOS (-2%).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

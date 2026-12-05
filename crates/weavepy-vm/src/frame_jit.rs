@@ -11945,6 +11945,84 @@ unsafe extern "C" fn h_attr_local_slot(st: *mut State, site: *const AttrSite) ->
 
 /// `LOAD_ATTR` at `site` of a local: `0` the value written to the site's
 /// free slot, or a status (see [`LEFT_INTERP`]).
+/// The split field of `inst` at the position one of a polymorphic site's
+/// entries (its own, then the code's shared slot) names for its class, while
+/// its dict isn't published.
+///
+/// # Safety
+///
+/// As [`field_hit`]'s.
+#[inline(always)]
+unsafe fn poly_split_hit<'a>(
+    s: &AttrSite,
+    inst: &'a crate::types::PyInstance,
+) -> Option<&'a Object> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let ver = inst.cls_raw().attr_version.get();
+        if ver == 0 {
+            return None;
+        }
+        let mut idx = s
+            .field2
+            .iter()
+            .map(Cell::get)
+            .find(|e| e.0 == ver)
+            .map(|e| e.1);
+        if idx.is_none() && !s.field.is_null() {
+            let (want, i) = (*s.field).get();
+            if want == ver {
+                idx = Some(i);
+            }
+        }
+        idx.filter(|i| i & crate::SLOT_FIELD == 0)
+            .and_then(|i| inst.split_field(i as usize))
+    }
+}
+
+/// [`h_attr_local`] at a polymorphic site (see [`poly_split_hit`]).
+///
+/// # Safety
+///
+/// As [`h_attr_local`]'s.
+unsafe extern "C" fn h_attr_local_poly(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: as `h_attr_local`'s.
+    unsafe {
+        let s = &*site;
+        if let Object::Instance(inst) = &*(*st).locals.add(s.local as usize) {
+            if let Some(v) = poly_split_hit(s, inst) {
+                (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
+                return 0;
+            }
+        }
+        h_attr_local(st, site)
+    }
+}
+
+/// [`h_attr_stack`] at a polymorphic site (see [`poly_split_hit`]).
+///
+/// # Safety
+///
+/// As [`h_attr_stack`]'s.
+unsafe extern "C" fn h_attr_stack_poly(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: as `h_attr_stack`'s.
+    unsafe {
+        let s = &*site;
+        let at = (*st).stack.add(s.slot as usize);
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = poly_split_hit(s, inst) {
+                let v = crate::clone_hot(v);
+                if plain_release(&*at) {
+                    at.write(v);
+                    return 0;
+                }
+                drop(v);
+            }
+        }
+        h_attr_stack(st, site)
+    }
+}
+
 unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 {
     // SAFETY: the code passes its live state and its site, whose local and
     // slot are in range. The read runs no code.
@@ -29583,9 +29661,13 @@ impl<'a> Lower<'a> {
         };
         let field = self.field_slots.get(pc);
         let slots = field.is_some_and(|f| f.get().1 & crate::SLOT_FIELD != 0);
+        // (A polymorphic site's split fields: helpers of their own.)
+        let poly = self.ext.attr_poly_slot(pc).is_some() && !crate::property_site(self.ext, pc);
         let (helper, local) = match item {
             Item::Local(i) if slots => (h_attr_local_slot as *const () as usize, i),
+            Item::Local(i) if poly => (h_attr_local_poly as *const () as usize, i),
             Item::Local(i) => (h_attr_local as *const () as usize, i),
+            _ if poly => (h_attr_stack_poly as *const () as usize, 0),
             _ => (h_attr_stack as *const () as usize, 0),
         };
         let site = Box::new(AttrSite {
@@ -29736,11 +29818,15 @@ impl<'a> Lower<'a> {
         let r = match item {
             Item::Local(i) if in_line => {
                 let at = self.local_addr(i);
-                self.call(
-                    inline::h_inline_attr_local as *const () as usize,
-                    &[self.st, c, at],
-                    true,
-                )
+                // (A polymorphic site's split fields: its own helper.)
+                let f = if self.ext.attr_poly_slot(pc).is_some()
+                    && !crate::property_site(self.ext, pc)
+                {
+                    inline::h_inline_attr_poly as *const () as usize
+                } else {
+                    inline::h_inline_attr_local as *const () as usize
+                };
+                self.call(f, &[self.st, c, at], true)
             }
             _ => self.call(helper, &[self.st, c], true),
         }

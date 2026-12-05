@@ -249,6 +249,23 @@ enum MethodCallee {
 /// One slot per method token (parallel to `cf.method_sites`).
 type MethodTable = Vec<MethodEntry>;
 
+/// Whether a method site's callee is a pure leaf small enough for the
+/// frame JIT to put in line (its inlining limit): tier 2 calls one through
+/// the leaf evaluator, so it doesn't repay a loop's element steps (see
+/// `weavepy_jit::analyze::MethodResolution::leaf`).
+fn method_callee_is_small_leaf(callee: &MethodCallee) -> bool {
+    match callee {
+        MethodCallee::Py { code, .. } => code_is_small_leaf(code),
+        MethodCallee::Native { .. } => false,
+    }
+}
+
+/// Whether `code` is a pure leaf small enough for the frame JIT to put in
+/// line (its inlining limit).
+fn code_is_small_leaf(code: &CodeObject) -> bool {
+    code.instructions.len() <= 64 && crate::code_is_pure_leaf_pub(code)
+}
+
 /// The widest positional arity a native method site admits (receiver
 /// included). The builtin validates its own arity, so this only bounds
 /// the marshal buffer.
@@ -1660,6 +1677,7 @@ impl JitState {
                             native: matches!(e.callee, MethodCallee::Native { .. }),
                             elem: matches!(e.callee, MethodCallee::Native { op, .. }
                                 if crate::stdlib::collections_native::op_returns_element(op)),
+                            leaf: method_callee_is_small_leaf(&e.callee),
                         });
                     }
                     let Some(e) = method(slot, path, name) else {
@@ -1681,6 +1699,7 @@ impl JitState {
                         native: matches!(e.callee, MethodCallee::Native { .. }),
                         elem: matches!(e.callee, MethodCallee::Native { op, .. }
                                 if crate::stdlib::collections_native::op_returns_element(op)),
+                        leaf: method_callee_is_small_leaf(&e.callee),
                     };
                     methods.push(e);
                     Some(res)
@@ -2063,16 +2082,20 @@ impl JitState {
                         && cf.interp_entry
                         && !(code.is_generator || code.is_coroutine || code.is_async_generator);
                     // A loop that calls no Python function or method
-                    // natively: a compiled caller's direct call of the
-                    // frame JIT's body serves it better than this one's
+                    // natively, or only small pure leaves (which the frame
+                    // JIT puts in line): a compiled caller's direct call of
+                    // the frame JIT's body serves it better than this one's
                     // framed entry when it runs a few iterations a call
-                    // (see `crate::SHORT_LOOP_ITERS`). One that does
-                    // (`raytrace`'s `first_hit`) runs its calls better
-                    // here.
-                    if callees.is_empty()
-                        && methods
-                            .iter()
-                            .all(|m| !matches!(m.callee, MethodCallee::Py { .. }))
+                    // (see `crate::SHORT_LOOP_ITERS`). One that calls more
+                    // (`raytrace`'s `first_hit`, whose callee calls Python)
+                    // runs its calls better here.
+                    if callees
+                        .iter()
+                        .all(|(f, c)| matches!(f, Object::Function(_)) && code_is_small_leaf(c))
+                        && methods.iter().all(|m| {
+                            !matches!(m.callee, MethodCallee::Py { .. })
+                                || method_callee_is_small_leaf(&m.callee)
+                        })
                     {
                         super::note_loop_iters(code, iters_per_call);
                     }
@@ -8286,6 +8309,19 @@ fn call_dense_retires() -> bool {
 thread_local! {
     /// Set by `force_enable_for_test` on its thread.
     static KEEP_CALL_DENSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether tier 2 enters code whose loops measured short (see
+/// [`crate::short_loops`]): only under `force_enable_for_test`, whose
+/// threshold has a compile measure a couple of back edges a call, so every
+/// test kernel would read as short.
+#[inline(always)]
+fn keeps_short_loops() -> bool {
+    #[cfg(test)]
+    if KEEP_CALL_DENSE.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
 }
 
 /// Recompiles one code object may take after cold exits (see
@@ -15717,6 +15753,13 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
     // back edges inside resumed activations), so generator code
     // heats through `note_backedge` alone.
     if frame.code.is_generator {
+        return JitEntry::Skip;
+    }
+    // Code whose loops run a few iterations a call: the frame JIT's body,
+    // which the core loop warms and enters next, as compiled callers call
+    // it (see `crate::SHORT_LOOP_ITERS`), costs a fraction of the framed
+    // entry here.
+    if crate::short_loops(&frame.code) && !keeps_short_loops() {
         return JitEntry::Skip;
     }
     // Phase 1: counter + compilation, holding the state borrow briefly.

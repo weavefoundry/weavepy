@@ -1566,6 +1566,10 @@ pub struct TFunc {
     /// through the interpreter's generic call protocol, where the frame
     /// JIT checks and enters the callee directly.
     pub py_dyn_calls: Vec<u32>,
+    /// The pcs of `CallMethod`s whose callee was a small pure leaf when
+    /// the code compiled (see [`crate::analyze::MethodResolution::leaf`]):
+    /// such a call doesn't repay a loop's element steps.
+    pub leaf_calls: Vec<u32>,
     /// OSR entry points (RFC 0059 WS3b): backward-jump target blocks
     /// enterable via `entry_pc`.
     pub osr_entries: Vec<OsrEntry>,

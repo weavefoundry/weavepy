@@ -56,6 +56,10 @@ pub struct MethodResolution {
     /// arithmetic on it speculates the integer lane (see
     /// [`SE::num_hint`]).
     pub elem: bool,
+    /// The callee is a small pure leaf, which tier 2 calls through the
+    /// leaf evaluator where the frame JIT puts its body in line (see
+    /// [`TFunc::leaf_calls`]).
+    pub leaf: bool,
 }
 
 /// Maximum receiver path retained by analysis. The final attribute read adds
@@ -1674,6 +1678,7 @@ fn analyze_once(
         math_spans: Vec::new(),
         null_spans: Vec::new(),
         py_dyn_calls: Vec::new(),
+        leaf_calls: Vec::new(),
         max_call_args: 0,
         loop_depths: HashMap::default(),
         comp_saved: HashMap::default(),
@@ -2000,6 +2005,12 @@ fn analyze_once(
         null_spans: out.null_spans,
         py_dyn_calls: {
             let mut v = out.py_dyn_calls;
+            v.sort_unstable();
+            v.dedup();
+            v
+        },
+        leaf_calls: {
+            let mut v = out.leaf_calls;
             v.sort_unstable();
             v.dedup();
             v
@@ -3871,6 +3882,8 @@ struct MethodMark {
     native: bool,
     /// See [`MethodResolution::elem`].
     elem: bool,
+    /// See [`MethodResolution::leaf`].
+    leaf: bool,
 }
 
 /// RFC 0073 WS3 — a burned-in native `str` method riding on its
@@ -5356,6 +5369,7 @@ fn step_abstract(
                                 load_pc: i as u32,
                                 native: res.native,
                                 elem: res.elem,
+                                leaf: res.leaf,
                             }),
                             ..recv
                         });
@@ -7204,6 +7218,8 @@ struct EmitOut {
     /// The pcs of `CallDyn`s whose callee is a Python function (see
     /// [`TFunc::py_dyn_calls`]).
     py_dyn_calls: Vec<u32>,
+    /// See [`TFunc::leaf_calls`].
+    leaf_calls: Vec<u32>,
     max_call_args: u32,
     /// RFC 0073 WS1 — per-loop interpreter depth of the erased
     /// iterator, keyed by the loop span's `live_from` pc (recorded at
@@ -8636,6 +8652,7 @@ fn emit_instr(
                         load_pc: pc,
                         native: res.native,
                         elem: res.elem,
+                        leaf: res.leaf,
                     });
                     stack.push(ESlot {
                         null: Some((pc, plan.hidden_at(i) + stack.len() as u32)),
@@ -8929,6 +8946,9 @@ fn emit_instr(
                 *max_call_args = (*max_call_args).max(argc as u32);
                 // A native site whose arguments ran no code since the load
                 // checks its guard at the call (one helper call, not two).
+                if m.leaf {
+                    out.leaf_calls.push(pc);
+                }
                 let mut token = m.token;
                 if m.native {
                     token |= crate::runtime::METHOD_NATIVE;

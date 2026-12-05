@@ -3290,6 +3290,34 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
     }
 }
 
+/// [`h_inline_attr_local`] at a polymorphic site: an instance's split
+/// field at the position one of the site's entries (its own, then the
+/// code's shared slot) names for its class, straight off its split values
+/// (none while its dict is published); anything else through
+/// [`h_inline_attr_local`].
+///
+/// # Safety
+///
+/// As [`h_inline_attr_local`]'s.
+pub(super) unsafe extern "C" fn h_inline_attr_poly(
+    st: *mut State,
+    site: *const AttrSite,
+    at: *mut Object,
+) -> u32 {
+    // SAFETY: as `h_inline_attr_local`'s; the site's field slot, when set,
+    // lives as long as its code.
+    unsafe {
+        let s = &*site;
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = super::poly_split_hit(s, inst) {
+                (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
+                return 0;
+            }
+        }
+        h_inline_attr_local(st, site, at)
+    }
+}
+
 /// `CALL` (the `pc`th instruction, operands up a `len`-deep stack) in an
 /// inlined body, of the builtin `site` settled on: `0` the result in place,
 /// `RAISED` the operands released with the error in the state and its pc
