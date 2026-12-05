@@ -2478,6 +2478,12 @@ impl<'a> Lower<'a> {
             && !crate::property_site(self.ext, attr)
             && self.plan_at(attr).is_none()
         {
+            // (The code's site table never moves once allocated.)
+            if let (Some(cache), Some(s)) =
+                (self.global_caches.last_mut(), self.ext.stamp_slot(attr))
+            {
+                cache.attr_slot = std::ptr::from_ref(s) as u64;
+            }
             let r = self
                 .call(
                     h_inline_global_attr as *const () as usize,
@@ -3087,7 +3093,8 @@ unsafe extern "C" fn h_inline_global(
 ///
 /// # Safety
 ///
-/// As [`h_inline_global`]'s; the site's `ext` is its code's.
+/// As [`h_inline_global`]'s; the site's `attr_slot` is its `LOAD_ATTR`'s
+/// stamp slot, in its code's site table.
 #[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
 unsafe extern "C" fn h_inline_global_attr(
     st: *mut State,
@@ -3115,10 +3122,9 @@ unsafe extern "C" fn h_inline_global_attr(
                 let at = (*st).stack.add(c.len as usize);
                 let v = &*(c.value as *const Object);
                 if let Object::Type(cls) = v {
-                    let ext = &*(c.ext as *const crate::CodeConstObjects);
-                    if let Some(r) = ext
-                        .stamp_slot(c.pc as usize + 1)
-                        .and_then(|s| crate::class_attr_hit(s, cls))
+                    debug_assert!(c.attr_slot != 0, "a fused global site without its slot");
+                    if let Some(r) =
+                        crate::class_attr_hit(&*(c.attr_slot as *const crate::StampSlot), cls)
                     {
                         if !hit {
                             // (The miss pushed the class.)

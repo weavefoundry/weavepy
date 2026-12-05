@@ -9577,6 +9577,10 @@ pub(crate) struct GlobalCache {
     cls_attr: bool,
     /// The site is a module scope's `LOAD_NAME` (see [`name_miss`]).
     name: bool,
+    /// The stamp slot of the `LOAD_ATTR` an inlined body's `LOAD_GLOBAL`
+    /// fuses (see `inline::h_inline_global_attr`), as an address; `0`
+    /// elsewhere.
+    attr_slot: u64,
 }
 
 /// Where the frame's namespaces, the interpreter's missing-globals flag
@@ -23515,10 +23519,10 @@ fn lower_range(
     need: usize,
 ) -> Option<Lowered> {
     engine.func.clear();
-    // (About 18 IR instructions and 4 blocks per instruction lowered: the
-    // function is handed to code generation, so each lowering starts from
-    // empty tables.)
-    let span = range.len().min(code.instructions.len());
+    // (About 18 IR instructions and 4 blocks per instruction lowered, the
+    // inlined callees' included: the function is handed to code
+    // generation, so each lowering starts from empty tables.)
+    let span = range.len().min(code.instructions.len()) + plans.total;
     engine.func.reserve(span * 18, span * 4);
     let ptr = engine.ptr;
     let sig = &mut engine.func.signature;

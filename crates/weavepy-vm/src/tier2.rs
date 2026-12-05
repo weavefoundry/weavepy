@@ -8318,10 +8318,13 @@ thread_local! {
 #[inline(always)]
 fn keeps_short_loops() -> bool {
     #[cfg(test)]
-    if KEEP_CALL_DENSE.with(std::cell::Cell::get) {
-        return true;
+    {
+        KEEP_CALL_DENSE.with(std::cell::Cell::get)
     }
-    false
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Recompiles one code object may take after cold exits (see

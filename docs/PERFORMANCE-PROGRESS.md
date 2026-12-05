@@ -5600,6 +5600,15 @@ branch and pull request.
     each call ran `fstatat` again. A pass over 10 entries calling `is_dir()`
     went from 7,846 to 4,752 instructions (CPython 3,951), `is_symlink()`
     from 7,583 to 4,894 (3,485).
+  - Code generation reads each IR instruction's operands from one flat
+    use list that liveness analysis builds as it numbers the blocks, where
+    every query rebuilt them from the instruction's argument ranges; a
+    block's instruction list starts with room for eight, and lowering
+    reserves IR tables for the inlined callees' instructions too. An inlined
+    body's fused global-and-attribute read keeps its attribute site's stamp
+    slot as an address, where each read looked the slot up. Code generation
+    for deltablue's fixture (work 50, under callgrind) went from 140M to
+    133M instructions, and the whole run from 1,019M to 1,007M (-1.3%).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

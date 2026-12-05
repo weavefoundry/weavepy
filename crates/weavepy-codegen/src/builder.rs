@@ -179,7 +179,12 @@ impl<'a> FunctionBuilder<'a> {
             results: (start, dfg.pool.len() as u32),
             ty: results.first().copied().unwrap_or(types::I64),
         });
-        dfg.blocks[block.index()].insts.push(inst);
+        let insts = &mut dfg.blocks[block.index()].insts;
+        if insts.capacity() == 0 {
+            // (Most blocks hold a few instructions, many more than four.)
+            insts.reserve_exact(8);
+        }
+        insts.push(inst);
         inst
     }
 
