@@ -9674,6 +9674,19 @@ unsafe extern "C" fn h_load_method(
                     }
                 }
             }
+            // A native adapter's method (`zip(xs, ys).__next__`, an exact
+            // `itertools` object's): its type's binding builtin, which the
+            // site keeps by the type's version, the adapter in the self
+            // slot.
+            Object::LazyIter(l) => {
+                let Some(b) = lazy_iter_method(ms, l, &*top, ext, name) else {
+                    return 1;
+                };
+                let recv = top.read();
+                top.write(Object::Builtin(b));
+                st.stack.add(len).write(recv);
+                return 0;
+            }
             recv => {
                 let Some(b) = crate::builtin_recv_tag(recv).and_then(|tag| ms.get_builtin(tag))
                 else {
@@ -9689,6 +9702,48 @@ unsafe extern "C" fn h_load_method(
         top.write(Object::Function(f));
         st.stack.add(len).write(Object::Unbound);
         0
+    }
+}
+
+/// The method `name` (a `name_objs` index of `ext`) of the native adapter
+/// `l` (`recv`) when its type's attribute is a binding builtin that runs
+/// through the native call lanes, as the attribute load finds it (no
+/// adapter has attributes of its own): from the site's slot `ms` while
+/// the type's version holds, else looked up and kept there.
+fn lazy_iter_method(
+    ms: &crate::MethodSlot,
+    l: &crate::object::PyLazyIter,
+    recv: &Object,
+    ext: &CodeConstObjects,
+    name: u32,
+) -> Option<Rc<crate::object::BuiltinFn>> {
+    if !crate::seqiter::lazy_methods_from_type(l) {
+        return None;
+    }
+    let owned;
+    let cls = match &l.cls {
+        Some(c) => c,
+        None => {
+            owned = crate::builtins::class_of(recv);
+            &owned
+        }
+    };
+    let ver = cls.attr_version.get();
+    if ver == 0 {
+        return None;
+    }
+    if let Some(b) = ms.get_inst_builtin(ver) {
+        return Some(b);
+    }
+    let Some(Object::Str(n)) = ext.name_objs.get(name as usize) else {
+        return None;
+    };
+    match cls.lookup(n) {
+        Some(Object::Builtin(b)) if b.binds_instance && crate::native_call_ic_safe(b.name) => {
+            ms.set_inst_builtin(ver, &b);
+            Some(b)
+        }
+        _ => None,
     }
 }
 
@@ -9919,7 +9974,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // stream in the self slot. Likewise a builtin value's of a kind the
         // site's first cache doesn't hold (a big `int`'s `to_bytes`, a
         // float's, a tuple's, a `bytes` object's): the kind and the site's
-        // name decide the method.
+        // name decide the method (a native iterator's `__next__`, too).
         let stream_tag = match &*top {
             Object::File(_)
             | Object::Long(_)
@@ -9931,7 +9986,8 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             | Object::Bytes(_)
             | Object::ByteArray(_)
             | Object::FrozenSet(_)
-            | Object::Range(_) => crate::builtins::method_memo_tag(&*top),
+            | Object::Range(_)
+            | Object::Iter(_) => crate::builtins::method_memo_tag(&*top),
             _ => None,
         };
         if let (Some(t), Some((want, f))) = (stream_tag, &s.stream) {

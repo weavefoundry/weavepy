@@ -5312,6 +5312,48 @@ branch and pull request.
     `b"abc.txt".endswith((b".py", b".txt"))` 1,171 to 523 (about 716);
     `"a\tb\tc".expandtabs(4)` 1,276 to 844 (about 1,030);
     `urllib.parse.quote("a b/c?d")` 16,412 to 15,771 (about 11,300).
+  - Bounded deques built from long sources, and short format specs.
+    `deque(items, maxlen=n)` and a bounded deque's `extend` copied every
+    item of a list or tuple in and then trimmed the excess one `popleft`
+    at a time, each reading the deque's slots again; the items the bound
+    would trim at once are now left out (the source still holds them),
+    and the rest of the excess goes in one cut, oldest first. A format
+    spec of up to 24 bytes is parsed from a stack buffer rather than a
+    collected vector, and the `%` type appends its sign in place. Also
+    fixed: a width with the `%` type now counts the sign, as CPython
+    does (`format(0.1, "010.3%")` is `"00010.000%"`, not
+    `"000010.000%"`). On macOS, in instructions per iteration, the
+    previous build to this one with CPython's figure in parentheses:
+    `collections.deque(range_list_of_20, maxlen=5)` 13,025 to 6,013
+    (about 6,350); `"{:.2%}".format(0.256)` 3,120 to 2,737 (about
+    2,730).
+  - Floor division and modulo with a negative operand in compiled pure
+    functions. The leaf plans and the interpreter's leaf integer path
+    computed `//` and `%` of machine ints only when both operands were
+    non-negative, so a sort key such as `lambda x: (-x % 3, x)` declined
+    every call and ran each key as a full Python call. Both now floor
+    the quotient and give the remainder the divisor's sign, as CPython
+    does, for any signs (a zero divisor and `-2**63 // -1` still take
+    the full operation). On macOS, in instructions per iteration, the
+    previous build to this one with CPython's figure in parentheses:
+    `sorted(range_list_of_20, key=lambda x: (-x % 3, x))` 67,419 to
+    34,555 (about 39,330); `sorted(..., key=lambda x: -x % 3)` 50,690 to
+    19,526 (about 20,950).
+  - Iterator methods loaded by name. Reading `__next__` or `__iter__`
+    off a native iterator (`enumerate`, `iter(list)`, `reversed`) built
+    a new closure and bound method every time, so the call site's method
+    slot never settled and compiled code left at every `it.__next__()`.
+    The read now binds the kind's memoized method, which the slot keeps,
+    and the frame JIT's per-kind method cache covers native iterators. A
+    `map`, `filter`, `zip` or exact `itertools` object, which no
+    per-kind cache covered, now finds its type's native method in the
+    site's slot by the type's version. On macOS, in instructions per
+    iteration, the previous build to this one with CPython's figure in
+    parentheses: `enumerate(L).__next__()` 5,264 to 2,111 (about
+    1,800); `iter(L).__next__()` 4,610 to 1,432 (about 1,050);
+    `itertools.cycle(L)`'s `it.__next__()` 5,184 to 1,045 (about 670);
+    `zip(L, L).__next__()` 5,484 to 2,913 (about 2,600);
+    `map(abs, L).__next__()` 4,969 to 2,573 (about 1,870).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

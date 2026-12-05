@@ -500,12 +500,20 @@ fn deque_extend_items(args: &[Object]) -> Result<Object, RuntimeError> {
         ));
     };
     let left = left.is_truthy();
+    let mut st = receiver(&args[..1], "extend")?;
+    // Items that `maxlen` would trim as soon as they went in (all but the
+    // last `maxlen` of the source, which every item already held goes out
+    // before) are left out: the source still holds them, so trimming them
+    // would release nothing.
+    let skip = |n: usize| st.maxlen().map_or(0, |m| n.saturating_sub(m));
     let items: Vec<Object> = match src {
-        Object::List(l) => crate::object::cloned_vec(&l.borrow()),
-        Object::Tuple(t) => crate::object::cloned_vec(t),
+        Object::List(l) => {
+            let l = l.borrow();
+            crate::object::cloned_vec(&l[skip(l.len())..])
+        }
+        Object::Tuple(t) => crate::object::cloned_vec(&t[skip(t.len())..]),
         _ => return Ok(Object::Bool(false)),
     };
-    let mut st = receiver(&args[..1], "extend")?;
     let data = st.data.clone();
     let mut trimmed = Vec::new();
     {
@@ -532,8 +540,13 @@ fn deque_extend_items(args: &[Object]) -> Result<Object, RuntimeError> {
         } else {
             d.extend(items);
             if let Some(m) = st.maxlen() {
-                while d.len() - st.head() > m {
-                    trimmed.push(popleft_locked(&mut st, &mut d)?);
+                // The oldest items out in one cut, in the order `popleft`
+                // takes them (the free prefix before the head holds only
+                // placeholders).
+                let live = d.len() - h;
+                if live > m {
+                    trimmed.extend(d.drain(..h + live - m).skip(h));
+                    st.set_head(0);
                 }
             }
         }

@@ -1878,6 +1878,18 @@ fn lazy_enumerate_reduce(args: &[Object]) -> Result<Object, RuntimeError> {
 /// The methods a native adapter answers itself, ahead of its type's
 /// dict: the iterator protocol of a lazy `enumerate` (whose type's
 /// methods step `Object::Iter`s) and of a classless `itertools` core.
+/// Whether every attribute load off `l` resolves through its type (no
+/// [`lazy_special_method`] stands in for the type's `__next__`): an exact
+/// `itertools` object, or a `map`, `filter` or `zip`.
+pub(crate) fn lazy_methods_from_type(l: &PyLazyIter) -> bool {
+    l.cls.is_some()
+        || (l.is_builtin_kind()
+            && !matches!(
+                l.state.try_borrow().as_deref(),
+                Ok(LazyIterKind::Enumerate { .. })
+            ))
+}
+
 pub(crate) fn lazy_special_method(l: &PyLazyIter, name: &str) -> Option<Object> {
     if l.cls.is_some() {
         return None;

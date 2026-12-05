@@ -2547,8 +2547,24 @@ pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {
             k if k == BinOpKind::LShift as u8 && (0..63).contains(&b) && ((a << b) >> b) == a => {
                 a << b
             }
-            k if k == BinOpKind::FloorDiv as u8 && b > 0 && a >= 0 => a / b,
-            k if k == BinOpKind::Mod as u8 && b > 0 && a >= 0 => a % b,
+            // Floored, as Python's are, for any signs (`-x % 3`); a zero
+            // divisor (the raise) and `MIN // -1` decline.
+            k if k == BinOpKind::FloorDiv as u8 => {
+                let q = a.checked_div(b)?;
+                if (a % b != 0) && ((a < 0) != (b < 0)) {
+                    q - 1
+                } else {
+                    q
+                }
+            }
+            k if k == BinOpKind::Mod as u8 => {
+                let r = a.checked_rem(b)?;
+                if r != 0 && ((r < 0) != (b < 0)) {
+                    r + b
+                } else {
+                    r
+                }
+            }
             // (A negative exponent gives a float: the full arm's.)
             k if k == BinOpKind::Pow as u8 && (0..64).contains(&b) => a.checked_pow(b as u32)?,
             _ => return None,

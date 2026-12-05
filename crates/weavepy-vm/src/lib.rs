@@ -14751,11 +14751,18 @@ impl Interpreter {
                                     {
                                         int_hot(a << b)
                                     }
-                                    BinOpKind::FloorDiv | BinOpKind::Mod if b > 0 && a >= 0 => {
-                                        Object::Int(if kind == BinOpKind::FloorDiv {
-                                            a / b
-                                        } else {
-                                            a % b
+                                    // Floored for any signs (`-x % 3`); a zero
+                                    // divisor and `MIN // -1` decline.
+                                    BinOpKind::FloorDiv | BinOpKind::Mod
+                                        if b != 0 && !(a == i64::MIN && b == -1) =>
+                                    {
+                                        let (q, r) = (a / b, a % b);
+                                        let adjust = r != 0 && ((r < 0) != (b < 0));
+                                        Object::Int(match (kind == BinOpKind::FloorDiv, adjust) {
+                                            (true, true) => q - 1,
+                                            (true, false) => q,
+                                            (false, true) => r + b,
+                                            (false, false) => r,
                                         })
                                     }
                                     BinOpKind::Pow if (0..=i64::from(u32::MAX)).contains(&b) => {
@@ -48454,39 +48461,17 @@ impl Interpreter {
                 // iterator (CPython method-wrapper semantics; `heapq.merge`
                 // does `yield from next.__self__`). The closures ignore the
                 // prepended receiver argument.
-                if let Object::Iter(it) = obj {
-                    match name {
-                        "__next__" => {
-                            let it = it.clone();
+                // (The kind's memoized methods, which take the iterator as
+                // their first argument: the site's method slot keeps one,
+                // so `it.__next__()` stays in compiled code.)
+                if let Object::Iter(_) = obj {
+                    if matches!(name, "__next__" | "__iter__") {
+                        if let Some(f @ Object::Builtin(_)) = builtins::lookup_method(obj, name) {
                             return Ok(Object::BoundMethod(Rc::new(BoundMethod::new(
                                 obj.clone(),
-                                Object::Builtin(Rc::new(BuiltinFn {
-                                    name: "__next__",
-                                    binds_instance: true,
-                                    call: Box::new(move |_args| {
-                                        match it.borrow_mut().next_value_checked() {
-                                            Ok(Some(v)) => Ok(v),
-                                            Ok(None) => Err(crate::error::stop_iteration()),
-                                            Err(e) => Err(e),
-                                        }
-                                    }),
-                                    call_kw: None,
-                                })),
+                                f,
                             ))));
                         }
-                        "__iter__" => {
-                            let me = obj.clone();
-                            return Ok(Object::BoundMethod(Rc::new(BoundMethod::new(
-                                obj.clone(),
-                                Object::Builtin(Rc::new(BuiltinFn {
-                                    name: "__iter__",
-                                    binds_instance: true,
-                                    call: Box::new(move |_args| Ok(me.clone())),
-                                    call_kw: None,
-                                })),
-                            ))));
-                        }
-                        _ => {}
                     }
                 }
                 // A monkeypatched per-instance attribute on a file shadows the
@@ -92952,8 +92937,7 @@ fn apply_format_spec_inner(
         Some('%') => {
             let f = obj_as_float(value, parsed.type_char.unwrap_or('f'))?;
             let prec = parsed.precision.unwrap_or(6);
-            let body = format_float_fixed(f * 100.0, prec, false, &parsed);
-            format!("{body}%")
+            format_float_percent(f * 100.0, prec, &parsed)
         }
         None if matches!(value, Object::Float(_)) => {
             let Object::Float(f) = value else {
@@ -93150,7 +93134,20 @@ fn accumulate_spec_digit(acc: usize, c: char) -> Result<usize, RuntimeError> {
 
 fn parse_format_spec(spec: &str, type_name: &str) -> Result<ParsedSpec, RuntimeError> {
     let mut p = ParsedSpec::default();
-    let chars: Vec<char> = spec.chars().collect();
+    // (A short spec's characters on the stack: most are a few long.)
+    let mut small = ['\0'; 24];
+    let heap: Vec<char>;
+    let chars: &[char] = if spec.len() <= small.len() {
+        let mut n = 0;
+        for c in spec.chars() {
+            small[n] = c;
+            n += 1;
+        }
+        &small[..n]
+    } else {
+        heap = spec.chars().collect();
+        &heap
+    };
     let mut i = 0;
     // [[fill]align]
     if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^' | '=') {
@@ -93703,6 +93700,24 @@ fn format_float_fixed(f: f64, prec: usize, upper: bool, p: &ParsedSpec) -> Strin
     } else {
         core
     };
+    finish_float(f.is_sign_negative(), core, p)
+}
+
+/// The `%` type of `f` (already scaled by 100): [`format_float_fixed`]
+/// with the sign inside the padding's width, as CPython counts it
+/// (`format(0.1, "010.3%")` is `"00010.000%"`).
+fn format_float_percent(f: f64, prec: usize, p: &ParsedSpec) -> String {
+    if f.is_nan() {
+        return finish_special(false, "nan%", p);
+    }
+    if f.is_infinite() {
+        return finish_special(f < 0.0, "inf%", p);
+    }
+    let mut core = fixed_core(f.abs(), prec);
+    if p.alt {
+        core = ensure_decimal_point(&core);
+    }
+    core.push('%');
     finish_float(f.is_sign_negative(), core, p)
 }
 
