@@ -5521,6 +5521,19 @@ branch and pull request.
     a constructor that builds and appends to a list 2,724 to 2,418 (1,832);
     `with cm:` on a Python context manager in a loop 2,929 to 1,023 (1,207),
     and after a numeric loop tier 2 compiled 3,191 to 1,022 (1,531).
+  - A store into an instance's field skips the write barrier's tracking
+    check for any value of the nine atomic tags (`None` through `str`), not
+    only numbers; a loop whose function is large enough that tier 2 waits
+    for its whole body's budget goes to the frame JIT at the first trigger
+    instead of counting sixteen; a generator resting in a `yield from`
+    whose delegate is itself in one collapses the chain instead of resuming
+    lazily level by level (an `await` chain keeps the three-deep lazy
+    resume). On macOS, in instructions per iteration, the previous build to
+    this one with CPython's figure in parentheses: a tree walk of
+    `yield from child.walk()` 6,005 to 5,103 per value (1,987), two levels
+    of delegation 1,383 to 1,318 (847), a `__slots__` constructor storing a
+    `str` 1,842 to 1,603 (1,324) and one calling a function for its second
+    field 1,853 to 1,637 (1,451).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

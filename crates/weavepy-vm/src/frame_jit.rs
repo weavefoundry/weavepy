@@ -850,15 +850,18 @@ impl Slot {
             // interpreter's): with none of its loops run (a coroutine
             // whose only loop handles a rare case), nothing else will
             // ever compile it.
+            // (Nor does a large body wait for tier 2 to analyze it, which
+            // it does only after work in proportion to its length.)
             let looped = code.jit_hint.backedges_seen();
             let no_call_entry = code.is_generator || code.is_coroutine || code.is_async_generator;
-            let waits = if looped || no_call_entry {
+            let large = left == 0 && crate::tier2::waits_for_size(code);
+            let waits = if looped || no_call_entry || large {
                 LEFT_TO_TIER2
             } else {
                 CALL_WAITS
             };
             let taken_for_calls = left == 0
-                && (looped || no_call_entry || crate::tier2::missed_call_entry(code))
+                && (looped || no_call_entry || large || crate::tier2::missed_call_entry(code))
                 && self.call_waits.fetch_add(1, Ordering::Relaxed) + 1 >= waits;
             // (Nor is code tier 2 keeps failing to compile its to keep, nor
             // a loop it carved out of its plan for the loop's own code, a
@@ -3987,9 +3990,14 @@ fn simple_delegate(gf: &crate::Frame, depth: u32) -> bool {
     }
 }
 
-/// How deep a `yield from` chain that isn't collapsed resumes lazily
-/// level by level (see [`simple_delegate`]); a deeper one collapses.
+/// How deep an `await` chain that isn't collapsed resumes lazily level
+/// by level (see [`simple_delegate`]); a deeper one collapses.
 const LAZY_CHAIN_DEPTH: u32 = 3;
+
+/// [`LAZY_CHAIN_DEPTH`] for a generator's `yield from`: a delegate in a
+/// `yield from` of its own collapses (a tree walk's short-lived levels run
+/// cheaper collapsed).
+const LAZY_GEN_CHAIN_DEPTH: u32 = 1;
 
 /// How a lazy generator resume ([`lazy_gen_resume`]) went.
 pub(crate) enum LazyGen {
@@ -4088,7 +4096,14 @@ pub(crate) unsafe fn lazy_gen_resume(
         // one that is itself in a `yield from` makes a chain, which the
         // switch's chain collapse takes.)
         if crate::yield_from_resend(&gf.code.instructions, gf.pc as usize).is_some()
-            && !simple_delegate(gf, LAZY_CHAIN_DEPTH)
+            && !simple_delegate(
+                gf,
+                if gf.code.is_generator {
+                    LAZY_GEN_CHAIN_DEPTH
+                } else {
+                    LAZY_CHAIN_DEPTH
+                },
+            )
         {
             crate::burst_stats::note_decline("lazy gen: chain", &gf.code.qualname);
             return LazyGen::No;
@@ -24378,6 +24393,16 @@ impl<'a> Lower<'a> {
 
     /// Whether `tag` is `None`'s, `bool`'s, `int`'s, `float`'s or
     /// `Unbound`'s: copied by value, dropped by forgetting.
+    /// Whether the value tagged `tag` is one a fresh instance can hold
+    /// untracked (see [`crate::object::ATOMIC_TAGS`]).
+    fn is_atomic(&mut self, tag: Value) -> Value {
+        self.b.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            tag,
+            i64::from(crate::object::ATOMIC_TAGS),
+        )
+    }
+
     fn is_scalar(&mut self, tag: Value) -> Value {
         self.b.ins().icmp_imm(
             IntCC::UnsignedLessThan,
@@ -30181,10 +30206,10 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(checked, &[]);
         self.b.switch_to_block(checked);
         let new = self.tag_at(value);
-        let plain_new = self.is_scalar(new);
+        let atomic_new = self.is_atomic(new);
         let deferred = self.b.ins().uload8(types::I32, FLAGS, inst, deferred_at);
         let tracked = self.b.ins().icmp_imm(IntCC::Equal, deferred, 0);
-        let ok = self.b.ins().bor(plain_new, tracked);
+        let ok = self.b.ins().bor(atomic_new, tracked);
         let barrier = self.b.ins().icmp_imm(IntCC::Equal, ok, 0);
         self.branch_out(barrier, helper);
         self.release_checked_old(Some(plain_old), place);
@@ -30334,10 +30359,10 @@ impl<'a> Lower<'a> {
             None
         };
         let new = self.tag_at(value);
-        let plain_new = self.is_scalar(new);
+        let atomic_new = self.is_atomic(new);
         let deferred = self.b.ins().uload8(types::I32, FLAGS, inst, deferred_at);
         let tracked = self.b.ins().icmp_imm(IntCC::Equal, deferred, 0);
-        let ok = self.b.ins().bor(plain_new, tracked);
+        let ok = self.b.ins().bor(atomic_new, tracked);
         // The write barrier: a container stored into an instance the
         // collector doesn't track yet tracks it first (`h_track_instance`).
         let barrier = self.b.create_block();

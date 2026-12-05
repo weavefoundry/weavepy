@@ -13186,6 +13186,11 @@ impl PyIterator {
 /// tells them apart from the rest, here and in compiled code.
 pub(crate) const PLAIN_TAGS: u8 = 5;
 
+/// The variants below this tag (the plain ones, `Long`, `Complex`, `Str`
+/// and `WStr`) are all [`Object::is_gc_atomic`]: one compare in compiled
+/// code's write barrier.
+pub(crate) const ATOMIC_TAGS: u8 = 9;
+
 /// The bytes from a counted variant's pointer to its payload: an `Rc`'s
 /// `Arc` and a [`ThinArc`] both address the allocation's start, strong
 /// count first, then the weak count, then the payload (aligned to at most
@@ -17712,6 +17717,24 @@ fn push_item_repr(out: &mut String, x: &Object) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn atomic_tags_are_gc_atomic() {
+        use super::{Object, ATOMIC_TAGS};
+        let below = [
+            Object::None,
+            Object::Bool(true),
+            Object::Int(1),
+            Object::Float(1.0),
+            Object::Long(crate::Rc::new(num_bigint::BigInt::from(1) << 80)),
+            Object::from_str("s"),
+        ];
+        for o in &below {
+            assert!(o.tag() < ATOMIC_TAGS && o.is_gc_atomic());
+        }
+        assert_eq!(Object::from_str("s").tag(), ATOMIC_TAGS - 2);
+        assert_eq!(Object::new_tuple(vec![Object::Int(1)]).tag(), ATOMIC_TAGS);
+    }
+
     #[test]
     fn int_hash_folds_like_the_modulus() {
         let reference = |n: i64| -> i64 {

@@ -17851,6 +17851,23 @@ pub(crate) fn carved_loop_for_code(code: &CodeObject, head: usize) -> bool {
     })
 }
 
+/// Whether `code` is a large body tier 2 hasn't analyzed and won't until
+/// its work reaches [`size_budget`].
+pub(crate) fn waits_for_size(code: &CodeObject) -> bool {
+    if code.instructions.len() <= LARGE_BODY {
+        return false;
+    }
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache.get(&std::ptr::from_ref(code)).is_none_or(|entry| {
+                matches!(entry.tier, Tier::Cold)
+                    && entry.analysis_spent == 0
+                    && entry.counter < size_budget(code)
+            })
+        })
+    })
+}
+
 pub(crate) fn holds_compiled(code: &CodeObject) -> bool {
     JIT.with(|cell| {
         cell.try_borrow().map_or(true, |st| {
