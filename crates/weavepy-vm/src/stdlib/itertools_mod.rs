@@ -1571,7 +1571,8 @@ fn lazy_state(args: &[Object]) -> Result<Object, RuntimeError> {
         LazyIterKind::Map { .. }
         | LazyIterKind::Filter { .. }
         | LazyIterKind::Zip { .. }
-        | LazyIterKind::Enumerate { .. } => {
+        | LazyIterKind::Enumerate { .. }
+        | LazyIterKind::CallIter { .. } => {
             return Err(type_error("lazy_state: not a native itertools core"))
         }
     };

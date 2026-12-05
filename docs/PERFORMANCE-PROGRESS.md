@@ -5652,6 +5652,18 @@ branch and pull request.
     from 2,035 to 1,742, and `iter()` of a class with a Python `__iter__`
     from 1,980 to 1,663; on macOS `pathlib_ops` reads 0.95 and
     `datetime_time_ops` 0.94 of the previous build's instructions.
+  - `iter(callable, sentinel)` returns a native `callable_iterator`
+    rather than an instance of a frozen Python class. It keeps CPython's
+    semantics: the type's name, no constructor, the sentinel on the left
+    of the comparison, a `StopIteration` from the callable ending the
+    iteration, re-entrant exhaustion, and `__reduce__` through the
+    current builtins' `iter`. Its steps call a Python callable through
+    the pure-callback lane when they can. A dotted `attrgetter("a.b")`
+    walks its parts in place instead of declining to the full call.
+    Under callgrind building `iter(f, 0)` went from 2,054 instructions to
+    597 (CPython's is 623), a step over a Python callable runs about
+    twice as fast, and a dotted `attrgetter` call went from 3,012 to
+    1,301.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

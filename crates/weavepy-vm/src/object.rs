@@ -11560,6 +11560,12 @@ impl PyLazyIter {
                 visit(&Object::LazyIter(parent.clone()));
                 visit(tgtkey);
             }
+            LazyIterKind::CallIter { pair } => {
+                if let Some((callable, sentinel)) = pair {
+                    visit(callable);
+                    visit(sentinel);
+                }
+            }
         }
     }
 
@@ -11596,6 +11602,7 @@ impl PyLazyIter {
             LazyIterKind::Batched { .. } => "batched",
             LazyIterKind::GroupBy { .. } => "groupby",
             LazyIterKind::Grouper { .. } => "_grouper",
+            LazyIterKind::CallIter { .. } => "callable_iterator",
         }
     }
 }
@@ -11797,6 +11804,11 @@ pub enum LazyIterKind {
         parent: Rc<PyLazyIter>,
         tgtkey: Object,
     },
+    /// `iter(callable, sentinel)` (CPython's `callable_iterator`): the
+    /// callable and the sentinel, both let go once a result equals the
+    /// sentinel or the callable raises `StopIteration` (CPython's
+    /// `calliter_iternext` clears them).
+    CallIter { pair: Option<(Object, Object)> },
 }
 
 /// State of an active iterator. Slim by design — every iterable

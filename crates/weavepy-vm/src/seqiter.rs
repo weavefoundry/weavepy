@@ -1844,6 +1844,54 @@ pub(crate) fn install(bt: &BuiltinTypes) {
             );
         }
     }
+    // `callable_iterator`: no constructor (CPython's has no `tp_new`).
+    let ci = &bt.callable_iterator_;
+    put(
+        ci,
+        "__new__",
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: "__new__",
+            binds_instance: false,
+            call: Box::new(|_| Err(type_error("cannot create 'callable_iterator' instances"))),
+            call_kw: None,
+        })),
+    );
+    put(ci, "__iter__", method("__iter__", seq_iter));
+    put(ci, "__next__", method("__next__", seq_next));
+    put(ci, "__reduce__", method("__reduce__", calliter_reduce));
+}
+
+/// `iter(callable, sentinel)`: a `callable_iterator` (the caller checked
+/// that `callable` is one).
+pub(crate) fn callable_iter(callable: Object, sentinel: Object) -> Object {
+    lazy(LazyIterKind::CallIter {
+        pair: Some((callable, sentinel)),
+    })
+}
+
+/// `callable_iterator.__reduce__`: `(iter, (callable, sentinel))`, or
+/// `(iter, ((),))` once exhausted (CPython's `calliter_reduce`, which
+/// looks `iter` up first: the lookup may run code that exhausts it).
+fn calliter_reduce(args: &[Object]) -> Result<Object, RuntimeError> {
+    let Some(Object::LazyIter(l)) = args.first() else {
+        return Err(type_error(
+            "descriptor '__reduce__' requires a 'callable_iterator'",
+        ));
+    };
+    let iter = interp()?.reduce_builtin("iter")?;
+    let pair = match &*l.state.borrow() {
+        LazyIterKind::CallIter { pair } => pair.clone(),
+        _ => {
+            return Err(type_error(
+                "descriptor '__reduce__' requires a 'callable_iterator'",
+            ))
+        }
+    };
+    let args = match pair {
+        Some((callable, sentinel)) => Object::new_tuple_array([callable, sentinel]),
+        None => Object::new_tuple_array([Object::new_tuple_array([])]),
+    };
+    Ok(Object::new_tuple_array([iter, args]))
 }
 
 /// `enumerate`'s `(iterable, start=0)` from a call's arguments, with
@@ -1905,6 +1953,10 @@ fn lazy_enumerate_reduce(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `itertools` object, or a `map`, `filter` or `zip`.
 pub(crate) fn lazy_methods_from_type(l: &PyLazyIter) -> bool {
     l.cls.is_some()
+        || matches!(
+            l.state.try_borrow().as_deref(),
+            Ok(LazyIterKind::CallIter { .. })
+        )
         || (l.is_builtin_kind()
             && !matches!(
                 l.state.try_borrow().as_deref(),
@@ -1920,7 +1972,9 @@ pub(crate) fn lazy_special_method(l: &PyLazyIter, name: &str) -> Option<Object> 
         l.state.try_borrow().as_deref(),
         Ok(LazyIterKind::Enumerate { .. })
     );
-    if !is_enumerate && l.is_builtin_kind() {
+    // (An exact `map`, `filter` or `zip`, and a `callable_iterator`,
+    // answer through their types.)
+    if lazy_methods_from_type(l) {
         return None;
     }
     match name {
@@ -4530,8 +4584,13 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
 // takes the builtin's full path untouched.
 // ---------------------------------------------------------------------------
 
-/// `iter(x)` of a native container or an iterator.
+/// `iter(x)` of a native container or an iterator, and `iter(f, sentinel)`
+/// of a callable (a `callable_iterator`; testing `f` runs no code).
 pub(crate) fn iter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    if let [f, sentinel] = args {
+        return crate::builtins::object_is_callable(f)
+            .then(|| Ok(callable_iter(f.clone(), sentinel.clone())));
+    }
     let [x] = args else {
         return None;
     };
@@ -6656,6 +6715,8 @@ impl Interpreter {
             | LazyIterKind::GroupBy { .. }
             | LazyIterKind::Grouper { .. }
             | LazyIterKind::Accumulate { func: Some(_), .. } => self.lazy_core_next_rest(l),
+            // (Every step calls the callable: see `calliter_step`.)
+            LazyIterKind::CallIter { .. } => None,
             _ => itertools_pure_next(l),
         }
     }
@@ -7088,5 +7149,72 @@ impl Interpreter {
         drop(st);
         drop(old);
         Ok(Some(value))
+    }
+}
+
+impl Interpreter {
+    /// One step of a `callable_iterator` (CPython's `calliter_iternext`),
+    /// `None` for any other adapter: the callable called (a pure leaf in
+    /// place, else in full), its result compared with the sentinel
+    /// (`sentinel == result`, identity first). A result equal to the
+    /// sentinel, or a `StopIteration` the callable raises, ends the
+    /// iteration and lets both go; a step re-entered while the call ran
+    /// that ended it makes this result end it too (gh-101892).
+    pub(crate) fn calliter_step(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Option<Object>, RuntimeError>> {
+        let callable = match &*l.state.borrow() {
+            LazyIterKind::CallIter { pair } => pair.as_ref().map(|(c, _)| c.clone()),
+            _ => return None,
+        };
+        let Some(callable) = callable else {
+            return Some(Ok(None));
+        };
+        let end = |l: &PyLazyIter| {
+            let old = match &mut *l.state.borrow_mut() {
+                LazyIterKind::CallIter { pair } => pair.take(),
+                _ => None,
+            };
+            drop(old);
+        };
+        let v = match self.pure_callback_fn(&callable, &[], true) {
+            Some(v) => v,
+            None => match self.call(&callable, &[], &[], globals) {
+                Ok(v) => v,
+                Err(e) if is_stop_iteration(&e) => {
+                    end(l);
+                    return Some(Ok(None));
+                }
+                Err(e) => return Some(Err(e)),
+            },
+        };
+        drop(callable);
+        let sentinel = match &*l.state.borrow() {
+            LazyIterKind::CallIter { pair } => pair.as_ref().map(|(_, s)| s.clone()),
+            _ => None,
+        };
+        let Some(sentinel) = sentinel else {
+            return Some(Ok(None));
+        };
+        let equal = if v.is_same(&sentinel) {
+            true
+        } else {
+            match self.dispatch_compare_op(
+                &sentinel,
+                &v,
+                weavepy_compiler::CompareKind::Eq,
+                globals,
+            ) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        if equal {
+            end(l);
+            return Some(Ok(None));
+        }
+        Some(Ok(Some(v)))
     }
 }

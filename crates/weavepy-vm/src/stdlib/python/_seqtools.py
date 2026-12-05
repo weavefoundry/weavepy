@@ -97,60 +97,6 @@ class _SeqIter:
         self._index = state
 
 
-class _CallableIter:
-    """WeavePy's equivalent of CPython's ``callable_iterator``
-    (``calliterobject``): the object ``iter(callable, sentinel)`` returns.
-
-    Each ``__next__`` calls *callable* with no arguments and yields the
-    result, stopping (``StopIteration``) once a result compares equal to
-    *sentinel*. Driving it **lazily** — one call per ``next()`` — means an
-    exception raised inside *callable* propagates at the right moment (so
-    ``for x in iter(spam, s)`` sees it mid-stream) and an unbounded source
-    never hangs at construction, matching CPython exactly.
-    """
-
-    __slots__ = ("_callable", "_sentinel")
-
-    def __init__(self, callable, sentinel):
-        self._callable = callable
-        self._sentinel = sentinel
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        if self._callable is None:
-            raise StopIteration
-        # A ``StopIteration`` from the callable ends the iteration, and its
-        # value goes with it (CPython's ``calliter_iternext`` clears it).
-        stopped = False
-        try:
-            result = self._callable()
-        except StopIteration:
-            stopped = True
-        if stopped:
-            self._callable = None
-            raise StopIteration
-        # gh-101892: the call may have re-entered and exhausted us; if so,
-        # report exhaustion rather than yielding a post-sentinel value.
-        if self._callable is None:
-            raise StopIteration
-        # CPython compares ``result == sentinel`` (result's __eq__ first).
-        if result == self._sentinel:
-            self._callable = None
-            raise StopIteration
-        return result
-
-    def __reduce__(self):
-        # Resolve `iter` first (it can run user code that exhausts us,
-        # gh-101765); an exhausted callable-iterator has dropped its
-        # callable and reduces to an empty `iter(())`.
-        _iter = _builtin_iter()
-        if self._callable is None:
-            return (_iter, ((),))
-        return (_iter, (self._callable, self._sentinel))
-
-
 class _ReversedIter:
     """Lazy ``reversed(seq)`` over a user sequence — CPython's
     ``reversedobject``.

@@ -530,10 +530,10 @@ fn itemgetter_call(args: &[Object]) -> Result<Object, RuntimeError> {
     })
 }
 
-/// `attrgetter.__call__`'s leaf half: attribute names without dots, each
-/// read off the operand as `getattr(obj, name)`'s leaf reads it (an
-/// instance's own value, a class function bound, a plain class value, a
-/// named tuple's field) when that runs no code: the one value, or the
+/// `attrgetter.__call__`'s leaf half: each attribute name (a dotted one step
+/// by step) read off the operand as `getattr(obj, name)`'s leaf reads it
+/// (an instance's own value, a class function bound, a plain class value,
+/// a named tuple's field) when that runs no code: the one value, or the
 /// tuple of several. Anything else declines to the full body, nothing
 /// having run.
 fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -559,8 +559,33 @@ fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             .map(|name| crate::Interpreter::leaf_getattr_value(obj, name))
             .collect::<Option<Vec<Object>>>()
             .map(|values| Ok(Object::new_tuple(values))),
-        _ => None,
+        // A dotted name (`attrgetter("a.b")`): each step read in turn, its
+        // name interned as the full call's `getattr` would see it.
+        [name] => dotted_value(obj, name).map(Ok),
+        names => names
+            .iter()
+            .map(|name| dotted_value(obj, name))
+            .collect::<Option<Vec<Object>>>()
+            .map(|values| Ok(Object::new_tuple(values))),
     }
+}
+
+/// `obj.a.b...` of the dotted `name` as [`attrgetter_fast`] reads it, or
+/// `None` where a step needs the full path (nothing has run by then: the
+/// steps read without running code).
+fn dotted_value(obj: &Object, name: &Object) -> Option<Object> {
+    let Object::Str(path) = name else {
+        return None;
+    };
+    if !path.as_bytes().contains(&b'.') {
+        return crate::Interpreter::leaf_getattr_value(obj, name);
+    }
+    let mut cur = obj.clone();
+    for part in path.as_str().split('.') {
+        let part = crate::stdlib::sys::intern_name(part);
+        cur = crate::Interpreter::leaf_getattr_value(&cur, &part)?;
+    }
+    Some(cur)
 }
 
 /// The one dotless name an `attrgetter(name)` holds, when `f` is an

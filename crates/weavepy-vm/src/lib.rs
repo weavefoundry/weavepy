@@ -53074,75 +53074,24 @@ impl Interpreter {
         self.make_iter(v, globals)
     }
 
-    /// `iter(callable, sentinel)` — returns a *lazy* callable-iterator
-    /// (CPython's `calliterobject`). Each `next()` invokes the callable
-    /// once and stops when a result equals the sentinel. Driving it
-    /// lazily (rather than eagerly draining into a list) is required for
-    /// correctness, not just performance: an exception raised by the
-    /// callable must surface mid-stream, a `StopIteration` it raises must
-    /// end iteration, and an unbounded source must not hang at
-    /// construction. The behaviour lives in the frozen `_CallableIter`
-    /// helper, driven through the normal `__next__` dispatch.
-    fn do_iter_callable_sentinel(
-        &mut self,
-        args: &[Object],
-        globals: &Rc<RefCell<DictData>>,
-    ) -> Result<Object, RuntimeError> {
+    /// `iter(callable, sentinel)`: a lazy `callable_iterator` (CPython's
+    /// `calliterobject`), a native adapter that calls `callable` once a
+    /// step and stops at a result equal to the sentinel (see
+    /// `Interpreter::calliter_step`). Lazy matters for correctness: an
+    /// exception the callable raises surfaces mid-stream, a
+    /// `StopIteration` it raises ends the iteration, and an unbounded
+    /// source never hangs at construction.
+    fn do_iter_callable_sentinel(&mut self, args: &[Object]) -> Result<Object, RuntimeError> {
         // CPython's `builtin_iter` validates up front: `iter(42, 42)` is a
         // TypeError at construction, not on first `next()` (test_builtin
         // test_iter).
         if !crate::builtins::object_is_callable(&args[0]) {
             return Err(type_error("iter(v, w): v must be callable"));
         }
-        if let Some(it) = self.make_callable_iterator(&args[0], &args[1], globals)? {
-            return Ok(it);
-        }
-        // Fallback (helper module unavailable): eagerly drain. Retains the
-        // historical behaviour for the common finite-sentinel case.
-        let callable = args[0].clone();
-        let sentinel = args[1].clone();
-        let mut out: Vec<Object> = Vec::new();
-        for _ in 0_i64..i64::MAX {
-            let v = self.call(&callable, &[], &[], globals)?;
-            if self.dispatch_compare_op(&v, &sentinel, CompareKind::Eq, globals)? {
-                break;
-            }
-            out.push(v);
-        }
-        let list = Object::new_list(out);
-        self.make_iter(&list, globals)
-    }
-
-    /// Instantiate the frozen `_CallableIter` for `iter(callable, sentinel)`.
-    /// Returns `None` if the helper module can't be imported, letting the
-    /// caller fall back to eager draining.
-    fn make_callable_iterator(
-        &mut self,
-        callable: &Object,
-        sentinel: &Object,
-        globals: &Rc<RefCell<DictData>>,
-    ) -> Result<Option<Object>, RuntimeError> {
-        let module = match self.do_import("_seqtools", &Object::None, 0, globals) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
-        };
-        let cls = match &module {
-            Object::Module(m) => m
-                .dict
-                .borrow()
-                .get(&DictKey(Object::from_static("_CallableIter")))
-                .cloned(),
-            _ => None,
-        };
-        match cls {
-            Some(cls) => Ok(Some(self.call(
-                &cls,
-                &[callable.clone(), sentinel.clone()],
-                &[],
-                globals,
-            )?)),
-            None => Ok(None),
-        }
+        Ok(crate::seqiter::callable_iter(
+            args[0].clone(),
+            args[1].clone(),
+        ))
     }
 
     /// Resolve `string.templatelib.<attr>` for the PEP 750 t-string
@@ -58495,6 +58444,9 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
         use crate::object::LazyIterKind;
+        if let Some(r) = self.calliter_step(l, globals) {
+            return r;
+        }
         // The builtin `map`/`filter`/`zip`/`enumerate` adapters.
         if l.is_builtin_kind() {
             if let Some(r) = self.seq_lazy_next(l, globals) {
@@ -58696,7 +58648,8 @@ impl Interpreter {
             | LazyIterKind::Zip { .. }
             | LazyIterKind::Enumerate { .. }
             | LazyIterKind::GroupBy { .. }
-            | LazyIterKind::Grouper { .. } => unreachable!("handled above"),
+            | LazyIterKind::Grouper { .. }
+            | LazyIterKind::CallIter { .. } => unreachable!("handled above"),
         };
         match snap {
             Snap::Count { current, step } => {
@@ -69051,12 +69004,9 @@ impl Interpreter {
                         return self.do_iter_call(&args[0], outer_globals);
                     }
                     if b.name == "iter" && !b.binds_instance && args.len() == 2 {
-                        // ``iter(callable, sentinel)`` — return a small
-                        // VM-aware iterator that re-invokes ``callable``
-                        // each step. Modelled as a Python-side
-                        // generator so the existing FOR_ITER /
-                        // for-loop machinery just works.
-                        return self.do_iter_callable_sentinel(args, outer_globals);
+                        // `iter(callable, sentinel)`: a native
+                        // `callable_iterator`.
+                        return self.do_iter_callable_sentinel(args);
                     }
                     // ``aiter(async_iterable)`` / ``anext(async_iterator[, default])``
                     // — the PEP 525 async builtins (3.10+). Routed through the
@@ -79247,6 +79197,50 @@ impl Interpreter {
         ]))
     }
 
+    /// The builtin `name` an iterator's `__reduce__` names (`iter`,
+    /// `reversed`, `enumerate`), looked up as CPython's
+    /// `_PyEval_GetBuiltin` does.
+    pub(crate) fn reduce_builtin(
+        &mut self,
+        builtin_name: &'static str,
+    ) -> Result<Object, RuntimeError> {
+        // CPython fetches the builtin via `_PyEval_GetBuiltin`, which reads the
+        // live `builtins` *module* dict — a namespace user code can mutate.
+        // Resolve there first (not the VM's private fast-path map) so a
+        // hash-colliding custom key runs its Python `__eq__`, both returning
+        // the current binding and letting side effects fire before we read the
+        // iterator's remaining state (issue gh-101765). No iterator borrow is
+        // held across this lookup.
+        let key = DictKey(Object::from_static(builtin_name));
+        // A sandboxed eval/exec frame with a mapping `__builtins__`
+        // replaces the builtins namespace for `_PyEval_GetBuiltin` too:
+        // resolve against the *calling frame's* mapping, a miss raising
+        // AttributeError with the bare name (test_builtin
+        // test_eval_builtins_mapping_reduce).
+        let top_builtins_obj = self
+            .frame_stack
+            .borrow()
+            .last()
+            .and_then(|s| s.builtins_obj.clone());
+        if let Some(bobj) = top_builtins_obj {
+            let g = self.builtins.clone();
+            match self.class_ns_load(&bobj, builtin_name, &g)? {
+                Some(v) => Ok(v),
+                None => Err(attribute_error(builtin_name)),
+            }
+        } else {
+            let module_dict = match self.cache.get("builtins") {
+                Some(Object::Module(m)) => Some(m.dict.clone()),
+                _ => None,
+            };
+            module_dict
+                .as_ref()
+                .and_then(|d| d.borrow().get(&key).cloned())
+                .or_else(|| self.builtins.borrow().get(&key).cloned())
+                .ok_or_else(|| runtime_error(format!("builtin '{builtin_name}' unavailable")))
+        }
+    }
+
     /// `<builtin-iterator>.__reduce__()` → `(iter, (remaining_items,))`.
     /// Mirrors CPython's reduction of built-in iterators: the
     /// not-yet-yielded items are snapshotted into a list, and re-applying
@@ -79320,41 +79314,7 @@ impl Interpreter {
         } else {
             "iter"
         };
-        // CPython fetches the builtin via `_PyEval_GetBuiltin`, which reads the
-        // live `builtins` *module* dict — a namespace user code can mutate.
-        // Resolve there first (not the VM's private fast-path map) so a
-        // hash-colliding custom key runs its Python `__eq__`, both returning
-        // the current binding and letting side effects fire before we read the
-        // iterator's remaining state (issue gh-101765). No iterator borrow is
-        // held across this lookup.
-        let key = DictKey(Object::from_static(builtin_name));
-        // A sandboxed eval/exec frame with a mapping `__builtins__`
-        // replaces the builtins namespace for `_PyEval_GetBuiltin` too:
-        // resolve against the *calling frame's* mapping, a miss raising
-        // AttributeError with the bare name (test_builtin
-        // test_eval_builtins_mapping_reduce).
-        let top_builtins_obj = self
-            .frame_stack
-            .borrow()
-            .last()
-            .and_then(|s| s.builtins_obj.clone());
-        let builtin = if let Some(bobj) = top_builtins_obj {
-            let g = self.builtins.clone();
-            match self.class_ns_load(&bobj, builtin_name, &g)? {
-                Some(v) => v,
-                None => return Err(attribute_error(builtin_name)),
-            }
-        } else {
-            let module_dict = match self.cache.get("builtins") {
-                Some(Object::Module(m)) => Some(m.dict.clone()),
-                _ => None,
-            };
-            module_dict
-                .as_ref()
-                .and_then(|d| d.borrow().get(&key).cloned())
-                .or_else(|| self.builtins.borrow().get(&key).cloned())
-                .ok_or_else(|| runtime_error(format!("builtin '{builtin_name}' unavailable")))?
-        };
+        let builtin = self.reduce_builtin(builtin_name)?;
         // A bytearray iterator reduces to `(iter, (live_bytearray,), index)`
         // — the *same* object, so co-pickling `(iter(b), b)` memoizes to a
         // shared buffer and post-unpickle mutations are visible through

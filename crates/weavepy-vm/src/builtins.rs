@@ -10166,6 +10166,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
                 Ok(K::Filter { .. }) => bt.filter_.clone(),
                 Ok(K::Zip { .. }) => bt.zip_.clone(),
                 Ok(K::Enumerate { .. }) => bt.enumerate_.clone(),
+                Ok(K::CallIter { .. }) => bt.callable_iterator_.clone(),
                 _ => bt.iterator_.clone(),
             }
         }

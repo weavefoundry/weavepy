@@ -58,6 +58,10 @@ pub struct BuiltinTypes {
     pub map_: Rc<TypeObject>,
     pub filter_: Rc<TypeObject>,
     pub zip_: Rc<TypeObject>,
+    /// `callable_iterator`, the type of `iter(callable, sentinel)`: no
+    /// constructor of its own, its instances native adapters (see
+    /// `crate::seqiter`).
+    pub callable_iterator_: Rc<TypeObject>,
     pub none_type: Rc<TypeObject>,
     pub ellipsis_: Rc<TypeObject>,
     pub not_implemented_type_: Rc<TypeObject>,
@@ -406,6 +410,7 @@ impl BuiltinTypes {
         let map_ = mk("map", vec![object_.clone()]);
         let filter_ = mk("filter", vec![object_.clone()]);
         let zip_ = mk("zip", vec![object_.clone()]);
+        let callable_iterator_ = mk("callable_iterator", vec![object_.clone()]);
         let none_type = mk("NoneType", vec![object_.clone()]);
         let ellipsis_ = mk("ellipsis", vec![object_.clone()]);
         let not_implemented_type_ = mk("NotImplementedType", vec![object_.clone()]);
@@ -1045,6 +1050,7 @@ impl BuiltinTypes {
             map_,
             filter_,
             zip_,
+            callable_iterator_,
             none_type,
             ellipsis_,
             not_implemented_type_,
