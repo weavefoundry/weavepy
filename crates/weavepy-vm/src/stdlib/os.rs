@@ -3987,32 +3987,6 @@ impl EntryPlace {
         }
         Ok(Self::Path(fs.to_string()))
     }
-
-    /// The entry's kind by `stat` (`follow`) or `lstat`; `None` when that
-    /// fails (a dangling link, an entry removed since the read).
-    fn kind(&self, follow: bool) -> Option<i64> {
-        match self {
-            Self::Path(path) => {
-                let md = if follow {
-                    std::fs::metadata(path)
-                } else {
-                    std::fs::symlink_metadata(path)
-                };
-                md.ok().map(|m| entry_kind_of(m.file_type()))
-            }
-            #[cfg(unix)]
-            Self::Under(fd, name) => {
-                fstatat_mode(*fd, name, follow)
-                    .ok()
-                    .map(|m| match m & libc::S_IFMT {
-                        libc::S_IFDIR => ENTRY_DIR,
-                        libc::S_IFREG => ENTRY_FILE,
-                        libc::S_IFLNK => ENTRY_LINK,
-                        _ => ENTRY_OTHER,
-                    })
-            }
-        }
-    }
 }
 
 fn entry_kind_of(ft: std::fs::FileType) -> i64 {
@@ -4036,12 +4010,89 @@ fn entry_is(args: &[Object], follow: bool, want: i64) -> Result<Object, RuntimeE
         Some(Object::Int(kind)) => kind,
         _ => ENTRY_UNKNOWN,
     };
+    // (An entry with no path to look at raises, as before.)
     let kind = match read {
-        ENTRY_UNKNOWN => EntryPlace::of(inst)?.kind(follow),
-        ENTRY_LINK if follow => EntryPlace::of(inst)?.kind(true),
+        ENTRY_UNKNOWN => EntryPlace::of(inst).map(|_| entry_stat_kind(args, follow))?,
+        ENTRY_LINK if follow => EntryPlace::of(inst).map(|_| entry_stat_kind(args, true))?,
         known => Some(known),
     };
     Ok(Object::Bool(kind == Some(want)))
+}
+
+/// The kind of a `DirEntry` by its `stat()` (`follow`) or `lstat()`
+/// result, which the entry keeps once fetched (so a link's target answers
+/// from the first look, as CPython's entry does); `None` when the look
+/// fails (a dangling link, an entry removed since the read).
+fn entry_stat_kind(args: &[Object], follow: bool) -> Option<i64> {
+    let Ok(Object::Instance(st)) = entry_stat(args, follow) else {
+        return None;
+    };
+    let Some(Object::Int(mode)) = st.attr_get_str("st_mode") else {
+        return None;
+    };
+    // (The `S_IF*` file-type bits, the same on every platform `st_mode`
+    // is synthesized for.)
+    Some(match mode & 0o170_000 {
+        0o040_000 => ENTRY_DIR,
+        0o100_000 => ENTRY_FILE,
+        0o120_000 => ENTRY_LINK,
+        _ => ENTRY_OTHER,
+    })
+}
+
+/// The value of a `DirEntry`'s attribute `key` in its split values,
+/// `None` while its dictionary is published (whose lookup could reach a
+/// key's `__eq__`): what the fast halves below read.
+fn entry_split_get(inst: &crate::types::PyInstance, key: &DictKey) -> Option<Object> {
+    let Object::Str(name) = &key.0 else {
+        return None;
+    };
+    if inst.dict.published().is_some() {
+        return None;
+    }
+    inst.dict
+        .split_cell()
+        .try_borrow()
+        .ok()?
+        .get_str(name)
+        .cloned()
+}
+
+/// [`entry_is`]'s pure fast half (no keywords): the kind the directory
+/// read stored, unless it's unknown or a link to follow.
+fn entry_is_fast(args: &[Object], follow: bool, want: i64) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().kind)? {
+        Object::Int(ENTRY_UNKNOWN) => None,
+        Object::Int(ENTRY_LINK) if follow => None,
+        Object::Int(kind) => Some(Ok(Object::Bool(kind == want))),
+        _ => None,
+    }
+}
+
+/// [`entry_is_symlink`]'s pure fast half.
+fn entry_is_symlink_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().kind)? {
+        Object::Int(ENTRY_UNKNOWN) => None,
+        Object::Int(kind) => Some(Ok(Object::Bool(kind == ENTRY_LINK))),
+        _ => None,
+    }
+}
+
+/// [`entry_inode`]'s pure fast half: the number the directory read stored.
+fn entry_inode_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().ino)? {
+        ino @ Object::Int(_) => Some(Ok(ino)),
+        _ => None,
+    }
 }
 
 /// `DirEntry.is_symlink()`: always the link itself, never its target.
@@ -4052,7 +4103,7 @@ fn entry_is_symlink(args: &[Object]) -> Result<Object, RuntimeError> {
         _ => ENTRY_UNKNOWN,
     };
     let kind = match read {
-        ENTRY_UNKNOWN => EntryPlace::of(inst)?.kind(false),
+        ENTRY_UNKNOWN => EntryPlace::of(inst).map(|_| entry_stat_kind(args, false))?,
         known => Some(known),
     };
     Ok(Object::Bool(kind == Some(ENTRY_LINK)))
@@ -4114,14 +4165,12 @@ fn entry_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
 /// The methods every `DirEntry` shares, for its type's dict.
 fn dir_entry_methods(dict: &mut DictData) {
     use crate::object::BuiltinFn;
-    let mut method = |name: &'static str,
-                      call: fn(&[Object]) -> Result<Object, RuntimeError>,
-                      call_kw: Option<
-        fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
-    >| {
-        dict.insert(
-            DictKey(Object::from_static(name)),
-            Object::Builtin(Rc::new(BuiltinFn {
+    let mut method =
+        |name: &'static str,
+         call: fn(&[Object]) -> Result<Object, RuntimeError>,
+         call_kw: Option<fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>>,
+         fast: Option<crate::leaf_builtins::Fast>| {
+            let b = Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
                 call: Box::new(call),
@@ -4133,30 +4182,41 @@ fn dir_entry_methods(dict: &mut DictData) {
                                 + Sync,
                         >
                 }),
-            })),
-        );
-    };
-    method("__fspath__", entry_fspath, None);
+            });
+            if let Some(fast) = fast {
+                crate::leaf_builtins::register_fast(&b, fast);
+            }
+            dict.insert(DictKey(Object::from_static(name)), Object::Builtin(b));
+        };
+    method("__fspath__", entry_fspath, None, None);
     method(
         "is_dir",
         |args| entry_is(args, true, ENTRY_DIR),
         Some(|args, kwargs| entry_is(args, dir_entry_follow(kwargs), ENTRY_DIR)),
+        Some(|args| entry_is_fast(args, true, ENTRY_DIR)),
     );
     method(
         "is_file",
         |args| entry_is(args, true, ENTRY_FILE),
         Some(|args, kwargs| entry_is(args, dir_entry_follow(kwargs), ENTRY_FILE)),
+        Some(|args| entry_is_fast(args, true, ENTRY_FILE)),
     );
-    method("is_symlink", entry_is_symlink, None);
+    method(
+        "is_symlink",
+        entry_is_symlink,
+        None,
+        Some(entry_is_symlink_fast),
+    );
     // Windows reparse-point junctions: always `False` on POSIX (matching
     // `os.path.isjunction`). `os.walk`'s `_walk_symlinks_as_files` mode
     // calls this.
-    method("is_junction", |_args| Ok(Object::Bool(false)), None);
-    method("inode", entry_inode, None);
+    method("is_junction", |_args| Ok(Object::Bool(false)), None, None);
+    method("inode", entry_inode, None, Some(entry_inode_fast));
     method(
         "stat",
         |args| entry_stat(args, true),
         Some(|args, kwargs| entry_stat(args, dir_entry_follow(kwargs))),
+        None,
     );
 }
 
@@ -4290,12 +4350,6 @@ fn fstatat_raw(dir_fd: libc::c_int, name: &str, follow: bool) -> std::io::Result
         return Err(std::io::Error::last_os_error());
     }
     Ok(st)
-}
-
-/// `st_mode` of an `fstatat`-relative entry (helper for the `is_*` predicates).
-#[cfg(unix)]
-fn fstatat_mode(dir_fd: libc::c_int, name: &str, follow: bool) -> std::io::Result<libc::mode_t> {
-    fstatat_raw(dir_fd, name, follow).map(|st| st.st_mode)
 }
 
 /// An `os.DirEntry` for an `os.scandir(fd)` listing: `name` and `path` are

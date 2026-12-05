@@ -5593,6 +5593,13 @@ branch and pull request.
     8,026 instructions a call (CPython 14,445), `o.total()` from 28,655 to
     8,130 (13,814), and deltablue's fixture from 419M to 411M instructions
     on macOS (-2%).
+  - `os.DirEntry`'s `is_dir()`, `is_file()`, `is_symlink()` and `inode()`
+    have fast halves that compiled code calls in place, reading the entry's
+    cached kind and inode off its split fields, and a followed link's kind
+    comes from the entry's cached `stat()` result, as CPython's does, where
+    each call ran `fstatat` again. A pass over 10 entries calling `is_dir()`
+    went from 7,846 to 4,752 instructions (CPython 3,951), `is_symlink()`
+    from 7,583 to 4,894 (3,485).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
