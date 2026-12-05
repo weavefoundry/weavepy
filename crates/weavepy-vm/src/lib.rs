@@ -45334,82 +45334,13 @@ impl Interpreter {
         }
         let body = &code.instructions[blind.body as usize..blind.end as usize];
         let consts: &[Object] = &ext.objects;
-        // The body's stack as numbers (for its arithmetic), over the
-        // previous exception's slot, and what it stores, which later loads
-        // in it read (the analysis bounds both by the body's length).
-        let mut vals = [BlindVal::Other; BLIND_BODY + 2];
-        let mut k = 1usize;
-        let mut stored = [(u32::MAX, BlindVal::Other); BLIND_BODY];
-        let mut nstored = 0usize;
-        let mut peak = depth + 1;
-        // SAFETY (the locals read below): the body's instructions name the
-        // activation's own fast locals.
-        for ins in body {
-            match ins.op {
-                OpCode::LoadFast | OpCode::LoadFastBorrow => {
-                    vals[k] = match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
-                        Some(&(_, v)) => v,
-                        None => {
-                            let v = unsafe { &*locals.add(ins.arg as usize) };
-                            if matches!(v, Object::Unbound) {
-                                return None;
-                            }
-                            BlindVal::of(v)
-                        }
-                    };
-                    k += 1;
-                }
-                OpCode::LoadConst => {
-                    vals[k] = BlindVal::of(consts.get(ins.arg as usize)?);
-                    k += 1;
-                }
-                OpCode::LoadDeref => {
-                    // SAFETY: a read between two instructions.
-                    let v = unsafe { frame.cells.get(ins.arg as usize)?.peek() }?;
-                    if matches!(v, Object::Unbound) {
-                        return None;
-                    }
-                    vals[k] = BlindVal::Other;
-                    k += 1;
-                }
-                OpCode::LoadSmallInt => {
-                    vals[k] = BlindVal::Int(i64::from(ins.arg));
-                    k += 1;
-                }
-                OpCode::BinaryOp => {
-                    k -= 1;
-                    vals[k - 1] = blind_arith(ins.arg, vals[k - 1], vals[k])?;
-                }
-                OpCode::StoreFast => {
-                    k -= 1;
-                    // A second store into one local replaces what the first
-                    // stored: only a number of its arithmetic (nothing
-                    // holds a value it moved once the store drops it).
-                    match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
-                        Some((_, BlindVal::Int(_) | BlindVal::Float(_))) => {}
-                        Some(_) => return None,
-                        None => {
-                            let old = unsafe { &*locals.add(ins.arg as usize) };
-                            let stays = crate::gc_trace::is_atomic(old)
-                                || old.strong_word().is_some_and(|w| {
-                                    // SAFETY: the local owns a reference to
-                                    // the live allocation.
-                                    unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
-                                });
-                            if !stays {
-                                return None;
-                            }
-                        }
-                    }
-                    stored[nstored] = (ins.arg, vals[k]);
-                    nstored += 1;
-                }
-                OpCode::PopTop => k -= 1,
-                OpCode::Swap => vals.swap(k - 1, k - ins.arg as usize),
-                _ => {}
-            }
-            peak = peak.max(depth + k);
-        }
+        // SAFETY: `locals` are the activation's (`frame`'s), which the
+        // body's instructions name.
+        let peak = if blind.arith {
+            unsafe { blind_check_arith(frame, locals, consts, body, depth)? }
+        } else {
+            unsafe { blind_check_moves(frame, locals, consts, body, depth)? }
+        };
         if peak > cap {
             return None;
         }
@@ -95025,6 +94956,8 @@ pub(crate) struct BlindHandler {
     /// The clause's body, up to its `POP_EXCEPT` at `end`.
     body: u32,
     pub(crate) end: u32,
+    /// Whether the body does arithmetic (see [`blind_arith`]).
+    arith: bool,
 }
 
 /// The most instructions a blind clause's body runs.
@@ -95080,6 +95013,7 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
     }
     pc += 1;
     let body = pc;
+    let mut arith = false;
     // The body's stack over the previous exception's slot (`true`).
     let mut sim = vec![true];
     loop {
@@ -95105,6 +95039,7 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
                 {
                     return None;
                 }
+                arith = true;
             }
             OpCode::Swap => {
                 let (n, d) = (sim.len(), ins.arg as usize);
@@ -95131,6 +95066,7 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
         nnames: nnames as u32,
         body: body as u32,
         end: pc as u32,
+        arith,
     })
 }
 
@@ -95184,6 +95120,159 @@ fn blind_arith(arg: u32, a: BlindVal, b: BlindVal) -> Option<BlindVal> {
         .map(BlindVal::Float),
         _ => None,
     }
+}
+
+/// Whether a store into the local `old` is held by can't run a finalizer:
+/// an atomic value, or one something else also holds.
+#[inline]
+fn blind_store_stays(old: &Object) -> bool {
+    crate::gc_trace::is_atomic(old)
+        || old.strong_word().is_some_and(|w| {
+            // SAFETY: the local owns a reference to the live allocation.
+            unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+        })
+}
+
+/// `Interpreter::blind_catch`'s run-time check of a body that only moves
+/// values: the deepest the body's stack gets over the handler's `depth`,
+/// `None` for a body that can't run blind now (an unbound local or cell
+/// it reads, a local it overwrites whose value would die).
+///
+/// # Safety
+///
+/// `locals` are `frame`'s, which `body`'s instructions name.
+#[inline]
+unsafe fn blind_check_moves(
+    frame: &Frame,
+    locals: *const Object,
+    consts: &[Object],
+    body: &[weavepy_compiler::Instruction],
+    depth: usize,
+) -> Option<usize> {
+    let mut n = depth + 1;
+    let mut peak = n;
+    for ins in body {
+        match ins.op {
+            OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                // SAFETY: the caller's contract.
+                if matches!(unsafe { &*locals.add(ins.arg as usize) }, Object::Unbound) {
+                    return None;
+                }
+                n += 1;
+            }
+            OpCode::LoadConst => {
+                consts.get(ins.arg as usize)?;
+                n += 1;
+            }
+            OpCode::LoadDeref => {
+                // SAFETY: a read between two instructions.
+                let v = unsafe { frame.cells.get(ins.arg as usize)?.peek() }?;
+                if matches!(v, Object::Unbound) {
+                    return None;
+                }
+                n += 1;
+            }
+            OpCode::LoadSmallInt => n += 1,
+            OpCode::StoreFast => {
+                // SAFETY: the caller's contract.
+                if !blind_store_stays(unsafe { &*locals.add(ins.arg as usize) }) {
+                    return None;
+                }
+                n -= 1;
+            }
+            OpCode::PopTop => n -= 1,
+            _ => {}
+        }
+        peak = peak.max(n);
+    }
+    Some(peak)
+}
+
+/// [`blind_check_moves`] for a body with arithmetic (see [`blind_arith`]):
+/// the body's numbers computed as it would compute them, an operand that
+/// isn't one (or an overflow) declining.
+///
+/// # Safety
+///
+/// As [`blind_check_moves`]'s.
+#[inline(never)]
+unsafe fn blind_check_arith(
+    frame: &Frame,
+    locals: *const Object,
+    consts: &[Object],
+    body: &[weavepy_compiler::Instruction],
+    depth: usize,
+) -> Option<usize> {
+    // The body's stack as numbers, over the previous exception's slot, and
+    // what it stores, which later loads in it read (the analysis bounds
+    // both by the body's length).
+    let mut vals = [BlindVal::Other; BLIND_BODY + 2];
+    let mut k = 1usize;
+    let mut stored = [(u32::MAX, BlindVal::Other); BLIND_BODY];
+    let mut nstored = 0usize;
+    let mut peak = depth + 1;
+    for ins in body {
+        match ins.op {
+            OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                vals[k] = match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
+                    Some(&(_, v)) => v,
+                    None => {
+                        // SAFETY: the caller's contract.
+                        let v = unsafe { &*locals.add(ins.arg as usize) };
+                        if matches!(v, Object::Unbound) {
+                            return None;
+                        }
+                        BlindVal::of(v)
+                    }
+                };
+                k += 1;
+            }
+            OpCode::LoadConst => {
+                vals[k] = BlindVal::of(consts.get(ins.arg as usize)?);
+                k += 1;
+            }
+            OpCode::LoadDeref => {
+                // SAFETY: a read between two instructions.
+                let v = unsafe { frame.cells.get(ins.arg as usize)?.peek() }?;
+                if matches!(v, Object::Unbound) {
+                    return None;
+                }
+                vals[k] = BlindVal::Other;
+                k += 1;
+            }
+            OpCode::LoadSmallInt => {
+                vals[k] = BlindVal::Int(i64::from(ins.arg));
+                k += 1;
+            }
+            OpCode::BinaryOp => {
+                k -= 1;
+                vals[k - 1] = blind_arith(ins.arg, vals[k - 1], vals[k])?;
+            }
+            OpCode::StoreFast => {
+                k -= 1;
+                // A second store into one local replaces what the first
+                // stored: only a number of its arithmetic (nothing holds a
+                // value it moved once the store drops it).
+                match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
+                    Some((_, BlindVal::Int(_) | BlindVal::Float(_))) => {}
+                    Some(_) => return None,
+                    None => {
+                        // SAFETY: the caller's contract.
+                        if !blind_store_stays(unsafe { &*locals.add(ins.arg as usize) }) {
+                            return None;
+                        }
+                    }
+                }
+                stored[nstored] = (ins.arg, vals[k]);
+                nstored += 1;
+            }
+            OpCode::PopTop => k -= 1,
+            OpCode::Swap => vals.swap(k - 1, k - ins.arg as usize),
+            _ => {}
+        }
+        peak = peak.max(depth + k);
+    }
+    Some(peak)
 }
 
 /// [`blind_handler`] of each of `code`'s handlers, decided once (`ext` is
@@ -95845,6 +95934,10 @@ struct CodeConstObjects {
     /// value moves into its cell as a call starts, `u32::MAX` for the others
     /// (a call's cells are made and released by these slots).
     cell_args: Box<[u32]>,
+    /// [`Self::cell_args`] inverted: per local slot up to the last
+    /// argument with a cell, the index of its cell, `u32::MAX` for the
+    /// others (empty when no argument has a cell).
+    cell_of_slot: Box<[u32]>,
     /// RFC 0077 WS4: `py_str_hash` of every `co_names` entry, so the
     /// attribute-name dict probes the eval loop issues per execution of a
     /// site (inline-cache shadow guards, generic lookups) hash the
@@ -100923,6 +101016,18 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                     .collect(),
                 name_hashes,
                 name_objs: name_objs.into_iter().collect(),
+                cell_of_slot: {
+                    let mut of_slot: Vec<u32> = Vec::new();
+                    for (i, c) in code.cellvars.iter().enumerate() {
+                        if let Some(s) = code.varnames.iter().position(|n| n == c) {
+                            if of_slot.len() <= s {
+                                of_slot.resize(s + 1, u32::MAX);
+                            }
+                            of_slot[s] = i as u32;
+                        }
+                    }
+                    of_slot.into_boxed_slice()
+                },
                 cell_args: code
                     .cellvars
                     .iter()

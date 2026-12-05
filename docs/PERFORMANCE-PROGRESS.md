@@ -5557,6 +5557,18 @@ branch and pull request.
     to 1,899 (2,496), `t += i // 0` 5,509 to 3,036 (2,640), `d.pop(i)`
     4,127 to 2,528 (2,283), `with suppress(KeyError): t += d[i]` 8,360 to
     6,490 (5,252).
+  - A finished call releases its argument cells in one pass over its
+    locals: each local slot's cell comes from a slot-to-cell index built
+    with the code's constants, where it searched the cell list for every
+    local (`typing._eval_type`, with six argument cells and fifteen
+    locals, spent 800 instructions there). And a blind `except` clause
+    whose body has no arithmetic is checked as it was before arithmetic
+    bodies were admitted, the arithmetic check running out of line, so
+    `except KeyError: pass` pays nothing for it. On macOS, in instructions
+    per iteration, the previous build to this one with CPython's figure in
+    parentheses: `typing.get_type_hints` of a small class 101,307 to
+    98,870 (68,230), `except KeyError as e` 6,319 to 6,219 (3,824),
+    `getattr(o, name, default)` of a missing name 5,687 to 5,566 (4,525).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
