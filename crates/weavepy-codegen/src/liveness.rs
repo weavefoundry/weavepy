@@ -25,9 +25,29 @@ pub(crate) struct Analysis {
     pub words: usize,
     /// Values rematerialized where they're used, rather than kept.
     pub remat: Vec<bool>,
+    /// Every reachable instruction's uses (see [`each_use`]), flat, block
+    /// by block in emission order: an instruction's are
+    /// `use_vals[use_span[inst]]`, a block's `use_vals[block_uses[b]]`.
+    pub use_vals: Vec<Value>,
+    pub use_span: Vec<(u32, u32)>,
+    pub block_uses: Vec<(u32, u32)>,
 }
 
 impl Analysis {
+    /// The uses of `inst` (see [`each_use`]), which must be reachable.
+    #[inline]
+    pub(crate) fn uses_of(&self, inst: Inst) -> &[Value] {
+        let (s, e) = self.use_span[inst.index()];
+        &self.use_vals[s as usize..e as usize]
+    }
+
+    /// The uses of `b`'s instructions, in order.
+    #[inline]
+    pub(crate) fn uses_in(&self, b: Block) -> &[Value] {
+        let (s, e) = self.block_uses[b.index()];
+        &self.use_vals[s as usize..e as usize]
+    }
+
     pub(crate) fn live_in(&self, b: Block) -> &[u64] {
         let at = b.index() * self.words;
         &self.live_in[at..at + self.words]
@@ -203,11 +223,19 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
     let mut last_pred = vec![NO_BLOCK; nblocks];
     let mut table_target = vec![false; nblocks];
     let mut uses = vec![0u32; dfg.values.len()];
+    // (Each instruction's uses, once: every later walk reads them flat.)
+    let mut use_span = vec![(0u32, 0u32); dfg.insts.len()];
+    let mut use_vals: Vec<Value> = Vec::with_capacity(dfg.insts.len() * 2);
+    let mut block_uses = vec![(0u32, 0u32); nblocks];
     for &b in &order {
+        let block_start = use_vals.len() as u32;
         for &inst in &dfg.blocks[b.index()].insts {
             inst_block[inst.index()] = b.0;
-            each_use(func, inst, |v| uses[v.index()] += 1);
+            let start = use_vals.len() as u32;
+            each_use(func, inst, |v| use_vals.push(v));
+            use_span[inst.index()] = (start, use_vals.len() as u32);
         }
+        block_uses[b.index()] = (block_start, use_vals.len() as u32);
         if let Some(&last) = dfg.blocks[b.index()].insts.last() {
             let table = matches!(dfg.insts[last.index()].op, Op::BrTable(_));
             successors(func, last, |s| {
@@ -216,6 +244,9 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
                 table_target[s.index()] |= table;
             });
         }
+    }
+    for &v in &use_vals {
+        uses[v.index()] += 1;
     }
     // The function's entry is an edge of its own.
     preds[entry.index()] += 1;
@@ -256,18 +287,17 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
     for &b in &order {
         let start = ue.len();
         ue_at.push(start as u32);
-        for &inst in &dfg.blocks[b.index()].insts {
-            each_use(func, inst, |v| {
-                if !remat[v.index()] && def_block(v) != b.0 {
-                    let mut g = gidx[v.index()];
-                    if g == u32::MAX {
-                        g = globals.len() as u32;
-                        gidx[v.index()] = g;
-                        globals.push(v);
-                    }
-                    ue.push(g);
+        let (s, e) = block_uses[b.index()];
+        for &v in &use_vals[s as usize..e as usize] {
+            if !remat[v.index()] && def_block(v) != b.0 {
+                let mut g = gidx[v.index()];
+                if g == u32::MAX {
+                    g = globals.len() as u32;
+                    gidx[v.index()] = g;
+                    globals.push(v);
                 }
-            });
+                ue.push(g);
+            }
         }
         let list = &mut ue[start..];
         list.sort_unstable();
@@ -357,5 +387,8 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
         live_in,
         words,
         remat,
+        use_vals,
+        use_span,
+        block_uses,
     }
 }

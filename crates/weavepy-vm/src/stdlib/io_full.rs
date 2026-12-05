@@ -401,7 +401,7 @@ fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, Run
         let f = unsafe { std::fs::File::from_raw_fd(fd) };
         let from_bare_fd = name.is_empty();
         let display = if from_bare_fd { fd.to_string() } else { name };
-        let pyfile = PyFile::new(display, mode, FileBackend::Disk(f));
+        let pyfile = PyFile::new(display, mode.to_string(), FileBackend::Disk(f));
         // A file opened over a bare integer descriptor reports the fd *as an
         // int* for `f.name` (CPython's `FileIO.name` is the original argument):
         // `open(fd, ...).name == fd` (`test_io.test_attributes`). A path-opened
@@ -426,7 +426,7 @@ fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, Run
             .map_err(|e| crate::error::io_error_to_py(&e))?;
         let from_bare_fd = name.is_empty();
         let display = if from_bare_fd { fd.to_string() } else { name };
-        let pyfile = PyFile::new(display, mode, FileBackend::Disk(f));
+        let pyfile = PyFile::new(display, mode.to_string(), FileBackend::Disk(f));
         if from_bare_fd {
             pyfile.name_is_fd.set(true);
         }

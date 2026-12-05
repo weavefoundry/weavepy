@@ -51,11 +51,11 @@ use super::{
     attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place, ctor_store_init,
     direct_call, droppable, field_hit, h_call_kw, h_for_iter, h_stack_store_attr, kernel_for, left,
     left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats, truth_at,
-    type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects, CodeObject,
-    DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object, OpCode,
-    PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP, EXIT_LAST_SHIFT,
-    EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD, S_LAST, S_SNAP,
-    S_SW,
+    tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects,
+    CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object,
+    OpCode, PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP,
+    EXIT_LAST_SHIFT, EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD,
+    S_LAST, S_SNAP, S_SW,
 };
 use super::{fill_method_cache, MethodCache, MC_VER};
 use weavepy_codegen::types;
@@ -214,12 +214,21 @@ pub(super) struct Plan {
     classes: usize,
 }
 
-/// A `BINARY_OP` site's guard on the operands (see `dunder_note`).
+/// A `BINARY_OP` site's guard on the operands (see `dunder_note`), or a
+/// `BINARY_SUBSCR`'s on its container (see `getitem_note`).
 #[derive(Clone, Copy)]
 struct Dunder {
     ver: u64,
     right: Option<u8>,
     arg: u32,
+}
+
+impl Dunder {
+    /// Whether it's a subscript's `__getitem__` (any key, and its result
+    /// taken as it is).
+    fn subscr(self) -> bool {
+        self.right == Some(crate::DUNDER_ANY_KEY)
+    }
 }
 
 /// The `property` getter of the `LOAD_ATTR` at `pc`, to lower in line.
@@ -542,25 +551,33 @@ fn callees_at(
     depths: &[i64],
     pc: usize,
 ) -> Vec<(Rc<crate::object::PyFunction>, bool, usize)> {
-    let mut found = crate::call_site_callees(ext, pc);
+    // (A method the call site recorded too is one of the method site's
+    // classes, not one more.)
+    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
+    for (f, has_self) in crate::call_site_callees(ext, pc) {
+        let c = f.code();
+        if !seen
+            .iter()
+            .any(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
+        {
+            seen.push((f, has_self, 0));
+        }
+    }
     let start = call_start(code, ext, pc, depths[pc]);
     if let Some(attr) = call_method_pc(code, depths, pc, start) {
-        found.extend(
-            crate::method_site_callees(ext, attr)
-                .into_iter()
-                .map(|f| (f, true)),
-        );
-    }
-    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
-    for (f, has_self) in found {
-        let c = f.code();
-        match seen
-            .iter_mut()
-            .find(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
-        {
-            Some(entry) => entry.2 += 1,
-            None => seen.push((f, has_self, 1)),
+        for (f, classes) in crate::method_site_callees(ext, attr) {
+            let c = f.code();
+            match seen
+                .iter_mut()
+                .find(|(g, s, _)| *s && Rc::ptr_eq(&g.code(), &c))
+            {
+                Some(entry) => entry.2 += classes,
+                None => seen.push((f, true, classes)),
+            }
         }
+    }
+    for entry in &mut seen {
+        entry.2 = entry.2.max(1);
     }
     seen
 }
@@ -591,7 +608,10 @@ pub(super) fn plan(
             // (A generator's body takes its calls in line, not a property's
             // getter or an operator's method.)
             let plain = !code.is_generator;
-            (plain && i.op == OpCode::BinaryOp && depths[pc] >= 2 && crate::dunder_known(ext, pc))
+            (plain
+                && matches!(i.op, OpCode::BinaryOp | OpCode::BinarySubscr)
+                && depths[pc] >= 2
+                && crate::dunder_known(ext, pc))
                 || (plain
                     && i.op == OpCode::LoadAttr
                     && depths[pc] >= 1
@@ -627,7 +647,7 @@ pub(super) fn plan(
             }
             continue;
         }
-        if i.op == OpCode::BinaryOp {
+        if matches!(i.op, OpCode::BinaryOp | OpCode::BinarySubscr) {
             match dunder_plan(code, ext, pc, &mut path, &mut left) {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
@@ -845,8 +865,11 @@ fn admit(
         return Err("no dispatch");
     }
     // A callee that has barely run doesn't pay for its compile time here, and
-    // shows little of what it does.
-    if !crate::callee_warm(code, ext) {
+    // shows little of what it does. (A callee of a callee lowered in line,
+    // `path` holding the root and that caller, counts once the frameless
+    // evaluator has run it: a warm helper's own helper runs there, nested
+    // in its caller's evaluation, and leaves no other count.)
+    if !crate::callee_warm(code, ext) && !(path.len() > 1 && crate::leaf_plan_built(ext)) {
         return Err("not warm");
     }
     // A callee whose loops tier 2 compiled and runs better than this
@@ -1515,7 +1538,10 @@ impl<'a> Lower<'a> {
         for plan in plans.iter().filter(|p| binds_in_place(p, &items, 0)) {
             let next = self.b.create_block();
             let mut caches = Vec::new();
-            for _ in 0..plan.classes.min(2) {
+            // (One to spare at a site that has seen a single class: a
+            // second class arriving later then costs one miss, not one
+            // per call.)
+            for _ in 0..plan.classes.clamp(2, METHOD_GUARD_CLASSES) {
                 let mut cache: Box<MethodCache> = Box::default();
                 caches.push(std::ptr::from_mut::<MethodCache>(&mut cache));
                 self.method_caches.push(cache);
@@ -1577,7 +1603,11 @@ impl<'a> Lower<'a> {
     /// The guards of a fused method call: the receiver an instance of a class
     /// one of the caches read, which holds no dictionary and no value that
     /// could shadow the method (a mismatch of either kind goes to `slow`).
-    /// The values to test: the site's being off, and a value false.
+    /// The values to test: the site's being off, and a value false. (A body
+    /// has a cache for each class its site recorded, up to
+    /// [`METHOD_GUARD_CLASSES`]: with fewer than the site's classes, the
+    /// last cache changes hands on every miss, and each miss is a method
+    /// load and an ordinary call.)
     fn method_guards(
         &mut self,
         recv: Item,
@@ -1601,7 +1631,7 @@ impl<'a> Lower<'a> {
         let ver = self
             .b
             .ins()
-            .load(types::I64, FLAGS, cls, l.type_attr_version);
+            .load(types::I64, FLAGS, cls, type_bind_version(&l));
         let c = self.b.ins().iconst(ptr, caches[0]);
         let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
         let lazy = self.b.ins().load(ptr, FLAGS, inst, l.inst_dict_lazy);
@@ -1613,17 +1643,30 @@ impl<'a> Lower<'a> {
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, other, 0);
         let ckeys = self.b.ins().load(types::I64, FLAGS, c, MC_KEYS);
         let before = self.b.ins().uload32(FLAGS, c, MC_BEFORE);
-        let (stale, ckeys, before) = if let Some(&second) = caches.get(1) {
-            let c2 = self.b.ins().iconst(ptr, second);
+        let (stale, ckeys, before) = if caches.len() > 1 {
+            // (The first cache that reads the version decides: the walk
+            // runs from the last to the first.)
+            let (&last, rest) = caches[1..].split_last().expect("more than one");
+            let c2 = self.b.ins().iconst(ptr, last);
             let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
-            let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
-            let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            let mut hit = self.b.ins().icmp(IntCC::Equal, ver, want2);
+            let mut keys_at = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+            let mut before_at = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            for &other in rest.iter().rev() {
+                let c2 = self.b.ins().iconst(ptr, other);
+                let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
+                let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+                let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+                let same = self.b.ins().icmp(IntCC::Equal, ver, want2);
+                keys_at = self.b.ins().select(same, keys2, keys_at);
+                before_at = self.b.ins().select(same, before2, before_at);
+                hit = self.b.ins().bor(hit, same);
+            }
             let first = self.b.ins().icmp(IntCC::Equal, ver, want);
-            let second = self.b.ins().icmp(IntCC::Equal, ver, want2);
-            let hit = self.b.ins().bor(first, second);
+            let hit = self.b.ins().bor(hit, first);
             let stale = self.b.ins().bxor_imm(hit, 1);
-            let ckeys = self.b.ins().select(first, ckeys, keys2);
-            let before = self.b.ins().select(first, before, before2);
+            let ckeys = self.b.ins().select(first, ckeys, keys_at);
+            let before = self.b.ins().select(first, before, before_at);
             (stale, ckeys, before)
         } else {
             (self.b.ins().icmp(IntCC::NotEqual, ver, want), ckeys, before)
@@ -1707,8 +1750,12 @@ impl<'a> Lower<'a> {
             base,
             nlocals,
             borrowed: Vec::new(),
-            method: no_callable
-                .then(|| (borrowed_function(&plan.func), plan.dunder.map(|d| d.arg))),
+            method: no_callable.then(|| {
+                (
+                    borrowed_function(&plan.func),
+                    plan.dunder.filter(|d| !d.subscr()).map(|d| d.arg),
+                )
+            }),
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -2189,6 +2236,8 @@ impl<'a> Lower<'a> {
         let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
         let other = self.b.ins().icmp(IntCC::NotEqual, ver, key);
         let wrong = match (d.right, args[1]) {
+            // (A subscript's key, any value.)
+            _ if d.subscr() => self.b.ins().iconst(types::I8, 0),
             (Some(t), Item::Int(_)) => self
                 .b
                 .ins()
@@ -2262,6 +2311,45 @@ impl<'a> Lower<'a> {
         if nested {
             self.exit(INTERP, pc);
         } else if self.binary_plain(pc, arg) {
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start + 1;
+        self.set_last(pc);
+        if !nested {
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+        }
+        true
+    }
+
+    /// `BINARY_SUBSCR` at `pc` of the Python `__getitem__` `plans` lowers
+    /// in line, as [`Self::inline_binop`] lowers an operator method: the
+    /// container's guard and the body, with the instruction's other shapes
+    /// for anything the guard doesn't take.
+    pub(super) fn inline_subscr(&mut self, pc: usize, plans: &'a [Plan]) -> bool {
+        let before = self.b.func.dfg.num_insts();
+        let nested = self.inlining();
+        let ki = self.pop();
+        let ci = self.pop();
+        let args = [ci, ki];
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, join, None);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.vs = args.to_vec();
+        self.depth = start + 2;
+        self.last_pc = call_last;
+        // (The method called directly, as the site's ordinary lowering
+        // calls it, when the guard fails: a class whose version moves.)
+        if nested {
+            self.exit(INTERP, pc);
+        } else if self.subscr_ref(pc) || self.container(pc) {
             self.flush();
             self.b.ins().jump(join, &[]);
         }
@@ -2368,6 +2456,7 @@ impl<'a> Lower<'a> {
         let slot = self.depth;
         let cache: Box<GlobalCache> = Box::new(GlobalCache {
             code: std::ptr::from_ref(self.code) as u64,
+            ext: std::ptr::from_ref(self.ext) as u64,
             pc: pc as u32,
             len: slot as u64,
             last: self.last_pc.map_or(NO_LAST, |l| l as u32),
@@ -2379,6 +2468,50 @@ impl<'a> Lower<'a> {
             .iconst(self.ptr, std::ptr::from_ref::<GlobalCache>(&cache) as i64);
         self.global_caches.push(cache);
         let callee = self.inline_callable();
+        // `Cls.CONST`: the constant the attribute site's stamp holds, in one
+        // call; the global's value, and the attribute read below, when the
+        // stamp doesn't hold for it.
+        let attr = pc + 1;
+        if self.code.instructions.get(attr).map(|i| i.op) == Some(OpCode::LoadAttr)
+            && !self.starts.get(attr).copied().unwrap_or(true)
+            && self.ext.stamp_slot(attr).is_some()
+            && !crate::property_site(self.ext, attr)
+            && self.plan_at(attr).is_none()
+        {
+            // (The code's site table never moves once allocated.)
+            if let (Some(cache), Some(s)) =
+                (self.global_caches.last_mut(), self.ext.stamp_slot(attr))
+            {
+                cache.attr_slot = std::ptr::from_ref(s) as u64;
+            }
+            let r = self
+                .call(
+                    h_inline_global_attr as *const () as usize,
+                    &[self.st, callee, c],
+                    true,
+                )
+                .expect("returns");
+            let pending = self.b.ins().icmp_imm(IntCC::Equal, r, 1);
+            let read = self.b.create_block();
+            let fused = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.ins().brif(pending, read, &[], fused, &[]);
+            self.b.set_cold_block(read);
+            self.b.switch_to_block(fused);
+            let (vs, depth) = (self.vs.clone(), self.depth);
+            self.after_helper(r);
+            self.push(Item::Mem(slot));
+            self.set_last(attr);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(read);
+            self.vs = vs;
+            self.depth = depth;
+            self.load_attr_shared(attr, Item::Mem(slot));
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.skip_to = Some(attr);
+            return true;
+        }
         let r = self
             .call(
                 h_inline_global as *const () as usize,
@@ -2450,6 +2583,7 @@ impl<'a> Lower<'a> {
             // (An inlined body's declined call leaves through its caller's
             // paths.)
             lane: None,
+            direct: 0,
         });
         self.held.push(f);
         let at = self
@@ -2491,6 +2625,16 @@ impl<'a> Lower<'a> {
         self.check_released(pc + 1);
         true
     }
+}
+
+/// Where a class keeps [`crate::types::TypeObject::bind_version`], from
+/// its pointer (measured as `layout`'s `type_attr_version` is): what a
+/// [`MethodCache`] is keyed by.
+pub(super) fn type_bind_version(l: &weavepy_jit::ObjLayout) -> i32 {
+    use crate::types::TypeObject;
+    let base =
+        l.type_attr_version as isize - std::mem::offset_of!(TypeObject, attr_version) as isize;
+    (base + std::mem::offset_of!(TypeObject, bind_version) as isize) as i32
 }
 
 /// Where a class keeps [`crate::types::TypeObject::slot_layout_word`],
@@ -2862,6 +3006,10 @@ pub(super) unsafe extern "C" fn h_inline_store_attr(
     }
 }
 
+/// The receiver classes a fused method call's body guards in line (see
+/// `Lower::method_guards`): as many as a method site records.
+const METHOD_GUARD_CLASSES: usize = 4;
+
 /// A fused method call's slow path loaded the method at `callee`, its
 /// receiver above it: if it's one of the bodies' functions, called on an
 /// instance, the guards take the receiver's class from now on.
@@ -2878,7 +3026,7 @@ unsafe extern "C" fn h_inline_method_note(callee: *const Object, notes: *const M
             return;
         };
         let cls = inst.cls_raw();
-        let ver = cls.attr_version.get();
+        let ver = cls.bind_version.get();
         let target = caches
             .iter()
             .find(|&&c| (*c).ver == 0 || (*c).ver == ver)
@@ -2922,7 +3070,7 @@ unsafe extern "C" fn h_inline_global(
                 && (c.builtins == 0
                     || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
                         && stamp(c.bdata) == c.bstamp
-                        && !(*(*st).interp).globals_missing_any.get()))
+                        && !(*(*st).interp).globals_missing_gate()))
             {
                 let v = &*(c.value as *const Object);
                 (*st).stack.add(c.len as usize).write(crate::clone_hot(v));
@@ -2930,6 +3078,66 @@ unsafe extern "C" fn h_inline_global(
             }
             if inline_global_miss(st, f, site) {
                 return 0;
+            }
+        }
+        let c = &*site;
+        left(st, c.pc, c.last, c.len as usize)
+    }
+}
+
+/// [`h_inline_global`] at a `LOAD_GLOBAL` its `LOAD_ATTR` follows: `0` the
+/// constant the attribute site's stamp holds for the global, a class, at
+/// its version (see `global_cls_attr`), past both; `1` the global's value
+/// pushed, for the attribute read to follow; anything else a status, as
+/// [`h_inline_global`]'s.
+///
+/// # Safety
+///
+/// As [`h_inline_global`]'s; the site's `attr_slot` is its `LOAD_ATTR`'s
+/// stamp slot, in its code's site table.
+#[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
+unsafe extern "C" fn h_inline_global_attr(
+    st: *mut State,
+    callee: *const Object,
+    site: *mut GlobalCache,
+) -> u32 {
+    // SAFETY: as `h_inline_global`'s.
+    unsafe {
+        let c = &*site;
+        if let Object::Function(f) = &*callee {
+            let stamp = |data: u64| {
+                (data as *const u8)
+                    .add(DICT_STAMP as usize)
+                    .cast::<u64>()
+                    .read()
+            };
+            let hit = std::ptr::from_ref(&f.globals).cast::<u64>().read() == c.globals
+                && stamp(c.gdata) == c.gstamp
+                && (c.builtins == 0
+                    || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
+                        && stamp(c.bdata) == c.bstamp
+                        && !(*(*st).interp).globals_missing_gate()));
+            if hit || inline_global_miss(st, f, site) {
+                let c = &*site;
+                let at = (*st).stack.add(c.len as usize);
+                let v = &*(c.value as *const Object);
+                if let Object::Type(cls) = v {
+                    debug_assert!(c.attr_slot != 0, "a fused global site without its slot");
+                    if let Some(r) =
+                        crate::class_attr_hit(&*(c.attr_slot as *const crate::StampSlot), cls)
+                    {
+                        if !hit {
+                            // (The miss pushed the class.)
+                            std::ptr::drop_in_place(at);
+                        }
+                        at.write(r);
+                        return 0;
+                    }
+                }
+                if hit {
+                    at.write(crate::clone_hot(v));
+                }
+                return 1;
             }
         }
         let c = &*site;
@@ -2967,7 +3175,7 @@ unsafe fn inline_global_miss(
         let b_stamp = (*bdict).mutation_stamp();
         let (v, builtin) = match g.get_full(&probe) {
             Some((_, _, v)) => (v, false),
-            None if interp.globals_missing_any.get() => return false,
+            None if interp.globals_missing_gate() => return false,
             None => match b.get_full(&probe) {
                 Some((_, _, v)) => (v, true),
                 None => return false,
@@ -3060,10 +3268,24 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
                 (*st).stack.add(slot).write(crate::clone_hot(v));
                 return 0;
             }
+            if let Some(v) = tuple_stamp_hit(s, inst) {
+                (*st).stack.add(slot).write(v);
+                return 0;
+            }
         }
         if let Some(v) = attr_hit(s, &*at) {
             (*st).stack.add(slot).write(crate::clone_hot(v));
             return 0;
+        }
+        // A polymorphic site's other classes, ahead of the miss chain: an
+        // instance field the site's table places, or a `__slots__` member.
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) =
+                super::field_hit_slow(s, inst).or_else(|| super::slot_field_resolve(s, inst))
+            {
+                (*st).stack.add(slot).write(crate::clone_hot(v));
+                return 0;
+            }
         }
         let r = attr_miss(st, s, at, true);
         if r != CALL_DECLINED {
@@ -3071,6 +3293,34 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
         }
         (*st).stack.add(slot).write(crate::clone_hot(&*at));
         left(st, s.pc, s.last, slot + 1)
+    }
+}
+
+/// [`h_inline_attr_local`] at a polymorphic site: an instance's split
+/// field at the position one of the site's entries (its own, then the
+/// code's shared slot) names for its class, straight off its split values
+/// (none while its dict is published); anything else through
+/// [`h_inline_attr_local`].
+///
+/// # Safety
+///
+/// As [`h_inline_attr_local`]'s.
+pub(super) unsafe extern "C" fn h_inline_attr_poly(
+    st: *mut State,
+    site: *const AttrSite,
+    at: *mut Object,
+) -> u32 {
+    // SAFETY: as `h_inline_attr_local`'s; the site's field slot, when set,
+    // lives as long as its code.
+    unsafe {
+        let s = &*site;
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = super::poly_split_hit(s, inst) {
+                (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
+                return 0;
+            }
+        }
+        h_inline_attr_local(st, site, at)
     }
 }
 
@@ -3089,8 +3339,16 @@ unsafe extern "C" fn h_inline_builtin(
     unsafe {
         let s = &mut *st;
         let site = &*site;
-        if site.kernel.is_some() && call_kernel_in_place(s, site, len as usize) {
-            return 0;
+        if site.kernel.is_some() {
+            match call_kernel_in_place(s, site, len as usize) {
+                0 => return 0,
+                super::KERNEL_RAISED => {
+                    if let Some(r) = super::kernel_raise_in_place(s, site, pc, len as usize) {
+                        return r;
+                    }
+                }
+                _ => {}
+            }
         }
         if site.kind.is_some_and(crate::LeafKind::runs_in_core) {
             if let Some(r) = call_leaf_in_place(s, site, pc, len as usize) {
@@ -3149,20 +3407,15 @@ unsafe extern "C" fn h_inline_left(st: *mut State, site: *const InlineSite, r: u
     }
 }
 
-/// An inlined body stops at `pc` with `depth` operands, its last instruction
-/// `last` and the status `status`: its and its callers' activations built.
-/// `RELOAD`, always.
-unsafe fn leave_body(
-    st: &mut State,
-    site: *const InlineSite,
-    depth: usize,
-    pc: usize,
-    last: usize,
-    status: u32,
-) -> u32 {
-    // SAFETY: the callers' contract.
+/// The body at `site` leaves for the core loop: a site that keeps leaving
+/// takes the ordinary call from now on.
+///
+/// # Safety
+///
+/// `site` is a live site.
+unsafe fn note_exit(site: *const InlineSite) {
+    // SAFETY: the caller's contract.
     unsafe {
-        // A site that keeps leaving takes the ordinary call from now on.
         let root = root_site(site);
         let exits = root.exits.get().saturating_add(1);
         root.exits.set(exits);
@@ -3176,6 +3429,23 @@ unsafe fn leave_body(
                 );
             }
         }
+    }
+}
+
+/// An inlined body stops at `pc` with `depth` operands, its last instruction
+/// `last` and the status `status`: its and its callers' activations built.
+/// `RELOAD`, always.
+unsafe fn leave_body(
+    st: &mut State,
+    site: *const InlineSite,
+    depth: usize,
+    pc: usize,
+    last: usize,
+    status: u32,
+) -> u32 {
+    // SAFETY: the callers' contract.
+    unsafe {
+        note_exit(site);
         crate::burst_stats::note_call(crate::burst_stats::CALL_INLINE_EXIT);
         bind_levels(st, site, depth, pc, false);
         let sw = &mut *st.sw;
@@ -3352,6 +3622,10 @@ pub(super) unsafe fn spill(st: &mut State) -> *mut crate::Frame {
     unsafe {
         let call = &*std::mem::replace(&mut st.inl_call, std::ptr::null());
         st.inl_gone = true;
+        // (The body goes on in the core loop from here, as after any other
+        // exit: a callee that registers call after call, one that raises
+        // or catches, costs the site its place.)
+        note_exit(call.site);
         let count = call.start - (*call.site).base;
         bind_levels(st, call.site, count, call.pc + 1, true)
     }

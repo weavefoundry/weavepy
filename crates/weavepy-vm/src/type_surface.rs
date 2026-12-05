@@ -1234,6 +1234,9 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
                 return Ok(());
             }
         }
+        if exact_receiver(owner, first) {
+            return Ok(());
+        }
         if let Some(owner) = owner.upgrade() {
             let cls = crate::builtins::class_of(first);
             if !cls.is_subclass_of(&owner) {
@@ -1244,6 +1247,23 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
             }
         }
         Ok(())
+    }
+    // An exact builtin value of the owner's own type (`str.upper(w)`), by
+    // address: no class to fetch.
+    fn exact_receiver(owner: &crate::sync::Weak<TypeObject>, first: &Object) -> bool {
+        let bt = crate::builtin_types::builtin_types();
+        let exact = match first {
+            Object::Str(_) => &bt.str_,
+            Object::List(_) => &bt.list_,
+            Object::Dict(_) => &bt.dict_,
+            Object::Tuple(_) => &bt.tuple_,
+            Object::Set(_) => &bt.set_,
+            Object::Int(_) => &bt.int_,
+            Object::Float(_) => &bt.float_,
+            Object::Bytes(_) => &bt.bytes_,
+            _ => return false,
+        };
+        std::ptr::eq(Rc::as_ptr(exact), owner.as_ptr())
     }
     // The dict view methods must see the *instance* receiver: their impl
     // (`dict_self`) unwraps it itself, and the returned view pins the
@@ -1264,13 +1284,25 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         binds_instance: inner.binds_instance && !no_receiver,
         call: Box::new(move |args| {
             if let Some(first) = args.first() {
+                // (The commonest receiver, an exact value of the owner's
+                // type, needs neither the check nor the unwrap below.)
+                if !no_receiver && exact_receiver(&owner_pos, first) {
+                    return (inner_pos.call)(args);
+                }
                 if !no_receiver {
                     check_receiver(inner_pos.name, &owner_pos, first)?;
                 }
                 if !keep_instance {
                     let unwrapped = as_native(first);
                     if !unwrapped.is_same(first) {
-                        return with_receiver(args, unwrapped, |v| (inner_pos.call)(v));
+                        let r = with_receiver(args, unwrapped.clone(), |v| (inner_pos.call)(v))?;
+                        // An iterator type's `__iter__` returns its receiver:
+                        // for a subclass's instance, that's the instance
+                        // (`iter(e) is e`), whose class may step it its own way.
+                        if inner_pos.name == "__iter__" && r.is_same(&unwrapped) {
+                            return Ok(first.clone());
+                        }
+                        return Ok(r);
                     }
                 }
             }
