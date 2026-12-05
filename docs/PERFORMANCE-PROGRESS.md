@@ -5569,6 +5569,15 @@ branch and pull request.
     parentheses: `typing.get_type_hints` of a small class 101,307 to
     98,870 (68,230), `except KeyError as e` 6,319 to 6,219 (3,824),
     `getattr(o, name, default)` of a missing name 5,687 to 5,566 (4,525).
+  - In an inlined body, a global read that an attribute read follows
+    (`Strength.REQUIRED`, a class constant) is one helper call: the
+    constant the attribute site's stamp holds for that class, at its
+    version, lands on the stack, where the global's read and the
+    attribute's were two calls. When the stamp doesn't hold (the global
+    rebound, the class changed), the helper pushes the global's value and
+    the attribute read runs as before. Deltablue reads such constants in
+    every constraint's methods: on macOS its fixture went from 1,192M to
+    1,146M instructions (-4.0%), with about 1% fewer cycles.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

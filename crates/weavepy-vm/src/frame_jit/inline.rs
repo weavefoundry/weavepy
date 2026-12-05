@@ -2456,6 +2456,7 @@ impl<'a> Lower<'a> {
         let slot = self.depth;
         let cache: Box<GlobalCache> = Box::new(GlobalCache {
             code: std::ptr::from_ref(self.code) as u64,
+            ext: std::ptr::from_ref(self.ext) as u64,
             pc: pc as u32,
             len: slot as u64,
             last: self.last_pc.map_or(NO_LAST, |l| l as u32),
@@ -2467,6 +2468,44 @@ impl<'a> Lower<'a> {
             .iconst(self.ptr, std::ptr::from_ref::<GlobalCache>(&cache) as i64);
         self.global_caches.push(cache);
         let callee = self.inline_callable();
+        // `Cls.CONST`: the constant the attribute site's stamp holds, in one
+        // call; the global's value, and the attribute read below, when the
+        // stamp doesn't hold for it.
+        let attr = pc + 1;
+        if self.code.instructions.get(attr).map(|i| i.op) == Some(OpCode::LoadAttr)
+            && !self.starts.get(attr).copied().unwrap_or(true)
+            && self.ext.stamp_slot(attr).is_some()
+            && !crate::property_site(self.ext, attr)
+            && self.plan_at(attr).is_none()
+        {
+            let r = self
+                .call(
+                    h_inline_global_attr as *const () as usize,
+                    &[self.st, callee, c],
+                    true,
+                )
+                .expect("returns");
+            let pending = self.b.ins().icmp_imm(IntCC::Equal, r, 1);
+            let read = self.b.create_block();
+            let fused = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.ins().brif(pending, read, &[], fused, &[]);
+            self.b.set_cold_block(read);
+            self.b.switch_to_block(fused);
+            let (vs, depth) = (self.vs.clone(), self.depth);
+            self.after_helper(r);
+            self.push(Item::Mem(slot));
+            self.set_last(attr);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(read);
+            self.vs = vs;
+            self.depth = depth;
+            self.load_attr_shared(attr, Item::Mem(slot));
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.skip_to = Some(attr);
+            return true;
+        }
         let r = self
             .call(
                 h_inline_global as *const () as usize,
@@ -3033,6 +3072,66 @@ unsafe extern "C" fn h_inline_global(
             }
             if inline_global_miss(st, f, site) {
                 return 0;
+            }
+        }
+        let c = &*site;
+        left(st, c.pc, c.last, c.len as usize)
+    }
+}
+
+/// [`h_inline_global`] at a `LOAD_GLOBAL` its `LOAD_ATTR` follows: `0` the
+/// constant the attribute site's stamp holds for the global, a class, at
+/// its version (see `global_cls_attr`), past both; `1` the global's value
+/// pushed, for the attribute read to follow; anything else a status, as
+/// [`h_inline_global`]'s.
+///
+/// # Safety
+///
+/// As [`h_inline_global`]'s; the site's `ext` is its code's.
+#[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
+unsafe extern "C" fn h_inline_global_attr(
+    st: *mut State,
+    callee: *const Object,
+    site: *mut GlobalCache,
+) -> u32 {
+    // SAFETY: as `h_inline_global`'s.
+    unsafe {
+        let c = &*site;
+        if let Object::Function(f) = &*callee {
+            let stamp = |data: u64| {
+                (data as *const u8)
+                    .add(DICT_STAMP as usize)
+                    .cast::<u64>()
+                    .read()
+            };
+            let hit = std::ptr::from_ref(&f.globals).cast::<u64>().read() == c.globals
+                && stamp(c.gdata) == c.gstamp
+                && (c.builtins == 0
+                    || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
+                        && stamp(c.bdata) == c.bstamp
+                        && !(*(*st).interp).globals_missing_gate()));
+            if hit || inline_global_miss(st, f, site) {
+                let c = &*site;
+                let at = (*st).stack.add(c.len as usize);
+                let v = &*(c.value as *const Object);
+                if let Object::Type(cls) = v {
+                    let ext = &*(c.ext as *const crate::CodeConstObjects);
+                    if let Some(r) = ext
+                        .stamp_slot(c.pc as usize + 1)
+                        .and_then(|s| crate::class_attr_hit(s, cls))
+                    {
+                        if !hit {
+                            // (The miss pushed the class.)
+                            std::ptr::drop_in_place(at);
+                        }
+                        at.write(r);
+                        return 0;
+                    }
+                }
+                if hit {
+                    at.write(crate::clone_hot(v));
+                }
+                return 1;
             }
         }
         let c = &*site;
