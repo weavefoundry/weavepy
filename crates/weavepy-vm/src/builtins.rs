@@ -13769,7 +13769,6 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
                 | '\u{2029}'
         )
     };
-    let mut out: Vec<Object> = Vec::new();
     let mut start = 0;
     // An exact ASCII string's lines, by byte, each piece built in place.
     if matches!(args.first(), Some(Object::Str(_)))
@@ -13786,6 +13785,9 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
                 return Ok(new_str_split_list(vec![whole.clone()]));
             }
         }
+        // (Room for a dozen lines at once, as CPython's split results
+        // preallocate.)
+        let mut out: Vec<Object> = Vec::with_capacity(12);
         while i < b.len() {
             if matches!(b[i], b'\n' | b'\r' | 0x0b | 0x0c | 0x1c | 0x1d | 0x1e) {
                 let mut end = i + 1;
@@ -13804,6 +13806,7 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
         }
         return Ok(new_str_split_list(out));
     }
+    let mut out: Vec<Object> = Vec::new();
     let mut iter = s.char_indices().peekable();
     while let Some((i, c)) = iter.next() {
         if is_break(c) {
@@ -19666,7 +19669,9 @@ pub(crate) fn bytearray_append_leaf(args: &[Object]) -> Option<Result<Object, Ru
     if crate::object::bytearray_is_exported(b) {
         return None;
     }
-    b.try_borrow_mut().ok()?.push(*v as u8);
+    // SAFETY: a push that runs no code; the view ends with it (a buffer
+    // borrowed elsewhere declines to the full method).
+    unsafe { b.peek_mut() }?.push(*v as u8);
     Some(Ok(Object::None))
 }
 

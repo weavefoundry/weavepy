@@ -5898,6 +5898,20 @@ branch and pull request.
     macOS a four-item `for j, (x, y) in enumerate(zip(a, b))` loop costs
     1,930 instructions an item, from 2,706 (CPython 1,310), and a
     one-item loop 5,383 a run, from 7,602 (CPython 3,638).
+  - `{**a, **b}` merges under plain views of the two dicts instead of
+    borrow guards, the first copy keeping room for five entries (as
+    CPython's smallest table does) so the second merge doesn't grow it,
+    and the second stamping the target once instead of per key: 908 to
+    614 instructions a merge on macOS (CPython 383). A `bytearray` or
+    `frozenset` method site caches its builtin method by the receiver's
+    kind, as a tuple's or a `bytes` object's does, and compiled code
+    skips the fused `x.m(...)` helper that declines such receivers;
+    `bytearray.append` pushes under a plain view. `ba.append(j)` costs
+    559 instructions, from 732 (CPython 564). List comparison and dict
+    `|` read their operands under plain views too (`==` over two
+    four-item lists 587 to 458, CPython 466), and `str.splitlines`
+    sizes its result for a dozen lines up front, as CPython's split
+    results do.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

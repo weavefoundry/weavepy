@@ -27385,6 +27385,7 @@ impl<'a> Lower<'a> {
                     if !self.inlining()
                         && self.simple_call_ahead(pc + 2)
                         && !self.inst_native_call_ahead(pc)
+                        && !crate::method_site_other_builtin(self.ext, pc + 1)
                     {
                         self.method_call(pc)
                     }
@@ -31051,7 +31052,9 @@ impl<'a> Lower<'a> {
             // of a float, `t.count(v)` of a tuple, `b.decode()`.
             16.. => match tag - 16 {
                 4 => Object::new_tuple(Vec::new()).tag(),
+                6 => Object::new_frozenset_from([]).tag(),
                 7 => Object::new_bytes(Vec::new()).tag(),
+                8 => Object::new_bytearray(Vec::new()).tag(),
                 9 => self.tags.int,
                 11 => self.tags.boolean,
                 12 => self.tags.float,

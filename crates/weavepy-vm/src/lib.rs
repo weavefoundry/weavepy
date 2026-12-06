@@ -25221,32 +25221,38 @@ impl Interpreter {
                 if crate::capi_watchers::dicts_active() || Rc::ptr_eq(target, src) {
                     return None;
                 }
-                // (Through the borrows, as the core loop's arm: the target's
-                // write barrier sees the merge.)
-                let (Ok(mut t), Ok(s)) = (target.try_borrow_mut(), src.try_borrow()) else {
+                // SAFETY: two distinct dicts, neither borrowed; nothing
+                // below runs code (string keys compare without it), and the
+                // target's write barrier still sees the merge through
+                // `DictData`'s own `DerefMut`.
+                let (Some(t), Some(s)) = (unsafe { target.peek_mut() }, unsafe { src.peek() })
+                else {
                     return None;
                 };
                 let str_keys = |d: &DictData| d.keys().all(|k| matches!(k.0, Object::Str(_)));
                 // (A keyword splat's keys must be strings: the full
                 // handler raises for any other.)
-                if t.is_empty() && (ins.arg & 1 == 0 || str_keys(&s)) {
+                if t.is_empty() && (ins.arg & 1 == 0 || str_keys(s)) {
                     // (`{**d}`, `f(**kw)`: the source's table copied whole,
                     // its keys hashed already and none repeated, so nothing
-                    // compares them.)
-                    let map: &mut crate::object::DictMap = &mut t;
-                    map.clone_from(&s);
+                    // compares them. A small copy keeps room for five
+                    // entries, as CPython's smallest table does, so a later
+                    // `**` merge (`{**a, **b}`) doesn't grow it again.)
+                    let map: &mut crate::object::DictMap = t;
+                    *map = s.clone_with_room(5usize.saturating_sub(s.len()));
                 } else {
-                    if !str_keys(&s)
-                        || !str_keys(&t)
+                    if !str_keys(s)
+                        || !str_keys(t)
                         || (ins.arg & 1 != 0 && s.keys().any(|k| t.contains_key(k)))
                     {
                         return None;
                     }
+                    let map: &mut crate::object::DictMap = t;
+                    map.reserve(s.len());
                     for (k, v) in s.iter() {
-                        t.insert(k.clone(), v.clone());
+                        map.insert(k.clone(), v.clone());
                     }
                 }
-                drop((t, s));
                 // SAFETY: the source leaves the stack.
                 unsafe { drop_hot(base.add(len - 1).read()) };
                 Some(len - 1)
@@ -91099,18 +91105,19 @@ pub(crate) fn dict_union_plain(a: &Object, b: &Object) -> Option<Object> {
     if crate::capi_watchers::dicts_active() {
         return None;
     }
-    let (Ok(x), Ok(y)) = (x.try_borrow(), y.try_borrow()) else {
+    // SAFETY: reads that run no code (the keys hash and compare natively,
+    // checked first), ending before the result is built.
+    let (Some(x), Some(y)) = (unsafe { x.peek() }, unsafe { y.peek() }) else {
         return None;
     };
     let reentrant = |d: &DictData| d.keys().any(|k| crate::object::dict_key_is_reentrant(&k.0));
-    if reentrant(&y) || (!y.is_empty() && reentrant(&x)) {
+    if reentrant(y) || (!y.is_empty() && reentrant(x)) {
         return None;
     }
     let mut map = x.clone_with_room(y.len());
     for (k, v) in y.iter() {
         map.insert(k.clone(), v.clone());
     }
-    drop((x, y));
     let out = Object::Dict(Rc::new(RefCell::new(DictData::from(map))));
     gc_trace::track_built(&out);
     Some(out)
@@ -97936,6 +97943,21 @@ pub(crate) fn method_site_in_place(ext: &CodeConstObjects, pc: usize) -> bool {
                 MethodSlotFn::Builtin(_) | MethodSlotFn::Leaf(..)
             )
         })
+}
+
+/// Whether the method-load site at `pc` last resolved a builtin method of a
+/// receiver kind other than a list, dict, set or str (`ba.append(x)` of a
+/// `bytearray`): the fused `x.m(...)` arm (`core_local_method`) declines
+/// those receivers, so compiled code loads the method and calls it apart.
+pub(crate) fn method_site_other_builtin(ext: &CodeConstObjects, pc: usize) -> bool {
+    ext.method_slot(pc).is_some_and(|slot| {
+        // SAFETY: GIL-serialized; the borrow ends here.
+        matches!(
+            unsafe { &*slot.0.get() },
+            (v, MethodSlotFn::Builtin(_))
+                if v & MethodSlot::BUILTIN_TAG != 0 && v & !MethodSlot::BUILTIN_TAG >= 16
+        )
+    })
 }
 
 /// Whether the method-load site at `pc` calls a Python function that runs
@@ -105073,22 +105095,15 @@ fn long_cmp_int(x: &num_bigint::BigInt, y: i64) -> std::cmp::Ordering {
 /// else the lengths), with no element able to run Python code. `None`
 /// for any other operands, or nesting past a small depth.
 fn native_seq_compare(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
-    fn items(o: &Object) -> Option<crate::sync::Ref<'_, Vec<Object>>> {
-        match o {
-            Object::List(l) => l.try_borrow().ok(),
-            _ => None,
-        }
-    }
     if depth > 8 {
         return None;
     }
-    let lists;
     let (xs, ys): (&[Object], &[Object]) = match (a, b) {
         (Object::Tuple(x), Object::Tuple(y)) => (x, y),
-        (Object::List(_), Object::List(_)) => {
-            lists = (items(a)?, items(b)?);
-            (&lists.0, &lists.1)
-        }
+        // SAFETY: reads that run no code (every comparison below is
+        // native), ending with this call; a list borrowed for writing
+        // declines to the full comparison.
+        (Object::List(x), Object::List(y)) => unsafe { (x.peek()?, y.peek()?) },
         _ => return None,
     };
     // (Sequences of different lengths are unequal whatever they hold, as
