@@ -16158,7 +16158,9 @@ pub(crate) fn dict_getitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
         return None;
     };
     let probe = crate::object::LeafProbe::new(key)?;
-    let d = leaf_dict_of(recv)?.try_borrow().ok()?;
+    // SAFETY: a probe that compares natively, the value cloned out before
+    // the view ends.
+    let d = unsafe { leaf_dict_of(recv)?.peek() }?;
     d.get(&probe).map(|v| Ok(v.clone()))
 }
 
@@ -16178,10 +16180,11 @@ pub(crate) fn dict_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeErr
     }
     let probe = crate::object::LeafProbe::new(key)?;
     let cell = leaf_dict_of(recv)?;
-    let mut m = cell.try_borrow_mut().ok()?;
+    // SAFETY: the removal compares natively and releases nothing while the
+    // view lives (the removed key leaves after the watchers hear of it).
+    let m = unsafe { cell.peek_mut() }?;
     match m.lazy_remove_entry(&probe) {
         Some((k, v)) => {
-            drop(m);
             crate::object::dict_watch_bump(cell);
             crate::object::dict_mutation_event(cell);
             drop(k);
@@ -16225,7 +16228,9 @@ pub(crate) fn dict_setitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
     }
     let probe = crate::object::LeafProbe::new(key)?;
     let cell = leaf_dict_of(recv)?;
-    let mut d = cell.try_borrow_mut().ok()?;
+    // SAFETY: the probe compares natively and the store keeps the old value
+    // until the view has ended, so nothing runs while it lives.
+    let d = unsafe { cell.peek_mut() }?;
     let (old, changed, added) = match d.probe_entry(&probe) {
         crate::dictmap::ProbeEntry::Occupied(e) => {
             let old = std::mem::replace(e.into_mut(), value.clone());
@@ -16240,7 +16245,6 @@ pub(crate) fn dict_setitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             (None, true, true)
         }
     };
-    drop(d);
     if added {
         crate::object::dict_watch_bump(cell);
     }
@@ -16266,7 +16270,10 @@ pub(crate) fn dict_setdefault_leaf(args: &[Object]) -> Option<Result<Object, Run
     }
     let probe = crate::object::LeafProbe::new(key)?;
     let cell = leaf_dict_of(recv)?;
-    let mut d = cell.try_borrow_mut().ok()?;
+    // SAFETY: nothing below runs code while the view lives (the probe
+    // compares natively, and the insert stores clones); it ends before the
+    // watchers hear of the change. A dict borrowed elsewhere declines.
+    let d = unsafe { cell.peek_mut() }?;
     match d.probe_entry(&probe) {
         // (A default that dies unused is released with the call's operands,
         // which reap a finalizer only on the full path: one that could
@@ -16284,7 +16291,6 @@ pub(crate) fn dict_setdefault_leaf(args: &[Object]) -> Option<Result<Object, Run
             }
             let v = default.cloned().unwrap_or(Object::None);
             e.insert(DictKey(key.clone()), v.clone());
-            drop(d);
             crate::object::dict_watch_bump(cell);
             crate::object::dict_mutation_event(cell);
             Some(Ok(v))

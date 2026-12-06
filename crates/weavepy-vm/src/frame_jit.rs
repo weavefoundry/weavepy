@@ -5484,7 +5484,30 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                     }
                     _ => match fresh_pair(st, it) {
                         Some(pair) => pair,
-                        None => return 3,
+                        None => {
+                            // An items view at its end, as the unfused step
+                            // ends it (its dict let go, so a shared iterator
+                            // stays exhausted; a decline consumed nothing):
+                            // the iterator leaves the stack, and the loop
+                            // ends.
+                            let ended = rc.peek_mut().is_some_and(|v| {
+                                matches!(
+                                    v,
+                                    PyIterator::DictKeys {
+                                        kind: crate::object::DictViewKind::Items,
+                                        ..
+                                    }
+                                ) && matches!(
+                                    Interpreter::core_dict_next(v, true, true),
+                                    crate::DictStep::Exhausted
+                                )
+                            });
+                            if !ended {
+                                return 3;
+                            }
+                            drop(it.read());
+                            return 2;
+                        }
                     },
                 }
             }

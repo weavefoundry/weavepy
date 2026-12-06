@@ -1589,6 +1589,13 @@ impl crate::types::PyInstance {
                 .get(&crate::object::StrKeyHashed { s: name, hash })
                 .cloned(),
             None => {
+                // SAFETY: a read that runs no code (the split names compare
+                // as exact strings), the value cloned out before the view
+                // ends.
+                if let Some(s) = unsafe { self.dict.split_cell().peek() } {
+                    let i = s.position_hashed(name, hash)?;
+                    return s.get_index(i).map(|(_, v)| v.clone());
+                }
                 let s = self.dict.split_cell().try_borrow().ok()?;
                 let i = s.position_hashed(name, hash)?;
                 s.get_index(i).map(|(_, v)| v.clone())

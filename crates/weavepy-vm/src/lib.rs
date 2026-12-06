@@ -38511,7 +38511,27 @@ impl Interpreter {
                     }
                     return Some(v);
                 }
-                cls.lookup(name)
+                // (The instance holds none: the class's value, bound or
+                // answered as below, without probing the instance again.)
+                match cls.lookup(name) {
+                    Some(Object::Function(_)) if probe => return Some(Object::Bool(true)),
+                    Some(f @ Object::Function(_)) => {
+                        return Some(Object::BoundMethod(Rc::new(BoundMethod::new(
+                            recv.clone(),
+                            f,
+                        ))));
+                    }
+                    Some(
+                        v @ (Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Bool(_)
+                        | Object::None
+                        | Object::Str(_)
+                        | Object::Bytes(_)
+                        | Object::Tuple(_)),
+                    ) => return Some(v),
+                    other => other,
+                }
             }
             None => {
                 let on_class = cls.lookup(name);

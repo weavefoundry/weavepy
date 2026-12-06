@@ -5912,6 +5912,16 @@ branch and pull request.
     four-item lists 587 to 458, CPython 466), and `str.splitlines`
     sizes its result for a dozen lines up front, as CPython's split
     results do.
+  - `getattr(obj, name)` of a plain class value the instance doesn't
+    shadow answers from the class once the instance misses, instead of
+    probing the instance a second time, and an instance's split
+    attributes are read under a plain view: `getattr(k, "a")` costs 846
+    instructions on macOS, from 1,191. A fused `for k, v in d.items()`
+    loop takes the view's end in place (its dict let go, as the unfused
+    step lets it go) instead of stepping it again through three helpers,
+    603 instructions an item from 673 (CPython 668). `dict.setdefault`,
+    `__getitem__`, `__setitem__` and `pop` called as methods work under
+    plain views of the dict.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
