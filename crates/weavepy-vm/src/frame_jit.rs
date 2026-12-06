@@ -12314,6 +12314,19 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                     (*st).stack.add(slot).write(v);
                     return 0;
                 }
+                // A natively served value's public field (`td.days`), read
+                // off its packed state: every read of one comes here (the
+                // site keeps nothing for it), and with the class's own
+                // fields verified and the default `__getattribute__`, no
+                // lane below answers otherwise, so it goes first.
+                let native = inst.cls_raw().native_kind.get() != 0;
+                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
+                if native_first {
+                    if let Some(v) = native_field_read(site, inst) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
+                }
                 // A `threading.local`'s native `__getattribute__`, which
                 // answers every read of it: called first, past lanes that
                 // serve only the default lookup.
@@ -12376,11 +12389,11 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                     (*st).stack.add(slot).write(v);
                     return 0;
                 }
-                // A natively served value's public field (`dt.hour`), read
-                // off its packed state: every read of one comes here (the
-                // site keeps nothing for it), so it goes ahead of the
-                // lanes that probe the site's other memos.
-                if inst.cls_raw().native_kind.get() != 0 {
+                // A natively served value's public field (`dt.hour`) under
+                // a `__getattribute__` override, ahead of the lanes that
+                // probe the site's other memos (with the default one, it
+                // was tried first, above).
+                if native && !native_first {
                     if let Some(v) = native_field_read(site, inst) {
                         (*st).stack.add(slot).write(v);
                         return 0;
@@ -13398,6 +13411,17 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                         return read_done(st, site, slot);
                     }
                 }
+                // A natively served value's public field (`(a - b).days`),
+                // first, as `attr_local_slow` reads it.
+                let native = inst.cls_raw().native_kind.get() != 0;
+                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
+                if native_first {
+                    if let Some(v) = native_field_read(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
+                }
                 // A `threading.local`'s native `__getattribute__`, as
                 // `attr_local_slow` calls it first.
                 if let Some(r) = native_hook_first(st, site, at, false, inst) {
@@ -13439,9 +13463,10 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     return read_done(st, site, slot);
                 }
                 // A natively served value's public field (`d.year` of a
-                // global or of an attribute's value), as `attr_local_slow`
-                // reads it ahead of the site's memos.
-                if inst.cls_raw().native_kind.get() != 0 {
+                // global or of an attribute's value) under a
+                // `__getattribute__` override, as `attr_local_slow` reads
+                // it ahead of the site's memos.
+                if native && !native_first {
                     if let Some(v) = native_field_read(site, inst) {
                         if receiver_leaves(at, v) {
                             return read_done(st, site, slot);

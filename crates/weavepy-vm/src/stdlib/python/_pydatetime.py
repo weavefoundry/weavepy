@@ -832,9 +832,15 @@ class timedelta:
         self._hashcode = -1
         # Mirror into the public member-descriptor slots (the C struct
         # fields); the value is immutable after construction.
-        self.days = d
-        self.seconds = s
-        self.microseconds = us
+        if cls is timedelta:
+            self.days = d
+            self.seconds = s
+            self.microseconds = us
+        else:
+            # WeavePy: a subclass may shadow a field (a `days` property),
+            # so the stores go through the base's own member descriptors,
+            # as the C type fills its struct.
+            _td_fill_fields(self, d, s, us)
         return self
 
     def __repr__(self):
@@ -1023,6 +1029,15 @@ timedelta.min = timedelta(-999999999)
 timedelta.max = timedelta(days=999999999, hours=23, minutes=59, seconds=59,
                           microseconds=999999)
 timedelta.resolution = timedelta(microseconds=1)
+
+_TD_FIELDS = (timedelta.__dict__['days'], timedelta.__dict__['seconds'],
+              timedelta.__dict__['microseconds'])
+
+def _td_fill_fields(self, d, s, us):
+    days, seconds, microseconds = _TD_FIELDS
+    days.__set__(self, d)
+    seconds.__set__(self, s)
+    microseconds.__set__(self, us)
 
 class date:
     """Concrete date type.

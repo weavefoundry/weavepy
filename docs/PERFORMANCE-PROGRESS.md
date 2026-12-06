@@ -5753,6 +5753,23 @@ branch and pull request.
     function: each body held a loop that never ran, which keeps the frame
     JIT waiting for tier 2 for about 38,000 calls (lowering that wait was
     a battery wash, so such loops move to helpers instead).
+  - More bodies lose a loop that most calls never run: `copy.copy` now
+    goes through a shallow twin of `_reconstruct` whose item and slot
+    loops are helpers (a plain instance's copy 20,759 to 14,915 over its
+    first 4,000 copies, and a little faster for good), and the same split
+    applies to `inspect.unwrap` (every `signature()` call),
+    `configparser`'s `_unify_values` (every `get()`), the `Counter`
+    tally's Python fallback, and `typing._eval_type`. A scan of the
+    battery now finds no function left waiting for tier 2. A compiled
+    read of a `datetime` value's field goes to its packed state first
+    when the class keeps the default `__getattribute__` (`td.days` 742
+    to 503, against CPython's 478), and constructing a `timedelta`
+    subclass that overrides a field with a property no longer fails.
+    `ContextVar.reset` and stores into a context no longer flag pending
+    work after every call, which had made compiled code leave the loop
+    each time, and `set`, `reset`, and `Context.run` check their receiver
+    and read their slots by the native layout (a set-and-reset pair
+    4,744 to 3,504; `ctx.run(len, s)` 1,562 to 1,344).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

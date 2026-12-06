@@ -4535,6 +4535,30 @@ impl SlotStorage {
         Some(std::array::from_fn(|i| &values[i]))
     }
 
+    /// The first `N` values, mutably, when the store is laid out with
+    /// `layout` itself (a native type's own instances, built over the
+    /// layout it keeps): no name comparison. `None` for any other store,
+    /// or one with an unset value among them.
+    #[inline(always)]
+    pub fn own_layout_mut<const N: usize>(
+        &mut self,
+        layout: &SharedSlice<DictKey>,
+    ) -> Option<[&mut Object; N]> {
+        let SlotsMut::Fixed(have, values) = self.view_mut() else {
+            return None;
+        };
+        if SharedSlice::word(have) != SharedSlice::word(layout) {
+            return None;
+        }
+        let values = values.get_mut(..N)?;
+        if values.iter().any(|v| matches!(v, Object::Unbound)) {
+            return None;
+        }
+        let base = values.as_mut_ptr();
+        // SAFETY: `N` distinct in-range values, borrowed from `self` for
+        // the result's lifetime.
+        Some(std::array::from_fn(|i| unsafe { &mut *base.add(i) }))
+    }
     /// [`Self::leading_memo_hit`], mutably.
     #[inline(always)]
     pub fn leading_memo_hit_mut<const N: usize>(

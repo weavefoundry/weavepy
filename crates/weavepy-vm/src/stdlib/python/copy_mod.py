@@ -102,7 +102,9 @@ def copy(x):
 
     if isinstance(rv, str):
         return x
-    return _reconstruct(x, None, *rv)
+    # WeavePy: `_reconstruct`'s shallow half, its loops in helpers (see
+    # `_reconstruct_shallow`).
+    return _reconstruct_shallow(x, *rv)
 
 
 _copy_atomic_types = {types.NoneType, int, float, bool, complex, str, tuple,
@@ -284,6 +286,45 @@ def _reconstruct(x, memo, func, args,
             for key, value in dictiter:
                 y[key] = value
     return y
+
+def _reconstruct_shallow(x, func, args,
+                         state=None, listiter=None, dictiter=None):
+    # WeavePy: `_reconstruct(x, None, ...)` for `copy()`. A body with loops
+    # that never run (a plain instance's copy has no slot state or items)
+    # waits for the loop optimizer to compile it, running interpreted for
+    # thousands of copies; here the loops are in helpers, which run only
+    # when their loop does. (None of them calls `deepcopy`, so a deep copy's
+    # recursion depth is `_reconstruct`'s, unchanged.)
+    y = func(*args)
+    if state is not None:
+        if hasattr(y, '__setstate__'):
+            y.__setstate__(state)
+        else:
+            if isinstance(state, tuple) and len(state) == 2:
+                state, slotstate = state
+            else:
+                slotstate = None
+            if state is not None:
+                y.__dict__.update(state)
+            if slotstate is not None:
+                _set_slot_state(y, slotstate)
+    if listiter is not None:
+        _append_items(y, listiter)
+    if dictiter is not None:
+        _set_items(y, dictiter)
+    return y
+
+def _set_slot_state(y, slotstate):
+    for key, value in slotstate.items():
+        setattr(y, key, value)
+
+def _append_items(y, listiter):
+    for item in listiter:
+        y.append(item)
+
+def _set_items(y, dictiter):
+    for key, value in dictiter:
+        y[key] = value
 
 del types, weakref
 

@@ -109,6 +109,13 @@ def _count_elements(mapping, iterable):
     # like `Counter`) is tallied natively, as CPython's C helper does.
     if _count_elements_native(mapping, iterable):
         return
+    _count_elements_py(mapping, iterable)
+
+
+def _count_elements_py(mapping, iterable):
+    # (Its own function: a loop that never runs in the caller's body, the
+    # native tally answering, would leave that body interpreted for
+    # thousands of calls while the loop optimizer waits for it.)
     mapping_get = mapping.get
     for elem in iterable:
         mapping[elem] = mapping_get(elem, 0) + 1

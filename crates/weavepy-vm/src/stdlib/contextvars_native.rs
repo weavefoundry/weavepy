@@ -456,6 +456,32 @@ fn var_receiver<'a>(
     }
 }
 
+/// The state on the class of `args[0]` when that's an exact instance of
+/// the class `pick` selects, borrowed in place (no clone of the state,
+/// as [`installed_as`] makes): `None` for anything else, which takes the
+/// checked path and its error.
+fn lean_state(args: &[Object], pick: fn(&State) -> &Rc<TypeObject>) -> Option<&State> {
+    match args.first() {
+        Some(Object::Instance(i)) => i
+            .cls_raw()
+            .native_ext
+            .get()
+            .and_then(|e| e.downcast_ref::<State>())
+            .filter(|st| std::ptr::eq(i.cls_raw(), Rc::as_ptr(pick(st)))),
+        _ => None,
+    }
+}
+
+/// The layout natively built contexts of `ctx`'s class share, when its
+/// class is an installed `Context` (or a subclass of one).
+fn context_layout(ctx: &PyInstance) -> Option<&SharedSlice<DictKey>> {
+    ctx.cls_raw()
+        .native_ext
+        .get()
+        .and_then(|e| e.downcast_ref::<State>())
+        .map(|st| &st.context_layout)
+}
+
 /// The state an [`Ext`] from [`installed_as`] holds.
 fn st(ext: &Ext) -> &State {
     ext.downcast_ref::<State>()
@@ -532,10 +558,16 @@ fn var_get(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// Write `var = value` into `ctx`'s mapping, copying it first if another
 /// context shares it. Returns the previous value (or `missing`).
-fn ctx_store(ctx: &PyInstance, var: &Object, value: Option<Object>, missing: &Object) -> Object {
+fn ctx_store(st: &State, ctx: &PyInstance, var: &Object, value: Option<Object>) -> Object {
+    let missing = &st.missing;
     bump();
     let mut slots = ctx.slots.borrow_mut();
-    let Some(slot) = slots.get_hinted_mut(CTX_DATA, "_data") else {
+    // (A natively built context's own layout, read without the name.)
+    let slot = match slots.own_layout_mut::<1>(&st.context_layout) {
+        Some([slot]) => Some(slot),
+        None => slots.get_hinted_mut(CTX_DATA, "_data"),
+    };
+    let Some(slot) = slot else {
         return missing.clone();
     };
     let shared = match slot {
@@ -561,10 +593,10 @@ fn ctx_store(ctx: &PyInstance, var: &Object, value: Option<Object>, missing: &Ob
         None => d.borrow_mut().shift_remove(&key),
     };
     drop(slots);
-    if released.is_some() {
-        drop(released);
-        crate::gc_trace::mark_maybe_dead();
-    }
+    // (A finalizer the release queues marks the thread's pending work
+    // itself; marking it here regardless would only make compiled code
+    // leave after every store.)
+    drop(released);
     old.unwrap_or_else(|| missing.clone())
 }
 
@@ -578,15 +610,21 @@ pub(crate) fn set_untokened(var: &Object, value: Object) -> Option<()> {
     let Object::Instance(ci) = &ctx else {
         return None;
     };
-    let old = ctx_store(ci, var, Some(value), &st.missing);
+    let old = ctx_store(st, ci, var, Some(value));
     drop(old);
     Some(())
 }
 
 /// `ContextVar.set(value)`.
 fn var_set(args: &[Object]) -> Result<Object, RuntimeError> {
-    let (_, ext) = var_receiver(args, "set")?;
-    let st = st(&ext);
+    let owned;
+    let st = match lean_state(args, |st| &st.var_cls) {
+        Some(st) => st,
+        None => {
+            owned = var_receiver(args, "set")?;
+            st(&owned.1)
+        }
+    };
     let [var, value] = args else {
         return Err(type_error(format!(
             "ContextVar.set() takes exactly one argument ({} given)",
@@ -597,14 +635,20 @@ fn var_set(args: &[Object]) -> Result<Object, RuntimeError> {
     let Object::Instance(ci) = &ctx else {
         unreachable!("the current context is an instance")
     };
-    let old = ctx_store(ci, var, Some(value.clone()), &st.missing);
+    let old = ctx_store(st, ci, var, Some(value.clone()));
     Ok(new_token(st, var.clone(), old, ctx.clone()))
 }
 
 /// `ContextVar.reset(token)`.
 fn var_reset(args: &[Object]) -> Result<Object, RuntimeError> {
-    let (_, ext) = var_receiver(args, "reset")?;
-    let st = st(&ext);
+    let owned;
+    let st = match lean_state(args, |st| &st.var_cls) {
+        Some(st) => st,
+        None => {
+            owned = var_receiver(args, "reset")?;
+            st(&owned.1)
+        }
+    };
     let [var, token] = args else {
         return Err(type_error(format!(
             "ContextVar.reset() takes exactly one argument ({} given)",
@@ -621,20 +665,25 @@ fn var_reset(args: &[Object]) -> Result<Object, RuntimeError> {
         unreachable!()
     };
     let (tvar, told, tused, tctx) = {
-        let s = ti.slots.borrow();
-        (
-            s.get_hinted(TOK_VAR, "_var")
-                .cloned()
-                .unwrap_or(Object::None),
-            s.get_hinted(TOK_OLD, "_old")
-                .cloned()
-                .unwrap_or(Object::None),
-            s.get_hinted(TOK_USED, "_used")
-                .is_some_and(Object::is_truthy),
-            s.get_hinted(TOK_CTX, "_ctx")
-                .cloned()
-                .unwrap_or(Object::None),
-        )
+        let mut s = ti.slots.borrow_mut();
+        // (A natively built token's own layout, read without the names.)
+        if let Some([v, o, u, c]) = s.own_layout_mut::<4>(&st.token_layout) {
+            (v.clone(), o.clone(), u.is_truthy(), c.clone())
+        } else {
+            (
+                s.get_hinted(TOK_VAR, "_var")
+                    .cloned()
+                    .unwrap_or(Object::None),
+                s.get_hinted(TOK_OLD, "_old")
+                    .cloned()
+                    .unwrap_or(Object::None),
+                s.get_hinted(TOK_USED, "_used")
+                    .is_some_and(Object::is_truthy),
+                s.get_hinted(TOK_CTX, "_ctx")
+                    .cloned()
+                    .unwrap_or(Object::None),
+            )
+        }
     };
     if tused {
         return Err(runtime_error(format!(
@@ -655,8 +704,15 @@ fn var_reset(args: &[Object]) -> Result<Object, RuntimeError> {
             repr(token)
         )));
     }
-    if let Some(slot) = ti.slots.borrow_mut().get_hinted_mut(TOK_USED, "_used") {
-        *slot = Object::Bool(true);
+    {
+        let mut s = ti.slots.borrow_mut();
+        let used = match s.own_layout_mut::<3>(&st.token_layout) {
+            Some([_, _, used]) => Some(used),
+            None => s.get_hinted_mut(TOK_USED, "_used"),
+        };
+        if let Some(slot) = used {
+            *slot = Object::Bool(true);
+        }
     }
     let Object::Instance(ci) = &ctx else {
         unreachable!()
@@ -666,9 +722,9 @@ fn var_reset(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         Some(told)
     };
-    let prev = ctx_store(ci, var, value, &st.missing);
+    let prev = ctx_store(st, ci, var, value);
+    // (As in `ctx_store`: a finalizer this queues marks the pending work.)
     drop(prev);
-    crate::gc_trace::mark_maybe_dead();
     Ok(Object::None)
 }
 
@@ -697,18 +753,19 @@ fn ctx_receiver<'a>(
 fn enter(ctx_obj: &Object, ctx: &PyInstance) -> Result<Object, RuntimeError> {
     {
         let mut slots = ctx.slots.borrow_mut();
-        match slots.get_hinted_mut(CTX_ENTERED, "_entered") {
-            Some(Object::Bool(false)) | None => {}
-            Some(slot) if !slot.is_truthy() => {}
-            Some(_) => {
+        let layout = context_layout(ctx);
+        let entered = match layout.and_then(|l| slots.own_layout_mut::<2>(l)) {
+            Some([_, entered]) => Some(entered),
+            None => slots.get_hinted_mut(CTX_ENTERED, "_entered"),
+        };
+        match entered {
+            Some(slot) if slot.is_truthy() => {
                 drop(slots);
                 return Err(runtime_error(format!(
                     "cannot enter context: {} is already entered",
                     repr(ctx_obj)
                 )));
             }
-        }
-        match slots.get_hinted_mut(CTX_ENTERED, "_entered") {
             Some(slot) => *slot = Object::Bool(true),
             None => {
                 slots.insert("_entered", Object::Bool(true));
@@ -723,12 +780,16 @@ fn enter(ctx_obj: &Object, ctx: &PyInstance) -> Result<Object, RuntimeError> {
 
 /// Undo [`enter`]: restore `prev` as the current context.
 fn exit(ctx: &PyInstance, prev: Object) {
-    if let Some(slot) = ctx
-        .slots
-        .borrow_mut()
-        .get_hinted_mut(CTX_ENTERED, "_entered")
     {
-        *slot = Object::Bool(false);
+        let mut slots = ctx.slots.borrow_mut();
+        let layout = context_layout(ctx);
+        let entered = match layout.and_then(|l| slots.own_layout_mut::<2>(l)) {
+            Some([_, entered]) => Some(entered),
+            None => slots.get_hinted_mut(CTX_ENTERED, "_entered"),
+        };
+        if let Some(slot) = entered {
+            *slot = Object::Bool(false);
+        }
     }
     let me = CURRENT.with(|c| {
         bump();
@@ -739,7 +800,10 @@ fn exit(ctx: &PyInstance, prev: Object) {
 
 /// `Context.run(callable, *args, **kwargs)`.
 fn ctx_run(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    let (ctx, _) = ctx_receiver(args, "run")?;
+    let ctx = match (lean_state(args, |st| &st.context_cls), args.first()) {
+        (Some(_), Some(Object::Instance(i))) => i,
+        _ => ctx_receiver(args, "run")?.0,
+    };
     let Some(f) = args.get(1) else {
         return Err(type_error("run() missing 1 required positional argument"));
     };
