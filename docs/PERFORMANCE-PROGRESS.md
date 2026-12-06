@@ -5770,6 +5770,19 @@ branch and pull request.
     each time, and `set`, `reset`, and `Context.run` check their receiver
     and read their slots by the native layout (a set-and-reset pair
     4,744 to 3,504; `ctx.run(len, s)` 1,562 to 1,344).
+  - Calls that spread a dict into a compiled function stay on the direct
+    path. `f(*args, **kw)` and the forwarding shape `f(x, **kw)` bind the
+    callee's parameters by name and run its native code directly, as a
+    keyword call already did; before, they went through the core loop,
+    which made the calling function register its frame and finish
+    through the slow return (a two-level `f(x, **kw)` forwarder 4,982 to
+    3,720 instructions a call). A plain class called that way
+    (`self.__class__(**changes)`) makes the instance and enters its
+    `__init__` the same way, so `dataclasses.replace` drops from 14,091
+    to 12,280. A merged dict that only the call holds becomes the
+    callee's `**kwargs` itself when every key lands there (`g(**d)` 4,635
+    to 3,169), and `x, = s` of a one-item set or frozenset unpacks in
+    place (`posixpath.commonpath` of two paths 28,600 to 25,300).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

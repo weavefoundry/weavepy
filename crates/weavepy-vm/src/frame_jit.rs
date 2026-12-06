@@ -7355,6 +7355,35 @@ unsafe fn unpack_fast(
             }
             return 0;
         }
+        // `x, = s` of an exact one-item set or frozenset (`isabs, = {...}`
+        // in `posixpath.commonpath`): its item, as iterating it gives it.
+        // (An owned set's release frees no item: the one it holds is on
+        // the stack too, and an exact set has no finalizer.)
+        if n == 1 && matches!(s, Object::Set(_) | Object::FrozenSet(_)) {
+            let one = match s {
+                Object::Set(set) => set
+                    .try_borrow()
+                    .ok()
+                    .filter(|d| d.len() == 1)
+                    .and_then(|d| d.iter().next().map(|k| k.0.clone())),
+                Object::FrozenSet(fs) => {
+                    let mut it = fs.iter();
+                    match (it.next(), it.next()) {
+                        (Some(k), None) => Some(k.0.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(one) = one else {
+                return 1;
+            };
+            if owned != 0 {
+                crate::drop_hot(src.read());
+            }
+            dst.write(one);
+            return 0;
+        }
         let fits = match s {
             Object::Tuple(t) => t.len() == n,
             Object::List(l) => l.peek().is_some_and(|xs| xs.len() == n),
@@ -20551,6 +20580,148 @@ unsafe fn direct_call_kw(
     }
 }
 
+/// The `CALL_FUNCTION_EX` at `pc` (its callee at `start`, the self slot
+/// empty) of a compiled plain function, or of a method bound to one, over
+/// the exact tuple at `items_at` with the plain dict at `kw` as its `**`
+/// mapping: the parameters bound by name before anything is touched (see
+/// `Interpreter::bind_ex_keywords`), and the callee run as a
+/// direct call, so a lazily running caller stays lazy. The tuple, and
+/// with `kw_owned` the dict (an operand slot, which only then may become
+/// the callee's `**kwargs`: see `Interpreter::bind_ex_keywords`), leave
+/// the stack and are released after the call; a `kw` not owned is
+/// borrowed (a forwarding call's `**kwargs` local). `None` touched
+/// nothing.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with `kw` an initialized slot and the switch set.
+#[inline(never)]
+unsafe fn ex_kw_direct(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    items_at: usize,
+    kw: *mut Object,
+    kw_owned: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let (f, receiver) = match (&*base.add(start), &*base.add(start + 1)) {
+            (Object::Function(f), Object::Unbound) => (f, None),
+            (Object::BoundMethod(bm), Object::Unbound) if !bm.redispatch_descriptor => {
+                match &bm.function {
+                    Object::Function(f) => (f, Some(&bm.receiver)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let (Object::Tuple(items), Object::Dict(d)) = (&*base.add(items_at), &*kw) else {
+            return None;
+        };
+        let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+        let callee: &CodeObject = code_rc;
+        // (A frameless leaf runs in place on the frame; replaced defaults
+        // are the general binder's.)
+        if f.defaults_maybe_overridden()
+            || (!callee.has_varargs && !callee.has_varkeywords && crate::fn_is_leaf(f))
+        {
+            return None;
+        }
+        let cells =
+            !callee.cellvars.is_empty() || !callee.freevars.is_empty() || !f.closure.is_empty();
+        if callee.is_generator
+            || callee.is_coroutine
+            || callee.is_async_generator
+            || (cells && callee.cellvars.is_empty() && f.lean_cells_ref(callee).is_none())
+            || !Interpreter::lean_code_ok(callee)
+        {
+            return None;
+        }
+        let ext = crate::code_vm_ext(callee)?;
+        let native = ext.frame_jit.get(callee.varnames.len())?;
+        let interp = &mut *st.interp.cast_mut();
+        let nested = interp.recs.top();
+        if interp.recs.full_at(nested)
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || !native.enters_at(0)
+            || !(*st.sw).calls_ok
+            || crate::tier2_takes_calls(callee)
+        {
+            return None;
+        }
+        let mut locals = Vec::with_capacity(callee.varnames.len());
+        let take = Interpreter::bind_ex_keywords(
+            f,
+            callee,
+            receiver,
+            items,
+            Some(d),
+            kw_owned,
+            &mut locals,
+        )?;
+        let kw_at = locals.len().wrapping_sub(1);
+        crate::fill_unbound(&mut locals, callee.varnames.len());
+        let fp = Rc::as_ptr(f);
+        // A bound method runs as its function (the receiver bound above),
+        // as a `CALL` expands it.
+        let method = receiver.map(|_| {
+            let f = Object::Function(f.clone());
+            base.add(start).replace(f)
+        });
+        // The spread and a stack mapping leave the stack (what the callee
+        // needs of them lives on in its locals), released after the call as
+        // CPython's handler releases them.
+        let spread = base.add(items_at).read();
+        let mut mapping = kw_owned.then(|| kw.read());
+        if take {
+            // (The merged dict takes the `**kwargs` place, left unbound by
+            // the binding.)
+            std::ptr::write(
+                &raw mut locals[kw_at],
+                mapping.take().expect("a stack mapping"),
+            );
+        }
+        let bound = records::enter(
+            st,
+            pc,
+            start,
+            start + 2,
+            fp,
+            code_rc,
+            false,
+            BindArgs::Prebound(&raw mut locals),
+            cells,
+            native.need(),
+            nested,
+            None,
+        );
+        if !bound {
+            if take {
+                kw.write(std::mem::replace(&mut locals[kw_at], Object::Unbound));
+            } else if let Some(m) = mapping {
+                kw.write(m);
+            }
+            base.add(items_at).write(spread);
+            if let Some(m) = method {
+                drop(base.add(start).replace(m));
+            }
+            return None;
+        }
+        let r = records::run(st, nested, native, None);
+        let interp = &*st.interp;
+        if let Some(m) = mapping {
+            interp.release_hot(m);
+        }
+        interp.release_hot(spread);
+        if let Some(m) = method {
+            interp.release_hot(m);
+        }
+        Some(r)
+    }
+}
+
 /// `CALL` of a native method bound to its receiver (`ops`: the bound
 /// method, an empty self slot, the arguments) whose builtin the leaf
 /// registry vouches runs no Python code: its result, or its error, the
@@ -21295,6 +21466,21 @@ unsafe extern "C" fn h_call_ex(
         if let Some(r) = spread_direct(st, pc, start, &mut *site) {
             return r;
         }
+        // Over a tuple and a dict: a direct call bound by name.
+        if matches!(
+            (&*st.stack.add(start + 2), &*st.stack.add(start + 3)),
+            (Object::Tuple(_), Object::Dict(_))
+        ) {
+            let kw = st.stack.add(start + 3);
+            let r = if matches!(&*st.stack.add(start), Object::Type(_)) {
+                records::ctor_ex_direct(st, pc, start, start + 2, kw, true, len, pc)
+            } else {
+                ex_kw_direct(st, pc, start, start + 2, kw, true)
+            };
+            if let Some(r) = r {
+                return r;
+            }
+        }
         // A builtin's: as a `CALL` of the items runs it.
         if let Some(r) = spread_native(st, pc, start) {
             return r;
@@ -21469,6 +21655,17 @@ unsafe extern "C" fn h_call_forward(
             // `Interpreter::try_leaf_call_ex`), which runs on the frame and
             // keeps a lazily running activation lazy.
             if let Some(Object::Dict(d)) = kw.map(|k| &*st.locals.add(k)) {
+                // A compiled callee (or a plain class's `__init__`): bound
+                // from `kwargs` itself and run directly.
+                let at = st.locals.add(kw.unwrap_or_default());
+                let r = if matches!(&*st.stack.add(start), Object::Type(_)) {
+                    records::ctor_ex_direct(st, pc + 3, start, start + 2, at, false, len, pc)
+                } else {
+                    ex_kw_direct(st, pc + 3, start, start + 2, at, false)
+                };
+                if let Some(r) = r {
+                    return r;
+                }
                 st.stack.add(len).write(Object::Dict(d.clone()));
                 let frame = &mut *st.frame;
                 frame.stack.set_len(len + 1);

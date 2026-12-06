@@ -21291,6 +21291,11 @@ impl Interpreter {
         // SAFETY: GIL-serialized raw read of the function's code cell; the
         // stack holds the function (and so the code) across the call.
         let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+        // (No binding below takes `*args` or `**kwargs`: such a callee
+        // declines here, before the leaf checks and the mapping's scan.)
+        if code.has_varargs || code.has_varkeywords {
+            return false;
+        }
         let pure = code_is_pure_leaf(code);
         let depth = crate::recursion::current_depth();
         if !(pure || (kw.is_none() && code_is_effect_leaf(code)))
@@ -21495,36 +21500,98 @@ impl Interpreter {
             return None;
         }
         f.lean_cells_ref(&code)?;
-        let kw = match mapping {
-            Some(d) => Some(d.try_borrow().ok()?),
-            None => None,
-        };
         let act = self.inline_slot();
         // SAFETY: a parked slot's locals storage is its own, and empty.
         let locals = unsafe { act.frame.locals.storage() };
-        let bound = Self::lean_bind_keywords(
-            &f,
-            &code,
-            receiver.as_slice(),
-            items,
-            kw.iter().flat_map(|kw| kw.iter()).map(|(k, v)| (&k.0, v)),
-            locals,
-        );
-        drop(kw);
+        let bound =
+            Self::bind_ex_keywords(&f, &code, receiver.as_ref(), items, mapping, true, locals);
+        let take_kw = bound == Some(true);
         // Past the recursion limit the nested lean path raises.
         let guard = match (bound, crate::recursion::enter()) {
-            (Some(()), crate::recursion::Enter::Ok(guard)) => guard,
+            (Some(_), crate::recursion::Enter::Ok(guard)) => guard,
             _ => {
                 locals.clear();
                 self.inline_unslot(act);
                 return None;
             }
         };
+        if take_kw {
+            // (The merged dict takes the `**kwargs` place, left unbound
+            // above or holding the binder's empty dict, and the operand's
+            // slot holds nothing.)
+            let taken = std::mem::replace(&mut frame.stack[callee_slot + 3], Object::Unbound);
+            if let Some(last) = locals.last_mut() {
+                drop(std::mem::replace(last, taken));
+            }
+        }
         // Committed: the operands leave the stack.
         self.release_call_operands(&mut frame.stack, callee_slot);
         fill_unbound(locals, code.varnames.len());
         frame.pc = pc as u32 + 1;
         Some(self.inline_bind(frame, shell, pc, act, code, Object::Function(f), guard))
+    }
+
+    /// `f(*items, **mapping)` (the receiver first when there is one) bound
+    /// into the empty `out` as [`Self::lean_bind_keywords`] binds it (its
+    /// `None` declines; `out` may hold part of a binding then). With
+    /// `may_take`, a merged dict the call alone holds whose keys all go to
+    /// `**kwargs` (exact strings that name no parameter a keyword could
+    /// bind) becomes the callee's `**kwargs` itself: nothing else can see
+    /// it, so it can't be told from the fresh copy the binder would make.
+    /// `Some(true)` then, the last local left for the caller to fill with
+    /// the dict once the call is committed.
+    fn bind_ex_keywords(
+        f: &PyFunction,
+        code: &CodeObject,
+        receiver: Option<&Object>,
+        items: &[Object],
+        mapping: Option<&Rc<RefCell<DictData>>>,
+        may_take: bool,
+        out: &mut Vec<Object>,
+    ) -> Option<bool> {
+        let take_kw = may_take
+            && code.has_varkeywords
+            && mapping.is_some_and(|d| {
+                let named = &code.varnames[code.posonly_count as usize
+                    ..code.arg_count as usize + code.kwonly_count as usize];
+                Rc::strong_count(d) == 1
+                    && d.try_borrow().is_ok_and(|kw| {
+                        kw.keys().all(|k| match &k.0 {
+                            Object::Str(key) => !named.iter().any(|n| n.as_str() == &**key),
+                            _ => false,
+                        })
+                    })
+            });
+        if take_kw && code.arg_count == 0 && code.kwonly_count == 0 && receiver.is_none() {
+            // (Every positional item goes to `*args`; the dict's place is
+            // filled once the call is committed.)
+            if !items.is_empty() && !code.has_varargs {
+                return None;
+            }
+            if code.has_varargs {
+                out.push(if items.is_empty() {
+                    // The interned empty tuple.
+                    Object::new_tuple(Vec::new())
+                } else {
+                    Object::Tuple(crate::tuple_storage::TupleStorage::from_cloned_slice(items))
+                });
+            }
+            out.push(Object::Unbound);
+            return Some(true);
+        }
+        let kw = match mapping {
+            Some(d) if !take_kw => Some(d.try_borrow().ok()?),
+            _ => None,
+        };
+        Self::lean_bind_keywords(
+            f,
+            code,
+            receiver.map(std::slice::from_ref).unwrap_or_default(),
+            items,
+            kw.iter().flat_map(|kw| kw.iter()).map(|(k, v)| (&k.0, v)),
+            out,
+        )?;
+        Some(take_kw)
     }
 
     /// Bind `f(*head, *rest, **kw)` (`kw` a plain dictionary's or a call

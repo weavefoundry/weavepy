@@ -1435,6 +1435,165 @@ pub(super) unsafe fn ctor_direct_kw(
     }
 }
 
+/// [`ctor_direct_kw`] for a `CALL_FUNCTION_EX` of a plain class over the
+/// exact tuple at `items_at` and the plain dict at `kw`
+/// (`self.__class__(**changes)`), the call at `pc` with its operands from
+/// `start` (the class, its empty self slot) and the stack synced as `len`
+/// deep at `sync_pc` should the instance's allocation run finalizers: the
+/// `__init__`'s parameters bound by name before anything is touched (see
+/// `Interpreter::bind_ex_keywords`, the instance first), the instance
+/// made, and the `__init__` entered directly. The tuple, and with
+/// `kw_owned` the dict (an operand slot, which only then may become the
+/// `__init__`'s `**kwargs`), leave the stack and are released after the
+/// call; a `kw` not owned is borrowed. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`ctor_direct`]'s, with `kw` an initialized slot.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn ctor_ex_direct(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    items_at: usize,
+    kw: *mut Object,
+    kw_owned: bool,
+    len: usize,
+    sync_pc: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let slot = st.stack.add(start);
+        let (Object::Type(ty), Object::Unbound) = (&*slot, &*slot.add(1)) else {
+            return None;
+        };
+        let (Object::Tuple(items), Object::Dict(d)) = (&*st.stack.add(items_at), &*kw) else {
+            return None;
+        };
+        let interp = &mut *st.interp.cast_mut();
+        let nested = interp.recs.top();
+        if st.no_direct
+            || st.sw.is_null()
+            || interp.recs.full_at(nested)
+            || ty.flags.is_builtin
+            || ty.native_kind.get() != 0
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.maybe_dead).get()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Interpreter::metaclass_calls_like_type(ty)
+        {
+            return None;
+        }
+        // SAFETY: a guard-free read of the memoized plan.
+        let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
+        if *ver != ty.attr_version.get() || plan.user_new.is_some() || plan.seeds_exception_args {
+            return None;
+        }
+        let (init, code) = plan.lean_init.as_ref()?;
+        // SAFETY: GIL-serialized raw read of the function's code cell; only
+        // the pointer is compared.
+        if !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
+            || !Interpreter::lean_code_ok(code)
+            || !code.cellvars.is_empty()
+            || code.is_generator
+            || code.is_coroutine
+            || code.is_async_generator
+            || init.defaults_maybe_overridden()
+        {
+            return None;
+        }
+        let ext = crate::code_vm_ext(code)?;
+        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        if !native.enters_at(0) {
+            return None;
+        }
+        let cells = !code.freevars.is_empty() || !init.closure.is_empty();
+        if cells && init.lean_cells_ref(code).is_none() {
+            return None;
+        }
+        let dc = &*st.depth_cell;
+        if dc.get() + 1 > crate::recursion::recursion_limit() {
+            return None;
+        }
+        // (The instance's place holds `None` until it's made.)
+        let mut locals = Vec::with_capacity(code.varnames.len());
+        let take = Interpreter::bind_ex_keywords(
+            init,
+            code,
+            Some(&Object::None),
+            items,
+            Some(d),
+            kw_owned,
+            &mut locals,
+        )?;
+        let kw_at = locals.len().wrapping_sub(1);
+        crate::fill_unbound(&mut locals, code.varnames.len());
+        // Committed: the frame as the core loop's arm has it at the call,
+        // the instance made (a collection it sets off may run finalizers).
+        let native: *const super::Native = native;
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        frame.pc = sync_pc as u32;
+        let (ty, plan) = (ty.clone(), plan.clone());
+        let (init, _) = plan.lean_init.as_ref().expect("checked above");
+        let (inst, tracked) = interp.alloc_lean_instance_obj(&ty, &plan.native);
+        if tracked && crate::gc_trace::maybe_auto_collect() {
+            interp.run_pending_finalizers();
+        }
+        locals[0] = inst.clone();
+        // The spread and a stack mapping leave the stack (what the
+        // `__init__` needs of them lives on in its locals), released after
+        // the call; the function takes the class's slot.
+        let spread = st.stack.add(items_at).read();
+        let mut mapping = kw_owned.then(|| kw.read());
+        if take {
+            std::ptr::write(
+                &raw mut locals[kw_at],
+                mapping.take().expect("a stack mapping"),
+            );
+        }
+        (*st.frame).stack.set_len(start + 2);
+        let cls = slot.replace(Object::Function(Rc::clone(init)));
+        drop(plan);
+        drop(ty);
+        let Object::Function(f) = &*slot else {
+            std::hint::unreachable_unchecked()
+        };
+        let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+        let native = &*native;
+        let bound = enter(
+            st,
+            pc,
+            start,
+            start + 2,
+            Rc::as_ptr(f),
+            code_rc,
+            false,
+            BindArgs::Prebound(&raw mut locals),
+            cells,
+            native.need(),
+            interp.recs.top(),
+            None,
+        );
+        assert!(bound, "the depth was checked above");
+        let rec_at = interp.recs.top();
+        let rec = &mut *rec_at;
+        std::ptr::write(&raw mut (*rec.st.lazy).init_inst, Some(inst));
+        rec.extra = true;
+        rec.st.clean = false;
+        let r = run(st, rec_at, native, None);
+        let interp = &*st.interp;
+        if let Some(m) = mapping {
+            interp.release_hot(m);
+        }
+        interp.release_hot(spread);
+        interp.release_hot(cls);
+        Some(r)
+    }
+}
+
 /// [`ctor_direct`] of a class with a plain Python `__new__` and `object`'s
 /// `__init__` (`fractions`' values) that has native code: `__new__` entered as a
 /// direct call of the class and the arguments, its activation carrying the
@@ -1564,6 +1723,10 @@ pub(super) enum BindArgs {
         kwc: usize,
         argc: usize,
     },
+    /// Bound already: the locals, every one of the code's, move in from
+    /// this vector, which is left empty (a `CALL_FUNCTION_EX`'s, see
+    /// [`super::ex_kw_direct`]); the call's operands are the caller's.
+    Prebound(*mut Vec<Object>),
 }
 
 /// A direct call's callee (the plain function `fp` running `code_rc`, the
@@ -1682,6 +1845,16 @@ pub(super) unsafe fn enter(
                     argc + usize::from(has_self),
                 );
                 crate::drop_hot(names);
+            }
+            BindArgs::Prebound(src) => {
+                let src = &mut *src;
+                let n = src.len();
+                if locals.capacity() < n {
+                    locals.reserve(n);
+                }
+                std::ptr::copy_nonoverlapping(src.as_ptr(), locals.as_mut_ptr(), n);
+                src.set_len(0);
+                locals.set_len(n);
             }
         }
         rec.write_handles(fp, code_rc);
