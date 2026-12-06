@@ -1846,6 +1846,17 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
     if !cls.flags.is_builtin && !cls.declares_slots.get() {
         return true;
     }
+    // The MRO walk below, in place: a heap class without `__slots__`, or
+    // listing `"__weakref__"` in them, grants weak references (every later
+    // test only grants them too).
+    for ty in cls.mro.borrow().iter() {
+        if ty.flags.is_builtin {
+            continue;
+        }
+        if !ty.declares_slots.get() || ty.slot_names.borrow().iter().any(|s| s == "__weakref__") {
+            return true;
+        }
+    }
     // CPython's `module` type carries `tp_weaklistoffset`, so every module
     // object is weakly referenceable — including `types.ModuleType(...)`
     // doubles and the fresh extension-module re-imports
@@ -1879,18 +1890,6 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
         )
     }) {
         return true;
-    }
-    let mro = cls.mro.borrow().clone();
-    for ty in mro {
-        if ty.flags.is_builtin {
-            continue;
-        }
-        if !ty.declares_slots.get() {
-            return true;
-        }
-        if ty.slot_names.borrow().iter().any(|s| s == "__weakref__") {
-            return true;
-        }
     }
     false
 }

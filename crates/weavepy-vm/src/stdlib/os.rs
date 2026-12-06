@@ -3564,7 +3564,13 @@ thread_local! {
 }
 
 /// Whether `inst` is a `ScandirIterator` (whose `__iter__` returns it).
+#[inline]
 pub(crate) fn is_scandir(inst: &crate::types::PyInstance) -> bool {
+    // (Every other class is told apart by its name, without the
+    // thread-local's read.)
+    if inst.cls_raw().name.as_str() != "posix.ScandirIterator" {
+        return false;
+    }
     SCANDIR_CLS.with(|slot| {
         slot.try_borrow().is_ok_and(|c| {
             c.as_ref()

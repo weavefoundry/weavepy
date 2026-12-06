@@ -2341,11 +2341,32 @@ pub(crate) unsafe fn lazy_pure_cursors_to(l: &PyLazyIter, out: *mut Object, n: u
     true
 }
 
+/// `pairwise`'s first step over a list's or tuple's cursor `c` with two
+/// items left: both, the second kept in `old` for the next step. `None`
+/// (nothing taken) otherwise; a source with fewer, which the step ends,
+/// is the general step's.
+///
+/// # Safety
+///
+/// `c` is a cell no view borrows; nothing runs code while this one does.
+unsafe fn pairwise_first(
+    c: &Rc<crate::sync::RefCell<crate::object::PyIterator>>,
+    old: &mut Option<Object>,
+) -> Option<(Object, Object)> {
+    // SAFETY: the caller's contract; the view ends with this call.
+    let cur = unsafe { c.peek_mut() }?;
+    let (xs, i) = seq_cursor(cur)?;
+    let (a, b) = (xs.get(*i)?.clone(), xs.get(*i + 1)?.clone());
+    *i += 2;
+    *old = Some(b.clone());
+    Some((a, b))
+}
+
 /// [`lazy_pure_next`] for a two-source `zip` whose pair is unpacked at
 /// once: the two items, with no tuple built.
 pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
     // SAFETY: nothing below runs code; the view ends with this call.
-    let st = unsafe { l.state.peek() }?;
+    let st = unsafe { l.state.peek_mut() }?;
     // (A strict `zip` too: see `lazy_pure_next`.)
     let LazyIterKind::Zip {
         iters,
@@ -2354,6 +2375,37 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
         ..
     } = st
     else {
+        // `pairwise` past its first step, over a cursor with an item left:
+        // the previous item and the new one, which replaces it (its first
+        // step and its end are the general step's).
+        if let LazyIterKind::Pairwise {
+            source: Some(Object::Iter(c)),
+            old,
+        } = st
+        {
+            let Some(old) = old else {
+                // SAFETY: the source's own cell, under no other view.
+                return unsafe { pairwise_first(c, old) };
+            };
+            // SAFETY: the source's own cell; nothing below runs code, and
+            // the view ends with this block.
+            let cur = unsafe { c.peek_mut() }?;
+            // (A list's or tuple's cursor indexed directly.)
+            let new = match seq_cursor(cur) {
+                Some((xs, i)) => {
+                    let v = xs.get(*i)?.clone();
+                    *i += 1;
+                    v
+                }
+                None => {
+                    let v = cur.pure_peek()?;
+                    cur.pure_skip();
+                    v
+                }
+            };
+            let prev = std::mem::replace(old, new.clone());
+            return Some((prev, new));
+        }
         // A two-source `zip_longest` with an item left in each of two
         // plain cursors (its ends, where the fill value comes in, are the
         // general step's).
@@ -2848,6 +2900,23 @@ pub(crate) fn cursor_at_end(it: &Object) -> bool {
     }
 }
 
+/// The step of a `map`, `filter` or `starmap` whose one source is the
+/// plain cursor `src`, at the cursor's end: `Some(None)` (the cursor
+/// exhausted, as the general step's own step leaves it) when it is at its
+/// end and letting go of its sequence runs nothing; `None` (nothing done)
+/// otherwise.
+fn cursor_end_quietly(src: &Object) -> Option<Option<Object>> {
+    let Object::Iter(c) = src else {
+        return None;
+    };
+    // SAFETY: a read that runs no code; the view ends with the test.
+    if !(unsafe { c.peek() }.is_some_and(|it| it.plain_at_end()) && quiet_source(src)) {
+        return None;
+    }
+    exhaust_cursor(src);
+    Some(None)
+}
+
 /// The step that finds the end of a cursor [`cursor_at_end`] found at its
 /// end, so one someone else holds is exhausted as a general step leaves
 /// it (a list's sees no later appends). Runs no code.
@@ -2888,14 +2957,23 @@ fn quiet_source(o: &Object) -> bool {
     // SAFETY: reads that run no code, ending with this call.
     match unsafe { rc.peek() } {
         Some(PyIterator::Tuple { items, .. }) => {
-            crate::shared_value::ThinArc::strong_count(items) > 1 || items.iter().all(plain_value)
+            crate::shared_value::ThinArc::strong_count(items) > 1 || items.iter().all(quiet_item)
         }
         Some(PyIterator::List { items, .. }) => {
             Rc::strong_count(items) > 1
-                || unsafe { items.peek() }.is_some_and(|v| v.iter().all(plain_value))
+                || unsafe { items.peek() }.is_some_and(|v| v.iter().all(quiet_item))
         }
-        Some(PyIterator::Range { .. }) => true,
+        Some(PyIterator::Range { .. } | PyIterator::Str { .. } | PyIterator::Bytes { .. }) => true,
         _ => false,
+    }
+}
+
+/// A source's item that dies quietly: a scalar, or a tuple of them (the
+/// records `starmap` and the unpacking loops walk).
+fn quiet_item(v: &Object) -> bool {
+    match v {
+        Object::Tuple(t) => t.iter().all(plain_value),
+        v => plain_value(v),
     }
 }
 
@@ -3859,6 +3937,14 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             cursor_advance(c)?;
             *total = Some(next.clone());
             Some(Some(next))
+        }
+        LazyIterKind::Pairwise {
+            source: Some(Object::Iter(c)),
+            old: old @ None,
+        } => {
+            // SAFETY: the source's own cell, under no other view.
+            let (a, b) = unsafe { pairwise_first(c, old) }?;
+            Some(Some(Object::new_tuple_array([a, b])))
         }
         LazyIterKind::Pairwise {
             source: Some(source),
@@ -6328,19 +6414,27 @@ impl Interpreter {
     }
 
     /// `groupby_step` when taking the next value and computing its key
-    /// run no code: the value and its key, the value taken. `None` (nothing
-    /// consumed) otherwise.
-    fn groupby_step_pure(&self, source: &Object, keyfunc: &Object) -> Option<(Object, Object)> {
+    /// run no code: the value and its key, the value taken, or `Some(None)`
+    /// at a plain cursor's end that lets go of nothing loud. `None`
+    /// (nothing consumed) otherwise.
+    fn groupby_step_pure(
+        &self,
+        source: &Object,
+        keyfunc: &Object,
+    ) -> Option<Option<(Object, Object)>> {
         let Object::Iter(c) = source else {
             return None;
         };
-        let value = cursor_peek(c)?;
+        let Some(value) = cursor_peek(c) else {
+            // The source's end, which leaves the state as it is.
+            return cursor_end_quietly(source).map(|_| None);
+        };
         let key = match keyfunc {
             Object::None => value.clone(),
             f => self.pure_callback(f, std::slice::from_ref(&value), true)?,
         };
         cursor_advance(c)?;
-        Some((value, key))
+        Some(Some((value, key)))
     }
 
     /// One item of `source` for [`Self::lazy_gen_pair`]: a generator's
@@ -6758,8 +6852,10 @@ impl Interpreter {
                 None
             }
             LazyIterKind::Map { func, iters, .. } => match iters.as_slice() {
-                [Object::Iter(c)] => {
-                    let v = cursor_peek(c)?;
+                [src @ Object::Iter(c)] => {
+                    let Some(v) = cursor_peek(c) else {
+                        return cursor_end_quietly(src);
+                    };
                     let r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
                     cursor_advance(c)?;
                     Some(Some(r))
@@ -6773,11 +6869,13 @@ impl Interpreter {
                 }
                 _ => None,
             },
-            LazyIterKind::Filter {
-                func,
-                source: Object::Iter(c),
-            } => loop {
-                let v = cursor_peek(c)?;
+            LazyIterKind::Filter { func, source } if matches!(source, Object::Iter(_)) => loop {
+                let Object::Iter(c) = &*source else {
+                    return None;
+                };
+                let Some(v) = cursor_peek(c) else {
+                    return cursor_end_quietly(source);
+                };
                 let keep = match &*func {
                     Object::None => scalar_truth(&v)?,
                     Object::Type(t) if Rc::ptr_eq(t, &builtin_types().bool_) => scalar_truth(&v)?,
@@ -6793,11 +6891,15 @@ impl Interpreter {
             },
             // `starmap(f, pairs)` over a list or tuple of tuples, as `map`
             // over one source steps (the item's fields the arguments).
-            LazyIterKind::StarMap {
-                func,
-                source: Object::Iter(c),
-            } if pure_callback_maybe(func) => {
-                let v = cursor_peek(c)?;
+            LazyIterKind::StarMap { func, source }
+                if matches!(source, Object::Iter(_)) && pure_callback_maybe(func) =>
+            {
+                let Object::Iter(c) = &*source else {
+                    return None;
+                };
+                let Some(v) = cursor_peek(c) else {
+                    return cursor_end_quietly(source);
+                };
                 let Object::Tuple(t) = &v else {
                     return None;
                 };
@@ -6924,7 +7026,9 @@ impl Interpreter {
                             }
                         }
                     }
-                    let (value, key) = self.groupby_step_pure(source, keyfunc)?;
+                    let Some((value, key)) = self.groupby_step_pure(source, keyfunc)? else {
+                        return Some(None);
+                    };
                     let old = (currkey.replace(key), currvalue.replace(value));
                     drop(old);
                 }
@@ -6965,7 +7069,9 @@ impl Interpreter {
                     return Some(None);
                 }
                 if currvalue.is_none() {
-                    let (value, key) = self.groupby_step_pure(source, keyfunc)?;
+                    let Some((value, key)) = self.groupby_step_pure(source, keyfunc)? else {
+                        return Some(None);
+                    };
                     let old = (currkey.replace(key), currvalue.replace(value));
                     drop(old);
                 }

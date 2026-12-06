@@ -5689,6 +5689,21 @@ branch and pull request.
     enumerate(zip(xs, ys))` builds each zip pair fresh, which the
     unpacking takes apart in place rather than copying the items out of
     the zip's reused result (10% fewer instructions for the loop).
+  - `itertools.pairwise` over a list, tuple, or range cursor builds each
+    pair in place, its first step included (12,400 instructions per
+    loop to about 6,000 under callgrind). A named tuple's field read
+    tries the field lane first in compiled code (885 to 517). `for`
+    loops over `struct.iter_unpack` read each record off the buffer and
+    release the export at the end without raising `StopIteration` (7,500
+    to 5,600), and `sum()` of an integer `array` adds the machine
+    integers straight off its buffer (4,300 to 2,500). `map`, `filter`,
+    `starmap`, and `groupby` over a plain cursor report their end
+    natively when releasing the source runs no code, which now covers
+    `str` and `bytes` cursors and tuples of scalars (`starmap` 5,900 to
+    5,200, `groupby` 15,100 to 13,900). The `os.scandir` check that
+    batch 6 added to every instance `for` step tests the class name
+    before its thread-local read, and `weakref.ref()`'s support check
+    walks the MRO without copying it.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

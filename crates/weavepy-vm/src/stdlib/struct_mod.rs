@@ -1641,18 +1641,8 @@ pub(crate) fn unpack_iter_items(recv: &Object) -> Option<Vec<Object>> {
 /// is its own), as iterating it would give them, for the containers that
 /// collect an iterable (`list(a)`, `tuple(a)`, `sorted(a)`).
 pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
-    let Object::Instance(inst) = recv else {
+    if !iterates_as_array(recv) {
         return None;
-    };
-    if std::ptr::from_ref(inst.cls_raw()) as usize
-        != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return None;
-    }
-    // (Its own `__iter__`, which nothing has replaced.)
-    match inst.cls_raw().lookup("__iter__") {
-        Some(Object::Function(f)) if f.code().qualname == "array.__iter__" => {}
-        _ => return None,
     }
     with_array(recv, |typecode, buf| {
         let size = array_item_size(typecode)?;
@@ -1660,6 +1650,48 @@ pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
         buf.chunks_exact(size)
             .map(|raw| array_item_read(typecode, raw))
             .collect()
+    })
+}
+
+/// Whether `recv` is an instance of the `array` class itself whose
+/// `__iter__` is its own (nothing has replaced it).
+fn iterates_as_array(recv: &Object) -> bool {
+    let Object::Instance(inst) = recv else {
+        return false;
+    };
+    if std::ptr::from_ref(inst.cls_raw()) as usize
+        != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    matches!(
+        inst.cls_raw().lookup("__iter__"),
+        Some(Object::Function(f)) if f.code().qualname == "array.__iter__"
+    )
+}
+
+/// `sum(a, start)` of an array of machine ints (as [`array_items`] would
+/// give them) and an `int` start whose total fits a machine int: added
+/// off the buffer, with no item built. `None` for anything else (a float
+/// or unicode array, an item or total past the machine range).
+pub(crate) fn array_int_sum(recv: &Object, start: &Object) -> Option<Object> {
+    let Object::Int(start) = start else {
+        return None;
+    };
+    if !iterates_as_array(recv) {
+        return None;
+    }
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        let mut total = i128::from(*start);
+        for raw in buf.chunks_exact(size) {
+            let Object::Int(v) = array_item_read(typecode, raw)? else {
+                return None;
+            };
+            total += i128::from(v);
+        }
+        Some(Object::Int(i64::try_from(total).ok()?))
     })
 }
 
@@ -2367,6 +2399,58 @@ fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
     let [Object::Instance(it)] = args else {
         return None;
     };
+    match unpack_iter_step_laid(it) {
+        Some(Some(v)) => Some(Ok(v)),
+        // (The end raises natively: the Python method's raise is a frame
+        // and an exception unwound through it.)
+        Some(None) => Some(Err(crate::error::stop_iteration())),
+        None => unpack_iter_next_named(it),
+    }
+}
+
+/// The step of the cached `__next__` version of the module's own
+/// `unpack_iterator` class (see [`unpack_for_step`]).
+static UNPACK_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `for` loop's step over `it` in compiled code: an `unpack_iterator`'s
+/// next tuple, or `Some(None)` at its end (its buffer let go), when `it`
+/// is the module's own iterator class and that class keeps the native
+/// `__next__`; `None` (nothing done) otherwise.
+#[inline]
+pub(crate) fn unpack_for_step(it: &crate::types::PyInstance) -> Option<Option<Object>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != UNPACK_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != UNPACK_NEXT_VER.load(Relaxed) {
+        if crate::gil::free_threading_enabled() || !unpack_steps_natively_slow(cls, ver) {
+            return None;
+        }
+    }
+    unpack_iter_step_laid(it)
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = UNPACK_ITER_NEXT.load(Relaxed);
+    let ok = ver != 0
+        && want != 0
+        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    if ok {
+        UNPACK_NEXT_VER.store(ver, Relaxed);
+    }
+    ok
+}
+
+/// [`unpack_iter_next_fast`]'s step for an iterator laid out as the
+/// module's own class: the next tuple, or `Some(None)` at the end (the
+/// buffer's export then let go); `None` (nothing done) for any other
+/// layout or a read this doesn't take.
+fn unpack_iter_step_laid(it: &crate::types::PyInstance) -> Option<Option<Object>> {
     // The class's own layout, `_fmt, _buffer, _size, _offset, _len`: the
     // slots read and the offset moved in place, under one borrow (nothing
     // below runs code).
@@ -2374,9 +2458,7 @@ fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         crate::shared_value::SharedSlice::word(layout)
             == UNPACK_ITER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
     });
-    let Some(layout) = laid else {
-        return unpack_iter_next_named(it);
-    };
+    let layout = laid?;
     let mut slots = it.slots.try_borrow_mut().ok()?;
     let [Object::Str(fmt), buffer, _, Object::Int(offset), Object::Int(len)] =
         slots.values_for_layout_mut(layout)?
@@ -2384,13 +2466,12 @@ fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         return None;
     };
     if *offset >= *len {
-        // (The end raises natively: the Python method's raise is a frame
-        // and an exception unwound through it.) The buffer's export ends
-        // with the iteration, as CPython's iterator releases it.
+        // The buffer's export ends with the iteration, as CPython's
+        // iterator releases it.
         if !matches!(buffer, Object::Bytes(_)) {
             *buffer = Object::new_bytes(Vec::new());
         }
-        return Some(Err(crate::error::stop_iteration()));
+        return Some(None);
     }
     let cf = compiled_for(fmt)?;
     let off = usize::try_from(*offset).ok()?;
@@ -2409,7 +2490,7 @@ fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         _ => return None,
     };
     *offset += cf.size as i64;
-    Some(Ok(vals))
+    Some(Some(vals))
 }
 
 /// [`unpack_iter_next_fast`] for an iterator whose class isn't laid out as

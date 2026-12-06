@@ -3176,6 +3176,20 @@ unsafe extern "C" fn h_for_iter_inst(
                 }
                 _ => {}
             }
+            // A `struct.iter_unpack` iterator: its next tuple read off the
+            // buffer, its end letting the buffer go, as its `__next__`
+            // steps it.
+            match crate::stdlib::struct_mod::unpack_for_step(inst) {
+                Some(Some(v)) => {
+                    out.write(v);
+                    return 1;
+                }
+                Some(None) if droppable(&*it) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
+            }
             // An `os.scandir` iterator (`for e in it`): its next entry,
             // its end closing it, as its `__next__` steps it.
             match crate::stdlib::os::scandir_step(inst) {
@@ -12254,6 +12268,14 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A named tuple's field, as its stamp remembers it for the
+                // class's version (no memo `h_attr_local` probes holds a
+                // field descriptor's answer): first, since the lanes below
+                // can't answer it.
+                if let Some(v) = tuple_stamp_hit(site, inst) {
+                    (*st).stack.add(slot).write(v);
+                    return 0;
+                }
                 // A `threading.local`'s native `__getattribute__`, which
                 // answers every read of it: called first, past lanes that
                 // serve only the default lookup.
@@ -12281,12 +12303,6 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                 // read below), evaluated ahead of the memos that can't
                 // answer it.
                 if site_property_leaf(&mut *st, site, at, true) {
-                    return 0;
-                }
-                // A named tuple's field, as its stamp remembers it: no memo
-                // `h_attr_local` probes holds a field descriptor's answer.
-                if let Some(v) = tuple_stamp_hit(site, inst) {
-                    (*st).stack.add(slot).write(v);
                     return 0;
                 }
                 // A read the class's Python `__getattr__` answered before,
@@ -13314,6 +13330,12 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A named tuple's field, as `attr_local_slow` takes it first.
+                if let Some(v) = tuple_stamp_hit(site, inst) {
+                    if receiver_leaves(at, v) {
+                        return read_done(st, site, slot);
+                    }
+                }
                 // A `threading.local`'s native `__getattribute__`, as
                 // `attr_local_slow` calls it first.
                 if let Some(r) = native_hook_first(st, site, at, false, inst) {
@@ -13357,12 +13379,6 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                         if receiver_leaves(at, v) {
                             return read_done(st, site, slot);
                         }
-                    }
-                }
-                // A named tuple's field, as `attr_local_slow` takes it first.
-                if let Some(v) = tuple_stamp_hit(site, inst) {
-                    if receiver_leaves(at, v) {
-                        return read_done(st, site, slot);
                     }
                 }
                 // A read the class's Python `__getattr__` answered before,

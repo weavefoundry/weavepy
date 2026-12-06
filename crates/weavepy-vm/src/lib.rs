@@ -54385,6 +54385,10 @@ impl Interpreter {
         // no code run, summed as a list's while they are plain numbers
         // (anything else is the loop's below, over the live iterable).
         if let Object::Instance(inst) = &args[0] {
+            // An array of machine ints, added off its buffer.
+            if let Some(total) = crate::stdlib::struct_mod::array_int_sum(&args[0], &acc) {
+                return Ok(total);
+            }
             let items = crate::stdlib::struct_mod::array_items(&args[0])
                 .or_else(|| crate::stdlib::collections_native::deque_items(&args[0]))
                 .or_else(|| {
