@@ -294,6 +294,12 @@ pub(crate) enum Verdict {
     /// no `__getattr__`, and the default `__dict__` member (see
     /// `Interpreter::managed_dict_attr`); `name` unused.
     ManagedDict = 33,
+    /// The class's instances iterate as their `_core` does: `__iter__` is
+    /// the native `_iter_self`, `__next__` the native `_core_next` over a
+    /// `_core` read from the instance dict, with no `__len__` or
+    /// `__length_hint__` (see `stdlib::itertools_mod::drains_as_core`);
+    /// `name` unused.
+    CoreDrains = 34,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

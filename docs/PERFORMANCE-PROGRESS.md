@@ -5728,6 +5728,31 @@ branch and pull request.
     that an instance doesn't shadow a class value now belongs to each
     remembered class rather than to the site, so a later class at a dead
     one's address can't inherit it.
+  - `itertools.tee` builds its shared buffer and branches directly, with
+    the registry pruned only now and then, and `list()` of a branch drains
+    the shared core in place; a branch whose source is a plain cursor
+    reports its end natively and lets the source go (a tee-and-drain loop
+    32,500 to 14,200 instructions under callgrind). `compress` and
+    `zip_longest` end natively over `str`, `bytes`, and `range` cursors
+    as well as lists and tuples (7,170 to 6,493 and 9,261 to 6,891).
+    `math.dist` of two plain lists or tuples of up to 16 numbers runs in
+    place (2,062 to 746), and `dataclasses.astuple` copies a tree of plain
+    values, exact containers, and nested dataclasses natively, as
+    `asdict` already did (17,140 to 5,037). `str.translate` of ASCII text
+    whose table maps to ASCII strings of any length stays on the
+    byte-by-byte path (`re.escape` 5,107 to 3,516).
+  - A function now counts as a leaf callee with up to 128 bytecode
+    instructions, its exception handlers included, rather than 64:
+    `statistics._exact_ratio`'s two `try` blocks had kept it off the
+    leaf path, so `map(_exact_ratio, xs)` paid a full call per item
+    (37,900 to 20,300 for ten items; `statistics.mean` of ten ints 95,900
+    to 84,400). `int.as_integer_ratio` of a small int skips the
+    big-integer round trip, and `type` as a `groupby` key answers the
+    class directly. `urllib.parse.urlsplit` calls `_checknetloc` only for
+    a non-ASCII netloc, and `tee()`'s general fallback moved to its own
+    function: each body held a loop that never ran, which keeps the frame
+    JIT waiting for tier 2 for about 38,000 calls (lowering that wait was
+    a battery wash, so such loops move to helpers instead).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

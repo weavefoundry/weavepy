@@ -13,6 +13,10 @@ try:
     from _weave_collections import _asdict_plain
 except ImportError:
     _asdict_plain = None
+try:
+    from _weave_collections import _astuple_plain
+except ImportError:
+    _astuple_plain = None
 
 
 __all__ = ['dataclass',
@@ -1605,6 +1609,12 @@ def astuple(obj, *, tuple_factory=tuple):
 
     if not _is_dataclass_instance(obj):
         raise TypeError("astuple() should be called on dataclass instances")
+    # (A tree of plain values copies natively; anything else, or a hook
+    # watching, is the Python copy's.)
+    if tuple_factory is tuple and _astuple_plain is not None:
+        result = _astuple_plain(obj, _FIELD)
+        if result is not None:
+            return result
     return _astuple_inner(obj, tuple_factory)
 
 

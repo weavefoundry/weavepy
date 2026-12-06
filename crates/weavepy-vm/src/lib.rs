@@ -53774,6 +53774,31 @@ impl Interpreter {
                 // the size, but the *lookup and call* are observable
                 // (test_descr exercises a recording descriptor there), so
                 // run the hook and propagate non-TypeError exceptions.
+                // An instance that iterates as its native `_core` does (a
+                // `tee` branch): the core's pure steps in a row, its end
+                // found with no `StopIteration` made; from a declined step
+                // on, the instance's own `__next__`.
+                if let Object::Instance(inst) = v {
+                    if !crate::gil::free_threading_enabled()
+                        && !crate::trace::any_observers_active()
+                    {
+                        if let Some(core) = crate::stdlib::itertools_mod::drains_as_core(self, inst)
+                        {
+                            let mut out = Vec::new();
+                            loop {
+                                match crate::seqiter::itertools_pure_next(&core) {
+                                    Some(Some(x)) => out.push(x),
+                                    Some(None) => return Ok(out),
+                                    None => break,
+                                }
+                            }
+                            while let Some(x) = self.iter_next(v, globals)? {
+                                out.push(x);
+                            }
+                            return Ok(out);
+                        }
+                    }
+                }
                 // A plain instance whose `__iter__` (and `__len__`, if any)
                 // evaluates as a pure leaf: the length hint ran with no
                 // effect to observe, and the native iterator it returns
@@ -59104,12 +59129,7 @@ impl Interpreter {
                                 // `_tee_dataobject` so its `__reduce__`
                                 // (and other branches created from it)
                                 // observe `source is None`.
-                                if let Object::Instance(inst) = &data {
-                                    inst.dict_cell().borrow_mut().insert(
-                                        crate::object::DictKey(Object::from_static("source")),
-                                        Object::None,
-                                    );
-                                }
+                                drop(crate::stdlib::itertools_mod::tee_data_end_source(&data));
                                 return Ok(None);
                             }
                             Err(e) => return Err(e),
@@ -100032,8 +100052,10 @@ pub(crate) fn body_pcs(code: &CodeObject) -> Vec<usize> {
     out
 }
 
-/// The most instructions a pure or effect leaf's code has.
-const LEAF_BODY_MAX: usize = 64;
+/// The most instructions a pure or effect leaf's code has, its exception
+/// handlers included (`statistics._exact_ratio`'s two `try` blocks come
+/// to more than 64).
+const LEAF_BODY_MAX: usize = 128;
 
 /// [`body_pcs`] of code with at most [`LEAF_BODY_MAX`] instructions, into
 /// `out` without allocating: how many pcs.
@@ -100041,7 +100063,7 @@ fn body_pcs_small(code: &CodeObject, out: &mut [u8; LEAF_BODY_MAX]) -> usize {
     let ins = &code.instructions;
     let n = ins.len();
     debug_assert!(n <= LEAF_BODY_MAX);
-    let mut seen = 0u64;
+    let mut seen = 0u128;
     // (Each pc pushes at most two successors, and is expanded once; a
     // successor past the end, at most `LEAF_BODY_MAX + 255`, is skipped.)
     let mut work = [0u16; 2 * LEAF_BODY_MAX + 1];
@@ -100183,7 +100205,7 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
     // plan can't express, before anything it does is seen, and the
     // ordinary call then raises: those paths needn't be pure, so a body
     // guarded by `if bad: raise ...` still evaluates frameless.)
-    // (A structural body has at most 64 instructions: its pcs gather on
+    // (A structural body has at most 128 instructions: its pcs gather on
     // the stack, and a body with no raise needs no raise analysis.)
     let mut buf = [0u8; LEAF_BODY_MAX];
     let pcs: &[u8] = if structural {

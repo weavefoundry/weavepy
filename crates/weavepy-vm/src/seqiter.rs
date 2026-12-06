@@ -2882,22 +2882,14 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
     }
 }
 
-/// Whether `it` is a tuple's or an unowned list's cursor at its end.
+/// Whether `it` is a plain cursor (a tuple's, an unowned list's, a
+/// range's, a string's or a byte string's) at its end.
 pub(crate) fn cursor_at_end(it: &Object) -> bool {
-    use crate::object::PyIterator;
     let Object::Iter(c) = it else {
         return false;
     };
     // SAFETY: reads that run no code, ending with this call.
-    match unsafe { c.peek() } {
-        Some(PyIterator::Tuple { items, index }) => *index >= items.len(),
-        Some(PyIterator::List {
-            items,
-            index,
-            owner: None,
-        }) => unsafe { items.peek() }.is_some_and(|v| *index >= v.len()),
-        _ => false,
-    }
+    unsafe { c.peek() }.is_some_and(PyIterator::plain_at_end)
 }
 
 /// The step of a `map`, `filter` or `starmap` whose one source is the
@@ -3039,16 +3031,45 @@ impl Interpreter {
     }
 }
 
+/// A tee's source found at its end by a pure pull: a plain cursor whose
+/// release runs no code, stepped past its end and let go, by the shared
+/// state and by the `_tee_dataobject` (`data.source = None`), as the
+/// general step leaves them. `None`, nothing done, for any other source.
+fn tee_source_end(source: &mut Option<Object>, data: &Object) -> Option<()> {
+    let src = source.as_ref()?;
+    let Object::Iter(c) = src else {
+        return None;
+    };
+    // SAFETY: a read that runs no code; the view ends with the test.
+    if !unsafe { c.peek() }.is_some_and(|it| it.plain_at_end()) {
+        return None;
+    }
+    // (The step past the end lets a list cursor's sequence go, and the
+    // cursor may be the last owner of a tuple's: either releases quietly.
+    // The data object's reference, which goes too, is the same cursor.)
+    if !crate::stdlib::itertools_mod::tee_data_source_is(data, src) || !quiet_cursor_items(c) {
+        return None;
+    }
+    exhaust_cursor(src);
+    let src = source.take();
+    let old = crate::stdlib::itertools_mod::tee_data_end_source(data);
+    drop(src);
+    drop(old);
+    Some(())
+}
+
 /// A source whose sequence another owner keeps (or that holds only
 /// scalars) releases quietly.
 fn quiet_source(o: &Object) -> bool {
-    use crate::object::PyIterator;
     let Object::Iter(rc) = o else {
         return false;
     };
-    if Rc::strong_count(rc) > 1 {
-        return true;
-    }
+    Rc::strong_count(rc) > 1 || quiet_cursor_items(rc)
+}
+
+/// A cursor whose sequence another owner keeps, or that holds only
+/// scalars (or none).
+fn quiet_cursor_items(rc: &Rc<RefCell<PyIterator>>) -> bool {
     // SAFETY: reads that run no code, ending with this call.
     match unsafe { rc.peek() } {
         Some(PyIterator::Tuple { items, .. }) => {
@@ -3892,8 +3913,8 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
                 // the views end with this block.
                 let (id, is) = unsafe { (dc.peek_mut()?, sc.peek_mut()?) };
                 if let (Some((ds, i)), Some((ss, j))) = (seq_cursor(id), seq_cursor(is)) {
-                    loop {
-                        let (d, s) = (ds.get(*i)?, ss.get(*j)?);
+                    // (Either end, below.)
+                    while let (Some(d), Some(s)) = (ds.get(*i), ss.get(*j)) {
                         let keep = match s {
                             Object::Bool(b) => *b,
                             Object::Int(n) => *n != 0,
@@ -3909,7 +3930,24 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
                 }
             }
             loop {
-                let (d, s) = (cursor_peek(dc)?, cursor_peek(sc)?);
+                // (The data's end ends it, as does the selectors' once the
+                // data's item is taken; each where letting the cursor go
+                // runs no code.)
+                let Some(d) = cursor_peek(dc) else {
+                    return cursor_end_quietly(data);
+                };
+                let Some(s) = cursor_peek(sc) else {
+                    // SAFETY: a read that runs no code.
+                    if !(unsafe { sc.peek() }.is_some_and(|it| it.plain_at_end())
+                        && quiet_source(selectors))
+                    {
+                        return None;
+                    }
+                    cursor_advance(dc)?;
+                    drop(d);
+                    exhaust_cursor(selectors);
+                    return Some(None);
+                };
                 let keep = match s {
                     Object::Bool(b) => b,
                     Object::Int(i) => i != 0,
@@ -3926,7 +3964,11 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
         // A tee branch: the shared buffer's next item, or one pulled from
         // a source whose step runs no code (its end, and any other
         // source, take the general step).
-        LazyIterKind::TeeBranch { shared, index, .. } => {
+        LazyIterKind::TeeBranch {
+            shared,
+            index,
+            data,
+        } => {
             // SAFETY: as above (distinct cells).
             let sh = unsafe { shared.peek_mut() }?;
             if sh.busy {
@@ -3937,9 +3979,20 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             let item = match buf.get(*index) {
                 Some(v) => v.clone(),
                 None => {
-                    let v = ready_next(sh.source.as_ref()?)?;
-                    buf.push(v.clone());
-                    v
+                    // (A branch past the buffer of an exhausted source
+                    // ends; so does the pull that finds a plain cursor's
+                    // end, which lets the source go as the general step
+                    // does, `data.source` too.)
+                    let Some(src) = sh.source.as_ref() else {
+                        return Some(None);
+                    };
+                    if let Some(v) = ready_next(src) {
+                        buf.push(v.clone());
+                        v
+                    } else {
+                        tee_source_end(&mut sh.source, data)?;
+                        return Some(None);
+                    }
                 }
             };
             *index += 1;
@@ -6341,7 +6394,14 @@ impl Interpreter {
                 let kind = admit(self.leaf_call_kind(b)?)?;
                 self.leaf_builtin_call(kind, b, args)?.ok()
             }
-            Object::Type(t) => self.leaf_type_call(t, args),
+            Object::Type(t) => match args {
+                // (`groupby(xs, type)`'s key: the argument's class, ahead
+                // of the constructor arms.)
+                [x] if Rc::ptr_eq(t, &builtin_types().type_) => {
+                    Some(Object::Type(crate::builtins::class_of(x)))
+                }
+                _ => self.leaf_type_call(t, args),
+            },
             Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
                 Object::Function(f) => self.call_pure_leaf_with(f, Some(&bm.receiver), args),
                 Object::Builtin(b)

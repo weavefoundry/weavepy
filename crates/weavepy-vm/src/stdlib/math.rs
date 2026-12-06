@@ -294,8 +294,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 /// computed without the body's argument conversion and result checks. A
 /// domain or range error, or a NaN (which the body re-tags), declines to
 /// the full body.
-const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 14] = [
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 15] = [
     ("prod", prod_fast),
+    ("dist", dist_fast),
     ("fsum", fsum_fast),
     ("floor", floor_fast),
     ("ceil", ceil_fast),
@@ -461,6 +462,39 @@ fn hypot_fast(args: &[Object]) -> FastResult {
         return None;
     }
     Some(Ok(Object::Float(vector_norm(&mut [x, y], x.max(y), false))))
+}
+
+/// `math.dist(p, q)` of two lists or tuples of up to sixteen plain
+/// numbers each, the same number in both: the full body's norm of the
+/// differences, read in place with no vectors made. Points of different
+/// sizes decline to the full body, which raises.
+fn dist_fast(args: &[Object]) -> FastResult {
+    let [p, q] = args else {
+        return None;
+    };
+    plain_numbers(p, |ps| {
+        plain_numbers(q, |qs| {
+            if ps.len() != qs.len() || ps.len() > 16 {
+                return None;
+            }
+            let mut diffs = [0.0_f64; 16];
+            let (mut max, mut found_nan) = (0.0_f64, false);
+            for (slot, (a, b)) in diffs.iter_mut().zip(ps.iter().zip(qs)) {
+                let x = (plain_f64(a)? - plain_f64(b)?).abs();
+                found_nan |= x.is_nan();
+                if x > max {
+                    max = x;
+                }
+                *slot = x;
+            }
+            let n = ps.len();
+            Some(Ok(Object::Float(vector_norm(
+                &mut diffs[..n],
+                max,
+                found_nan,
+            ))))
+        })
+    })
 }
 
 fn isfinite_fast(args: &[Object]) -> FastResult {

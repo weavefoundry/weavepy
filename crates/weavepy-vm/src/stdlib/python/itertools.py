@@ -2081,11 +2081,16 @@ if _HAVE_NATIVE and hasattr(_n, "_core_next"):
 def tee(iterable, n=2):
     """tee(iterable, n=2) --> tuple of n independent iterators."""
     # (Branches over a fresh shared buffer, built natively; a tee's own
-    # copies and any other shape are made below.)
+    # copies and any other shape are made by `_tee_general`, whose loop
+    # kept here would hold this body back from compiling.)
     if _HAVE_NATIVE and _tee_native is not None:
         result = _tee_native(iterable, n, _tee, _tee_dataobject)
         if result is not None:
             return result
+    return _tee_general(iterable, n)
+
+
+def _tee_general(iterable, n):
     n = _as_int(n)
     if n < 0:
         raise ValueError("n must be >= 0")

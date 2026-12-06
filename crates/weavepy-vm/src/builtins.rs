@@ -6128,6 +6128,10 @@ fn int_is_integer(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn int_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
     let v = self_only(args, "int.as_integer_ratio")?;
+    // (A small int is its own numerator, with no big-integer round trip.)
+    if let Object::Int(i) = v {
+        return Ok(Object::new_tuple_array([Object::Int(*i), Object::Int(1)]));
+    }
     // The numerator is a *plain* int even when self is a bool or an int
     // subclass (CPython's long_as_integer_ratio calls _PyLong_Copy;
     // test_long asserts `type(True.as_integer_ratio()[0]) is int`).
@@ -14527,23 +14531,24 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
     let receiver_bridged = matches!(args.first(), Some(Object::WStr(_)));
     if matches!(args.first(), Some(Object::Str(r)) if crate::shared_value::SharedStr::is_ascii(r)) {
         // CPython's `unicode_fast_translate`: an ASCII string whose
-        // characters each map to an ASCII character or to nothing is
-        // translated byte by byte, each entry looked up once. Any other
-        // entry leaves it to the general loop below.
+        // characters each map to an ASCII character, to an ASCII string
+        // (`re.escape`'s backslashed ones), or to nothing is translated
+        // byte by byte, each entry looked up once. Any other entry leaves
+        // it to the general loop below.
         const UNSEEN: u16 = 0x100;
         const DELETE: u16 = 0x101;
+        // (`STRING + k`: the `k`th string entry met.)
+        const STRING: u16 = 0x102;
         let mut map = [UNSEEN; 128];
+        let mut strings: Vec<crate::shared_value::SharedStr> = Vec::new();
         let bytes = s.as_bytes();
-        let mut out = vec![0u8; bytes.len()];
-        let mut n = 0;
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut simple = true;
         for &b in bytes {
             // (`b` is ASCII, so the mask changes nothing.)
             let mut m = map[usize::from(b & 0x7f)];
             if m < UNSEEN {
-                // SAFETY: `n` trails the input position, inside `out`.
-                unsafe { *out.as_mut_ptr().add(n) = m as u8 };
-                n += 1;
+                out.push(m as u8);
                 continue;
             }
             if m == UNSEEN {
@@ -14561,6 +14566,10 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                     Some(Object::Str(v)) if v.len() == 1 && v.is_ascii() => {
                         u16::from(v.as_bytes()[0])
                     }
+                    Some(Object::Str(v)) if v.is_ascii() && strings.len() < 128 => {
+                        strings.push(v);
+                        STRING + (strings.len() - 1) as u16
+                    }
                     Some(_) => {
                         simple = false;
                         break;
@@ -14568,13 +14577,14 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                 };
                 map[b as usize] = m;
             }
-            if m != DELETE {
-                // SAFETY: as above.
-                unsafe { *out.as_mut_ptr().add(n) = m as u8 };
-                n += 1;
+            if m >= STRING {
+                out.extend_from_slice(strings[usize::from(m - STRING)].as_bytes());
+            } else if m != DELETE {
+                out.push(m as u8);
             }
         }
         if simple {
+            let n = out.len();
             // SAFETY: every byte written is ASCII.
             let text = unsafe { std::str::from_utf8_unchecked(&out[..n]) };
             // (Up to two characters, the shared small strings.)

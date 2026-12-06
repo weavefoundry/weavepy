@@ -2472,11 +2472,33 @@ fn asdict_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
         return Ok(Object::None);
     }
-    Ok(asdict_value(obj, marker, 0).unwrap_or(Object::None))
+    Ok(asdict_value(obj, marker, 0, false).unwrap_or(Object::None))
 }
 
-/// [`asdict_plain`]'s copy of `x`, `depth` levels down.
-fn asdict_value(x: &Object, marker: &Rc<crate::types::PyInstance>, depth: u32) -> Option<Object> {
+/// `_astuple_plain(obj, field_marker)`: `dataclasses.astuple(obj)` with
+/// the default `tuple` factory, as [`asdict_plain`] copies a tree for
+/// `asdict` (the same values and containers, each dataclass instance a
+/// tuple of its fields' copies, as `_astuple_inner` makes it). `None` for
+/// anything else, which the Python path copies.
+fn astuple_plain(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [obj @ Object::Instance(_), Object::Instance(marker)] = args else {
+        return Ok(Object::None);
+    };
+    if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
+        return Ok(Object::None);
+    }
+    Ok(asdict_value(obj, marker, 0, true).unwrap_or(Object::None))
+}
+
+/// [`asdict_plain`]'s copy of `x`, `depth` levels down (each dataclass
+/// instance a tuple of its fields' values when `as_tuple`, for
+/// [`astuple_plain`]).
+fn asdict_value(
+    x: &Object,
+    marker: &Rc<crate::types::PyInstance>,
+    depth: u32,
+    as_tuple: bool,
+) -> Option<Object> {
     if depth >= DEEPCOPY_DEPTH {
         return None;
     }
@@ -2493,7 +2515,7 @@ fn asdict_value(x: &Object, marker: &Rc<crate::types::PyInstance>, depth: u32) -
             let items = l.try_borrow().ok()?.clone();
             let out = items
                 .iter()
-                .map(|v| asdict_value(v, marker, depth + 1))
+                .map(|v| asdict_value(v, marker, depth + 1, as_tuple))
                 .collect::<Option<Vec<_>>>()?;
             let y = Object::new_list(out);
             crate::gc_trace::track(&y);
@@ -2502,7 +2524,7 @@ fn asdict_value(x: &Object, marker: &Rc<crate::types::PyInstance>, depth: u32) -
         Object::Tuple(t) => {
             let out = t
                 .iter()
-                .map(|v| asdict_value(v, marker, depth + 1))
+                .map(|v| asdict_value(v, marker, depth + 1, as_tuple))
                 .collect::<Option<Vec<_>>>()?;
             Some(Object::new_tuple(out))
         }
@@ -2517,8 +2539,8 @@ fn asdict_value(x: &Object, marker: &Rc<crate::types::PyInstance>, depth: u32) -
                 DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
             for (k, v) in &entries {
                 let (k, v) = (
-                    asdict_value(k, marker, depth + 1)?,
-                    asdict_value(v, marker, depth + 1)?,
+                    asdict_value(k, marker, depth + 1, as_tuple)?,
+                    asdict_value(v, marker, depth + 1, as_tuple)?,
                 );
                 // (Keys of these kinds hash natively.)
                 out.insert(DictKey(k), v);
@@ -2527,7 +2549,7 @@ fn asdict_value(x: &Object, marker: &Rc<crate::types::PyInstance>, depth: u32) -
             crate::gc_trace::track(&y);
             Some(y)
         }
-        Object::Instance(inst) => asdict_instance(inst, marker, depth),
+        Object::Instance(inst) => asdict_instance(inst, marker, depth, as_tuple),
         _ => None,
     }
 }
@@ -2540,6 +2562,7 @@ fn asdict_instance(
     inst: &Rc<crate::types::PyInstance>,
     marker: &Rc<crate::types::PyInstance>,
     depth: u32,
+    as_tuple: bool,
 ) -> Option<Object> {
     let cls = inst.cls_raw();
     if inst.native.get().is_some()
@@ -2555,7 +2578,11 @@ fn asdict_instance(
         return None;
     };
     let fields: Vec<Object> = fields.try_borrow().ok()?.values().cloned().collect();
-    let mut out = DictData::with_capacity_and_hasher(fields.len(), crate::fasthash::FxBuildHasher);
+    let mut out = DictData::with_capacity_and_hasher(
+        if as_tuple { 0 } else { fields.len() },
+        crate::fasthash::FxBuildHasher,
+    );
+    let mut row = Vec::new();
     for f in &fields {
         let Object::Instance(fi) = f else {
             return None;
@@ -2603,8 +2630,15 @@ fn asdict_instance(
                 .get_str(&name)
                 .cloned(),
         }?;
-        let v = asdict_value(&v, marker, depth + 1)?;
-        out.insert(DictKey(Object::Str(name)), v);
+        let v = asdict_value(&v, marker, depth + 1, as_tuple)?;
+        if as_tuple {
+            row.push(v);
+        } else {
+            out.insert(DictKey(Object::Str(name)), v);
+        }
+    }
+    if as_tuple {
+        return Some(Object::new_tuple(row));
     }
     let y = Object::Dict(Rc::new(RefCell::new(out)));
     crate::gc_trace::track(&y);
@@ -2853,6 +2887,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ),
             ("_most_common_plain", most_common_plain),
             ("_asdict_plain", asdict_plain),
+            ("_astuple_plain", astuple_plain),
             ("_log_methods", log_methods),
         ] {
             let b = Rc::new(BuiltinFn {
