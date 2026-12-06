@@ -3333,6 +3333,23 @@ fn coerce_index_bigint(o: &Object) -> Result<BigInt, RuntimeError> {
 }
 
 fn b_range(args: &[Object]) -> Result<Object, RuntimeError> {
+    // Machine-int bounds (`range(5)`, `range(i, n)`): no big ints.
+    let small = |o: &Object| match o {
+        Object::Int(i) => Some(i128::from(*i)),
+        _ => None,
+    };
+    let plain = match args {
+        [b] => small(b).map(|b| (0, b, 1)),
+        [a, b] => small(a).zip(small(b)).map(|(a, b)| (a, b, 1)),
+        [a, b, c] => match (small(a), small(b), small(c)) {
+            (Some(a), Some(b), Some(c)) if c != 0 => Some((a, b, c)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((a, b, c)) = plain {
+        return Ok(Object::Range(Rc::new(Range::new(a, b, c))));
+    }
     let to_int = coerce_index_bigint;
     let (start, stop, step) = match args.len() {
         1 => (BigInt::from(0), to_int(&args[0])?, BigInt::from(1)),
@@ -8111,7 +8128,25 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
         let mut out = crate::object::SetData::default();
         // (A list's, tuple's or range's cursor steps in place; its end, and
         // every other iterator, take the full step.)
+        // SAFETY: the running thread's interpreter, under the GIL; its
+        // leaf evaluations run no Python and take no frame.
+        let interp = crate::vm_singletons::current_interpreter_ptr().map(|p| unsafe { &*p });
         while let Some(v) = it.pure_next().or_else(|| it.next_value()) {
+            // An instance whose `__hash__`, and `__eq__` against any stored
+            // key of its hash, evaluate as pure leaves: placed by that hash
+            // with no error scope (neither can raise or run Python).
+            if let (Object::Instance(_), Some(interp)) = (&v, interp) {
+                if let Some(h) = interp.leaf_instance_hash(&v) {
+                    let declined = std::cell::Cell::new(false);
+                    let found = out.find_by_hash(h, interp.leaf_eq_match(&v, &declined));
+                    if !declined.get() {
+                        if found.is_none() {
+                            out.insert_unique_hashed(h, DictKey(v));
+                        }
+                        continue;
+                    }
+                }
+            }
             let key = set_insert_key(&v)?;
             crate::object::key_cmp_scope(|| out.insert(key))?;
         }
@@ -12518,6 +12553,27 @@ pub(crate) fn int_to_bytes_kw_fast(args: &[Object]) -> Option<Result<Object, Run
 }
 
 fn str_split(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // `s.split(sep)` and `s.split(sep, n)` of exact strings: nothing to
+    // bridge, no keywords to place.
+    if let ([recv @ Object::Str(s), Object::Str(sep), rest @ ..], true) = (args, kwargs.is_empty())
+    {
+        let maxsplit = match rest {
+            [] => Some(-1),
+            [Object::Int(n)] => Some(*n),
+            _ => None,
+        };
+        if let (Some(maxsplit), false) = (maxsplit, sep.is_empty()) {
+            let ascii = SharedStr::char_count(s) == s.len();
+            let mut out = str_split_sep(s, ascii, sep, maxsplit);
+            // (A string that needed no splitting is the one item itself.)
+            if let [Object::Str(only)] = &out[..] {
+                if only.len() == s.len() {
+                    out[0] = recv.clone();
+                }
+            }
+            return Ok(new_str_split_list(out));
+        }
+    }
     str_arity("split", args, 0, 2)?;
     split_keywords("split", args, kwargs)?;
     let s = str_self(args)?;
@@ -14217,6 +14273,22 @@ fn str_rjust(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn pad_str(args: &[Object], right_align: bool) -> Result<Object, RuntimeError> {
+    // An exact ASCII `str` padded with spaces to a short width
+    // (`name.ljust(8)`): built on the stack, allocated once at its size.
+    if let [recv_obj @ Object::Str(recv), Object::Int(w)] = args {
+        let (n, width) = (SharedStr::char_count(recv), (*w).max(0) as usize);
+        if n >= width {
+            return Ok(recv_obj.clone());
+        }
+        if n == recv.len() && width <= 64 {
+            let mut buf = [b' '; 64];
+            let at = if right_align { width - n } else { 0 };
+            buf[at..at + n].copy_from_slice(recv.as_bytes());
+            // SAFETY: ASCII bytes throughout.
+            let text = unsafe { std::str::from_utf8_unchecked(&buf[..width]) };
+            return Ok(Object::Str(SharedStr::from_ascii(text)));
+        }
+    }
     let s = str_self(args)?;
     let width = match args.get(1) {
         // Negative widths are no-ops in CPython (`'x'.ljust(-3) == 'x'`);
@@ -14941,6 +15013,38 @@ fn list_pop(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(l.remove(idx))
 }
 
+/// `l.extend(r)` of a range whose bounds are machine ints and whose length
+/// is at most 2**24: its values pushed in one borrow, sized once. `None`
+/// (nothing done) for any other.
+pub(crate) fn list_extend_range(l: &RefCell<Vec<Object>>, r: &crate::object::Range) -> Option<()> {
+    // (Bounds within 2**62, so the differences below can't overflow.)
+    let small = |v: i128| i64::try_from(v).ok().filter(|v| v.unsigned_abs() < 1 << 62);
+    let (start, stop, step) = (small(r.start)?, small(r.stop)?, small(r.step)?);
+    if r.big.is_some() {
+        return None;
+    }
+    let len = if step == 1 {
+        (stop - start).max(0)
+    } else if step > 0 && start < stop {
+        (stop - start - 1) / step + 1
+    } else if step < 0 && start > stop {
+        (start - stop - 1) / -step + 1
+    } else {
+        0
+    };
+    if len > 1 << 24 {
+        return None;
+    }
+    let mut data = l.try_borrow_mut().ok()?;
+    data.reserve(len as usize);
+    let mut v = start;
+    for _ in 0..len {
+        data.push(Object::Int(v));
+        v += step;
+    }
+    Some(())
+}
+
 fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error("list.extend() expected 1 argument"));
@@ -14960,6 +15064,9 @@ fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
             crate::object::extend_cloned(&mut l.borrow_mut(), src);
             return Ok(Object::None);
         }
+        // A range of machine ints (`xs.extend(range(n))`): its values
+        // pushed in one borrow, sized once.
+        Object::Range(r) if list_extend_range(&l, r).is_some() => return Ok(Object::None),
         _ => {}
     }
     let mut it = args[1].make_iter()?;

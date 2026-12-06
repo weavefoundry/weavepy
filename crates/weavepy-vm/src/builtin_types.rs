@@ -284,6 +284,21 @@ impl BuiltinTypes {
         let set_ = mk("set", vec![object_.clone()]);
         let frozenset_ = mk("frozenset", vec![object_.clone()]);
         let range_ = mk("range", vec![object_.clone()]);
+        // `range(...)` of machine ints (a step not zero), which runs no
+        // code and can't fail.
+        range_.pure_new.set(Some(|_, args| {
+            let small = |o: &Object| match o {
+                Object::Int(i) => Some(i128::from(*i)),
+                _ => None,
+            };
+            let (a, b, c) = match args {
+                [b] => (0, small(b)?, 1),
+                [a, b] => (small(a)?, small(b)?, 1),
+                [a, b, c] => (small(a)?, small(b)?, small(c).filter(|&c| c != 0)?),
+                _ => return None,
+            };
+            Some(Object::Range(Rc::new(crate::object::Range::new(a, b, c))))
+        }));
         let slice_ = mk("slice", vec![object_.clone()]);
         let memoryview_ = mk("memoryview", vec![object_.clone()]);
         // `memoryview(b)` of a `bytes` or `bytearray`.

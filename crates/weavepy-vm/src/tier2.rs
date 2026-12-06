@@ -573,6 +573,9 @@ struct CacheEntry {
     /// they don't spend [`Self::osr_failures`], which would silence the
     /// code's other loops. Cleared when the code recompiles.
     osr_absent: Vec<u32>,
+    /// Consultations that landed on an [`Self::osr_absent`] header, which
+    /// vary the next one's distance (see `JitHint::backedge_retry_in`).
+    absent_hits: u8,
     /// Per OSR entry pc (a loop entered at its back edge): the entries
     /// counted toward the next verdict, and the loop iterations they ran
     /// natively (see [`note_osr_trips`]).
@@ -677,6 +680,7 @@ impl CacheEntry {
             recompile_at_osr: false,
             cold_recompiles: 0,
             osr_absent: Vec::new(),
+            absent_hits: 0,
             osr_trips: Vec::new(),
             native: None,
             method_native: None,
@@ -16029,12 +16033,25 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
         let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
         // A header known to have no entry (or, while cold, to miss its
         // probes from here) asks for nothing.
-        if st.cache.get(&key).is_some_and(|e| match e.tier {
-            Tier::Compiled(_) => !e.recompile_at_osr && e.osr_absent.contains(&frame.pc),
-            Tier::Cold => e.counter >= st.threshold && e.probe_misses.contains(&frame.pc),
-            Tier::NotJitable => false,
-        }) {
-            return None;
+        let threshold = st.threshold;
+        if let Some(e) = st.cache.get_mut(&key) {
+            let skip = match e.tier {
+                Tier::Compiled(_) => {
+                    let absent = !e.recompile_at_osr && e.osr_absent.contains(&frame.pc);
+                    if absent {
+                        // (The next consultation five to eight back edges
+                        // on, varied, so it can land on another header.)
+                        e.absent_hits = e.absent_hits.wrapping_add(1);
+                        frame.code.jit_hint.backedge_retry_in(5 + e.absent_hits % 4);
+                    }
+                    absent
+                }
+                Tier::Cold => e.counter >= threshold && e.probe_misses.contains(&frame.pc),
+                Tier::NotJitable => false,
+            };
+            if skip {
+                return None;
+            }
         }
         if st.range_budget {
             if let Some(entry) = st.cache.get_mut(&key) {

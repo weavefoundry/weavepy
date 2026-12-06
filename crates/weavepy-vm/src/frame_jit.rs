@@ -6019,7 +6019,7 @@ fn kernel_for(tag: u64, kind: crate::LeafKind, nargs: usize) -> Option<Kernel> {
         (4, K::StrFind, 1 | 2) => k_str_find,
         (4, K::StrLower | K::StrUpper, 0) => k_body,
         (4, K::StrStrip | K::StrLstrip | K::StrRstrip, 0 | 1) => k_str_strip,
-        (4, K::StrSplit, 0 | 1) => k_str_split,
+        (4, K::StrSplit, 0..=2) => k_str_split,
         (4, K::StrJoin, 1) => k_str_join,
         (4, K::StrReplace, 2) => k_str_replace,
         (4, K::StrFormat, 0..=2) => k_str_format,
@@ -6180,6 +6180,12 @@ unsafe extern "C" fn k_list_extend(
                     return 1;
                 };
                 xs.extend(t.iter().map(crate::clone_hot));
+            }
+            // A range of machine ints, as `list.extend` fills it.
+            Object::Range(r) if r.big.is_none() => {
+                if crate::builtins::list_extend_range(l, r).is_none() {
+                    return 1;
+                }
             }
             _ => return 1,
         }
@@ -6752,6 +6758,10 @@ unsafe extern "C" fn k_str_split(
     // SAFETY: as `Kernel`'s.
     unsafe {
         if !a.is_null() && !matches!(&*a, Object::Str(_) | Object::None) {
+            return 1;
+        }
+        // (A maxsplit of a plain int.)
+        if !b.is_null() && !matches!(&*b, Object::Int(_)) {
             return 1;
         }
         run_body(out, recv, a, b, f)
@@ -18244,6 +18254,76 @@ unsafe fn direct_done<const PUSHED: bool>(
     }
 }
 
+/// [`h_call`]'s `recv.extend(gen)` for `recv` an exact list whose `extend`
+/// is `b` and `gen` (above it on a `len`-deep stack, the method at `start`)
+/// a fresh generator whose body takes fast steps: the steps append each
+/// yield to the list as it comes. `Some(0)` with `None` the call's result
+/// when the generator ended; a drain that stopped short keeps what it
+/// appended and declines (`CALL_DECLINED`), the ordinary call going on
+/// from where the generator is. `None` for anything else, untouched.
+///
+/// # Safety
+///
+/// As `h_call`'s, with a non-null switch.
+#[inline(never)]
+unsafe fn extend_drain(
+    st: &mut State,
+    b: &Rc<crate::object::BuiltinFn>,
+    recv: &Object,
+    start: usize,
+    len: usize,
+) -> Option<u32> {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Object::List(l) = recv else {
+            return None;
+        };
+        let Object::Generator(g) = &*st.stack.add(start + 2) else {
+            return None;
+        };
+        if !matches!(
+            g.state_raw().peek(),
+            Some(crate::object::GeneratorState::Created(_))
+        ) || !crate::gen_fast::may_step(g)
+            || !Interpreter::core_drops_plain()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::gc_trace::auto_collect_due()
+            || !matches!(
+                crate::builtins::lookup_method(recv, b.name),
+                Some(Object::Builtin(m)) if Rc::ptr_eq(&m, b)
+            )
+        {
+            return None;
+        }
+        let (g, l) = (g.clone(), l.clone());
+        let interp = &mut *st.interp.cast_mut();
+        let r = interp.gen_fast_drain(
+            &g,
+            crate::FoldSink::Collect(l.as_ptr()),
+            st.snap_gen,
+            st.maybe_dead,
+        );
+        match r {
+            GenNext::Exhausted(v) => {
+                drop(v);
+                drop((g, l));
+                crate::release_run(st.stack.add(start), len - start);
+                st.stack.add(start).write(Object::None);
+                st.len = start + 1;
+                Some(0)
+            }
+            // (A collecting sink takes every yield.)
+            GenNext::Yielded(v) => {
+                l.borrow_mut().push(v);
+                Some(CALL_DECLINED)
+            }
+            GenNext::Partial | GenNext::Declined => Some(CALL_DECLINED),
+        }
+    }
+}
+
 /// [`h_call`]'s `T(gen)` for `T` the builtin `list`, `tuple`, `set` or
 /// `frozenset` (the class at `start` on a `len`-deep stack, `gen` above its
 /// empty self slot) when `gen` is a fresh generator whose body takes fast
@@ -18814,6 +18894,22 @@ unsafe extern "C" fn h_call(
             ) {
                 if let Some(r) = ctor_drain(st, ty, start, len) {
                     return r;
+                }
+            }
+        }
+        // `xs.extend(gen)` of a fresh generator with a simple body: its fast
+        // steps append each yield to the list as it comes, as
+        // `Interpreter::extend_live` takes them.
+        if argc == 1 && !st.sw.is_null() {
+            if let (Object::Builtin(b), recv @ Object::List(_), Object::Generator(_)) = (
+                &*base.add(start),
+                &*base.add(start + 1),
+                &*base.add(start + 2),
+            ) {
+                if b.name == "extend" {
+                    if let Some(r) = extend_drain(st, b, recv, start, len) {
+                        return r;
+                    }
                 }
             }
         }

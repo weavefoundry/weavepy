@@ -39125,7 +39125,12 @@ impl Interpreter {
             K::ListExtend => {
                 args.len() == 2
                     && matches!(args[0], O::List(_))
-                    && matches!(args[1], O::List(_) | O::Tuple(_))
+                    && match &args[1] {
+                        O::List(_) | O::Tuple(_) => true,
+                        // (A range of machine ints, filled in one borrow.)
+                        O::Range(r) => r.big.is_none(),
+                        _ => false,
+                    }
             }
             K::ListReverse | K::ListCopy => args.len() == 1 && matches!(args[0], O::List(_)),
             // Admitted when every comparison `list.remove` makes up to its
@@ -69016,6 +69021,28 @@ impl Interpreter {
                     ("getattr", 2 | 3) => return self.do_getattr_call(args, outer_globals),
                     ("hasattr", 2) => return self.do_hasattr_call(args, outer_globals),
                     ("hash", 1) => return self.do_hash_call(&args[0], outer_globals),
+                    // `xs.extend(it)` of an iterable that steps natively
+                    // (a list, tuple, range or string): the chain's every
+                    // arm for the name declines it, ending in the native
+                    // call.
+                    ("extend", 2)
+                        if kwargs.is_empty()
+                            && b.call_kw.is_none()
+                            && !object_needs_vm_iter(&args[1]) =>
+                    {
+                        return (b.call)(args)
+                    }
+                    // `sep.join(gen)` of an exact `str` over an iterable the
+                    // interpreter steps: the chain's arm for the name, its
+                    // items gathered first.
+                    ("join", 2)
+                        if kwargs.is_empty()
+                            && matches!(args[0], Object::Str(_))
+                            && object_needs_vm_iter(&args[1]) =>
+                    {
+                        let items = self.collect_iterable(&args[1], outer_globals)?;
+                        return (b.call)(&[args[0].clone(), Object::new_list(items)]);
+                    }
                     ("isinstance", 2) => {
                         return self.do_isinstance_call(&args[0], &args[1], outer_globals)
                     }

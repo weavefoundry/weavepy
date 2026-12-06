@@ -5932,6 +5932,29 @@ branch and pull request.
     for five ints), and `heappush`, `heappop`, `bisect.insort`,
     `set.add`, `dict.get`, `sum`, `any` and `all` work under plain
     views (`sum` of ten ints 27 from 46).
+  - Tier 2 consults a compiled code's loops again five to eight back
+    edges after a consultation that landed on a loop it holds no entry
+    for, instead of a fixed eight. A loop nest whose back edges repeat
+    with a period that divides a multiple of eight (a five-item
+    comprehension inside a loop: six back edges a pass) landed every
+    consultation on the inner loop, never entered the compiled outer
+    one, and ran interpreted while the frame JIT left the code to
+    tier 2. `[j * 2 for j in t]` over a five-item tuple inside a loop
+    costs 407 instructions an item on macOS, from 945 (CPython 412),
+    and `[j for j in range(5)]` 644 from 928 (CPython 446). `range()`
+    of machine ints builds without big-int conversions, in tier 2's
+    pure constructor lane too. `xs.extend(range(n))` fills the list in
+    one step in the frame JIT's kernel (297 instructions an item for
+    five from 857, CPython 360), and `xs.extend(gen)` of a fresh
+    generator with a simple body drains it by its fast steps (996 from
+    1,409, CPython 925). `set()` of instances whose Python `__hash__`
+    and `__eq__` evaluate as leaves places each by its leaf hash
+    (about 1,550 from 1,850 for five). `s.split(sep, n)` runs in the
+    frame JIT's kernel (1,092 from 1,505, CPython 1,204), `ljust` and
+    `rjust` of short ASCII strings build on the stack, and the general
+    call dispatches `extend` and `join` in its first `match`.
+    `random.choice`, `random.shuffle` and `ChainMap` lookups work
+    under plain views.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

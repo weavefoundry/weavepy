@@ -651,7 +651,8 @@ fn choice_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     };
     let inst = plain_random(recv)?;
     let n = match seq {
-        Object::List(l) => l.try_borrow().ok()?.len(),
+        // SAFETY: a length read.
+        Object::List(l) => unsafe { l.peek() }?.len(),
         Object::Tuple(t) => t.len(),
         Object::Str(s) if crate::shared_value::SharedStr::is_ascii(s) => s.len(),
         _ => return None,
@@ -661,7 +662,8 @@ fn choice_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     let i = randbelow(inst, n as u64) as usize;
     Some(Ok(match seq {
-        Object::List(l) => l.try_borrow().ok()?.get(i)?.clone(),
+        // SAFETY: an item cloned out; nothing runs.
+        Object::List(l) => unsafe { l.peek() }?.get(i)?.clone(),
         Object::Tuple(t) => t.get(i)?.clone(),
         Object::Str(s) => Object::from_str(&s[i..=i]),
         _ => return None,
@@ -676,7 +678,8 @@ fn shuffle_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     };
     let inst = plain_random(recv)?;
-    let mut xs = l.try_borrow_mut().ok()?;
+    // SAFETY: swaps that run no code; the view ends with the walk.
+    let xs = unsafe { l.peek_mut() }?;
     for i in (1..xs.len()).rev() {
         let j = randbelow(inst, i as u64 + 1) as usize;
         xs.swap(i, j);

@@ -356,6 +356,20 @@ impl JitHint {
         true
     }
 
+    /// Consult the tier-2 state again `n` (at least one) back edges on,
+    /// instead of a whole stride: a consultation that landed on a header
+    /// with nothing to enter shifts the next one's phase, so a loop nest
+    /// whose back edges repeat with a period dividing the stride's
+    /// multiples (five inner trips and the outer edge, six in all) still
+    /// reaches every header.
+    #[inline]
+    pub fn backedge_retry_in(&self, n: u8) {
+        if self.backedges_seen() {
+            self.backedge_countdown
+                .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// [`Self::backedge_tick`] for a caller that defers the consultation
     /// to someone who ticks: counts down while more than one back edge
     /// remains, and reports (without consuming) the edge on which the

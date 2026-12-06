@@ -1901,12 +1901,15 @@ fn chainmap_getitem_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>
     }
     let maps = chainmap_maps_of(inst)?;
     let probe = crate::object::LeafProbe::new(key)?;
-    let maps = maps.try_borrow().ok()?;
+    // SAFETY: probes that compare natively, the value cloned out; nothing
+    // runs while the views live.
+    let maps = unsafe { maps.peek() }?;
     for mapping in maps.iter() {
         let Object::Dict(d) = mapping else {
             return None;
         };
-        let d = d.try_borrow().ok()?;
+        // SAFETY: as above.
+        let d = unsafe { d.peek() }?;
         match d.get(&probe) {
             Some(v) => return Some(Ok(v.clone())),
             None if probe.miss_is_exact() => {}
