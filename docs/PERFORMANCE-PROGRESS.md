@@ -5783,6 +5783,22 @@ branch and pull request.
     callee's `**kwargs` itself when every key lands there (`g(**d)` 4,635
     to 3,169), and `x, = s` of a one-item set or frozenset unpacks in
     place (`posixpath.commonpath` of two paths 28,600 to 25,300).
+  - A method wrapped in `functools.lru_cache` and called through an
+    instance (`self.f(x)`) loads the wrapper with the instance as its
+    first argument, remembered at the call site, instead of building a
+    bound wrapper through `__get__` on every call: 8,777 to 1,461
+    instructions a call (CPython 1,060). `operator.methodcaller` with
+    stored keywords reads its three fields once and calls a native
+    method's body directly, and `str.split`, `rsplit`, `splitlines` and
+    `expandtabs` with keywords run in place (`methodcaller("split",
+    sep=",")(s)` 4,580 to 2,508). `bisect` and `insort` of an exact list
+    whose items compare natively search in place (`insort` 2,074 to
+    1,816), `abs()` of a complex number answers directly (1,933 to
+    483), `isinstance` with a tuple of classes finds the object's class
+    once, and a generic alias's class takes one walk of its fields
+    (`typing.get_origin` and `get_args` 10,939 to 6,331), and
+    `csv.writer` with no dialect arguments shares the default dialect
+    (20,821 to 13,639 for a writer and two rows).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

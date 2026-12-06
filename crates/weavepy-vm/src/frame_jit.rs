@@ -10096,9 +10096,10 @@ pub(crate) struct MethodSite {
     /// versions: none yet).
     own: (u64, u64, u32),
     /// A `staticmethod` or `classmethod` of the receiver's class the site
-    /// loaded last: the class's version, whether it binds the class, and
-    /// the function it wraps.
-    desc: Option<(u64, bool, Object)>,
+    /// loaded last, or a `functools.lru_cache` wrapper it holds: the
+    /// class's version, what the self slot takes (see [`DESC_UNBOUND`]),
+    /// and the function or wrapper.
+    desc: Option<(u64, u8, Object)>,
     /// The class version whose attribute the site found isn't one.
     desc_miss: u64,
     /// A native stream's method the site loaded last (`out.write`), or a
@@ -10324,7 +10325,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 // A `staticmethod` or `classmethod` the site loaded last, while
                 // the class version holds and the instance can't shadow it:
                 // its function, and the class or an empty self slot.
-                if let Some((ver, binds_class, func)) = &s.desc {
+                if let Some((ver, binds, func)) = &s.desc {
                     let cls = inst.cls_raw();
                     let code = &*s.code;
                     if *ver == cls.attr_version.get()
@@ -10332,7 +10333,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         && Interpreter::default_getattribute(cls)
                         && !crate::inst_may_shadow(inst, code, code.instructions[s.pc as usize].arg)
                     {
-                        let self_slot = if *binds_class {
+                        if *binds == DESC_INSTANCE {
+                            // (The receiver moves up.)
+                            let f = crate::clone_hot(func);
+                            let recv = top.read();
+                            top.write(f);
+                            (*st).stack.add(s.len as usize).write(recv);
+                            return 0;
+                        }
+                        let self_slot = if *binds == DESC_CLASS {
                             Object::Type(inst.cls())
                         } else {
                             Object::Unbound
@@ -10342,6 +10351,17 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         (*st).stack.add(s.len as usize).write(self_slot);
                         return 0;
                     }
+                }
+                // A `functools.lru_cache` wrapper the class holds (a cached
+                // method): the wrapper, with the instance in the self slot
+                // as its `__get__` binds it (the call's probe takes the
+                // instance as its first argument), kept in the memo above.
+                if let Some(w) = lru_method_attr(s, inst) {
+                    s.desc = Some((inst.cls_raw().attr_version.get(), DESC_INSTANCE, w.clone()));
+                    let recv = top.read();
+                    top.write(w);
+                    (*st).stack.add(s.len as usize).write(recv);
+                    return 0;
                 }
                 // A `__slots__` member the class resolves the name to (its
                 // slot descriptor, which no instance entry shadows): the
@@ -10567,6 +10587,36 @@ unsafe fn class_method_plain(s: &MethodSite, ptr: usize, binds: bool) -> bool {
     )
 }
 
+/// What a [`MethodSite`]'s descriptor memo puts in the self slot: nothing
+/// (a static method's function), the class (a class method's), or the
+/// instance itself (a `functools.lru_cache` wrapper's, as its `__get__`
+/// binds it).
+const DESC_UNBOUND: u8 = 0;
+const DESC_CLASS: u8 = 1;
+const DESC_INSTANCE: u8 = 2;
+
+/// A `functools.lru_cache` wrapper that the class of `inst` holds under the
+/// method load's name (a method cached per call), where the instance can't
+/// shadow it and the class keeps the default lookup: the wrapper.
+///
+/// # Safety
+///
+/// `s` is a live site of running code.
+unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if cls.attr_version.get() == s.desc_miss || !Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let code = unsafe { &*s.code };
+    let arg = code.instructions[s.pc as usize].arg;
+    if crate::inst_may_shadow(inst, code, arg) {
+        return None;
+    }
+    let w = cls.lookup(code.names.get(arg as usize)?)?;
+    crate::stdlib::functools_mod::is_lru_wrapper(&w).then_some(w)
+}
+
 unsafe fn note_method_desc(
     s: &mut MethodSite,
     inst: &Rc<crate::types::PyInstance>,
@@ -10611,7 +10661,15 @@ unsafe fn note_method_desc(
     };
     if bound_ok && (matches!(func, Object::Function(_)) || plain_builtin) && func.is_same(callable)
     {
-        s.desc = Some((ver, binds_class, func));
+        s.desc = Some((
+            ver,
+            if binds_class {
+                DESC_CLASS
+            } else {
+                DESC_UNBOUND
+            },
+            func,
+        ));
     } else {
         s.desc_miss = ver;
     }

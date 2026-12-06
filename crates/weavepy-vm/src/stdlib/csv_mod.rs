@@ -1600,7 +1600,13 @@ fn csv_writer(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         if !is_callable(&write) {
             return Err(type_error("argument 1 must have a \"write\" method"));
         }
-        let dialect = call_dialect(interp, dialect_pos, kwargs)?;
+        // (No dialect and no overrides: the shared default, as a reader
+        // takes it.)
+        let dialect = if dialect_pos.is_none() && kwargs.is_empty() {
+            default_dialect(interp)?.0
+        } else {
+            call_dialect(interp, dialect_pos, kwargs)?
+        };
         let inst = PyInstance::new(writer_type());
         {
             let mut d = inst.dict_cell().borrow_mut();

@@ -10068,6 +10068,33 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // `types.UnionType` (CPython: `type(list[int])`, `type(int|str)`).
         Object::SimpleNamespace(d) => {
             let dict = d.borrow();
+            // A small namespace (a generic alias's) answers from one walk
+            // of its keys, with no hashing.
+            if dict.len() <= 8 {
+                let (mut union, mut origin, mut args) = (false, false, false);
+                let mut stamped = None;
+                for (k, v) in dict.iter() {
+                    if let Object::Str(s) = &k.0 {
+                        match &**s {
+                            "__is_pep604_union__" => union = true,
+                            "__origin__" => origin = true,
+                            "__args__" => args = true,
+                            "__class__" => stamped = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                return if union {
+                    bt.union_type_.clone()
+                } else if origin && args {
+                    match stamped {
+                        Some(Object::Type(cls)) => cls.clone(),
+                        _ => bt.generic_alias_.clone(),
+                    }
+                } else {
+                    bt.simple_namespace_.clone()
+                };
+            }
             if dict
                 .get(&DictKey(Object::from_static("__is_pep604_union__")))
                 .is_some()

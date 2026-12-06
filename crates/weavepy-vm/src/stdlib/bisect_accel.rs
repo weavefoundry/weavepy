@@ -32,25 +32,27 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         let mut all: Vec<Object> = Vec::new();
         macro_rules! reg {
-            ($name:literal, $f:expr) => {{
-                let f = Object::Builtin(Rc::new(BuiltinFn {
+            ($name:literal, $f:expr, $fast:expr) => {{
+                let b = Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: false,
                     call: Box::new(move |a: &[Object]| $f(a, &[])),
                     call_kw: Some(Box::new($f)),
-                }));
+                });
+                crate::leaf_builtins::register_fast(&b, $fast);
+                let f = Object::Builtin(b);
                 crate::descr_registry::register_module(&f, "_bisect");
                 d.insert(DictKey(Object::from_static($name)), f);
                 all.push(Object::from_static($name));
             }};
         }
-        reg!("bisect_right", bisect_right);
-        reg!("bisect_left", bisect_left);
-        reg!("insort_right", insort_right);
-        reg!("insort_left", insort_left);
+        reg!("bisect_right", bisect_right, bisect_right_fast);
+        reg!("bisect_left", bisect_left, bisect_left_fast);
+        reg!("insort_right", insort_right, insort_right_fast);
+        reg!("insort_left", insort_left, insort_left_fast);
         // CPython aliases `bisect`/`insort` to the `*_right` forms.
-        reg!("bisect", bisect_right);
-        reg!("insort", insort_right);
+        reg!("bisect", bisect_right, bisect_right_fast);
+        reg!("insort", insort_right, insort_right_fast);
         d.insert(
             DictKey(Object::from_static("__all__")),
             Object::new_list(all),
@@ -232,6 +234,46 @@ fn native_steps(a: &Object, item: &Object, mut lo: i64, mut hi: i64, right: bool
         }
     }
     (lo, hi)
+}
+
+/// The leaf halves' search for `f(a, x)` (no bounds, no key): the
+/// insertion point when `a` is an exact list whose items `x` compares with
+/// natively all the way down (see [`native_steps`]); `None` for anything
+/// else, which the full call takes.
+fn leaf_search(args: &[Object], right: bool) -> Option<i64> {
+    let [a @ Object::List(l), x] = args else {
+        return None;
+    };
+    // SAFETY: a length read; nothing runs code here.
+    let n = i64::try_from(unsafe { l.peek() }?.len()).ok()?;
+    let (lo, hi) = native_steps(a, x, 0, n, right);
+    (lo == hi).then_some(lo)
+}
+
+fn bisect_right_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    Some(Ok(Object::Int(leaf_search(args, true)?)))
+}
+
+fn bisect_left_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    Some(Ok(Object::Int(leaf_search(args, false)?)))
+}
+
+/// `insort(a, x)`'s leaf half: `x` inserted where [`leaf_search`] finds.
+fn leaf_insort(args: &[Object], right: bool) -> Option<Result<Object, RuntimeError>> {
+    let at = usize::try_from(leaf_search(args, right)?).ok()?;
+    let [Object::List(l), x] = args else {
+        return None;
+    };
+    l.try_borrow_mut().ok()?.insert(at, x.clone());
+    Some(Ok(Object::None))
+}
+
+fn insort_right_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    leaf_insort(args, true)
+}
+
+fn insort_left_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    leaf_insort(args, false)
 }
 
 /// `internal_bisect_right`: leftmost index where `item` could be inserted to

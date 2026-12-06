@@ -807,15 +807,72 @@ pub(crate) fn methodcaller_parts(inst: &crate::types::PyInstance) -> Option<(Obj
     // anything runs.
     unsafe {
         inst.slots.peek().and_then(|slots| {
-            let name = slots.get_hinted(0, "_name")?.clone();
-            let stored = slots.get_hinted(1, "_args")?.clone();
+            // (The keywords first: a caller that stores some declines
+            // after one read.)
             let plain = match slots.get_hinted(2, "_kwargs")? {
                 Object::Dict(d) => d.peek()?.is_empty(),
                 _ => false,
             };
-            plain.then_some((name, stored))
+            if !plain {
+                return None;
+            }
+            let name = slots.get_hinted(0, "_name")?.clone();
+            let stored = slots.get_hinted(1, "_args")?.clone();
+            Some((name, stored))
         })
     }
+}
+
+/// A `methodcaller`'s stored name, positional arguments and keywords, read
+/// from its slots.
+fn methodcaller_fields(inst: &crate::types::PyInstance) -> Option<(Object, Object, Object)> {
+    // SAFETY: reads that run no code; the values are cloned out before
+    // anything runs.
+    unsafe {
+        inst.slots.peek().and_then(|slots| {
+            Some((
+                slots.get_hinted(0, "_name")?.clone(),
+                slots.get_hinted(1, "_args")?.clone(),
+                slots.get_hinted(2, "_kwargs")?.clone(),
+            ))
+        })
+    }
+}
+
+/// `methodcaller(name, *args, **kwargs)(obj)` of a builtin value (`str`,
+/// `list`, `dict` and the other kinds whose methods depend only on the
+/// kind and the name) whose method takes keywords: the method's body
+/// called with `obj` first, as the bound method's call would call it,
+/// with no bound method or attribute read. `None` (nothing run) for
+/// anything else.
+fn methodcaller_native_kw(
+    name: &Object,
+    stored: &Object,
+    kwargs: &Object,
+    obj: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let (Object::Str(name), Object::Tuple(stored), Object::Dict(kw)) = (name, stored, kwargs)
+    else {
+        return None;
+    };
+    crate::builtins::method_memo_tag(obj)?;
+    let Some(Object::Builtin(b)) = crate::builtins::lookup_method(obj, name) else {
+        return None;
+    };
+    let ckw = b.call_kw.as_ref()?;
+    let call_kwargs = kw
+        .try_borrow()
+        .ok()?
+        .iter()
+        .map(|(k, v)| match &k.0 {
+            Object::Str(s) => Some((s.to_string(), v.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut call_args = Vec::with_capacity(stored.len() + 1);
+    call_args.push(obj.clone());
+    call_args.extend_from_slice(stored);
+    Some(ckw(&call_args, &call_kwargs))
 }
 
 /// `methodcaller(name, *args)(obj)` (`slf` the methodcaller) of a plain
@@ -860,7 +917,10 @@ fn methodcaller_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     ) {
         return None;
     }
-    let (Object::Str(name), Object::Tuple(stored)) = methodcaller_parts(slf)? else {
+    let Some(parts) = methodcaller_parts(slf) else {
+        return methodcaller_str_kw(slf, obj);
+    };
+    let (Object::Str(name), Object::Tuple(stored)) = parts else {
         return None;
     };
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
@@ -883,6 +943,27 @@ fn methodcaller_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
 }
 
+/// `methodcaller(name, **kwargs)(s)`'s leaf half for a `str` receiver
+/// and the keyword-taking `str` methods that run no Python code whatever
+/// their arguments (`split(sep=...)`, `splitlines(keepends=...)`): the
+/// method's body called directly. `None` (nothing run) for anything else.
+fn methodcaller_str_kw(
+    slf: &crate::types::PyInstance,
+    obj: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    if !matches!(obj, Object::Str(_)) {
+        return None;
+    }
+    let (name, stored, kwargs) = methodcaller_fields(slf)?;
+    let Object::Str(n) = &name else {
+        return None;
+    };
+    if !matches!(&**n, "split" | "rsplit" | "splitlines" | "expandtabs") {
+        return None;
+    }
+    methodcaller_native_kw(&name, &stored, &kwargs, obj)
+}
+
 /// `methodcaller.__call__(self, obj, /)` without a Python frame. Looks up
 /// the stored method name on `obj` and tail-calls it with the stored
 /// args/kwargs through the interpreter.
@@ -891,28 +972,43 @@ fn methodcaller_call(args: &[Object]) -> Result<Object, RuntimeError> {
     // The usual shape: the stored fields in their slots, positional
     // arguments only, and a Python method of a plain instance, called
     // with the instance first (no bound method, no attribute read).
-    if let Object::Instance(inst) = slf {
-        if let Some((Object::Str(name), Object::Tuple(stored))) = methodcaller_parts(inst) {
-            if let Some(f) = crate::Interpreter::plain_instance_method(obj, &name) {
+    // (The three slots are read once for every lane.)
+    let fields = match slf {
+        Object::Instance(inst) => methodcaller_fields(inst),
+        _ => None,
+    };
+    if let Some((name, stored, kwargs)) = &fields {
+        // SAFETY: a length read that runs no code.
+        let plain =
+            matches!(kwargs, Object::Dict(d) if unsafe { d.peek() }.is_some_and(|d| d.is_empty()));
+        if let (true, Object::Str(name), Object::Tuple(stored)) = (plain, name, stored) {
+            if let Some(f) = crate::Interpreter::plain_instance_method(obj, name) {
                 return with_interp(|interp| {
                     if stored.is_empty() {
                         return interp.call_dunder_function(f, std::slice::from_ref(obj));
                     }
                     let mut call_args = Vec::with_capacity(stored.len() + 1);
                     call_args.push(obj.clone());
-                    call_args.extend_from_slice(&stored);
+                    call_args.extend_from_slice(stored);
                     interp.call_dunder_function(f, &call_args)
                 });
             }
+        } else if let Some(r) = methodcaller_native_kw(name, stored, kwargs, obj) {
+            return r;
         }
     }
     with_interp(|interp| {
-        let name = field(interp, slf, "_name")?;
+        let (name, stored_args, stored_kwargs) = match fields {
+            Some(f) => f,
+            None => (
+                field(interp, slf, "_name")?,
+                field(interp, slf, "_args")?,
+                field(interp, slf, "_kwargs")?,
+            ),
+        };
         let Object::Str(name) = &name else {
             return Err(type_error("method name must be a string"));
         };
-        let stored_args = field(interp, slf, "_args")?;
-        let stored_kwargs = field(interp, slf, "_kwargs")?;
         let call_args: Vec<Object> = match &stored_args {
             Object::Tuple(xs) => xs.to_vec(),
             _ => return Err(type_error("methodcaller '_args' must be a tuple")),

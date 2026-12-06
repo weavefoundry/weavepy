@@ -26245,6 +26245,8 @@ impl Interpreter {
             Object::FrozenSet(_) => Some(&bt.frozenset_),
             _ => None,
         };
+        // Any other value's class, made once for the whole tuple.
+        let mut other_cls: Option<Rc<crate::types::TypeObject>> = None;
         for cls in classes {
             let Object::Type(cls) = cls else {
                 return None;
@@ -26262,9 +26264,10 @@ impl Interpreter {
                     }
                     (Object::File(_), _) => None,
                     (_, Some(own)) => crate::stdlib::abc_mod::abc_instance_cached(cls, own),
-                    (obj, None) => {
-                        crate::stdlib::abc_mod::abc_instance_cached(cls, &builtins::class_of(obj))
-                    }
+                    (obj, None) => crate::stdlib::abc_mod::abc_instance_cached(
+                        cls,
+                        other_cls.get_or_insert_with(|| builtins::class_of(obj)),
+                    ),
                 };
                 match known {
                     Some(true) => return Some(Ok(Object::Bool(true))),
@@ -26278,7 +26281,9 @@ impl Interpreter {
                 (Object::Instance(inst), _) => inst.cls_raw().is_subclass_of(cls),
                 (Object::File(_), _) => return None,
                 (_, Some(own)) => Rc::ptr_eq(own, cls) || own.is_subclass_of(cls),
-                (obj, None) => builtins::class_of(obj).is_subclass_of(cls),
+                (obj, None) => other_cls
+                    .get_or_insert_with(|| builtins::class_of(obj))
+                    .is_subclass_of(cls),
             };
             // (The first match answers, as `isinstance` asks in order.)
             if hit {
@@ -30844,13 +30849,19 @@ impl Interpreter {
     /// call.
     #[inline(never)]
     pub(crate) fn core_lru_probe(ops: &[Object]) -> Option<crate::stdlib::functools_mod::LruProbe> {
-        let (Object::Instance(inst), Object::Unbound) = (ops.first()?, ops.get(1)?) else {
+        let Object::Instance(inst) = ops.first()? else {
             return None;
+        };
+        // (A receiver in the self slot, as a cached method's load leaves
+        // it, is the call's first argument.)
+        let args = match ops.get(1)? {
+            Object::Unbound => &ops[2..],
+            _ => &ops[1..],
         };
         if !Self::core_all_droppable(ops) {
             return None;
         }
-        crate::stdlib::functools_mod::lru_probe(inst, &ops[2..])
+        crate::stdlib::functools_mod::lru_probe(inst, args)
     }
 
     /// A keyword call of a `functools.lru_cache` wrapper whose cache holds

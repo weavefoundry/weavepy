@@ -5495,6 +5495,14 @@ pub(crate) fn abs_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
         [Object::Int(i)] => Object::Int(i.checked_abs()?),
         [Object::Float(f)] => Object::Float(f.abs()),
         [Object::Bool(b)] => Object::Int(i64::from(*b)),
+        // A complex number's magnitude (its overflow is the full path's).
+        [Object::Complex(c)] => {
+            let m = c.real.hypot(c.imag);
+            if m.is_infinite() && c.real.is_finite() && c.imag.is_finite() {
+                return None;
+            }
+            Object::Float(m)
+        }
         // A natively served value's own `__abs__` (a `Decimal`'s, a
         // `timedelta`'s), where it runs no Python code.
         [Object::Instance(i)] => {
