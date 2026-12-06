@@ -7578,14 +7578,10 @@ unsafe fn store_subscr_fast(
             // tuple's items (`xs[:] = xs[n:]`): spliced in place, the
             // displaced items released after.
             (Object::List(xs), Object::Slice(sl)) if matches!(sl.step, Object::None) => {
-                let items: Vec<Object> = match &*val {
-                    Object::List(ys) => match ys.peek() {
-                        Some(ys) => ys.clone(),
-                        None => return 1,
-                    },
-                    Object::Tuple(t) => t.to_vec(),
-                    _ => return 1,
-                };
+                // (A fresh list the store alone holds, `xs[i:j] = [a, b]`,
+                // gives up its items rather than copying them.)
+                let fresh = owned & 1 != 0
+                    && matches!(&*val, Object::List(ys) if Rc::strong_count(ys) == 1);
                 let Some(v) = xs.peek_mut() else {
                     return 1;
                 };
@@ -7595,7 +7591,19 @@ unsafe fn store_subscr_fast(
                 if !v[lo..hi.max(lo)].iter().all(displaced_ok) {
                     return 1;
                 }
-                let removed: Vec<Object> = v.splice(lo..hi.max(lo), items).collect();
+                let items: Vec<Object> = match &*val {
+                    Object::List(ys) if fresh => match ys.peek_mut() {
+                        Some(ys) => std::mem::take(ys),
+                        None => return 1,
+                    },
+                    Object::List(ys) => match ys.peek() {
+                        Some(ys) => ys.clone(),
+                        None => return 1,
+                    },
+                    Object::Tuple(t) => t.to_vec(),
+                    _ => return 1,
+                };
+                let removed = crate::splice_run(v, lo, hi.max(lo), items);
                 if owned & 1 != 0 {
                     crate::drop_hot_at(val);
                 }
@@ -8818,6 +8826,15 @@ unsafe extern "C" fn h_inst_native(
                 Some(r) => r,
                 None => return 1,
             },
+            // (A kind whose arguments its leaf body admits isn't run
+            // whole: it may hash or compare them.)
+            (None, None)
+                if site
+                    .unwrapped
+                    .is_some_and(|k| !k.runs_whole(site.nargs as usize)) =>
+            {
+                return 1;
+            }
             (None, None) => match site.f.call_kw.as_ref() {
                 Some(ckw) => ckw(ops, &[]),
                 None => (site.f.call)(ops),
@@ -11034,6 +11051,9 @@ pub(crate) struct AttrSite {
     /// Which pseudo-slot the site's name is: [`EXC_SLOT_ARGS`], an
     /// [`crate::types::ExcTail`] plus one, or [`EXC_SLOT_OTHER`].
     exc_which: Cell<u8>,
+    /// Whether the site reads `__name__` or `__qualname__` (a class's name
+    /// read off `type(x)`, see [`attr_stack_slow`]).
+    type_name: bool,
 }
 
 /// [`AttrSite::exc_which`] of `args`, and of any other slot name.
@@ -13508,6 +13528,37 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
         match &*at {
             Object::Frame(_) | Object::Code(_) => {
                 if let Some(v) = frame_code_attr(st, site, &*at) {
+                    if receiver_leaves(at, v) {
+                        return read_done(st, site, slot);
+                    }
+                }
+            }
+            // A class's name read at a site whose one-class memo misses
+            // (`type(node).__name__` over several classes): `type`'s getset,
+            // ahead of the generic class read's lanes.
+            Object::Type(cls) if site.type_name => {
+                let code = &*site.code;
+                let arg = code.instructions[site.pc as usize].arg;
+                if let Some(v) = Interpreter::leaf_type_name(code, cls, arg) {
+                    // (Memoized as the full read does, so a site that sees
+                    // one class answers in `h_attr_stack` from then on.)
+                    type_name_note(site, cls, &v);
+                    if receiver_leaves(at, v) {
+                        return read_done(st, site, slot);
+                    }
+                }
+            }
+            // The class this site memoized, whose version a store moved
+            // (`K.count += 1`): its read again, re-memoized, ahead of the
+            // other receivers' lanes.
+            Object::Type(cls)
+                if Rc::strong_count(cls) > 1
+                    && site.type_attr.try_borrow().is_ok_and(|m| {
+                        m.as_ref()
+                            .is_some_and(|m| m.cls == Rc::as_ptr(cls) as usize)
+                    }) =>
+            {
+                if let Some(v) = type_attr_read(site, cls) {
                     if receiver_leaves(at, v) {
                         return read_done(st, site, slot);
                     }
@@ -30422,6 +30473,11 @@ impl<'a> Lower<'a> {
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),
             exc_which: Cell::new(EXC_SLOT_OTHER),
+            type_name: self
+                .code
+                .names
+                .get(self.code.instructions[pc].arg as usize)
+                .is_some_and(|n| matches!(n.as_str(), "__name__" | "__qualname__")),
         });
         let c = self
             .b

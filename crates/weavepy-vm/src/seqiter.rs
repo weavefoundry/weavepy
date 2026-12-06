@@ -7066,6 +7066,45 @@ impl Interpreter {
         }
     }
 
+    /// A `map` of a leaf builtin over one plain sequence cursor
+    /// (`sum(map(len, words))`): the builtin's kind settled once, for
+    /// [`Self::lazy_map_leaf_step`].
+    pub(crate) fn lazy_map_leaf_hoist(
+        &self,
+        l: &PyLazyIter,
+    ) -> Option<(LeafKind, Rc<BuiltinFn>, Rc<RefCell<PyIterator>>)> {
+        // SAFETY: a read that runs no code; the view ends here.
+        let (b, c) = match unsafe { l.state.peek() }? {
+            LazyIterKind::Map {
+                func: Object::Builtin(b),
+                iters,
+                ..
+            } => match iters.as_slice() {
+                [Object::Iter(c)] => (b.clone(), c.clone()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((self.leaf_call_kind(&b)?, b, c))
+    }
+
+    /// The next item of a hoisted `map` (see [`Self::lazy_map_leaf_hoist`]):
+    /// the builtin's result, its item taken; `None`, nothing taken, at the
+    /// end or a call the leaf body declines (the adapter's own step goes
+    /// on from there).
+    pub(crate) fn lazy_map_leaf_step(
+        &self,
+        h: &(LeafKind, Rc<BuiltinFn>, Rc<RefCell<PyIterator>>),
+    ) -> Option<Object> {
+        let (kind, b, c) = h;
+        let v = cursor_peek(c)?;
+        let Some(Ok(r)) = self.leaf_builtin_call(*kind, b, std::slice::from_ref(&v)) else {
+            return None;
+        };
+        cursor_advance(c)?;
+        Some(r)
+    }
+
     /// One step of a native adapter that runs no Python code, for every
     /// `FOR_ITER` (the core loop's, the frame JIT's, tier 2's) and ahead of
     /// the interpreter's general step: [`lazy_pure_next`]'s state machines,

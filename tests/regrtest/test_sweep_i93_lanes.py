@@ -273,5 +273,54 @@ class BuiltinSubclassMethodTests(unittest.TestCase):
                 d.append(1)
 
 
+class K:
+    calls = 0
+
+    def __init__(self, v):
+        self.v = v
+
+    def __hash__(self):
+        K.calls += 1
+        return hash(self.v)
+
+    def __eq__(self, o):
+        return isinstance(o, K) and o.v == self.v
+
+
+class DictSubclassGetTests(unittest.TestCase):
+    def test_get_paths(self):
+        import collections
+
+        c = collections.Counter("abracadabra")
+        d = DS(a=1, b=2)
+        k = K(3)
+        d[k] = "k"
+
+        def run():
+            out = None
+            for i in range(N):
+                out = (c.get("a"), c.get("z"), c.get("z", 0), d.get("b"),
+                       d.get("q", -1), d.get(1.0), d.get(K(3)), d.get(k, 9))
+            return out
+
+        K.calls = 0
+        self.assertEqual(run(), (5, None, 0, 2, -1, None, "k", "k"))
+        self.assertGreaterEqual(K.calls, 2 * N)
+
+    def test_unhashable_and_overrides(self):
+        class G(dict):
+            def __getitem__(self, k):
+                return "over"
+
+        g = G(a=1)
+        d = DS()
+        for i in range(50):
+            self.assertEqual(g.get("a"), 1)
+            with self.assertRaises(TypeError):
+                d.get([])
+            with self.assertRaises(TypeError):
+                d.get()
+
+
 if __name__ == "__main__":
     unittest.main()

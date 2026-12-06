@@ -2503,6 +2503,14 @@ impl TypeObject {
     /// the intern table's lock each time. (A class dict entry for the name,
     /// which a read finds first, is the caller's.)
     pub(crate) fn interned_names(&self, qualified: bool) -> Object {
+        // (The name itself never changes: its memo, once made, stands.)
+        if !qualified {
+            if let Ok(memo) = self.name_objs.try_borrow() {
+                if let Some(Object::Str(s)) = &memo.0 {
+                    return Object::Str(s.clone());
+                }
+            }
+        }
         let qual = if qualified {
             self.qualname.borrow().clone()
         } else {

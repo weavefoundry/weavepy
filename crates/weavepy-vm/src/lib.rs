@@ -845,6 +845,12 @@ fn coercion_target_ctype_locale() -> bool {
     )
 }
 
+/// One remembered builtin leaf kind (see `Interpreter::leaf_hit`).
+type LeafKindHit = Option<(crate::sync::Weak<crate::object::BuiltinFn>, u64, LeafKind)>;
+
+/// How many builtins' leaf kinds an interpreter remembers.
+const LEAF_HITS: usize = 4;
+
 /// The top-level entry point for executing WeavePy bytecode.
 #[allow(missing_debug_implementations)]
 pub struct Interpreter {
@@ -1107,11 +1113,12 @@ pub struct Interpreter {
     /// its `keys` from `collections.abc.Mapping` (see
     /// `Self::thin_mapping_dict`).
     abc_keys_class: std::cell::Cell<(usize, u64)>,
-    /// The last builtin [`Interpreter::leaf_call_kind`] found a leaf kind
-    /// for, the registry generation it looked under, and the kind. The weak
-    /// handle keeps the address from being reused while it is remembered.
-    leaf_hit:
-        std::cell::RefCell<Option<(crate::sync::Weak<crate::object::BuiltinFn>, u64, LeafKind)>>,
+    /// The last few builtins [`Interpreter::leaf_call_kind`] found a leaf
+    /// kind for (a dispatch table's `handlers[op](a, b)` alternates among
+    /// several), each with the registry generation it looked under and the
+    /// kind, and the next entry to replace. The weak handles keep the
+    /// addresses from being reused while they are remembered.
+    leaf_hit: std::cell::RefCell<([LeafKindHit; LEAF_HITS], u8)>,
     /// The core loop's last native iterator `__next__`, keyed by the
     /// (process-unique) attribute version of the class that resolved it
     /// (see [`Interpreter::core_leaf_next`]): a whole-body leaf with its
@@ -1383,7 +1390,7 @@ impl Default for Interpreter {
             legacy_seq: std::cell::Cell::new((0, 0)),
             abc_keys: RefCell::new(None),
             abc_keys_class: std::cell::Cell::new((0, 0)),
-            leaf_hit: std::cell::RefCell::new(None),
+            leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -1551,7 +1558,7 @@ impl Interpreter {
             legacy_seq: std::cell::Cell::new((0, 0)),
             abc_keys: RefCell::new(None),
             abc_keys_class: std::cell::Cell::new((0, 0)),
-            leaf_hit: std::cell::RefCell::new(None),
+            leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -25029,7 +25036,7 @@ impl Interpreter {
                 };
                 let a = clamp(start, 0);
                 let b = clamp(stop, n).max(a);
-                let removed: Vec<Object> = d.splice(a..b, items).collect();
+                let removed = splice_run(&mut d, a, b, items);
                 drop(d);
                 drop(removed);
                 // SAFETY: the four operands leave the stack: two scalars or
@@ -26654,6 +26661,9 @@ impl Interpreter {
                     return Some((r, call_pc));
                 }
             }
+        }
+        if !matches!(kind, LeafKind::Opaque | LeafKind::Fast(_)) && !kind.runs_whole(nargs) {
+            return None;
         }
         let n = nargs + 1;
         // SAFETY: the first `n` entries were written.
@@ -32916,7 +32926,7 @@ impl Interpreter {
                     };
                     let a = clamp(start, 0);
                     let b = clamp(stop, len).max(a);
-                    let removed: Vec<Object> = d.splice(a..b, items).collect();
+                    let removed = splice_run(&mut d, a, b, items);
                     drop(d);
                     drop(removed);
                     stack.truncate(n - 4);
@@ -33510,7 +33520,7 @@ impl Interpreter {
                             };
                             let a = clamp(start, 0);
                             let b = clamp(stop, len).max(a);
-                            let removed: Vec<Object> = d.splice(a..b, items).collect();
+                            let removed = splice_run(&mut d, a, b, items);
                             drop(d);
                             drop(removed);
                             Object::Unbound
@@ -37850,13 +37860,23 @@ impl Interpreter {
             return None;
         }
         if let Ok(hit) = self.leaf_hit.try_borrow() {
-            if let Some((w, g, k)) = &*hit {
+            for (w, g, k) in hit.0.iter().flatten() {
                 if std::ptr::eq(w.as_ptr(), Rc::as_ptr(b)) && *g == gen && w.strong_count() > 0 {
                     return Some(*k);
                 }
             }
         }
         self.leaf_call_kind_lookup(b, p, gen)
+    }
+
+    /// Remember `b`'s leaf kind `k` under registry generation `gen` (see
+    /// `leaf_hit`), replacing the oldest entry.
+    fn note_leaf_kind(&self, b: &Rc<crate::object::BuiltinFn>, gen: u64, k: LeafKind) {
+        if let Ok(mut hit) = self.leaf_hit.try_borrow_mut() {
+            let at = usize::from(hit.1) % LEAF_HITS;
+            hit.0[at] = Some((Rc::downgrade(b), gen, k));
+            hit.1 = hit.1.wrapping_add(1);
+        }
     }
 
     /// [`Self::leaf_call_kind`] past its last answers: the tables' (out of
@@ -37872,9 +37892,7 @@ impl Interpreter {
             // (The table never changes: the last builtin asked for is
             // answered without its lookup next time, as `map(abs, xs)`
             // asks once an item.)
-            if let Ok(mut hit) = self.leaf_hit.try_borrow_mut() {
-                *hit = Some((Rc::downgrade(b), gen, k));
-            }
+            self.note_leaf_kind(b, gen, k);
             return Some(k);
         }
         let kind = |e: &leaf_builtins::Entry| match e {
@@ -37916,11 +37934,7 @@ impl Interpreter {
         };
         match found {
             None => self.leaf_miss.set((p, gen)),
-            Some(k) => {
-                if let Ok(mut hit) = self.leaf_hit.try_borrow_mut() {
-                    *hit = Some((Rc::downgrade(b), gen, k));
-                }
-            }
+            Some(k) => self.note_leaf_kind(b, gen, k),
         }
         found
     }
@@ -54644,6 +54658,12 @@ impl Interpreter {
         // A native adapter (`sum(map(f, xs, ys))`): each step that runs no
         // code taken straight, the rest through the adapter's full step.
         if let Object::LazyIter(l) = &iter {
+            // (A leaf builtin over a list or tuple, its kind settled once.)
+            if let Some(h) = self.lazy_map_leaf_hoist(l) {
+                while let Some(x) = self.lazy_map_leaf_step(&h) {
+                    total.add(self, x)?;
+                }
+            }
             loop {
                 let x = match self.lazy_core_next(l) {
                     Some(Some(x)) => x,
@@ -68387,6 +68407,11 @@ impl Interpreter {
                 // full VM iteration protocol so objects that are only
                 // legacy-iterable (`__getitem__`, no `__iter__`) work.
                 let replacement = match &value {
+                    // A fresh list only this store holds (`xs[i:j] = [a,
+                    // b]`): its items moved out, not copied.
+                    Object::List(l) if Rc::strong_count(l) == 1 => {
+                        std::mem::take(&mut *l.borrow_mut())
+                    }
                     Object::List(l) => crate::object::cloned_vec(&l.borrow()),
                     Object::Tuple(t) => t.iter().cloned().collect::<Vec<_>>(),
                     Object::Str(txt) => txt
@@ -84835,6 +84860,25 @@ fn resolve_slice_ints(s: &PySlice) -> Result<PySlice, RuntimeError> {
     })
 }
 
+/// `xs[a:b] = items` on the vector (`a <= b <= len`): the items replaced
+/// where they stand when as many come as the run holds, else spliced in.
+/// The evicted items, in order.
+pub(crate) fn splice_run(
+    d: &mut Vec<Object>,
+    a: usize,
+    b: usize,
+    items: Vec<Object>,
+) -> Vec<Object> {
+    if b - a == items.len() {
+        let mut evicted = Vec::with_capacity(items.len());
+        for (slot, v) in d[a..b].iter_mut().zip(items) {
+            evicted.push(std::mem::replace(slot, v));
+        }
+        return evicted;
+    }
+    d.splice(a..b, items).collect()
+}
+
 /// Returns the elements the assignment *evicted* so callers can route them
 /// through the prompt-reap queue (their last reference may have lived in
 /// this sequence).
@@ -84860,8 +84904,7 @@ pub(crate) fn apply_slice_assignment(
     if step == 1 {
         let start = norm(start_raw).max(0) as usize;
         let stop = norm(stop_raw).max(start as i64) as usize;
-        let evicted: Vec<Object> = data.splice(start..stop, replacement).collect();
-        return Ok(evicted);
+        return Ok(splice_run(data, start, stop, replacement));
     }
     // Strided assignment: compute the covered indices with the *same*
     // clamping as the read path (`slice_indices`), then verify the
@@ -85343,6 +85386,40 @@ fn apply_slice_deletion(data: &mut Vec<Object>, s: &PySlice) -> Result<Vec<Objec
                 Vec::new()
             });
         }
+    }
+    // An extended slice: its items taken out and the rest closed up in
+    // one pass over the vector, the items leaving in ascending order (as
+    // CPython's `list_ass_subscript` gathers them, a negative step turned
+    // around first).
+    if let Object::Int(_) = s.step {
+        let (start, _, step, count) = adjust_slice(data.len() as i64, s)?;
+        if count <= 0 {
+            return Ok(Vec::new());
+        }
+        let (lo, step) = if step < 0 {
+            (start + (count - 1) * step, -step)
+        } else {
+            (start, step)
+        };
+        let (lo, step, count) = (lo as usize, step as usize, count as usize);
+        if step == 1 {
+            return Ok(data.drain(lo..lo + count).collect());
+        }
+        let mut removed = Vec::with_capacity(count);
+        let mut write = lo;
+        let mut next = lo;
+        for read in lo..data.len() {
+            if read == next && removed.len() < count {
+                removed.push(std::mem::replace(&mut data[read], Object::None));
+                next += step;
+            } else {
+                data.swap(write, read);
+                write += 1;
+            }
+        }
+        // (What's left past `write` is the placeholders.)
+        data.truncate(write);
+        return Ok(removed);
     }
     let mut indices = slice_indices(data.len(), s)?;
     indices.sort_unstable();
@@ -86128,11 +86205,22 @@ impl LeafKind {
         )
     }
 
-    /// Whether a builtin subclass's instance may run this kind's method
-    /// as an opaque native call with `nargs` arguments (its receiver
-    /// unwrapped by the method itself): bodies that run no code and drop
-    /// nothing whatever the arguments are.
+    /// Whether a builtin subclass's instance site may run this kind's leaf
+    /// body on its native value with `nargs` arguments (the body's own
+    /// admission settling the arguments), or else, where
+    /// [`Self::runs_whole`] allows, the method whole.
     pub(crate) fn runs_unwrapped(self, nargs: usize) -> bool {
+        match self {
+            Self::DictGet => nargs == 1 || nargs == 2,
+            _ => self.runs_whole(nargs),
+        }
+    }
+
+    /// Whether this kind's method may run whole as an opaque native call
+    /// on a builtin subclass's instance (its receiver unwrapped by the
+    /// method itself): bodies that run no code and drop nothing whatever
+    /// the arguments are.
+    pub(crate) fn runs_whole(self, nargs: usize) -> bool {
         match self {
             Self::ListAppend => nargs == 1,
             Self::ListReverse

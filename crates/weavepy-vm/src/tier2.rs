@@ -506,6 +506,10 @@ struct Artifacts {
     /// Whether the body works on floats in their lanes (a float local,
     /// field or return, or a `math` intrinsic): see [`float_work`].
     float_work: bool,
+    /// Whether the body is a loop-free one taking an object that calls
+    /// itself, which native callers leave to the frame JIT (see
+    /// [`try_native_call`]).
+    frame_jit_recursion: bool,
     /// The loops the analysis carved out for an opcode tier 2 never
     /// compiles (see [`carved_loop_for_code`]).
     carved_for_code: Vec<usize>,
@@ -2125,6 +2129,11 @@ impl JitState {
                         })
                         .collect();
                     let float_work = float_work(&cf);
+                    // A loop-free body taking an object that calls itself:
+                    // native callers leave it to the frame JIT (see
+                    // `try_native_call`).
+                    let frame_jit_recursion =
+                        cf.obj_leaf && callees.iter().any(|(_, c)| Rc::ptr_eq(c, code));
                     let artifacts = StdRc::new(Artifacts {
                         code: code.clone(),
                         cf: StdRc::new(cf),
@@ -2140,6 +2149,7 @@ impl JitState {
                         callee_entries: Cell::new(0),
                         callee_roundtrips: Cell::new(0),
                         float_work,
+                        frame_jit_recursion,
                         carved_for_code: carved.code_heads().to_vec(),
                     });
                     // RFC 0067 WS1 — a fresh compile can flip a
@@ -6419,6 +6429,12 @@ unsafe fn try_native_call(
     // moves, and a chronic side-exiter would otherwise keep paying an
     // entry plus a full frame materialization per call.
     if nc.code.jit_hint.is_not_jitable() {
+        return None;
+    }
+    // A recursive tree walk (`count(node.l)`) costs its native levels a
+    // callee context, pins and buffers each: the interpreter path hands it
+    // to the frame JIT's direct calls, which run it in a third of that.
+    if nc.frame_jit_recursion {
         return None;
     }
     // RFC 0073 WS5 — an under-arity call site splices the missing

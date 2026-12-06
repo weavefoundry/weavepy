@@ -71,9 +71,13 @@ pub struct CompiledFrame {
     /// Whether the interpreter should enter this body directly: a
     /// loop-free body that round-trips into the interpreter (generic
     /// calls, dynamic attributes or membership) gains nothing native
-    /// over its interpreted leaf paths and pays the entry/exit on top.
-    /// Native callers use it regardless.
+    /// over its interpreted leaf paths and pays the entry/exit on top, and
+    /// a loop-free body taking an object runs faster as the frame JIT's
+    /// direct call. Native callers use it regardless.
     pub interp_entry: bool,
+    /// Whether the body is loop-free and takes an object (see
+    /// `interp_entry`).
+    pub obj_leaf: bool,
     /// Erased Python callees (RFC 0059 WS3), for rebuilding the callee
     /// object on the interpreter stack after a mid-arguments deopt.
     pub callee_spans: Vec<CalleeSpanMeta>,
@@ -1010,7 +1014,16 @@ impl JitEngine {
                     | TOp::DynUnary { .. }
             )
         });
-        let interp_entry = (has_loop || !round_trips) && tfunc.pc0_entry;
+        // A loop-free body taking an object (a recursive tree walk's
+        // node): the frame JIT's direct calls run it in a fraction of the
+        // native entry's cost (a context, pins and buffers per level:
+        // 2.9x on a binary tree's insert), and tier-2's native callers
+        // still call it natively.
+        let obj_in = !has_loop
+            && tfunc.livein_locals.iter().any(|&s| {
+                tfunc.local_types.get(s as usize).copied().flatten() == Some(JitType::Obj)
+            });
+        let interp_entry = (has_loop || !round_trips) && tfunc.pc0_entry && !obj_in;
         Ok(CompiledFrame {
             func,
             livein: tfunc.livein_locals.clone(),
@@ -1029,6 +1042,7 @@ impl JitEngine {
             stayed_heads: tfunc.stayed_heads.clone(),
             env_heads: tfunc.env_heads.clone(),
             interp_entry,
+            obj_leaf: obj_in,
             callee_spans: tfunc.callee_spans.clone(),
             len_spans: tfunc.len_spans.clone(),
             method_spans: tfunc.method_spans.clone(),

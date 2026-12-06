@@ -5843,6 +5843,36 @@ branch and pull request.
     through a filter of tagged addresses, and `weakref.ref` looks for a
     reusable reference without building a list of the target's slots
     (`weakref.ref(o)()` 2,775 to 2,660).
+  - A loop-free function taking an object, such as a binary tree's
+    recursive `insert`, no longer enters tier 2's native code from the
+    interpreter or the frame JIT. Each native level built a callee
+    context, pins and buffers, so the frame JIT's direct calls run the
+    same recursion in a third of the instructions (a 10-key tree's
+    inserts and in-order walk 5,705 to 1,972 an iteration, CPython
+    1,839); tier 2's own loops still call such a function natively. A
+    `type(x).__name__` site that sees several classes reads the name
+    through `type`'s getset at once, rather than after the generic class
+    read's lanes miss (a `getattr(self, "visit_" + ...)` visitor 33,634 to
+    28,745, CPython 22,068). `get` on a `dict` subclass runs on its native
+    dict (723 to 390, CPython 577). `del l[::2]` compacts the list in place
+    (4,704 to 3,499, CPython 1,973), a slice store of the same width
+    replaces items in place (`l[2:5] = [7, 8, 9]` 1,628 to 1,335, CPython
+    1,142), and `sum(map(len, words))` steps a pure builtin over the
+    source directly (6,194 to 4,933, CPython 2,947).
+  - A tier-2 loop no longer calls natively into a loop-free function that
+    takes an object and calls itself: the interpreter path hands the
+    recursion to the frame JIT (a loop summing `count(tree)` over 60
+    nodes 2,269 to 827 instructions a node, CPython 807), while other
+    object-taking callees, such as a counter's `bump` method, keep the
+    native call. An interpreter remembers the leaf kinds of the last four
+    builtins it called rather than one, so a dispatch table's
+    `handlers[op](a, b)` over `operator.add`, `sub` and `mul` no longer
+    looks each one up in the registry (3,471 to 3,194, CPython 2,284). A
+    class attribute read whose site memoized the class, missed only
+    because a store moved the class's version (`K.count += 1` in
+    `__init__`), reads the class again ahead of the other receivers'
+    lanes (3,059 to 2,898 a construction, CPython 2,668), and a class's
+    name read skips comparing its remembered string, which can't change.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
