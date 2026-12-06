@@ -5955,6 +5955,34 @@ branch and pull request.
     call dispatches `extend` and `join` in its first `match`.
     `random.choice`, `random.shuffle` and `ChainMap` lookups work
     under plain views.
+  - The same operations in other code shapes. A function with no
+    method call never recorded the builtin types it called (the note
+    read a cache table that only a method site allocated), so its
+    compiled `bool(x)`, `int(s)` or `tuple(xs)` took the general call
+    for good; the note allocates the table now, and a one-argument
+    `bool`, `int`, `float`, `str`, `tuple` or `list` site answers the
+    common argument shapes before the constructor's arm walk:
+    `bool(xs)` costs 320 instructions on macOS, from 525 (CPython 427),
+    `int(f)` 301 from 488 (CPython 445), `tuple(xs)` 653 from 860
+    (CPython 525), and `callable(f)` in such a function 406 from 938.
+    `bytes(list_of_ints)` fills its buffer straight from the list (291
+    from 1,017, CPython 434). A module or class body with loops no
+    longer waits for tier 2, which has no lane for its name-scope loads
+    and stores and says so only after an analysis budget in proportion
+    to the body's length: a `while` loop at the top of a
+    600-instruction module costs 666 instructions a pass, from 1,495
+    (CPython 1,510). A loop that tier 2 rejected, or holds no entry
+    for, goes to the frame JIT at its next hot trigger instead of after
+    sixteen: one long `main()` run once reaches compiled code after
+    about 105,000 iterations of a simple loop, from 240,000. Dict `==`
+    compares by position while both dicts list the same key objects in
+    the same order (502 from 865 for four keys, CPython 729), a list
+    slice with constant bounds builds in the frame JIT's subscript
+    helper (`xs[::2]` 865 from 1,077), `bytes.find` of a bytes needle,
+    `strip`, `upper`, `lower` and a one-byte `replace` skip their
+    argument parsing and temporary buffers (`replace` 779 from 1,437,
+    CPython 982), set union sizes its result once, and `dict.clear`
+    and list `+` work under plain views.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

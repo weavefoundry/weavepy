@@ -17930,6 +17930,67 @@ pub(crate) fn carved_loop_for_code(code: &CodeObject, head: usize) -> bool {
     })
 }
 
+/// Whether tier 2 leaves the loop of `code` headed at `head` (its back
+/// edge at `back`) interpreted for good: it holds compiled code with no
+/// entry at the header, at a loop nested in it or at one around it, and
+/// no recompile due from there (see `get_compiled`); or the code is cold
+/// and its attempt from this header missed its probes, which is never
+/// repeated. The interpreter's heat at such a back edge is a loop nothing
+/// native will ever run (a later loop of a long function run once, whose
+/// entry tier 2 rejected for its live values), unless the frame JIT takes
+/// the code.
+pub(crate) fn loop_stays_interpreted(code: &CodeObject, head: usize, back: usize) -> bool {
+    let Ok(h) = u32::try_from(head) else {
+        return false;
+    };
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    let a = match &entry.tier {
+                        Tier::Compiled(a) => a,
+                        // (Cold code whose attempt from this header missed
+                        // its probes: the header asks for nothing again,
+                        // see `try_enter_osr`.)
+                        Tier::Cold => {
+                            return entry.counter >= st.threshold && entry.probe_misses.contains(&h)
+                        }
+                        Tier::NotJitable => return false,
+                    };
+                    let cf = &a.cf;
+                    let recompiles = !entry.probe_misses.contains(&h)
+                        && ((entry.recompile_at_osr && !cf.stayed_heads.contains(&h))
+                            || (cf.env_heads.contains(&h)
+                                && entry.cold_recompiles < COLD_RECOMPILE_BUDGET));
+                    if recompiles {
+                        return false;
+                    }
+                    let inside = |pc: u32| (head..=back).contains(&(pc as usize));
+                    if cf.osr_entries.iter().any(|o| inside(o.pc))
+                        || cf.region_roots.iter().any(|&r| inside(r))
+                    {
+                        return false;
+                    }
+                    // (A loop around this one that the frame enters runs
+                    // this one natively too.)
+                    !code
+                        .instructions
+                        .iter()
+                        .enumerate()
+                        .skip(back + 1)
+                        .any(|(pc, ins)| {
+                            ins.op == weavepy_compiler::OpCode::JumpBackward
+                                && (pc + 1).checked_sub(ins.arg as usize).is_some_and(|outer| {
+                                    outer < head
+                                        && cf.osr_entries.iter().any(|o| o.pc as usize == outer)
+                                })
+                        })
+                })
+        })
+    })
+}
+
 /// Whether `code` is a large body tier 2 hasn't analyzed and won't until
 /// its work reaches [`size_budget`].
 pub(crate) fn waits_for_size(code: &CodeObject) -> bool {

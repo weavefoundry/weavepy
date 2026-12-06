@@ -4440,6 +4440,101 @@ fn int_subclass_value(
     }
 }
 
+/// The one-argument constructor of the builtin type `cls` for the plain
+/// arguments its call builds from with no code run, as
+/// [`Interpreter::leaf_type_call`] and [`builtin_ctor_arms`] answer them
+/// (`bool(xs)`, `int(text)`, `float(n)`, `str(n)`, `tuple(xs)`,
+/// `list(xs)`): a compiled `CALL` site that settled on the type tries it
+/// first, with no walk through the other types' arms. `None` for a type
+/// with none; the function answers `None` for any other argument.
+pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Option<Object>> {
+    fn quick_bool(x: &Object) -> Option<Object> {
+        // SAFETY (the views below): a length read between two
+        // instructions, with no code run.
+        Some(Object::Bool(match x {
+            Object::Int(i) => *i != 0,
+            Object::Bool(b) => *b,
+            Object::None => false,
+            Object::Float(f) => *f != 0.0,
+            Object::Str(s) => !s.is_empty(),
+            Object::Bytes(b) => !b.is_empty(),
+            Object::Tuple(t) => !t.is_empty(),
+            Object::List(l) => !unsafe { l.peek() }?.is_empty(),
+            Object::Dict(d) => !unsafe { d.peek() }?.is_empty(),
+            Object::Set(s) => !unsafe { s.peek() }?.is_empty(),
+            _ => return None,
+        }))
+    }
+    fn quick_int(x: &Object) -> Option<Object> {
+        match x {
+            Object::Int(i) => Some(Object::Int(*i)),
+            Object::Bool(b) => Some(Object::Int(i64::from(*b))),
+            Object::Float(f) if f.is_finite() && f.abs() < 9.0e18 => Some(Object::Int(*f as i64)),
+            Object::Str(text) => decimal_i64(text).map(Object::Int),
+            _ => None,
+        }
+    }
+    fn quick_float(x: &Object) -> Option<Object> {
+        match x {
+            Object::Float(f) => Some(Object::Float(*f)),
+            Object::Int(i) => Some(Object::Float(*i as f64)),
+            Object::Bool(b) => Some(Object::Float(f64::from(*b))),
+            _ => None,
+        }
+    }
+    fn quick_str(x: &Object) -> Option<Object> {
+        match x {
+            Object::Str(_) => Some(x.clone()),
+            Object::Int(n) => Some(Object::from_str(itoa::Buffer::new().format(*n))),
+            _ => None,
+        }
+    }
+    fn quick_tuple(x: &Object) -> Option<Object> {
+        match x {
+            Object::Tuple(_) => Some(x.clone()),
+            // SAFETY: a read between two instructions (cloning runs no
+            // code).
+            Object::List(l) => Some(Object::tuple_from_slice(unsafe { l.peek() }?)),
+            _ => None,
+        }
+    }
+    fn quick_list(x: &Object) -> Option<Object> {
+        if !matches!(x, Object::List(_) | Object::Tuple(_))
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::gc_trace::auto_collect_due()
+        {
+            return None;
+        }
+        let items = match x {
+            Object::Tuple(t) => crate::object::cloned_vec(t),
+            // SAFETY: as above.
+            Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
+            _ => return None,
+        };
+        let obj = Object::new_list(items);
+        crate::gc_trace::track_built(&obj);
+        Some(obj)
+    }
+    let bt = builtin_types();
+    let is = |t: &Rc<TypeObject>| Rc::ptr_eq(cls, t);
+    Some(if is(&bt.bool_) {
+        quick_bool
+    } else if is(&bt.int_) {
+        quick_int
+    } else if is(&bt.float_) {
+        quick_float
+    } else if is(&bt.str_) {
+        quick_str
+    } else if is(&bt.tuple_) {
+        quick_tuple
+    } else if is(&bt.list_) {
+        quick_list
+    } else {
+        return None;
+    })
+}
+
 /// [`builtin_ctor_pure`]'s arms for the builtin types `builtin_types`
 /// registers it on.
 pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
@@ -4596,6 +4691,12 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
             [Object::Bytes(b)] => b.to_vec(),
             [Object::ByteArray(b)] => b.try_borrow().ok()?.clone(),
+            // `bytes([1, 2, 3])`: a list, tuple or range of plain byte
+            // values, packed in place (anything else among the items is
+            // the full constructor's to convert or refuse).
+            [src @ (Object::List(_) | Object::Tuple(_) | Object::Range(_))] => {
+                crate::builtins::bytes_of_plain_ints(src)?
+            }
             // `bytes(text, "utf-8")`: `text.encode(...)`'s plain codecs,
             // every character encodable (anything else, the full
             // constructor's).

@@ -88,12 +88,13 @@ pub(crate) fn compare(a: &SetMap, b: &SetMap, op: CompareKind) -> bool {
 
 /// `a | b`: `a`'s keys, then `b`'s that `a` lacks.
 pub(crate) fn union(a: &SetMap, b: &SetMap) -> SetMap {
-    let mut out = a.clone();
-    if !b.is_empty() {
-        out.reserve(b.len().div_ceil(2));
-        for e in b.as_entries() {
-            out.insert_hashed(e.hash, e.key.clone());
-        }
+    if b.is_empty() {
+        return a.clone();
+    }
+    // (Room for all of `b`'s keys in the copy's one allocation.)
+    let mut out = a.clone_with_room(b.len());
+    for e in b.as_entries() {
+        out.insert_hashed(e.hash, e.key.clone());
     }
     out
 }

@@ -2657,6 +2657,12 @@ impl SetMap {
         self.0.reserve(additional);
     }
 
+    /// A copy whose entry list has room for `extra` more keys (a union's),
+    /// allocated once.
+    pub fn clone_with_room(&self, extra: usize) -> Self {
+        Self(self.0.clone_with_room(extra))
+    }
+
     pub fn shrink_to_fit(&mut self) {
         self.0.shrink_to_fit();
     }

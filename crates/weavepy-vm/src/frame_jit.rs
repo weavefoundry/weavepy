@@ -820,9 +820,15 @@ impl Slot {
         // never run), which would otherwise stay interpreted. (Heat from
         // calls says nothing of the kind: tier 2 may yet take a loop that
         // runs a few times a call.)
+        // A module's or class's body isn't tier 2's to take at all: its
+        // loops read and store names, which tier 2 has no lane for, and
+        // the verdict of its analysis comes only after work in proportion
+        // to the body's length (a long script's top-level loops stayed
+        // interpreted for tens of thousands of iterations).
         let hint = &code.jit_hint;
         if !(matches!(at, Heat::Step)
             || hint.is_not_jitable()
+            || hint.named_scope(code)
             || crate::tier2::jit_off_for_process()
             || hint.loop_free(code)
             || hint.is_backedge_quiet()
@@ -866,11 +872,15 @@ impl Slot {
             // (Nor is code tier 2 keeps failing to compile its to keep, nor
             // a loop it carved out of its plan for the loop's own code, a
             // `with` block's `LOAD_SPECIAL`: no later attempt compiles it.)
+            // (Nor a loop the code tier 2 compiled has no entry for or
+            // around, with no recompile due from it: the interpreter runs
+            // it for good.)
             let carved_out = match at {
                 Heat::BackEdge(pc) => code.instructions.get(pc).is_some_and(|ins| {
-                    (pc + 1)
-                        .checked_sub(ins.arg as usize)
-                        .is_some_and(|head| crate::tier2::carved_loop_for_code(code, head))
+                    (pc + 1).checked_sub(ins.arg as usize).is_some_and(|head| {
+                        crate::tier2::carved_loop_for_code(code, head)
+                            || crate::tier2::loop_stays_interpreted(code, head, pc)
+                    })
                 }),
                 _ => false,
             };
@@ -7784,6 +7794,28 @@ unsafe extern "C" fn h_subscr_ref(
                             crate::drop_hot_at(cont);
                         }
                         at.write(v);
+                        return len - 1;
+                    }
+                }
+            }
+            // A list a local or a field holds, cut by whole-number
+            // bounds and step (`xs[::2]`, `xs[1:-1]`): the items copied
+            // under a plain view into a new list.
+            if let Object::List(l) = &*cont {
+                if owned & 1 == 0
+                    && matches!(slc.step, Object::None | Object::Int(_))
+                    && matches!(slc.start, Object::None | Object::Int(_))
+                    && matches!(slc.stop, Object::None | Object::Int(_))
+                {
+                    // SAFETY: the copy runs no code, so the view ends
+                    // before anything can borrow the list.
+                    if let Some(Ok(items)) = l.peek().map(|v| crate::slice_seq(v, slc)) {
+                        if owned & 2 != 0 {
+                            crate::drop_hot_at(key);
+                        }
+                        let out = Object::new_list(items);
+                        crate::gc_trace::track_built(&out);
+                        at.write(out);
                         return len - 1;
                     }
                 }
@@ -17100,7 +17132,7 @@ unsafe extern "C" fn h_call_ctor(
                     .leaf_type_call(t, args)
                     .or_else(|| crate::seqiter::builtin_ctor_pure(t, args))
                 {
-                    crate::note_type_site(Some(&*ext), pc as usize, &*s.stack.add(start));
+                    crate::note_type_site(&*code, pc as usize, &*s.stack.add(start));
                     crate::release_operands(interp, s.stack.add(start), len as usize - start);
                     s.stack.add(start).write(v);
                     s.len = start + 1;
@@ -19041,7 +19073,7 @@ unsafe extern "C" fn h_call(
                 _ => None,
             };
             if let Some(r) = r {
-                crate::note_type_site(Some(ext), pc, &ops[0]);
+                crate::note_type_site(code, pc, &ops[0]);
                 return done(st, r);
             }
             // A native method bound to its receiver that runs no Python
@@ -19067,7 +19099,7 @@ unsafe extern "C" fn h_call(
         if let Object::Type(t) = &ops[0] {
             if t.flags.is_builtin {
                 if let Some(r) = interp.core_builtin_ctor(base, start, len) {
-                    crate::note_type_site(Some(ext), pc, &*base.add(start));
+                    crate::note_type_site(code, pc, &*base.add(start));
                     return done(st, r);
                 }
                 if !st.sw.is_null() {
@@ -20156,6 +20188,11 @@ pub(crate) struct TypeSite {
     /// instance whose class's `__str__` is a Python function (see
     /// [`str_call`]); `0` none.
     direct: usize,
+    /// The type's one-argument constructor for the plain arguments it
+    /// builds from with no code run (see
+    /// [`crate::seqiter::type_site_quick`]), tried ahead of the general
+    /// pure constructors.
+    quick: Option<fn(&Object) -> Option<Object>>,
 }
 
 /// [`h_call`] at a site settled on a builtin type `site` names: the callee
@@ -20186,10 +20223,15 @@ unsafe extern "C" fn h_call_type(
         if hit && !s.sw.is_null() {
             let args = std::slice::from_raw_parts(base.add(start + 2), site.argc);
             let interp = &*s.interp;
-            if let Some(v) = interp
-                .leaf_type_call(&site.cls, args)
-                .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))
-            {
+            let quick = match site.quick {
+                Some(q) => q(&*base.add(start + 2)),
+                None => None,
+            };
+            if let Some(v) = quick.or_else(|| {
+                interp
+                    .leaf_type_call(&site.cls, args)
+                    .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))
+            }) {
                 crate::release_operands(interp, base.add(start), lenu - start);
                 base.add(start).write(v);
                 s.len = start + 1;
@@ -31969,7 +32011,17 @@ impl<'a> Lower<'a> {
                 } else {
                     0
                 };
-            let site = Box::new(TypeSite { cls, argc, direct });
+            let quick = if argc == 1 {
+                crate::seqiter::type_site_quick(&cls)
+            } else {
+                None
+            };
+            let site = Box::new(TypeSite {
+                cls,
+                argc,
+                direct,
+                quick,
+            });
             let at = std::ptr::from_ref::<TypeSite>(&site).cast_mut().cast();
             self.type_sites.push(site);
             return Some((h_site_type as *const () as usize, at));

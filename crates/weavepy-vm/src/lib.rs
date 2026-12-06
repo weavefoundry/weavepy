@@ -16603,7 +16603,7 @@ impl Interpreter {
                         {
                             let callee_at = len - argc - 2;
                             // SAFETY: as above: the callee.
-                            note_type_site(ext, pc, unsafe { &*base.add(callee_at) });
+                            note_type_site(code, pc, unsafe { &*base.add(callee_at) });
                             // SAFETY: every operand was checked droppable;
                             // the result takes the callee's slot.
                             unsafe {
@@ -23572,10 +23572,17 @@ impl Interpreter {
                 if crate::stdlib::tracemalloc_real::is_tracking() || gc_trace::auto_collect_due() {
                     return None;
                 }
-                let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
-                let mut items = Vec::with_capacity(x.len() + y.len());
-                crate::object::extend_cloned(&mut items, &x);
-                crate::object::extend_cloned(&mut items, &y);
+                let join = |x: &[Object], y: &[Object]| {
+                    let mut items = Vec::with_capacity(x.len() + y.len());
+                    crate::object::extend_cloned(&mut items, x);
+                    crate::object::extend_cloned(&mut items, y);
+                    items
+                };
+                // SAFETY: the views end with the copy, which runs no code.
+                let items = match unsafe { (x.peek(), y.peek()) } {
+                    (Some(x), Some(y)) => join(x, y),
+                    _ => join(&x.try_borrow().ok()?, &y.try_borrow().ok()?),
+                };
                 let obj = Object::new_list(items);
                 gc_trace::track_built(&obj);
                 Some(obj)
@@ -30293,7 +30300,7 @@ impl Interpreter {
             let Some(v) = self.leaf_type_call(ty, &stack[first..]) else {
                 return CoreAttr::Decline;
             };
-            note_type_site(code_vm_ext(code), pc, &stack[callee_slot]);
+            note_type_site(code, pc, &stack[callee_slot]);
             stack.truncate(callee_slot);
             stack.push(v);
             return CoreAttr::Done;
@@ -33774,7 +33781,7 @@ impl Interpreter {
                         let Some(v) = self.leaf_type_call(ty, &stack[first..]) else {
                             break;
                         };
-                        note_type_site(code_vm_ext(code), pc, &stack[callee_slot]);
+                        note_type_site(code, pc, &stack[callee_slot]);
                         stack.truncate(self_slot);
                         stack.pop(); // the callee
                         stack.push(v);
@@ -97984,10 +97991,18 @@ pub(crate) fn call_site_type(
 
 /// Note at the `CALL` site at `pc` that its callee, a builtin type, was
 /// constructed in place (see [`MethodSlot::note_builtin_type`]).
+///
+/// The site's slot is allocated here when its code is warm: a function
+/// with no method call of its own (`for x in xs: total += int(x)`) has no
+/// table until a site asks for one, and its compiled code would otherwise
+/// never learn the callee.
 #[inline]
-fn note_type_site(ext: Option<&CodeConstObjects>, pc: usize, callee: &Object) {
-    if let (Some(slot), Object::Type(t)) = (ext.and_then(|e| e.method_slot(pc)), callee) {
-        if t.flags.is_builtin && t.native_kind.get() == 0 {
+fn note_type_site(code: &CodeObject, pc: usize, callee: &Object) {
+    let Object::Type(t) = callee else {
+        return;
+    };
+    if t.flags.is_builtin && t.native_kind.get() == 0 {
+        if let Some(slot) = code_method_slot(code, pc as u32) {
             slot.note_builtin_type(t);
         }
     }
@@ -105063,12 +105078,52 @@ fn native_dict_eq(a: &Object, b: &Object, depth: u32) -> Option<bool> {
     if depth > 8 {
         return None;
     }
-    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    let (xg, yg);
+    // SAFETY: nothing below runs Python code or borrows a dict mutably
+    // (the comparisons are `plain_compare`'s), so the views end first.
+    let (x, y): (&DictData, &DictData) = match unsafe { (x.peek(), y.peek()) } {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            (xg, yg) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+            (&xg, &yg)
+        }
+    };
     if x.len() != y.len() {
         return Some(false);
     }
+    let value_eq = |v: &Object, w: &Object| -> Option<bool> {
+        if v.is_same(w) {
+            return Some(true);
+        }
+        match (v, w) {
+            (Object::Dict(_), Object::Dict(_)) => native_dict_eq(v, w, depth + 1),
+            _ => plain_compare(v, w, CompareKind::Eq),
+        }
+    };
+    // Two dicts whose keys are the same `str` objects or equal machine
+    // ints in the same order (records built by the same code): each of
+    // `a`'s keys is `b`'s at its position, so the values compare by
+    // position with no lookup, and no key comparison can run code.
+    let mut by_position = true;
+    for ((k, v), (j, w)) in x.iter().zip(y.iter()) {
+        let same = match (&k.0, &j.0) {
+            (Object::Str(p), Object::Str(q)) => crate::shared_value::SharedStr::ptr_eq(p, q),
+            (Object::Int(p), Object::Int(q)) => p == q,
+            _ => false,
+        };
+        if !same {
+            by_position = false;
+            break;
+        }
+        if !value_eq(v, w)? {
+            return Some(false);
+        }
+    }
+    if by_position {
+        return Some(true);
+    }
     let reentrant = |d: &DictData| d.keys().any(|k| crate::object::dict_key_is_reentrant(&k.0));
-    if reentrant(&x) || reentrant(&y) {
+    if reentrant(x) || reentrant(y) {
         return None;
     }
     let (r, deferred) = crate::object::with_key_eq_deferred(|| {
@@ -105076,14 +105131,7 @@ fn native_dict_eq(a: &Object, b: &Object, depth: u32) -> Option<bool> {
             let Some(w) = y.get(k) else {
                 return Some(false);
             };
-            if v.is_same(w) {
-                continue;
-            }
-            let eq = match (v, w) {
-                (Object::Dict(_), Object::Dict(_)) => native_dict_eq(v, w, depth + 1)?,
-                _ => plain_compare(v, w, CompareKind::Eq)?,
-            };
-            if !eq {
+            if !value_eq(v, w)? {
                 return Some(false);
             }
         }

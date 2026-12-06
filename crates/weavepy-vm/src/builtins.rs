@@ -8277,7 +8277,7 @@ fn byte_item_value(o: &Object) -> Result<u8, RuntimeError> {
 /// The bytes of a list or tuple whose items are all plain ints in
 /// `range(256)`, read in place; `None` for anything else (the general path
 /// converts or refuses each item, and reports the first it can't take).
-fn bytes_of_plain_ints(src: &Object) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of_plain_ints(src: &Object) -> Option<Vec<u8>> {
     fn pack(items: &[Object]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -16601,17 +16601,24 @@ fn dict_update(args: &[Object]) -> Result<Object, RuntimeError> {
 pub(crate) fn dict_clear(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
     dict_view_no_args(args, "clear")?;
-    let evicted: Vec<(DictKey, Object)> = d.borrow_mut().drain(..).collect();
-    if !evicted.is_empty() {
+    // The table leaves whole, a fresh empty one in its place (as CPython's
+    // `dict.clear` swaps in its empty keys), and its entries are released
+    // once the borrow has ended: a finalizer among them may read the dict.
+    let evicted = {
+        let mut m = d.borrow_mut();
+        if m.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut **m))
+        }
+    };
+    if let Some(mut evicted) = evicted {
         crate::object::dict_watch_bump(&d);
         crate::object::dict_mutation_event(&d);
         if crate::capi_watchers::dicts_active() {
             crate::capi_watchers::dict_event("CLEARED", &d, None, None);
         }
-    }
-    for (k, v) in evicted {
-        drop(k.0);
-        drop(v);
+        evicted.clear_entries_inline();
     }
     Ok(Object::None)
 }
@@ -18409,6 +18416,11 @@ fn bytes_search_arity(name: &str, args: &[Object]) -> Result<(), RuntimeError> {
 }
 
 fn bytes_find(args: &[Object]) -> Result<Object, RuntimeError> {
+    // `b.find(sub)` of two exact `bytes`: searched where they lie, with
+    // no copy of the needle.
+    if let [Object::Bytes(d), Object::Bytes(sub)] = args {
+        return Ok(Object::Int(bytes_find_in(d, sub, 0, d.len())));
+    }
     bytes_search_arity("find", args)?;
     let sub = bytes_needle_guarded(
         args,
@@ -18502,6 +18514,16 @@ fn bytes_no_args(name: &str, args: &[Object]) -> Result<(), RuntimeError> {
 
 fn bytes_lower(args: &[Object]) -> Result<Object, RuntimeError> {
     bytes_no_args("lower", args)?;
+    // (A short exact `bytes` maps on the stack: one allocation, its own.)
+    if let Some(Object::Bytes(b)) = args.first() {
+        if b.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (o, x) in buf.iter_mut().zip(b.iter()) {
+                *o = x.to_ascii_lowercase();
+            }
+            return Ok(Object::new_bytes(&buf[..b.len()]));
+        }
+    }
     let out: Vec<u8> = bytes_data(args)?
         .iter()
         .map(|b| b.to_ascii_lowercase())
@@ -18589,6 +18611,16 @@ bytes_leaf_halves_kw! {
 
 fn bytes_upper(args: &[Object]) -> Result<Object, RuntimeError> {
     bytes_no_args("upper", args)?;
+    // (A short exact `bytes` maps on the stack: one allocation, its own.)
+    if let Some(Object::Bytes(b)) = args.first() {
+        if b.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (o, x) in buf.iter_mut().zip(b.iter()) {
+                *o = x.to_ascii_uppercase();
+            }
+            return Ok(Object::new_bytes(&buf[..b.len()]));
+        }
+    }
     let out: Vec<u8> = bytes_data(args)?
         .iter()
         .map(|b| b.to_ascii_uppercase())
@@ -18621,59 +18653,71 @@ fn bytes_strip_set(args: &[Object]) -> Result<[bool; 256], RuntimeError> {
     Ok(table)
 }
 
-fn bytes_strip(args: &[Object]) -> Result<Object, RuntimeError> {
-    let data = bytes_data(args)?;
-    let trim_set = bytes_strip_set(args)?;
-    let start = data
-        .iter()
-        .position(|b| !trim_set[usize::from(*b)])
-        .unwrap_or(data.len());
-    let end = data
-        .iter()
-        .rposition(|b| !trim_set[usize::from(*b)])
-        .map_or(start, |i| i + 1);
-    if let Some(same) = bytes_unchanged_self(args, end - start == data.len()) {
-        return Ok(same);
+/// The bounds of what `bytes.strip` and its kin keep of `data`, trimming
+/// the `left` end, the `right` end or both of the bytes `args[1]` names
+/// (ASCII whitespace by default). The default and a set of a few bytes are
+/// tested byte by byte with no table to build.
+fn bytes_strip_bounds(
+    data: &[u8],
+    args: &[Object],
+    left: bool,
+    right: bool,
+) -> Result<(usize, usize), RuntimeError> {
+    #[inline(always)]
+    fn scan(data: &[u8], left: bool, right: bool, strip: impl Fn(u8) -> bool) -> (usize, usize) {
+        let start = if left {
+            data.iter().position(|&b| !strip(b)).unwrap_or(data.len())
+        } else {
+            0
+        };
+        let end = if right {
+            data[start..]
+                .iter()
+                .rposition(|&b| !strip(b))
+                .map_or(start, |i| start + i + 1)
+        } else {
+            data.len()
+        };
+        (start, end)
     }
-    Ok(bytes_like_result(args, data[start..end].to_vec()))
+    Ok(match args.get(1) {
+        None | Some(Object::None) => scan(data, left, right, byte_is_pyspace),
+        Some(Object::Bytes(set)) if set.len() <= 4 => scan(data, left, right, |b| set.contains(&b)),
+        _ => {
+            let table = bytes_strip_set(args)?;
+            scan(data, left, right, |b| table[usize::from(b)])
+        }
+    })
 }
 
-/// CPython's strip-family identity optimization for exact `bytes`:
-/// return *self* when nothing was removed (`test_bigmem` asserts
-/// `b.lstrip() is b`). `bytearray` always copies.
-fn bytes_unchanged_self(args: &[Object], unchanged: bool) -> Option<Object> {
-    if unchanged {
-        if let Some(recv @ Object::Bytes(_)) = args.first() {
-            return Some(recv.clone());
-        }
+/// The `start..end` part of the receiver's `data` as `bytes.strip` and its
+/// kin return it: an exact `bytes` itself when nothing was removed
+/// (CPython's identity optimization, which `test_bigmem` asserts:
+/// `b.lstrip() is b`), else a copy of the receiver's type, made once.
+fn bytes_strip_result(args: &[Object], data: &[u8], start: usize, end: usize) -> Object {
+    match args.first() {
+        Some(recv @ Object::Bytes(_)) if end - start == data.len() => recv.clone(),
+        Some(Object::ByteArray(_)) => Object::new_bytearray(data[start..end].to_vec()),
+        _ => Object::new_bytes(&data[start..end]),
     }
-    None
+}
+
+fn bytes_strip(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = bytes_data(args)?;
+    let (start, end) = bytes_strip_bounds(&data, args, true, true)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 fn bytes_lstrip(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
-    let trim_set = bytes_strip_set(args)?;
-    let start = data
-        .iter()
-        .position(|b| !trim_set[usize::from(*b)])
-        .unwrap_or(data.len());
-    if let Some(same) = bytes_unchanged_self(args, start == 0) {
-        return Ok(same);
-    }
-    Ok(bytes_like_result(args, data[start..].to_vec()))
+    let (start, end) = bytes_strip_bounds(&data, args, true, false)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 fn bytes_rstrip(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
-    let trim_set = bytes_strip_set(args)?;
-    let end = data
-        .iter()
-        .rposition(|b| !trim_set[usize::from(*b)])
-        .map_or(0, |i| i + 1);
-    if let Some(same) = bytes_unchanged_self(args, end == data.len()) {
-        return Ok(same);
-    }
-    Ok(bytes_like_result(args, data[..end].to_vec()))
+    let (start, end) = bytes_strip_bounds(&data, args, false, true)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 /// Shared argument parsing for `bytes.split` / `rsplit`:
@@ -19121,6 +19165,23 @@ fn bytes_join_general(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn bytes_replace_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // One byte for another in an exact `bytes` (`b.replace(b"\\", b"/")`):
+    // a map of its bytes, a short one's on the stack.
+    if let ([Object::Bytes(data), Object::Bytes(from), Object::Bytes(to)], true) =
+        (args, kwargs.is_empty())
+    {
+        if let ([f], [t]) = (&from[..], &to[..]) {
+            let map = |x: &u8| if x == f { *t } else { *x };
+            if data.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (o, x) in buf.iter_mut().zip(data.iter()) {
+                    *o = map(x);
+                }
+                return Ok(Object::new_bytes(&buf[..data.len()]));
+            }
+            return Ok(Object::new_bytes(data.iter().map(map).collect::<Vec<u8>>()));
+        }
+    }
     let data = bytes_data(args)?;
     let from = bytes_argview_cow(
         args.get(1)

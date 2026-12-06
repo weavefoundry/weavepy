@@ -292,11 +292,14 @@ impl std::fmt::Debug for VmExt {
 #[derive(Default)]
 pub struct JitHint {
     not_jitable: std::sync::atomic::AtomicBool,
-    /// Whether the code has a loop back edge: `0` not yet derived, `1`
-    /// has one, `2` loop-free. A loop-free body runs a bounded number
-    /// of instructions per activation, so a framed native entry (guard
-    /// validation, marshaling) cannot amortize; callers that enter code
-    /// from the interpreter prefer to interpret such bodies.
+    /// Whether the code has a loop back edge, in the low two bits: `0`
+    /// not yet derived, `1` has one, `2` loop-free. A loop-free body runs
+    /// a bounded number of instructions per activation, so a framed
+    /// native entry (guard validation, marshaling) cannot amortize;
+    /// callers that enter code from the interpreter prefer to interpret
+    /// such bodies. The next two bits: whether the code reads or stores
+    /// its variables by name (see [`Self::named_scope`]), `0` not yet
+    /// derived, `1` no, `2` yes.
     loops: std::sync::atomic::AtomicU8,
     /// Lean (interpreted) activations so far; the VM warms the tier-2
     /// compile from it so native callers can still reach a compiled form.
@@ -548,7 +551,7 @@ impl JitHint {
     /// (see the field docs), derived on first use.
     #[must_use]
     pub fn loop_free(&self, code: &CodeObject) -> bool {
-        match self.loops.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.loops.load(std::sync::atomic::Ordering::Relaxed) & 3 {
             1 => false,
             2 => true,
             _ => {
@@ -556,7 +559,7 @@ impl JitHint {
                     .instructions
                     .iter()
                     .any(|i| i.op == OpCode::JumpBackward);
-                self.loops.store(
+                self.loops.fetch_or(
                     if has_loop { 1 } else { 2 },
                     std::sync::atomic::Ordering::Relaxed,
                 );
@@ -567,6 +570,30 @@ impl JitHint {
 }
 
 impl JitHint {
+    /// Whether `code` (the owner of this hint) is a module's or a class's
+    /// body, or code `exec` runs: its variables are names in a namespace
+    /// (`LOAD_NAME`, `STORE_NAME`), not a function's fast locals. Derived
+    /// on first use. The tier-2 compiler takes no loop of such code (it
+    /// has no lane for a name), so nothing should wait for it to.
+    #[must_use]
+    pub fn named_scope(&self, code: &CodeObject) -> bool {
+        match self.loops.load(std::sync::atomic::Ordering::Relaxed) >> 2 & 3 {
+            1 => false,
+            2 => true,
+            _ => {
+                let named = code
+                    .instructions
+                    .iter()
+                    .any(|i| matches!(i.op, OpCode::LoadName | OpCode::StoreName));
+                self.loops.fetch_or(
+                    if named { 2 << 2 } else { 1 << 2 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                named
+            }
+        }
+    }
+
     /// Whether every loop back edge in `code` spans a `YIELD_VALUE`, or
     /// belongs to a loop that runs only before the first yield (see the
     /// field docs), derived on first use. Vacuously true for loop-free
