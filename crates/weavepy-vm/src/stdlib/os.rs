@@ -3397,6 +3397,8 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     };
+    // (The class is found once for every entry.)
+    let cls = dir_entry_type();
     let entries: Vec<Object> = std::fs::read_dir(&dir_path)
         // CPython sets `OSError.filename` to the path that failed (e.g. a
         // `PermissionError` from `scandir` on a 0o000 dir). `shutil.rmtree`'s
@@ -3424,32 +3426,30 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
             let kind = entry
                 .file_type()
                 .map_or(ENTRY_UNKNOWN, entry_kind_of);
-            build_dir_entry(name_obj, path_obj, fs_path, kind, cached_inode)
+            build_dir_entry(&cls, name_obj, path_obj, fs_path, kind, cached_inode)
         })
         .collect();
     Ok(build_scandir_iterator(entries))
 }
 
 /// A `str`-mode entry's name and path, as `os_text` gives the entry's
-/// `file_name()` and `path()`, and the path's text: on Unix the directory
-/// `dir` read joined to the name, validating only the name (`dir` is text
+/// `file_name()` and `path()`, and the path's text where the path object
+/// doesn't carry it (none on Unix, where the path is the directory `dir`
+/// read joined to the name, validating only the name: `dir` is text
 /// already).
 fn scandir_entry_str(dir: &str, entry: &std::fs::DirEntry) -> (Object, Object, String) {
     #[cfg(unix)]
     {
         let name = entry.file_name();
         let name = os_text(&name);
-        let mut text = String::with_capacity(dir.len() + 1 + name.len());
-        text.push_str(dir);
-        // (As `Path::join` adds a separator.)
-        if !dir.ends_with('/') {
-            text.push('/');
-        }
-        text.push_str(&name);
+        // (As `Path::join` adds a separator. The path is built where it
+        // lives; a `str` path needs no separate text, see
+        // `build_dir_entry`.)
+        let sep = if dir.ends_with('/') { "" } else { "/" };
         (
             Object::from_str(&name),
-            Object::from_str(text.as_str()),
-            text,
+            Object::Str(crate::shared_value::SharedStr::concat(&[dir, sep, &name])),
+            String::new(),
         )
     }
     #[cfg(not(unix))]
@@ -3561,6 +3561,9 @@ fn os_access(args: &[Object], _kwargs: &[(String, Object)]) -> Result<Object, Ru
 thread_local! {
     /// The `posix.ScandirIterator` class, made on first use.
     static SCANDIR_CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    /// That class's address, for the per-step identity check (a plain
+    /// cell: no borrow).
+    static SCANDIR_CLS_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `inst` is a `ScandirIterator` (whose `__iter__` returns it).
@@ -3570,6 +3573,10 @@ pub(crate) fn is_scandir(inst: &crate::types::PyInstance) -> bool {
     // thread-local's read.)
     if inst.cls_raw().name.as_str() != "posix.ScandirIterator" {
         return false;
+    }
+    let at = std::ptr::from_ref(inst.cls_raw()) as usize;
+    if SCANDIR_CLS_AT.try_with(std::cell::Cell::get) == Ok(at) {
+        return true;
     }
     SCANDIR_CLS.with(|slot| {
         slot.try_borrow().is_ok_and(|c| {
@@ -3640,6 +3647,7 @@ fn build_scandir_iterator(entries: Vec<Object>) -> Object {
         );
         let cls = TypeObject::new_user("posix.ScandirIterator", vec![bt.object_.clone()], dict)
             .expect("ScandirIterator type");
+        SCANDIR_CLS_AT.with(|at| at.set(Rc::as_ptr(&cls) as usize));
         *slot.borrow_mut() = Some(cls.clone());
         cls
     });
@@ -3946,8 +3954,10 @@ fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
 /// are stored (see [`entry_set`]). The longest run that matches the
 /// class's shared layout from its start goes down at once, the rest
 /// through the stores.
-fn new_dir_entry(items: &mut [(&DictKey, Option<Object>)]) -> crate::types::PyInstance {
-    let cls = dir_entry_type();
+fn new_dir_entry(
+    cls: &Rc<crate::types::TypeObject>,
+    items: &mut [(&DictKey, Option<Object>)],
+) -> crate::types::PyInstance {
     let inst = crate::types::PyInstance::new(cls.clone());
     let mut filled = 0;
     if inst.c_body.get() == 0 && !crate::gil::free_threading_enabled() {
@@ -4254,6 +4264,7 @@ fn dir_entry_methods(dict: &mut DictData) {
 /// `bytes` entries for a `bytes` one, the CPython invariant the verbatim
 /// `glob` relies on for bytes globs.
 fn build_dir_entry(
+    cls: &Rc<crate::types::TypeObject>,
     name: Object,
     path: Object,
     fs_path: String,
@@ -4281,7 +4292,7 @@ fn build_dir_entry(
             4
         }
     };
-    Object::Instance(Rc::new(new_dir_entry(&mut items[..n])))
+    Object::Instance(Rc::new(new_dir_entry(cls, &mut items[..n])))
 }
 
 /// Read every entry of the directory referred to by `fd` as `(name, inode)`
@@ -4396,7 +4407,7 @@ fn build_dir_entry_fd(name: String, dir_fd: libc::c_int, kind: i64, inode: i64) 
         (&keys.ino, Some(Object::Int(inode))),
         (&keys.dir_fd, Some(Object::Int(i64::from(dir_fd)))),
     ];
-    Object::Instance(Rc::new(new_dir_entry(&mut items)))
+    Object::Instance(Rc::new(new_dir_entry(&dir_entry_type(), &mut items)))
 }
 
 /// `DirEntry.stat(follow_symlinks=True)` — a full `stat_result` for the entry,

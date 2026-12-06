@@ -6,10 +6,17 @@ converted natively, as the setter's `float()` would convert it, and a
 a list or tuple takes the counts as keys with no pair built; a
 `str.format` field that is only a name (`{}`, `{0}`, `{name}`) of an
 exact `str` or `int` is written straight in, and a `.attr` trailer on a
-plain instance is read in place.
+plain instance is read in place. `os.scandir` builds each entry's path
+once; an `lru_cache` key holding the same object as a stored key matches
+by identity, as the tuples' comparison does. `list(it)` and `tuple(it)`
+of a native adapter whose drain runs no code take its items at once.
 """
 
 import array
+import functools
+import itertools
+import os
+import tempfile
 import unittest
 
 N = 3000
@@ -230,6 +237,170 @@ class FormatFieldTests(unittest.TestCase):
             errs[-6:],
             ["IndexError", "ValueError", "ValueError", "KeyError", "AttributeError", "IndexError"],
         )
+
+
+class ScandirTests(unittest.TestCase):
+    def test_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.txt", "b.py", "caf\xe9"):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("x")
+            os.mkdir(os.path.join(d, "sub"))
+
+            def run(top):
+                out = None
+                for i in range(300):
+                    with os.scandir(top) as it:
+                        out = sorted(
+                            (e.name, e.path, e.is_file(), e.is_dir(), e.inode() > 0)
+                            for e in it
+                        )
+                return out
+
+            want = sorted(
+                (n, os.path.join(d, n), n != "sub", n == "sub", True)
+                for n in ("a.txt", "b.py", "caf\xe9", "sub")
+            )
+            self.assertEqual(run(d), want)
+            slash = d + "/"
+            self.assertEqual(
+                [p for _, p, *_ in run(slash)], [slash + n for n, *_ in want]
+            )
+            with os.scandir(os.fsencode(d)) as it:
+                got = sorted((e.name, e.path) for e in it)
+            self.assertEqual(
+                got, sorted((os.fsencode(n), os.fsencode(os.path.join(d, n))) for n, *_ in want)
+            )
+            walked = [(top, sorted(ds), sorted(fs)) for top, ds, fs in os.walk(d)]
+            self.assertEqual(
+                walked, [(d, ["sub"], ["a.txt", "b.py", "caf\xe9"]), (os.path.join(d, "sub"), [], [])]
+            )
+
+
+class LruIdentityTests(unittest.TestCase):
+    def test_same_object_hits(self):
+        calls = []
+
+        class Never:
+            def __eq__(self, other):
+                return False
+
+            def __hash__(self):
+                return 1
+
+        @functools.lru_cache(maxsize=None)
+        def f(x, y=None):
+            calls.append(x)
+            return len(calls)
+
+        a, b = Never(), Never()
+
+        def run():
+            out = None
+            for i in range(N):
+                out = (f(a), f(b), f(a, int), f(int), f((a, b)))
+            return out
+
+        self.assertEqual(run(), (1, 2, 3, 4, 5))
+        self.assertEqual(len(calls), 5)
+
+
+class PureCollectTests(unittest.TestCase):
+    def test_values(self):
+        xs = [0, 1, "", "a", None, 2, [], [3]]
+
+        def run():
+            out = None
+            for i in range(N):
+                f = filter(None, xs)
+                first = next(f)
+                e = enumerate("abc")
+                next(e)
+                ac = itertools.accumulate([1, 2, 3])
+                out = (
+                    list(filter(None, xs)),
+                    tuple(filter(None, xs)),
+                    first,
+                    list(f),
+                    list(f),
+                    tuple(e),
+                    list(itertools.islice(range(10), 2, 8, 3)),
+                    list(ac),
+                    tuple(itertools.product("ab", repeat=2)),
+                    list(itertools.combinations(range(4), 3)),
+                    list(itertools.pairwise([1, 2, 3])),
+                    list(filter(lambda v: v, xs)),
+                    list(filter(str.isdigit, ["1", "x", "22"])),
+                )
+            return out
+
+        self.assertEqual(
+            run(),
+            (
+                [1, "a", 2, [3]],
+                (1, "a", 2, [3]),
+                1,
+                ["a", 2, [3]],
+                [],
+                ((1, "b"), (2, "c")),
+                [2, 5],
+                [1, 3, 6],
+                (("a", "a"), ("a", "b"), ("b", "a"), ("b", "b")),
+                [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)],
+                [(1, 2), (2, 3)],
+                [1, "a", 2, [3]],
+                ["1", "22"],
+            ),
+        )
+
+    def test_shared_items(self):
+        a, b = [1], [2]
+
+        def run():
+            out = None
+            for i in range(N):
+                out = list(filter(None, [a, [], b]))
+            return out
+
+        out = run()
+        self.assertIs(out[0], a)
+        self.assertIs(out[1], b)
+
+
+class UnboundMethodReceiverTests(unittest.TestCase):
+    # An unbound builtin method checks its receiver: an exact value of
+    # the owner's type runs directly, a subclass's instance is unwrapped,
+    # and anything else raises.
+
+    def test_exact_and_subclass_receivers(self):
+        def run():
+            out = None
+            for i in range(N):
+                out = (
+                    any(map(str.isdigit, ["ab", "12"])),
+                    list(map(str.upper, ["a", S("b")])),
+                    list.__len__([1, 2]),
+                    int.bit_length(255),
+                    dict.get({"a": 1}, "a"),
+                )
+            return out
+
+        self.assertEqual(run(), (True, ["A", "B"], 2, 8, 1))
+
+    def test_wrong_receivers_raise(self):
+        for f, arg in (
+            (str.isdigit, 1),
+            (str.upper, b"a"),
+            (list.copy, (1,)),
+            (int.bit_length, 1.0),
+            (bytes.hex, "a"),
+            (tuple.count, [1]),
+        ):
+            for i in range(50):
+                with self.assertRaises(TypeError):
+                    f(arg) if f is not tuple.count else f(arg, 1)
+        self.assertEqual(int.bit_length(True), 1)
+        self.assertFalse(any(map(str.isdigit, [])))
 
 
 if __name__ == "__main__":

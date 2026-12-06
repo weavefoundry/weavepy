@@ -4578,6 +4578,33 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             return Some(obj);
         }
     }
+    // `list(it)` and `tuple(it)` of a native adapter whose whole drain
+    // runs no code (`filter(None, xs)`, `map` of a leaf builtin over a
+    // list, `enumerate(xs)`): its items at once, as the general drain
+    // would take them, with no lane between.
+    if let [src @ (Object::LazyIter(_) | Object::Iter(_))] = args {
+        let is_list = Rc::ptr_eq(cls, &bt.list_);
+        if is_list || Rc::ptr_eq(cls, &bt.tuple_) {
+            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
+            {
+                return None;
+            }
+            let items = match src {
+                Object::LazyIter(l) => filter_collect(l)
+                    .or_else(|| islice_collect(l))
+                    .or_else(|| accumulate_collect(l))
+                    .or_else(|| machine_collect(l))
+                    .or_else(|| window_collect(l))?,
+                _ => enumerate_seq_collect(src)?,
+            };
+            if !is_list {
+                return Some(Object::new_tuple(items));
+            }
+            let obj = Object::new_list(items);
+            crate::gc_trace::track(&obj);
+            return Some(obj);
+        }
+    }
     // `float(x)`, `bool(x)` and `str(x)` of a plain scalar (an int's float
     // is correctly rounded, as `int.__float__` is).
     if let [x] = args {

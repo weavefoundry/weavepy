@@ -953,6 +953,9 @@ fn item_eq(arg: &Object, item: &Object, depth: u32) -> Option<bool> {
                 || crate::dictmap::key_bytes_eq(a.as_bytes(), b.as_bytes())
         }
         (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
+        // The same object: equal, as the tuples' comparison finds it by
+        // identity before any `__eq__`.
+        (a @ (Object::Instance(_) | Object::Type(_)), b) if a.is_same(b) => true,
         // Two identity-comparing objects: the same one or unequal (no
         // `__eq__` of either runs).
         (a @ (Object::Instance(_) | Object::Type(_)), b)

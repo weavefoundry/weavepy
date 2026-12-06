@@ -5815,6 +5815,18 @@ branch and pull request.
     class that isn't one (`Meta.__call__` forwarding to `super()` 7,756
     to 6,844). `attrgetter("a.b")` splits and interns its steps once
     (1,916 to 1,451).
+  - `os.scandir` finds the `DirEntry` class once per directory instead
+    of once per entry and builds each entry's path with one join, so a
+    pass over a directory that only touches each entry costs 133,759 to
+    125,786 instructions. `lru_cache` matches a class or instance key by
+    identity before any comparison (`typing.List[int]` 3,619 to 3,345).
+    `list()` or `tuple()` of a `filter`, `islice`, `accumulate`, or
+    sliding-window adapter collects it natively in one call
+    (`list(filter(None, l))` 3,531 to 2,602). An unbound builtin method
+    such as `str.isdigit` knows which exact value type it owns when it's
+    built, so a call with an exact receiver tests one tag
+    (`any(map(str.isdigit, words))` spends 39 instructions per item in
+    the check instead of 52).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

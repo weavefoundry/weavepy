@@ -1271,6 +1271,38 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
     // iterator is live (test_dict test_free_after_iterating). Only dict
     // carries these names in the `install_named_methods` tables.
     let keep_instance = matches!(inner.name, "keys" | "values" | "items");
+    // The owner's exact value kind, found once: the per-call test is then
+    // one compare of the receiver's variant.
+    // (By name: the shims are built while the builtin-type registry is
+    // still being filled, and only for builtin owners.)
+    let exact_tag = if no_receiver {
+        0
+    } else {
+        match &*owner.name {
+            "str" => 1u8,
+            "list" => 2,
+            "dict" => 3,
+            "tuple" => 4,
+            "set" => 5,
+            "int" => 6,
+            "float" => 7,
+            "bytes" => 8,
+            _ => 0,
+        }
+    };
+    fn value_tag(v: &Object) -> u8 {
+        match v {
+            Object::Str(_) => 1,
+            Object::List(_) => 2,
+            Object::Dict(_) => 3,
+            Object::Tuple(_) => 4,
+            Object::Set(_) => 5,
+            Object::Int(_) => 6,
+            Object::Float(_) => 7,
+            Object::Bytes(_) => 8,
+            _ => 0,
+        }
+    }
     let mut shim = BuiltinFn {
         name: inner.name,
         // `maketrans`/`fromkeys`/`fromhex` are CPython class/static methods:
@@ -1286,7 +1318,7 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
             if let Some(first) = args.first() {
                 // (The commonest receiver, an exact value of the owner's
                 // type, needs neither the check nor the unwrap below.)
-                if !no_receiver && exact_receiver(&owner_pos, first) {
+                if exact_tag != 0 && exact_tag == value_tag(first) {
                     return (inner_pos.call)(args);
                 }
                 if !no_receiver {
