@@ -96682,6 +96682,16 @@ impl AttrPoly {
         entries.iter().find(|e| e.0 == ver && ver != 0).map(|e| e.1)
     }
 
+    /// Whether an entry names a class version other than `ver`: a site
+    /// whose entries hold only the version its compiled guard checks reads
+    /// one class, though it has entries (a `__slots__` member's place is
+    /// recorded from the first class on).
+    pub(crate) fn holds_other_than(&self, ver: u64) -> bool {
+        // SAFETY: see the type docs.
+        let entries = unsafe { &*self.0.get() };
+        entries.iter().any(|e| e.0 != 0 && e.0 != ver)
+    }
+
     /// Remember `ver` → `ix` (the oldest of full entries yields).
     #[inline]
     fn record(&self, ver: u64, ix: u32) {

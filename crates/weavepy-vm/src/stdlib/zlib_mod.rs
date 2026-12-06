@@ -150,6 +150,16 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("adler32")),
             b("adler32", zlib_adler32),
         );
+        // Their positional calls over a `bytes` or `bytearray` run no code
+        // (only another object's buffer hook could): in place.
+        for (name, fast) in [
+            ("crc32", crc32_fast as crate::leaf_builtins::Fast),
+            ("adler32", adler32_fast),
+        ] {
+            if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast(b, fast);
+            }
+        }
         d.insert(
             DictKey(Object::from_static("_ZlibDecompressor")),
             b_kw("_ZlibDecompressor", zlib_zlibdecompressor),
@@ -917,6 +927,26 @@ fn with_data<R>(arg: Option<&Object>, f: impl FnOnce(&[u8]) -> R) -> Result<R, R
     }
     let data = bytes_of(arg)?;
     Ok((f.take().expect("called once"))(&data))
+}
+
+/// `crc32(data[, value])` of a `bytes` or `bytearray`, in place.
+fn crc32_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [d] | [d, Object::Int(_)] if matches!(d, Object::Bytes(_) | Object::ByteArray(_)) => {
+            Some(zlib_crc32(args))
+        }
+        _ => None,
+    }
+}
+
+/// `adler32(data[, value])` of a `bytes` or `bytearray`, in place.
+fn adler32_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [d] | [d, Object::Int(_)] if matches!(d, Object::Bytes(_) | Object::ByteArray(_)) => {
+            Some(zlib_adler32(args))
+        }
+        _ => None,
+    }
 }
 
 fn zlib_crc32(args: &[Object]) -> Result<Object, RuntimeError> {

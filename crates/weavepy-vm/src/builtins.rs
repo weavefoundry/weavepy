@@ -12732,7 +12732,7 @@ pub(crate) fn join_item_str(item: &Object) -> Option<&SharedStr> {
     }
 }
 
-fn join_exact_strings(items: &[Object], sep: &SharedStr) -> Option<Object> {
+pub(crate) fn join_exact_strings(items: &[Object], sep: &SharedStr) -> Option<Object> {
     let gaps = items.len().saturating_sub(1);
     let mut size = sep.len().checked_mul(gaps)?;
     // The separator is usually a constant: counting it once memoises it.

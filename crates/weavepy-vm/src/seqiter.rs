@@ -2944,6 +2944,101 @@ fn plain_value(v: &Object) -> bool {
     )
 }
 
+impl Interpreter {
+    /// `sep.join(m)` of `m = map(d.__getitem__, it)`, a dict's (or a dict
+    /// subclass's) own `__getitem__` over one `bytes`, tuple or list
+    /// cursor whose every remaining item is a key the table holds (found
+    /// by exact native equality) with an exact `str` value: `join` of
+    /// those values (`None` declines), and the cursor then at its end, as
+    /// draining the map leaves it. `None`, nothing taken, otherwise: a
+    /// miss (a subclass's `__missing__` may serve it), a value `str.join`
+    /// takes another way, a source whose release could run code.
+    /// (`''.join(map(quoter, bs))` in `urllib.parse.quote_from_bytes`,
+    /// whose call left compiled code to run the drain.)
+    pub(crate) fn join_map_lookup(
+        &self,
+        m: &Object,
+        join: impl FnOnce(&[Object]) -> Option<Object>,
+    ) -> Option<Object> {
+        let Object::LazyIter(l) = m else {
+            return None;
+        };
+        // SAFETY: reads that run no code; the view ends with this call.
+        let LazyIterKind::Map { func, iters, .. } = (unsafe { l.state.peek() })? else {
+            return None;
+        };
+        let [src @ Object::Iter(c)] = iters.as_slice() else {
+            return None;
+        };
+        let Object::BoundMethod(bm) = func else {
+            return None;
+        };
+        let Object::Builtin(b) = &bm.function else {
+            return None;
+        };
+        if bm.redispatch_descriptor
+            || !matches!(self.leaf_call_kind(b), Some(LeafKind::Fast(f))
+                if f as usize
+                    == crate::builtins::dict_getitem_leaf as crate::leaf_builtins::Fast as usize)
+            || !quiet_source(src)
+        {
+            return None;
+        }
+        let d = crate::builtins::leaf_dict_of(&bm.receiver)?
+            .try_borrow()
+            .ok()?;
+        let value = |key: &Object| {
+            let v = d.get(&crate::object::LeafProbe::new(key)?)?;
+            matches!(v, Object::Str(_)).then(|| v.clone())
+        };
+        let joined = {
+            // SAFETY: as above.
+            let values = match unsafe { c.peek() }? {
+                PyIterator::Bytes { data, index } => data
+                    .get(*index..)?
+                    .iter()
+                    .map(|&byte| value(&Object::Int(i64::from(byte))))
+                    .collect::<Option<Vec<_>>>()?,
+                PyIterator::Tuple { items, index } => items
+                    .get(*index..)?
+                    .iter()
+                    .map(value)
+                    .collect::<Option<Vec<_>>>()?,
+                PyIterator::List {
+                    items,
+                    index,
+                    owner: None,
+                } => {
+                    // SAFETY: as above.
+                    let v = unsafe { items.peek() }?;
+                    v.get(*index..)?
+                        .iter()
+                        .map(value)
+                        .collect::<Option<Vec<_>>>()?
+                }
+                _ => return None,
+            };
+            join(&values)?
+        };
+        drop(d);
+        // SAFETY: a step that runs no code (the source releases quietly);
+        // the view ends here.
+        if let Some(cur) = unsafe { c.peek_mut() } {
+            match cur {
+                PyIterator::Bytes { data, index } => *index = data.len(),
+                PyIterator::Tuple { items, index } => *index = items.len(),
+                PyIterator::List { items, index, .. } => {
+                    // SAFETY: as above.
+                    *index = unsafe { items.peek() }.map_or(*index, |v| v.len());
+                }
+                _ => {}
+            }
+        }
+        exhaust_cursor(src);
+        Some(joined)
+    }
+}
+
 /// A source whose sequence another owner keeps (or that holds only
 /// scalars) releases quietly.
 fn quiet_source(o: &Object) -> bool {

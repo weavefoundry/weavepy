@@ -5715,6 +5715,19 @@ branch and pull request.
     from the value the site remembered for the class's version, without
     the general read or a second lookup to decide what to cache (`ip in
     net` 3,848 to 2,384, against CPython's 2,290).
+  - A compiled read of an attribute that a Python data descriptor or a
+    `functools.cached_property` answers tries the descriptor first once
+    the site has seen it, ahead of the instance-dict lanes (a cached
+    property's read 5,880 to 4,812). `zlib.crc32` and `zlib.adler32` of
+    `bytes` or a `bytearray` run in place (1,178 to 651), and
+    `"".join(map(d.__getitem__, s))` of an exact dict over a string, bytes,
+    tuple, or list joins the looked-up strings with no adapter stepped
+    (`urllib.parse.quote` 14,967 to 10,967). A slot read stays in line at
+    a site that has seen only one class, even after a polymorphic table
+    was made for it (`dataclasses.replace` 16,687 to 16,168). The proof
+    that an instance doesn't shadow a class value now belongs to each
+    remembered class rather than to the site, so a later class at a dead
+    one's address can't inherit it.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

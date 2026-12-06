@@ -10902,12 +10902,6 @@ pub(crate) struct AttrSite {
     /// (see [`class_poly_hit`]), and the entry the next one replaces.
     class_poly: [Cell<ClassPolyEntry>; CLASS_POLY],
     class_poly_next: Cell<u8>,
-    /// What proves an instance can't shadow the site's name without a
-    /// lookup (see `inst_may_shadow_bounded`): a class's shared names (`0`
-    /// none yet) and how many of them precede the site's name. Compiled
-    /// code reads both (see `Lower::class_attr_guards`).
-    no_shadow_keys: Cell<usize>,
-    no_shadow_limit: Cell<usize>,
     /// The method of an exact `list`, `dict`, `set` or `str` the site read
     /// as a value last (see [`builtin_attr_read`]): the receiver's kind
     /// and the method.
@@ -11714,6 +11708,37 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
     }
 }
 
+/// [`descr_get`] ahead of the slow helpers' other lanes, at a site that
+/// has read through a Python descriptor ([`AttrSite::descr`]) and not
+/// since found the class's name to be something else at its version:
+/// `Some` with its status when the descriptor answered, `None` (the
+/// operands untouched) otherwise. Every lane answers exactly, so the
+/// first to answer reads what the full lookup would; this one goes first
+/// since the others only fall through for a descriptor (some 1,000
+/// instructions over the `cached_property` read of a fresh instance).
+///
+/// # Safety
+///
+/// As [`descr_get`]'s.
+#[inline]
+unsafe fn descr_first(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    inst: &crate::types::PyInstance,
+) -> Option<u32> {
+    if !site.descr.get()
+        || site.direct.is_null()
+        || site.no_descr.get() == inst.cls_raw().attr_version.get()
+    {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let r = unsafe { descr_get(st, site, at, local) };
+    (r != CALL_DECLINED).then_some(r)
+}
+
 /// [`attr_miss`] of an attribute the default lookup certainly misses
 /// without running code (see `attr_certainly_missing`): its
 /// `AttributeError` raised here, as the full handler would raise it, a
@@ -12299,6 +12324,13 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
                 if let Some(r) = getter_first(st, site, at, true) {
                     return r;
                 }
+                // A Python descriptor's `__get__` the site has called
+                // (`self.v` of a `functools.cached_property` before the
+                // instance caches it), first: none of the lanes below
+                // answers it.
+                if let Some(r) = descr_first(st, site, at, true, inst) {
+                    return r;
+                }
                 // A `__slots__` member either of the site's entries names
                 // for the class (its second receiver class's).
                 if let Some(v) = slot_field_hit(site, inst) {
@@ -12589,18 +12621,34 @@ fn class_poly_known(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
 /// Record `val` for the class version `ver` at `site`.
 fn class_poly_put(site: &AttrSite, ver: u64, val: [u64; 2]) {
     let k = usize::from(site.class_poly_next.get()) % CLASS_POLY;
-    site.class_poly[k].set(ClassPolyEntry { ver, val });
+    site.class_poly[k].set(ClassPolyEntry {
+        ver,
+        val,
+        keys: 0,
+        limit: 0,
+    });
     site.class_poly_next.set((k + 1) as u8);
 }
 
 /// One class attribute an [`AttrSite`] read through an instance: the
 /// instance's class's attribute version (`0`, none) and the value's two
 /// words, borrowed from the class, which holds it while that version
-/// stands (see [`TypeMemo`]).
+/// stands (see [`TypeMemo`]); and what proves an instance of the class
+/// can't shadow the site's name without a lookup (see
+/// `inst_may_shadow_bounded`): the class's shared names (`0`, not proved
+/// yet) and how many of them precede the name. Compiled code reads the
+/// first entry's (see `Lower::class_attr_guards`). The proof is the
+/// entry's own: the class, alive while its version matches, keeps its
+/// names where they are, while one kept for the site outlived the class
+/// it was made for, and a later class's names allocated at the same
+/// address took it for theirs (`self.optionxform` read as the class's
+/// method though the instance had its own).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ClassPolyEntry {
     ver: u64,
     val: [u64; 2],
+    keys: u64,
+    limit: u64,
 }
 
 /// `inst.name` at `site` where `inst`'s class answered it before with a
@@ -12621,23 +12669,21 @@ unsafe fn class_poly_hit(
     if ver == 0 {
         return None;
     }
-    let e = site
-        .class_poly
-        .iter()
-        .map(Cell::get)
-        .find(|e| e.ver == ver)?;
+    let slot = site.class_poly.iter().find(|e| e.get().ver == ver)?;
+    let e = slot.get();
     if e.val == UNMEMOIZED {
         return None;
     }
     // SAFETY: the caller's contract.
     let code = unsafe { &*site.code };
     let arg = code.instructions[site.pc as usize].arg;
-    let (keys, limit) = (site.no_shadow_keys.get(), site.no_shadow_limit.get());
-    if crate::inst_may_shadow_bounded(inst, code, arg, keys, limit) {
+    if crate::inst_may_shadow_bounded(inst, code, arg, e.keys as usize, e.limit as usize) {
         return None;
     }
-    if keys == 0 {
-        class_poly_prove(site, inst, code, arg);
+    if e.keys == 0 {
+        if let Some((keys, limit)) = class_poly_prove(inst, code, arg) {
+            slot.set(ClassPolyEntry { keys, limit, ..e });
+        }
     }
     // SAFETY: the value's own words, which its class holds while the
     // version stands; the view is never dropped.
@@ -12658,24 +12704,27 @@ unsafe fn class_poly_hit(
     })
 }
 
-/// Remember what proves, at `site`, that an instance of `inst`'s class
-/// laid over its class's shared names doesn't hold the site's name (see
-/// [`AttrSite::no_shadow`]), so the next read compares two words instead
-/// of looking the name up.
+/// What proves that an instance of `inst`'s class laid over its class's
+/// shared names doesn't hold the name `co_names[arg]` (see
+/// [`ClassPolyEntry`]): the names' address and how many precede the name,
+/// so the next read compares two words instead of looking the name up.
 #[cold]
 #[inline(never)]
-fn class_poly_prove(site: &AttrSite, inst: &crate::types::PyInstance, code: &CodeObject, arg: u32) {
-    let Some(keys) = inst.cls_raw().shared_keys.get() else {
-        return;
-    };
-    let Some(ext) = crate::code_vm_ext(code) else {
-        return;
-    };
+fn class_poly_prove(
+    inst: &crate::types::PyInstance,
+    code: &CodeObject,
+    arg: u32,
+) -> Option<(u64, u64)> {
+    let keys = inst.cls_raw().shared_keys.get()?;
+    let ext = crate::code_vm_ext(code)?;
     let i = arg as usize;
-    if let (Some(Object::Str(n)), Some(&h)) = (ext.name_objs.get(i), ext.name_hashes.get(i)) {
-        site.no_shadow_limit.set(keys.names_before(n, h));
-        site.no_shadow_keys.set(std::ptr::from_ref(keys) as usize);
-    }
+    let (Some(Object::Str(n)), Some(&h)) = (ext.name_objs.get(i), ext.name_hashes.get(i)) else {
+        return None;
+    };
+    Some((
+        std::ptr::from_ref(keys) as u64,
+        keys.names_before(n, h) as u64,
+    ))
 }
 
 /// Remember at `site` that `inst`'s class answered the read with `v`, a
@@ -13362,6 +13411,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                     if r == 0 && (*(*st).maybe_dead).get() {
                         return left_marked(st, site.pc, slot + 1);
                     }
+                    return r;
+                }
+                // A Python descriptor's `__get__`, as `attr_local_slow`
+                // calls it first (`CP().v` of a `cached_property`).
+                if let Some(r) = descr_first(st, site, at, false, inst) {
                     return r;
                 }
                 // The fast helper's own field hits, for a receiver this
@@ -20269,6 +20323,11 @@ unsafe fn leaf_call_lane(st: &mut State, pc: usize, start: usize, len: usize) ->
         if st.sw.is_null() {
             return CALL_DECLINED;
         }
+        // `''.join(map(d.__getitem__, bs))`, joined in place: the frame
+        // stays unregistered, so its return stays clean.
+        if let Some(r) = join_map_in_place(st, start, len) {
+            return r;
+        }
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
         frame.pc = pc as u32;
@@ -20280,6 +20339,45 @@ unsafe fn leaf_call_lane(st: &mut State, pc: usize, start: usize, len: usize) ->
             return CALL_DECLINED;
         }
         lane_outcome(st, pc, start)
+    }
+}
+
+/// `sep.join(m)` at a `CALL` whose operands run from `start` up a
+/// `len`-deep stack, `m` a `map` of a dict's `__getitem__` whose every
+/// remaining item the dict holds with an exact `str` value (see
+/// `Interpreter::join_map_lookup`): the result in place (`Some(0)`).
+/// `None`, untouched, otherwise. Without it, the core loop's lane ran the
+/// drain and the caller's frame registered first, which made its return
+/// and its caller's leave compiled code (about 1,500 instructions over
+/// `urllib.parse.quote`).
+///
+/// # Safety
+///
+/// As [`leaf_call_lane`]'s.
+#[inline(never)]
+unsafe fn join_map_in_place(st: &mut State, start: usize, len: usize) -> Option<u32> {
+    // SAFETY: the caller's contract: the operands are initialized.
+    unsafe {
+        let ops = std::slice::from_raw_parts(st.stack.add(start), len - start);
+        let (sep, m) = match ops {
+            [Object::Builtin(b), Object::Str(sep), m] if b.name == "join" => (sep, m),
+            [Object::BoundMethod(bm), Object::Unbound, m] if !bm.redispatch_descriptor => {
+                match (&bm.function, &bm.receiver) {
+                    (Object::Builtin(b), Object::Str(sep)) if b.name == "join" => (sep, m),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if !matches!(m, Object::LazyIter(_)) || !Interpreter::core_all_droppable(ops) {
+            return None;
+        }
+        let v = (*st.interp)
+            .join_map_lookup(m, |items| crate::builtins::join_exact_strings(items, sep))?;
+        crate::release_run(st.stack.add(start), len - start);
+        st.stack.add(start).write(v);
+        st.len = start + 1;
+        Some(0)
     }
 }
 
@@ -24960,8 +25058,8 @@ impl<'a> Lower<'a> {
         let entry_at = std::mem::offset_of!(AttrSite, class_poly) as i32;
         let ver_at = entry_at + std::mem::offset_of!(ClassPolyEntry, ver) as i32;
         let val_at = entry_at + std::mem::offset_of!(ClassPolyEntry, val) as i32;
-        let keys_at = std::mem::offset_of!(AttrSite, no_shadow_keys) as i32;
-        let limit_at = std::mem::offset_of!(AttrSite, no_shadow_limit) as i32;
+        let keys_at = entry_at + std::mem::offset_of!(ClassPolyEntry, keys) as i32;
+        let limit_at = entry_at + std::mem::offset_of!(ClassPolyEntry, limit) as i32;
         let otag = self.tag_at(at);
         let not_inst = self
             .b
@@ -29951,6 +30049,17 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(helper_b);
     }
 
+    /// Whether the `LOAD_ATTR` at `pc`, whose field slot names class
+    /// version `ver`, has read no other class: no polymorphic entries, or
+    /// entries for `ver` alone. (Such a site's field is read in line; a
+    /// class met later fails the guard and takes the helper, which reads
+    /// the entries.)
+    fn monomorphic_field(&self, pc: usize, ver: u64) -> bool {
+        self.ext
+            .attr_poly_slot(pc)
+            .is_none_or(|p| !p.holds_other_than(ver))
+    }
+
     /// `LOAD_ATTR` of `item` (a local, or the value on the stack) through
     /// [`h_attr_local`] or [`h_attr_stack`].
     fn load_attr_shared(&mut self, pc: usize, item: Item) -> bool {
@@ -29998,8 +30107,6 @@ impl<'a> Lower<'a> {
             type_attr: std::cell::RefCell::new(None),
             class_poly: Default::default(),
             class_poly_next: Cell::new(0),
-            no_shadow_keys: Cell::new(0),
-            no_shadow_limit: Cell::new(0),
             builtin_attr: std::cell::RefCell::new(None),
             prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
             pub_hint: Cell::new((0, 0)),
@@ -30046,7 +30153,7 @@ impl<'a> Lower<'a> {
                     && ver != 0
                     && (idx & crate::SLOT_FIELD == 0 || l.slots_ok)
                     && !crate::property_site(self.ext, pc)
-                    && self.ext.attr_poly_slot(pc).is_none() =>
+                    && self.monomorphic_field(pc, ver) =>
             {
                 let l = *l;
                 let helper_block = self.b.create_block();
@@ -30071,7 +30178,7 @@ impl<'a> Lower<'a> {
                     && ver != 0
                     && (idx & crate::SLOT_FIELD == 0 || l.slots_ok)
                     && !crate::property_site(self.ext, pc)
-                    && self.ext.attr_poly_slot(pc).is_none() =>
+                    && self.monomorphic_field(pc, ver) =>
             {
                 let l = *l;
                 let helper_block = self.b.create_block();
