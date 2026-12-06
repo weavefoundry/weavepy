@@ -5887,6 +5887,17 @@ branch and pull request.
     stack while 32 fit, instead of copying the values into a vector and
     growing another for the partials (224 to 145 instructions an item,
     CPython 204).
+  - A plain `zip` ends in its pure step when its first source is a
+    list, tuple or str cursor at its end, exhausting that cursor so a
+    shared iterator stays ended; before, the step declined and the
+    general path ran, and a plain loop over `zip(it, ...)` could leave
+    `it` able to see items appended later (CPython's doesn't). A fused
+    `for j, (x, y) in enumerate(zip(...))` loop takes that end in place
+    instead of leaving compiled code, and `enumerate` of a native
+    adapter or a generator builds through the pure constructor. On
+    macOS a four-item `for j, (x, y) in enumerate(zip(a, b))` loop costs
+    1,930 instructions an item, from 2,706 (CPython 1,310), and a
+    one-item loop 5,383 a run, from 7,602 (CPython 3,638).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

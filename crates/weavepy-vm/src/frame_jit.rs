@@ -5059,7 +5059,7 @@ unsafe fn for_iter_lazy_rest(
     // A `zip` at the end of its first sequence (or an
     // `accumulate` at its source's), whose release runs nothing: it
     // leaves the stack, as the core loop's end does.
-    if crate::seqiter::lazy_stops_quietly(l) {
+    if crate::seqiter::lazy_stop_quietly(l) {
         // SAFETY: the iterator leaves the stack.
         drop(unsafe { it.read() });
         return 2;
@@ -5442,8 +5442,9 @@ unsafe extern "C" fn h_for_iter_rest(
 /// cursor, a dict's items, a two-source `zip`, or a list's or tuple's next
 /// item when it is an exact pair. `0` the pair's second item written to
 /// `out` and its first above it (as the unpacking leaves them, no tuple
-/// built), anything else declined untouched (the unfused helpers take it,
-/// exhaustion included).
+/// built); `2` a `zip`'s quiet end (see [`crate::seqiter::lazy_stop_quietly`]),
+/// the iterator released; anything else declined untouched (the unfused
+/// helpers take it, every other exhaustion included).
 unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut Object) -> u32 {
     // SAFETY: the code passes an initialized slot with two free ones above
     // it; nothing below runs code while the iterator is borrowed.
@@ -5489,6 +5490,13 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
             }
             Object::LazyIter(l) => match fresh_pair(st, it) {
                 Some(pair) => pair,
+                // A `zip` (or an `enumerate` over one) at the end of its
+                // first plain sequence, whose release runs nothing: it
+                // leaves the stack, and the loop ends.
+                None if crate::seqiter::lazy_stop_quietly(l) => {
+                    drop(it.read());
+                    return 2;
+                }
                 // `enumerate(gen)`, or a `zip` with a generator among its
                 // two sources: each generator stepped by its native code.
                 None if !(*st).sw.is_null() => {
@@ -26474,7 +26482,7 @@ impl<'a> Lower<'a> {
                 self.goto(next.saturating_sub(ins.arg as usize));
                 return false;
             }
-            OpCode::ForIter => return self.for_iter(pc, ins.arg),
+            OpCode::ForIter => return self.for_iter(pc),
             OpCode::BinarySubscr if self.layout.is_some() && self.plan_at(pc).is_some() => {
                 let plans = self.plan_at(pc).expect("checked");
                 return self.inline_subscr(pc, plans);
@@ -30078,7 +30086,7 @@ impl<'a> Lower<'a> {
         true
     }
 
-    fn for_iter(&mut self, pc: usize, arg: u32) -> bool {
+    fn for_iter(&mut self, pc: usize) -> bool {
         let before = self.last_pc;
         self.flush();
         // (A switch to a generator, or a raise, leaves `st.last` as the
@@ -30099,13 +30107,24 @@ impl<'a> Lower<'a> {
                 )
                 .expect("returns");
             let pair_b = self.b.create_block();
-            let single = self.b.create_block();
-            self.b.ins().brif(r, single, &[], pair_b, &[]);
+            let not_pair = self.b.create_block();
+            self.b.ins().brif(r, not_pair, &[], pair_b, &[]);
             self.b.switch_to_block(pair_b);
             let depth = self.depth;
             self.depth += 2;
             self.set_last(pc + 1);
             self.goto(pc + 2);
+            self.depth = depth;
+            // The end, the iterator released: past the loop.
+            self.b.switch_to_block(not_pair);
+            let ended = self.b.ins().icmp_imm(IntCC::Equal, r, 2);
+            let end_b = self.b.create_block();
+            let single = self.b.create_block();
+            self.b.ins().brif(ended, end_b, &[], single, &[]);
+            self.b.switch_to_block(end_b);
+            self.depth -= 1;
+            self.set_last(pc);
+            self.goto(for_iter_exit(self.code, pc));
             self.depth = depth;
             self.b.switch_to_block(single);
         }
@@ -30224,18 +30243,9 @@ impl<'a> Lower<'a> {
         let decl = self.b.create_block();
         self.b.ins().brif(retired, ret_b, &[], decl, &[]);
         self.b.switch_to_block(ret_b);
-        // Past the loop's `END_FOR` / `POP_ITER` pair.
-        let mut to = pc + 1 + arg as usize;
-        let op = |s: &Self, pc: usize| s.code.instructions.get(pc).map(|i| i.op);
-        if op(self, to) == Some(OpCode::EndFor) {
-            to += 1;
-            if matches!(op(self, to), Some(OpCode::PopIter | OpCode::PopTop)) {
-                to += 1;
-            }
-        }
         self.depth -= 1;
         self.set_last(pc);
-        self.goto(to);
+        self.goto(for_iter_exit(self.code, pc));
         self.depth = depth;
         // Switched to a generator, or raised: the core loop takes it from
         // the state; anything else is the core loop's.

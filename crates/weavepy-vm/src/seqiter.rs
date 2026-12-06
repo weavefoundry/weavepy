@@ -2176,13 +2176,14 @@ fn srcs_distinct(iters: &[Object]) -> bool {
 /// step neither stops partway through the sources nor releases a
 /// source's container (which could queue a finalizer). (So a strict
 /// `zip` steps the same way: its end, where the strictness check is, is
-/// the general step's.)
+/// the general step's.) A non-strict `zip` whose first source is a plain
+/// cursor at its end ends here (see [`zip_first_end`]).
 pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
     // SAFETY: nothing below runs code; the view ends with this call.
     let st = unsafe { l.state.peek_mut() }?;
     let LazyIterKind::Zip {
         iters,
-        strict: _,
+        strict,
         result,
         spare,
         held,
@@ -2242,6 +2243,10 @@ pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             let t = crate::object::TupleStorage::from_vec(items[..n].to_vec());
             return Some(Some(fresh_result(result, spare, t)));
         }
+    }
+    // (Its first source's end, before the readiness checks.)
+    if !*strict && iters.first().is_some_and(zip_first_end) {
+        return Some(None);
     }
     if !srcs_ready(iters, distinct) {
         return None;
@@ -2912,8 +2917,45 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
             cursor_at_end(source)
                 && (!last || (quiet_source(source) && total.as_ref().is_none_or(plain_value)))
         }
+        // An `enumerate` over such an adapter (`enumerate(zip(xs, ys))`):
+        // its own state, a machine count, dies quietly.
+        LazyIterKind::Enumerate {
+            source: Object::LazyIter(src),
+            count_big: None,
+            ..
+        } => lazy_stops_quietly(src),
         _ => false,
     }
+}
+
+/// [`lazy_stops_quietly`]'s stop, made: the cursor whose end it found
+/// (a `zip`'s first, an `accumulate`'s source, through an `enumerate`)
+/// exhausted as the general step leaves it, so one someone else holds
+/// sees no later appends. `false` (nothing touched) when the adapter
+/// doesn't stop quietly, or when exhausting that cursor could release a
+/// container whose items run code.
+pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
+    fn ended(l: &PyLazyIter) -> bool {
+        // SAFETY: reads that run no code; `exhaust_cursor` runs none
+        // either once `quiet_source` holds, and the view ends here.
+        match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Zip { iters, .. }) => iters.first().is_some_and(exhaust_quietly),
+            Some(LazyIterKind::Accumulate { source, .. }) => exhaust_quietly(source),
+            Some(LazyIterKind::Enumerate {
+                source: Object::LazyIter(src),
+                ..
+            }) => ended(src),
+            _ => false,
+        }
+    }
+    fn exhaust_quietly(c: &Object) -> bool {
+        if !quiet_source(c) {
+            return false;
+        }
+        exhaust_cursor(c);
+        true
+    }
+    lazy_stops_quietly(l) && ended(l)
 }
 
 /// Whether `it` is a plain cursor (a tuple's, an unowned list's, a
@@ -2941,6 +2983,25 @@ fn cursor_end_quietly(src: &Object) -> Option<Option<Object>> {
     }
     exhaust_cursor(src);
     Some(None)
+}
+
+/// The end of a non-strict `zip` whose first source `a` is a plain cursor
+/// at its end, as the general step finds it (the other sources untouched):
+/// `a` exhausted as [`cursor_end_quietly`] leaves it, and `true`. `false`
+/// (nothing touched) for anything else, an end whose release could
+/// run code included. A step after this one finds the same end, so a
+/// caller that declines it loses nothing. (An `enumerate` over the `zip`
+/// ends with it, saving both adapters' general steps.)
+fn zip_first_end(a: &Object) -> bool {
+    let Object::Iter(c) = a else {
+        return false;
+    };
+    // SAFETY: a read that runs no code; the view ends with the test.
+    if !(unsafe { c.peek() }.is_some_and(|it| it.plain_at_end()) && quiet_source(a)) {
+        return false;
+    }
+    exhaust_cursor(a);
+    true
 }
 
 /// The step that finds the end of a cursor [`cursor_at_end`] found at its
@@ -4851,6 +4912,23 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
     if Rc::ptr_eq(cls, &bt.enumerate_) {
         return match args {
             [x] | [x, Object::Int(_)] if native(x) => crate::builtins::b_enumerate(args).ok(),
+            // A native adapter or a generator, its own iterator
+            // (`enumerate(zip(xs, ys))`): the lazy `enumerate` over it, as
+            // the full constructor builds it.
+            [src @ (Object::LazyIter(_) | Object::Generator(_))] => {
+                Some(lazy(LazyIterKind::Enumerate {
+                    source: src.clone(),
+                    count: 0,
+                    count_big: None,
+                }))
+            }
+            [src @ (Object::LazyIter(_) | Object::Generator(_)), Object::Int(start)] => {
+                Some(lazy(LazyIterKind::Enumerate {
+                    source: src.clone(),
+                    count: *start,
+                    count_big: None,
+                }))
+            }
             _ => None,
         };
     }
