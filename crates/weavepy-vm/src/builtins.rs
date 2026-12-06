@@ -1741,6 +1741,11 @@ fn obj_contains(args: &[Object]) -> Result<Object, RuntimeError> {
     let item = args
         .get(1)
         .ok_or_else(|| type_error("__contains__() takes exactly one argument (0 given)"))?;
+    // (A bound method's call, `frozenset(words).__contains__(w)`: the probe
+    // `x in s` takes when it runs no code, first.)
+    if let Some(found) = crate::Interpreter::leaf_contains_table(recv, item) {
+        return Ok(Object::Bool(found));
+    }
     Ok(Object::Bool(recv.contains(item)?))
 }
 

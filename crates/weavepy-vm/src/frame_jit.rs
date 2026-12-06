@@ -3190,6 +3190,19 @@ unsafe extern "C" fn h_for_iter_inst(
                 }
                 _ => {}
             }
+            // A `csv.reader` (`for row in csv.reader(lines)`): its next
+            // record as its `__next__`'s leaf half reads it, and its end.
+            match crate::stdlib::csv_mod::reader_for_step(inst) {
+                Some(Some(v)) => {
+                    out.write(v);
+                    return 1;
+                }
+                Some(None) if droppable(&*it) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
+            }
             // An `os.scandir` iterator (`for e in it`): its next entry,
             // its end closing it, as its `__next__` steps it.
             match crate::stdlib::os::scandir_step(inst) {
@@ -23140,7 +23153,10 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 if droppable(v) && !inst.class_dunder(crate::types::Dunder::Iter).is_function() {
                     // An `os.scandir` iterator is its own (its native
                     // `__iter__` returns it): left in place.
-                    if crate::stdlib::os::is_scandir(inst) {
+                    // So is a `csv.reader`.
+                    if crate::stdlib::os::is_scandir(inst)
+                        || crate::stdlib::csv_mod::is_plain_reader(inst)
+                    {
                         return 0;
                     }
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)

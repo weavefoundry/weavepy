@@ -3196,14 +3196,23 @@ impl Interpreter {
                 // owned scratch; no Python runs.
                 match unsafe { Self::leaf_cached_instance_field(ext, code, inst, pc, name) } {
                     Some(v) => Some(norm(v)),
-                    // A stale or absent site cache resolves through the
-                    // site's own entries (a property through its getter).
-                    None => match self.plan_getter::<EFFECT>(ext, pend, inst, recv, pc, nest) {
-                        Some(v) => owned.own(v),
-                        None => {
-                            owned.own(Self::leaf_attr_resolve_site(code, inst, recv, pc, name)?)
+                    None => {
+                        // A class value the site read for this class
+                        // version (`self.version` of an `ipaddress`
+                        // network).
+                        if let Some(v) = Self::leaf_class_value_via(ext, code, inst, pc, name) {
+                            return owned.own(v);
                         }
-                    },
+                        // A stale or absent site cache resolves through the
+                        // site's own entries (a property through its getter).
+                        match self.plan_getter::<EFFECT>(ext, pend, inst, recv, pc, nest) {
+                            Some(v) => owned.own(v),
+                            None => {
+                                let v = Self::leaf_attr_resolve_site(code, inst, recv, pc, name)?;
+                                owned.own(v)
+                            }
+                        }
+                    }
                 }
             }
             Object::Type(cls) => {

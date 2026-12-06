@@ -673,6 +673,22 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
                 break;
             }
         }
+        // A class value the site read for this class version (the field
+        // cache holds the instance's own fields only): the general read's
+        // answer, without it or the resolution below.
+        // SAFETY: a live frame.
+        let (code, ext, _) = unsafe { (*fr).parts() };
+        if let Some(v) =
+            Interpreter::leaf_class_value_via(ext, code, inst, pc_name & 0xffff, pc_name >> 16)
+        {
+            return match c.owned.own(v) {
+                Some(v) => {
+                    c.put(v);
+                    0
+                }
+                None => 1,
+            };
+        }
     }
     // SAFETY: forwarded.
     let status = unsafe { h_attr::<EFFECT>(ctx, fr, t, p, pc_name) };

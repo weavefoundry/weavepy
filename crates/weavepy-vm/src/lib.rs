@@ -39561,6 +39561,29 @@ impl Interpreter {
             && fcode.wire.as_ref().is_none_or(|w| w.exec_error.is_none())
     }
 
+    /// The class value the `LOAD_ATTR` at `cache_pc` read through an
+    /// instance of `inst`'s class at its current version (see
+    /// [`class_attr_fill_via`]), when `inst` doesn't shadow it:
+    /// `self.version` of an `ipaddress` network, a class constant no
+    /// field cache holds. A version equal to the stamp's proves the name
+    /// still resolves to that class value (no data descriptor, default
+    /// attribute access).
+    #[inline]
+    pub(crate) fn leaf_class_value_via(
+        ext: &CodeConstObjects,
+        code: &CodeObject,
+        inst: &PyInstance,
+        cache_pc: u32,
+        name_idx: u32,
+    ) -> Option<Object> {
+        let slot = ext.stamp_slot(cache_pc as usize)?;
+        let cls = inst.cls_raw();
+        let v = class_attr_hit_via(slot, cls, CLASS_ATTR_VIA_INSTANCE).or_else(|| {
+            class_entry_hit(slot, cls, CLASS_ATTR_VIA_INSTANCE, code, cache_pc as usize)
+        })?;
+        (!inst_may_shadow(inst, code, name_idx)).then_some(v)
+    }
+
     /// The cache-free half of [`Self::leaf_load_attr_recv`]: the site's
     /// own polymorphic entries, then the class cache. A site that has
     /// never been specialized — every attribute site of a body only ever

@@ -1094,13 +1094,26 @@ fn csv_reader(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         {
             let keys = reader_keys();
             let mut d = inst.dict_cell().borrow_mut();
-            d.insert(keys.input_iter.clone(), input_iter);
-            d.insert(dialect_keys().dialect.clone(), dialect);
-            d.insert(keys.cfg.clone(), cfg);
-            d.insert(keys.line_num.clone(), Object::Int(0));
-            // (No `__next__` in progress, so the leaf half reads the first
-            // row too.)
-            d.insert(keys.fields_live.clone(), Object::Bool(false));
+            // (A new reader's empty dict, its five distinct keys laid down
+            // in one pass at the positions `reader_next_fast` reads.)
+            let m: &mut crate::object::DictMap = &mut d;
+            let fresh = m.is_empty();
+            m.reserve(5);
+            for (k, v) in [
+                (&keys.input_iter, input_iter),
+                (&dialect_keys().dialect, dialect),
+                (&keys.cfg, cfg),
+                (&keys.line_num, Object::Int(0)),
+                // (No `__next__` in progress, so the leaf half reads the
+                // first row too.)
+                (&keys.fields_live, Object::Bool(false)),
+            ] {
+                if fresh {
+                    m.insert_unique_hashed(crate::object::dict_key_hash(&k.0), k.clone(), v);
+                } else {
+                    m.insert(k.clone(), v);
+                }
+            }
         }
         Ok(Object::Instance(Rc::new(inst)))
     })
@@ -1247,6 +1260,62 @@ fn reader_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Instance(inst)] = args else {
         return None;
     };
+    Some(reader_step(inst)?.ok_or_else(stop_iteration))
+}
+
+/// The class `reader_type` made (its address), its native `__iter__` and
+/// `__next__` (theirs), and the class version at which it last kept both.
+static READER_CLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READER_ITER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READER_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `inst` is a `csv.reader` whose class keeps its native
+/// `__iter__` (which returns the reader) and `__next__`.
+#[inline]
+pub(crate) fn is_plain_reader(inst: &PyInstance) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != READER_CLS.load(Relaxed) {
+        return false;
+    }
+    let ver = cls.attr_version.get();
+    (ver != 0 && ver == READER_VER.load(Relaxed))
+        || (!crate::gil::free_threading_enabled() && reader_methods_native_slow(cls, ver))
+}
+
+#[cold]
+#[inline(never)]
+fn reader_methods_native_slow(cls: &TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let is = |name: &str, want: usize| {
+        want != 0
+            && matches!(cls.lookup(name), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want)
+    };
+    let ok = ver != 0
+        && is("__iter__", READER_ITER.load(Relaxed))
+        && is("__next__", READER_NEXT.load(Relaxed));
+    if ok {
+        READER_VER.store(ver, Relaxed);
+    }
+    ok
+}
+
+/// A `for` loop's step over the `csv.reader` `inst` in compiled code, as
+/// its `__next__`'s leaf half takes it: the next record, or `Some(None)`
+/// at the end (no `StopIteration` built); `None` (nothing done) for any
+/// other instance or a step the full parser takes.
+#[inline]
+pub(crate) fn reader_for_step(inst: &PyInstance) -> Option<Option<Object>> {
+    if !is_plain_reader(inst) {
+        return None;
+    }
+    reader_step(inst)
+}
+
+/// [`reader_next_fast`]'s step: the next record, or `Some(None)` at the
+/// source's end.
+fn reader_step(inst: &PyInstance) -> Option<Option<Object>> {
     let keys = reader_keys();
     let mut d = inst.dict_cell().try_borrow_mut().ok()?;
     let src = match state_get(&d, AT_INPUT_ITER, &keys.input_iter) {
@@ -1297,7 +1366,7 @@ fn reader_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
                 let end = it.next_value();
                 debug_assert!(end.is_none());
                 drop(end);
-                return Some(Err(stop_iteration()));
+                return Some(None);
             };
             let fields = record_fields(cfg, &line)?;
             *index += 1;
@@ -1321,7 +1390,7 @@ fn reader_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if let Some(Object::Int(n)) = line_num {
         *n += 1;
     }
-    Some(Ok(Object::new_list(fields)))
+    Some(Some(Object::new_list(fields)))
 }
 
 /// The fields of `line` when it is one whole record the machine reads
@@ -1461,11 +1530,17 @@ fn reader_type() -> Rc<TypeObject> {
     static CLS: OnceLock<Rc<TypeObject>> = OnceLock::new();
     CLS.get_or_init(|| {
         let bt = builtin_types();
+        use std::sync::atomic::Ordering::Relaxed;
         let mut dict = DictData::default();
-        dict.insert(key("__iter__"), method("__iter__", reader_iter_self));
+        let iter = method("__iter__", reader_iter_self);
+        if let Object::Builtin(b) = &iter {
+            READER_ITER.store(Rc::as_ptr(b) as usize, Relaxed);
+        }
+        dict.insert(key("__iter__"), iter);
         let next = method("__next__", reader_iternext);
         if let Object::Builtin(b) = &next {
             crate::leaf_builtins::register_fast(b, reader_next_fast);
+            READER_NEXT.store(Rc::as_ptr(b) as usize, Relaxed);
         }
         dict.insert(key("__next__"), next);
         dict.insert(
@@ -1477,8 +1552,10 @@ fn reader_type() -> Rc<TypeObject> {
                 call_kw: None,
             })),
         );
-        TypeObject::new_user("_csv.reader", vec![bt.object_.clone()], dict)
-            .expect("_csv.reader must linearise")
+        let cls = TypeObject::new_user("_csv.reader", vec![bt.object_.clone()], dict)
+            .expect("_csv.reader must linearise");
+        READER_CLS.store(Rc::as_ptr(&cls) as usize, Relaxed);
+        cls
     })
     .clone()
 }

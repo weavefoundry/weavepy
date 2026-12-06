@@ -5704,6 +5704,17 @@ branch and pull request.
     batch 6 added to every instance `for` step tests the class name
     before its thread-local read, and `weakref.ref()`'s support check
     walks the MRO without copying it.
+  - `for row in csv.reader(lines)` keeps the reader itself and reads each
+    record as its `__next__` would, the end reported without
+    `StopIteration` (12,249 instructions per loop to 6,861 under
+    callgrind; CPython takes about 7,470), and the reader's state dict
+    is built without probing each key. `bound.__contains__(x)` of a
+    `frozenset`, `set`, or `dict` tries the native table probe first
+    (903 to 673). A pure helper's read of a class constant through an
+    instance (`self.version` in `ipaddress`'s `__contains__`) answers
+    from the value the site remembered for the class's version, without
+    the general read or a second lookup to decide what to cache (`ip in
+    net` 3,848 to 2,384, against CPython's 2,290).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
