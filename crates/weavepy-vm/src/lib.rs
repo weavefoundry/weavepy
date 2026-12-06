@@ -38152,12 +38152,18 @@ impl Interpreter {
             //
             // A missing one with a default, the module defining no
             // `__getattr__`, is the default (`getattr(os, "name", None)`).
-            Object::Module(m)
-                if !name.starts_with("__") && !crate::object::module_classes_possible() =>
-            {
+            //
+            // A dunder its dictionary holds is the entry too, as the
+            // interpreter's read finds it first (`getattr(m, "__spec__",
+            // None)` in `importlib._bootstrap._find_and_load`); a missing
+            // one may be synthesized (`__spec__`) or computed.
+            Object::Module(m) if !crate::object::module_classes_possible() => {
                 let dict = m.dict.borrow();
                 if let Some(v) = dict.get(&crate::object::StrKey(name)) {
                     return Some(v.clone());
+                }
+                if name.starts_with("__") {
+                    return None;
                 }
                 let d = default?;
                 return (!dict.contains_key(&crate::object::StrKey("__getattr__")))
@@ -69412,7 +69418,12 @@ impl Interpreter {
                         let globals_arg = args.get(1).cloned().or_else(|| kwarg("globals"));
                         let import_globals = match globals_arg {
                             Some(Object::Dict(d)) => d,
-                            Some(Object::None) | None if level > 0 => {
+                            // CPython's `resolve_name`: any other object
+                            // given for a relative import's `globals`.
+                            Some(_) if level > 0 => {
+                                return Err(type_error("globals must be a dict"))
+                            }
+                            None if level > 0 => {
                                 return Err(RuntimeError::PyException(
                                     crate::error::PyException::from_builtin(
                                         "KeyError",
@@ -80408,8 +80419,9 @@ impl Interpreter {
     /// of `name`'s first segment). `None`, with nothing done, for anything
     /// that needs the full import: a relative import, a module still
     /// loading or missing, a from-list name that may be a submodule or
-    /// `*`, a replaced `__import__` or builtins, an audit hook, `-X
-    /// importtime`, the interpreter's own loads, and interpreter shutdown.
+    /// `*`, a replaced `__import__` or builtins, `-X importtime`, the
+    /// interpreter's own loads, and interpreter shutdown. (An import
+    /// `sys.modules` answers raises no audit event, as in CPython.)
     pub(crate) fn cached_import(
         &self,
         frame: &Frame,
@@ -80417,15 +80429,7 @@ impl Interpreter {
         level: &Object,
         fromlist: &Object,
     ) -> Option<Object> {
-        if !matches!(level, Object::Int(0))
-            || name.is_empty()
-            || self.internal_import_depth != 0
-            || frame.builtins_obj().is_some()
-            || !Rc::ptr_eq(&frame.builtins, &self.builtins)
-            || crate::trace::any_audit_active()
-            || crate::import_time::reports_cached()
-            || crate::vm_singletons::modules_torn_down()
-        {
+        if frame.builtins_obj().is_some() || !Rc::ptr_eq(&frame.builtins, &self.builtins) {
             return None;
         }
         // (Only the interpreter's own `__import__` is skipped.)
@@ -80437,13 +80441,65 @@ impl Interpreter {
             Some(Object::Builtin(b)) if b.name == "__vm:__import__" => {}
             _ => return None,
         }
+        self.cached_module(name, None, level, fromlist)
+    }
+
+    /// A direct call of the interpreter's `__import__` with positional
+    /// `args` (`__import__("os")`, `__import__(name, globals(), None,
+    /// ["x"])`) when [`Self::cached_module`] answers it: what
+    /// [`Self::do_import`] returns, without the call's dispatch. (An
+    /// absolute import ignores `globals` and `locals`.) `None` for any
+    /// other call.
+    pub(crate) fn cached_dunder_import(&self, args: &[Object]) -> Option<Object> {
+        let (Some(Object::Str(name)), true) = (args.first(), args.len() <= 5) else {
+            return None;
+        };
+        let fromlist = match args.get(3) {
+            // A list from-list's names as a tuple's: `do_import` reads
+            // either the same way.
+            Some(Object::List(l)) => {
+                let items = l.try_borrow().ok()?;
+                if items.is_empty() {
+                    Object::None
+                } else {
+                    Object::new_tuple(items.to_vec())
+                }
+            }
+            Some(f @ (Object::Tuple(_) | Object::None)) => f.clone(),
+            None => Object::None,
+            Some(_) => return None,
+        };
+        let level = args.get(4).unwrap_or(&Object::Int(0));
+        let hash = crate::shared_value::SharedStr::hash_cached(name);
+        self.cached_module(name, Some(hash), level, &fromlist)
+    }
+
+    /// The import-cache answer [`Self::cached_import`] and
+    /// [`Self::cached_dunder_import`] share, past their own checks on how
+    /// the import was reached. `hash` is `name`'s, when the caller has it.
+    fn cached_module(
+        &self,
+        name: &str,
+        hash: Option<i64>,
+        level: &Object,
+        fromlist: &Object,
+    ) -> Option<Object> {
+        if !matches!(level, Object::Int(0))
+            || name.is_empty()
+            || self.internal_import_depth != 0
+            || crate::import_time::reports_cached()
+            || crate::vm_singletons::modules_torn_down()
+        {
+            return None;
+        }
         if self.cache.initializing_holder(name).is_some() {
             return None;
         }
-        let leaf = self
-            .cache
-            .get(name)
-            .filter(|m| !matches!(m, Object::None))?;
+        let leaf = match hash {
+            Some(h) => self.cache.get_hashed(name, h),
+            None => self.cache.get(name),
+        }
+        .filter(|m| !matches!(m, Object::None))?;
         match fromlist {
             Object::Tuple(names) if !names.is_empty() => {
                 let Object::Module(m) = &leaf else {
@@ -80520,19 +80576,6 @@ impl Interpreter {
             None
         };
         let absolute = resolve_relative(package.as_deref(), name, level).map_err(import_error)?;
-        // PEP 578 — `import(name, globals, locals, fromlist, level)`
-        // audit event. CPython only fires once per import name, at
-        // the point IMPORT_NAME runs.
-        crate::stdlib::sys::audit_event(
-            "import",
-            &[
-                Object::from_str(absolute.clone()),
-                Object::None,
-                Object::None,
-                fromlist.clone(),
-                Object::Int(i64::from(level)),
-            ],
-        )?;
         // CPython (`PyImport_ImportModuleLevelObject`) consults sys.modules
         // *before* any loading: an existing entry — of any type, even a
         // plain dict — short-circuits the walk entirely (gh-134100's
@@ -80558,7 +80601,25 @@ impl Interpreter {
                 }
                 m
             }
-            _ => self.import_path(&absolute)?,
+            hit => {
+                // PEP 578's `import` audit event: CPython raises it in
+                // `import_find_and_load`, so only for a name `sys.modules`
+                // doesn't answer (or holds as `None`), not for an import of
+                // a module already there.
+                if !matches!(hit, Some(ref m) if !matches!(m, Object::None)) {
+                    crate::stdlib::sys::audit_event(
+                        "import",
+                        &[
+                            Object::from_str(absolute.clone()),
+                            Object::None,
+                            Object::None,
+                            fromlist.clone(),
+                            Object::Int(i64::from(level)),
+                        ],
+                    )?;
+                }
+                self.import_path(&absolute)?
+            }
         };
 
         // CPython: with a falsy fromlist (None/empty), return the *base*
@@ -81117,6 +81178,21 @@ impl Interpreter {
         };
         let spec = pair.first().cloned().unwrap_or(Object::None);
         let loader = pair.get(1).cloned().unwrap_or(Object::None);
+        // CPython's `_load_unlocked` leaves `spec._initializing` False once
+        // the body has run (every module but the import system's own and
+        // `sys`/`builtins`), which `_find_and_load`'s
+        // `getattr(module.__spec__, "_initializing", False)` reads on every
+        // `importlib.import_module` of an imported module.
+        if !self.cache.is_initializing(&module.name)
+            && !matches!(
+                module.name.as_str(),
+                "sys" | "builtins" | "_imp" | "_frozen_importlib" | "importlib._bootstrap"
+            )
+        {
+            if matches!(spec, Object::Instance(_)) {
+                let _ = self.store_attr(&spec, "_initializing", Object::Bool(false));
+            }
+        }
         {
             let mut dict = module.dict.borrow_mut();
             dict.entry(DictKey(Object::from_static("__spec__")))

@@ -18554,6 +18554,22 @@ unsafe extern "C" fn h_call(
                     }
                 }
             }
+            // `__import__(name, ...)` of a module that's already imported:
+            // the module from the import cache, as the compiled `IMPORT_NAME`
+            // takes it (the call otherwise leaves compiled code: the
+            // dispatch runs it).
+            if b.name.len() == 15
+                && b.name == "__vm:__import__"
+                && matches!(&*base.add(start + 1), Object::Unbound)
+                && Rc::strong_count(b) > 1
+            {
+                let args = std::slice::from_raw_parts(base.add(start + 2), argc);
+                if Interpreter::core_all_droppable(args) {
+                    if let Some(m) = interp.cached_dunder_import(args) {
+                        return done(st, m);
+                    }
+                }
+            }
         }
         let ops = std::slice::from_raw_parts(base.add(start), argc + 2);
         let python = match &ops[0] {

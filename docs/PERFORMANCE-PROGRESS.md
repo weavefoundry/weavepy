@@ -5664,6 +5664,20 @@ branch and pull request.
     597 (CPython's is 623), a step over a Python callable runs about
     twice as fast, and a dotted `attrgetter` call went from 3,012 to
     1,301.
+  - `__import__(name)` of a module that's already imported is answered
+    in place by compiled code; it used to leave compiled code on every
+    call, since the in-place lanes refuse the VM's own intrinsics. Under
+    callgrind the call went from 4,326 instructions to about 940.
+    Natively loaded modules' specs now carry `_initializing = False`,
+    as CPython's do, so `getattr(module, "__spec__", None)` and the other
+    module dunder reads stay in a callee's leaf half instead of
+    registering the whole `importlib.import_module` chain for direct
+    calls; `import_module("os")` went from 8,437 instructions to 4,992.
+    The `import` audit event now fires only when a module is loaded, not
+    for a `sys.modules` hit (as in CPython), so the cached lanes no
+    longer decline while an audit hook is installed. `__import__` with
+    a relative level and a non-dict `globals` raises CPython's
+    `TypeError`.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
