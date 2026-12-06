@@ -6618,6 +6618,28 @@ impl Interpreter {
         if *count == i64::MAX {
             return None;
         }
+        // A two-cursor `zip` (`enumerate(zip(xs, ys))`): its pair in a
+        // tuple only the caller holds, which the unpacking after it takes
+        // apart in place, rather than the result the `zip` keeps for reuse
+        // (whose items the unpacking would copy).
+        let zipped = {
+            // SAFETY: a distinct cell (an adapter can't be its own source);
+            // nothing below runs code, and the view ends with this block.
+            match unsafe { src.state.peek() } {
+                Some(LazyIterKind::Zip { iters, held, .. }) if held.is_empty() => {
+                    match iters.as_slice() {
+                        [a, b] => cursor_pair(a, b),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((x, y)) = zipped {
+            let i = *count;
+            *count += 1;
+            return Some((Object::Int(i), self.alloc_tuple_array([x, y])));
+        }
         let v = self.lazy_core_next(src)??;
         let i = *count;
         *count += 1;

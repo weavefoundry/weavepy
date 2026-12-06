@@ -3563,17 +3563,21 @@ thread_local! {
     static SCANDIR_CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
-/// `next(it)` of a `ScandirIterator` (`os.walk`'s loop), as its
-/// `__next__` steps it: `Some(Some(entry))`, or `Some(None)` at the end
-/// (the iterator then closed); `None` for any other instance.
-pub(crate) fn scandir_step(inst: &crate::types::PyInstance) -> Option<Option<Object>> {
-    let ours = SCANDIR_CLS.with(|slot| {
-        slot.try_borrow().ok().and_then(|c| {
+/// Whether `inst` is a `ScandirIterator` (whose `__iter__` returns it).
+pub(crate) fn is_scandir(inst: &crate::types::PyInstance) -> bool {
+    SCANDIR_CLS.with(|slot| {
+        slot.try_borrow().is_ok_and(|c| {
             c.as_ref()
-                .map(|c| std::ptr::eq(Rc::as_ptr(c), inst.cls_raw()))
+                .is_some_and(|c| std::ptr::eq(Rc::as_ptr(c), inst.cls_raw()))
         })
-    })?;
-    if !ours {
+    })
+}
+
+/// `next(it)` of a `ScandirIterator` (`os.walk`'s loop, a `for` over
+/// one), as its `__next__` steps it: `Some(Some(entry))`, or `Some(None)`
+/// at the end (the iterator then closed); `None` for any other instance.
+pub(crate) fn scandir_step(inst: &crate::types::PyInstance) -> Option<Option<Object>> {
+    if !is_scandir(inst) {
         return None;
     }
     let Some(Object::Iter(it)) = inst.native.get() else {
@@ -3690,25 +3694,44 @@ fn scandir_exit(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-/// Sentinel key marking a `ScandirIterator` as closed/exhausted so its
-/// `__del__` stays silent. Mirrors CPython closing the `DIR*` on `close()`,
+/// The entries' iterator of a closed (or exhausted) `ScandirIterator`: an
+/// empty range in place of the entry list, so `__del__` stays silent and
+/// `next()` ends at once. Mirrors CPython closing the `DIR*` on `close()`,
 /// `__exit__`, or exhaustion.
-const SCANDIR_CLOSED_KEY: &str = "__weavepy_scandir_closed__";
+const SCANDIR_CLOSED: crate::object::PyIterator = crate::object::PyIterator::Range {
+    current: 0,
+    stop: 0,
+    step: 1,
+};
 
+/// Close `inst`'s scandir iterator: its entries go, and it owes no
+/// finalizer (a closed iterator's `__del__` has nothing to do), so its
+/// death runs none.
 fn scandir_mark_closed(inst: &crate::types::PyInstance) {
-    inst.dict_cell().borrow_mut().insert(
-        DictKey(Object::from_static(SCANDIR_CLOSED_KEY)),
-        Object::Bool(true),
-    );
+    if let Some(Object::Iter(it)) = inst.native.get() {
+        if let Ok(mut it) = it.try_borrow_mut() {
+            let entries = std::mem::replace(&mut *it, SCANDIR_CLOSED);
+            drop(it);
+            drop(entries);
+        }
+    }
+    inst.finalize_ran.set(true);
 }
 
 fn scandir_is_closed(inst: &crate::types::PyInstance) -> bool {
-    matches!(
-        inst.dict_cell()
-            .borrow()
-            .get(&DictKey(Object::from_static(SCANDIR_CLOSED_KEY))),
-        Some(Object::Bool(true))
-    )
+    let Some(Object::Iter(it)) = inst.native.get() else {
+        return true;
+    };
+    it.try_borrow().map_or(true, |it| {
+        matches!(
+            *it,
+            crate::object::PyIterator::Range {
+                current: 0,
+                stop: 0,
+                step: 1
+            }
+        )
+    })
 }
 
 /// `ScandirIterator.__del__`: warn if the iterator was never closed or

@@ -137,7 +137,13 @@ pub(crate) fn getattribute_fast(recv: &Object, name: &Object) -> Option<Object> 
     if &**name == "__dict__" {
         return Some(Object::Dict(space));
     }
-    let own = space.try_borrow().ok()?.get(&StrKey(name)).cloned();
+    // (The name's memoized hash: a site's name is the same object on
+    // every read.)
+    let key = crate::object::StrKeyHashed {
+        s: name,
+        hash: crate::shared_value::SharedStr::hash_cached(name),
+    };
+    let own = space.try_borrow().ok()?.get(&key).cloned();
     own
 }
 

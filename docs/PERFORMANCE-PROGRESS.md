@@ -5678,6 +5678,17 @@ branch and pull request.
     longer decline while an audit hook is installed. `__import__` with
     a relative level and a non-dict `globals` raises CPython's
     `TypeError`.
+  - A `threading.local` read in compiled code calls the class's native
+    `__getattribute__` first instead of trying every lane for the
+    default lookup before it (1,616 instructions to 687 under
+    callgrind). Closing an `os.scandir` iterator (`close()`, `__exit__`,
+    or exhaustion) drops its entries and leaves its finalizer nothing to
+    do, so its death no longer queues a `__del__` that sent `with
+    os.scandir(...)` loops back to the interpreter; `for` loops keep the
+    iterator itself and step it in place. `for i, (x, y) in
+    enumerate(zip(xs, ys))` builds each zip pair fresh, which the
+    unpacking takes apart in place rather than copying the items out of
+    the zip's reused result (10% fewer instructions for the loop).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

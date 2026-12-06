@@ -3176,6 +3176,19 @@ unsafe extern "C" fn h_for_iter_inst(
                 }
                 _ => {}
             }
+            // An `os.scandir` iterator (`for e in it`): its next entry,
+            // its end closing it, as its `__next__` steps it.
+            match crate::stdlib::os::scandir_step(inst) {
+                Some(Some(v)) => {
+                    out.write(v);
+                    return 1;
+                }
+                Some(None) if droppable(&*it) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
+            }
         }
         h_for_iter_rest(st, it, out, pc)
     }
@@ -11524,6 +11537,32 @@ fn native_hook(
 /// # Safety
 ///
 /// As [`descr_get`]'s.
+/// [`native_hook_call`] for an instance whose class has a native
+/// `__getattribute__` hook ([`native_hook`]), ahead of the slow paths'
+/// lanes for the default lookup, none of which can answer it: `None` for
+/// any other receiver, or when the call declined.
+///
+/// # Safety
+///
+/// As [`native_hook_call`]'s.
+#[inline(always)]
+unsafe fn native_hook_first(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    inst: &crate::types::PyInstance,
+) -> Option<u32> {
+    let cls = inst.cls_raw();
+    if Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    let hook = native_hook(site, cls)?;
+    // SAFETY: the caller's contract.
+    let r = unsafe { native_hook_call(st, site, at, local, hook) };
+    (r != CALL_DECLINED).then_some(r)
+}
+
 #[inline(never)]
 unsafe fn native_hook_call(
     st: *mut State,
@@ -12215,6 +12254,12 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A `threading.local`'s native `__getattribute__`, which
+                // answers every read of it: called first, past lanes that
+                // serve only the default lookup.
+                if let Some(r) = native_hook_first(st, site, at, true, inst) {
+                    return r;
+                }
                 // A property that runs as an activation, called first.
                 if let Some(r) = getter_first(st, site, at, true) {
                     return r;
@@ -13269,6 +13314,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A `threading.local`'s native `__getattribute__`, as
+                // `attr_local_slow` calls it first.
+                if let Some(r) = native_hook_first(st, site, at, false, inst) {
+                    return r;
+                }
                 // A property that runs as an activation, called first.
                 if let Some(r) = getter_first(st, site, at, false) {
                     if r == CALL_DECLINED {
@@ -23072,6 +23122,11 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 // of these: its memo answers that before the lanes' class
                 // tests, the `OrderedDict` one a lookup by name.)
                 if droppable(v) && !inst.class_dunder(crate::types::Dunder::Iter).is_function() {
+                    // An `os.scandir` iterator is its own (its native
+                    // `__iter__` returns it): left in place.
+                    if crate::stdlib::os::is_scandir(inst) {
+                        return 0;
+                    }
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
                         .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
                         .or_else(|| crate::stdlib::collections_odict::iter_lane(v))
