@@ -264,7 +264,8 @@ fn leaf_insort(args: &[Object], right: bool) -> Option<Result<Object, RuntimeErr
     let [Object::List(l), x] = args else {
         return None;
     };
-    l.try_borrow_mut().ok()?.insert(at, x.clone());
+    // SAFETY: an insert that runs no code; the view ends with it.
+    unsafe { l.peek_mut() }?.insert(at, x.clone());
     Some(Ok(Object::None))
 }
 

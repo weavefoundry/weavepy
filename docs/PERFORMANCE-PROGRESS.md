@@ -5922,6 +5922,16 @@ branch and pull request.
     603 instructions an item from 673 (CPython 668). `dict.setdefault`,
     `__getitem__`, `__setitem__` and `pop` called as methods work under
     plain views of the dict.
+  - `sorted` and `list.sort` of machine ints alone, with no key, sort
+    the items in place unstably (equal ints can't be told apart), and
+    the general call dispatches `sorted`, `sort`, `getattr` and
+    `hasattr` in its first `match` instead of after some 35 to 60 name
+    comparisons: `sorted` of five ints costs 388 instructions on macOS,
+    from 491 (CPython 430). `min` and `max` of a list or tuple scan its
+    items where they are instead of copying them first (120 from 169
+    for five ints), and `heappush`, `heappop`, `bisect.insort`,
+    `set.add`, `dict.get`, `sum`, `any` and `all` work under plain
+    views (`sum` of ten ints 27 from 46).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -317,7 +317,9 @@ fn heappush_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::List(l), item] = args else {
         return None;
     };
-    let mut h = l.try_borrow_mut().ok()?;
+    // SAFETY: the comparisons are native and the moves release nothing, so
+    // nothing runs while the view lives.
+    let h = unsafe { l.peek_mut() }?;
     let end = h.len();
     let mut pos = end;
     while pos > 0 {
@@ -347,7 +349,8 @@ fn heappop_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::List(l)] = args else {
         return None;
     };
-    let mut h = l.try_borrow_mut().ok()?;
+    // SAFETY: as `heappush_fast`'s; the popped item leaves with the result.
+    let h = unsafe { l.peek_mut() }?;
     let n = h.len();
     if n <= 1 {
         return h.pop().map(Ok);

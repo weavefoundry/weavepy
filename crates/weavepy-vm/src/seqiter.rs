@@ -4984,8 +4984,11 @@ pub(crate) fn iter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
 fn scan_items(args: &[Object], multi: bool) -> Option<std::borrow::Cow<'_, [Object]>> {
     use std::borrow::Cow;
     match args {
-        [Object::Tuple(t)] => Some(Cow::Owned(crate::object::cloned_vec(t))),
-        [Object::List(l)] => Some(Cow::Owned(crate::object::cloned_vec(&l.try_borrow().ok()?))),
+        // (Read where they are: the scan runs no code, so a list's plain
+        // view outlives nothing that could change it.)
+        [Object::Tuple(t)] => Some(Cow::Borrowed(&t[..])),
+        // SAFETY: as above; the view ends with the scan.
+        [Object::List(l)] => Some(Cow::Borrowed(unsafe { l.peek() }?)),
         [_] => None,
         // (The arguments themselves, read where they are.)
         _ if multi && args.len() > 1 => Some(Cow::Borrowed(args)),
@@ -5020,7 +5023,8 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
             return Some(Ok(if second { y.clone() } else { x.clone() }));
         }
         [Object::Bytes(b)] => return extreme(b),
-        [Object::ByteArray(b)] => return extreme(&b.try_borrow().ok()?),
+        // SAFETY: a read of the bytes, ended with the scan.
+        [Object::ByteArray(b)] => return extreme(unsafe { b.peek() }?),
         _ => {}
     }
     let items = scan_items(args, true)?;
@@ -6109,12 +6113,15 @@ pub(crate) fn sum_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
             }
         }
         [Object::List(l)] => {
-            if l.try_borrow().ok()?.iter().try_for_each(&mut add).is_none() {
+            // SAFETY: a read of plain ints that runs no code; the view
+            // ends before the numeric fallback looks again.
+            if unsafe { l.peek() }?.iter().try_for_each(&mut add).is_none() {
                 return numeric();
             }
         }
         [Object::Bytes(b)] => return Some(Ok(Object::Int(bytes_total(b)))),
-        [Object::ByteArray(b)] => return Some(Ok(Object::Int(bytes_total(&b.try_borrow().ok()?)))),
+        // SAFETY: a read of the bytes, ended with the total.
+        [Object::ByteArray(b)] => return Some(Ok(Object::Int(bytes_total(unsafe { b.peek() }?)))),
         _ => return None,
     }
     Some(Ok(Object::Int(total)))
@@ -6140,7 +6147,9 @@ fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, Runtim
     };
     let r = match args {
         [Object::Tuple(t)] => scan(t)?,
-        [Object::List(l)] => scan(&l.try_borrow().ok()?)?,
+        // SAFETY: plain truths, read with no code run; the view ends
+        // with the scan.
+        [Object::List(l)] => scan(unsafe { l.peek() }?)?,
         _ => return None,
     };
     Some(Ok(Object::Bool(r)))

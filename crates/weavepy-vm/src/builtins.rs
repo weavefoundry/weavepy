@@ -17195,7 +17195,9 @@ fn set_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if !set_value_native(v) || set_ops_pending() {
         return None;
     }
-    s.try_borrow_mut().ok()?.insert(DictKey(v.clone()));
+    // SAFETY: an insert that hashes and compares natively (checked above),
+    // the view ending with it.
+    unsafe { s.peek_mut() }?.insert(DictKey(v.clone()));
     Some(Ok(Object::None))
 }
 

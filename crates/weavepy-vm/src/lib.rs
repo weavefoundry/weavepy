@@ -37010,7 +37010,9 @@ impl Interpreter {
             return None;
         };
         let probe = crate::object::LeafProbe::new(key)?;
-        let m = d.try_borrow().ok()?;
+        // SAFETY: a probe that compares natively, the value cloned out
+        // before the view ends.
+        let m = unsafe { d.peek() }?;
         match m.get(&probe) {
             Some(v) => Some(v.clone()),
             None if probe.miss_is_exact() => Some(args.get(2).cloned().unwrap_or(Object::None)),
@@ -56528,6 +56530,21 @@ impl Interpreter {
     ) -> Result<(), RuntimeError> {
         // `key=None` is CPython's spelling of "no key function".
         let Some(f) = key_fn.filter(|f| !matches!(f, Object::None)) else {
+            // Machine ints alone: equal ones can't be told apart, so their
+            // order sorts in place unstably (no run detection or merge
+            // state), descending for `reverse`.
+            if items.iter().all(|o| matches!(o, Object::Int(_))) {
+                let int = |o: &Object| match o {
+                    Object::Int(i) => *i,
+                    _ => 0,
+                };
+                if reverse {
+                    items.sort_unstable_by_key(|o| std::cmp::Reverse(int(o)));
+                } else {
+                    items.sort_unstable_by_key(int);
+                }
+                return Ok(());
+            }
             if reverse {
                 items.reverse();
             }
@@ -68992,6 +69009,12 @@ impl Interpreter {
                         return self.do_min_max_call(b.name, args, kwargs, outer_globals)
                     }
                     ("any" | "all", _) => return self.do_any_all_call(b.name, args, outer_globals),
+                    // (`sorted(xs)` and `xs.sort()`: the chain's arms, its
+                    // first to take either name.)
+                    ("sorted", 1..) => return self.do_sorted_call(args, kwargs, outer_globals),
+                    ("sort", 1..) => return self.do_list_sort_call(args, kwargs, outer_globals),
+                    ("getattr", 2 | 3) => return self.do_getattr_call(args, outer_globals),
+                    ("hasattr", 2) => return self.do_hasattr_call(args, outer_globals),
                     ("hash", 1) => return self.do_hash_call(&args[0], outer_globals),
                     ("isinstance", 2) => {
                         return self.do_isinstance_call(&args[0], &args[1], outer_globals)
