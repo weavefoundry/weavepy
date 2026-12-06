@@ -76,7 +76,23 @@ static DESCR_META: LazyLock<parking_lot::RwLock<HashMap<usize, StoredMeta>>> =
 static TAGGED: LazyLock<parking_lot::RwLock<HashSet<usize>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashSet::default()));
 
+/// A filter over every key [`note_key`] has ever been given: a clear bit
+/// proves a key was never tagged, so dropping one of the many builtins no
+/// table knows (a weak reference's getter, a bound native method) skips
+/// the locked probe. Bits are never cleared; a reused address that hits a
+/// stale bit only takes the probe.
+static TAGGED_FILTER: [std::sync::atomic::AtomicU64; 4096] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4096];
+
+#[inline]
+fn filter_bit(k: usize) -> (usize, u64) {
+    let h = ((k as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18);
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
 fn note_key(k: usize) {
+    let (w, b) = filter_bit(k);
+    TAGGED_FILTER[w].fetch_or(b, std::sync::atomic::Ordering::Relaxed);
     TAGGED.write().insert(k);
 }
 
@@ -86,7 +102,12 @@ fn note_key(k: usize) {
 /// under the lock and dropped after it is released (their drops can
 /// re-enter here).
 pub(crate) fn forget(k: usize) {
-    // (The common case, a builtin no table knows, under the read lock.)
+    // (The common case, a builtin no table knows: its filter bit is
+    // clear, or else the read-locked probe says so.)
+    let (w, b) = filter_bit(k);
+    if TAGGED_FILTER[w].load(std::sync::atomic::Ordering::Relaxed) & b == 0 {
+        return;
+    }
     if !TAGGED.read().contains(&k) || !TAGGED.write().remove(&k) {
         return;
     }

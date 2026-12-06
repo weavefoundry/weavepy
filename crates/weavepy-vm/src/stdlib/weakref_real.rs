@@ -1572,16 +1572,13 @@ fn find_cached_wrapper(target_id: ObjectId, kind_tag: u8) -> Option<Object> {
         kind::CALLABLE_PROXY => callable_proxy_type(),
         _ => ref_type(),
     };
-    for slot in reg::collect_for(target_id) {
-        if slot.kind == kind_tag && !slot.is_dead() && !slot.has_callback {
-            if let Some(inst) = slot.py_ref.borrow().as_ref().and_then(|w| w.upgrade()) {
-                if Rc::ptr_eq(&inst.cls(), &base()) {
-                    return Some(Object::Instance(inst));
-                }
-            }
+    reg::find_for(target_id, |slot| {
+        if slot.kind != kind_tag || slot.is_dead() || slot.has_callback {
+            return None;
         }
-    }
-    None
+        let inst = slot.py_ref.borrow().as_ref().and_then(|w| w.upgrade())?;
+        Rc::ptr_eq(&inst.cls(), &base()).then_some(Object::Instance(inst))
+    })
 }
 
 /// `_weakref.proxy(obj, callback=None)` — returns a delegating

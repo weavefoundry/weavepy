@@ -2311,22 +2311,37 @@ fn date_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(new_date(st, y, m, d)?))
 }
 
-/// A packed `datetime` shifted by `delta_us` within its day: the same
-/// date, new time fields, fold cleared, the `tzinfo` shared. `None` when
-/// `xi` is not packed or the result leaves the day.
+/// A packed `datetime` shifted by `delta_us`: new fields straight from
+/// its word (a day count that stays in the month moves only the day),
+/// fold cleared, the `tzinfo` shared. `None` when `xi` is not packed or
+/// the result leaves the representable range (the general path raises).
 #[inline]
-fn dt_shift_in_day(st: &State, xi: &PyInstance, delta_us: i128) -> Option<Object> {
+fn dt_shift_packed(st: &State, xi: &PyInstance, delta_us: i128) -> Option<Object> {
     let (w, tz) = dt_packed(xi)?;
-    if delta_us.unsigned_abs() >= US_PER_DAY as u128 {
-        return None;
-    }
+    let delta = i64::try_from(delta_us).ok()?;
     let (hh, mm, ss, us, _) = word_time(w);
-    let n = ((hh * 3600 + mm * 60 + ss) * 1_000_000 + us) + delta_us as i64;
-    if !(0..US_PER_DAY as i64).contains(&n) {
-        return None;
-    }
+    let n = ((hh * 3600 + mm * 60 + ss) * 1_000_000 + us).checked_add(delta)?;
+    let per_day = US_PER_DAY as i64;
+    let days = n.div_euclid(per_day);
+    let n = n.rem_euclid(per_day);
+    let date = if days == 0 {
+        w & !((1u64 << W_DAY) - 1)
+    } else {
+        let (y, m, d) = word_ymd(w);
+        let nd = d + days;
+        let (y, m, d) = if (1..=days_in_month(y, m)).contains(&nd) {
+            (y, m, nd)
+        } else {
+            let ord = ymd2ord(y, m, d) + days;
+            if !(1..=MAX_ORDINAL).contains(&ord) {
+                return None;
+            }
+            ord2ymd(ord)
+        };
+        ((y as u64) << W_YEAR) | ((m as u64) << W_MONTH) | ((d as u64) << W_DAY)
+    };
     let (secs, us) = (n / 1_000_000, n % 1_000_000);
-    let word = (w & !((1u64 << W_DAY) - 1))
+    let word = date
         | (((secs / 3600) as u64) << W_HH)
         | (((secs % 3600 / 60) as u64) << W_MM)
         | (((secs % 60) as u64) << W_SS)
@@ -2348,7 +2363,7 @@ fn dt_add(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let st = state_of(x)?;
     let xi = inst(x, KIND_DATETIME)?;
     let delta = td_us(td_fields(inst(y, KIND_TIMEDELTA)?, st)?);
-    if let Some(r) = dt_shift_in_day(st, xi, delta) {
+    if let Some(r) = dt_shift_packed(st, xi, delta) {
         return Some(Ok(r));
     }
     let f = dt_fields(xi, st)?;
@@ -2368,7 +2383,7 @@ fn dt_sub(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match kind_of(y) {
         KIND_TIMEDELTA => {
             let delta = td_us(td_fields(inst(y, KIND_TIMEDELTA)?, st)?);
-            if let Some(r) = dt_shift_in_day(st, xi, -delta) {
+            if let Some(r) = dt_shift_packed(st, xi, -delta) {
                 return Some(Ok(r));
             }
             let f = dt_fields(xi, st)?;

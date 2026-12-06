@@ -507,6 +507,19 @@ impl WeakRefRegistry {
         }
     }
 
+    /// The first live slot watching `id` that `pick` maps to a value,
+    /// searched in place (no list of the slots built). `pick` runs under
+    /// the registry's borrow, so it must not reach the registry.
+    pub fn find_strong<T>(
+        &self,
+        id: ObjectId,
+        mut pick: impl FnMut(&WeakRefSlot) -> Option<T>,
+    ) -> Option<T> {
+        let g = self.inner.borrow();
+        let list = g.slots.get(&id)?;
+        list.iter().find_map(|w| w.upgrade().and_then(|s| pick(&s)))
+    }
+
     /// Total number of registered weakrefs across all ids.
     pub fn total_alive(&self) -> usize {
         let g = self.inner.borrow();
@@ -687,6 +700,11 @@ pub fn sweep_dead_targets() -> usize {
 /// current thread.
 pub fn collect_for(id: ObjectId) -> Vec<Arc<WeakRefSlot>> {
     with_registry(|r| r.collect_strong(id))
+}
+
+/// [`WeakRefRegistry::find_strong`] on the current thread's registry.
+pub fn find_for<T>(id: ObjectId, pick: impl FnMut(&WeakRefSlot) -> Option<T>) -> Option<T> {
+    with_registry(|r| r.find_strong(id, pick))
 }
 
 /// Allocate a fresh synthetic object id. Used for objects that

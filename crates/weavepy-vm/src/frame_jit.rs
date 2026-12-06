@@ -8734,6 +8734,9 @@ pub(crate) struct InstMethodSite {
     /// The fast half the call site settled on, or `None` for a body that
     /// is a leaf whole.
     fast: Option<crate::leaf_builtins::Fast>,
+    /// For a builtin subclass's instance, the leaf kind whose body runs on
+    /// its native value (see `LeafKind::runs_unwrapped`).
+    unwrapped: Option<crate::LeafKind>,
     /// The receiver's class attribute version the method was cached under,
     /// or [`BUILTIN_RECV`] for an exact builtin receiver (its tag checked
     /// in line, so nothing shadows the method).
@@ -8778,6 +8781,19 @@ unsafe extern "C" fn h_inst_native(
                 return 1;
             }
         }
+        // A builtin subclass's instance (a list subclass's `append`): the
+        // leaf body on the native value backing it, as the method's own
+        // receiver unwrapping would run it. (A dict view keeps the
+        // instance, and a value of another type takes the method whole.)
+        let mut recv = recv;
+        if let (Some(kind), Object::Instance(inst)) = (site.unwrapped, &*recv) {
+            use crate::LeafKind as K;
+            if !matches!(kind, K::DictKeys | K::DictValues | K::DictItems) {
+                if let Some(native) = inst.native.get() {
+                    recv = std::ptr::from_ref(native);
+                }
+            }
+        }
         // Bitwise views, never dropped: the method reads them (and clones
         // what it keeps).
         let mut ops = [const { std::mem::MaybeUninit::<Object>::uninit() }; 3];
@@ -8790,12 +8806,19 @@ unsafe extern "C" fn h_inst_native(
         }
         let ops =
             std::slice::from_raw_parts(ops.as_ptr().cast::<Object>(), site.nargs as usize + 1);
-        let r = match site.fast {
-            Some(f) => match f(ops) {
+        let unwrapped = site
+            .unwrapped
+            .filter(|_| !matches!(&ops[0], Object::Instance(_)));
+        let r = match (site.fast, unwrapped) {
+            (Some(f), _) => match f(ops) {
                 Some(r) => r,
                 None => return 1,
             },
-            None => match site.f.call_kw.as_ref() {
+            (None, Some(kind)) => match (*(*st).interp).leaf_builtin_call(kind, &site.f, ops) {
+                Some(r) => r,
+                None => return 1,
+            },
+            (None, None) => match site.f.call_kw.as_ref() {
                 Some(ckw) => ckw(ops, &[]),
                 None => (site.f.call)(ops),
             },
@@ -27386,7 +27409,10 @@ impl<'a> Lower<'a> {
         let call_pc = (pc + 2..self.code.instructions.len())
             .take(16)
             .find(|&k| self.code.instructions[k].op == OpCode::Call);
-        call_pc.is_some_and(|k| crate::inst_builtin_method_site(self.ext, pc + 1, k).is_some())
+        call_pc.is_some_and(|k| {
+            let nargs = self.code.instructions[k].arg as usize;
+            crate::inst_builtin_method_site(self.ext, pc + 1, k, nargs).is_some()
+        })
     }
 
     /// Whether the code is a generator's, coroutine's or async generator's
@@ -27444,7 +27470,8 @@ impl<'a> Lower<'a> {
             if self.inlining() {
                 return;
             }
-            if let Some((ver, fast, f)) = crate::inst_builtin_method_site(self.ext, pc + 1, call_pc)
+            if let Some((ver, fast, unwrapped, f)) =
+                crate::inst_builtin_method_site(self.ext, pc + 1, call_pc, args.len())
             {
                 let args: Vec<(bool, u32)> = args
                     .iter()
@@ -27455,7 +27482,7 @@ impl<'a> Lower<'a> {
                     })
                     .collect();
                 let want = self.tags.instance;
-                self.native_method_call(pc, call_pc, &args, ver, want, fast, f);
+                self.native_method_call(pc, call_pc, &args, ver, want, fast, unwrapped, f);
             }
             return;
         };
@@ -27485,7 +27512,7 @@ impl<'a> Lower<'a> {
                 3 => self.tags.set,
                 _ => self.tags.str,
             };
-            self.native_method_call(pc, call_pc, &args, BUILTIN_RECV, want, fast, f);
+            self.native_method_call(pc, call_pc, &args, BUILTIN_RECV, want, fast, None, f);
             return;
         };
         let want = match tag {
@@ -27612,6 +27639,7 @@ impl<'a> Lower<'a> {
         ver: u64,
         want: u8,
         fast: Option<crate::leaf_builtins::Fast>,
+        unwrapped: Option<crate::LeafKind>,
         f: Rc<crate::object::BuiltinFn>,
     ) {
         self.flush();
@@ -27655,6 +27683,7 @@ impl<'a> Lower<'a> {
         let site = Box::new(InstMethodSite {
             f,
             fast,
+            unwrapped,
             ver,
             nargs: args.len() as u32,
             call_pc: call_pc as u32,

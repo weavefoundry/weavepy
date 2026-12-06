@@ -359,8 +359,23 @@ impl Interpreter {
                 ..
             })
         );
-        if grouper && grouper_drain(l, out) {
-            return Ok(true);
+        if grouper {
+            if grouper_drain(l, out) {
+                return Ok(true);
+            }
+            // A group under a pure key function (`groupby(xs, key=len)`):
+            // its values a whole step at a time, the rest (a step these
+            // can't take) left to the general drain below.
+            loop {
+                match self.grouper_peek(l) {
+                    Some(Some(v)) => {
+                        grouper_take(l);
+                        out.push(v);
+                    }
+                    Some(None) => return Ok(true),
+                    None => break,
+                }
+            }
         }
         if islice && islice_drain(l, out) {
             return Ok(true);
@@ -2585,6 +2600,25 @@ fn cursors_next(iters: &[Object]) -> Option<[Object; CURSORS_MAX]> {
 /// a bounded `repeat`) stepped straight to its end, as the items one at a
 /// time would leave it (rows are built from the pools it holds, running no
 /// code). `None` for any other iterator.
+/// A native adapter's whole drain at once, each kind straight to its
+/// collector (`filter` too when `with_filter`): `None`, nothing consumed,
+/// for a kind or state none takes.
+pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Object>> {
+    // SAFETY: a tag read that runs no code; the view ends with the match.
+    match unsafe { l.state.peek() }? {
+        LazyIterKind::Filter { .. } if with_filter => filter_collect(l),
+        LazyIterKind::Islice { .. } => islice_collect(l),
+        LazyIterKind::Accumulate { .. } => accumulate_collect(l),
+        LazyIterKind::Product { .. }
+        | LazyIterKind::Permutations { .. }
+        | LazyIterKind::Combinations { .. }
+        | LazyIterKind::Cwr { .. }
+        | LazyIterKind::Repeat { .. } => machine_collect(l),
+        LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => window_collect(l),
+        _ => None,
+    }
+}
+
 pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     // SAFETY: nothing below runs code; the view ends with this call.
     let st = unsafe { l.state.peek_mut() }?;
@@ -4590,11 +4624,7 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 return None;
             }
             let items = match src {
-                Object::LazyIter(l) => filter_collect(l)
-                    .or_else(|| islice_collect(l))
-                    .or_else(|| accumulate_collect(l))
-                    .or_else(|| machine_collect(l))
-                    .or_else(|| window_collect(l))?,
+                Object::LazyIter(l) => lazy_collect(l, true)?,
                 _ => enumerate_seq_collect(src)?,
             };
             if !is_list {
@@ -6635,6 +6665,48 @@ impl Interpreter {
         Some(Some((value, key)))
     }
 
+    /// A `groupby` group's next value, left held by its parent (a whole
+    /// step, as the general one would leave it) for [`grouper_take`]:
+    /// `Some(None)` at the group's end, `None` for a step these can't take.
+    fn grouper_peek(&self, g: &Rc<PyLazyIter>) -> Option<Option<Object>> {
+        // SAFETY: reads that run no code but the pure key function, which
+        // can't reach either adapter; the views end here.
+        let Some(LazyIterKind::Grouper { parent, tgtkey }) = (unsafe { g.state.peek() }) else {
+            return None;
+        };
+        let LazyIterKind::GroupBy {
+            source,
+            keyfunc,
+            currkey,
+            currvalue,
+            currgrouper,
+            ..
+        } = (unsafe { parent.state.peek_mut() })?
+        else {
+            return Some(None);
+        };
+        if !currgrouper
+            .as_ref()
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(g)))
+        {
+            return Some(None);
+        }
+        if currvalue.is_none() {
+            let Some((value, key)) = self.groupby_step_pure(source, keyfunc)? else {
+                return Some(None);
+            };
+            let old = (currkey.replace(key), currvalue.replace(value));
+            drop(old);
+        }
+        let Some(curr) = currkey.as_ref() else {
+            return Some(None);
+        };
+        if !native_key_eq(tgtkey, curr)? {
+            return Some(None);
+        }
+        Some(Some(currvalue.clone()?))
+    }
+
     /// One item of `source` for [`Self::lazy_gen_pair`]: a generator's
     /// next yield by its native code ([`Self::gen_native_next`]), or a
     /// plain cursor's next item. `None` for anything else, and for a
@@ -7065,6 +7137,17 @@ impl Interpreter {
                     cursor_advance(b)?;
                     Some(Some(r))
                 }
+                // `map(f, values)` over a `groupby` group (`statistics`'
+                // `_sum`): the group's next value held by its parent, then
+                // taken once the callback has run.
+                [Object::LazyIter(g)] => {
+                    let Some(v) = self.grouper_peek(g)? else {
+                        return Some(None);
+                    };
+                    let r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
+                    grouper_take(g);
+                    Some(Some(r))
+                }
                 _ => None,
             },
             LazyIterKind::Filter { func, source } if matches!(source, Object::Iter(_)) => loop {
@@ -7301,6 +7384,22 @@ impl Interpreter {
 // survives a call into the key function or a key comparison: both may
 // re-enter the groupby (gh-143543, gh-146613).
 // ---------------------------------------------------------------------------
+
+/// Take the value [`Interpreter::grouper_peek`] left held (the group's
+/// step completed).
+fn grouper_take(g: &PyLazyIter) {
+    // SAFETY: as in `grouper_peek`; nothing ran since.
+    let Some(LazyIterKind::Grouper { parent, .. }) = (unsafe { g.state.peek() }) else {
+        return;
+    };
+    if let Some(LazyIterKind::GroupBy {
+        currkey, currvalue, ..
+    }) = unsafe { parent.state.peek_mut() }
+    {
+        let old = (currvalue.take(), currkey.take());
+        drop(old);
+    }
+}
 
 /// Whether `obj` is `l` (`currgrouper is self`).
 fn is_current_grouper(parent: &PyLazyIter, g: &PyLazyIter) -> bool {

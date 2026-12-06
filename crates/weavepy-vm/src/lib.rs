@@ -26626,10 +26626,34 @@ impl Interpreter {
         // SAFETY: the builtin lives in the slot (and its class) for the
         // whole call, which runs no Python code.
         let b = unsafe { &*b };
-        if !matches!(kind, LeafKind::Opaque | LeafKind::Fast(_))
+        if !(matches!(kind, LeafKind::Opaque | LeafKind::Fast(_)) || kind.runs_unwrapped(nargs))
             || inst_may_shadow(inst, code, name_idx)
         {
             return None;
+        }
+        // A builtin subclass's instance: the leaf body on its native value
+        // (see `h_inst_native`), else the method whole.
+        if kind.runs_unwrapped(nargs)
+            && !matches!(
+                kind,
+                LeafKind::DictKeys | LeafKind::DictValues | LeafKind::DictItems
+            )
+        {
+            if let Some(native) = inst.native.get() {
+                // SAFETY: a bitwise view of the instance's native value,
+                // never dropped (the instance holds it for the call).
+                ops[0].write(unsafe { std::ptr::read(native) });
+                // SAFETY: the first `nargs + 1` entries were written.
+                let view =
+                    unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<Object>(), nargs + 1) };
+                let r = self.leaf_builtin_call(kind, b, view);
+                // (Back to the instance's own view for the whole call.)
+                // SAFETY: as at the start.
+                ops[0].write(unsafe { std::ptr::read(recv) });
+                if let Some(r) = r {
+                    return Some((r, call_pc));
+                }
+            }
         }
         let n = nargs + 1;
         // SAFETY: the first `n` entries were written.
@@ -53765,16 +53789,7 @@ impl Interpreter {
             }
         }
         if let Object::LazyIter(l) = v {
-            if let Some(items) = crate::seqiter::islice_collect(l) {
-                return Ok(items);
-            }
-            if let Some(items) = crate::seqiter::accumulate_collect(l) {
-                return Ok(items);
-            }
-            if let Some(items) = crate::seqiter::machine_collect(l) {
-                return Ok(items);
-            }
-            if let Some(items) = crate::seqiter::window_collect(l) {
+            if let Some(items) = crate::seqiter::lazy_collect(l, false) {
                 return Ok(items);
             }
         }
@@ -86113,6 +86128,28 @@ impl LeafKind {
         )
     }
 
+    /// Whether a builtin subclass's instance may run this kind's method
+    /// as an opaque native call with `nargs` arguments (its receiver
+    /// unwrapped by the method itself): bodies that run no code and drop
+    /// nothing whatever the arguments are.
+    pub(crate) fn runs_unwrapped(self, nargs: usize) -> bool {
+        match self {
+            Self::ListAppend => nargs == 1,
+            Self::ListReverse
+            | Self::ListCopy
+            | Self::ListPop
+            | Self::DictKeys
+            | Self::DictValues
+            | Self::DictItems
+            | Self::StrLower
+            | Self::StrUpper
+            | Self::StrIsdigit
+            | Self::StrIsalpha
+            | Self::StrIsspace => nargs == 0,
+            _ => false,
+        }
+    }
+
     /// These self-only operations neither invoke Python nor discard any
     /// existing reference held by the receiver. Argument-shape admission
     /// still belongs to `leaf_builtin_call`; subclasses must fall back.
@@ -97270,9 +97307,11 @@ pub(crate) fn inst_builtin_method_site(
     ext: &CodeConstObjects,
     attr_pc: usize,
     call_pc: usize,
+    nargs: usize,
 ) -> Option<(
     u64,
     Option<leaf_builtins::Fast>,
+    Option<LeafKind>,
     Rc<crate::object::BuiltinFn>,
 )> {
     let slots = ext.method_sites();
@@ -97284,12 +97323,16 @@ pub(crate) fn inst_builtin_method_site(
     if *ver == 0 || ver & MethodSlot::BUILTIN_TAG != 0 {
         return None;
     }
-    let fast = match slots.get(call_pc)?.get_leaf_ptr(Rc::as_ptr(b))? {
-        LeafKind::Fast(f) => Some(f),
-        LeafKind::Opaque => None,
+    let (fast, unwrapped) = match slots.get(call_pc)?.get_leaf_ptr(Rc::as_ptr(b))? {
+        LeafKind::Fast(f) => (Some(f), None),
+        LeafKind::Opaque => (None, None),
+        // (A builtin subclass's `append` and the like: the leaf body on the
+        // instance's native value, or the method called whole; see
+        // `LeafKind::runs_unwrapped`.)
+        k if k.runs_unwrapped(nargs) => (None, Some(k)),
         _ => return None,
     };
-    Some((*ver, fast, b.clone()))
+    Some((*ver, fast, unwrapped, b.clone()))
 }
 
 /// Whether a method `cls` (an instance's class at the version its site

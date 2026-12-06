@@ -5827,6 +5827,22 @@ branch and pull request.
     built, so a call with an exact receiver tests one tag
     (`any(map(str.isdigit, words))` spends 39 instructions per item in
     the check instead of 52).
+  - A builtin subclass's `append`, `pop`, `copy`, `reverse`, dict views,
+    and `str` case methods take compiled code's native-method lane, which
+    runs the method's body on the instance's native value, instead of
+    failing the fused call and then loading and calling the method (a
+    list subclass's `l.append(1)` loop 1,023 to 682 instructions an
+    iteration, CPython 576). `datetime` plus or minus a `timedelta` builds
+    the result from the packed fields whether or not it crosses a day,
+    moving only the day when it stays in the month (1,476 to 1,067,
+    CPython 760). `map(f, group)` over a `groupby` group with a pure
+    callback steps it natively, and `list(group)` drains a group under a
+    pure key function in one call, so the loop in `statistics._sum`
+    costs 108,000 instructions over 40 ints instead of 149,000.
+    Dropping a builtin that no registry tagged skips a locked lookup
+    through a filter of tagged addresses, and `weakref.ref` looks for a
+    reusable reference without building a list of the target's slots
+    (`weakref.ref(o)()` 2,775 to 2,660).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
