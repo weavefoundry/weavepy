@@ -5873,6 +5873,20 @@ branch and pull request.
     `__init__`), reads the class again ahead of the other receivers'
     lanes (3,059 to 2,898 a construction, CPython 2,668), and a class's
     name read skips comparing its remembered string, which can't change.
+  - A generator whose body is only `for x in it: yield x` over a list,
+    tuple, range or dict's keys (the usual `__iter__` written as a
+    generator) steps its loop's iterator on its suspended frame, storing
+    `x` as the body would, instead of resuming its native code for each
+    item; the check comes first in the resume, with a list's item read
+    in line. A loop over such an `__iter__` with 100 items costs 336
+    instructions an item, from 548 (CPython 243 on macOS). The
+    generator's end is taken there too when nothing else holds the
+    iterator. Tracing, a materialized frame or a shared iterator's end
+    take the ordinary resume. `math.fsum` of a list or tuple of plain
+    numbers sums the items where they are, with its partial sums on the
+    stack while 32 fit, instead of copying the values into a vector and
+    growing another for the partials (224 to 145 instructions an item,
+    CPython 204).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

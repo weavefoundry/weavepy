@@ -1405,19 +1405,61 @@ fn object_to_f64(value: &Object, func: &str) -> Result<f64, RuntimeError> {
 }
 
 fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
+    expect_nargs(args, "fsum", 1)?;
+    let plain = |x: &Object| match *x {
+        Object::Float(f) => Some(f),
+        // (Exactly as `float(i)` rounds it.)
+        Object::Int(i) => Some(i as f64),
+        Object::Bool(b) => Some(f64::from(u8::from(b))),
+        _ => None,
+    };
+    // An exact list or tuple of floats and machine ints: summed where the
+    // items are, the partials on the stack while they fit (CPython's
+    // `NUM_PARTIALS` buffer).
+    let in_place = |items: &[Object]| {
+        if !items.iter().all(|x| plain(x).is_some()) {
+            return None;
+        }
+        let mut stack = [0.0_f64; 32];
+        let mut heap = Vec::new();
+        let partials: &mut [f64] = if items.len() <= stack.len() {
+            &mut stack
+        } else {
+            heap.resize(items.len(), 0.0);
+            &mut heap
+        };
+        Some(fsum_values(items.iter().filter_map(plain), partials))
+    };
+    let summed = match &args[0] {
+        Object::List(l) => l.try_borrow().ok().and_then(|v| in_place(&v)),
+        Object::Tuple(t) => in_place(t),
+        _ => None,
+    };
+    if let Some(r) = summed {
+        return r;
+    }
+    let values = collect_numbers(&args[0], "fsum")?;
+    let mut partials = vec![0.0_f64; values.len()];
+    fsum_values(values.into_iter(), &mut partials)
+}
+
+/// The correctly rounded sum of `values`, with `partials` room for as many
+/// partial sums as there are values (each value adds at most one).
+fn fsum_values(
+    values: impl Iterator<Item = f64>,
+    partials: &mut [f64],
+) -> Result<Object, RuntimeError> {
     // Faithful port of CPython's `math_fsum` (Shewchuk / Hettinger msum):
     // maintain a set of non-overlapping partial sums so the final result is
     // correctly rounded, with explicit handling of intermediate overflow
     // (OverflowError), inf/nan summands, and a half-even fixup at the end.
-    expect_nargs(args, "fsum", 1)?;
-    let values = collect_numbers(&args[0], "fsum")?;
-    let mut partials: Vec<f64> = Vec::new();
+    let mut len = 0usize;
     let mut special_sum = 0.0_f64;
     let mut inf_sum = 0.0_f64;
     for xsave in values {
         let mut x = xsave;
         let mut i = 0usize;
-        for j in 0..partials.len() {
+        for j in 0..len {
             let mut y = partials[j];
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
@@ -1430,7 +1472,7 @@ fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             x = hi;
         }
-        partials.truncate(i);
+        len = i;
         if x != 0.0 {
             if !x.is_finite() {
                 // A nonfinite running total comes either from intermediate
@@ -1442,12 +1484,14 @@ fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
                     inf_sum += xsave;
                 }
                 special_sum += xsave;
-                partials.clear();
+                len = 0;
             } else {
-                partials.push(x);
+                partials[len] = x;
+                len += 1;
             }
         }
     }
+    let partials = &partials[..len];
     if special_sum != 0.0 {
         if inf_sum.is_nan() {
             return Err(value_error("-inf + inf in fsum"));

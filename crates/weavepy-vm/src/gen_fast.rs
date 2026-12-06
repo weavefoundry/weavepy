@@ -283,10 +283,84 @@ fn walk_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> u32 {
         }
         Some(walk)
     };
-    let walk = site().unwrap_or(1);
+    let walk = site().or_else(|| for_walk_scan(code, ext)).unwrap_or(1);
     ext.gen_walk
         .store(walk, std::sync::atomic::Ordering::Relaxed);
     walk
+}
+
+/// The `for` walk of `code`, if it is one (see
+/// `Interpreter::gen_for_walk_step`): the pc `k` of a loop
+///
+/// ```text
+/// k     FOR_ITER end           for v in it:
+/// k+1   STORE_FAST_LOAD_FAST   v, v      yield v
+/// k+2   YIELD_VALUE
+/// k+3   RESUME
+/// k+4   POP_TOP
+/// k+5   JUMP_BACKWARD k
+/// end   END_FOR; POP_ITER; LOAD_CONST None; RETURN_VALUE
+/// ```
+///
+/// (or `STORE_FAST v; LOAD_FAST v` in the fused instruction's place), the
+/// body's only `yield` over a plain local, with nothing after the loop but
+/// the return of `None` (`def __iter__(self): for x in self.items: yield
+/// x`). Recorded as the resume pc `r` (`k + 3` or `k + 4`) plus 2, with
+/// [`WALK_FOR`].
+#[cfg(feature = "jit")]
+fn for_walk_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> Option<u32> {
+    let ins = &code.instructions;
+    if !code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || code.is_iterable_coroutine
+        || !code.cellvars.is_empty()
+        || !code.freevars.is_empty()
+    {
+        return None;
+    }
+    let mut yields = ins
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i.op, OpCode::YieldValue));
+    let (at, _) = yields.next()?;
+    if yields.next().is_some() {
+        return None;
+    }
+    let load = |x: &weavepy_compiler::Instruction, n: u32| {
+        matches!(x.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && x.arg == n
+    };
+    let (k, v) = match ins.get(at.checked_sub(1)?)? {
+        x if x.op == OpCode::StoreFastLoadFast && x.arg >> 4 == x.arg & 15 => {
+            (at.checked_sub(2)?, x.arg & 15)
+        }
+        x if load(x, x.arg) && at >= 3 => {
+            let s = ins[at - 2];
+            if s.op != OpCode::StoreFast || s.arg != x.arg {
+                return None;
+            }
+            (at - 3, x.arg)
+        }
+        _ => return None,
+    };
+    let jb = at + 3;
+    let w = ins.get(at..jb + 5)?;
+    let end = jb + 1;
+    let target = k + 1 + ins[k].arg as usize;
+    let shape = ins[k].op == OpCode::ForIter
+        && w[1].op == OpCode::Resume
+        && w[2].op == OpCode::PopTop
+        && w[3].op == OpCode::JumpBackward
+        && (jb + 1).checked_sub(w[3].arg as usize) == Some(k)
+        && (end..=end + 2).contains(&target)
+        && w[4].op == OpCode::EndFor
+        && w[5].op == OpCode::PopIter
+        && w[6].op == OpCode::LoadConst
+        && w[7].op == OpCode::ReturnValue
+        && (v as usize) < code.varnames.len()
+        && at + 1 < 0xfff0;
+    let none = matches!(ext.objects.get(w[6].arg as usize), Some(Object::None));
+    (shape && none).then_some(((at + 1) as u32 + 2) | WALK_FOR)
 }
 
 /// [`walk_scan`]'s flags, above the walk's pc.
@@ -294,6 +368,9 @@ fn walk_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> u32 {
 const WALK_FIRST: u32 = 1 << 16;
 #[cfg(feature = "jit")]
 const WALK_END: u32 = 1 << 17;
+/// A `for` walk (see [`for_walk_scan`]), not an index walk.
+#[cfg(feature = "jit")]
+const WALK_FOR: u32 = 1 << 18;
 
 /// Whether an `IndexError` raised at `pc` of `code` (with nothing on the
 /// stack) only ends the generator: its handler is `except IndexError:
@@ -1559,11 +1636,17 @@ impl Interpreter {
         // its state: declined on its code's cached verdict, before any
         // of the checks (160 instructions a resume otherwise, each ending
         // in the same answer).
-        if g.code_ref().is_some_and(|code| {
-            crate::code_vm_ext_existing(code)
-                .is_some_and(|ext| ext.gen_fast.load(Ordering::Relaxed) & NEVER_STEPS != 0)
-        }) {
-            return GenNext::Declined;
+        if let Some(ext) = g
+            .code_ref()
+            .and_then(|code| crate::code_vm_ext_existing(code))
+        {
+            if ext.gen_fast.load(Ordering::Relaxed) & NEVER_STEPS != 0 {
+                return GenNext::Declined;
+            }
+            // A `for` walk steps on its frame, ahead of every resume check.
+            if let Some(next) = self.gen_for_walk_next(g, ext) {
+                return next;
+            }
         }
         'lean: {
             if g.chain.get() != 0 || depth_cell.is_null() {
@@ -1835,6 +1918,13 @@ impl Interpreter {
     #[inline(always)]
     fn gen_walk_step(&self, frame: &mut Frame, code: &CodeObject, walk: u32, first: bool) -> Walk {
         use std::sync::atomic::Ordering;
+        if walk & WALK_FOR != 0 {
+            return if first {
+                Walk::No
+            } else {
+                self.gen_for_walk_step(frame, code, walk)
+            };
+        }
         let k = (walk & 0xffff) as usize - 2;
         let pc = frame.pc as usize;
         let at_read = !first && pc == k + 2;
@@ -1910,6 +2000,131 @@ impl Interpreter {
             Some(None) if walk & WALK_END != 0 && self.walk_catches(frame) => Walk::End,
             _ => Walk::No,
         }
+    }
+
+    /// [`Self::gen_for_walk_step`] of `g` (its body's extension table
+    /// `ext`) when it is suspended in a `for` walk: the step's item, or its
+    /// end with `g` finished. `None` with nothing touched otherwise.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn gen_for_walk_next(
+        &self,
+        g: &Rc<PyGenerator>,
+        ext: &crate::CodeConstObjects,
+    ) -> Option<GenNext> {
+        let walk = ext.gen_walk.load(std::sync::atomic::Ordering::Relaxed);
+        if walk & WALK_FOR == 0 || g.chain.get() != 0 {
+            return None;
+        }
+        // SAFETY: nothing below reaches the cell again until `state`'s
+        // last use (`peek_mut` rejects a live guard or shared cells).
+        let state = unsafe { g.state_raw().peek_mut() }?;
+        let GeneratorState::Suspended(boxed) = &mut *state else {
+            return None;
+        };
+        // SAFETY: the frame's code outlives the step.
+        let code: &CodeObject = unsafe { &*Rc::as_ptr(&boxed.code) };
+        match self.gen_for_walk_step(boxed, code, walk) {
+            Walk::No => None,
+            Walk::Item(v) => Some(GenNext::Yielded(v)),
+            Walk::End => {
+                let GeneratorState::Suspended(boxed) =
+                    std::mem::replace(state, GeneratorState::Running)
+                else {
+                    unreachable!("checked above");
+                };
+                self.retire_gen(g, boxed);
+                Some(GenNext::Exhausted(Object::None))
+            }
+        }
+    }
+
+    /// One step of a generator suspended in a `for` walk (`walk`, see
+    /// [`for_walk_scan`]) taken on its frame, with no resume: what its
+    /// resume would do up to the next `yield` (`v = next(it); yield v`)
+    /// when the loop's iterator, the frame's only stack item, is a list,
+    /// tuple, range or plain dict keys iterator. The frame stays at the
+    /// walk's `yield`. Its iterator's end is [`Walk::End`] when nothing
+    /// else holds the iterator. [`Walk::No`] with nothing touched for anything else:
+    /// another iterator, a frame with state of its own, an observer (who
+    /// sees the body's lines and resumes).
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn gen_for_walk_step(&self, frame: &mut Frame, code: &CodeObject, walk: u32) -> Walk {
+        use std::sync::atomic::Ordering;
+        let r = (walk & 0xffff) as usize - 2;
+        if frame.pc as usize != r
+            || frame.sent_consumed
+            || frame.stack.len() != 1
+            || frame.py_frame.is_some()
+            || frame.has_saved_exc_info()
+            || frame.parked_native.is_some()
+            || frame
+                .shell_cache
+                .as_ref()
+                .is_some_and(|c| c.has_materialized.load(Ordering::Relaxed))
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+        {
+            return Walk::No;
+        }
+        // (The fused store-and-load's two names are the same.)
+        let named = code.instructions[r - 2];
+        let v = if named.op == OpCode::StoreFastLoadFast {
+            named.arg & 15
+        } else {
+            named.arg
+        } as usize;
+        // SAFETY: a suspended generator's frame, which nothing else holds;
+        // what the store displaces (whose release may run a finalizer)
+        // leaves after the frame's last use.
+        let Some(locals) = (unsafe { frame.locals.peek_mut() }) else {
+            return Walk::No;
+        };
+        if v >= locals.len() {
+            return Walk::No;
+        }
+        let Object::Iter(it) = &frame.stack[0] else {
+            return Walk::No;
+        };
+        // The loop's exit only pops the iterator and returns `None`: its
+        // end is the generator's when nothing else holds the iterator.
+        let end = || {
+            if Rc::strong_count(it) == 1 {
+                Walk::End
+            } else {
+                Walk::No
+            }
+        };
+        // (A list's item in line: the common walk. Its end, which would
+        // detach it, is left to the frame's release.)
+        // SAFETY: nothing runs code between the peeks and their last use
+        // (an item's clone only counts a reference).
+        let listed = match unsafe { it.peek_mut() } {
+            Some(PyIterator::List { items, index, .. }) => {
+                let Some(items) = (unsafe { items.peek() }) else {
+                    return Walk::No;
+                };
+                let item = items.get(*index).cloned();
+                if item.is_some() {
+                    *index += 1;
+                }
+                Some(item)
+            }
+            Some(_) => None,
+            None => return Walk::No,
+        };
+        let item = match match listed {
+            Some(item) => Some(item),
+            None => send_iter_step(it),
+        } {
+            Some(Some(item)) => item,
+            Some(None) => return end(),
+            None => return Walk::No,
+        };
+        let old = std::mem::replace(&mut locals[v], crate::clone_hot(&item));
+        drop(old);
+        Walk::Item(item)
     }
 
     /// Whether `IndexError`, as `frame`'s body reads the name, is the
