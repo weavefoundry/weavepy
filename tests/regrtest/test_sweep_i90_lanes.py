@@ -5,12 +5,15 @@ place (anything else takes the full call); `abs()` of a complex number;
 `isinstance` with a tuple of classes on a generic alias (whose class is
 found once per call); `csv.writer` sharing the default dialect;
 `operator.methodcaller` with stored keywords calling a native method's
-body directly; and an `lru_cache` method called through an instance,
-the wrapper loaded with the instance as its first argument.
+body directly; an `lru_cache` method called through an instance, the
+wrapper loaded with the instance as its first argument; `attrgetter` of
+a dotted name, its steps split once; and a class whose metaclass's
+`__call__` is a Python function, called as that function from the start.
 """
 
 import bisect
 import csv
+import enum
 import functools
 import io
 import operator
@@ -351,6 +354,142 @@ class CachedMethodTests(unittest.TestCase):
 
         self.assertEqual(run(), (((1, 2), (2, 2)), N))
         self.assertEqual(H.f.cache_info().currsize, 2)
+
+
+class Node:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    @property
+    def twice(self):
+        return Node(v=self.v * 2)
+
+
+class DottedAttrgetterTests(unittest.TestCase):
+    def test_values(self):
+        o = Node(a=Node(b=Node(c=1), v=4), v=3)
+        g1 = operator.attrgetter("a.b.c")
+        g2 = operator.attrgetter("a.v", "a.twice.v", "v")
+        names = [f"a.k{j}" for j in range(12)]
+        for j in range(12):
+            setattr(o.a, f"k{j}", j)
+        many = [operator.attrgetter(n) for n in names]
+
+        def run():
+            out = None
+            for i in range(N):
+                out = (g1(o), g2(o), [g(o) for g in many], operator.attrgetter("a." + "v")(o))
+            return out
+
+        self.assertEqual(run(), (1, (4, 8, 3), list(range(12)), 4))
+
+    def test_errors_and_changes(self):
+        o = Node(a=Node(b=2))
+        g = operator.attrgetter("a.b")
+
+        def run():
+            out = []
+            for i in range(N):
+                if i == N // 2:
+                    o.a = Node(b=5)
+                try:
+                    out.append(g(o) if i % 7 else g(Node(a=Node())))
+                except AttributeError as e:
+                    out.append(e.name)
+            return out
+
+        out = run()
+        self.assertEqual(out[0], "b")
+        self.assertEqual(out[1], 2)
+        self.assertEqual(out[-1], 5 if (N - 1) % 7 else "b")
+        self.assertEqual(out.count("b"), len(range(0, N, 7)))
+
+
+class MetaclassCallTests(unittest.TestCase):
+    def test_forwarding_and_replacement(self):
+        seen = []
+
+        class Meta(type):
+            def __call__(cls, *a, **k):
+                seen.append(cls.__name__)
+                return super().__call__(*a, **k)
+
+        class A(metaclass=Meta):
+            def __init__(self, x, y=0):
+                self.x = x + y
+
+        class B(A):
+            pass
+
+        def run():
+            out = None
+            for i in range(N):
+                if i == N // 2:
+                    Meta.__call__ = lambda cls, *a, **k: ("replaced", a, k)
+                out = (A(1), B(2, y=3))
+            return out
+
+        a, b = run()
+        self.assertEqual(seen[:2], ["A", "B"])
+        self.assertEqual(len(seen), 2 * (N // 2))
+        self.assertEqual((a, b), (("replaced", (1,), {}), ("replaced", (2,), {"y": 3})))
+        del Meta.__call__
+        self.assertEqual(A(4).x, 4)
+
+    def test_singleton_and_errors(self):
+        class Single(type):
+            _inst = {}
+
+            def __call__(cls, *a):
+                if cls not in cls._inst:
+                    cls._inst[cls] = super().__call__(*a)
+                return cls._inst[cls]
+
+        class S(metaclass=Single):
+            def __init__(self, v):
+                self.v = v
+
+        class Bad(type):
+            def __call__(cls, x):
+                raise ValueError(x)
+
+        class X(metaclass=Bad):
+            pass
+
+        def run():
+            errs = 0
+            out = None
+            for i in range(N):
+                out = S(i).v
+                try:
+                    X(i)
+                except ValueError:
+                    errs += 1
+                try:
+                    X()
+                except TypeError:
+                    errs += 1
+            return out, errs
+
+        self.assertEqual(run(), (0, 2 * N))
+
+    def test_enum_calls(self):
+        class Color(enum.Enum):
+            RED = 1
+            GREEN = 2
+
+        def run():
+            out = None
+            errs = 0
+            for i in range(N):
+                out = (Color(1), Color(2), Color(Color.RED), Color["GREEN"])
+                try:
+                    Color(9)
+                except ValueError:
+                    errs += 1
+            return out, errs
+
+        self.assertEqual(run(), ((Color.RED, Color.GREEN, Color.RED, Color.GREEN), N))
 
 
 if __name__ == "__main__":

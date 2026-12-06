@@ -581,11 +581,56 @@ fn dotted_value(obj: &Object, name: &Object) -> Option<Object> {
         return crate::Interpreter::leaf_getattr_value(obj, name);
     }
     let mut cur = obj.clone();
+    if let Some(parts) = dotted_parts(name, path.as_str()) {
+        for part in parts.iter() {
+            cur = crate::Interpreter::leaf_getattr_value(&cur, part)?;
+        }
+        return Some(cur);
+    }
     for part in path.as_str().split('.') {
         let part = crate::stdlib::sys::intern_name(part);
         cur = crate::Interpreter::leaf_getattr_value(&cur, &part)?;
     }
     Some(cur)
+}
+
+/// The interned steps of the dotted name `path` (`name`'s text), split
+/// once: the last few dotted names seen are kept with their steps, each
+/// entry holding its name (so the address it's found by stays its own).
+fn dotted_parts(name: &Object, path: &str) -> Option<std::rc::Rc<[Object]>> {
+    type Memo = std::cell::RefCell<Vec<(Object, std::rc::Rc<[Object]>)>>;
+    thread_local! {
+        static DOTTED: Memo = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let same = |k: &Object| matches!(k, Object::Str(k) if std::ptr::eq(k.as_ptr(), path.as_ptr()));
+    let hit = DOTTED
+        .try_with(|memo| {
+            let memo = memo.try_borrow().ok()?;
+            memo.iter()
+                .find(|(k, _)| same(k))
+                .map(|(_, parts)| parts.clone())
+        })
+        .ok()
+        .flatten();
+    if hit.is_some() {
+        return hit;
+    }
+    let parts: std::rc::Rc<[Object]> = path
+        .split('.')
+        .map(crate::stdlib::sys::intern_name)
+        .collect();
+    let evicted = DOTTED
+        .try_with(|memo| {
+            let mut memo = memo.try_borrow_mut().ok()?;
+            let old = (memo.len() >= 8).then(|| memo.remove(0));
+            memo.push((name.clone(), parts.clone()));
+            old
+        })
+        .ok()
+        .flatten();
+    // (The evicted entry drops with no borrow held.)
+    drop(evicted);
+    Some(parts)
 }
 
 /// The one dotless name an `attrgetter(name)` holds, when `f` is an

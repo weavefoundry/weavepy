@@ -5799,6 +5799,22 @@ branch and pull request.
     (`typing.get_origin` and `get_args` 10,939 to 6,331), and
     `csv.writer` with no dialect arguments shares the default dialect
     (20,821 to 13,639 for a writer and two rows).
+  - An `int` or `bool` stored in a float array (`array("d").append(j)`
+    in a loop over `range`) is converted natively instead of through the
+    Python setter's full conversion: building an eight-item array 72,418
+    to 9,306 instructions (CPython 11,515). `str.format` writes a field
+    that is only a name (`{}`, `{0}`, `{name}`) of an exact `str` or
+    `int` straight into the result, borrows its template instead of
+    copying it, and reads a `.attr` trailer on a plain instance in place
+    (`"{} {}".format(i, "a")` 3,412 to 988, a four-field template 5,539
+    to 2,990, `"{0.x}-{0.y}".format(p)` 7,635 to 4,808).
+    `dict(enumerate(xs))` over a list or tuple takes the counts as keys
+    with no pair built (8,052 to 5,260). A class whose metaclass's
+    `__call__` is a Python function is called as that function from the
+    start, and the check for an enum's member lookup remembers the last
+    class that isn't one (`Meta.__call__` forwarding to `super()` 7,756
+    to 6,844). `attrgetter("a.b")` splits and interns its steps once
+    (1,916 to 1,451).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

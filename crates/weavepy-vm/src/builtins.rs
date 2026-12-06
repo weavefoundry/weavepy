@@ -14490,7 +14490,8 @@ fn str_removesuffix(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (pandas' `DIFFERENT_FREQ`/`IncompatibleFrequency`). Without a `call_kw`
 /// the C-API dispatch raised a spurious "format() takes no keyword arguments".
 fn str_format_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    let template = str_self(args)?.into_owned();
+    // (The template is borrowed: `args` keeps it alive and unchanged.)
+    let template = str_self(args)?;
     let rest = &args[1..];
     crate::str_format_impl(&template, rest, kwargs).map(|s| str_result(args, s))
 }

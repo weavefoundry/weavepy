@@ -6024,6 +6024,19 @@ pub(crate) fn all_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
 /// source detached as its end leaves it. `None`, nothing stepped, for any
 /// other iterator or a count that would overflow.
 pub(crate) fn enumerate_seq_collect(it: &Object) -> Option<Vec<Object>> {
+    let (start, rest) = enumerate_seq_take(it)?;
+    Some(
+        rest.into_iter()
+            .zip(start..)
+            .map(|(x, k)| Object::new_tuple_array([Object::Int(k), x]))
+            .collect(),
+    )
+}
+
+/// [`enumerate_seq_collect`]'s rest of the source and the first count,
+/// with no pair built (`dict(enumerate(xs))` takes them as its keys and
+/// values).
+pub(crate) fn enumerate_seq_take(it: &Object) -> Option<(i64, Vec<Object>)> {
     let Object::Iter(c) = it else {
         return None;
     };
@@ -6062,12 +6075,7 @@ pub(crate) fn enumerate_seq_collect(it: &Object) -> Option<Vec<Object>> {
     drop(src);
     drop(e);
     drop(detached);
-    Some(
-        rest.into_iter()
-            .zip(start..)
-            .map(|(x, k)| Object::new_tuple_array([Object::Int(k), x]))
-            .collect(),
-    )
+    Some((start, rest))
 }
 
 /// The `(index, item)` step of an `enumerate` over a native iterator

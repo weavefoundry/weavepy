@@ -1314,6 +1314,18 @@ fn array_item_write(typecode: u8, value: &Object, out: &mut [u8; 8]) -> Option<u
             out[..4].copy_from_slice(&narrow.to_ne_bytes());
         }
         (b'd', Object::Float(v)) => out.copy_from_slice(&v.to_ne_bytes()),
+        // An int (or bool) stored in a float array: its `float()`, as the
+        // setter converts it (and narrowed from that for `'f'`).
+        (b'f' | b'd', Object::Int(_) | Object::Bool(_)) => {
+            let v = match value {
+                Object::Int(i) => *i as f64,
+                _ => f64::from(u8::from(matches!(value, Object::Bool(true)))),
+            };
+            return array_item_write(typecode, &Object::Float(v), out);
+        }
+        (_, Object::Bool(b)) => {
+            return array_item_write(typecode, &Object::Int(i64::from(*b)), out);
+        }
         (b'b' | b'h' | b'i' | b'l' | b'q', Object::Int(v)) => {
             let bits = 8 * size as u32;
             if bits < 64 && !(-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(v) {

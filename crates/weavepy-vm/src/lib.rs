@@ -30470,6 +30470,9 @@ impl Interpreter {
             /// The last enum class answered for, under its and its
             /// metaclass's versions, with its member maps.
             static MEMO: RefCell<Option<(usize, u64, u64, Maps)>> = const { RefCell::new(None) };
+            /// The last class found not to be an enum (a metaclass whose
+            /// `__call__` forwards), under the same versions.
+            static MISS: std::cell::Cell<(usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
         }
         // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
         let meta = unsafe { (*cls.metaclass.as_ptr()).as_ref() }?;
@@ -30494,6 +30497,9 @@ impl Interpreter {
             let m = v2m.try_borrow().ok()?;
             m.get(&probe).cloned()
         };
+        if key.1 != 0 && MISS.with(std::cell::Cell::get) == key {
+            return None;
+        }
         let hit = MEMO.with(|m| {
             let m = m.try_borrow().ok()?;
             let (p, v, mv, (members, v2m)) = m.as_ref()?;
@@ -30515,13 +30521,17 @@ impl Interpreter {
                     )
                 })
         };
+        let miss = || {
+            MISS.with(|m| m.set(key));
+            None
+        };
         match meta.lookup("__call__") {
             Some(Object::Function(f)) if is_enum_fn(&f, "EnumType.__call__") => {}
-            _ => return None,
+            _ => return miss(),
         }
         match cls.lookup("__new__") {
             Some(Object::Function(f)) if is_enum_fn(&f, "Enum.__new__") => {}
-            _ => return None,
+            _ => return miss(),
         }
         let Some(Object::Dict(members)) = cls.lookup("_member_map_") else {
             return None;
@@ -34706,12 +34716,36 @@ impl Interpreter {
             // so calling the class is calling that type.
             (Object::Type(t), Object::Unbound) if !t.metaclass_is_type() => {
                 let meta = t.metaclass_or_type();
-                if let Some(Object::Type(call)) = meta.lookup("__call__") {
-                    if call.flags.is_builtin && Rc::strong_count(t) > 1 {
-                        // SAFETY: the class leaves by a plain decrement
-                        // (something else holds it).
-                        unsafe { drop(callee.replace(Object::Type(call))) };
+                match meta.lookup("__call__") {
+                    Some(Object::Type(call)) => {
+                        if call.flags.is_builtin && Rc::strong_count(t) > 1 {
+                            // SAFETY: the class leaves by a plain decrement
+                            // (something else holds it).
+                            unsafe { drop(callee.replace(Object::Type(call))) };
+                        }
                     }
+                    // A metaclass whose `__call__` is a plain Python
+                    // function (`Meta.__call__` forwarding to `super()`):
+                    // that function, with the class as its receiver, as
+                    // the constructor path's `unpack_meta_call` binds it,
+                    // so the call is a plain function call from the start.
+                    // (An enum's keeps the class: its member lookup is
+                    // answered natively.)
+                    Some(Object::Function(f))
+                        if !meta.flags.is_builtin
+                            && meta.c_ext_ptr.get() == 0
+                            // SAFETY: GIL-serialized read of the code cell.
+                            && unsafe { &*f.code.as_ptr() }.qualname != "EnumType.__call__" =>
+                    {
+                        // SAFETY: the class moves to the (dropless) self
+                        // slot.
+                        unsafe {
+                            let cls = callee.read();
+                            callee.write(Object::Function(f));
+                            callee.add(1).write(cls);
+                        }
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -51182,10 +51216,18 @@ impl Interpreter {
                     i += 2;
                     continue;
                 }
+                if mapping.is_none() {
+                    if let Some(end) =
+                        plain_field_in_place(bytes, i, positional, keyword, state, &mut out)
+                    {
+                        i = end;
+                        continue;
+                    }
+                }
                 let (field, end) = scan_format_field(bytes, i + 1)?;
                 i = end;
                 let rendered =
-                    self.render_field_str(&field, positional, keyword, mapping, state, globals)?;
+                    self.render_field_str(field, positional, keyword, mapping, state, globals)?;
                 out.push_str(&rendered);
             } else if b == b'}' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
@@ -51392,6 +51434,14 @@ impl Interpreter {
             // attribute miss (test_str.test_format).
             if attr.is_empty() {
                 return Err(value_error("Empty attribute in format string"));
+            }
+            // A plain instance's attribute that the read finds with no
+            // code run (`'{0.x}'`): taken in place.
+            if let Object::Instance(_) = &value {
+                let name = format_attr_name(attr);
+                if let Some(v) = Self::leaf_getattr_value(&value, &name) {
+                    return Ok(v);
+                }
             }
             self.load_attr(&value, attr)
         } else if trailer.starts_with('[') && trailer.ends_with(']') {
@@ -74125,6 +74175,18 @@ impl Interpreter {
             Ok(())
         }
         let mut native = true;
+        // `dict(enumerate(xs))` over a list or tuple: the counts as keys,
+        // with no pair built.
+        if let Some((start, items)) = crate::seqiter::enumerate_seq_take(arg) {
+            let mut d =
+                DictData::with_capacity_and_hasher(items.len(), crate::fasthash::FxBuildHasher);
+            for (value, key) in items.into_iter().zip(start..) {
+                d.insert(DictKey(Object::Int(key)), value);
+            }
+            let out = Object::Dict(Rc::new(RefCell::new(d)));
+            crate::gc_trace::track_built(&out);
+            return Ok(out);
+        }
         // `dict(zip(ks, vs))`: the pairs straight from the two sources, in
         // the order the zip would step them, with no tuple between.
         let d = match self.zip2_pairs(arg, &globals) {
@@ -91494,7 +91556,7 @@ fn str_format_auto(
     keyword: &[(String, Object)],
     auto_idx: &mut usize,
 ) -> Result<String, RuntimeError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(template.len() + 16);
     let bytes = template.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -91505,9 +91567,30 @@ fn str_format_auto(
                 i += 2;
                 continue;
             }
+            // A bare `{}` of an exact `str` or `int`: its text, as
+            // `format(v, "")` gives it, written straight in.
+            if bytes.get(i + 1) == Some(&b'}') && *auto_idx & FMT_MANUAL_USED == 0 {
+                let idx = *auto_idx & FMT_COUNT;
+                let done = match positional.get(idx) {
+                    Some(Object::Str(s)) => {
+                        out.push_str(s);
+                        true
+                    }
+                    Some(Object::Int(v)) => {
+                        out.push_str(itoa::Buffer::new().format(*v));
+                        true
+                    }
+                    _ => false,
+                };
+                if done {
+                    *auto_idx = (idx + 1) | (*auto_idx & !FMT_COUNT) | FMT_AUTO_USED;
+                    i += 2;
+                    continue;
+                }
+            }
             let (field, end) = scan_format_field(bytes, i + 1)?;
             i = end;
-            let rendered = render_format_field(&field, positional, keyword, auto_idx, None)?;
+            let rendered = render_format_field(field, positional, keyword, auto_idx, None)?;
             out.push_str(&rendered);
         } else if b == b'}' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
@@ -91544,7 +91627,7 @@ pub(crate) fn str_format_map_impl(
             }
             let (field, end) = scan_format_field(bytes, i + 1)?;
             i = end;
-            let rendered = render_format_field(&field, &[], &[], &mut auto_idx, Some(mapping))?;
+            let rendered = render_format_field(field, &[], &[], &mut auto_idx, Some(mapping))?;
             out.push_str(&rendered);
         } else if b == b'}' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
@@ -91580,7 +91663,7 @@ fn utf8_seq_len(b: u8) -> usize {
 /// Scan from just past the opening `{` to the matching `}` at the
 /// same nesting depth. Returns the body and the index after the
 /// closing brace.
-fn scan_format_field(bytes: &[u8], start: usize) -> Result<(String, usize), RuntimeError> {
+fn scan_format_field(bytes: &[u8], start: usize) -> Result<(&str, usize), RuntimeError> {
     let mut depth = 0i32;
     // Inside a `[...]` index of the field *name*, every character is literal:
     // `'{[{]}'.format({'{': 'a'})` subscripts with the key `'{'`
@@ -91597,8 +91680,7 @@ fn scan_format_field(bytes: &[u8], start: usize) -> Result<(String, usize), Runt
             b'}' if !in_index => {
                 if depth == 0 {
                     let field = std::str::from_utf8(&bytes[start..i])
-                        .map_err(|_| value_error("invalid utf-8 in format field"))?
-                        .to_owned();
+                        .map_err(|_| value_error("invalid utf-8 in format field"))?;
                     return Ok((field, i + 1));
                 }
                 depth -= 1;
@@ -91608,6 +91690,101 @@ fn scan_format_field(bytes: &[u8], start: usize) -> Result<(String, usize), Runt
         i += 1;
     }
     Err(value_error("Single '{' encountered in format string"))
+}
+
+/// The interned name of a format field's `.attr` trailer: the last few
+/// are kept by a cheap mix of their text (and checked by it), so a hot
+/// `'{0.x}'.format(p)` interns nothing.
+fn format_attr_name(attr: &str) -> Object {
+    const WAYS: usize = 8;
+    thread_local! {
+        static RECENT: std::cell::RefCell<[Option<Object>; WAYS]> =
+            const { std::cell::RefCell::new([const { None }; WAYS]) };
+    }
+    let b = attr.as_bytes();
+    let way = (b.len()
+        + usize::from(*b.first().unwrap_or(&0)) * 3
+        + usize::from(*b.last().unwrap_or(&0)))
+        % WAYS;
+    let hit = RECENT
+        .try_with(|r| {
+            let r = r.try_borrow().ok()?;
+            match &r[way] {
+                Some(name @ Object::Str(s)) if **s == *attr => Some(name.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(name) = hit {
+        return name;
+    }
+    let name = crate::stdlib::sys::intern_name(attr);
+    let old = RECENT
+        .try_with(|r| {
+            let mut r = r.try_borrow_mut().ok()?;
+            r[way].replace(name.clone())
+        })
+        .ok()
+        .flatten();
+    // (The replaced entry drops with no borrow held.)
+    drop(old);
+    name
+}
+
+/// A field at `bytes[open]` (its `{`) that is only a name (`{}`, `{0}`,
+/// `{name}`: no attribute, index, conversion or spec) of an exact `str`
+/// or `int` argument: its text, as `format(v, "")` gives it, written to
+/// `out` with the numbering in `state` taken, and the index after the
+/// field's `}`. `None`, nothing taken, for anything else, which the full
+/// field path renders (and raises for).
+fn plain_field_in_place(
+    bytes: &[u8],
+    open: usize,
+    positional: &[Object],
+    keyword: &[(String, Object)],
+    state: &mut FmtState,
+    out: &mut String,
+) -> Option<usize> {
+    let rest = bytes.get(open + 1..)?;
+    let len = rest
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))?;
+    if rest[len] != b'}' {
+        return None;
+    }
+    let name = &rest[..len];
+    let value = if name.is_empty() {
+        if state.manual_used {
+            return None;
+        }
+        positional.get(state.auto_next)?
+    } else if name[0].is_ascii_digit() {
+        if state.auto_used || len > 6 || !name.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        // SAFETY: ASCII digits.
+        let idx: usize = unsafe { std::str::from_utf8_unchecked(name) }
+            .parse()
+            .ok()?;
+        positional.get(idx)?
+    } else {
+        // SAFETY: ASCII identifier characters.
+        let name = unsafe { std::str::from_utf8_unchecked(name) };
+        &keyword.iter().find(|(k, _)| k == name)?.1
+    };
+    match value {
+        Object::Str(s) => out.push_str(s),
+        Object::Int(v) => out.push_str(itoa::Buffer::new().format(*v)),
+        _ => return None,
+    }
+    if len == 0 {
+        state.auto_used = true;
+        state.auto_next += 1;
+    } else if rest[0].is_ascii_digit() {
+        state.manual_used = true;
+    }
+    Some(open + 1 + len + 1)
 }
 
 /// Render a single `{field}` interpolation.
