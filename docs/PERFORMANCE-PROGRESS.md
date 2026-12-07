@@ -6220,6 +6220,26 @@ branch and pull request.
     `Struct.pack` 1,470 to 480 (980), `unpack` 1,430 to 1,110 (910),
     `unpack_from` 1,780 to 1,250 (950), `pack_into` 3,470 to 1,570
     (1,180), `calcsize` 980 to 400 (560).
+  - Arrays in loops and adapters, in container instructions against
+    CPython's (in parentheses). The frame JIT's `for` lane that builds
+    an array's iterator never fired, since `array.__iter__` is a Python
+    method and the lane was behind a test for a native one, so every
+    loop ran `__iter__` and the iterator's `__init__`; the lane now runs
+    first, and `iter(a)` and the interpreter's iterator building take it
+    too. `enumerate(a)`, `zip(a, b)` and `next(it)` stepped the iterator
+    through the general lazy-iterator path and ended it with a
+    `StopIteration`; they read the item off the buffer, and a two-array
+    `zip` checks each iterator once a pair. Over 16 items:
+    `for x in a` 6,600 to 4,900 (2,800), `enumerate` 48,100 to 10,600
+    (4,700), `zip` 72,600 to 14,600 (6,300), `iter(a)` and four
+    `next()` calls 5,730 to 2,970 (1,510). `a[i]` and `len(a)` in
+    compiled code read the buffer directly while the class keeps its
+    native methods: four reads 2,870 to 960 (1,280), two `len()` calls
+    1,030 to 570 (500). A stepped slice, `a[::2]`, built a list of
+    one-item byte strings in Python, 25,600; it copies the items
+    natively, 2,470 (1,280). The iterator's type is named
+    `arrayiterator`, as CPython's is, and an index too large for a
+    machine word raises CPython's message.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

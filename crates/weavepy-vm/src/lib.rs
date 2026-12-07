@@ -34666,6 +34666,10 @@ impl Interpreter {
         let Object::Instance(inst) = v else {
             return None;
         };
+        // An array's length, off its buffer.
+        if let Some(n) = crate::stdlib::struct_mod::array_len_lane(inst) {
+            return Some(Object::Int(n));
+        }
         let cls = inst.cls_raw();
         if crate::object::exotic_str_keys_possible() {
             return None;
@@ -58189,6 +58193,14 @@ impl Interpreter {
                 self.call(&method, &[], &[], globals)
             }
             Object::Instance(_) => {
+                // An array (`enumerate(a)`, `iter(a)`): the iterator its
+                // `__iter__` makes, built with no Python code running
+                // (which a tracer would see run).
+                if !crate::trace::any_observers_active() {
+                    if let Some(it) = crate::stdlib::struct_mod::array_iter_lane(v) {
+                        return Ok(it);
+                    }
+                }
                 // A class remembered as a legacy sequence: its iterator,
                 // with none of the lookups below.
                 if let Object::Instance(inst) = v {
@@ -58739,6 +58751,19 @@ impl Interpreter {
             // ``next()`` must advance it with ``send(None)`` like a generator.
             Object::Coroutine(_) => self.gen_method_send(iter, Object::None).map(Some),
             Object::Instance(inst) => {
+                // An array's iterator (`next(it)`, `enumerate(a)`,
+                // `zip(a, b)`): the item read off the buffer in place, or
+                // the end, the iterator giving up its array as its
+                // `__next__` does, without a `StopIteration` raised.
+                use crate::stdlib::struct_mod::{array_for_step, ArrayStep};
+                match array_for_step(inst, true) {
+                    ArrayStep::Item(v) => return Ok(Some(v)),
+                    ArrayStep::End(array) => {
+                        self.release(array);
+                        return Ok(None);
+                    }
+                    ArrayStep::Other => {}
+                }
                 // A legacy sequence's iterator steps with no frame of its
                 // own.
                 if let Some(rev) = seqiter_kind(inst) {

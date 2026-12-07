@@ -2043,6 +2043,8 @@ fn src_ready(it: &Object, leaf: bool) -> bool {
             }
             _ => false,
         }),
+        // An array's iterator with an item left (`zip(a, b)`).
+        Object::Instance(it) => crate::stdlib::struct_mod::array_iter_ready(it),
         _ => false,
     }
 }
@@ -2140,6 +2142,11 @@ fn src_step(it: &Object) -> Option<Object> {
         // SAFETY: the step runs no code (the source was found ready).
         Object::Iter(c) => unsafe { c.peek_mut() }?.next_value(),
         Object::LazyIter(l) => itertools_pure_next(l)?,
+        // (An array's iterator found ready: its item.)
+        Object::Instance(it) => match crate::stdlib::struct_mod::array_for_step(it, false) {
+            crate::stdlib::struct_mod::ArrayStep::Item(v) => Some(v),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2157,6 +2164,7 @@ fn srcs_distinct(iters: &[Object]) -> bool {
     let addr = |it: &Object| match it {
         Object::Iter(c) => Some(Rc::as_ptr(c) as usize),
         Object::LazyIter(l) => Some(Rc::as_ptr(l) as usize),
+        Object::Instance(i) => Some(Rc::as_ptr(i) as usize),
         _ => None,
     };
     if iters.len() <= 8 {
@@ -2498,6 +2506,14 @@ pub(crate) fn next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         },
         // An `os.scandir` iterator (`os.walk`'s `next(scandir_it)`): its
         // `__next__`'s step, the default or `StopIteration` at the end.
+        // An array's iterator with an item left (its end is the full
+        // call's).
+        Object::Instance(inst) if crate::stdlib::struct_mod::is_array_iter(inst) => {
+            match crate::stdlib::struct_mod::array_for_step(inst, false) {
+                crate::stdlib::struct_mod::ArrayStep::Item(v) => v,
+                _ => return None,
+            }
+        }
         Object::Instance(inst) => match crate::stdlib::os::scandir_step(inst)? {
             Some(v) => v,
             None => {
@@ -3265,15 +3281,18 @@ fn count_cursor_pair(counter: &Object, cursor: &Object) -> Option<(Object, Objec
 }
 
 /// The next items of a two-source `zip`'s commonest sources, both taken:
-/// two plain sequence cursors ([`cursor_pair`]), or a machine-int `count`
-/// beside one (`zip(count(), xs)`, either way round). `None` (neither
-/// taken) otherwise.
+/// two plain sequence cursors ([`cursor_pair`]), a machine-int `count`
+/// beside one (`zip(count(), xs)`, either way round), or two arrays'
+/// iterators. `None` (neither taken) otherwise.
 #[inline]
 fn hot_pair(a: &Object, b: &Object) -> Option<(Object, Object)> {
     if let Some(pair) = cursor_pair(a, b) {
         return Some(pair);
     }
     match (a, b) {
+        (Object::Instance(x), Object::Instance(y)) => {
+            crate::stdlib::struct_mod::array_iter_pair(x, y)
+        }
         (Object::LazyIter(_), Object::Iter(_)) => count_cursor_pair(a, b),
         (Object::Iter(_), Object::LazyIter(_)) => count_cursor_pair(b, a).map(|(n, x)| (x, n)),
         _ => None,
@@ -7160,7 +7179,7 @@ impl Interpreter {
         // SAFETY: as `lazy_core_next`'s; the source is another adapter.
         let st = unsafe { l.state.peek_mut() }?;
         let LazyIterKind::Enumerate {
-            source: Object::LazyIter(src),
+            source,
             count,
             count_big: None,
         } = st
@@ -7170,6 +7189,21 @@ impl Interpreter {
         if *count == i64::MAX {
             return None;
         }
+        let src = match source {
+            Object::LazyIter(src) => src,
+            // An array's iterator with an item left (`enumerate(a)`).
+            Object::Instance(it) => {
+                let crate::stdlib::struct_mod::ArrayStep::Item(v) =
+                    crate::stdlib::struct_mod::array_for_step(it, false)
+                else {
+                    return None;
+                };
+                let i = *count;
+                *count += 1;
+                return Some((Object::Int(i), v));
+            }
+            _ => return None,
+        };
         // A two-cursor `zip` (`enumerate(zip(xs, ys))`): its pair in a
         // tuple only the caller holds, which the unpacking after it takes
         // apart in place, rather than the result the `zip` keeps for reuse
@@ -7497,6 +7531,22 @@ impl Interpreter {
                 cursor_advance(c)?;
                 *total = Some(next.clone());
                 Some(Some(next))
+            }
+            // `enumerate(a)` over an array with an item left: the item
+            // read in place (the end is the general step's).
+            LazyIterKind::Enumerate {
+                source: Object::Instance(it),
+                count,
+                count_big: None,
+            } if *count < i64::MAX => {
+                let crate::stdlib::struct_mod::ArrayStep::Item(v) =
+                    crate::stdlib::struct_mod::array_for_step(it, false)
+                else {
+                    return None;
+                };
+                let i = *count;
+                *count += 1;
+                Some(Some(Object::new_tuple_array([Object::Int(i), v])))
             }
             // `enumerate(map(...))` and the like: the source's own pure step.
             LazyIterKind::Enumerate {

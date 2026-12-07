@@ -7359,6 +7359,14 @@ unsafe fn subscr_fast(
         let mut owner = None;
         let c = match c {
             Object::Instance(inst) => {
+                // An array's item at a plain index, read off its buffer
+                // (an int key's release runs nothing).
+                if let (Object::Int(i), 0) = (k, owned & 1) {
+                    if let Some(v) = crate::stdlib::struct_mod::array_index_lane(inst, *i) {
+                        out.write(v);
+                        return 0;
+                    }
+                }
                 if let Object::Str(_) | Object::Int(_) = k {
                     let r = match owned & 3 {
                         0 => crate::h_inst_dict_get::<0>(out, cont, key),
@@ -20311,6 +20319,13 @@ unsafe fn len_call(
                 return Some(text_in_place(s, pc, start, v));
             }
         }
+        // `iter(a)` of an array: the iterator its `__iter__` makes, built
+        // with no Python code running.
+        if which == OneArgDunder::Iter && !crate::trace::any_observers_active() {
+            if let Some(it) = crate::stdlib::struct_mod::array_iter_lane(&*at.add(2)) {
+                return Some(text_in_place(s, pc, start, it));
+            }
+        }
         // (`hash()`'s native answers first, as `do_hash_call` takes them.)
         if which == OneArgDunder::Hash {
             if crate::stdlib::decimal_native::is_decimal_instance(inst) {
@@ -24271,13 +24286,21 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             else {
                 // A deque (`for x in d`): the iterator its native
                 // `__iter__` builds, which runs no code.
-                // An array, or a view of an `OrderedDict`
-                // (`for k, v in od.items()`), likewise; and an `xml.etree`
+                // A view of an `OrderedDict` (`for k, v in od.items()`),
+                // likewise; and an `xml.etree`
                 // element (`for child in elem`), which has no `__iter__`:
                 // the iterator that reads its children as `elem[i]` does.
                 // (A class whose `__iter__` is a Python function has none
                 // of these: its memo answers that before the lanes' class
                 // tests, the `OrderedDict` one a lookup by name.)
+                // (An array's `__iter__` is the module's Python method,
+                // which the lane checks it still is: tested first.)
+                if droppable(v) && !crate::trace::any_observers_active() {
+                    if let Some(it) = crate::stdlib::struct_mod::array_iter_lane(v) {
+                        crate::drop_hot(std::mem::replace(&mut *at, it));
+                        return 0;
+                    }
+                }
                 if droppable(v) && !inst.class_dunder(crate::types::Dunder::Iter).is_function() {
                     // An `os.scandir` iterator is its own (its native
                     // `__iter__` returns it): left in place.
@@ -24288,7 +24311,6 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                         return 0;
                     }
                     if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v)
-                        .or_else(|| crate::stdlib::struct_mod::array_iter_lane(v))
                         .or_else(|| crate::stdlib::collections_odict::iter_lane(v))
                         .or_else(|| crate::stdlib::elementtree_native::sequence_iter(v))
                     {

@@ -188,6 +188,10 @@ class _array_iterator:
             self._index = index
 
 
+# (CPython's type is `arrayiterator`.)
+_array_iterator.__name__ = _array_iterator.__qualname__ = 'arrayiterator'
+
+
 class array:
     # CPython's array is a fixed C struct: instances have no __dict__
     # (subclasses without __slots__ regain one), and typecode/itemsize
@@ -634,6 +638,8 @@ class array:
                 if self._kind == _KIND_CHAR:
                     return chr(value)
                 return value
+            if not -0x8000000000000000 + n <= key <= 0x7fffffffffffffff:
+                raise IndexError("cannot fit 'int' into an index-sized integer")
             raise IndexError('array index out of range')
         if isinstance(key, slice):
             size = self._itemsize

@@ -120,6 +120,31 @@ class StructCodes(unittest.TestCase):
         self.assertEqual(struct.unpack("<3sHx?", b"abc\x01\x00\x00\x01"),
                          (b"abc", 1, True))
 
+    def test_few_item_formats(self):
+        # (Up to four items of plain codes read into the tuple directly;
+        # native alignment, pads, other codes and longer formats don't.)
+        cases = [
+            ("<HH", (1, 65535)), (">HH", (1, 2)), ("=hq", (-1, 2**62)),
+            ("!dI", (0.25, 9)), ("<bBhH", (-1, 255, -2, 3)),
+            ("<2H", (4, 5)), ("<2Hd", (4, 5, 1.5)), ("<IHHdB", (1, 2, 3, 0.5, 4)),
+            ("<4b", (1, -1, 2, -2)), ("<5b", (1, -1, 2, -2, 3)),
+            ("@BI", (1, 7)), ("@bq", (-3, 4)), ("@HH", (1, 2)),
+            ("<HxH", (1, 2)), ("<H?", (1, True)), ("<Hc", (1, b"z")),
+            ("<fH", (1.5, 3)), ("<Qq", (2**64 - 1, -2**63)),
+        ]
+        for fmt, values in cases:
+            s = struct.Struct(fmt)
+            packed = s.pack(*values)
+            self.assertEqual(warm(s.unpack, packed), values, fmt)
+            self.assertEqual(warm(struct.unpack, fmt, packed), values, fmt)
+            self.assertEqual(warm(s.unpack_from, b"\0" + packed, 1), values, fmt)
+
+            def walk(s, data):
+                return list(s.iter_unpack(data))
+            self.assertEqual(warm(walk, s, packed * 3), [values] * 3, fmt)
+        with self.assertRaises(struct.error):
+            struct.Struct("<HH").unpack(b"\0\0\0")
+
     def test_calcsize_errors(self):
         with self.assertRaises(struct.error):
             struct.calcsize("<Z")
