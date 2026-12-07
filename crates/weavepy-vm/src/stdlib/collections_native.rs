@@ -368,22 +368,20 @@ pub(crate) fn deque_iter_lane(v: &Object) -> Option<Object> {
     let Object::Instance(inst) = v else {
         return None;
     };
+    // (Any other instance, told by its slots' layout before its class's
+    // version, as in `deque_for_step`.)
+    // SAFETY: a look at the layout, with no view kept.
+    if DEQUE_LAYOUT.is_set()
+        && unsafe { inst.slots.peek() }?
+            .leading_memo_hit::<4>(&DEQUE_LAYOUT)
+            .is_none()
+    {
+        return None;
+    }
     if !iterates_natively(inst) {
         return None;
     }
     deque_make_iter(std::slice::from_ref(v), false).ok()
-}
-
-/// [`deque_iter_lane`] for `iter(v)` of any value: tried only when `v`'s
-/// slots have a plain deque's layout, so other instances don't pay its
-/// class test.
-pub(crate) fn deque_iter_lane_any(v: &Object) -> Option<Object> {
-    let Object::Instance(inst) = v else {
-        return None;
-    };
-    // SAFETY: a look at the layout word, with no view kept.
-    unsafe { inst.slots.peek() }?.leading_memo_hit::<4>(&DEQUE_LAYOUT)?;
-    deque_iter_lane(v)
 }
 
 /// One deque operation's common case on `recv` (and its one argument),
@@ -1192,11 +1190,22 @@ fn deque_next_fast(iterator: &crate::types::PyInstance, reverse: bool) -> Option
 static ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The version tokens of the classes last found to keep the forward
-/// deque iterator's native `__next__`, and not to (see
-/// [`NATIVE_ITER_VER`]).
+/// The version token of the class last found to keep the forward deque
+/// iterator's native `__next__`, and those of the last few found not to,
+/// in turn (instance iterators of several classes take turns: a
+/// `DictReader` and the `csv.reader` it steps); see [`NATIVE_ITER_VER`].
 static NATIVE_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FOREIGN_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOREIGN_NEXT_VER: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FOREIGN_NEXT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `ver` is one of the classes remembered not to step natively
+/// (or no version at all, which nothing remembers).
+#[inline(always)]
+fn foreign_next(ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    ver == 0 || FOREIGN_NEXT_VER.iter().any(|f| f.load(Relaxed) == ver)
+}
 
 #[cold]
 #[inline(never)]
@@ -1205,12 +1214,12 @@ fn steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
     let want = ITER_NEXT.load(Relaxed);
     let ok = want != 0
         && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
-    (if ok {
-        &NATIVE_NEXT_VER
+    if ok {
+        NATIVE_NEXT_VER.store(ver, Relaxed);
     } else {
-        &FOREIGN_NEXT_VER
-    })
-    .store(ver, Relaxed);
+        let turn = FOREIGN_NEXT_TURN.fetch_add(1, Relaxed) % FOREIGN_NEXT_VER.len();
+        FOREIGN_NEXT_VER[turn].store(ver, Relaxed);
+    }
     ok
 }
 
@@ -1237,7 +1246,7 @@ pub(crate) fn deque_for_step(it: &crate::types::PyInstance) -> DequeStep {
     let cls = it.cls_raw();
     let ver = cls.attr_version.get();
     if ver != NATIVE_NEXT_VER.load(Relaxed)
-        && (ver == FOREIGN_NEXT_VER.load(Relaxed)
+        && (foreign_next(ver)
             || crate::gil::free_threading_enabled()
             || !steps_natively_slow(cls, ver))
     {

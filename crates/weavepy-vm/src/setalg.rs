@@ -106,6 +106,16 @@ pub(crate) fn union_many(sets: &[crate::object::Object]) -> Option<SetMap> {
     let (first, rest) = sets.split_first()?;
     let mut out = with_set(first, SetMap::clone)?;
     for o in rest {
+        // (An exact dict's keys, with their stored hashes, as CPython's
+        // `set_update_dict` takes them.)
+        if let Object::Dict(d) = o {
+            let d = d.try_borrow().ok()?;
+            out.reserve(d.len().div_ceil(2));
+            for (hash, key) in d.hashed_keys() {
+                out.insert_hashed(hash, key.clone());
+            }
+            continue;
+        }
         with_set(o, |b| {
             if !b.is_empty() {
                 out.reserve(b.len().div_ceil(2));

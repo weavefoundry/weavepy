@@ -12382,6 +12382,12 @@ impl PyIterator {
             PyIterator::Bytes { data, index } => {
                 data.get(*index).map(|&b| Object::Int(i64::from(b)))
             }
+            // (A `bytearray`'s byte as the buffer now holds it.)
+            PyIterator::ByteArray { data, index } => {
+                // SAFETY: as above.
+                let b = *unsafe { data.peek() }?.get(*index)?;
+                Some(Object::Int(i64::from(b)))
+            }
             PyIterator::Reversed {
                 items,
                 index,
@@ -12517,7 +12523,8 @@ impl PyIterator {
                 index, owner: None, ..
             }
             | PyIterator::Tuple { index, .. }
-            | PyIterator::Bytes { index, .. } => *index += 1,
+            | PyIterator::Bytes { index, .. }
+            | PyIterator::ByteArray { index, .. } => *index += 1,
             PyIterator::Range { current, step, .. } => *current = current.wrapping_add(*step),
             PyIterator::Str { s, index } => match s.get(*index..).and_then(|r| r.chars().next()) {
                 Some(ch) => *index += ch.len_utf8(),

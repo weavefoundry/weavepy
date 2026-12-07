@@ -1611,6 +1611,24 @@ fn step_text(
     }
 }
 
+/// The children of `o`, an exact, plain `Element`, as iterating it yields
+/// them (`list(elem)`, `sorted(elem)`), with no iterator made. `None` for
+/// anything else.
+pub(crate) fn element_items(o: &Object) -> Option<Vec<Object>> {
+    let Object::Instance(i) = o else {
+        return None;
+    };
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
+    let st = state_of_cls(class_of(i))?;
+    let v = element_view(st, o)?;
+    Some(match v.children {
+        Some(l) => crate::object::cloned_vec(&l.try_borrow().ok()?),
+        None => Vec::new(),
+    })
+}
+
 /// `iter(elem)` for an exact `Element` (which has no `__iter__`: CPython
 /// iterates it through `__getitem__`), as a native iterator. `None` for
 /// anything else.

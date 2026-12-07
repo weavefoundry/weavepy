@@ -3476,6 +3476,12 @@ impl LayoutMemo {
         self.word.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a layout is remembered (it then stays for good).
+    #[inline(always)]
+    pub(crate) fn is_set(&self) -> bool {
+        self.word() != 0
+    }
+
     /// Remember `layout` if none is remembered yet and it leads with
     /// `names` (interned, as a layout's keys are).
     #[cold]

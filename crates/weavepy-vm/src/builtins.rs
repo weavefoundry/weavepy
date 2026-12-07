@@ -16143,6 +16143,9 @@ pub(crate) fn dict_fromkeys_leaf(args: &[Object]) -> Option<Result<Object, Runti
         [v] => v.clone(),
         _ => return None,
     };
+    if let Object::Dict(src) = keys {
+        return fromkeys_of_dict(src, &value).map(Ok);
+    }
     let keys: Vec<Object> = match keys {
         Object::List(l) => crate::object::cloned_vec(&l.try_borrow().ok()?),
         Object::Tuple(t) => crate::object::cloned_vec(t),
@@ -16759,6 +16762,20 @@ fn dict_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(out)
 }
 
+/// `dict.fromkeys(src, value)` of an exact dict's keys: the source's
+/// table copied, hashes and all, with every value `value` (CPython's
+/// `dict_dict_fromkeys`, which hashes no key again). `None` while the
+/// source is borrowed.
+fn fromkeys_of_dict(src: &Rc<RefCell<DictData>>, value: &Object) -> Option<Object> {
+    let mut map = crate::object::DictMap::clone(&*src.try_borrow().ok()?);
+    for v in map.values_mut() {
+        *v = value.clone();
+    }
+    let out = Object::Dict(Rc::new(RefCell::new(DictData::from(map))));
+    crate::gc_trace::track_built(&out);
+    Some(out)
+}
+
 fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
     // ``fromkeys`` is a *classmethod*: `cls` is the only receiver it ever
     // binds, so the keys always come from the first ordinary argument —
@@ -16781,6 +16798,11 @@ fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
     let plain = cls.as_ref().is_none_or(|t| Rc::ptr_eq(t, &bt.dict_));
     let interp_ptr = crate::vm_singletons::current_interpreter_ptr();
     if plain {
+        if let Object::Dict(src) = it {
+            if let Some(out) = fromkeys_of_dict(src, &value) {
+                return Ok(out);
+            }
+        }
         // Exact `dict`: build the payload directly. Iterate through the
         // interpreter when one is live so a user iterator that *raises*
         // (test_dict `BadSeq`) propagates instead of reading as exhaustion.
@@ -17471,9 +17493,9 @@ fn set_union(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Some(out) = set_pair_pure(args, crate::setalg::union) {
         return Ok(set_result_like(args.first(), out));
     }
-    // (`a.union(b, c)` of sets: folded over their tables, each key's hash
-    // read where it's stored.)
-    if args.len() > 2 {
+    // (`a.union(b, c)` of sets, or of a set and dicts: folded over their
+    // tables, each key's hash read where it's stored.)
+    if args.len() > 2 || matches!(args.get(1), Some(Object::Dict(_))) {
         if let Some(Some(out)) = crate::setalg::pure(|| crate::setalg::union_many(args)) {
             return Ok(set_result_like(args.first(), out));
         }

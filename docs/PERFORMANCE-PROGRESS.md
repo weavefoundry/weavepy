@@ -6270,6 +6270,29 @@ branch and pull request.
   - Fixed: `enumerate()` over a dict, a dict view or a set kept going
     after the source changed size, where CPython raises `RuntimeError`;
     its checked step now runs its source's.
+  - A `bytearray`'s iterator steps in place in `next()` and `zip`, as
+    a list's does, and a comprehension over a `bytearray` or a plain
+    `memoryview` builds its iterator in compiled code rather than
+    leaving it on every pass: over 16 bytes, `iter()` and two `next()`
+    calls 3,570 to 1,970 instructions (CPython 980), `zip` with a list
+    18,300 to 12,100 (5,420), `[x for x in b]` 7,410 to 5,990 (3,450),
+    over a `memoryview` 6,230 to 4,840 (4,340). `d |= other` of two
+    dicts merges in compiled code; it left compiled code on every
+    `ChainMap.__iter__`. `dict.fromkeys(d)` copies the source's table,
+    hashes and all, as CPython does, rather than inserting each key
+    again, and `set().union(d, ...)` adds a dict's keys with their
+    stored hashes. Iterating a `ChainMap` of 16 keys went from 28,400 to
+    14,900 (11,000), `iter()` and two `next()` calls from 25,500 to
+    12,000 (9,500), and `list()` from 49,700 to 31,600 (15,500).
+  - `list(elem)` and `sorted(elem)` of an `xml.etree` element copy its
+    children list, as they copy a deque's items, rather than stepping
+    its iterator child by child: over 16 children 14,000 to 2,270
+    (3,300), and `sorted(elem, key=id)` 19,100 to 7,150 (9,160).
+  - The deque iterator's in-place step remembered one class found not
+    to step natively; a `DictReader` and the `csv.reader` it steps took
+    turns and looked `__next__` up on every row (`csv_ops` +2%
+    instructions after the step went into `next()` and the
+    interpreter's loops). It now remembers four.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

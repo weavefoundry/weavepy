@@ -53985,6 +53985,10 @@ impl Interpreter {
         if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
             return Ok(items);
         }
+        // An `xml.etree` element's children (`list(elem)`), likewise.
+        if let Some(items) = crate::stdlib::elementtree_native::element_items(v) {
+            return Ok(items);
+        }
         // A list, tuple or dict subclass's instance that inherits
         // `__iter__` (`list(counter)`, `sorted(defaultdict)`): its
         // payload's items, as iterating it yields them.
@@ -58204,7 +58208,7 @@ impl Interpreter {
                 // A deque, `OrderedDict` or `OrderedDict` view keeping its
                 // native `__iter__`: its iterator, with no lookup or bound
                 // method.
-                if let Some(it) = crate::stdlib::collections_native::deque_iter_lane_any(v) {
+                if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v) {
                     return Ok(it);
                 }
                 if let Object::Instance(inst) = v {

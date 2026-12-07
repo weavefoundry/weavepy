@@ -8194,6 +8194,19 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             {
                 crate::dict_union_plain(a, b)
             }
+            // A dict's `|=` from a dict (`dict.__ior__`, its `update`),
+            // likewise, as the core loop's arm merges it: the dict itself.
+            // (A merge that stops at a key needing more leaves the keys
+            // before it merged, which the full handler's merge repeats to
+            // no effect.)
+            (Object::Dict(dst), Object::Dict(src))
+                if inplace && kind == BinOpKind::BitOr && droppable(a) && droppable(b) =>
+            {
+                (Rc::ptr_eq(dst, src)
+                    || (!crate::capi_watchers::dicts_active()
+                        && Interpreter::dict_merge_plain(dst, src)))
+                .then(|| a.clone())
+            }
             // Two sets' union, intersection, difference or symmetric
             // difference whose keys hash and compare natively (the core
             // loop's set lane; an in-place one mutates, and is its own).
@@ -20342,9 +20355,7 @@ unsafe fn len_call(
                     None
                 }
             };
-            if let Some(it) =
-                crate::stdlib::collections_native::deque_iter_lane_any(v).or_else(lane)
-            {
+            if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v).or_else(lane) {
                 return Some(text_in_place(s, pc, start, it));
             }
         }
@@ -24376,7 +24387,9 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                 | Object::Bytes(_)
                 | Object::Set(_)
                 | Object::FrozenSet(_)
-        ) || !droppable(v)
+                | Object::ByteArray(_)
+        ) && !matches!(v, Object::MemoryView(mv) if crate::mv_plain_bytes(mv).is_some())
+            || !droppable(v)
         {
             return 1;
         }
