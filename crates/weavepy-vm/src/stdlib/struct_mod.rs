@@ -271,7 +271,9 @@ impl CompiledFormat {
                     for _ in 0..f.count {
                         let v = &values[idx];
                         idx += 1;
-                        encode_one(code, self.endian, v, &mut out)?;
+                        if !encode_plain(code, self.endian, v, &mut out) {
+                            encode_one(code, self.endian, v, &mut out)?;
+                        }
                     }
                 }
             }
@@ -347,7 +349,11 @@ impl CompiledFormat {
                 }
                 code => {
                     for _ in 0..f.count {
-                        let (val, consumed) = decode_one(code, self.endian, &buf[pos..])?;
+                        let rest = &buf[pos..];
+                        let (val, consumed) = match decode_plain(code, self.endian, rest) {
+                            Some(plain) => plain,
+                            None => decode_one(code, self.endian, rest)?,
+                        };
                         pos += consumed;
                         out.push(val);
                     }
@@ -362,11 +368,15 @@ impl CompiledFormat {
     fn unpack_tuple_at(&self, buf: &[u8], start: usize) -> Result<Object, RuntimeError> {
         if let [f] = self.fields.as_slice() {
             if !matches!(f.code, 'x' | 's' | 'p') && matches!(f.count, 1 | 2) {
-                let (a, n) = decode_one(f.code, self.endian, &buf[start..])?;
+                let read = |at: usize| match decode_plain(f.code, self.endian, &buf[at..]) {
+                    Some(plain) => Ok(plain),
+                    None => decode_one(f.code, self.endian, &buf[at..]),
+                };
+                let (a, n) = read(start)?;
                 if f.count == 1 {
                     return Ok(Object::new_tuple_array([a]));
                 }
-                let (b, _) = decode_one(f.code, self.endian, &buf[start + n..])?;
+                let (b, _) = read(start + n)?;
                 return Ok(Object::new_tuple_array([a, b]));
             }
         }
@@ -615,6 +625,124 @@ fn encode_one(
             Ok(())
         }
         _ => Err(struct_error(format!("bad char in struct format: '{code}'"))),
+    }
+}
+
+/// Whether `endian`'s byte order is little-endian on this host.
+#[inline(always)]
+fn little_endian(endian: Endian) -> bool {
+    match endian {
+        Endian::Little => true,
+        Endian::Big => false,
+        // (`=` is written as little-endian throughout this module.)
+        Endian::Standard => true,
+        Endian::Native => cfg!(target_endian = "little"),
+    }
+}
+
+/// [`decode_one`] for the fixed-width integers and floats, read straight
+/// from the buffer's first bytes: the value and its width. `None` for any
+/// other code (and for a short buffer, whose error is `decode_one`'s).
+#[inline(always)]
+fn decode_plain(code: char, endian: Endian, buf: &[u8]) -> Option<(Object, usize)> {
+    let little = little_endian(endian);
+    macro_rules! read {
+        ($t:ty) => {{
+            const N: usize = std::mem::size_of::<$t>();
+            let raw: [u8; N] = buf.get(..N)?.try_into().ok()?;
+            let value = if little {
+                <$t>::from_le_bytes(raw)
+            } else {
+                <$t>::from_be_bytes(raw)
+            };
+            (value, N)
+        }};
+    }
+    macro_rules! int {
+        ($t:ty) => {{
+            let (value, n) = read!($t);
+            (Object::Int(i64::from(value)), n)
+        }};
+    }
+    // (A native `long` is as wide as the host's.)
+    let native = matches!(endian, Endian::Native);
+    Some(match code {
+        'B' => (Object::Int(i64::from(*buf.first()?)), 1),
+        'b' => (Object::Int(i64::from(*buf.first()? as i8)), 1),
+        'H' => int!(u16),
+        'h' => int!(i16),
+        'I' => int!(u32),
+        'i' => int!(i32),
+        'L' if !native => int!(u32),
+        'l' if !native => int!(i32),
+        'q' => int!(i64),
+        'Q' => {
+            let (value, n) = read!(u64);
+            (Object::Int(i64::try_from(value).ok()?), n)
+        }
+        'd' => {
+            let (bits, n) = read!(u64);
+            let value = crate::object::tag_unpacked_nan(f64::from_bits(bits));
+            (Object::Float(value), n)
+        }
+        'f' => {
+            let (bits, n) = read!(u32);
+            let value = crate::object::tag_unpacked_nan(f64::from(f32::from_bits(bits)));
+            (Object::Float(value), n)
+        }
+        _ => return None,
+    })
+}
+
+/// [`encode_one`] for a machine integer the code's width holds, or a
+/// float under `d`, written straight to `out`: whether it was written.
+/// Anything else (another code, a value out of range, one to coerce) is
+/// `encode_one`'s, errors included.
+#[inline(always)]
+fn encode_plain(code: char, endian: Endian, value: &Object, out: &mut Vec<u8>) -> bool {
+    let little = little_endian(endian);
+    macro_rules! put {
+        ($t:ty, $value:expr) => {{
+            let Ok(value) = <$t>::try_from($value) else {
+                return false;
+            };
+            if little {
+                out.extend_from_slice(&value.to_le_bytes());
+            } else {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            true
+        }};
+    }
+    let native = matches!(endian, Endian::Native);
+    match (code, value) {
+        ('B', Object::Int(v)) => put!(u8, *v),
+        ('b', Object::Int(v)) => put!(i8, *v),
+        ('H', Object::Int(v)) => put!(u16, *v),
+        ('h', Object::Int(v)) => put!(i16, *v),
+        ('I', Object::Int(v)) => put!(u32, *v),
+        ('i', Object::Int(v)) => put!(i32, *v),
+        ('L', Object::Int(v)) if !native => put!(u32, *v),
+        ('l', Object::Int(v)) if !native => put!(i32, *v),
+        ('q', Object::Int(v)) => {
+            if little {
+                out.extend_from_slice(&v.to_le_bytes());
+            } else {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            true
+        }
+        ('Q', Object::Int(v)) => put!(u64, *v),
+        ('d', Object::Float(v)) => {
+            let bits = crate::object::untag_nan(*v).to_bits();
+            if little {
+                out.extend_from_slice(&bits.to_le_bytes());
+            } else {
+                out.extend_from_slice(&bits.to_be_bytes());
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -956,6 +1084,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         register(&mut d, "_native_unpack", b_native_unpack);
         register(&mut d, "_native_unpack_from", b_native_unpack_from);
         register(&mut d, "_native_pack_into", b_native_pack_into);
+        register(&mut d, "_native_calcsize", b_native_calcsize);
         register(&mut d, "_clearcache", b_clearcache);
         register(&mut d, "unpack", b_unpack);
         register(&mut d, "pack_into", b_pack_into);
@@ -1074,6 +1203,15 @@ fn compiled_for(fmt: &crate::shared_value::SharedStr) -> Option<std::rc::Rc<Comp
 /// `struct.Struct` whose `_fmt` is a plain `str` in its own dictionary
 /// (anything else is the Python method's to serve).
 fn struct_format(recv: &Object) -> Option<std::rc::Rc<CompiledFormat>> {
+    match struct_fmt(recv)? {
+        Object::Str(fmt) => compiled_for(&fmt),
+        _ => None,
+    }
+}
+
+/// The format string of `recv` when it is an exact, initialized
+/// `struct.Struct`.
+fn struct_fmt(recv: &Object) -> Option<Object> {
     let Object::Instance(inst) = recv else {
         return None;
     };
@@ -1092,9 +1230,45 @@ fn struct_format(recv: &Object) -> Option<std::rc::Rc<CompiledFormat>> {
         memo: crate::inst_dict::PosMemo::new(),
     });
     match inst.attr_get_memo("_fmt", n.hash, &n.memo)? {
-        Object::Str(fmt) => compiled_for(&fmt),
+        fmt @ Object::Str(_) => Some(fmt),
         _ => None,
     }
+}
+
+/// `Struct.unpack_from(self, buffer, offset=0)` where the module's
+/// `unpack_from` reads in place (see [`unpack_from_fast`]), or `None` for
+/// the Python method.
+fn struct_unpack_from_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, rest) = args.split_first()?;
+    match rest {
+        [buffer] => unpack_from_fast(&[struct_fmt(recv)?, buffer.clone()]),
+        [buffer, offset] => unpack_from_fast(&[struct_fmt(recv)?, buffer.clone(), offset.clone()]),
+        _ => None,
+    }
+}
+
+/// `Struct.pack_into(self, buffer, offset, *values)` where the module's
+/// `pack_into` writes in place (see [`pack_into_fast`]), or `None` for the
+/// Python method.
+fn struct_pack_into_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, rest) = args.split_first()?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let mut all = Vec::with_capacity(args.len());
+    all.push(struct_fmt(recv)?);
+    all.extend_from_slice(rest);
+    pack_into_fast(&all)
+}
+
+/// `Struct.iter_unpack(self, buffer)` where the module's `iter_unpack`
+/// builds its iterator in place (see [`iter_unpack_fast`]), or `None` for
+/// the Python method.
+fn struct_iter_unpack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, buffer] = args else {
+        return None;
+    };
+    iter_unpack_fast(&[struct_fmt(recv)?, buffer.clone()])
 }
 
 /// `Struct.pack(self, *values)` over plain values (what `_pack_plain`
@@ -1459,7 +1633,11 @@ fn array_slice_fast(recv: &Object, sl: &crate::object::PySlice) -> Option<Object
 fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
     let (code, items) = match args {
         [Object::Str(code)] => (code, None),
-        [Object::Str(code), items @ (Object::List(_) | Object::Tuple(_))] => (code, Some(items)),
+        [Object::Str(code), items @ (Object::List(_)
+        | Object::Tuple(_)
+        | Object::Bytes(_)
+        | Object::ByteArray(_)
+        | Object::Instance(_))] => (code, Some(items)),
         _ => return None,
     };
     let [typecode] = *code.as_bytes() else {
@@ -1502,7 +1680,27 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     match items {
         Some(Object::List(items)) => pack_all(&items.try_borrow().ok()?)?,
         Some(Object::Tuple(items)) => pack_all(items)?,
-        _ => {}
+        // Whole items' bytes, as `frombytes` takes them (a ragged length
+        // is the method's error to raise).
+        Some(Object::Bytes(data)) if data.len() % size == 0 => buf = data.to_vec(),
+        Some(Object::ByteArray(data)) => {
+            let data = data.try_borrow().ok()?;
+            if data.len() % size != 0 {
+                return None;
+            }
+            buf = data.clone();
+        }
+        // An array of the same typecode: a copy of its bytes.
+        Some(Object::Instance(source)) => {
+            let slots = source.slots.try_borrow().ok()?;
+            let (other, data) = array_code_buf(array_values(source, &slots)?)?;
+            if other != typecode {
+                return None;
+            }
+            buf = data.try_borrow().ok()?.clone();
+        }
+        Some(_) => return None,
+        None => {}
     }
     // (`_KINDS` and `_INT_RANGES`: an int's range by width and sign.)
     let (kind, lo, hi) = match typecode {
@@ -2753,6 +2951,15 @@ fn install_struct(args: &[Object]) -> Result<Object, RuntimeError> {
             ("unpack", struct_unpack_fast as Fast, unpack),
         ],
     );
+    for (name, fast) in [
+        ("unpack_from", struct_unpack_from_fast as Fast),
+        ("pack_into", struct_pack_into_fast as Fast),
+        ("iter_unpack", struct_iter_unpack_fast as Fast),
+    ] {
+        if let Some(original) = own(name) {
+            install_fast_methods(cls, [(name, fast, original)]);
+        }
+    }
     cls.bump_attr_version();
     STRUCT_CLASS.store(
         Rc::as_ptr(cls) as usize,
@@ -3184,6 +3391,27 @@ fn native_with_fallback(
 
 /// `_native_unpack_from(python_unpack_from)`: the public
 /// `struct.unpack_from` (see [`unpack_from_fast`]).
+/// `struct.calcsize(format)`'s fast half: a `str` format that compiles.
+/// `None` for anything else, whose error the Python function raises.
+fn calcsize_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Str(fmt)] = args else {
+        return None;
+    };
+    let size = i64::try_from(compiled_for(fmt)?.size).ok()?;
+    Some(Ok(Object::Int(size)))
+}
+
+/// `_native_calcsize(python_calcsize)`: the public `struct.calcsize` (see
+/// [`calcsize_fast`]).
+fn b_native_calcsize(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_native_calcsize() takes the Python calcsize"));
+    };
+    let obj = native_with_fallback("calcsize", calcsize_fast, fallback);
+    crate::descr_registry::register_text_signature(&obj, "(format, /)");
+    Ok(obj)
+}
+
 fn b_native_unpack_from(args: &[Object]) -> Result<Object, RuntimeError> {
     let [fallback] = args else {
         return Err(type_error(

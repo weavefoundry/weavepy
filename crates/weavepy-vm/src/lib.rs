@@ -26245,13 +26245,34 @@ impl Interpreter {
                 .then_some(Ok(Object::Bool(false)));
         }
         // One class, or a flat tuple of them (`isinstance(x, (str, int))`
-        // asks each in turn).
-        let classes: &[Object] = match spec {
-            Object::Type(_) => std::slice::from_ref(spec),
-            Object::Tuple(items) if items.len() <= 8 => items,
-            _ => return None,
-        };
+        // asks each in turn), or a union's members (`int | str` asks the
+        // same way: `union_instancecheck`).
+        match spec {
+            Object::Type(_) => Self::core_isinstance_any(obj, std::slice::from_ref(spec)),
+            Object::Tuple(items) if items.len() <= 8 => Self::core_isinstance_any(obj, items),
+            // (No Python code runs under the borrow.)
+            Object::SimpleNamespace(_) => with_pep604_union_args(spec, |members| {
+                (members.len() <= 8)
+                    .then(|| Self::core_isinstance_any(obj, members))
+                    .flatten()
+            })
+            .flatten(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::core_isinstance`] over `classes`, asked in order; `None`
+    /// declines untouched (an entry that isn't a class, an ABC with no
+    /// cached verdict, a miss that `__class__` could still overturn).
+    #[inline]
+    fn core_isinstance_any(
+        obj: &Object,
+        classes: &[Object],
+    ) -> Option<Result<Object, RuntimeError>> {
         let mut hit = false;
+        // Whether a miss on an instance is final: no class asked is
+        // `os.PathLike`, whose check is structural.
+        let mut settled = true;
         // A common builtin value's class, borrowed from the registry
         // (`class_of` clones it).
         let bt = builtin_types();
@@ -26300,9 +26321,10 @@ impl Interpreter {
                 }
             }
             hit |= match (obj, builtin_cls) {
-                // A miss on an instance is left to the full check, which
-                // also consults `__class__`.
-                (Object::Instance(inst), _) => inst.cls_raw().is_subclass_of(cls),
+                (Object::Instance(inst), _) => {
+                    settled &= !crate::stdlib::os::is_path_like(cls);
+                    inst.cls_raw().is_subclass_of(cls)
+                }
                 (Object::File(_), _) => return None,
                 (_, Some(own)) => Rc::ptr_eq(own, cls) || own.is_subclass_of(cls),
                 (obj, None) => other_cls
@@ -26314,8 +26336,13 @@ impl Interpreter {
                 return Some(Ok(Object::Bool(true)));
             }
         }
-        if !hit && matches!(obj, Object::Instance(_)) {
-            return None;
+        if let (false, Object::Instance(inst)) = (hit, obj) {
+            // As for one class: a miss is final when `__class__` can't
+            // answer otherwise. Any other is left to the full check, which
+            // consults `__class__`.
+            if !(settled && inst.cls_raw().class_attr_is_plain()) {
+                return None;
+            }
         }
         Some(Ok(Object::Bool(hit)))
     }
@@ -62310,6 +62337,14 @@ impl Interpreter {
         // mapping (a fresh plain dict comes back; TypeError for a
         // non-mapping partner falls out of the dict slot itself).
         if matches!(op, BinOpKind::BitOr) {
+            // `int | None`, `int | str`: the union of plain classes, which
+            // `type.__or__` (or `__ror__`, under `None`) makes, ahead of
+            // the search for an operand's method.
+            if matches!(a, Object::Type(_)) || matches!(b, Object::Type(_)) {
+                if let Some(union) = plain_pep604_union(a, b) {
+                    return Ok(union);
+                }
+            }
             let unwrap_proxy = |o: &Object| -> Option<Object> {
                 match o {
                     Object::MappingProxy(d) => Some(Object::Dict(d.clone())),
@@ -68662,6 +68697,9 @@ impl Interpreter {
                 let replacement: Vec<u8> = match &value {
                     Object::Bytes(src) => src.to_vec(),
                     Object::ByteArray(src) => src.borrow().clone(),
+                    // A view's bytes as they lie, whatever its item format
+                    // (`bytearray_ass_subscript` copies the buffer).
+                    Object::MemoryView(src) if !src.released.get() => src.to_bytes(),
                     _ => {
                         let items = self.collect_iterable(&value, globals)?;
                         let mut out = Vec::with_capacity(items.len());
@@ -103535,7 +103573,7 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         // object, the other goes through `type_check` (so a string
         // becomes a ForwardRef) instead of being rejected by
         // `is_unionable`: `Union[int, str] | "float"`.
-        _ if op == B::BitOr && (is_pep604_union(&a).is_some() || is_pep604_union(&b).is_some()) => {
+        _ if op == B::BitOr && (pep604_union_is(&a) || pep604_union_is(&b)) => {
             let ca = union_type_check(&a)?;
             let cb = union_type_check(&b)?;
             make_pep604_union(&ca, &cb)
@@ -103720,7 +103758,7 @@ fn prepare_result_is_mapping(obj: &Object) -> bool {
 /// can flatten.
 fn is_union_eligible(obj: &Object) -> bool {
     matches!(obj, Object::Type(_) | Object::None)
-        || is_pep604_union(obj).is_some()
+        || pep604_union_is(obj)
         || is_generic_alias(obj)
         || is_typevar_like(obj)
 }
@@ -103743,7 +103781,7 @@ fn is_typevar_like(obj: &Object) -> bool {
 /// CPython.
 fn is_union_initiator(obj: &Object) -> bool {
     matches!(obj, Object::Type(_))
-        || is_pep604_union(obj).is_some()
+        || pep604_union_is(obj)
         || is_generic_alias(obj)
         || is_typevar_like(obj)
 }
@@ -103758,6 +103796,12 @@ fn is_union_initiator(obj: &Object) -> bool {
 /// `Object` variant; the sentinel disambiguates "regular
 /// namespace" from "real union".
 pub fn is_pep604_union(obj: &Object) -> Option<Vec<Object>> {
+    with_pep604_union_args(obj, <[Object]>::to_vec)
+}
+
+/// [`is_pep604_union`]'s members, borrowed while `f` runs (which must run
+/// no Python code): no copy of them is made.
+fn with_pep604_union_args<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Option<R> {
     let Object::SimpleNamespace(d) = obj else {
         return None;
     };
@@ -103768,7 +103812,74 @@ pub fn is_pep604_union(obj: &Object) -> Option<Vec<Object>> {
     let Object::Tuple(items) = args else {
         return None;
     };
-    Some(items.iter().cloned().collect())
+    Some(f(items))
+}
+
+/// Whether `obj` is a PEP 604 union (see [`is_pep604_union`]).
+fn pep604_union_is(obj: &Object) -> bool {
+    with_pep604_union_args(obj, |_| ()).is_some()
+}
+
+/// [`make_pep604_union`] over plain classes, `None` and unions of plain
+/// classes (`int | None`, `int | float | str`): a class whose metaclass is
+/// `type` hashes and compares by identity and carries no type parameter,
+/// so the members are deduplicated in place, with no call. `None` for
+/// operands of any other kind.
+fn plain_pep604_union(a: &Object, b: &Object) -> Option<Object> {
+    fn plain(member: &Object) -> bool {
+        matches!(member, Object::Type(class) if class.metaclass_is_type())
+    }
+    fn add(members: &mut Vec<Object>, member: &Object) {
+        if !members.iter().any(|seen| seen.is_same(member)) {
+            members.push(member.clone());
+        }
+    }
+    let mut members: Vec<Object> = Vec::with_capacity(4);
+    for side in [a, b] {
+        match side {
+            Object::None => add(
+                &mut members,
+                &Object::Type(crate::builtin_types::builtin_types().none_type.clone()),
+            ),
+            Object::Type(_) if plain(side) => add(&mut members, side),
+            Object::SimpleNamespace(fields) => {
+                // (A union with an unhashable member isn't one of plain
+                // classes: every member is checked.)
+                with_pep604_union_args(side, |args| {
+                    args.iter().all(plain).then(|| {
+                        for member in args {
+                            add(&mut members, member);
+                        }
+                    })
+                })??;
+                if fields
+                    .borrow()
+                    .get(&DictKey(Object::from_static("__weave_unhashable_args__")))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if members.len() == 1 {
+        return members.pop();
+    }
+    let mut dict = DictData::default();
+    dict.insert(
+        DictKey(Object::from_static("__is_pep604_union__")),
+        Object::Bool(true),
+    );
+    dict.insert(
+        DictKey(Object::from_static("__args__")),
+        Object::new_tuple(members),
+    );
+    dict.insert(
+        DictKey(Object::from_static("__parameters__")),
+        Object::new_tuple(Vec::new()),
+    );
+    Some(Object::SimpleNamespace(Rc::new(RefCell::new(dict))))
 }
 
 /// Build a PEP 604 union `a | b`. `None` is normalised to
@@ -103793,6 +103904,9 @@ pub fn union_unhashable_args(obj: &Object) -> Option<Vec<Object>> {
 }
 
 pub fn make_pep604_union(a: &Object, b: &Object) -> Result<Object, RuntimeError> {
+    if let Some(union) = plain_pep604_union(a, b) {
+        return Ok(union);
+    }
     let mut args: Vec<Object> = Vec::new();
     let mut push = |x: &Object| {
         if let Some(existing) = is_pep604_union(x) {

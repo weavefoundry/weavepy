@@ -6188,6 +6188,38 @@ branch and pull request.
     through the general iterator step. A walk that reads `node._fields`
     and loops over it for twenty node classes went from 1,873 to 1,603
     instructions a node.
+  - `isinstance(obj, (A, B))` on an instance of a Python class answered a
+    hit in place but sent every miss to the full check, which walks the
+    tuple again and reads `obj.__class__` for each entry: 3,460
+    instructions against CPython's 1,020 (`isinstance(x, (bytes,
+    bytearray))` in `array`, `isinstance(x, (int, float))` in `numbers`
+    code). A miss is now final in place when the class can't answer
+    otherwise (neither `__class__` nor `__getattribute__` overridden, and
+    no `os.PathLike` among the classes): 1,050. A PEP 604 union
+    (`isinstance(x, int | None)`) takes the same path over its members,
+    where it went through the full check and a copy of them. Building
+    `int | str` from plain classes skips the operator search and the
+    `hash()` and `==` calls the general deduplication makes (a plain
+    class compares by identity): 5,600 to 2,900 instructions.
+  - Smaller stdlib gaps, in container instructions against CPython's (in
+    parentheses): `bytearray[:] = memoryview(...)` iterated the view an
+    item at a time, 114,000 for 512 bytes, and now copies its bytes,
+    2,200 (1,800). `array.array("d", other_array)` and
+    `array.array("d", some_bytes)` took the Python constructor, 18,200
+    and 13,200; the native constructor that built from lists now takes
+    bytes, a bytearray and an array of the same type code, 2,000 (1,720)
+    and 1,800 (2,090). `codecs.encode(s, "utf-8")` and
+    `codecs.decode(b, "utf-8")` went through the registry and a
+    `(result, length)` pair, 9,040 and 9,450; for an exact `str` or
+    `bytes` and a spelling of UTF-8, ASCII or Latin-1 they call the
+    method, 2,020 (2,560) and 2,290 (3,670), with the same note on a
+    failure. `struct`: the integer and float codes read and write their
+    bytes directly rather than through the general per-code helper, and
+    `Struct.unpack_from`, `pack_into` and `iter_unpack` and
+    `struct.calcsize` have native halves like `pack` and `unpack`:
+    `Struct.pack` 1,470 to 480 (980), `unpack` 1,430 to 1,110 (910),
+    `unpack_from` 1,780 to 1,250 (950), `pack_into` 3,470 to 1,570
+    (1,180), `calcsize` 980 to 400 (560).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

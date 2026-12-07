@@ -255,6 +255,21 @@ class array:
                 for item in initializer:
                     self.append(item)
         else:
+            # The common initializers by their exact type, ahead of the
+            # ladder of `isinstance` checks: bytes (as `frombytes` takes
+            # them), a list, an array of the same type code.
+            kind = type(initializer)
+            if kind is bytes:
+                if len(initializer) % self._itemsize:
+                    raise ValueError('bytes length not a multiple of item size')
+                self._buf = bytearray(initializer)
+                return self
+            if kind is list:
+                self.fromlist(initializer)
+                return self
+            if kind is array and initializer._typecode == typecode:
+                self._buf = bytearray(initializer._buf)
+                return self
             if isinstance(initializer, str):
                 raise TypeError(
                     "cannot use a str to initialize an array with typecode '%s'"

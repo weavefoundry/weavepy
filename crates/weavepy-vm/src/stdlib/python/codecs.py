@@ -1958,7 +1958,24 @@ def _note_codec_failure(exc, operation, encoding):
         pass
 
 
+# The spellings of the text codecs that `str.encode` and `bytes.decode`
+# run themselves, with the result their registry entries give: for these
+# `encode` and `decode` skip the lookup and the `(result, length)` pair.
+_DIRECT_TEXT_CODECS = frozenset((
+    "utf-8", "utf8", "utf_8", "UTF-8", "UTF8",
+    "ascii", "ASCII", "us-ascii",
+    "latin-1", "latin1", "latin_1", "iso-8859-1", "ISO-8859-1",
+))
+
+
 def encode(obj, encoding="utf-8", errors="strict"):
+    if (type(obj) is str and encoding in _DIRECT_TEXT_CODECS
+            and type(encoding) is str and not _USER_CODECS):
+        try:
+            return obj.encode(encoding, errors)
+        except BaseException as exc:
+            _note_codec_failure(exc, "encoding", encoding)
+            raise
     info = lookup(encoding)
     try:
         out, _ = info.encode(obj, errors)
@@ -1969,6 +1986,13 @@ def encode(obj, encoding="utf-8", errors="strict"):
 
 
 def decode(obj, encoding="utf-8", errors="strict"):
+    if (type(obj) is bytes and encoding in _DIRECT_TEXT_CODECS
+            and type(encoding) is str and not _USER_CODECS):
+        try:
+            return obj.decode(encoding, errors)
+        except BaseException as exc:
+            _note_codec_failure(exc, "decoding", encoding)
+            raise
     info = lookup(encoding)
     try:
         out, _ = info.decode(obj, errors)

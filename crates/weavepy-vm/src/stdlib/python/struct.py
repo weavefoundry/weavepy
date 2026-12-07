@@ -123,6 +123,12 @@ def calcsize(format, /):
         raise error(str(e)) from None
 
 
+# The public `calcsize` answers a `str` format natively and calls the
+# function above for anything else (and every error).
+if hasattr(_impl, "_native_calcsize"):
+    calcsize = _impl._native_calcsize(calcsize)
+
+
 def _format_error(e, buffer):
     """The `struct.error` for the core's `ValueError` `e`, unless `buffer`
     is a released view: that refusal is the view's own `ValueError`."""
