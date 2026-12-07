@@ -126,6 +126,23 @@ fn hot() -> u32 {
     })
 }
 
+/// The heat per instruction at which code compiles early, while the
+/// worker is idle (see `Slot::try_early`): a quarter of [`hot`], and none
+/// on a machine with one core, where the worker's time is the program's
+/// (`WEAVEPY_FRAME_JIT_EARLY` overrides it, `0` for none, a tuning aid).
+fn early() -> u32 {
+    static EARLY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EARLY.get_or_init(|| {
+        if std::thread::available_parallelism().map_or(1, std::num::NonZero::get) < 2 {
+            return 0;
+        }
+        std::env::var("WEAVEPY_FRAME_JIT_EARLY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(hot() / 4)
+    })
+}
+
 /// The most IR instructions one compile takes (`WEAVEPY_FRAME_JIT_CHUNK`
 /// overrides it, `0` never splits): a larger body compiles in chunks (see
 /// [`chunk_ranges`]). The register allocator's working memory grows with
@@ -657,6 +674,10 @@ pub(crate) struct Slot {
     /// A compile whose machine code a worker is generating (see
     /// [`background`]).
     pending: background::Pending,
+    /// The heat at which the code next asks for an early compile (see
+    /// `try_early`): `0` until its first count, `u32::MAX` once it has
+    /// had its look.
+    early_at: AtomicU32,
 }
 
 impl Slot {
@@ -715,7 +736,71 @@ impl Slot {
         if h >= at_hot {
             self.heat.store(0, Ordering::Relaxed);
             self.try_compile(code, ext, nlocals, at);
+        } else if h >= self.early_at.load(Ordering::Relaxed) {
+            self.try_early(code, ext, nlocals, at, h);
         }
+    }
+
+    /// Compile this code before it is hot, at [`early`] times its length,
+    /// when the worker has nothing to do. The ordinary threshold weighs a
+    /// compile's whole cost against the interpreting it saves, but four
+    /// fifths of that cost is the worker's, on a core the program isn't
+    /// using: with the worker idle, the program's own thread pays only the
+    /// lowering, which interpreting on for a few hundred calls costs it
+    /// anyway. So a short run reaches native code while it can still use
+    /// it (1,500 `pathlib` path operations spent two thirds of their time
+    /// interpreting functions that compiled near the end), and a long run
+    /// loses nothing: a busy worker means hotter code got there first, and
+    /// this code waits for its ordinary turn. Only code tier 2 has no claim
+    /// on (see `try_compile`) and none that start-up or an import runs.
+    #[cold]
+    #[inline(never)]
+    fn try_early(
+        &self,
+        code: &CodeObject,
+        ext: &CodeConstObjects,
+        nlocals: usize,
+        at: Heat,
+        h: u32,
+    ) {
+        let n = code.instructions.len() as u32;
+        let start = early().saturating_mul(n);
+        if start == 0 || !enabled() || !background::available() {
+            self.early_at.store(u32::MAX, Ordering::Relaxed);
+            return;
+        }
+        if h < start {
+            self.early_at.store(start, Ordering::Relaxed);
+            return;
+        }
+        let hint = &code.jit_hint;
+        let free = matches!(at, Heat::Step)
+            || hint.is_not_jitable()
+            || hint.named_scope(code)
+            || crate::tier2::jit_off_for_process()
+            || hint.loop_free(code)
+            || hint.is_backedge_quiet()
+            || crate::short_loops(code);
+        if !free || !name_admitted(&code.qualname) {
+            self.early_at.store(u32::MAX, Ordering::Relaxed);
+            return;
+        }
+        // (Start-up, an import, or a busy worker: another look a twentieth
+        // of the ordinary heat on.)
+        if !crate::tier2::frame_compile_allowed(0, hot()) || background::saturated() {
+            let step = (hot().saturating_mul(n) / 20).max(1);
+            self.early_at
+                .store(h.saturating_add(step), Ordering::Relaxed);
+            return;
+        }
+        self.early_at.store(u32::MAX, Ordering::Relaxed);
+        if !worth_compiling(code, ext, at) {
+            return;
+        }
+        if stats::enabled() {
+            eprintln!("frame jit: {} early", code.qualname);
+        }
+        self.compile_now(code, ext, nlocals, at);
     }
 
     /// Count a compiled caller's call into an activation of this code that
@@ -743,6 +828,8 @@ impl Slot {
         if h >= hot().saturating_mul(n) {
             self.heat.store(0, Ordering::Relaxed);
             self.try_compile(code, ext, nlocals, Heat::Call);
+        } else if h >= self.early_at.load(Ordering::Relaxed) {
+            self.try_early(code, ext, nlocals, Heat::Call, h);
         }
     }
 
@@ -788,6 +875,8 @@ impl Slot {
         if h >= hot().saturating_mul(n) {
             self.heat.store(0, Ordering::Relaxed);
             self.try_compile(code, ext, nlocals, Heat::Call);
+        } else if h >= self.early_at.load(Ordering::Relaxed) {
+            self.try_early(code, ext, nlocals, Heat::Call, h);
         }
     }
 
@@ -917,6 +1006,12 @@ impl Slot {
             // (Another loop may yet get hot.)
             return;
         }
+        self.compile_now(code, ext, nlocals, at);
+    }
+
+    /// Lower `code` and hand its machine code's generation to the worker,
+    /// or generate it here when none takes it.
+    fn compile_now(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) {
         let t0 = stats::enabled().then(std::time::Instant::now);
         let Some(lowered) = compile(code, ext, nlocals, at) else {
             let _ = self.native.set(None);
@@ -2928,6 +3023,12 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             // The store leaves nothing.
             records::MethodOp::Store => {
                 interp.release(v);
+                return;
+            }
+            // The loaded value takes an empty self slot above it.
+            records::MethodOp::Method => {
+                frame.stack.push(v);
+                frame.stack.push(Object::Unbound);
                 return;
             }
             records::MethodOp::Truth(from_len) => {
@@ -6311,6 +6412,11 @@ unsafe extern "C" fn k_set_add(
         if !matches!(k, Object::Str(_) | Object::Int(_) | Object::Tuple(_)) {
             return 1;
         }
+        // (A mutation an element's `__eq__` queued while another operation
+        // held a set goes first: the full call replays it.)
+        if crate::builtins::set_ops_pending() {
+            return 1;
+        }
         let Some(probe) = crate::object::LeafProbe::new(k) else {
             return 1;
         };
@@ -6345,6 +6451,10 @@ unsafe fn set_add_leaf_hashed(interp: &Interpreter, recv: *const Object, a: *con
         let (Object::Set(s), k @ Object::Instance(_)) = (&*recv, &*a) else {
             return false;
         };
+        // (As `k_set_add`: a queued mutation goes first.)
+        if crate::builtins::set_ops_pending() {
+            return false;
+        }
         let Some(h) = interp.leaf_instance_hash(k) else {
             return false;
         };
@@ -6419,6 +6529,10 @@ unsafe fn set_take(out: *mut Object, recv: *const Object, a: *const Object, remo
         let (Object::Set(s), k) = (&*recv, &*a) else {
             return 1;
         };
+        // (As `k_set_add`: a queued mutation goes first.)
+        if crate::builtins::set_ops_pending() {
+            return 1;
+        }
         let Some(probe) = crate::object::LeafProbe::new(k) else {
             return 1;
         };
@@ -10227,6 +10341,12 @@ pub(crate) struct MethodSite {
     /// metaclass's, the attribute, and whether the class itself goes in
     /// the self slot (a class method) or it stays empty.
     type_attr: Option<(usize, u64, u64, Object, bool)>,
+    /// The site's direct-call cache, for a Python descriptor's `__get__`
+    /// ([`method_descr`]; null in an inlined body).
+    direct: *mut DirectSite,
+    /// The class version at which the site last loaded through a Python
+    /// descriptor's `__get__` (`0`: never).
+    descr_ver: u64,
 }
 
 /// `LOAD_ATTR` with the method flag at `site`: the method in the
@@ -10302,6 +10422,63 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
 /// dict, which the site finds by position and name (no shared-names table
 /// sits at this address).
 const OWN_PUBLISHED: u64 = 1;
+
+/// A method load (`obj.attr(...)`) of an instance whose class resolves the
+/// site's name to a descriptor written in Python (see
+/// `Interpreter::descr_getter`): its `__get__(descr, instance, owner)`
+/// called directly ([`dunder_call`]), the result in the receiver's slot
+/// under an empty self slot, as the full handler leaves a value that
+/// isn't a plain method. `None` for anything else (untouched), `Some(0)`
+/// done, `Some(CALL_DECLINED)` declined untouched, a status otherwise (as
+/// [`descr_get`]'s).
+///
+/// # Safety
+///
+/// As [`h_method`]'s: the receiver on top of the site's stack, three
+/// slots free above it (see [`stack_need`]) and nothing virtual below.
+#[inline(never)]
+unsafe fn method_descr(st: *mut State, s: &mut MethodSite) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let st = &mut *st;
+        // (An inlined body's site numbers its pc and slots its own way.)
+        if s.direct.is_null()
+            || st.sw.is_null()
+            || !std::ptr::eq(Rc::as_ptr(&(*st.frame).code), s.code)
+        {
+            return None;
+        }
+        let (pc, slot) = (s.pc as usize, s.len as usize - 1);
+        let base = st.stack.add(slot);
+        let Object::Instance(inst) = &*base else {
+            return None;
+        };
+        let code = &*s.code;
+        let (descr, get) = Interpreter::descr_getter(code, inst, code.instructions[pc].arg)?;
+        s.descr_ver = inst.cls_raw().attr_version.get();
+        let owner = Object::Type(inst.cls());
+        // The call's operands from the receiver's slot: the descriptor,
+        // the receiver (moved up) and its class.
+        base.add(1).write(base.read());
+        base.write(Object::Instance(descr));
+        base.add(2).write(owner);
+        let op = Some(records::MethodOp::Method);
+        let r = dunder_call(st, pc, slot, 3, get, s.direct, op);
+        if r == CALL_DECLINED {
+            drop(base.add(2).read());
+            let recv = base.add(1).read();
+            drop(base.read());
+            base.write(recv);
+        } else if r == 0 {
+            base.add(1).write(Object::Unbound);
+            // (A receiver only the load held died with the call.)
+            if (*st.maybe_dead).get() {
+                return Some(left_marked(st, s.pc, slot + 2));
+            }
+        }
+        Some(r)
+    }
+}
 
 /// [`MethodSite::own`]'s names for a `__slots__` member (`self._fn(...)`
 /// of a callable a slot holds), at its position in the class's slot
@@ -10465,6 +10642,16 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         return 0;
                     }
                 }
+                // A Python descriptor the site loaded through at this class
+                // version: its `__get__` first (an instance that shadows
+                // it goes on below).
+                if s.descr_ver != 0 && s.descr_ver == inst.cls_raw().attr_version.get() {
+                    match method_descr(st, s) {
+                        Some(CALL_DECLINED) => return left(st, s.pc, s.last, s.len as usize),
+                        Some(r) => return r,
+                        None => {}
+                    }
+                }
                 // A `functools.lru_cache` wrapper the class holds (a cached
                 // method): the wrapper, with the instance in the self slot
                 // as its `__get__` binds it (the call's probe takes the
@@ -10525,6 +10712,17 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             &raw const s.mods,
         );
         if r != 0 {
+            // A descriptor written in Python (the load above runs no
+            // code): its `__get__`, called directly. (The receiver's
+            // extra count goes first: the call may release it for good.)
+            if recv.is_some() {
+                drop(recv);
+                if let Some(r) = method_descr(st, s) {
+                    if r != CALL_DECLINED {
+                        return r;
+                    }
+                }
+            }
             return left(st, s.pc, s.last, s.len as usize);
         }
         // A builtin type's unbound function or builtin, or a user class's
@@ -18152,7 +18350,13 @@ unsafe fn direct_done<const PUSHED: bool>(
                     }
                     None => false,
                 };
-                crate::release_activation_locals(cframe, done.owns_cells);
+                // (A shell a kept traceback still names took a count on
+                // the locals as it was popped: they are its frame object's
+                // from here, and the park below gives the slot fresh
+                // storage.)
+                if !had_shell || !cframe.locals.is_shared() {
+                    crate::release_activation_locals(cframe, done.owns_cells);
+                }
                 drop(done.guard.take());
                 // A `functools.lru_cache` miss's function returned: its
                 // result is stored before the caller takes it.
@@ -23966,6 +24170,11 @@ pub(crate) mod background {
                 && !super::verify()
                 && std::env::var_os("WEAVEPY_FRAME_JIT_SYNC").is_none_or(|v| v == "0")
         })
+    }
+
+    /// Whether compiles go to a worker at all (see [`enabled`]).
+    pub(super) fn available() -> bool {
+        enabled()
     }
 
     /// Whether this process has a live worker (which `os.fork()`'s
@@ -31080,6 +31289,16 @@ impl<'a> Lower<'a> {
             }
             None => (u8::MAX, [0; 2]),
         };
+        // (A descriptor's `__get__` runs as a direct call of this frame's:
+        // an inlined body leaves for it.)
+        let direct = if self.inlining() {
+            std::ptr::null_mut()
+        } else {
+            let d: Box<DirectSite> = Box::default();
+            let at = std::ptr::from_ref::<DirectSite>(&d).cast_mut();
+            self.direct_sites.push(d);
+            at
+        };
         let site = Box::new(MethodSite {
             cache: MethodCache::default(),
             mods: ModCache::default(),
@@ -31095,6 +31314,8 @@ impl<'a> Lower<'a> {
             desc_miss: 0,
             type_attr: None,
             stream: None,
+            direct,
+            descr_ver: 0,
         });
         let c = self
             .b

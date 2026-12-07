@@ -44,6 +44,7 @@ from pickle import (
     PERSID as _PERSID,
     _Pickler,
     _Unpickler,
+    _Framer,
     _Unframer,
     _Stop,
 )
@@ -60,6 +61,102 @@ __all__ = [
     "load",
     "loads",
 ]
+
+
+_PICKLER_INIT = _Pickler.__init__
+_PICKLER_INIT_CODE = _PICKLER_INIT.__code__
+_UNPICKLER_INIT = _Unpickler.__init__
+_UNPICKLER_INIT_CODE = _UNPICKLER_INIT.__code__
+_native_dumps = None
+_native_loads = None
+# `try_dump(pickler, obj)` and `try_load(unpickler)`: the native engine
+# behind the pickler and unpickler objects (see the end of the module).
+_native_dump = None
+_native_load = None
+_FRAME_TARGET = 64 * 1024
+
+
+class _PendingMemo(dict):
+    """A pickler's memo after a dump the native engine encoded: the
+    objects that dump memoized, in memo order, entered as
+    `{id(obj): (index, obj)}` at the memo's first use. `None` stands for
+    a temporary the dump memoized (an instance's default state), which
+    nothing can refer to again; it takes a placeholder of its own."""
+
+    __slots__ = ("_objs",)
+
+    def __init__(self, objs):
+        self._objs = objs
+
+    def _fill(self):
+        objs = self._objs
+        if objs is not None:
+            self._objs = None
+            put = dict.__setitem__
+            for index, obj in enumerate(objs):
+                if obj is None:
+                    obj = []
+                put(self, id(obj), (index, obj))
+        return self
+
+    def _plain(self):
+        return dict.copy(self._fill())
+
+    def clear(self):
+        self._objs = None
+        dict.clear(self)
+
+
+def _filled(name):
+    method = getattr(dict, name)
+
+    def call(self, *args, **kwargs):
+        return method(self._fill(), *args, **kwargs)
+
+    call.__name__ = name
+    call.__qualname__ = "_PendingMemo." + name
+    return call
+
+
+for _name in ("__len__", "__iter__", "__contains__", "__getitem__",
+              "__setitem__", "__delitem__", "__eq__", "__ne__", "__repr__",
+              "__reversed__", "__or__", "__ror__", "__ior__", "get", "keys",
+              "values", "items", "copy", "pop", "popitem", "setdefault",
+              "update"):
+    setattr(_PendingMemo, _name, _filled(_name))
+del _name, _filled
+
+
+def _write_encoded(write, data):
+    """Write a natively encoded pickle as the C pickler writes one to its
+    file: a small one whole; a larger one frame by frame, with a large
+    bytes-like object's header and payload (which the stream holds
+    outside the frames) on their own."""
+    n = len(data)
+    if n <= _FRAME_TARGET:
+        write(data)
+        return
+    start = 0
+    pos = 2
+    while pos < n:
+        op = data[pos]
+        if op == 0x95:                                  # FRAME
+            end = pos + 9 + int.from_bytes(data[pos + 1:pos + 9], "little")
+            write(data[start:end])
+            start = pos = end
+            continue
+        if op == 0x8e or op == 0x8d or op == 0x96:      # BINBYTES8, ...
+            head = pos + 9
+        elif op == 0x42 or op == 0x58:                  # BINBYTES, BINUNICODE
+            head = pos + 5
+        else:
+            break
+        end = head + int.from_bytes(data[pos + 1:head], "little")
+        write(data[start:head])
+        write(memoryview(data)[head:end])
+        start = pos = end
+    if start < n:
+        write(data[start:])
 
 
 class Pickler(_Pickler):
@@ -83,17 +180,81 @@ class Pickler(_Pickler):
         if self._weavepy_active:
             raise RuntimeError(
                 "Pickler.__init__() called while a dump is in progress")
-        _Pickler.__init__(self, file, protocol, fix_imports=fix_imports,
-                          buffer_callback=buffer_callback)
+        init = _Pickler.__init__
+        if init is not _PICKLER_INIT or init.__code__ is not _PICKLER_INIT_CODE:
+            # (A replaced base initializer runs.)
+            init(self, file, protocol, fix_imports=fix_imports,
+                 buffer_callback=buffer_callback)
+            return
+        # `_Pickler.__init__`, its framer left to the first dump the pure
+        # engine runs (`_dump_pure`): the native engine needs none.
+        if protocol is None:
+            protocol = DEFAULT_PROTOCOL
+        if protocol < 0:
+            protocol = HIGHEST_PROTOCOL
+        elif not 0 <= protocol <= HIGHEST_PROTOCOL:
+            raise ValueError("pickle protocol must be <= %d" % HIGHEST_PROTOCOL)
+        if buffer_callback is not None and protocol < 5:
+            raise ValueError("buffer_callback needs protocol >= 5")
+        self._buffer_callback = buffer_callback
+        try:
+            self._file_write = file.write
+        except AttributeError:
+            raise TypeError("file must have a 'write' attribute")
+        self.framer = None
+        self.memo = {}
+        self.proto = int(protocol)
+        self.bin = protocol >= 1
+        self.fast = 0
+        self.fix_imports = fix_imports and protocol < 3
 
     def dump(self, obj):
         if self._weavepy_active:
             raise RuntimeError("Pickler already in use by another dump")
+        if _native_dump is not None:
+            # A pickler as its constructor left it, of a class that adds
+            # nothing the native engine reads: the engine's bytes, and
+            # the memo the dump leaves for the next one (`_PendingMemo`).
+            result = _native_dump(self, obj)
+            if result is not None:
+                data = result[0]
+                self._weavepy_active = True
+                try:
+                    if len(data) <= _FRAME_TARGET:
+                        self._file_write(data)
+                    else:
+                        _write_encoded(self._file_write, data)
+                finally:
+                    self._weavepy_active = False
+                objs = result[1]
+                if objs:
+                    self.memo = _PendingMemo(objs)
+                return
+        return self._dump_pure(obj)
+
+    def _dump_pure(self, obj):
+        # `dump` by the pure engine, which works on a plain dict memo and
+        # writes through a framer.
+        if hasattr(self, "_file_write"):
+            memo = self.memo
+            if type(memo) is _PendingMemo:
+                self.memo = memo._plain()
+            if self.framer is None:
+                framer = self.framer = _Framer(self._file_write)
+                self.write = framer.write
+                self._write_large_bytes = framer.write_large_bytes
         self._weavepy_active = True
         try:
             return _Pickler.dump(self, obj)
         finally:
             self._weavepy_active = False
+
+    def clear_memo(self):
+        # (In place, for whoever holds the memo; a plain dict from here.)
+        memo = self.memo
+        memo.clear()
+        if type(memo) is not dict:
+            self.memo = {}
 
     def save_reduce(self, func, args, state=None, listitems=None,
                     dictitems=None, state_setter=None, *, obj=None):
@@ -223,6 +384,30 @@ class _MethodDescriptor:
 # plain function through the shim descriptor so introspection matches.
 Pickler.dump = _MethodDescriptor(
     Pickler.__dict__["dump"], Pickler, "($self, obj, /)")
+_DUMP = Pickler.__dict__["dump"]
+_DUMP_FUNC = _DUMP._func
+
+
+def _dump_declined(pickler, obj):
+    # `dump` once the native engine has turned the call down: the pure
+    # engine directly, unless `Pickler.dump` was replaced or rewired (the
+    # engine turns every call down then, and the replacement runs).
+    if Pickler.dump is _DUMP and _DUMP._func is _DUMP_FUNC:
+        pickler._dump_pure(obj)
+    else:
+        pickler.dump(obj)
+
+
+# What a subclass of `Pickler` must leave alone for the native engine to
+# stand in for its `dump` (see `_native_dump`): every name the engine's
+# classes define, and the hooks it looks up.
+_PICKLER_HOOKS = (
+    (frozenset(Pickler.__dict__) | frozenset(_Pickler.__dict__)
+     | {"persistent_id", "reducer_override", "dispatch_table",
+        "__getattribute__", "__getattr__", "__setattr__", "__slots__"})
+    - {"__init__", "__module__", "__qualname__", "__doc__", "__dict__",
+       "__weakref__", "__firstlineno__", "__static_attributes__",
+       "__annotations__"})
 
 
 class _StrictStack(list):
@@ -300,6 +485,59 @@ def _strict_load_persid(self):
     self.append(self.persistent_load(pid))
 
 
+class _Replay:
+    """Bytes a native attempt took from an unpickler's file, served again
+    ahead of the file's own reads; once they are spent the unframer
+    reads the file directly again."""
+
+    __slots__ = ("data", "pos", "unframer", "file_read", "file_readline")
+
+    def __init__(self, data, unframer):
+        self.data = data
+        self.pos = 0
+        self.unframer = unframer
+        self.file_read = unframer.file_read
+        self.file_readline = unframer.file_readline
+        unframer.file_read = self.read
+        unframer.file_readline = self.readline
+
+    def _spent(self):
+        unframer = self.unframer
+        unframer.file_read = self.file_read
+        unframer.file_readline = self.file_readline
+        data = self.data
+        rest = data[self.pos:]
+        self.pos = len(data)
+        return rest
+
+    def read(self, n):
+        pos = self.pos
+        data = self.data
+        end = pos + n
+        if 0 <= n and end < len(data):
+            self.pos = end
+            return data[pos:end]
+        rest = self._spent()
+        if n < 0:
+            return rest + self.file_read(n)
+        if len(rest) == n:
+            return rest
+        return rest + self.file_read(n - len(rest))
+
+    def readline(self):
+        data = self.data
+        pos = self.pos
+        newline = b"\n" if isinstance(data, bytes) else "\n"
+        i = data.find(newline, pos)
+        if 0 <= i < len(data) - 1:
+            self.pos = i + 1
+            return data[pos:i + 1]
+        rest = self._spent()
+        if i >= 0:
+            return rest
+        return rest + self.file_readline()
+
+
 class Unpickler(_Unpickler):
     """The accelerator Unpickler: the pure engine wrapped in the C
     module's error discipline (`Modules/_pickle.c`):
@@ -326,15 +564,38 @@ class Unpickler(_Unpickler):
 
     _weavepy_active = False
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, file, *, fix_imports=True, encoding="ASCII",
+                 errors="strict", buffers=None):
         if self._weavepy_active:
             raise RuntimeError(
                 "Unpickler.__init__() called while a load is in progress")
-        _Unpickler.__init__(self, *args, **kwargs)
+        init = _Unpickler.__init__
+        if init is not _UNPICKLER_INIT or init.__code__ is not _UNPICKLER_INIT_CODE:
+            # (A replaced base initializer runs.)
+            self._weavepy_file = None
+            init(self, file, fix_imports=fix_imports, encoding=encoding,
+                 errors=errors, buffers=buffers)
+            return
+        # `_Unpickler.__init__`, the fresh memo stored past its setter's
+        # checks.
+        self._buffers = iter(buffers) if buffers is not None else None
+        self._file_readline = file.readline
+        self._file_read = file.read
+        # (The native engine takes a plain `BytesIO`'s bytes directly.)
+        self._weavepy_file = file
+        self._weavepy_memo = {}
+        self.encoding = encoding
+        self.errors = errors
+        self.proto = 0
+        self.fix_imports = fix_imports
 
     @property
     def memo(self):
-        return self._weavepy_memo
+        memo = self._weavepy_memo
+        if type(memo) is list:
+            # A natively decoded load's memo, in slot order.
+            memo = self._weavepy_memo = dict(enumerate(memo))
+        return memo
 
     @memo.setter
     def memo(self, value):
@@ -356,12 +617,36 @@ class Unpickler(_Unpickler):
         # turn strict).
         if self._weavepy_active:
             raise RuntimeError("Unpickler already in use by another load")
+        prefix = None
+        if _native_load is not None:
+            # An unpickler as its constructor left it: the native engine
+            # takes the pickle's bytes from the file, without passing its
+            # end, and decodes them, leaving the memo for the next load;
+            # or hands back the bytes it took, for the pure engine to go
+            # on from.
+            self._weavepy_active = True
+            try:
+                result = _native_load(self)
+            finally:
+                self._weavepy_active = False
+            if type(result) is tuple:
+                self._weavepy_memo = result[1]
+                self.proto = result[2]
+                return result[0]
+            prefix = result
         if not hasattr(self, "_file_read"):
             raise UnpicklingError(
                 "Unpickler.__init__() was not called by %s.__init__()"
                 % (self.__class__.__name__,)
             )
+        return self._load(prefix)
+
+    def _load(self, prefix):
+        # `load` by the pure engine; `prefix` holds what a native attempt
+        # already read from the file.
         self._unframer = _Unframer(self._file_read, self._file_readline)
+        if prefix:
+            _Replay(prefix, self._unframer)
         raw_read = self._unframer.read
         raw_readline = self._unframer.readline
 
@@ -393,6 +678,7 @@ class Unpickler(_Unpickler):
         self.append = self.stack.append
         self.proto = 0
         dispatch = self.dispatch
+        key = b""
         self._weavepy_active = True
         try:
             while True:
@@ -402,6 +688,17 @@ class Unpickler(_Unpickler):
                 dispatch[key[0]](self)
         except _Stop as stopinst:
             return stopinst.value
+        except KeyError:
+            # C `load`'s default arm: an opcode the table doesn't hold.
+            if key and key[0] not in dispatch:
+                c = key[0]
+                if 0x20 <= c <= 0x7e and c != 0x27 and c != 0x5c:
+                    shown = chr(c)
+                else:
+                    shown = "\\x%02x" % c
+                raise UnpicklingError(
+                    "invalid load key, '%s'." % shown) from None
+            raise
         finally:
             self._weavepy_active = False
 
@@ -447,6 +744,13 @@ def dump(obj, file, protocol=None, *, fix_imports=True, buffer_callback=None):
             buffer_callback=buffer_callback).dump(obj)
 
 
+def _dump_python(obj, file, protocol=None, *, fix_imports=True,
+                 buffer_callback=None):
+    # `dump` after the native engine declined the object.
+    _dump_declined(Pickler(file, protocol, fix_imports=fix_imports,
+                           buffer_callback=buffer_callback), obj)
+
+
 @_BuiltinFunction
 def dumps(obj, protocol=None, *, fix_imports=True, buffer_callback=None):
     if _native_dumps is not None:
@@ -459,8 +763,8 @@ def dumps(obj, protocol=None, *, fix_imports=True, buffer_callback=None):
 
 def _dumps_python(obj, protocol=None, *, fix_imports=True, buffer_callback=None):
     f = _io.BytesIO()
-    Pickler(f, protocol, fix_imports=fix_imports,
-            buffer_callback=buffer_callback).dump(obj)
+    _dump_declined(Pickler(f, protocol, fix_imports=fix_imports,
+                           buffer_callback=buffer_callback), obj)
     res = f.getvalue()
     assert isinstance(res, (bytes, bytearray))
     return res
@@ -471,6 +775,12 @@ def load(file, *, fix_imports=True, encoding="ASCII", errors="strict",
          buffers=None):
     return Unpickler(file, fix_imports=fix_imports, buffers=buffers,
                      encoding=encoding, errors=errors).load()
+
+
+def _load_rest(file, prefix, fix_imports, encoding, errors):
+    # `load` after a native attempt took `prefix` from the file.
+    return Unpickler(file, fix_imports=fix_imports, encoding=encoding,
+                     errors=errors)._load(prefix)
 
 
 @_BuiltinFunction
@@ -513,8 +823,21 @@ else:
     _native_dumps = _make_native_dumps(
         Pickler, _sys, _builtins, _pickle_py, _copyreg)
     del _builtins, _copyreg, _pickle_py
-    # Built-in `dumps` and `loads`, as CPython's are: the native engine's
-    # calls run no Python frame, and the rest take the functions above.
+    # The pickler and unpickler objects' own entries to the engine.
+    try:
+        from _weave_pickle import make_lane as _make_lane
+    except ImportError:
+        pass
+    else:
+        if _native_dumps is not None:
+            _native_dump = _make_lane("dump", _native_dumps, Pickler,
+                                      tuple(_PICKLER_HOOKS))
+        if _native_loads is not None:
+            _native_load = _make_lane("load", _native_loads, Unpickler, ())
+        del _make_lane
+    # Built-in `dump`, `dumps`, `load` and `loads`, as CPython's are: the
+    # native engine's calls run no Python frame, and the rest take the
+    # functions above.
     try:
         from _weave_pickle import make_front as _make_front
     except ImportError:
@@ -525,11 +848,19 @@ else:
                                  _dumps_python)
             if _front is not None:
                 _dumps_py, dumps = dumps, _front
+            _front = _make_front("dump", _native_dumps, Pickler, dump._func,
+                                 _dump_python, _write_encoded)
+            if _front is not None:
+                _dump_py, dump = dump, _front
         if _native_loads is not None:
             _front = _make_front("loads", _native_loads, Unpickler, loads._func,
                                  _loads_python)
             if _front is not None:
                 _loads_py, loads = loads, _front
+            _front = _make_front("load", _native_loads, Unpickler, load._func,
+                                 _load_rest)
+            if _front is not None:
+                _load_py, load = load, _front
         _front = None
         del _make_front, _front
 

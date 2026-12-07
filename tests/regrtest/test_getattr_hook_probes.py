@@ -500,6 +500,36 @@ def changing_class():
             out.append((i, r))
     print("changing", out)
 changing_class()
+
+# The hook's constructor changes class midway, so the new `__init__` gets
+# its native code inside a hook call whose activation the core loop holds:
+# the hook's local still dies before the probe's caller goes on.
+class NoisyB:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        log.append(("del", self.tag))
+
+def switched_constructor():
+    global Noisy
+    first = Noisy
+    w = WithLocal()
+    shapes = set()
+    for cls in (first, NoisyB, first):
+        Noisy = cls
+        for i in range(N):
+            del log[:]
+            r = hasattr(w, "zz")
+            log.append(("after", r))
+            shapes.add(tuple(log))
+            del log[:]
+            r = getattr(w, "zz", 5)
+            log.append(("after", r))
+            shapes.add(tuple(log))
+    Noisy = first
+    del log[:]
+    print("switched", sorted(shapes, key=repr))
+switched_constructor()
 print("done")
 
 
@@ -557,6 +587,7 @@ noisy_arg [(('del', 'arg zz'), ('after', 5)), (('del', 'arg zz'), ('after', Fals
 through [(False, True, None, 4, 1, False, True, 'prop', False, True, 'prop')] 12000
 recursive [(True, False, 'd', 0, False)]
 changing [(0, (False, None)), (2000, (True, 11)), (2100, (True, 12)), (2200, (True, 13)), (2300, (False, None))]
+switched [(('in', 'zz'), ('del', 'zz'), ('after', 5)), (('in', 'zz'), ('del', 'zz'), ('after', False))]
 done
 """
 

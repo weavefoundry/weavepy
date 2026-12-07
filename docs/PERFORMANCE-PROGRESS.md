@@ -5983,6 +5983,109 @@ branch and pull request.
     argument parsing and temporary buffers (`replace` 779 from 1,437,
     CPython 982), set union sizes its result once, and `dict.clear`
     and list `+` work under plain views.
+  - Warm-up in wall time. On eight short standard-library workloads
+    (`pathlib`, `logging`, `urllib.parse`, `argparse`, `fnmatch`,
+    `configparser`, `difflib`, `inspect` loops of 40 to 100 ms) steady
+    state is within 5% to 15% of CPython's instruction count, but the
+    first few hundred iterations take about twice CPython's time: the
+    code runs interpreted until a function has been called about 2,000
+    times, and only 10 to 20 functions compile in such a run. While the
+    code generator's worker thread is idle, the frame JIT now compiles a
+    function at a quarter of that heat (about 500 calls, or 50
+    iterations of a loop), if the function isn't one tier 2 may still
+    take: `pathlib` 30.1 ms from 35.6, `urllib.parse` 33.3 from 40.2,
+    `configparser` 86.0 from 95.2, `logging` 24.2 from 26.2, the other
+    four within 3% either way; 4% to 7% less at four times the
+    iterations, and 5% to 12% more on four of the eight at a quarter
+    (1 to 3 ms: code compiled just before the run ends). The lane is off
+    on a one-core machine, and a busy worker or a start-up phase puts
+    the early look off instead of compiling in line.
+    `WEAVEPY_FRAME_JIT_EARLY` sets the heat per instruction (`0` for
+    none). Measured and left alone: tier 2's analyses cost these
+    workloads 2 to 7 ms each on the main thread, three in four of them
+    rejections, but analyzing a loop-free function later than its
+    twenty-fourth call compiles its caller's loop first, which then
+    never takes the direct call lane (146 instructions an iteration
+    became 266).
+  - Fix: a compiled function that caught an exception, kept it and
+    returned left the kept traceback's frame with no locals
+    (`e.__traceback__.tb_frame.f_locals` was empty). The compiled
+    return checked whether anything else held the locals before it
+    retired the activation, and retiring an activation a kept traceback
+    still names is what hands the locals to its frame object, so the
+    return then released them from under it. A return that retires such
+    an activation now leaves the locals with the frame object and gives
+    the reused slot fresh storage; `frame.clear()` on the traceback's
+    frame still releases them.
+  - Fix: `hasattr(obj, name)` or `getattr(obj, name, default)` in compiled
+    code, whose `__getattr__` hook raised its `AttributeError` on the one
+    call where the hook's activation had been handed to the core loop (a
+    callee of the hook got its native code during the call), ran the
+    finalizers of the hook's locals one statement late: the delivery that
+    swallows the error for the probe didn't stop for the finalizers the
+    dropped traceback queued. It does now, as a return's delivery does.
+    The bug dates from the probe lanes and showed up as a rare failure of
+    `test_getattr_hook_probes.py` under load, more often with early
+    compiles. The test now switches the hook's constructor between two
+    classes, which failed five runs in six before the fix.
+  - Fix: `tracemalloc` lost the traces of warm code. An allocation made
+    by a function evaluated without a frame, or by compiled code, got a
+    traceback missing its innermost frames or no trace at all, in every
+    tier (a function called 3,000 times showed it with both JITs off),
+    and CPython's `test_tracemalloc` failed once functions compiled at a
+    quarter of the old heat. Tracing now counts as an observer, as a
+    trace function or a profiler does: starting it sends warm code back
+    to framed evaluation and stopping it lets the fast paths resume.
+    `test_tracemalloc_warm_code.py` checks the frames at 1 to 30,000
+    calls, for code warmed before tracing starts, and for tracing
+    started inside a hot loop.
+  - Method calls through a descriptor written in Python. `obj.m(x)`,
+    where the class resolves `m` to an instance with a Python `__get__`
+    (a bound-method wrapper, a lazy or caching method descriptor), left
+    compiled code at every call: the method load can't run code, so it
+    declined and the interpreter finished the statement. The frame JIT's
+    method load now calls `__get__` by the direct-call lane it uses for
+    other dunders and leaves the result where the call expects its
+    callee, guarded by the class's attribute version: 0.70 us a call
+    from 2.0 with a callable-object result, 0.49 from 1.48 when
+    `__get__` returns a function. An instance attribute still shadows a
+    non-data descriptor, a `__get__` that raises unwinds from the call
+    site, and finalizers run where the interpreter runs them
+    (`test_descriptor_method_calls.py`).
+  - `pickle` on files and on pickler objects. Only `dumps` and `loads`
+    reached the native engine; `pickle.dump(obj, f)`, `pickle.load(f)`,
+    `Pickler(f).dump(obj)` and `Unpickler(f).load()` ran the pure-Python
+    engine at 40 to 70 times CPython's cost, and `shelve` with them.
+    `dump` and `load` are now native entry points: `dump` encodes and
+    makes one `write` call (0.98 us for a small dict, from 54; CPython
+    1.34), and `load` finds the pickle's end by walking its frames and
+    opcodes over the file's `read`, or straight over the buffer of an
+    exact `io.BytesIO`, then decodes (1.30 us from 80; CPython 1.13). A
+    `Pickler` or `Unpickler` object takes the native engine when it has
+    nothing only the pure engine honors: an empty memo, no
+    `persistent_id`, `reducer_override`, `persistent_load` or
+    `find_class` of its own or from a subclass (the verdict is cached by
+    class version, so a hook added later is seen), a plain-dict
+    `dispatch_table`, protocol 4 or 5. It keeps the memo the encoder
+    built in case a second `dump` follows (`Pickler(f).dump` 4.9 us from
+    54, CPython 2.0; `Unpickler(f).load()` 3.3 from 77, CPython 1.3;
+    `shelve` writes 5.0 and reads 3.3 against 2.1 and 1.0). Both
+    constructors are a single Python frame (`Pickler()` 0.7 us against
+    0.54, `Unpickler()` 1.0 against 0.26). Streams of protocols 0 to 3
+    still decode in the pure engine, at about 26 times CPython's cost.
+  - Fix: a set mutation queued by an element's `__eq__` (a `clear`, `add`
+    or `discard` of a set that a lookup was reading at the time) waits
+    for the set's next in-place change, and several fast paths made that
+    change without applying it first: compiled `s.add(x)`, `s.discard(x)`
+    and `s.remove(x)`, the interpreter's one-probe `add`, `s.pop()`,
+    `s.remove(x)`, the three `_update` methods given an iterable, and
+    `s |= x` and its siblings when they take the general path. The
+    cleared elements then reappeared beside the new one. Each now applies
+    the queue or leaves the call to the method that does. The bug
+    predates this work and showed up once module bodies compiled early
+    (`test_set_deferred_ops.py`, now with a compiled loop over each
+    operation). A read (`len`, iteration, `==`) between the queued
+    mutation and the next in-place change still sees the set as it was.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

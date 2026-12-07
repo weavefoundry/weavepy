@@ -17044,6 +17044,25 @@ pub(crate) fn set_ops_deferred() -> bool {
     SET_DEFERRED_OPS.with(|q| q.try_borrow().map_or(true, |q| !q.is_empty()))
 }
 
+/// Apply the mutations queued against the set `receiver` (see
+/// `SET_DEFERRED_OPS`), if any wait and nothing holds it: an in-place
+/// method or operator that doesn't go through `set_apply_inplace` starts
+/// with this, so that it works on the set as those mutations left it.
+pub(crate) fn settle_set_ops(receiver: &Object) {
+    let Object::Set(s) = receiver else {
+        return;
+    };
+    if !set_ops_pending() {
+        return;
+    }
+    let Ok(mut b) = s.try_borrow_mut() else {
+        return;
+    };
+    for op in take_deferred_set_ops(s) {
+        apply_set_inplace_op(&mut b, op);
+    }
+}
+
 fn take_deferred_set_ops(set: &Rc<RefCell<crate::object::SetData>>) -> Vec<SetInplaceOp> {
     let (drained, dead) = SET_DEFERRED_OPS.with(|q| {
         let mut q = q.borrow_mut();
@@ -17154,6 +17173,9 @@ fn set_discard(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     let v = args
         .get(1)
         .cloned()
@@ -17177,6 +17199,9 @@ fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_pop(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     match set_self(args)? {
         Object::Set(s) => {
             // Sets have no insertion-order contract. Taking the last stored
@@ -17675,6 +17700,9 @@ fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
     }
@@ -17695,6 +17723,9 @@ fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
     }
@@ -17738,6 +17769,9 @@ fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_symmetric_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
     }

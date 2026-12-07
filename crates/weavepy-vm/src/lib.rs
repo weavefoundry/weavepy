@@ -9510,6 +9510,7 @@ impl Interpreter {
         };
         let op = done.op.take();
         let stored = matches!(op, Some(MethodOp::Store));
+        let loaded = matches!(op, Some(MethodOp::Method));
         let result = match (op, result) {
             (Some(MethodOp::Binary(op, inplace, l, r)), Ok(v))
                 if v.is_same(&crate::vm_singletons::not_implemented()) =>
@@ -9567,6 +9568,9 @@ impl Interpreter {
             }
             Ok(v) => {
                 frame.stack.push(v);
+                if loaded {
+                    frame.stack.push(Object::Unbound);
+                }
                 self.release(callable);
                 QuietEntry::Returned { cur_pc: call_pc }
             }
@@ -29572,10 +29576,17 @@ impl Interpreter {
             QuietEntry::Raised { err, .. } => {
                 sw.pending = Some(CoreExit::Stop(LeafStop::Raised(err)));
             }
-            // (An error delivered is raised; kept total.)
+            // A probe swallowed its hook's `AttributeError` (see
+            // `MethodOp::HasAttr`): the caller goes on past the call, after
+            // the finalizers the dropped error's traceback queued (the
+            // hook's locals), as a return's delivery runs them.
             QuietEntry::Returned { cur_pc } => {
                 // SAFETY: as above.
                 unsafe { *sw.last = cur_pc };
+                // SAFETY: see `quiet_run`.
+                if unsafe { (*sw.maybe_dead).get() } {
+                    sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
+                }
             }
             QuietEntry::Stop(stop) => sw.pending = Some(CoreExit::Stop(stop)),
             QuietEntry::Fresh => {}
@@ -39238,7 +39249,10 @@ impl Interpreter {
                 let (O::Set(st), [_, item]) = (&args[0], args) else {
                     return None;
                 };
-                if !Self::leaf_hash_native(item) {
+                // (A mutation an element's `__eq__` queued while another
+                // operation held a set goes first: the full call replays
+                // it.)
+                if !Self::leaf_hash_native(item) || crate::builtins::set_ops_pending() {
                     return None;
                 }
                 let mut m = st.try_borrow_mut().ok()?;
@@ -62006,7 +62020,9 @@ impl Interpreter {
                 BinOpKind::BitOr | BinOpKind::BitAnd | BinOpKind::Sub | BinOpKind::BitXor,
             ) => {
                 // In place on the set itself, walking the side the
-                // operation needs (see `setalg::update`).
+                // operation needs (see `setalg::update`), after any
+                // mutation that waits on it.
+                crate::builtins::settle_set_ops(a);
                 if matches!(b, Object::Set(_) | Object::FrozenSet(_)) && setalg::update(a, b, op) {
                     return Ok(a.clone());
                 }
@@ -86622,6 +86638,10 @@ pub(crate) enum MethodOp {
     /// `getattr(obj, name, default)`'s Python `__getattr__`: an
     /// `AttributeError` it raises is the default.
     GetAttrOr(Object),
+    /// A method load's Python descriptor `__get__` (`obj.attr(...)`, see
+    /// `frame_jit::method_descr`): its result takes an empty self slot
+    /// above it, as the load leaves a value that isn't a plain method.
+    Method,
 }
 
 /// A `__str__` result `r` as `str(obj)` takes it: a string (a `str`
@@ -96284,7 +96304,8 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "close" | "read" | "write" | "pipe" | "sendfile" | "mkdir" | "makedirs"
             | "rmdir" | "rename" | "getpid" | "urandom" | "set_blocking" | "waitpid"
             | "WEXITSTATUS" | "WIFSIGNALED" | "WIFEXITED" | "allocate_lock" | "get_ident"
-            | "get_native_id" | "dumps" | "loads" | "hexlify" | "unhexlify" | "b2a_base64"
+            | "get_native_id" | "dumps" | "loads" | "dump" | "load" | "try_dump" | "try_load"
+            | "hexlify" | "unhexlify" | "b2a_base64"
             | "a2b_base64" | "reader" | "writer" | "_cache_get" | "_cache_put"
             | "make_pattern" | "_update_wrapper_plain" | "_abc_init" | "_abc_register"
             | "is_frozen" | "_new_mapping"

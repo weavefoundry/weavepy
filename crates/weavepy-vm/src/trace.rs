@@ -56,6 +56,15 @@ fn observer_transition(was: bool, is: bool) {
     bump_observer_gen();
 }
 
+/// `tracemalloc` started (`on`) or stopped tracing. While it traces, code
+/// runs as under any other observer: on the general paths, whose
+/// allocation sites register what they build and whose frames are all on
+/// the spine a trace's traceback walks. Warm code's fast paths (lean
+/// activations, frameless leaves, compiled code) do neither.
+pub fn allocation_tracing_changed(on: bool) {
+    observer_transition(!on, on);
+}
+
 /// RFC 0061 (WS1a): monotonically bumped whenever any observer source —
 /// per-thread trace/profile hooks, the all-threads fallbacks, or a
 /// monitoring tool's event mask — changes. Hot paths cache derived
@@ -460,6 +469,7 @@ fn any_observers_active_slow() -> bool {
         || ALL_TRACE_SET.load(Ordering::Acquire)
         || ALL_PROFILE_SET.load(Ordering::Acquire)
         || MONITORING_TOOLS.with(|cell| cell.borrow().union_mask() != 0)
+        || crate::stdlib::tracemalloc_real::is_tracking()
 }
 
 /// True when any audit hook is registered.

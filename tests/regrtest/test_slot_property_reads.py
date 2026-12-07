@@ -6,8 +6,10 @@ after the class changes, over subclasses' layouts), and frames a kept
 traceback or `sys._getframe` reaches after the return; and modules a
 class holds, read through the class (`cls.parser`)."""
 
+import gc
 import sys
 import unittest
+import weakref
 
 
 class Cached:
@@ -288,6 +290,70 @@ class CatchAndReturn(unittest.TestCase):
             self.assertEqual(frame.f_locals["marker"], "inner local")
             self.assertIsNone(tb.tb_next)
         kept.clear()
+
+    def test_kept_traceback_after_compiled_return(self):
+        # Long enough for `inner` to be compiled: a kept exception's frame
+        # still reads the locals the activation returned with.
+        kept.clear()
+        for i in range(12000):
+            c = Catcher()
+            self.assertEqual(c.outer(i % 1000 == 0), (-1, "outer local"))
+        self.assertEqual(len(kept), 12)
+        for e in kept:
+            frame = e.__traceback__.tb_frame
+            self.assertEqual(frame.f_code.co_name, "inner")
+            self.assertEqual(frame.f_locals["marker"], "inner local")
+            self.assertIs(frame.f_locals["keep"], True)
+        kept.clear()
+
+    def test_kept_traceback_frame_clear(self):
+        # `frame.clear()` of a kept traceback's frame releases the locals
+        # the activation returned with, interpreted or compiled.
+        class Payload:
+            zero = 0
+
+        def catcher(payload, keep):
+            try:
+                return 1 // payload.zero
+            except ZeroDivisionError as e:
+                if keep:
+                    kept.append(e)
+                return -1
+
+        def divide(payload):
+            return 1 // payload.zero
+
+        def outer_catcher(payload, keep):
+            # (The handler's frame is the traceback's first of two.)
+            try:
+                return divide(payload)
+            except ZeroDivisionError as e:
+                if keep:
+                    kept.append(e)
+                return -1
+
+        for f in (catcher, outer_catcher):
+            kept.clear()
+            refs = []
+            for i in range(12000):
+                keep = i == 0 or i % 1000 == 999
+                payload = Payload()
+                if keep:
+                    refs.append(weakref.ref(payload))
+                self.assertEqual(f(payload, keep), -1)
+            del payload
+            self.assertEqual(len(kept), 13)
+            gc.collect()
+            for e, ref in zip(kept, refs):
+                tb = e.__traceback__
+                self.assertIs(tb.tb_frame.f_locals["payload"], ref())
+                while tb is not None:
+                    tb.tb_frame.clear()
+                    self.assertEqual(list(tb.tb_frame.f_locals), [])
+                    tb = tb.tb_next
+            gc.collect()
+            self.assertEqual([ref() for ref in refs], [None] * 13)
+            kept.clear()
 
     def test_frame_seen_in_handler(self):
         seen = []

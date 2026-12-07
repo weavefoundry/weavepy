@@ -13,6 +13,7 @@
 
 mod classes;
 mod encode;
+mod lanes;
 
 use crate::shared_value::{SharedSlice, SharedStr};
 use num_bigint::BigInt;
@@ -453,6 +454,14 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     }));
     crate::descr_registry::register_module(&factory, "_weave_pickle");
     dict.insert(DictKey(Object::from_static("make_front")), factory);
+    let factory = Object::Builtin(Rc::new(BuiltinFn {
+        name: "make_lane",
+        binds_instance: false,
+        call: Box::new(lanes::make_lane),
+        call_kw: None,
+    }));
+    crate::descr_registry::register_module(&factory, "_weave_pickle");
+    dict.insert(DictKey(Object::from_static("make_lane")), factory);
     Rc::new(PyModule {
         name: "_weave_pickle".to_owned(),
         filename: None,
@@ -460,9 +469,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     })
 }
 
-/// `make_front(kind, native, cls, full, rest)`: `_pickle.dumps` (`kind`
-/// "dumps") or `_pickle.loads` ("loads") as a built-in function, as
-/// CPython's are. A call the native `try_dumps`/`try_loads` (`native`, made
+/// `make_front(kind, native, cls, full, rest[, aux])`: `_pickle.dumps`
+/// (`kind` "dumps"), `_pickle.loads` ("loads"), `_pickle.dump` ("dump")
+/// or `_pickle.load` ("load") as a built-in function, as CPython's are. A call the native `try_dumps`/`try_loads` (`native`, made
 /// for the pickler or unpickler class `cls`) encodes or decodes returns its
 /// result with no Python frame; one it declines runs the Python function
 /// `rest` (the same signature, without the native attempt), and a call it
@@ -470,6 +479,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 /// functions are held weakly, as the guards hold theirs, so no reference
 /// cycle hides in the closure; the module keeps them.
 fn make_front(args: &[Object]) -> Result<Object, RuntimeError> {
+    let (args, aux) = match args {
+        [args @ .., Object::Function(aux)] if args.len() == 5 => (args, Some(aux)),
+        args => (args, None),
+    };
     let [Object::Str(kind), Object::Builtin(native), Object::Type(cls), Object::Function(full), Object::Function(rest)] =
         args
     else {
@@ -478,6 +491,31 @@ fn make_front(args: &[Object]) -> Result<Object, RuntimeError> {
     let loads = match kind.as_ref() {
         "dumps" => false,
         "loads" => true,
+        // `dump` and `load`: the file's side too (see `lanes::FileFront`).
+        "dump" | "load" => {
+            let loads = kind.as_ref() == "load";
+            let front = Rc::new(lanes::FileFront {
+                loads,
+                ascii: Object::from_static("ASCII"),
+                strict: Object::from_static("strict"),
+                native: native.clone(),
+                cls: Rc::downgrade(cls),
+                full: Rc::downgrade(full),
+                rest: Rc::downgrade(rest),
+                aux: aux.map(Rc::downgrade),
+            });
+            let kw = front.clone();
+            let b = Object::Builtin(Rc::new(BuiltinFn {
+                name: if loads { "load" } else { "dump" },
+                binds_instance: false,
+                call: Box::new(move |a: &[Object]| front.call(a, &[])),
+                call_kw: Some(Box::new(move |a: &[Object], k: &[(String, Object)]| {
+                    kw.call(a, k)
+                })),
+            }));
+            crate::descr_registry::register_module(&b, "_pickle");
+            return Ok(b);
+        }
         _ => return Ok(Object::None),
     };
     let front = Rc::new(Front {
@@ -632,6 +670,12 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
         name: "try_loads",
         binds_instance: false,
         call: Box::new(move |args| {
+            // (A seventh argument, `True`: the memo comes back too, for an
+            // unpickler object.)
+            let (args, keep_memo) = match args {
+                [args @ .., Object::Bool(keep)] if args.len() == 6 => (args, *keep),
+                args => (args, false),
+            };
             let [data, Object::Type(class), Object::Bool(_), Object::Str(encoding), Object::Str(errors), Object::None] =
                 args
             else {
@@ -647,14 +691,27 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
             // request to use the existing unpickler.
             let context = || instances.as_ref()?.context();
             let decoded = match data {
-                Object::Bytes(data) => decode(data, |opcodes| guard.holds(opcodes), &context),
-                // Decoding runs no Python code, so the borrow is safe.
-                Object::ByteArray(data) => {
-                    decode(&data.borrow(), |opcodes| guard.holds(opcodes), &context)
+                Object::Bytes(data) => {
+                    decode_for(data, |opcodes| guard.holds(opcodes), &context, keep_memo)
                 }
+                // Decoding runs no Python code, so the borrow is safe.
+                Object::ByteArray(data) => decode_for(
+                    &data.borrow(),
+                    |opcodes| guard.holds(opcodes),
+                    &context,
+                    keep_memo,
+                ),
                 _ => None,
             };
-            Ok(decoded.map_or(Object::None, |value| Object::new_tuple_array([value])))
+            Ok(match decoded {
+                None => Object::None,
+                Some((value, memo)) if keep_memo => {
+                    let memo = Object::new_list(memo);
+                    crate::gc_trace::track(&memo);
+                    Object::new_tuple_array([value, memo])
+                }
+                Some((value, _)) => Object::new_tuple_array([value]),
+            })
         }),
         call_kw: None,
     })))
@@ -842,6 +899,19 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
         name: "try_dumps",
         binds_instance: false,
         call: Box::new(move |args| {
+            // (Two more arguments for a pickler object: whether the memo
+            // comes back too, and the pickler's own `dispatch_table`.)
+            let (args, export, table) = match args {
+                [args @ .., Object::Bool(export), table] if args.len() == 5 => {
+                    let table = match table {
+                        Object::None => None,
+                        Object::Dict(table) => Some(table.clone()),
+                        _ => return Ok(Object::None),
+                    };
+                    (args, *export, table)
+                }
+                args => (args, false, None),
+            };
             let [value, Object::Type(class), protocol, Object::Bool(_), Object::None] = args else {
                 return Ok(Object::None);
             };
@@ -856,8 +926,17 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
                 return Ok(Object::None);
             }
             let context = || instances.as_ref()?.context();
-            Ok(encode::encode(value, protocol, &context)
-                .map_or(Object::None, |data| Object::Bytes(SharedSlice::from(data))))
+            Ok(
+                match encode::encode_for(value, protocol, &context, export, table) {
+                    None => Object::None,
+                    Some((data, memo)) if export => {
+                        let memo = Object::new_list(memo);
+                        crate::gc_trace::track(&memo);
+                        Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
+                    }
+                    Some((data, _)) => Object::Bytes(SharedSlice::from(data)),
+                },
+            )
         }),
         call_kw: None,
     })))
@@ -1156,6 +1235,10 @@ struct Decoder<'c> {
     /// creation order. Those the result can reach join the cycle collector
     /// once the stream is accepted.
     containers: Vec<Object>,
+    /// The caller takes the memo with the result (an unpickler object, whose
+    /// memo later loads read): every slot keeps its value, so no state
+    /// gives its storage away.
+    keep_memo: bool,
 }
 
 /// A decoder's vectors, kept empty between calls with their capacity, so a
@@ -1201,8 +1284,13 @@ thread_local! {
 }
 
 impl<'c> Decoder<'c> {
-    fn new(context: &'c dyn Fn() -> Option<DecodeContext>, scratch: &mut Scratch) -> Self {
+    fn new(
+        context: &'c dyn Fn() -> Option<DecodeContext>,
+        scratch: &mut Scratch,
+        keep_memo: bool,
+    ) -> Self {
         Self {
+            keep_memo,
             opcodes: Opcodes([false; 256]),
             nodes: std::mem::take(&mut scratch.nodes),
             memo: std::mem::take(&mut scratch.memo),
@@ -1521,6 +1609,9 @@ impl<'c> Decoder<'c> {
     /// accounts for and its one memo slot. Then its storage may move, and
     /// the memo slot (returned, when there is one) must be spent.
     fn movable(&self, count: usize, node: NodeId, holders: usize) -> Option<Option<u32>> {
+        if self.keep_memo {
+            return None;
+        }
         let node = self
             .nodes
             .get(usize::try_from(node.checked_sub(1)?).ok()?)?;
@@ -1866,7 +1957,7 @@ impl<'c> Decoder<'c> {
                     push(stack, (Object::new_tuple(Vec::new()), node))?;
                 }
                 // The pickler writes a state with `__slots__` this way.
-                0x86 if reader.next_is([0x94, BUILD]) => {
+                0x86 if !self.keep_memo && reader.next_is([0x94, BUILD]) => {
                     reader.pos += 2;
                     self.opcode(0x94);
                     self.opcode(BUILD);
@@ -1950,23 +2041,44 @@ impl<'c> Decoder<'c> {
     }
 }
 
+#[cfg(test)]
 fn decode(
     data: &[u8],
     validate: impl FnOnce(&Opcodes) -> bool,
     context: &dyn Fn() -> Option<DecodeContext>,
 ) -> Option<Object> {
+    decode_for(data, validate, context, false).map(|(root, _)| root)
+}
+
+/// The value a protocol 4 or 5 pickle `data` holds, built with no Python
+/// code run, once `validate` accepts the opcodes it used. With `keep_memo`
+/// (an unpickler object's load), the memo's values too, in slot order, as
+/// the unpickler's memo holds them after the load.
+fn decode_for(
+    data: &[u8],
+    validate: impl FnOnce(&Opcodes) -> bool,
+    context: &dyn Fn() -> Option<DecodeContext>,
+    keep_memo: bool,
+) -> Option<(Object, Vec<Object>)> {
     if data.len() < 3 || data[0] != 0x80 || !matches!(data[1], 4 | 5) {
         return None;
     }
     let mut scratch = Scratch::take();
-    let mut decoder = Decoder::new(context, &mut scratch);
+    let mut decoder = Decoder::new(context, &mut scratch, keep_memo);
     let result = decoder
         .parse(data, &mut scratch.stack, &mut scratch.marks)
         // The code of the Python functions that the stream's instructions
         // would run is checked once the stream proves supported. Rejecting
         // it then discards what was built.
         .filter(|_| validate(&decoder.opcodes))
-        .map(|(root, _)| decoder.finish(root));
+        .and_then(|(root, _)| {
+            let mut memo = Vec::new();
+            if keep_memo {
+                memo.try_reserve_exact(decoder.memo.len()).ok()?;
+                memo.extend(decoder.memo.iter().map(|(value, _)| value.clone()));
+            }
+            Some((decoder.finish(root), memo))
+        });
     decoder.recycle(&mut scratch);
     scratch.keep();
     result

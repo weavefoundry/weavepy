@@ -152,6 +152,12 @@ struct Encoder<'a> {
     // Memo positions taken by the default state's temporary tuple and
     // dictionary, to which no later object can refer.
     anonymous: u32,
+    // The memoized values in memo order, for a pickler object that keeps
+    // its memo between dumps (`None` for an anonymous position).
+    export: Option<Vec<Object>>,
+    // A pickler's own `dispatch_table`, consulted in place of
+    // `copyreg.dispatch_table`.
+    table: Option<Rc<RefCell<DictData>>>,
     // Ancestors only, bounded by MAX_DEPTH; ordinary graphs keep this short.
     active: Vec<i64>,
     python_headroom: usize,
@@ -308,6 +314,10 @@ impl Encoder<'_> {
             pins.try_reserve(1).ok()?;
             pins.push(value.clone());
         }
+        if let Some(export) = &mut self.export {
+            export.try_reserve(1).ok()?;
+            export.push(value.clone());
+        }
         Some(())
     }
 
@@ -362,6 +372,10 @@ impl Encoder<'_> {
     fn memoize_anonymous(&mut self) -> Option<()> {
         self.next_index()?;
         self.anonymous += 1;
+        if let Some(export) = &mut self.export {
+            export.try_reserve(1).ok()?;
+            export.push(Object::None);
+        }
         self.writer.write(&[0x94])
     }
 
@@ -759,7 +773,8 @@ impl Encoder<'_> {
         // `copyreg.dispatch_table` is consulted for the instance's class and,
         // when the class itself is saved, for its metaclass.
         let metaclass = class.metaclass.borrow().clone();
-        for (key, _) in context.dispatch_table.borrow().iter() {
+        let table = self.table.as_ref().unwrap_or(&context.dispatch_table);
+        for (key, _) in table.borrow().iter() {
             let Object::Type(registered) = &key.0 else {
                 return None;
             };
@@ -844,22 +859,32 @@ impl Encoder<'_> {
     }
 }
 
-pub(super) fn encode(
+/// `value`'s protocol-`protocol` pickle. With `export` (a pickler object's
+/// dump), the values the dump memoized too, in memo order (`None` for a
+/// position no later object can refer to: an instance's temporary state),
+/// as the pickler's memo holds them after the dump; `table` is a pickler's
+/// own `dispatch_table`, consulted in place of `copyreg.dispatch_table`.
+pub(super) fn encode_for(
     value: &Object,
     protocol: u8,
     context: &dyn Fn() -> Option<InstanceContext>,
-) -> Option<Vec<u8>> {
+    export: bool,
+    table: Option<Rc<RefCell<DictData>>>,
+) -> Option<(Vec<u8>, Vec<Object>)> {
     encode_with_context(
         value,
         protocol,
         crate::recursion::recursion_limit().saturating_sub(crate::recursion::current_depth()),
         context,
+        export,
+        table,
     )
 }
 
 #[cfg(test)]
 fn encode_with_headroom(value: &Object, protocol: u8, python_headroom: usize) -> Option<Vec<u8>> {
-    encode_with_context(value, protocol, python_headroom, &|| None)
+    encode_with_context(value, protocol, python_headroom, &|| None, false, None)
+        .map(|(data, _)| data)
 }
 
 fn encode_with_context(
@@ -867,7 +892,9 @@ fn encode_with_context(
     protocol: u8,
     python_headroom: usize,
     context: &dyn Fn() -> Option<InstanceContext>,
-) -> Option<Vec<u8>> {
+    export: bool,
+    table: Option<Rc<RefCell<DictData>>>,
+) -> Option<(Vec<u8>, Vec<Object>)> {
     if !matches!(protocol, 4 | 5) {
         return None;
     }
@@ -887,6 +914,8 @@ fn encode_with_context(
         memo,
         pins: crate::sync::threads_started().then(Vec::new),
         anonymous: 0,
+        export: export.then(Vec::new),
+        table,
         active: Vec::new(),
         python_headroom,
         context,
@@ -915,7 +944,10 @@ fn encode_with_context(
     }
     done?;
     OUTPUT_HINT.with(|h| h.set((encoder.writer.output.len(), last)));
-    Some(encoder.writer.output)
+    Some((
+        encoder.writer.output,
+        encoder.export.take().unwrap_or_default(),
+    ))
 }
 
 /// The largest memo table and output reservation kept between calls.

@@ -52,4 +52,53 @@ for _ in range(200):
         f.add(K(j))
         f.add(K(-j - 1))
         assert len(f) == 2, f
+
+
+def hot(n):
+    """The same from code that runs long enough to be compiled: an
+    instance key, a `str` key and a `discard` each apply the waiting
+    mutation first."""
+    global victim
+    for _ in range(n):
+        defer_clear()
+        k = K(7)
+        victim.add(k)
+        assert victim == {k}, victim
+        defer_clear()
+        victim.add("x")
+        assert victim == {"x"}, victim
+        defer_clear()
+        victim.discard(3)
+        assert not victim, victim
+        defer_clear()
+        try:
+            victim.remove(3)
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("remove found a key")
+        victim.add(5)
+        assert victim == {5}, victim
+        defer_clear()
+        victim |= {3}
+        assert victim == {3}, victim
+        defer_clear()
+        victim -= {3}
+        assert not victim, victim
+        defer_clear()
+        victim.difference_update([3])
+        assert not victim, victim
+        defer_clear()
+        victim.update((4,))
+        assert victim == {4}, victim
+        defer_clear()
+        try:
+            victim.pop()
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("pop found a key")
+
+
+hot(6000)
 print("ok")

@@ -377,11 +377,15 @@ pub fn start_tracing(nframe: u32) {
         s.nframe = nframe.max(1);
         s.enabled = true;
     });
-    TRACING.store(true, Ordering::Relaxed);
+    if !TRACING.swap(true, Ordering::Relaxed) {
+        crate::trace::allocation_tracing_changed(true);
+    }
 }
 
 fn stop_tracing() {
-    TRACING.store(false, Ordering::Relaxed);
+    if TRACING.swap(false, Ordering::Relaxed) {
+        crate::trace::allocation_tracing_changed(false);
+    }
     with_state(|s| {
         s.enabled = false;
         s.live.clear();
