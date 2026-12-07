@@ -466,12 +466,15 @@ impl Source for Buffer<'_> {
 /// `readline` serve small reads, without a call for each; `reads` takes
 /// what the read-ahead doesn't serve (a read of half a buffer or more).
 struct Ahead<'a> {
+    // (Read only where a file has a read-ahead to scan.)
+    #[cfg_attr(not(unix), allow(dead_code))]
     file: &'a crate::object::PyFile,
     reads: Reads<'a>,
 }
 
 /// The most [`Ahead`] asks of the read-ahead at once: under half of the
 /// smallest buffer a stream has.
+#[cfg_attr(not(unix), allow(dead_code))]
 const AHEAD: usize = 4096;
 
 impl<'a> Ahead<'a> {
