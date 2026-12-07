@@ -6071,8 +6071,7 @@ branch and pull request.
     54, CPython 2.0; `Unpickler(f).load()` 3.3 from 77, CPython 1.3;
     `shelve` writes 5.0 and reads 3.3 against 2.1 and 1.0). Both
     constructors are a single Python frame (`Pickler()` 0.7 us against
-    0.54, `Unpickler()` 1.0 against 0.26). Streams of protocols 0 to 3
-    still decode in the pure engine, at about 26 times CPython's cost.
+    0.54, `Unpickler()` 1.0 against 0.26).
   - Fix: a set mutation queued by an element's `__eq__` (a `clear`, `add`
     or `discard` of a set that a lookup was reading at the time) waits
     for the set's next in-place change, and several fast paths made that
@@ -6086,6 +6085,109 @@ branch and pull request.
     (`test_set_deferred_ops.py`, now with a compiled loop over each
     operation). A read (`len`, iteration, `==`) between the queued
     mutation and the next in-place change still sees the set as it was.
+  - `pickle` protocols 0 to 3. The native engine wrote and read
+    protocols 4 and 5 only. An older protocol, which `shelve` files,
+    caches written with `protocol=2` for Python 2 readers and many
+    on-disk formats still use, ran the pure-Python engine: `dumps` at 29
+    to 125 times CPython's cost and `loads` at 60 to 165 times for
+    protocols 1 to 3, 10 to 59 times for protocol 0. The encoder now
+    writes every protocol in the C pickler's exact bytes: no frames and
+    `BINPUT` memo slots below protocol 4, `GLOBAL` lines with the
+    Python 2 names `fix_imports` asks for below protocol 3, `bytes`
+    through `_codecs.encode` below protocol 3, and below protocol 2
+    instances through `copyreg._reconstructor`, text integers and
+    floats, and at protocol 0 escaped strings and one `APPEND` or
+    `SETITEM` an item. The decoder reads those streams, with or without
+    a `PROTO` header, when their memo slots are written in order, and
+    leaves the rest to the pure engine: Python 2 `STRING` opcodes,
+    `pickletools.optimize` output, `INST` and `OBJ`, extension codes,
+    persistent IDs. The helpers such a stream names are guarded, so a
+    replaced `copyreg._reconstructor` or `_codecs.encode` is called, and
+    a `find_class` override sees every global. Against CPython
+    (in parentheses), in microseconds: protocol 2 `dumps` of a small dict
+    0.62 (0.91), of 100 ints 0.95 (1.68), of 20 instances 6.8 (12.6);
+    `loads` 0.65 (0.62), 1.11 (1.28) and 8.4 (7.3). Protocol 0: `dumps`
+    of the instances 20.7 (39.6), `loads` 14.4 (23.5). The widest gaps
+    left are `loads` of slotted instances (11.3 against 6.9) and of
+    `bytes` below protocol 3 (2.3 against 1.5).
+    `test_pickle_old_protocols.py` holds digests of the C pickler's
+    output for 30 values at each protocol, and the exception type the C
+    unpickler raises at every truncation of five of them.
+  - `pickle.load` from a file opened with `open(path, "rb")` walked an
+    unframed pickle with one `read` call an opcode and one an argument
+    (protocols 0 to 3: 114 us for an 836-byte pickle that `loads`
+    decodes in 10; a framed one costs two reads). The walk now scans
+    the file's read-ahead buffer for whole instructions and takes them
+    in one step, as the C unpickler does with `peek`, and an
+    `io.BytesIO` buffer is scanned the same way in one pass: 10.6 us
+    from a file and 10.6 from a `BytesIO` (CPython 7.9 and 24). A pipe
+    is read no further than the pickle's end.
+  - Fix: a NaN pickled at a binary protocol carried WeavePy's identity
+    tag in its payload (`G` then `7ffc00002a5c3d71`), where
+    `struct.pack` and CPython write the canonical `7ff8000000000000`.
+    The encoder strips the tag and the decoder gives a canonical NaN a
+    fresh one, as `struct.unpack` does. Also matched to the C pickler:
+    a list of exactly 1,001 or 2,001 items closes its last batch with
+    `APPENDS`, not `APPEND`, and a dict of a multiple of 1,000 entries
+    writes the empty batch the C loop writes (the streams loaded the
+    same either way).
+  - An attribute site that sees more receiver classes than its caches
+    hold fell off a cliff. Each cache is keyed by one class (four for a
+    polymorphic site), so the fifth class's read went down the whole
+    miss chain, was resolved by the core loop's helper, and then pushed
+    another class's entry out: about 1,900 instructions for a read in
+    compiled code and 3,600 for a property, at every read. `ast.walk`
+    reads `node._fields` off twenty node classes at one site; a visitor's
+    `node.accept(self)` and a base class's `__init__` do the same with
+    calls and stores. Such a site now takes a megamorphic lane first
+    (`mega_read` and `method_mega` in `frame_jit.rs`): a table shared by
+    every site maps a class version and an interned name to the
+    instance's place for it (a dict position or a `__slots__` member),
+    and anything else is answered from the class's own attribute cache
+    (`inst_attr_mega`, `inst_method_mega`, `inst_property_mega`): a
+    class value no access binds, a plain method the instance doesn't
+    shadow, or a property whose pure leaf getter is evaluated in place.
+    A site whose reads the lane mostly can't answer retires it. The
+    class cache also learned exact tuples, `bytes`, big ints and sets as
+    class values (`LeafAttrKind::ValueAt`, which holds the value's place
+    on the MRO, not a reference), which the interpreter's read left to
+    the full handler (5,950 instructions a read against CPython's 310).
+    Against CPython 3.13 in the container, over 800,000 reads at one
+    site: a class tuple over 8 and 20 classes went from 11.0 and 12.2
+    times its time to 2.0 and 2.3; an instance attribute over 20 classes
+    from 6.5 to 1.4; a method call over 8 and 20 classes from 2.5 and
+    3.7 to 1.6 and 1.9; a property over 4, 8 and 20 classes from 2.7,
+    10.3 and 11.8 to 1.8, 1.8 and 1.9; a `__slots__` member over 20
+    classes from 3.3 to 1.4. `test_megamorphic_attribute_sites.py` covers
+    each kind at twelve classes, and what changes under a warm site: a
+    descriptor added or removed, an instance that shadows, a late
+    `__getattr__`, `__getattribute__` or `__setattr__`, a deleted
+    attribute, an unset slot, a replaced `__dict__` and a reassigned
+    `__class__`.
+  - `self.x = v` at a site that stores into instances of several classes
+    (a base class's `__init__` or setter) cost 2.5 times CPython from the
+    second class on, in both tiers: the site's one shortcut named another
+    class, so each store validated the class and looked the name up
+    three times. A store site now keeps a place per class version in its
+    polymorphic entries (`store_poly_note`, `core_store_other`), and the
+    shared table takes over past four classes: 0.86 and 0.97 of
+    CPython's time over 4 and 20 classes, from 2.5 and 2.6, and the
+    interpreter alone runs them in 51 ms where it took 87.
+  - `getattr(obj, name)` over many classes and names (`ast.iter_fields`)
+    kept its per-class answers in a 64-entry table that twenty classes'
+    fields overflowed; it holds 512.
+  - A megamorphic site's class values (a class tuple such as `_fields`)
+    had no entry in the shared table, so each read went through the
+    class's own attribute cache and its checks. The table now holds them
+    too: a class version and a name map to the value's place on the MRO,
+    and an instance that could shadow the name declines. A site in
+    megamorphic mode also consults the table as soon as its first cache
+    misses, ahead of the polymorphic entries it would miss anyway. The
+    end of a `for` loop over a tuple that something else still holds (a
+    class's `_fields`) is taken in the loop's helper, where it went
+    through the general iterator step. A walk that reads `node._fields`
+    and loops over it for twenty node classes went from 1,873 to 1,603
+    instructions a node.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

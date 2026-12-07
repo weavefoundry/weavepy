@@ -5,7 +5,10 @@ object, and every hook (`persistent_id`, `dispatch_table`,
 `reducer_override`, `find_class`, subclasses) still in charge."""
 import copyreg
 import io
+import os
 import pickle
+import tempfile
+import threading
 import unittest
 
 
@@ -612,6 +615,74 @@ class LoadTests(unittest.TestCase):
 
         got = Renaming(io.BytesIO(data)).load()
         self.assertIs(type(got[0]), Tagged)
+
+    def test_disk_files_keep_their_position(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "many.pickle")
+            for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+                values = values_for(proto)
+                ends = []
+                with open(path, "wb") as f:
+                    for value in values:
+                        pickle.dump(value, f, proto)
+                        ends.append(f.tell())
+                        f.write(b"a line\nmore")
+                for mode, buffering in (("rb", -1), ("r+b", -1), ("rb", 0),
+                                        ("rb", 16), ("rb", 1 << 16)):
+                    with self.subTest(proto=proto, mode=mode,
+                                      buffering=buffering):
+                        with open(path, mode, buffering=buffering) as f:
+                            for value, end in zip(values, ends):
+                                back = pickle.load(f)
+                                self.assertEqual(type(back), type(value))
+                                self.assertEqual(back, value)
+                                self.assertEqual(f.tell(), end)
+                                self.assertEqual(f.readline(), b"a line\n")
+                                self.assertEqual(f.read(4), b"more")
+                            self.assertEqual(f.read(), b"")
+                            self.assertRaises(EOFError, pickle.load, f)
+                with open(path, "rb") as f:
+                    for value, end in zip(values, ends):
+                        self.assertEqual(pickle.Unpickler(f).load(), value)
+                        self.assertEqual(f.tell(), end)
+                        self.assertEqual(f.peek(6)[:6], b"a line")
+                        f.seek(end + 11)
+                # A pickle cut short leaves the file at its end.
+                with open(path, "r+b") as f:
+                    f.truncate(ends[-1] - 1)
+                    f.seek(ends[-2] + 11)
+                    with self.assertRaises((EOFError, pickle.UnpicklingError)):
+                        pickle.load(f)
+
+    def test_pipes_are_read_no_further_than_the_pickle(self):
+        r, w = os.pipe()
+        value = {"k": [1, 2.5, "text", b"bytes", (None, True)], "p": Point(1, 2)}
+        with open(r, "rb") as rf, open(w, "wb") as wf:
+            for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+                # (Nothing follows the pickle yet: a read past its end
+                # would wait forever.)
+                pickle.dump(value, wf, proto)
+                wf.flush()
+                self.assertEqual(pickle.load(rf), value)
+                pickle.dump(value, wf, proto)
+                wf.write(b"x")
+                wf.flush()
+                self.assertEqual(pickle.Unpickler(rf).load(), value)
+                self.assertEqual(rf.read(1), b"x")
+            # A pickle that arrives in pieces.
+            data = pickle.dumps(list(range(3000)), 2)
+
+            def feed():
+                for i in range(0, len(data), 1000):
+                    wf.write(data[i:i + 1000])
+                    wf.flush()
+
+            t = threading.Thread(target=feed)
+            t.start()
+            try:
+                self.assertEqual(pickle.load(rf), list(range(3000)))
+            finally:
+                t.join()
 
     def test_find_class_follows_the_loaded_protocol(self):
         # A dotted name resolves only once the unpickler has loaded a

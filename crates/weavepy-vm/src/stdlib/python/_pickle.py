@@ -133,7 +133,7 @@ def _write_encoded(write, data):
     bytes-like object's header and payload (which the stream holds
     outside the frames) on their own."""
     n = len(data)
-    if n <= _FRAME_TARGET:
+    if n <= _FRAME_TARGET or data[1] < 4:   # (no frames below protocol 4)
         write(data)
         return
     start = 0
@@ -819,9 +819,12 @@ else:
     import builtins as _builtins
     import copyreg as _copyreg
     _pickle_py = _sys.modules["pickle"]
-    _native_loads = _make_native_loads(Unpickler, _sys, _builtins, _pickle_py)
+    import _codecs
+    _native_loads = _make_native_loads(
+        Unpickler, _sys, _builtins, _pickle_py, _copyreg, _codecs)
     _native_dumps = _make_native_dumps(
-        Pickler, _sys, _builtins, _pickle_py, _copyreg)
+        Pickler, _sys, _builtins, _pickle_py, _copyreg, _codecs)
+    del _codecs
     del _builtins, _copyreg, _pickle_py
     # The pickler and unpickler objects' own entries to the engine.
     try:

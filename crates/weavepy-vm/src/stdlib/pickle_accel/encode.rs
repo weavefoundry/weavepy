@@ -1,5 +1,10 @@
-//! Speculative protocol-4/5 encoding for exact built-in data and for
+//! Speculative encoding at every protocol for exact built-in data and for
 //! instances of plain classes that use the default object reduction.
+//! (Protocols below 4 write no frames, number their memo slots with a PUT,
+//! name a class with `GLOBAL`, and give every string a four-byte length;
+//! below 3 `bytes` is a call of `_codecs.encode`; below 2 an instance is a
+//! call of `copyreg._reconstructor`, a long integer is text and a tuple
+//! stands between MARK and TUPLE; protocol 0 is text throughout.)
 //!
 //! This module never invokes Python callbacks. Unsupported graphs discard the
 //! private byte buffer and return to the existing pickler. The caller must first
@@ -21,6 +26,8 @@ use crate::sync::{Rc, RefCell};
 use crate::types::{PyInstance, TypeObject};
 
 const FRAME_TARGET: usize = 65_536;
+/// [`Framer::frame_start`] at a protocol without frames: none ever opens.
+const UNFRAMED: usize = usize::MAX;
 const MAX_DEPTH: usize = 128;
 
 #[inline(always)]
@@ -37,7 +44,18 @@ fn extend(output: &mut Vec<u8>, data: &[u8]) -> Option<()> {
 struct Framer {
     output: Vec<u8>,
     frame_start: Option<usize>,
+    /// Below protocol 4: no frames ([`UNFRAMED`]), and no one-byte or
+    /// eight-byte string lengths.
+    legacy: bool,
 }
+
+/// The memo identity of the string `"latin1"` that names the codec of a
+/// `bytes` object below protocol 3 (one object in the pickler, so written
+/// once), and of the one-character string for byte 0 (CPython keeps one
+/// string per Latin-1 character; byte `b`'s is `LATIN1_CHAR - b`). No
+/// object's address is negative.
+const LATIN1_NAME: i64 = -1;
+const LATIN1_CHAR: i64 = -2;
 
 impl Framer {
     #[inline(always)]
@@ -61,6 +79,9 @@ impl Framer {
         let Some(start) = self.frame_start else {
             return;
         };
+        if start == UNFRAMED {
+            return;
+        }
         if force || self.output.len() - (start + 9) >= FRAME_TARGET {
             self.end_frame(start);
         }
@@ -97,9 +118,34 @@ impl Framer {
         }
     }
 
+    /// Protocol 0's UNICODE: the text in `raw-unicode-escape`, with the
+    /// characters that form would lose or that end the line escaped too,
+    /// as the C pickler writes it.
+    #[cold]
+    #[inline(never)]
+    fn raw_unicode(&mut self, text: &str) -> Option<()> {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        out.try_reserve(text.len() + 2).ok()?;
+        out.push(b'V');
+        for ch in text.chars() {
+            let code = u32::from(ch);
+            if code >= 0x1_0000 {
+                write!(out, "\\U{code:08x}").ok()?;
+            } else if code >= 256 || matches!(ch, '\\' | '\0' | '\n' | '\r' | '\x1a') {
+                write!(out, "\\u{code:04x}").ok()?;
+            } else {
+                out.push(code as u8);
+            }
+        }
+        out.push(b'\n');
+        self.write(&out)
+    }
+
     fn data(&mut self, value: &[u8], unicode: bool) -> Option<()> {
         let len = value.len();
-        if len <= 255 {
+        // (Protocols 2 and 3 have no SHORT_BINUNICODE.)
+        if len <= 255 && !(unicode && self.legacy) {
             self.write(&[if unicode { 0x8c } else { b'C' }, len as u8])?;
             return self.write(value);
         }
@@ -108,6 +154,8 @@ impl Framer {
             header[0] = if unicode { b'X' } else { b'B' };
             header[1..5].copy_from_slice(&len.to_le_bytes());
             5
+        } else if self.legacy {
+            return None;
         } else {
             header[0] = if unicode { 0x8d } else { 0x8e };
             header[1..].copy_from_slice(&(len as u64).to_le_bytes());
@@ -129,6 +177,16 @@ impl Framer {
 pub(super) struct InstanceContext {
     pub(super) modules: Rc<RefCell<DictData>>,
     pub(super) dispatch_table: Rc<RefCell<DictData>>,
+    /// `_compat_pickle`'s `REVERSE_NAME_MAPPING` and
+    /// `REVERSE_IMPORT_MAPPING`, by which protocol 2 renames a class for
+    /// Python 2 under `fix_imports`.
+    pub(super) reverse: Option<[Rc<RefCell<DictData>>; 2]>,
+    /// `copyreg._reconstructor`, by which protocols 0 and 1 rebuild an
+    /// instance, when the pickler would find it under that name.
+    pub(super) reconstructor: Option<Object>,
+    /// `codecs.encode`, by which protocols below 3 rebuild `bytes`, when
+    /// the pickler would find it as `_codecs.encode`.
+    pub(super) encode: Option<Object>,
 }
 
 struct ClassPlan {
@@ -136,12 +194,80 @@ struct ClassPlan {
     qualname: Object,
     slot_names: Vec<Object>,
     has_dict: bool,
+    /// Below protocol 4, the class's `GLOBAL` instruction.
+    global: Vec<u8>,
+}
+
+/// `GLOBAL module\nname\n` for an object a protocol below 4 names that
+/// way, as `fix_imports` renames it for Python 2 below protocol 3; `None`
+/// where the pickler writes something else or fails: a nested class (a
+/// `getattr` reduction), or a name protocol 2 can't spell (not ASCII).
+fn legacy_global(
+    context: &InstanceContext,
+    protocol: u8,
+    fix_imports: bool,
+    module: &str,
+    name: &str,
+) -> Option<Vec<u8>> {
+    fn pair(value: &Object) -> Option<(&str, &str)> {
+        let Object::Tuple(pair) = value else {
+            return None;
+        };
+        let mut pair = pair.iter();
+        match (pair.next(), pair.next(), pair.next()) {
+            (Some(Object::Str(m)), Some(Object::Str(n)), None) => Some((m.as_ref(), n.as_ref())),
+            _ => None,
+        }
+    }
+    if name.contains('.') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut spell = |module: &str, name: &str| {
+        if module.contains('\n')
+            || name.contains('\n')
+            || (protocol < 3 && !(module.is_ascii() && name.is_ascii()))
+        {
+            return None;
+        }
+        out.try_reserve_exact(module.len() + name.len() + 3).ok()?;
+        out.push(b'c');
+        out.extend_from_slice(module.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
+        Some(())
+    };
+    if protocol < 3 && fix_imports {
+        let [names, imports] = context.reverse.as_ref()?;
+        let names = names.borrow();
+        let mut renamed = None;
+        for (key, value) in names.iter() {
+            if pair(&key.0)? == (module, name) {
+                renamed = Some(pair(value)?);
+                break;
+            }
+        }
+        match renamed {
+            Some((module, name)) => spell(module, name)?,
+            None => match classes::pure_get(&imports.borrow(), module)? {
+                Some(Object::Str(mapped)) => spell(mapped.as_ref(), name)?,
+                Some(_) => return None,
+                None => spell(module, name)?,
+            },
+        }
+    } else {
+        spell(module, name)?;
+    }
+    Some(out)
 }
 
 struct Encoder<'a> {
     writer: Framer,
-    // The protocol written (4 or 5).
+    // The protocol written (0 to 5).
     protocol: u8,
+    // Protocol 2's `fix_imports`.
+    fix_imports: bool,
     // Memo positions by object identity.
     memo: MemoTable,
     // Pins prevent another thread's container mutation from releasing an
@@ -328,7 +454,137 @@ impl Encoder<'_> {
             self.memo.insert(slot, id, index);
         }
         self.pin(value)?;
-        self.writer.write(&[0x94])
+        self.put(index)
+    }
+
+    /// MEMOIZE, or below protocol 4 the PUT of memo position `index` (the
+    /// next one).
+    #[inline(always)]
+    fn put(&mut self, index: u32) -> Option<()> {
+        if self.protocol >= 4 {
+            return self.writer.write(&[0x94]);
+        }
+        self.put_legacy(index)
+    }
+
+    /// [`Self::put`] below protocol 4, out of line: the protocols 4 and 5
+    /// writers that call it stay as small as they were.
+    #[cold]
+    #[inline(never)]
+    fn put_legacy(&mut self, index: u32) -> Option<()> {
+        if self.protocol == 0 {
+            return self.writer.write(format!("p{index}\n").as_bytes());
+        }
+        if let Ok(index) = u8::try_from(index) {
+            self.writer.write(&[b'q', index])
+        } else {
+            self.writer.write(b"r")?;
+            self.writer.write(&index.to_le_bytes())
+        }
+    }
+
+    /// Memoize a string the pickler makes for a `bytes` object below
+    /// protocol 3, just written: under `id` when it is one of the strings
+    /// that pickler would meet again, else at a position nothing refers to.
+    fn memoize_made(&mut self, id: Option<i64>) -> Option<()> {
+        let index = self.next_index()?;
+        match id {
+            Some(id) => {
+                if let Err(slot) = self.memo.find(id)? {
+                    self.memo.insert(slot, id, index);
+                }
+            }
+            None => self.anonymous += 1,
+        }
+        if let Some(export) = &mut self.export {
+            export.try_reserve(1).ok()?;
+            export.push(Object::None);
+        }
+        self.put(index)
+    }
+
+    /// A string as a protocol below 4 writes one, unmemoized.
+    fn text(&mut self, text: &str) -> Option<()> {
+        if self.protocol == 0 {
+            self.writer.raw_unicode(text)
+        } else {
+            self.writer.data(text.as_bytes(), true)
+        }
+    }
+
+    /// `save_global` for `object`, which the pickler finds as
+    /// `module.name`: a GET when it is memoized, else its `GLOBAL`.
+    #[inline(never)]
+    fn save_named(&mut self, object: &Object, module: &str, name: &str) -> Option<()> {
+        let id = identity(object);
+        if let Some(index) = self.memo.get(id) {
+            return self.get(index);
+        }
+        if self.resolved.is_none() {
+            self.resolved = Some((self.context)()?);
+        }
+        let global = legacy_global(
+            self.resolved.as_ref()?,
+            self.protocol,
+            self.fix_imports,
+            module,
+            name,
+        )?;
+        self.writer.write(&global)?;
+        self.memoize(object, id)
+    }
+
+    /// `bytes` below protocol 3, as the C pickler reduces it:
+    /// `_codecs.encode(text, "latin1")`, or `bytes()` for an empty one.
+    #[cold]
+    #[inline(never)]
+    fn save_bytes_legacy(&mut self, value: &Object, bytes: &[u8]) -> Option<()> {
+        let id = identity(value);
+        if let Some(index) = self.memo.get(id) {
+            return self.get(index);
+        }
+        if self.resolved.is_none() {
+            self.resolved = Some((self.context)()?);
+        }
+        if bytes.is_empty() {
+            let kind = Object::Type(crate::builtin_types::builtin_types().bytes_.clone());
+            self.save_named(&kind, "builtins", "bytes")?;
+            self.writer.write(if self.protocol == 0 {
+                &b"(t"[..]
+            } else {
+                &b")"[..]
+            })?;
+        } else {
+            let encode = self.resolved.as_ref()?.encode.clone()?;
+            self.save_named(&encode, "_codecs", "encode")?;
+            if self.protocol < 2 {
+                self.writer.write(b"(")?;
+            }
+            let made = match bytes {
+                [byte] => Some(LATIN1_CHAR - i64::from(*byte)),
+                _ => None,
+            };
+            match made.and_then(|id| self.memo.get(id)) {
+                Some(index) => self.get(index)?,
+                None => {
+                    let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
+                    self.text(&text)?;
+                    self.memoize_made(made)?;
+                }
+            }
+            match self.memo.get(LATIN1_NAME) {
+                Some(index) => self.get(index)?,
+                None => {
+                    self.text("latin1")?;
+                    self.memoize_made(Some(LATIN1_NAME))?;
+                }
+            }
+            self.writer
+                .write(&[if self.protocol >= 2 { 0x86 } else { b't' }])?;
+            self.memoize_anonymous()?;
+        }
+        self.writer.write(b"R")?;
+        self.memoize(value, id)
     }
 
     /// GET for a memoized `value` (reporting `true`), or else `write` it
@@ -350,7 +606,7 @@ impl Encoder<'_> {
                 write(&mut self.writer)?;
                 self.memo.insert(slot, id, next);
                 self.pin(value)?;
-                self.writer.write(&[0x94])?;
+                self.put(next)?;
                 Some(false)
             }
         }
@@ -370,22 +626,32 @@ impl Encoder<'_> {
     }
 
     fn memoize_anonymous(&mut self) -> Option<()> {
-        self.next_index()?;
+        let index = self.next_index()?;
         self.anonymous += 1;
         if let Some(export) = &mut self.export {
             export.try_reserve(1).ok()?;
             export.push(Object::None);
         }
-        self.writer.write(&[0x94])
+        self.put(index)
     }
 
     fn get(&mut self, index: u32) -> Option<()> {
+        if self.protocol == 0 {
+            return self.get_text(index);
+        }
         if let Ok(index) = u8::try_from(index) {
             self.writer.write(&[b'h', index])
         } else {
             self.writer.write(b"j")?;
             self.writer.write(&index.to_le_bytes())
         }
+    }
+
+    /// Protocol 0's GET.
+    #[cold]
+    #[inline(never)]
+    fn get_text(&mut self, index: u32) -> Option<()> {
+        self.writer.write(format!("g{index}\n").as_bytes())
     }
 
     fn long(&mut self, data: &[u8]) -> Option<()> {
@@ -399,7 +665,50 @@ impl Encoder<'_> {
         self.writer.write(data)
     }
 
+    /// A long integer below protocol 2: text. (Past the default limit on
+    /// an integer's digits `repr` raises, which is the Python pickler's to
+    /// do.)
+    #[cold]
+    #[inline(never)]
+    fn long_text(&mut self, value: &num_bigint::BigInt) -> Option<()> {
+        if value.bits() > 14_000 {
+            return None;
+        }
+        self.writer.write(format!("L{value}L\n").as_bytes())
+    }
+
+    /// Protocol 0's FLOAT: the value's `repr`.
+    #[cold]
+    #[inline(never)]
+    fn float_text(&mut self, value: f64) -> Option<()> {
+        let mut text = String::from("F");
+        crate::object::write_float_repr(&mut text, value).ok()?;
+        text.push('\n');
+        self.writer.write(text.as_bytes())
+    }
+
+    /// An integer below protocol 2 where it is text: INT within four
+    /// signed bytes at protocol 0, and LONG beyond them at both. `None`
+    /// for one written as the later protocols write it.
+    #[cold]
+    #[inline(never)]
+    fn integer_text(&mut self, value: i64) -> Option<Option<()>> {
+        let small = i32::try_from(value).is_ok();
+        if self.protocol == 0 && small {
+            return Some(self.writer.write(format!("I{value}\n").as_bytes()));
+        }
+        if !small {
+            return Some(self.writer.write(format!("L{value}L\n").as_bytes()));
+        }
+        None
+    }
+
     fn integer(&mut self, value: i64) -> Option<()> {
+        if self.protocol < 2 {
+            if let Some(done) = self.integer_text(value) {
+                return done;
+            }
+        }
         if let Ok(value) = u8::try_from(value) {
             self.writer.write(&[b'K', value])
         } else if let Ok(value) = u16::try_from(value) {
@@ -439,24 +748,44 @@ impl Encoder<'_> {
         self.enter(depth)?;
         match value {
             Object::None => self.writer.write(b"N"),
+            Object::Bool(value) if self.protocol < 2 => {
+                self.writer.write(if *value { b"I01\n" } else { b"I00\n" })
+            }
             Object::Bool(value) => self.writer.write(&[if *value { 0x88 } else { 0x89 }]),
             Object::Int(value) => self.integer(*value),
             Object::Long(value) => match value.to_i64() {
                 Some(value) => self.integer(value),
+                // (Text below protocol 2; past the default limit on an
+                // integer's digits `repr` raises, which is the Python
+                // pickler's to do.)
+                None if self.protocol < 2 => self.long_text(value),
                 None => self.long(&value.to_signed_bytes_le()),
             },
+            Object::Float(value) if self.protocol == 0 => self.float_text(*value),
             Object::Float(value) => {
+                // A NaN carries an identity tag in its payload: the stream
+                // holds the canonical bits, as `struct.pack` writes them.
                 self.writer.write(b"G")?;
-                self.writer.write(&value.to_bits().to_be_bytes())
+                self.writer
+                    .write(&crate::object::untag_nan(*value).to_bits().to_be_bytes())
             }
-            Object::Str(text) => self
-                .save_memoized(value, identity(value), |writer| {
-                    writer.data(text.as_bytes(), true)
+            Object::Str(text) => {
+                // (One writer for every protocol, so one copy of the
+                // memoizing code around it.)
+                let escaped = self.protocol == 0;
+                self.save_memoized(value, identity(value), |writer| {
+                    if escaped {
+                        writer.raw_unicode(text)
+                    } else {
+                        writer.data(text.as_bytes(), true)
+                    }
                 })
-                .map(drop),
-            Object::Bytes(bytes) => self
+                .map(drop)
+            }
+            Object::Bytes(bytes) if self.protocol >= 3 => self
                 .save_memoized(value, identity(value), |writer| writer.data(bytes, false))
                 .map(drop),
+            Object::Bytes(bytes) => self.save_bytes_legacy(value, bytes),
             // (Protocol 4 reduces a bytearray through `copyreg`: the Python
             // pickler's.)
             Object::ByteArray(bytes) if self.protocol >= 5 => {
@@ -466,7 +795,11 @@ impl Encoder<'_> {
                     .map(drop)
             }
             // The empty tuple is never memoized.
-            Object::Tuple(items) if items.is_empty() => self.writer.write(b")"),
+            Object::Tuple(items) if items.is_empty() => self.writer.write(if self.protocol == 0 {
+                &b"(t"[..]
+            } else {
+                &b")"[..]
+            }),
             Object::Tuple(items) => {
                 let id = identity(value);
                 if self.memoized_container(id)? {
@@ -474,16 +807,18 @@ impl Encoder<'_> {
                 }
                 self.active.try_reserve(1).ok()?;
                 self.active.push(id);
-                if items.len() > 3 {
+                // (TUPLE1 to TUPLE3 come with protocol 2.)
+                let short = items.len() <= 3 && self.protocol >= 2;
+                if !short {
                     self.writer.write(b"(")?;
                 }
                 for item in items.iter() {
                     self.save(item, depth + 1)?;
                 }
-                self.writer.write(&[match items.len() {
-                    1 => 0x85,
-                    2 => 0x86,
-                    3 => 0x87,
+                self.writer.write(&[match (short, items.len()) {
+                    (true, 1) => 0x85,
+                    (true, 2) => 0x86,
+                    (true, 3) => 0x87,
                     _ => b't',
                 }])?;
                 self.memoize(value, id)?;
@@ -496,7 +831,16 @@ impl Encoder<'_> {
                 if self.active.contains(&id) {
                     return None;
                 }
-                if self.save_memoized(value, id, |writer| writer.write(b"]"))? {
+                // (Each a write of a constant length: a byte stored, not
+                // a copy called.)
+                let text = self.protocol == 0;
+                if self.save_memoized(value, id, |writer| {
+                    if text {
+                        writer.write(b"(l")
+                    } else {
+                        writer.write(b"]")
+                    }
+                })? {
                     return Some(());
                 }
                 // Keep the original length as a bound; observed resizing
@@ -504,9 +848,18 @@ impl Encoder<'_> {
                 let length = items.borrow().len();
                 self.active.try_reserve(1).ok()?;
                 self.active.push(id);
-                for start in (0..length).step_by(1000) {
-                    let end = start.saturating_add(1000).min(length);
-                    if end - start != 1 {
+                // (As the C pickler batches an exact list: APPEND for a
+                // list of one item, else every batch between MARK and
+                // APPENDS, a last batch of one item too.)
+                // (Protocol 0 has no APPENDS: one APPEND an item.)
+                let batch = if self.protocol == 0 { 1 } else { 1000 };
+                let single = length == 1 || batch == 1;
+                // (No stepping iterator: its count is a division by a
+                // step that is no longer a constant.)
+                let mut start = 0;
+                while start < length {
+                    let end = start.saturating_add(batch).min(length);
+                    if !single {
                         self.writer.write(b"(")?;
                     }
                     let mut index = start;
@@ -534,8 +887,8 @@ impl Encoder<'_> {
                         };
                         self.save(&item, depth + 1)?;
                     }
-                    self.writer
-                        .write(if end - start == 1 { b"a" } else { b"e" })?;
+                    self.writer.write(if single { b"a" } else { b"e" })?;
+                    start = end;
                 }
                 self.active.pop();
                 Some(())
@@ -545,7 +898,14 @@ impl Encoder<'_> {
                 if self.active.contains(&id) {
                     return None;
                 }
-                if self.save_memoized(value, id, |writer| writer.write(b"}"))? {
+                let text = self.protocol == 0;
+                if self.save_memoized(value, id, |writer| {
+                    if text {
+                        writer.write(b"(d")
+                    } else {
+                        writer.write(b"}")
+                    }
+                })? {
                     return Some(());
                 }
                 self.active.try_reserve(1).ok()?;
@@ -598,9 +958,16 @@ impl Encoder<'_> {
             let dict = dict.borrow();
             (dict.len(), dict.mutation_stamp())
         };
-        for start in (0..length).step_by(1000) {
-            let end = start.saturating_add(1000).min(length);
-            if end - start != 1 {
+        // (As the C pickler batches an exact dictionary: SETITEM for one
+        // entry, else every batch between MARK and SETITEMS, and after a
+        // last batch that is full one more, empty.)
+        // (Protocol 0 has no SETITEMS: one SETITEM an entry.)
+        let batch = if self.protocol == 0 { 1 } else { 1000 };
+        let single = length == 1 || batch == 1;
+        let mut start = 0;
+        while start < length {
+            let end = start.saturating_add(batch).min(length);
+            if !single {
                 self.writer.write(b"(")?;
             }
             let mut index = start;
@@ -632,23 +999,66 @@ impl Encoder<'_> {
                 }
                 self.save(&value, depth)?;
             }
-            self.writer
-                .write(if end - start == 1 { b"s" } else { b"u" })?;
+            self.writer.write(if single { b"s" } else { b"u" })?;
+            start = end;
+        }
+        if length >= 1000 && length % 1000 == 0 && batch != 1 {
+            self.writer.write(b"(u")?;
         }
         Some(())
     }
 
     fn save_items(&mut self, items: &[(Object, Object)], depth: usize) -> Option<()> {
+        // (Batched as `save_dict_items` batches.)
+        let single = items.len() == 1;
         for batch in items.chunks(1000) {
-            if batch.len() != 1 {
+            if !single {
                 self.writer.write(b"(")?;
             }
             for (key, value) in batch {
                 self.save(key, depth)?;
                 self.save(value, depth)?;
             }
-            self.writer
-                .write(if batch.len() == 1 { b"s" } else { b"u" })?;
+            self.writer.write(if single { b"s" } else { b"u" })?;
+        }
+        if !items.is_empty() && items.len().is_multiple_of(1000) {
+            self.writer.write(b"(u")?;
+        }
+        Some(())
+    }
+
+    /// [`Self::save_instance`] below protocol 2, as `copyreg._reduce_ex`
+    /// reduces an instance: `_reconstructor(cls, object, None)` and, when
+    /// it isn't empty, the instance's `__dict__` (`dict`). (A class with
+    /// `__slots__` can't be pickled this way: the Python pickler's error.)
+    #[cold]
+    #[inline(never)]
+    fn save_instance_reconstructed(
+        &mut self,
+        value: &Object,
+        id: i64,
+        class: &Rc<TypeObject>,
+        plan: &Rc<ClassPlan>,
+        dict: Option<Rc<RefCell<DictData>>>,
+        depth: usize,
+    ) -> Option<()> {
+        if !plan.slot_names.is_empty() {
+            return None;
+        }
+        let reconstructor = self.resolved.as_ref()?.reconstructor.clone()?;
+        self.save_named(&reconstructor, "copyreg", "_reconstructor")?;
+        self.enter(depth + 1)?;
+        self.writer.write(b"(")?;
+        self.save_class(class, plan, depth + 1)?;
+        let object = Object::Type(crate::builtin_types::builtin_types().object_.clone());
+        self.save_named(&object, "builtins", "object")?;
+        self.writer.write(b"Nt")?;
+        self.memoize_anonymous()?;
+        self.writer.write(b"R")?;
+        self.memoize(value, id)?;
+        if let Some(dict) = dict {
+            self.save(&Object::Dict(dict), depth + 1)?;
+            self.writer.write(b"b")?;
         }
         Some(())
     }
@@ -687,6 +1097,9 @@ impl Encoder<'_> {
         };
         if dict.is_some() && !plan.has_dict {
             return None;
+        }
+        if self.protocol < 2 {
+            return self.save_instance_reconstructed(value, id, &class, &plan, dict, depth);
         }
         // (Nested instances take a new vector.)
         let mut slots = std::mem::take(&mut self.spare_slots);
@@ -751,6 +1164,10 @@ impl Encoder<'_> {
         if let Some(index) = self.memo.get(id) {
             return self.get(index);
         }
+        if self.protocol < 4 {
+            self.writer.write(&plan.global)?;
+            return self.memoize(&value, id);
+        }
         self.save(&plan.module, depth + 1)?;
         self.save(&plan.qualname, depth + 1)?;
         self.writer.write(&[0x93])?;
@@ -809,6 +1226,17 @@ impl Encoder<'_> {
         if !Rc::ptr_eq(&found, class) {
             return None;
         }
+        let global = if self.protocol < 4 {
+            legacy_global(
+                context,
+                self.protocol,
+                self.fix_imports,
+                module_name,
+                qualified,
+            )?
+        } else {
+            Vec::new()
+        };
         // `copyreg._slotnames`: reuse the cached list when it is the one
         // that function would compute, else remember to publish it.
         let mut slot_names = classes::slot_names(class)?;
@@ -826,6 +1254,8 @@ impl Encoder<'_> {
                 slot_names = cached;
             }
             Some(_) => return None,
+            // (Below protocol 2 the reduction never computes the names.)
+            None if self.protocol < 2 => {}
             None => {
                 self.slot_name_caches.try_reserve(1).ok()?;
                 self.slot_name_caches
@@ -837,6 +1267,7 @@ impl Encoder<'_> {
             qualname,
             slot_names,
             has_dict,
+            global,
         });
         self.classes.try_reserve(1).ok()?;
         self.classes.insert(key, plan.clone());
@@ -867,6 +1298,7 @@ impl Encoder<'_> {
 pub(super) fn encode_for(
     value: &Object,
     protocol: u8,
+    fix_imports: bool,
     context: &dyn Fn() -> Option<InstanceContext>,
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
@@ -874,6 +1306,7 @@ pub(super) fn encode_for(
     encode_with_context(
         value,
         protocol,
+        fix_imports,
         crate::recursion::recursion_limit().saturating_sub(crate::recursion::current_depth()),
         context,
         export,
@@ -883,21 +1316,31 @@ pub(super) fn encode_for(
 
 #[cfg(test)]
 fn encode_with_headroom(value: &Object, protocol: u8, python_headroom: usize) -> Option<Vec<u8>> {
-    encode_with_context(value, protocol, python_headroom, &|| None, false, None)
-        .map(|(data, _)| data)
+    encode_with_context(
+        value,
+        protocol,
+        true,
+        python_headroom,
+        &|| None,
+        false,
+        None,
+    )
+    .map(|(data, _)| data)
 }
 
 fn encode_with_context(
     value: &Object,
     protocol: u8,
+    fix_imports: bool,
     python_headroom: usize,
     context: &dyn Fn() -> Option<InstanceContext>,
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
 ) -> Option<(Vec<u8>, Vec<Object>)> {
-    if !matches!(protocol, 4 | 5) {
+    if protocol > 5 {
         return None;
     }
+    let legacy = protocol < 4;
     // The previous call's memo table (emptied, its capacity kept) and the
     // last two output sizes: a `dumps` loop, even one that alternates
     // between two values, then neither regrows the table nor copies the
@@ -908,9 +1351,11 @@ fn encode_with_context(
     let mut encoder = Encoder {
         writer: Framer {
             output: Vec::new(),
-            frame_start: None,
+            frame_start: legacy.then_some(UNFRAMED),
+            legacy,
         },
         protocol,
+        fix_imports,
         memo,
         pins: crate::sync::threads_started().then(Vec::new),
         anonymous: 0,
@@ -930,7 +1375,9 @@ fn encode_with_context(
             .output
             .try_reserve(hint.clamp(64, MAX_OUTPUT_HINT))
             .ok()?;
-        extend(&mut encoder.writer.output, &[0x80, protocol])?;
+        if protocol >= 2 {
+            extend(&mut encoder.writer.output, &[0x80, protocol])?;
+        }
         encoder.save(value, 0)?;
         encoder.writer.write(b".")?;
         encoder.writer.commit(true);
@@ -1080,6 +1527,52 @@ mod tests {
         let value = Object::new_tuple_array([Object::None]);
         assert!(encode_with_headroom(&value, 5, 40).is_none());
         assert!(encode_with_headroom(&value, 5, 41).is_some());
-        assert!(encode_with_headroom(&value, 3, 1000).is_none());
+        assert!(encode_with_headroom(&value, 6, 1000).is_none());
+    }
+
+    #[test]
+    fn protocols_two_and_three_match_the_reference() {
+        // `pickle.dumps({"a": [1, (2.5, None)], "b": "x" * 300}, 3)`'s shape,
+        // spelled out: no frame, BINPUT after each memoized value, and a
+        // four-byte length on every string.
+        let text = Object::from_str("x".repeat(300));
+        let inner = Object::new_tuple(vec![Object::Float(2.5), Object::None]);
+        let list = Object::new_list(vec![Object::Int(1), inner]);
+        let mut dict = DictData::default();
+        dict.insert(DictKey(Object::from_static("a")), list);
+        dict.insert(DictKey(Object::from_static("b")), text);
+        let value = Object::Dict(Rc::new(crate::sync::RefCell::new(dict)));
+        for protocol in [2u8, 3] {
+            let mut expected = vec![0x80, protocol, b'}', b'q', 0, b'('];
+            expected.extend_from_slice(&[b'X', 1, 0, 0, 0, b'a', b'q', 1]);
+            expected.extend_from_slice(&[b']', b'q', 2, b'(', b'K', 1]);
+            expected.push(b'G');
+            expected.extend_from_slice(&2.5f64.to_bits().to_be_bytes());
+            expected.extend_from_slice(&[b'N', 0x86, b'q', 3, b'e']);
+            expected.extend_from_slice(&[b'X', 1, 0, 0, 0, b'b', b'q', 4]);
+            expected.extend_from_slice(&[b'X', 44, 1, 0, 0]);
+            expected.extend(std::iter::repeat_n(b'x', 300));
+            expected.extend_from_slice(&[b'q', 5, b'u', b'.']);
+            assert_eq!(encode_with_headroom(&value, protocol, 1000), Some(expected));
+        }
+        // `bytes` has an instruction of its own from protocol 3 on; below
+        // it the reduction needs the interpreter's `codecs.encode`.
+        let bytes = Object::Bytes(crate::shared_value::SharedSlice::from(vec![b'x'; 3]));
+        assert!(encode_with_headroom(&bytes, 2, 1000).is_none());
+        // Protocols 0 and 1: text integers, MARK and TUPLE, and no header.
+        let pair = Object::new_tuple(vec![Object::Bool(true), Object::Int(1 << 40)]);
+        assert_eq!(
+            encode_with_headroom(&pair, 1, 1000),
+            Some(b"(I01\nL1099511627776L\ntq\x00.".to_vec())
+        );
+        let list = Object::new_list(vec![Object::Int(7), Object::from_static("a\\b\n")]);
+        assert_eq!(
+            encode_with_headroom(&list, 0, 1000),
+            Some(b"(lp0\nI7\naVa\\u005cb\\u000a\np1\na.".to_vec())
+        );
+        assert_eq!(
+            encode_with_headroom(&bytes, 3, 1000),
+            Some(vec![0x80, 3, b'C', 3, b'x', b'x', b'x', b'q', 0, b'.'])
+        );
     }
 }

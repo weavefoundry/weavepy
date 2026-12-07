@@ -3187,6 +3187,16 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
                             *index += 1;
                             v
                         }
+                        // The end of a loop's own cursor over a tuple that
+                        // lives on (`for f in node._fields`): the cursor
+                        // leaves the stack here, its release freeing
+                        // nothing else.
+                        None if Rc::strong_count(rc) == 1
+                            && crate::shared_value::ThinArc::strong_count(items) > 1 =>
+                        {
+                            drop(it.read());
+                            return 2;
+                        }
                         None => return h_for_iter_rest(st, it, out, pc),
                     },
                     // A string's next ASCII character (a shared one).
@@ -10347,6 +10357,44 @@ pub(crate) struct MethodSite {
     /// The class version at which the site last loaded through a Python
     /// descriptor's `__get__` (`0`: never).
     descr_ver: u64,
+    /// The site's standing as one that loads a method for more receiver
+    /// classes than its caches hold (see [`method_mega`]), as
+    /// [`AttrSite::mega`], and the loads its caches missed before that.
+    mega: u8,
+    mega_misses: u8,
+}
+
+/// The loads a method site's caches miss before its megamorphic lane
+/// opens.
+const METHOD_MEGA_AFTER: u8 = 8;
+
+/// The plain method `inst`'s class resolves `site`'s name to, where the
+/// instance doesn't shadow it, at a site that loads the name for more
+/// receiver classes than its caches hold (a visitor's `node.accept(self)`
+/// over a tree's node classes): from the class's own attribute cache (see
+/// `inst_method_mega`), ahead of the site's lanes, each keyed by one class.
+/// Each such load otherwise ran them all and then replaced one of the
+/// site's entries (about 900 instructions). A site whose loads the lane
+/// mostly can't answer retires it.
+///
+/// # Safety
+///
+/// `site`'s code is live.
+#[inline]
+unsafe fn method_mega(s: &mut MethodSite, inst: &crate::types::PyInstance) -> Option<Object> {
+    let score = s.mega;
+    if score == MEGA_OFF || score == MEGA_RETIRED {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let code = unsafe { &*s.code };
+    let f = crate::inst_method_mega(code, inst, code.instructions[s.pc as usize].arg);
+    s.mega = match &f {
+        Some(_) => score.saturating_sub(1).max(MEGA_ON),
+        None if score + 4 >= MEGA_LIMIT => MEGA_RETIRED,
+        None => score + 4,
+    };
+    f
 }
 
 /// `LOAD_ATTR` with the method flag at `site`: the method in the
@@ -10579,6 +10627,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // self slot, the receiver released.
         let recv = match &*top {
             Object::Instance(inst) => {
+                // A site with more classes than its caches hold, first.
+                if s.mega != MEGA_OFF {
+                    if let Some(f) = method_mega(s, inst) {
+                        let recv = top.read();
+                        top.write(f);
+                        (*st).stack.add(s.len as usize).write(recv);
+                        return 0;
+                    }
+                }
                 let (ver, keys, idx) = s.own;
                 if ver != 0 && ver == inst.cls_raw().attr_version.get() && droppable(&*top) {
                     let v = if keys == OWN_SLOT {
@@ -10724,6 +10781,24 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 }
             }
             return left(st, s.pc, s.last, s.len as usize);
+        }
+        // A plain method the site's caches missed: after enough of them,
+        // the site's megamorphic lane loads the next.
+        if s.mega == MEGA_OFF {
+            if let Some(inst) = &recv {
+                let (f, this) = (
+                    &*(*st).stack.add(s.len as usize - 1),
+                    &*(*st).stack.add(s.len as usize),
+                );
+                if matches!(f, Object::Function(_))
+                    && matches!(this, Object::Instance(i) if Rc::ptr_eq(i, inst))
+                {
+                    s.mega_misses += 1;
+                    if s.mega_misses >= METHOD_MEGA_AFTER {
+                        s.mega = MEGA_ON;
+                    }
+                }
+            }
         }
         // A builtin type's unbound function or builtin, or a user class's
         // plain, static or class method that the class's attributes alone
@@ -11325,6 +11400,121 @@ pub(crate) struct AttrSite {
     /// Whether the site reads `__name__` or `__qualname__` (a class's name
     /// read off `type(x)`, see [`attr_stack_slow`]).
     type_name: bool,
+    /// The site's standing as one that reads more classes than its entries
+    /// hold (see [`mega_read`]): [`MEGA_OFF`], a score from [`MEGA_ON`] up
+    /// that misses raise and hits lower, or [`MEGA_RETIRED`].
+    mega: Cell<u8>,
+}
+
+/// [`AttrSite::mega`] of a site that hasn't outgrown its entries, the
+/// score a site starts with once it has, the score at which the lane
+/// retires, and a retired site's.
+const MEGA_OFF: u8 = 0;
+const MEGA_ON: u8 = 1;
+const MEGA_LIMIT: u8 = 48;
+const MEGA_RETIRED: u8 = u8::MAX;
+
+/// Whether `site`'s megamorphic lane is on and not retired (see
+/// [`mega_read`]).
+#[inline(always)]
+fn mega_live(site: &AttrSite) -> bool {
+    site.mega.get().wrapping_sub(MEGA_ON) < MEGA_LIMIT
+}
+
+/// `inst.name` at a `site` that reads more receiver classes than its
+/// entries hold (a walk over a syntax tree reads `_fields` off twenty node
+/// classes), ahead of every lane keyed by one class: the shared table's
+/// place for the class, the class cache's resolution (see
+/// `inst_attr_mega`), or a property's pure leaf getter evaluated in place
+/// (see `inst_property_mega`). Each such read otherwise went down the
+/// whole miss chain, to the core loop's resolution, and then replaced one
+/// of the site's entries (about 1,900 instructions a read, 3,600 for a
+/// property). A site whose reads the lane mostly can't answer (a method's,
+/// a getter that runs as an activation) retires it. `true` with the value
+/// in the site's slot (a stack receiver released), `false` with nothing
+/// done.
+///
+/// # Safety
+///
+/// As [`h_property`]'s; `at` holds an instance.
+#[inline(never)]
+unsafe fn mega_read(st: *mut State, site: &AttrSite, at: *mut Object, local: bool) -> bool {
+    let score = site.mega.get();
+    if score == MEGA_OFF || score == MEGA_RETIRED {
+        return false;
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Object::Instance(inst) = &*at else {
+            return false;
+        };
+        let code = &*site.code;
+        let arg = code.instructions[site.pc as usize].arg;
+        let dst = (*st).stack.add(site.slot as usize);
+        let done = if let Some(v) = crate::inst_attr_mega(code, inst, arg) {
+            if local {
+                dst.write(v);
+                true
+            } else {
+                receiver_leaves(at, v)
+            }
+        } else if let Some((f, gcode)) = crate::inst_property_mega(code, inst, arg)
+            .filter(|_| local || droppable(&*at))
+            .filter(|_| crate::recursion::current_depth() < crate::recursion::recursion_limit())
+        {
+            match (*(*st).interp).pure_leaf_eval::<false, false>(&gcode, &f, &[at.cast_const()]) {
+                Some(v) => {
+                    if !local {
+                        crate::drop_hot_at(dst);
+                    }
+                    dst.write(v);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        site.mega.set(if done {
+            score.saturating_sub(1).max(MEGA_ON)
+        } else if score + 4 >= MEGA_LIMIT {
+            MEGA_RETIRED
+        } else {
+            score + 4
+        });
+        done
+    }
+}
+
+/// Whether `site`, about to take its miss chain for a read of `inst`, has
+/// outgrown its entries: each of its class values, of its instance
+/// fields' places or of its property getters is another class version's.
+/// Once the chain answers such a read, the site's megamorphic lane takes
+/// the next (see [`mega_read`]).
+///
+/// # Safety
+///
+/// `site`'s code is live.
+unsafe fn mega_outgrown(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
+    if site.mega.get() != MEGA_OFF {
+        return false;
+    }
+    let ver = inst.cls_raw().attr_version.get();
+    if ver == 0 {
+        return false;
+    }
+    let classes = site.class_poly.iter().all(|e| {
+        let e = e.get();
+        e.ver != 0 && e.ver != ver
+    });
+    let getters = site.prop_leaf.iter().all(|e| {
+        let held = e.get().0;
+        held != 0 && held != ver
+    });
+    // SAFETY: the caller's contract.
+    classes
+        || getters
+        || crate::attr_poly_full_of_others(unsafe { &*site.ext }, site.pc as usize, ver)
 }
 
 /// [`AttrSite::exc_which`] of `args`, and of any other slot name.
@@ -12329,6 +12519,17 @@ unsafe fn slot_field_resolve<'a>(
         return None;
     }
     let (i, _) = inst.laid_out_position(name)?;
+    // A site whose entries all name other classes: its megamorphic lane
+    // reads the next member (see `mega_read`), where remembering this one
+    // would push another class's out.
+    if site.mega.get() == MEGA_OFF
+        && site
+            .field2
+            .iter()
+            .all(|e| !matches!(e.get().0, 0) && e.get().0 != ver)
+    {
+        site.mega.set(MEGA_ON);
+    }
     // (An unset member's position too: its next miss raises at once, see
     // `slot_unset_known`.)
     // SAFETY: as above.
@@ -12582,9 +12783,13 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
         let at = (*st).locals.add(s.local as usize);
         let v = match &*at {
             // (Or a class attribute the site memoized, as `h_attr_stack`.)
-            Object::Instance(inst) => field_hit(s, inst)
-                .map(crate::clone_hot)
-                .or_else(|| class_poly_hit(s, inst, &*at)),
+            Object::Instance(inst) => match field_hit(s, inst) {
+                Some(v) => Some(crate::clone_hot(v)),
+                // A site with more classes than entries: its shared lane
+                // ahead of the entries that mostly miss.
+                None if mega_live(s) => return attr_local_mega(st, site),
+                None => class_poly_hit(s, inst, &*at),
+            },
             Object::Module(_) => attr_hit(s, &*at).map(crate::clone_hot),
             _ => None,
         };
@@ -12593,6 +12798,63 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
             return 0;
         }
         attr_local_slow(st, site)
+    }
+}
+
+/// [`h_attr_local`] of an instance at a site whose megamorphic lane is
+/// live (see [`mega_read`]): the lane, then the site's class entries and
+/// the rest of the chain.
+///
+/// # Safety
+///
+/// As [`h_attr_local`]'s.
+#[inline(never)]
+unsafe fn attr_local_mega(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &*site;
+        let at = (*st).locals.add(s.local as usize);
+        if mega_read(st, s, at, true) {
+            return 0;
+        }
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = class_poly_hit(s, inst, &*at) {
+                (*st).stack.add(s.slot as usize).write(v);
+                return 0;
+            }
+        }
+        attr_local_slow_in(st, site, true)
+    }
+}
+
+/// [`h_attr_stack`] of an instance at a site whose megamorphic lane is
+/// live, as [`attr_local_mega`].
+///
+/// # Safety
+///
+/// As [`h_attr_stack`]'s.
+#[inline(never)]
+unsafe fn attr_stack_mega(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &*site;
+        let at = (*st).stack.add(s.slot as usize);
+        if mega_read(st, s, at, false) {
+            return read_done(st, s, s.slot as usize);
+        }
+        if let Object::Instance(inst) = &*at {
+            let v = slot_field_hit(s, inst)
+                .map(crate::clone_hot)
+                .or_else(|| class_poly_hit(s, inst, &*at));
+            if let Some(v) = v {
+                if plain_release(&*at) {
+                    at.write(v);
+                    return 0;
+                }
+                drop(v);
+            }
+        }
+        attr_stack_slow_in(st, site, true)
     }
 }
 
@@ -12685,8 +12947,15 @@ pub(super) unsafe fn tuple_stamp_hit(
 }
 
 /// [`h_attr_local`] past its commonest shape.
-#[inline(never)]
 unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: as `h_attr_local`'s.
+    unsafe { attr_local_slow_in(st, site, false) }
+}
+
+/// [`attr_local_slow`], `mega_tried` when the site's megamorphic lane has
+/// just declined this read (see [`attr_local_mega`]).
+#[inline(never)]
+unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: bool) -> u32 {
     // SAFETY: as `h_attr_local`'s.
     unsafe {
         let site = &*site;
@@ -12707,6 +12976,10 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A site with more classes than entries, first.
+                if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, true) {
+                    return 0;
+                }
                 // A named tuple's field, as its stamp remembers it for the
                 // class's version (no memo `h_attr_local` probes holds a
                 // field descriptor's answer): first, since the lanes below
@@ -12856,8 +13129,15 @@ unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u
             (*st).stack.add(slot).write(crate::clone_hot(v));
             return 0;
         }
+        let outgrown = match &*at {
+            Object::Instance(inst) => mega_outgrown(site, inst),
+            _ => false,
+        };
         let r = attr_miss(st, site, at, true);
         if r == 0 {
+            if outgrown {
+                site.mega.set(MEGA_ON);
+            }
             match &*at {
                 Object::Instance(inst) => {
                     if !class_poly_known(site, inst) {
@@ -12892,10 +13172,15 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
         let v = match &*at {
             // (Or a class attribute the site memoized for the class, which
             // the instance doesn't shadow: `self.LIMIT`.)
-            Object::Instance(inst) => field_hit(s, inst)
-                .or_else(|| slot_field_hit(s, inst))
-                .map(crate::clone_hot)
-                .or_else(|| class_poly_hit(s, inst, &*at)),
+            Object::Instance(inst) => match field_hit(s, inst) {
+                Some(v) => Some(crate::clone_hot(v)),
+                // (A site with more classes than entries, as
+                // `h_attr_local`.)
+                None if mega_live(s) => return attr_stack_mega(st, site),
+                None => slot_field_hit(s, inst)
+                    .map(crate::clone_hot)
+                    .or_else(|| class_poly_hit(s, inst, &*at)),
+            },
             // A class's constant the site memoized (`Direction.FORWARD`).
             Object::Type(cls) => type_attr_memo(s, cls),
             // A module's value the site noted (`os.path`).
@@ -13789,8 +14074,14 @@ unsafe fn read_done(st: *mut State, site: &AttrSite, slot: usize) -> u32 {
 }
 
 /// [`h_attr_stack`] past its commonest shape.
-#[inline(never)]
 unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: as `h_attr_stack`'s.
+    unsafe { attr_stack_slow_in(st, site, false) }
+}
+
+/// [`attr_stack_slow`], `mega_tried` as [`attr_local_slow_in`]'s.
+#[inline(never)]
+unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: bool) -> u32 {
     // SAFETY: as `h_attr_stack`'s.
     unsafe {
         let site = &*site;
@@ -13837,6 +14128,11 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A site with more classes than entries, as `attr_local_slow`
+                // reads it first.
+                if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, false) {
+                    return read_done(st, site, slot);
+                }
                 // A named tuple's field, as `attr_local_slow` takes it first.
                 if let Some(v) = tuple_stamp_hit(site, inst) {
                     if receiver_leaves(at, v) {
@@ -14008,7 +14304,14 @@ unsafe extern "C" fn attr_stack_slow(st: *mut State, site: *const AttrSite) -> u
                 Object::Type(cls) if type_name_site(site) => Some(cls.clone()),
                 _ => None,
             };
+            let outgrown = match &*at {
+                Object::Instance(inst) => mega_outgrown(site, inst),
+                _ => false,
+            };
             let r = attr_miss(st, site, at, false);
+            if r == 0 && outgrown {
+                site.mega.set(MEGA_ON);
+            }
             if let (0, Some(inst)) = (r, &recv) {
                 class_poly_note(site, inst, &*at);
             }
@@ -30854,6 +31157,7 @@ impl<'a> Lower<'a> {
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),
             exc_which: Cell::new(EXC_SLOT_OTHER),
+            mega: Cell::new(MEGA_OFF),
             type_name: self
                 .code
                 .names
@@ -31311,6 +31615,8 @@ impl<'a> Lower<'a> {
             builtin,
             own: (0, 0, 0),
             desc: None,
+            mega: MEGA_OFF,
+            mega_misses: 0,
             desc_miss: 0,
             type_attr: None,
             stream: None,

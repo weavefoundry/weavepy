@@ -1028,6 +1028,11 @@ pub enum LeafAttrKind {
     ValueList(crate::sync::Weak<crate::sync::RefCell<Vec<Object>>>),
     /// A module stored on the class (`PurePath.parser`), likewise.
     ValueModule(crate::sync::Weak<crate::object::PyModule>),
+    /// A tuple, `bytes`, big int, frozenset or set stored on the class (an
+    /// AST node class's `_fields`): a value no access binds, named by the
+    /// MRO class and dict entry that hold it at this version rather than
+    /// by a reference, and read from there at each hit.
+    ValueAt { mro_idx: u32, dict_idx: u32 },
     /// A `property` on the MRO (a data descriptor: it wins over the
     /// instance dict); its getter is read at access time.
     Property(crate::sync::Weak<crate::object::PyProperty>),

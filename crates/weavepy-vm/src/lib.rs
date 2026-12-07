@@ -31271,8 +31271,13 @@ impl Interpreter {
                 // for it (an instance field's place, recorded by the full
                 // resolution at this class version), read as the site's
                 // own class's is below.
-                return code_attr_poly(code, attr_pc as u32)
-                    .and_then(|poly| poly.hit(code, inst, now, name_idx));
+                // (A site with more classes than entries: the shared
+                // table's, see `AttrMega`.)
+                let poly = code_attr_poly(code, attr_pc as u32)?;
+                return poly.hit(code, inst, now, name_idx).or_else(|| {
+                    poly.full_of_others(now)
+                        .then(|| AttrMega::hit(code, inst, now, name_idx))?
+                });
             }
             let names: &[Object] = ext.map_or(&[], |t| &t.name_objs);
             // SAFETY: a read between two instructions (see `peek`).
@@ -31302,8 +31307,12 @@ impl Interpreter {
                     let poly = ext.and_then(|ext| {
                         warm_site(ext, code, &ext.attr_poly, attr_pc, AttrPoly::empty)
                     });
+                    let now = i.cls_raw().attr_version.get();
                     if let Some(v) = poly.and_then(|poly| {
-                        poly.hit(code, i, i.cls_raw().attr_version.get(), name_idx)
+                        poly.hit(code, i, now, name_idx).or_else(|| {
+                            poly.full_of_others(now)
+                                .then(|| AttrMega::hit(code, i, now, name_idx))?
+                        })
                     }) {
                         return Some(v);
                     }
@@ -31455,8 +31464,16 @@ impl Interpreter {
         let ext = code_vm_ext(code);
         if let Some((ver, idx)) = ext.and_then(|e| e.field_slot(attr_pc)).map(FieldSlot::get) {
             if cls.attr_version.get() != ver {
-                // Another class's (or version's) shortcut: the site's
-                // cache below decides.
+                // Another class's (or version's) shortcut: this class's
+                // entry at a site that stores into several classes'
+                // instances, else the site's cache below decides.
+                if ver != 0 {
+                    if let Some(done) = ext.and_then(|ext| {
+                        Self::core_store_other(code, ext, inst, attr_pc, name_idx, value)
+                    }) {
+                        return done;
+                    }
+                }
             } else if idx & SLOT_FIELD != 0 {
                 // A laid-out `__slots__` member, set or not: the member
                 // descriptor's store, in place.
@@ -31514,7 +31531,7 @@ impl Interpreter {
                 let old = std::mem::replace(slot, unsafe { std::ptr::read(value) });
                 drop(old);
                 if let Some(ext) = ext {
-                    field_slot_note(ext, code, attr_pc, inst, key_idx);
+                    store_site_note(ext, code, attr_pc, name_idx, inst, key_idx);
                 }
                 true
             }
@@ -31526,6 +31543,74 @@ impl Interpreter {
             }
             _ => false,
         }
+    }
+
+    /// [`Self::core_store_attr`] at a site whose shortcut names another
+    /// class version (a base class's `__init__` or setter run on several
+    /// subclasses' instances): the store at the place the site's entries
+    /// hold for this class (see [`store_poly_note`]; the shared table's
+    /// once the site has more classes than entries), else the plain store
+    /// whatever the site's cache, which fills them. Each such store
+    /// otherwise validated the class and looked the name up three times
+    /// (2.5 times CPython's cost from the second class on). `Some(true)`
+    /// moved `value` in, `Some(false)` declines the store, and `None`
+    /// leaves it to the site's cache.
+    #[inline(never)]
+    fn core_store_other(
+        code: &CodeObject,
+        ext: &CodeConstObjects,
+        inst: &Rc<PyInstance>,
+        attr_pc: usize,
+        name_idx: u32,
+        value: &Object,
+    ) -> Option<bool> {
+        let now = inst.cls_raw().attr_version.get();
+        if now == 0 {
+            return None;
+        }
+        let idx = ext.attr_poly_slot(attr_pc).and_then(|p| {
+            p.index(now).or_else(|| {
+                p.full_of_others(now)
+                    .then(|| AttrMega::store_index(code, now, name_idx))?
+            })
+        });
+        if let Some(idx) = idx {
+            if idx & SLOT_FIELD != 0 {
+                // SAFETY: a store between two instructions (see `peek_mut`).
+                if let Some(slot) = unsafe {
+                    inst.laid_out_slot_mut((idx & !SLOT_FIELD) as usize, value.is_gc_atomic())
+                } {
+                    if !Self::core_droppable(slot) {
+                        return Some(false);
+                    }
+                    // SAFETY: as the indexed store in `core_store_attr`.
+                    drop(std::mem::replace(slot, unsafe { std::ptr::read(value) }));
+                    return Some(true);
+                }
+            } else if !crate::capi_watchers::dicts_active() {
+                // SAFETY: as the shortcut's store in `core_store_attr`.
+                match unsafe {
+                    inst.split_store_at(idx as usize, std::ptr::read(value), Self::core_droppable)
+                } {
+                    Ok(()) => return Some(true),
+                    Err((v, refused)) => {
+                        std::mem::forget(v);
+                        if refused {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+        }
+        // (A site's first execution still specializes it: the full
+        // handler's.)
+        if matches!(
+            code.caches.get(attr_pc as u32),
+            weavepy_compiler::InlineCache::Empty
+        ) {
+            return None;
+        }
+        Self::leaf_attr_store_any(code, inst, attr_pc, name_idx, value).then_some(true)
     }
 
     /// A validated `__slots__` member's store (the site's
@@ -31824,7 +31909,10 @@ impl Interpreter {
         // (The site's shortcut to the member, for the class: a setter that
         // only ever runs frameless fills no cache otherwise.)
         if let Some(ext) = code_vm_ext(code) {
+            let prev = ext.field_slot(attr_pc).map_or((0, 0), FieldSlot::get);
             slot_field_note_with(code, ext, attr_pc, inst, i as u32, name_idx, false);
+            let now = ext.field_slot(attr_pc).map_or((0, 0), FieldSlot::get);
+            store_poly_note(ext, code, attr_pc, name_idx, prev, now);
         }
         true
     }
@@ -31935,7 +32023,7 @@ impl Interpreter {
                         // SAFETY: a read between two instructions.
                         let pos = unsafe { inst.dict.split_peek() }.and_then(|s| s.position(name));
                         if let Some(pos) = pos.and_then(|p| u32::try_from(p).ok()) {
-                            field_slot_note(ext, code, attr_pc, inst, pos);
+                            store_site_note(ext, code, attr_pc, name_idx, inst, pos);
                         }
                     }
                     return true;
@@ -39813,6 +39901,16 @@ impl Interpreter {
         {
             return Some(Object::Type(inst.cls()));
         }
+        // A site with more classes than polymorphic entries: this class's
+        // place from the shared table (see `AttrMega`), ahead of the
+        // lookups below, which such a site would repeat at every read.
+        let poly = code_attr_poly(code, cache_pc);
+        let ver = inst.cls_raw().attr_version.get();
+        if poly.is_some_and(|p| p.full_of_others(ver)) {
+            if let Some(v) = AttrMega::hit(code, inst, ver, name_idx) {
+                return Some(v);
+            }
+        }
         // A `__slots__` member (a data descriptor no instance dictionary
         // shadows) whose site the interpreter never specialized (a body
         // the frame JIT runs): its stored value; unset, the full path's
@@ -39862,8 +39960,6 @@ impl Interpreter {
                 return Some(v);
             }
         }
-        let poly = code_attr_poly(code, cache_pc);
-        let ver = inst.cls_raw().attr_version.get();
         // A native method of the class the site last bound (see the
         // `BuiltinMethod` arm below), which the instance doesn't shadow.
         if let Some(b) = code_vm_ext(code)
@@ -39895,7 +39991,14 @@ impl Interpreter {
                         code.caches
                             .set(cache_pc, IC::LoadAttrInstance { key_idx: ix, ver });
                     } else if let Some(p) = poly {
-                        p.record(ver, ix);
+                        // (A site out of entries keeps them, and leaves
+                        // this class's place in the shared table: the
+                        // entries would turn over at every read.)
+                        if p.full_of_others(ver) {
+                            AttrMega::record(code, ver, name_idx, ix);
+                        } else {
+                            p.record(ver, ix);
+                        }
                     }
                 } else {
                     // Found on the class: remember a scalar for this site.
@@ -40083,6 +40186,9 @@ impl Interpreter {
                 K::ValueDict(w) => Some(LeafAttr::Value(Object::Dict(w.upgrade()?))),
                 K::ValueList(w) => Some(LeafAttr::Value(Object::List(w.upgrade()?))),
                 K::ValueModule(w) => Some(LeafAttr::Value(Object::Module(w.upgrade()?))),
+                K::ValueAt { mro_idx, dict_idx } => {
+                    class_value_at(code, cls, name_idx, *mro_idx, *dict_idx).map(LeafAttr::Value)
+                }
                 K::Property(w) => Some(LeafAttr::Property(w.upgrade()?)),
                 K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
                 K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
@@ -40160,6 +40266,22 @@ impl Interpreter {
                     let Object::Module(m) = m else { unreachable!() };
                     K::ValueModule(Rc::downgrade(&m))
                 }
+                // An exact tuple, `bytes`, big int or set: no access binds
+                // it or calls a `__get__`. Its place on the MRO stands for
+                // it, so the cache adds no reference.
+                Some(
+                    v @ (Object::Tuple(_)
+                    | Object::Bytes(_)
+                    | Object::Long(_)
+                    | Object::FrozenSet(_)
+                    | Object::Set(_)),
+                ) => match class_entry_at(cls, name, &v) {
+                    Some(bits) => K::ValueAt {
+                        mro_idx: (bits >> 32) as u32,
+                        dict_idx: bits as u32,
+                    },
+                    None => K::Other,
+                },
                 // A plain instance stored on the class (`timezone.utc`):
                 // a value unless its class makes it a descriptor.
                 Some(Object::Instance(i)) => {
@@ -40188,6 +40310,9 @@ impl Interpreter {
             K::ValueDict(w) => w.upgrade().map(|d| LeafAttr::Value(Object::Dict(d))),
             K::ValueList(w) => w.upgrade().map(|l| LeafAttr::Value(Object::List(l))),
             K::ValueModule(w) => w.upgrade().map(|m| LeafAttr::Value(Object::Module(m))),
+            K::ValueAt { mro_idx, dict_idx } => {
+                class_value_at(code, cls, name_idx, *mro_idx, *dict_idx).map(LeafAttr::Value)
+            }
             K::Property(w) => w.upgrade().map(LeafAttr::Property),
             K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
             K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
@@ -89984,7 +90109,7 @@ enum InstGetattrClass {
 }
 
 /// Entries of [`INST_GETATTR_MEMO`].
-const INST_GETATTR_SLOTS: usize = 64;
+const INST_GETATTR_SLOTS: usize = 512;
 
 /// One [`INST_GETATTR_MEMO`] answer: the class attribute version (unique
 /// in the process, and moved by any change to the class, a base, or the
@@ -97197,6 +97322,15 @@ impl AttrPoly {
         entries.iter().any(|e| e.0 != 0 && e.0 != ver)
     }
 
+    /// Whether every entry names a class version other than `ver`: the
+    /// site reads more classes than it has entries for.
+    #[inline]
+    fn full_of_others(&self, ver: u64) -> bool {
+        // SAFETY: see the type docs.
+        let entries = unsafe { &*self.0.get() };
+        entries.iter().all(|e| e.0 != 0 && e.0 != ver)
+    }
+
     /// Remember `ver` → `ix` (the oldest of full entries yields).
     #[inline]
     fn record(&self, ver: u64, ix: u32) {
@@ -97208,6 +97342,147 @@ impl AttrPoly {
             entries.rotate_left(1);
             entries[ATTR_POLY - 1] = (ver, ix);
         }
+    }
+}
+
+/// Instance-attribute places for the sites [`AttrPoly`] is too small
+/// for (a walk over a syntax tree reads one field name off twenty node
+/// classes): `(class attr_version, interned name)` to an instance-dict
+/// index, direct-mapped and shared by every site. An entry means what an
+/// [`AttrPoly`] entry means, for the name it carries: at that version the
+/// class resolves the name to the instance dict, and the index is a hint
+/// the name check validates; or, with [`SLOT_FIELD`], to a `__slots__`
+/// member at that place of the class's slot layout. Names are keyed as the class caches key them
+/// (see [`crate::types::AttrKey`]): by the pooled string's address, placed
+/// by its hash.
+struct AttrMega(std::cell::UnsafeCell<[(u64, usize, u32, u32); ATTR_MEGA]>);
+
+/// Entries of [`ATTR_MEGA_TABLE`] (a power of two).
+const ATTR_MEGA: usize = 512;
+
+// SAFETY: read and written only from the dispatch loop with the GIL held
+// (the `MethodSlot` invariant).
+unsafe impl Sync for AttrMega {}
+
+static ATTR_MEGA_TABLE: AttrMega = AttrMega(std::cell::UnsafeCell::new([(0, 0, 0, 0); ATTR_MEGA]));
+
+/// An [`AttrMega`] entry's kind: a read's place in the instance's dict, or
+/// a store's in its class's shared names (see [`AttrMega::store_index`]).
+const MEGA_READ: u32 = 0;
+const MEGA_STORE: u32 = 1;
+/// A class value's entry: where the class's MRO holds the name (the
+/// index is the place in that class's dict, the kind's upper bits the
+/// class's place on the MRO; see [`AttrMega::find_class`]).
+const MEGA_CLASS: u32 = 2;
+
+impl AttrMega {
+    #[inline]
+    fn slot(ver: u64, name: &SharedStr, kind: u32) -> usize {
+        let h = (SharedStr::hash_cached(name) as u64).wrapping_add(u64::from(kind));
+        ((ver ^ h).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - ATTR_MEGA.trailing_zeros()))
+            as usize
+    }
+
+    /// The entry of `kind` for `ver` and `name`, if the table holds it.
+    #[inline]
+    fn find(ver: u64, name: &SharedStr, kind: u32) -> Option<u32> {
+        // SAFETY: see the type docs.
+        let (v, n, ix, k) = unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, kind)] };
+        (v == ver && ver != 0 && k == kind && n == SharedStr::as_ptr(name).cast::<u8>() as usize)
+            .then_some(ix)
+    }
+
+    /// Remember `ix` as the entry of `kind` for `ver` and `name`.
+    #[inline]
+    fn put(ver: u64, name: &SharedStr, kind: u32, ix: u32) {
+        let entry = (ver, SharedStr::as_ptr(name).cast::<u8>() as usize, ix, kind);
+        // SAFETY: see the type docs; the exclusive access lasts for the
+        // store.
+        unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, kind)] = entry };
+    }
+
+    /// Where the MRO of the class at version `ver` holds `name`, a value
+    /// no access binds and the class resolves the name to unless an
+    /// instance's own entry shadows it (see [`inst_attr_mega`]): the
+    /// class's place on the MRO and the entry's in its dict, a hint
+    /// [`class_value_at`] validates.
+    #[inline]
+    fn find_class(ver: u64, name: &SharedStr) -> Option<(u32, u32)> {
+        // SAFETY: see the type docs.
+        let (v, n, ix, k) =
+            unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, MEGA_CLASS)] };
+        (v == ver
+            && ver != 0
+            && k & 0xff == MEGA_CLASS
+            && n == SharedStr::as_ptr(name).cast::<u8>() as usize)
+            .then_some((k >> 8, ix))
+    }
+
+    /// Remember `ver` and `name` → the class value at `mro_idx`,
+    /// `dict_idx` (see [`Self::find_class`]).
+    #[inline]
+    fn put_class(ver: u64, name: &SharedStr, mro_idx: u32, dict_idx: u32) {
+        if mro_idx >= 1 << 24 {
+            return;
+        }
+        let entry = (
+            ver,
+            SharedStr::as_ptr(name).cast::<u8>() as usize,
+            dict_idx,
+            MEGA_CLASS | mro_idx << 8,
+        );
+        // SAFETY: see the type docs; the exclusive access lasts for the
+        // store.
+        unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, MEGA_CLASS)] = entry };
+    }
+
+    /// Where a plain store of the site's name goes for the class version
+    /// `ver`, as a store site's own entries hold it (see
+    /// [`store_poly_note`]): a position in the class's shared names, or a
+    /// `__slots__` member's with [`SLOT_FIELD`].
+    #[inline]
+    fn store_index(code: &CodeObject, ver: u64, name_idx: u32) -> Option<u32> {
+        let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+            return None;
+        };
+        Self::find(ver, name, MEGA_STORE)
+    }
+
+    /// Remember `ver` and the site's name → the store position `ix`.
+    #[inline]
+    fn record_store(code: &CodeObject, ver: u64, name_idx: u32, ix: u32) {
+        if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
+            Self::put(ver, name, MEGA_STORE, ix);
+        }
+    }
+
+    /// The instance-dict value the entry for `ver` and the site's name
+    /// points at, when its index still holds the name.
+    #[inline]
+    fn hit(code: &CodeObject, inst: &PyInstance, ver: u64, name_idx: u32) -> Option<Object> {
+        let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+            return None;
+        };
+        let ix = Self::find(ver, name, MEGA_READ)?;
+        if ix & SLOT_FIELD != 0 {
+            // A `__slots__` member's place in the class's layout (see
+            // `inst_attr_mega`), set.
+            // SAFETY: a read between two instructions (see `GilCell::peek`).
+            let v = unsafe { inst.laid_out_slot((ix & !SLOT_FIELD) as usize) }?;
+            return Some(Interpreter::clone_operand(v));
+        }
+        // SAFETY: a read between two instructions (see `GilCell::peek`).
+        let (k, v) = unsafe { inst.attr_peek_index(ix as usize) }?;
+        slot_name_matches(code, name_idx, k).then(|| Interpreter::clone_operand(v))
+    }
+
+    /// Remember `ver` and the site's name → `ix`.
+    #[inline]
+    fn record(code: &CodeObject, ver: u64, name_idx: u32, ix: u32) {
+        let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+            return;
+        };
+        Self::put(ver, name, MEGA_READ, ix);
     }
 }
 
@@ -98255,6 +98530,60 @@ fn field_slot_note(
     }
 }
 
+/// [`field_slot_note`] for the `STORE_ATTR` at `pc` (name
+/// `co_names[name_idx]`), after a store its class validated: a site whose
+/// shortcut named another class version keeps both in its entries (see
+/// [`store_poly_note`]).
+fn store_site_note(
+    ext: &CodeConstObjects,
+    code: &CodeObject,
+    pc: usize,
+    name_idx: u32,
+    inst: &PyInstance,
+    idx: u32,
+) {
+    let prev = ext.field_slot(pc).map_or((0, 0), FieldSlot::get);
+    field_slot_note(ext, code, pc, inst, idx);
+    let now = ext.field_slot(pc).map_or((0, 0), FieldSlot::get);
+    store_poly_note(ext, code, pc, name_idx, prev, now);
+}
+
+/// Remember at the `STORE_ATTR` at `pc`, whose [`FieldSlot`] went from
+/// `prev` to `now` (each a class version and the place its plain store of
+/// the site's name goes: a position in the class's shared names, or a
+/// `__slots__` member's with [`SLOT_FIELD`]), both classes' places in the
+/// site's polymorphic entries (an [`AttrPoly`]; no read shares a store's
+/// pc), or in the shared table once the site has more classes than
+/// entries (see [`AttrMega`]). An entry says what the shortcut says: at
+/// that version the class stores the name by the default `__setattr__`,
+/// with no descriptor in the way, and a class's shared names and slot
+/// layout keep their positions.
+fn store_poly_note(
+    ext: &CodeConstObjects,
+    code: &CodeObject,
+    pc: usize,
+    name_idx: u32,
+    prev: (u64, u32),
+    now: (u64, u32),
+) {
+    if prev.0 == 0 || now.0 == 0 || prev.0 == now.0 {
+        return;
+    }
+    let Some(poly) = warm_site(ext, code, &ext.attr_poly, pc, AttrPoly::empty) else {
+        return;
+    };
+    for (ver, idx) in [prev, now] {
+        if poly.index(ver) == Some(idx) {
+            continue;
+        }
+        if poly.full_of_others(ver) {
+            AttrMega::record_store(code, ver, name_idx, idx);
+        } else {
+            poly.record(ver, idx);
+        }
+    }
+}
+
 /// Record that the operator at `pc` ran on a natively served operand (see
 /// [`CodeConstObjects::native_sites`]).
 #[inline]
@@ -99293,6 +99622,147 @@ pub(crate) fn inst_class_attr_quick(
     ))))
 }
 
+/// `inst.name` for compiled code's read at a site with more receiver
+/// classes than its own entries hold (see [`AttrMega`]): the instance's
+/// own value at the place the shared table holds for the class version
+/// and the name, else the class cache's resolution, when it's the
+/// instance's value (its place then goes into the table) or a class value
+/// no access binds. `None` for anything else (a method, a descriptor, a
+/// miss), which the site's other lanes answer.
+pub(crate) fn inst_attr_mega(
+    code: &CodeObject,
+    inst: &PyInstance,
+    name_idx: u32,
+) -> Option<Object> {
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.get();
+    if ver == 0 || cls.native_kind.get() != 0 {
+        return None;
+    }
+    if let Some(v) = AttrMega::hit(code, inst, ver, name_idx) {
+        return Some(v);
+    }
+    if crate::object::exotic_str_keys_possible() {
+        return None;
+    }
+    // A class value the table places for the class version (`node._fields`
+    // of each node class), which the instance doesn't shadow: read at its
+    // place, past the class cache's resolution.
+    if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
+        if let Some((mro_idx, dict_idx)) = AttrMega::find_class(ver, name) {
+            if !inst_may_shadow(inst, code, name_idx) {
+                if let Some(v) = class_value_at(code, cls, name_idx, mro_idx, dict_idx) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    // A `__slots__` member the class finds first (a data descriptor no
+    // instance entry shadows), as `leaf_attr_resolve_site` reads it: its
+    // place in the class's layout goes into the table. (An unset one is
+    // the full path's `AttributeError`.)
+    if cls.slot_layout.get().and_then(Option::as_ref).is_some() && inst.native.get().is_none() {
+        if let Some(name) = code.names.get(name_idx as usize) {
+            if slot_member_class(cls, name) {
+                if let Some((i, _)) = inst.laid_out_position(name) {
+                    AttrMega::record(code, ver, name_idx, i | SLOT_FIELD);
+                }
+                return inst
+                    .slot_get(name)
+                    .filter(|v| !matches!(v, Object::Unbound));
+            }
+        }
+    }
+    match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
+        (LeafAttr::Value(v), ix) => {
+            match ix {
+                Some(ix) => AttrMega::record(code, ver, name_idx, ix),
+                // The class's own value: its place on the MRO, when the
+                // entry there is the value itself (not a wrapper the
+                // resolution unwrapped).
+                None => {
+                    if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
+                        if let Some(bits) = class_entry_at(cls, name.as_str(), &v) {
+                            AttrMega::put_class(ver, name, (bits >> 32) as u32, bits as u32);
+                        }
+                    }
+                }
+            }
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// The plain function `inst`'s class resolves `co_names[name_idx]` to,
+/// which a method load binds to the instance, for compiled code's load at
+/// a site with more receiver classes than its caches hold: the class
+/// cache's resolution, when the instance doesn't shadow the name. `None`
+/// for anything else (the site's other lanes then).
+pub(crate) fn inst_method_mega(
+    code: &CodeObject,
+    inst: &PyInstance,
+    name_idx: u32,
+) -> Option<Object> {
+    if inst.cls_raw().attr_version.get() == 0 || crate::object::exotic_str_keys_possible() {
+        return None;
+    }
+    match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
+        (LeafAttr::Method(f), _) => Some(Object::Function(f)),
+        _ => None,
+    }
+}
+
+/// The getter of the property `inst`'s class resolves `co_names[name_idx]`
+/// to (a data descriptor: no instance entry shadows it), when it's a
+/// one-argument Python function that evaluates in place as a pure leaf,
+/// and its code: for compiled code's read at a site with more receiver
+/// classes than its entries hold. `None` for anything else. (A getter's
+/// `AttributeError` falls back to a class's `__getattr__`, which an
+/// evaluation in place can't do.)
+pub(crate) fn inst_property_mega(
+    code: &CodeObject,
+    inst: &PyInstance,
+    name_idx: u32,
+) -> Option<(Rc<PyFunction>, Rc<CodeObject>)> {
+    let cls = inst.cls_raw();
+    if cls.attr_version.get() == 0
+        || crate::object::exotic_str_keys_possible()
+        || cls.dunder(crate::types::Dunder::GetAttr).present()
+    {
+        return None;
+    }
+    let (LeafAttr::Property(prop), _) =
+        Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)?
+    else {
+        return None;
+    };
+    // SAFETY: a GIL-serialized read of the getter cell; the clone is taken
+    // before anything else runs.
+    let Object::Function(f) = (unsafe { &*prop.fget.as_ptr() }) else {
+        return None;
+    };
+    let gcode = f.code();
+    if gcode.arg_count != 1
+        || gcode.has_varargs
+        || gcode.has_varkeywords
+        || gcode.kwonly_count != 0
+        || !code_is_pure_leaf(&gcode)
+        || !pure_leaf_warm(&gcode)
+    {
+        return None;
+    }
+    Some((f.clone(), gcode))
+}
+
+/// Whether the attribute site at `pc` holds entries for as many other
+/// class versions as it has room for, none of them `ver` (see
+/// [`AttrPoly::full_of_others`]).
+pub(crate) fn attr_poly_full_of_others(ext: &CodeConstObjects, pc: usize, ver: u64) -> bool {
+    ext.attr_poly_slot(pc)
+        .is_some_and(|p| p.full_of_others(ver))
+}
+
 /// Whether the `LOAD_ATTR` at `pc` has read a scalar class attribute
 /// through an instance (see [`class_attr_fill_via`]): the frame JIT reads
 /// such a site's value in line.
@@ -99497,6 +99967,11 @@ fn class_entry_of(
         .names
         .get(code.instructions.get(pc)?.arg as usize)?
         .as_str();
+    class_entry_at(cls, name, v)
+}
+
+/// [`class_entry_of`] by the name itself.
+fn class_entry_at(cls: &crate::types::TypeObject, name: &str, v: &Object) -> Option<u64> {
     // SAFETY: reads between two instructions, running no code.
     let mro = unsafe { cls.mro.peek() }?;
     // The type cache's entry for the name, which the read just resolved.
@@ -99524,6 +99999,26 @@ fn class_entry_of(
         }
     }
     None
+}
+
+/// The class value `cls`'s cache placed at `mro_idx`, `dict_idx` for
+/// `co_names[name_idx]` (see [`crate::types::LeafAttrKind::ValueAt`]; the
+/// caller matched the class's version), when the entry still has the name.
+#[inline]
+fn class_value_at(
+    code: &CodeObject,
+    cls: &crate::types::TypeObject,
+    name_idx: u32,
+    mro_idx: u32,
+    dict_idx: u32,
+) -> Option<Object> {
+    // SAFETY: reads between two instructions, running no code; the view
+    // ends with the value's clone.
+    let mro = unsafe { cls.mro.peek() }?;
+    // SAFETY: as above.
+    let d = unsafe { mro.get(mro_idx as usize)?.dict.peek() }?;
+    let (k, v) = d.get_index(dict_idx as usize)?;
+    slot_name_matches(code, name_idx, k).then(|| clone_hot(v))
 }
 
 /// The object-valued class attribute the `LOAD_ATTR` site at `pc`'s stamp
@@ -112121,7 +112616,7 @@ assert native is not None, 'encoder check 9: native is not None'
 def attempt(value, protocol=5):
     return native(value, _pickle.Pickler, protocol, True, None)
 
-for protocol in (4, 5):
+for protocol in (0, 1, 2, 3, 4, 5):
     for value in (None, False, 123, 2**2500, -2**2500, -0.0,
                   'hello é中🚀', b'\0\xff', [1, 2, 3], (1, 2), {'a': [1, 2]}):
         blob = attempt(value, protocol)
@@ -112139,7 +112634,7 @@ cycle.append(cycle)
 assert attempt(cycle) is None, 'encoder check 29: attempt(cycle) is None'
 assert attempt(object()) is None, 'encoder check 30: attempt(object()) is None'
 assert attempt('\ud800') is None, "encoder check 31: attempt('\\ud800') is None"
-assert attempt(None, 3) is None, 'encoder check 32: attempt(None, 3) is None'
+assert attempt(None, 6) is None, 'encoder check 32: attempt(None, 6) is None'
 assert native([], _pickle.Pickler, 5, True, object()) is None, 'encoder check 33: native([], _pickle.Pickler, 5, True, object()) is None'
 assert native([], _pickle.Pickler, 5, object(), None) is None, 'encoder check 34: native([], _pickle.Pickler, 5, object(), None) is None'
 

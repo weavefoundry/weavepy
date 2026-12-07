@@ -159,11 +159,15 @@ impl Lane {
             Some(table @ Object::Dict(_)) => table,
             Some(_) => return Ok(Object::None),
         };
+        // (`fix_imports and protocol < 3`, as the constructor stored it.)
+        let Some(fix @ Object::Bool(_)) = inst.attr_get_str("fix_imports") else {
+            return Ok(Object::None);
+        };
         (self.native.call)(&[
             obj.clone(),
             Object::Type(cls),
             proto,
-            Object::Bool(true),
+            fix,
             Object::None,
             Object::Bool(true),
             table,
@@ -212,7 +216,8 @@ impl Lane {
             return Ok(Object::None);
         }
         let file = inst.attr_get_str("_weavepy_file");
-        let (prefix, whole) = next_pickle(file.as_ref(), &read)?;
+        let readline = inst.attr_get_str("_file_readline");
+        let (prefix, whole) = next_pickle(file.as_ref(), &read, readline.as_ref())?;
         if !whole {
             return Ok(prefix);
         }
@@ -240,45 +245,163 @@ impl Lane {
     }
 }
 
-/// Whether reading past opcode `c`, which takes no argument, stays inside
-/// the pickle.
-fn argless(c: u8) -> bool {
-    matches!(
-        c,
-        b'(' | b'0'
-            | b'1'
-            | b'2'
-            | b'N'
-            | b'R'
-            | b']'
-            | b')'
-            | b'}'
-            | b'a'
-            | b'b'
-            | b'e'
-            | b's'
-            | b't'
-            | b'u'
-            | 0x81
-            | 0x85..=0x89
-            | 0x8f..=0x94
-    )
+/// How far an opcode's argument reaches, for [`walk`].
+enum Arg {
+    /// No argument.
+    None,
+    /// STOP.
+    Stop,
+    /// That many bytes.
+    Fixed(usize),
+    /// A little-endian length of that many bytes, then that many bytes.
+    Sized(usize),
+    /// FRAME: an eight-byte length, then the frame's own instructions.
+    Frame,
+    /// That many lines of text, each ending in a newline.
+    Lines(usize),
+    /// Not an instruction.
+    Unknown,
 }
 
-/// One `read(n)` of a file, appended to `buf`: whether it gave exactly `n`
-/// bytes.
-fn read_into(read: &Object, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
-    let n_obj = Object::Int(i64::try_from(n).unwrap_or(i64::MAX));
-    let chunk = interp()?.call_object(read.clone(), &[n_obj], &[])?;
-    match &chunk {
+fn arg(c: u8) -> Arg {
+    match c {
+        b'.' => Arg::Stop,
+        b'('
+        | b'0'
+        | b'1'
+        | b'2'
+        | b'N'
+        | b'Q'
+        | b'R'
+        | b']'
+        | b')'
+        | b'}'
+        | b'a'
+        | b'b'
+        | b'd'
+        | b'e'
+        | b'l'
+        | b'o'
+        | b's'
+        | b't'
+        | b'u'
+        | 0x81
+        | 0x85..=0x89
+        | 0x8f..=0x94
+        | 0x97
+        | 0x98 => Arg::None,
+        // BININT1, BINGET, BINPUT, PROTO, EXT1.
+        b'K' | b'h' | b'q' | 0x80 | 0x82 => Arg::Fixed(1),
+        // BININT2, EXT2.
+        b'M' | 0x83 => Arg::Fixed(2),
+        // BININT, LONG_BINGET, LONG_BINPUT, EXT4.
+        b'J' | b'j' | b'r' | 0x84 => Arg::Fixed(4),
+        // BINFLOAT.
+        b'G' => Arg::Fixed(8),
+        // SHORT_BINSTRING, SHORT_BINBYTES, SHORT_BINUNICODE, LONG1.
+        b'U' | b'C' | 0x8c | 0x8a => Arg::Sized(1),
+        // BINSTRING, BINBYTES, BINUNICODE, LONG4.
+        b'T' | b'B' | b'X' | 0x8b => Arg::Sized(4),
+        // BINUNICODE8, BINBYTES8, BYTEARRAY8.
+        0x8d | 0x8e | 0x96 => Arg::Sized(8),
+        0x95 => Arg::Frame,
+        // INT, LONG, FLOAT, STRING, UNICODE, PUT, GET, PERSID.
+        b'I' | b'L' | b'F' | b'S' | b'V' | b'p' | b'g' | b'P' => Arg::Lines(1),
+        // GLOBAL, INST.
+        b'c' | b'i' => Arg::Lines(2),
+        _ => Arg::Unknown,
+    }
+}
+
+/// Where [`walk`] gets a pickle's bytes: a file's `read` and `readline`,
+/// or an in-memory file's buffer.
+trait Source {
+    /// One `read(n)` appended to `buf`: whether it gave exactly `n` bytes.
+    fn take(&mut self, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError>;
+    /// One `readline()` appended to `buf`: whether it gave a whole line.
+    fn line(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError>;
+    /// Called between instructions with all of `buf` walked: a source
+    /// that can see bytes without taking them appends the whole
+    /// instructions waiting (see [`span`]), sparing a read for each, and
+    /// says whether they end the pickle.
+    fn ahead(&mut self, _buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+}
+
+/// How many of `run`'s leading bytes [`walk`] would take as whole
+/// instructions, stopping where it stops: after a STOP or a frame that
+/// ends in one (the pickle's end: `true`), and before an instruction
+/// `run` doesn't hold all of.
+fn span(run: &[u8]) -> (usize, bool) {
+    let mut at = 0;
+    loop {
+        let Some(&c) = run.get(at) else {
+            return (at, false);
+        };
+        let end = match arg(c) {
+            Arg::Stop => return (at + 1, true),
+            Arg::None => Some(at + 1),
+            Arg::Fixed(n) => Some(at + 1 + n),
+            shape @ (Arg::Sized(_) | Arg::Frame) => {
+                let k = match shape {
+                    Arg::Sized(k) => k,
+                    _ => 8,
+                };
+                let Some(field) = run.get(at + 1..at + 1 + k) else {
+                    return (at, false);
+                };
+                let mut size = [0u8; 8];
+                size[..k].copy_from_slice(field);
+                let end = usize::try_from(u64::from_le_bytes(size))
+                    .ok()
+                    .and_then(|n| n.checked_add(at + 1 + k));
+                match end {
+                    Some(end) if matches!(shape, Arg::Frame) => {
+                        if end > at + 9 && run.get(end - 1) == Some(&b'.') {
+                            return (end, true);
+                        }
+                        Some(end)
+                    }
+                    end => end,
+                }
+            }
+            Arg::Lines(count) => {
+                let mut end = at + 1;
+                for _ in 0..count {
+                    match run[end..].iter().position(|&b| b == b'\n') {
+                        Some(i) => end += i + 1,
+                        None => return (at, false),
+                    }
+                }
+                Some(end)
+            }
+            Arg::Unknown => return (at, false),
+        };
+        match end {
+            Some(end) if end <= run.len() => at = end,
+            _ => return (at, false),
+        }
+    }
+}
+
+/// A file through its bound `read` and (when it has one) `readline`.
+struct Reads<'a> {
+    read: &'a Object,
+    readline: Option<&'a Object>,
+}
+
+/// Append a `read` or `readline` result to `buf`: its length.
+fn append(chunk: &Object, buf: &mut Vec<u8>) -> Result<usize, RuntimeError> {
+    match chunk {
         Object::Bytes(b) => {
             buf.extend_from_slice(b);
-            Ok(b.len() == n)
+            Ok(b.len())
         }
         Object::ByteArray(b) => {
             let b = b.borrow();
             buf.extend_from_slice(&b);
-            Ok(b.len() == n)
+            Ok(b.len())
         }
         other => Err(crate::error::type_error(format!(
             "a bytes-like object is required, not '{}'",
@@ -287,78 +410,281 @@ fn read_into(read: &Object, n: usize, buf: &mut Vec<u8>) -> Result<bool, Runtime
     }
 }
 
-/// Take a protocol 4 or 5 pickle's bytes from a file without reading past
-/// its end, by the stream's own structure: the frames, a large bytes-like
-/// object's header and payload between them, and the few opcodes the
-/// pickler leaves outside a frame. `take(n, buf)` is one `read(n)`
-/// appended to `buf` (see [`read_into`]), which holds the two-byte
-/// header already. Returns whether the bytes end the pickle (a frame
-/// that ends in STOP, or a bare STOP); anything else stops the read where
-/// it is, for the pure engine to go on from. A frame that only happens to
-/// end in the STOP byte is a truncated pickle to the native engine, which
-/// declines it.
-fn walk(
-    buf: &mut Vec<u8>,
-    take: &mut dyn FnMut(usize, &mut Vec<u8>) -> Result<bool, RuntimeError>,
-) -> Result<bool, RuntimeError> {
+impl Source for Reads<'_> {
+    fn take(&mut self, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let n_obj = Object::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let chunk = interp()?.call_object(self.read.clone(), &[n_obj], &[])?;
+        Ok(append(&chunk, buf)? == n)
+    }
+
+    fn line(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let Some(readline) = self.readline else {
+            return Ok(false);
+        };
+        let chunk = interp()?.call_object(readline.clone(), &[], &[])?;
+        append(&chunk, buf)?;
+        Ok(buf.last() == Some(&b'\n'))
+    }
+}
+
+/// An in-memory file's bytes from `at` on.
+struct Buffer<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Source for Buffer<'_> {
+    fn take(&mut self, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let end = self.at.saturating_add(n).min(self.data.len());
+        buf.extend_from_slice(&self.data[self.at..end]);
+        let full = end - self.at == n;
+        self.at = end;
+        Ok(full)
+    }
+
+    fn line(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let rest = &self.data[self.at..];
+        let (end, full) = match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (rest.len(), false),
+        };
+        buf.extend_from_slice(&rest[..end]);
+        self.at += end;
+        Ok(full)
+    }
+
+    fn ahead(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let (k, done) = span(&self.data[self.at..]);
+        buf.extend_from_slice(&self.data[self.at..self.at + k]);
+        self.at += k;
+        Ok(done)
+    }
+}
+
+/// An open buffered binary disk file (`open(path, "rb")` itself, nothing
+/// patched onto it) through its read-ahead, as its own `read` and
+/// `readline` serve small reads, without a call for each; `reads` takes
+/// what the read-ahead doesn't serve (a read of half a buffer or more).
+struct Ahead<'a> {
+    file: &'a crate::object::PyFile,
+    reads: Reads<'a>,
+}
+
+/// The most [`Ahead`] asks of the read-ahead at once: under half of the
+/// smallest buffer a stream has.
+const AHEAD: usize = 4096;
+
+impl<'a> Ahead<'a> {
+    fn new(file: &'a Object, read: &'a Object, readline: Option<&'a Object>) -> Option<Self> {
+        let Object::File(f) = file else {
+            return None;
+        };
+        let buffered = matches!(
+            f.io_kind.get(),
+            IoKind::BufferedReader | IoKind::BufferedRandom
+        );
+        if !buffered
+            || !f.binary
+            || !f.readable()
+            || f.closed.try_borrow().map_or(true, |c| *c)
+            || f.extra_attrs.try_borrow().map_or(true, |a| !a.is_empty())
+            || !matches!(&*f.backend.try_borrow().ok()?, FileBackend::Disk(_))
+        {
+            return None;
+        }
+        Some(Self {
+            file: f,
+            reads: Reads { read, readline },
+        })
+    }
+}
+
+impl Source for Ahead<'_> {
+    #[cfg(unix)]
+    fn take(&mut self, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        if n > AHEAD {
+            return self.reads.take(n, buf);
+        }
+        let copied = self.file.readinto_buffered(n, |run| {
+            buf.extend_from_slice(run);
+            run.len()
+        });
+        match copied {
+            Some(done) => Ok(done? == n),
+            None => self.reads.take(n, buf),
+        }
+    }
+
+    #[cfg(unix)]
+    fn line(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        loop {
+            // What is waiting, or the one byte that fills the read-ahead:
+            // never a read past the bytes this line needs.
+            let waiting = self.file.read_ahead.try_borrow().map_or(0, |r| r.pending());
+            let mut found = false;
+            let copied = self.file.readinto_buffered(waiting.clamp(1, AHEAD), |run| {
+                match run.iter().position(|&b| b == b'\n') {
+                    Some(i) => {
+                        found = true;
+                        buf.extend_from_slice(&run[..=i]);
+                        i + 1
+                    }
+                    None => {
+                        buf.extend_from_slice(run);
+                        run.len()
+                    }
+                }
+            });
+            match copied {
+                None => return self.reads.line(buf),
+                Some(done) => {
+                    if done? == 0 {
+                        return Ok(false);
+                    }
+                    if found {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn ahead(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        let waiting = || self.file.read_ahead.try_borrow().map_or(0, |r| r.pending());
+        if waiting() == 0 {
+            // (One `read(2)` fills the read-ahead; nothing is taken.)
+            if let Some(filled) = self.file.readinto_buffered(1, |_| 0) {
+                filled?;
+            }
+        }
+        let n = waiting().min(AHEAD);
+        let mut done = false;
+        if n != 0 {
+            let copied = self.file.readinto_buffered(n, |run| {
+                let (k, ends) = span(run);
+                done = ends;
+                buf.extend_from_slice(&run[..k]);
+                k
+            });
+            if let Some(copied) = copied {
+                copied?;
+            }
+        }
+        Ok(done)
+    }
+
+    #[cfg(not(unix))]
+    fn take(&mut self, n: usize, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        self.reads.take(n, buf)
+    }
+
+    #[cfg(not(unix))]
+    fn line(&mut self, buf: &mut Vec<u8>) -> Result<bool, RuntimeError> {
+        self.reads.line(buf)
+    }
+}
+
+/// Take one pickle's bytes from a file without reading past its end, by
+/// the stream's own structure: instruction by instruction, each with the
+/// argument its opcode says follows, and a frame (protocol 4 on) in one
+/// read. `buf` holds what was read already (nothing, or the file's first
+/// two bytes), which the walk goes through first. Returns whether the
+/// bytes end the pickle (a STOP, or a frame that ends in one); anything
+/// else (the file's end, bytes that are no instruction) stops the read
+/// where it is, for the pure engine to go on from. A frame that only
+/// happens to end in the STOP byte is a truncated pickle to the native
+/// engine, which declines it.
+fn walk(buf: &mut Vec<u8>, src: &mut dyn Source) -> Result<bool, RuntimeError> {
+    // The bytes of `buf` before `at` are walked.
+    let mut at = 0;
+    // Have `n` bytes from `at` on: whether the file gave them all.
+    let need = |buf: &mut Vec<u8>, at: usize, n: usize, src: &mut dyn Source| {
+        let Some(end) = at.checked_add(n) else {
+            return Ok(false);
+        };
+        if buf.len() >= end {
+            return Ok(true);
+        }
+        let missing = end - buf.len();
+        src.take(missing, buf)
+    };
     loop {
-        if !take(1, buf)? {
+        if buf.len() == at {
+            if src.ahead(buf)? {
+                return Ok(true);
+            }
+            at = buf.len();
+        }
+        if !need(buf, at, 1, src)? {
             return Ok(false);
         }
-        let c = buf[buf.len() - 1];
-        let k = match c {
-            // FRAME; BINBYTES8, BINUNICODE8, BYTEARRAY8.
-            0x95 | 0x8e | 0x8d | 0x96 => 8,
-            // STOP.
-            0x2e => return Ok(true),
-            // BININT1.
-            0x4b => {
-                if !take(1, buf)? {
+        let c = buf[at];
+        at += 1;
+        match arg(c) {
+            Arg::None => {}
+            Arg::Stop => return Ok(true),
+            Arg::Fixed(n) => {
+                if !need(buf, at, n, src)? {
                     return Ok(false);
                 }
-                continue;
+                at += n;
             }
-            // BINBYTES, BINUNICODE.
-            0x42 | 0x58 => 4,
-            c if argless(c) => continue,
-            _ => return Ok(false),
-        };
-        if !take(k, buf)? {
-            return Ok(false);
-        }
-        let mut size = [0u8; 8];
-        size[..k].copy_from_slice(&buf[buf.len() - k..]);
-        let Ok(n) = usize::try_from(u64::from_le_bytes(size)) else {
-            return Ok(false);
-        };
-        if n > isize::MAX as usize {
-            return Ok(false);
-        }
-        if !take(n, buf)? {
-            return Ok(false);
-        }
-        if c == 0x95 && n != 0 && buf[buf.len() - 1] == 0x2e {
-            return Ok(true);
+            shape @ (Arg::Sized(_) | Arg::Frame) => {
+                let k = match shape {
+                    Arg::Sized(k) => k,
+                    _ => 8,
+                };
+                if !need(buf, at, k, src)? {
+                    return Ok(false);
+                }
+                let mut size = [0u8; 8];
+                size[..k].copy_from_slice(&buf[at..at + k]);
+                at += k;
+                let Ok(n) = usize::try_from(u64::from_le_bytes(size)) else {
+                    return Ok(false);
+                };
+                // (LONG4's length is signed: a negative one is no pickle.)
+                if n > isize::MAX as usize || (c == 0x8b && n > i32::MAX as usize) {
+                    return Ok(false);
+                }
+                if !need(buf, at, n, src)? {
+                    return Ok(false);
+                }
+                at += n;
+                if matches!(shape, Arg::Frame) && n != 0 && buf[at - 1] == b'.' {
+                    return Ok(true);
+                }
+            }
+            Arg::Lines(count) => {
+                for _ in 0..count {
+                    let end = match buf[at..].iter().position(|&b| b == b'\n') {
+                        Some(i) => at + i + 1,
+                        None => {
+                            if !src.line(buf)? {
+                                return Ok(false);
+                            }
+                            buf.len()
+                        }
+                    };
+                    at = end;
+                }
+            }
+            Arg::Unknown => return Ok(false),
         }
     }
 }
 
-/// Whether `head`, a file's first two bytes, opens a pickle the native
-/// engine decodes (protocol 4 or 5).
-fn framed(head: &[u8]) -> bool {
-    head.len() == 2 && head[0] == 0x80 && head[1] >= 4
-}
-
-/// [`walk`] through the file's `read` method: what was read (the first
-/// read's own result when it opens no such pickle) and whether it ends
-/// the pickle.
-fn read_pickle(read: &Object) -> Result<(Object, bool), RuntimeError> {
+/// [`walk`] through the file's `read` method (and `readline`, for a text
+/// instruction): what was read (the first read's own result when it is
+/// too short to open a pickle) and whether it ends the pickle.
+fn read_pickle(read: &Object, readline: Option<&Object>) -> Result<(Object, bool), RuntimeError> {
     let head = interp()?.call_object(read.clone(), &[Object::Int(2)], &[])?;
     let mut buf = match &head {
-        Object::Bytes(h) if framed(h) => h.to_vec(),
+        Object::Bytes(h) if h.len() == 2 => h.to_vec(),
         _ => return Ok((head, false)),
     };
-    let whole = walk(&mut buf, &mut |n, buf| read_into(read, n, buf))?;
+    let whole = walk(&mut buf, &mut Reads { read, readline })?;
     Ok((Object::Bytes(SharedSlice::from(buf)), whole))
 }
 
@@ -381,34 +707,37 @@ fn take_pickle(file: &Object) -> Option<(Object, bool)> {
         return None;
     };
     let data = data.try_borrow().ok()?;
-    let mut at = (*pos).min(data.len());
-    let mut take = |n: usize, buf: &mut Vec<u8>| {
-        let end = at.saturating_add(n).min(data.len());
-        buf.extend_from_slice(&data[at..end]);
-        let full = end - at == n;
-        at = end;
-        Ok(full)
+    let mut src = Buffer {
+        data: &data,
+        at: (*pos).min(data.len()),
     };
     let mut buf = Vec::new();
-    let whole = match take(2, &mut buf) {
-        Ok(_) if framed(&buf) => walk(&mut buf, &mut take).ok()?,
-        _ => false,
-    };
+    let whole = walk(&mut buf, &mut src).ok()?;
     // (A position past the end stays there, as a read leaves it.)
     if !buf.is_empty() {
-        *pos = at;
+        *pos = src.at;
     }
     Some((Object::Bytes(SharedSlice::from(buf)), whole))
 }
 
 /// The next pickle of an unpickler's or `load`'s file: from the file's
-/// buffer when it is a plain `io.BytesIO` (`file`, if known), else
-/// through `read`.
-fn next_pickle(file: Option<&Object>, read: &Object) -> Result<(Object, bool), RuntimeError> {
-    match file.and_then(take_pickle) {
-        Some(taken) => Ok(taken),
-        None => read_pickle(read),
+/// buffer when it is a plain `io.BytesIO` (`file`, if known), from its
+/// read-ahead when it is a buffered disk file, else through `read` and
+/// `readline`.
+fn next_pickle(
+    file: Option<&Object>,
+    read: &Object,
+    readline: Option<&Object>,
+) -> Result<(Object, bool), RuntimeError> {
+    if let Some(taken) = file.and_then(take_pickle) {
+        return Ok(taken);
     }
+    if let Some(mut ahead) = file.and_then(|file| Ahead::new(file, read, readline)) {
+        let mut buf = Vec::new();
+        let whole = walk(&mut buf, &mut ahead)?;
+        return Ok((Object::Bytes(SharedSlice::from(buf)), whole));
+    }
+    read_pickle(read, readline)
 }
 
 /// `_pickle.dump` (`loads` false) or `_pickle.load` as a built-in
@@ -484,7 +813,8 @@ impl FileFront {
         let Object::Bytes(data) = &encoded else {
             return fall_back(&self.rest, args, kwargs);
         };
-        if data.len() <= WHOLE_WRITE {
+        // (A stream below protocol 4 has no frames to write one by one.)
+        if data.len() <= WHOLE_WRITE || data.get(1).is_some_and(|proto| *proto < 4) {
             interp()?.call_object(write, &[encoded], &[])?;
         } else {
             let aux = self
@@ -525,10 +855,10 @@ impl FileFront {
         let Ok(read) = interp()?.load_attr_public(file, "read") else {
             return fall_back(&self.full, args, kwargs);
         };
-        if interp()?.load_attr_public(file, "readline").is_err() {
+        let Ok(readline) = interp()?.load_attr_public(file, "readline") else {
             return fall_back(&self.full, args, kwargs);
-        }
-        let (prefix, whole) = next_pickle(Some(file), &read)?;
+        };
+        let (prefix, whole) = next_pickle(Some(file), &read, Some(&readline))?;
         if whole {
             let decoded = (self.native.call)(&[
                 prefix.clone(),
