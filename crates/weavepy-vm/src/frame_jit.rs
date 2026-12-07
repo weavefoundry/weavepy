@@ -5663,9 +5663,10 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
 
 /// The next pair of the iterator at `it` whose step builds a fresh pair
 /// and runs no code: a dict's items view, `enumerate` over a cursor, a
-/// two-source `zip`, or `enumerate` over a native adapter (`enumerate(zip(xs,
-/// ys))`). `None`, nothing consumed, for any other step (an exhausted
-/// iterator's included).
+/// two-source `zip`, `enumerate` over a native adapter (`enumerate(zip(xs,
+/// ys))`), or a `groupby`'s key and group. `None`, nothing consumed, for
+/// any other step (an exhausted iterator's included; a `groupby` may have
+/// skipped the rest of a group, as its general step would).
 ///
 /// # Safety
 ///
@@ -5694,9 +5695,9 @@ unsafe fn fresh_pair(st: *mut State, it: *mut Object) -> Option<(Object, Object)
                 }
                 crate::seqiter::enumerate_pure_pair(&*it)
             }
-            Object::LazyIter(l) => {
-                crate::seqiter::lazy_pure_pair(l).or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
-            }
+            Object::LazyIter(l) => crate::seqiter::lazy_pure_pair(l)
+                .or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
+                .or_else(|| (*(*st).interp).lazy_groupby_pair(l)),
             _ => None,
         }
     }
@@ -20323,6 +20324,27 @@ unsafe fn len_call(
         // with no Python code running.
         if which == OneArgDunder::Iter && !crate::trace::any_observers_active() {
             if let Some(it) = crate::stdlib::struct_mod::array_iter_lane(&*at.add(2)) {
+                return Some(text_in_place(s, pc, start, it));
+            }
+        }
+        // `iter(d)` of a deque, `OrderedDict` or `OrderedDict` view keeping
+        // its native `__iter__`, or of an `xml.etree` element (which has
+        // none).
+        if which == OneArgDunder::Iter {
+            let v = &*at.add(2);
+            let d = inst.class_dunder(crate::types::Dunder::Iter);
+            let lane = || {
+                if !d.present() {
+                    crate::stdlib::elementtree_native::sequence_iter(v)
+                } else if !d.is_function() {
+                    crate::stdlib::collections_odict::iter_lane(v)
+                } else {
+                    None
+                }
+            };
+            if let Some(it) =
+                crate::stdlib::collections_native::deque_iter_lane_any(v).or_else(lane)
+            {
                 return Some(text_in_place(s, pc, start, it));
             }
         }

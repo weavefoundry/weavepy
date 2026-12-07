@@ -374,6 +374,18 @@ pub(crate) fn deque_iter_lane(v: &Object) -> Option<Object> {
     deque_make_iter(std::slice::from_ref(v), false).ok()
 }
 
+/// [`deque_iter_lane`] for `iter(v)` of any value: tried only when `v`'s
+/// slots have a plain deque's layout, so other instances don't pay its
+/// class test.
+pub(crate) fn deque_iter_lane_any(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    // SAFETY: a look at the layout word, with no view kept.
+    unsafe { inst.slots.peek() }?.leading_memo_hit::<4>(&DEQUE_LAYOUT)?;
+    deque_iter_lane(v)
+}
+
 /// One deque operation's common case on `recv` (and its one argument),
 /// over the unguarded views [`fast_parts`] takes: the whole operation,
 /// or `None` with nothing touched when it needs the full body (a guarded

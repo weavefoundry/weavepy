@@ -58201,6 +58201,20 @@ impl Interpreter {
                         return Ok(it);
                     }
                 }
+                // A deque, `OrderedDict` or `OrderedDict` view keeping its
+                // native `__iter__`: its iterator, with no lookup or bound
+                // method.
+                if let Some(it) = crate::stdlib::collections_native::deque_iter_lane_any(v) {
+                    return Ok(it);
+                }
+                if let Object::Instance(inst) = v {
+                    let d = inst.class_dunder(crate::types::Dunder::Iter);
+                    if d.present() && !d.is_function() {
+                        if let Some(it) = crate::stdlib::collections_odict::iter_lane(v) {
+                            return Ok(it);
+                        }
+                    }
+                }
                 // A class remembered as a legacy sequence: its iterator,
                 // with none of the lookups below.
                 if let Object::Instance(inst) = v {
@@ -58763,6 +58777,18 @@ impl Interpreter {
                         return Ok(None);
                     }
                     ArrayStep::Other => {}
+                }
+                // An `xml.etree` element's or a deque's iterator with an
+                // item left, likewise.
+                if let crate::stdlib::elementtree_native::ForStep::Item(v) =
+                    crate::stdlib::elementtree_native::for_step(inst)
+                {
+                    return Ok(Some(v));
+                }
+                if let crate::stdlib::collections_native::DequeStep::Item(v) =
+                    crate::stdlib::collections_native::deque_for_step(inst)
+                {
+                    return Ok(Some(v));
                 }
                 // A legacy sequence's iterator steps with no frame of its
                 // own.

@@ -12002,6 +12002,22 @@ pub(crate) fn detached_store() -> Rc<RefCell<Vec<Object>>> {
     EMPTY.with(|e| Rc::clone(e))
 }
 
+/// An `enumerate` iterator's next index, its count then stepped (past a
+/// machine word, into `count_big`).
+fn enumerate_index(count: &mut i64, count_big: &mut Option<Box<BigInt>>) -> Object {
+    if let Some(b) = count_big {
+        let cur = (**b).clone();
+        **b += 1;
+        return Object::Long(Rc::new(cur));
+    }
+    let i = *count;
+    match count.checked_add(1) {
+        Some(n) => *count = n,
+        None => *count_big = Some(Box::new(BigInt::from(i) + 1)),
+    }
+    Object::Int(i)
+}
+
 impl PyIterator {
     /// Pull the next value out of the iterator, or `None` if exhausted.
     pub fn next_value(&mut self) -> Option<Object> {
@@ -12216,19 +12232,10 @@ impl PyIterator {
                 count_big,
             } => {
                 let v = inner.borrow_mut().next_value()?;
-                let idx = if let Some(b) = count_big {
-                    let cur = (**b).clone();
-                    **b += 1;
-                    Object::Long(Rc::new(cur))
-                } else {
-                    let i = *count;
-                    match count.checked_add(1) {
-                        Some(n) => *count = n,
-                        None => *count_big = Some(Box::new(BigInt::from(i) + 1)),
-                    }
-                    Object::Int(i)
-                };
-                Some(Object::new_tuple_array([idx, v]))
+                Some(Object::new_tuple_array([
+                    enumerate_index(count, count_big),
+                    v,
+                ]))
             }
             PyIterator::Shared(inner) => inner.borrow_mut().next_value(),
             PyIterator::KeepAlive { inner, owner } => {
@@ -12348,7 +12355,8 @@ impl PyIterator {
     }
 
     /// The item [`Self::pure_ready`] promises, without taking it: the
-    /// plain sequence cursors only (`None` for any other iterator).
+    /// plain sequence cursors and a checked dict iterator over an
+    /// unchanged dict only (`None` for any other iterator).
     pub fn pure_peek(&self) -> Option<Object> {
         match self {
             PyIterator::List {
@@ -12381,6 +12389,34 @@ impl PyIterator {
             } if *index >= 0 => {
                 // SAFETY: as above.
                 unsafe { items.peek() }?.get(*index as usize).cloned()
+            }
+            // A plain dict's forward iterator past its first (checked)
+            // step, its dict unchanged (as `pure_ready` takes it): the
+            // item `next_value` would take.
+            PyIterator::DictKeys {
+                kind,
+                index,
+                dict: Some(d),
+                len,
+                watch: Some(w),
+                reverse: false,
+                odict: None,
+                ..
+            } => {
+                if w.changed() {
+                    return None;
+                }
+                // SAFETY: as above.
+                let data = unsafe { d.peek() }?;
+                if data.len() != *len {
+                    return None;
+                }
+                let (k, v) = data.get_index(*index)?;
+                Some(match kind {
+                    DictViewKind::Keys => k.0.clone(),
+                    DictViewKind::Values => v.clone(),
+                    DictViewKind::Items => Object::new_tuple_array([k.0.clone(), v.clone()]),
+                })
             }
             _ => None,
         }
@@ -12490,6 +12526,15 @@ impl PyIterator {
             PyIterator::Reversed {
                 index, owner: None, ..
             } if *index >= 0 => *index -= 1,
+            // (Past the item `pure_peek` found.)
+            PyIterator::DictKeys {
+                index,
+                dict: Some(_),
+                watch: Some(_),
+                reverse: false,
+                odict: None,
+                ..
+            } => *index += 1,
             _ => return false,
         }
         true
@@ -12842,6 +12887,25 @@ impl PyIterator {
                 file.telling.set(file.seekable());
             }
             return Ok(line);
+        }
+        // (An `enumerate` or a shared cursor: its source's guards, as
+        // for the wrapper below.)
+        if let PyIterator::Enumerate {
+            inner,
+            count,
+            count_big,
+        } = self
+        {
+            let Some(v) = inner.borrow_mut().next_value_checked()? else {
+                return Ok(None);
+            };
+            return Ok(Some(Object::new_tuple_array([
+                enumerate_index(count, count_big),
+                v,
+            ])));
+        }
+        if let PyIterator::Shared(inner) = self {
+            return inner.borrow_mut().next_value_checked();
         }
         if let PyIterator::KeepAlive { inner, owner } = self {
             // Delegate so the inner cursor's mutation guards (set/dict

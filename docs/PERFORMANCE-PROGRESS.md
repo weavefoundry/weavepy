@@ -6239,7 +6239,37 @@ branch and pull request.
     one-item byte strings in Python, 25,600; it copies the items
     natively, 2,470 (1,280). The iterator's type is named
     `arrayiterator`, as CPython's is, and an index too large for a
-    machine word raises CPython's message.
+    machine word raises CPython's message. `struct` formats of up to
+    four plain items (`<HH`) build their tuple without a vector.
+  - `for k, g in itertools.groupby(xs)` in compiled code took each
+    group through the general lazy-iterator step, built the
+    `(key, group)` tuple, then unpacked it; the loop's pair step now
+    takes the key and the group directly: 10,200 to 8,500 instructions
+    for four groups over nine characters (5,000).
+  - `enumerate` and `zip` over the iterators of a `deque`, an
+    `OrderedDict` and its views, an `xml.etree` element, or a dict whose
+    first step was already checked took every item through the general lazy-iterator step,
+    which ended in a raised `StopIteration`. They now take each source's
+    item where the step runs no code (a deque's, `OrderedDict`'s or
+    element's iterator, a dict's over an unchanged dict, an array's);
+    where a
+    `zip`'s second source has ended, the first one's item is held for
+    the general step, which finishes as before. `iter()` of a deque, an
+    `OrderedDict` or its view, or an element builds the native iterator
+    without a method lookup or a bound method. Over 16 items, against CPython's
+    (in parentheses): `enumerate` over a deque 43,200 to 16,400
+    (4,500), over a `Counter` 36,300 to 10,800 (4,700), over an
+    `OrderedDict` 38,400 to 12,900 (7,200); `zip` with a list over a
+    deque 56,000 to 20,000 (5,600), over a dict's keys 20,800 to 14,000
+    (5,900), over an `OrderedDict` 59,700 to 18,900 (8,300); `iter()`
+    and two `next()` calls on a deque 5,290 to 2,590 (1,060), on an
+    `OrderedDict` 4,610 to 2,060 (1,400). Over an element's 16
+    children: `enumerate` 47,100 to 17,400 (5,900), `zip` 59,800 to
+    21,200 (7,100), `iter()` and two `next()` calls 4,290 to 2,920
+    (1,050).
+  - Fixed: `enumerate()` over a dict, a dict view or a set kept going
+    after the source changed size, where CPython raises `RuntimeError`;
+    its checked step now runs its source's.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

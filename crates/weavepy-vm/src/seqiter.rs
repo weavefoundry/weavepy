@@ -2391,14 +2391,16 @@ unsafe fn pairwise_first(
 }
 
 /// [`lazy_pure_next`] for a two-source `zip` whose pair is unpacked at
-/// once: the two items, with no tuple built.
+/// once: the two items, with no tuple built. `None` for a step the general
+/// one takes, which may find the first source's item held (see the quiet
+/// steps below).
 pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
     // SAFETY: nothing below runs code; the view ends with this call.
     let st = unsafe { l.state.peek_mut() }?;
     // (A strict `zip` too: see `lazy_pure_next`.)
     let LazyIterKind::Zip {
         iters,
-        strict: _,
+        strict,
         held,
         ..
     } = st
@@ -2455,6 +2457,26 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
     }
     // (Two sources: compared outright, the state only being read here.)
     if !srcs_ready(iters, &mut None) {
+        // Sources that step quietly one at a time (a dict's, array's or
+        // deque's iterator): the first's item, then the second's; where the
+        // second has none here, the first's is held for the general step to
+        // finish with, as it holds an item it took before the second ended.
+        // (A generator or an adapter second has lanes of its own, which
+        // need nothing held.)
+        if !*strict
+            && matches!(a, Object::Iter(_) | Object::Instance(_))
+            && matches!(b, Object::Iter(_) | Object::Instance(_))
+        {
+            if let Some(x) = quiet_source_step(a) {
+                match quiet_source_step(b) {
+                    Some(y) => return Some((x, y)),
+                    None => {
+                        held.push(x);
+                        return None;
+                    }
+                }
+            }
+        }
         return None;
     }
     Some((src_step(a)?, src_step(b)?))
@@ -2512,6 +2534,19 @@ pub(crate) fn next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
             match crate::stdlib::struct_mod::array_for_step(inst, false) {
                 crate::stdlib::struct_mod::ArrayStep::Item(v) => v,
                 _ => return None,
+            }
+        }
+        // An `xml.etree` element's or a deque's iterator with an item left.
+        Object::Instance(inst) if !crate::stdlib::os::is_scandir(inst) => {
+            if let crate::stdlib::elementtree_native::ForStep::Item(v) =
+                crate::stdlib::elementtree_native::for_step(inst)
+            {
+                v
+            } else {
+                match crate::stdlib::collections_native::deque_for_step(inst) {
+                    crate::stdlib::collections_native::DequeStep::Item(v) => v,
+                    _ => return None,
+                }
             }
         }
         Object::Instance(inst) => match crate::stdlib::os::scandir_step(inst)? {
@@ -6342,6 +6377,47 @@ pub(crate) fn enumerate_seq_take(it: &Object) -> Option<(i64, Vec<Object>)> {
     Some((start, rest))
 }
 
+/// The next item of an adapter's source where taking it runs no code: a
+/// plain cursor's, a dict's or `OrderedDict`'s iterator over an unchanged
+/// dict, or an array's or deque's iterator. `None`, nothing consumed, for
+/// anything else, the end included (the source's full step answers it).
+pub(crate) fn quiet_source_step(src: &Object) -> Option<Object> {
+    match src {
+        Object::Iter(c) => {
+            // SAFETY: the step runs no code; the view ends with this call.
+            let cur = unsafe { c.peek_mut() }?;
+            if let Some(v) = cur.pure_peek() {
+                cur.pure_skip();
+                return Some(v);
+            }
+            if matches!(cur, PyIterator::DictKeys { .. }) {
+                return crate::Interpreter::core_dict_next_item(cur);
+            }
+            None
+        }
+        Object::Instance(inst) => {
+            use crate::stdlib::collections_native::{deque_for_step, DequeStep};
+            use crate::stdlib::struct_mod::{array_for_step, is_array_iter, ArrayStep};
+            if is_array_iter(inst) {
+                return match array_for_step(inst, false) {
+                    ArrayStep::Item(v) => Some(v),
+                    _ => None,
+                };
+            }
+            if let crate::stdlib::elementtree_native::ForStep::Item(v) =
+                crate::stdlib::elementtree_native::for_step(inst)
+            {
+                return Some(v);
+            }
+            match deque_for_step(inst) {
+                DequeStep::Item(v) => Some(v),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The `(index, item)` step of an `enumerate` over a native iterator
 /// whose step runs no code, without the tuple (a loop that unpacks it):
 /// `None` for any other iterator or step.
@@ -6378,6 +6454,12 @@ pub(crate) fn enumerate_pure_pair(it: &Object) -> Option<(Object, Object)> {
         if let PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } = src {
             *index += 1;
         }
+        let i = std::mem::replace(count, next);
+        return Some((Object::Int(i), v));
+    }
+    // A dict's iterator over an unchanged dict (`enumerate(d)`).
+    if matches!(src, PyIterator::DictKeys { .. }) {
+        let v = crate::Interpreter::core_dict_next_item(src)?;
         let i = std::mem::replace(count, next);
         return Some((Object::Int(i), v));
     }
@@ -7191,18 +7273,14 @@ impl Interpreter {
         }
         let src = match source {
             Object::LazyIter(src) => src,
-            // An array's iterator with an item left (`enumerate(a)`).
-            Object::Instance(it) => {
-                let crate::stdlib::struct_mod::ArrayStep::Item(v) =
-                    crate::stdlib::struct_mod::array_for_step(it, false)
-                else {
-                    return None;
-                };
+            // A dict's, array's or deque's iterator with an item left
+            // (`enumerate(d)`, `enumerate(a)`).
+            other => {
+                let v = quiet_source_step(other)?;
                 let i = *count;
                 *count += 1;
                 return Some((Object::Int(i), v));
             }
-            _ => return None,
         };
         // A two-cursor `zip` (`enumerate(zip(xs, ys))`): its pair in a
         // tuple only the caller holds, which the unpacking after it takes
@@ -7366,6 +7444,73 @@ impl Interpreter {
             LazyIterKind::CallIter { .. } => None,
             _ => itertools_pure_next(l),
         }
+    }
+
+    /// `groupby`'s step where it runs no code (see
+    /// [`Self::lazy_core_next`]): the next group's key and grouper,
+    /// `Some(None)` at the end, `None` for a step the general one takes
+    /// (a decline midway leaves the state a general step would have
+    /// left). `st` is `l`'s state, viewed by the caller.
+    fn groupby_pair_in(
+        &self,
+        l: &Rc<PyLazyIter>,
+        st: &mut LazyIterKind,
+    ) -> Option<Option<(Object, Object)>> {
+        let LazyIterKind::GroupBy {
+            source,
+            keyfunc,
+            tgtkey,
+            currkey,
+            currvalue,
+            currgrouper,
+            grouper_cls,
+        } = st
+        else {
+            return None;
+        };
+        // `groupby_next`: skip to the next group, a whole step at a
+        // time (a decline midway leaves the state a general step
+        // would have left).
+        *currgrouper = None;
+        loop {
+            match (&*currkey, &*tgtkey) {
+                (None, _) => {}
+                (Some(_), None) => break,
+                (Some(curr), Some(tgt)) => {
+                    if !native_key_eq(tgt, curr)? {
+                        break;
+                    }
+                }
+            }
+            let Some((value, key)) = self.groupby_step_pure(source, keyfunc)? else {
+                return Some(None);
+            };
+            let old = (currkey.replace(key), currvalue.replace(value));
+            drop(old);
+        }
+        let key = currkey.clone()?;
+        let old = tgtkey.replace(key.clone());
+        let grouper = Rc::new(PyLazyIter {
+            state: RefCell::new(LazyIterKind::Grouper {
+                parent: l.clone(),
+                tgtkey: key.clone(),
+            }),
+            cls: grouper_cls.clone(),
+        });
+        *currgrouper = Some(Rc::downgrade(&grouper));
+        drop(old);
+        Some(Some((key, Object::LazyIter(grouper))))
+    }
+
+    /// `for k, g in groupby(...)` in compiled code: the next group's key
+    /// and grouper as [`Self::groupby_pair_in`] gives them, without the
+    /// pair's tuple. `None` at the end and for any step the general one
+    /// takes.
+    pub(crate) fn lazy_groupby_pair(&self, l: &Rc<PyLazyIter>) -> Option<(Object, Object)> {
+        // SAFETY: as `lazy_core_next`'s: nothing below runs code that
+        // could reach the adapter, and the view ends with this call.
+        let st = unsafe { l.state.peek_mut() }?;
+        self.groupby_pair_in(l, st)?
     }
 
     /// [`Self::lazy_core_next`]'s steps that may call a callback or step
@@ -7532,18 +7677,15 @@ impl Interpreter {
                 *total = Some(next.clone());
                 Some(Some(next))
             }
-            // `enumerate(a)` over an array with an item left: the item
-            // read in place (the end is the general step's).
+            // `enumerate(x)` over a dict's, array's or deque's iterator
+            // with an item left: the item taken in place (the end is the
+            // general step's).
             LazyIterKind::Enumerate {
-                source: Object::Instance(it),
+                source: source @ (Object::Instance(_) | Object::Iter(_)),
                 count,
                 count_big: None,
             } if *count < i64::MAX => {
-                let crate::stdlib::struct_mod::ArrayStep::Item(v) =
-                    crate::stdlib::struct_mod::array_for_step(it, false)
-                else {
-                    return None;
-                };
+                let v = quiet_source_step(source)?;
                 let i = *count;
                 *count += 1;
                 Some(Some(Object::new_tuple_array([Object::Int(i), v])))
@@ -7561,51 +7703,10 @@ impl Interpreter {
                 *count += 1;
                 Some(Some(Object::new_tuple_array([Object::Int(i), v])))
             }
-            LazyIterKind::GroupBy {
-                source,
-                keyfunc,
-                tgtkey,
-                currkey,
-                currvalue,
-                currgrouper,
-                grouper_cls,
-            } => {
-                // `groupby_next`: skip to the next group, a whole step at a
-                // time (a decline midway leaves the state a general step
-                // would have left).
-                *currgrouper = None;
-                loop {
-                    match (&*currkey, &*tgtkey) {
-                        (None, _) => {}
-                        (Some(_), None) => break,
-                        (Some(curr), Some(tgt)) => {
-                            if !native_key_eq(tgt, curr)? {
-                                break;
-                            }
-                        }
-                    }
-                    let Some((value, key)) = self.groupby_step_pure(source, keyfunc)? else {
-                        return Some(None);
-                    };
-                    let old = (currkey.replace(key), currvalue.replace(value));
-                    drop(old);
-                }
-                let key = currkey.clone()?;
-                let old = tgtkey.replace(key.clone());
-                let grouper = Rc::new(PyLazyIter {
-                    state: RefCell::new(LazyIterKind::Grouper {
-                        parent: l.clone(),
-                        tgtkey: key.clone(),
-                    }),
-                    cls: grouper_cls.clone(),
-                });
-                *currgrouper = Some(Rc::downgrade(&grouper));
-                drop(old);
-                Some(Some(Object::new_tuple_array([
-                    key,
-                    Object::LazyIter(grouper),
-                ])))
-            }
+            LazyIterKind::GroupBy { .. } => match self.groupby_pair_in(l, st)? {
+                Some((key, grouper)) => Some(Some(Object::new_tuple_array([key, grouper]))),
+                None => Some(None),
+            },
             LazyIterKind::Grouper { parent, tgtkey } => {
                 // `_grouper_next`.
                 // SAFETY: as above (the parent's distinct cell).
