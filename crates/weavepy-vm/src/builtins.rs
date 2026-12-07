@@ -8187,6 +8187,28 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
     match src {
         Object::List(l) => build(&l.try_borrow().ok()?),
         Object::Tuple(t) => build(t),
+        // The distinct bytes of a `bytes`, `bytearray` or byte-format
+        // memoryview, as ints, in the order they first come.
+        Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_) => {
+            if let Object::MemoryView(mv) = src {
+                if mv.released.get() || crate::mv_plain_bytes(mv).is_none() {
+                    return None;
+                }
+            }
+            if let Object::ByteArray(b) = src {
+                b.try_borrow().ok()?;
+            }
+            src.with_bytes_view(|bytes| {
+                let mut seen = [false; 256];
+                let mut out = crate::object::SetData::default();
+                for &x in bytes {
+                    if !std::mem::replace(&mut seen[usize::from(x)], true) {
+                        out.insert(DictKey(Object::Int(i64::from(x))));
+                    }
+                }
+                out
+            })
+        }
         // A short `str`'s characters (`set(word)`).
         Object::Str(s) if s.len() <= 256 => {
             build(&s.chars().map(Object::from_char).collect::<Vec<_>>())
@@ -8196,19 +8218,22 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
         // hashed or compared).
         Object::Set(s) => Some(crate::object::SetData::clone(&*s.try_borrow().ok()?)),
         Object::FrozenSet(s) => Some(crate::object::SetData::clone(s)),
-        Object::Dict(d) => {
-            let d = d.try_borrow().ok()?;
-            let mut out = crate::object::SetData::with_capacity_and_hasher(
-                d.len(),
-                crate::fasthash::FxBuildHasher,
-            );
-            for (hash, key) in d.hashed_keys() {
-                out.insert_unique_hashed(hash, key.clone());
-            }
-            Some(out)
-        }
+        Object::Dict(d) => dict_key_set(d),
+        Object::DictView(v) if v.kind == crate::object::DictViewKind::Keys => dict_key_set(&v.dict),
         _ => None,
     }
+}
+
+/// A dict's keys as a set, with their stored hashes (each differs from the
+/// rest, so none is hashed or compared).
+fn dict_key_set(d: &Rc<RefCell<DictData>>) -> Option<crate::object::SetData> {
+    let d = d.try_borrow().ok()?;
+    let mut out =
+        crate::object::SetData::with_capacity_and_hasher(d.len(), crate::fasthash::FxBuildHasher);
+    for (hash, key) in d.hashed_keys() {
+        out.insert_unique_hashed(hash, key.clone());
+    }
+    Some(out)
 }
 
 pub(crate) fn b_frozenset(args: &[Object]) -> Result<Object, RuntimeError> {

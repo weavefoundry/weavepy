@@ -1465,11 +1465,17 @@ impl Interpreter {
             _ => return None,
         };
         let mut out = Vec::new();
+        // (As the consumer draining the zip, a source's `StopIteration`
+        // is its end: an instance iterator's `__next__` raises one.)
+        let step = |this: &mut Self, src: &Object| match this.seq_step_source(src, globals) {
+            Err(e) if is_stop_iteration(&e) => Ok(None),
+            r => r,
+        };
         Some((|| loop {
-            let Some(x) = self.seq_step_source(&a, globals)? else {
+            let Some(x) = step(self, &a)? else {
                 return Ok(out);
             };
-            let Some(y) = self.seq_step_source(&b, globals)? else {
+            let Some(y) = step(self, &b)? else {
                 self.release(x);
                 return Ok(out);
             };

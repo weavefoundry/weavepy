@@ -261,6 +261,11 @@ class deque:
                 raise TypeError("an integer is required")
             if maxlen < 0:
                 raise ValueError("maxlen must be non-negative")
+            # (Stored as a plain int, as the C deque keeps a `Py_ssize_t`:
+            # `maxlen=True` bounds it at 1, and the native methods read
+            # only an int.)
+            if type(maxlen) is not int:
+                maxlen = int.__index__(maxlen)
         self._data = []
         self._head = 0
         self._maxlen = maxlen

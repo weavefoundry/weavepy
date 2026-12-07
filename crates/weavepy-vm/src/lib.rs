@@ -23088,7 +23088,13 @@ impl Interpreter {
         // layout positions the stores then fill. A site that recorded
         // anything else for this version never will.
         let proving = prove.then_some(&plan.store_init);
-        let laid_out = ty.slot_layout.get().and_then(Option::as_ref);
+        // (A class without `__slots__` of its own lays out only what it
+        // inherits; its `__init__` stores to its instances' dicts.)
+        let laid_out = ty
+            .slot_layout
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|_| ty.declares_slots.get());
         let mut members = [0u8; crate::inst_dict::SHARED_KEYS_CAP];
         let n = shape.stores.len();
         if let (Some(_), Some(proved)) = (laid_out, plan.slot_members.get()) {
@@ -30527,16 +30533,38 @@ impl Interpreter {
         let pure = cls.pure_new.get()?;
         let params = *cls.pure_new_kw.get()?;
         let all = ops.get(2..ops.len() - 1)?;
-        if all.len() != argc + names.len()
-            || all.len() > params.len()
-            || !names
-                .iter()
-                .zip(&params[argc..])
-                .all(|(n, p)| matches!(n, Object::Str(s) if s.as_ref() == *p))
-        {
+        if all.len() != argc + names.len() || all.len() > params.len() {
             return None;
         }
-        pure(cls, all)
+        if names
+            .iter()
+            .zip(&params[argc..])
+            .all(|(n, p)| matches!(n, Object::Str(s) if s.as_ref() == *p))
+        {
+            return pure(cls, all);
+        }
+        // Keywords out of order or past a skipped parameter
+        // (`deque(maxlen=8)`): each value at its parameter's place, a
+        // place nothing fills `Unbound`, up to the last one filled.
+        const MAX: usize = 4;
+        if params.len() > MAX {
+            return None;
+        }
+        let mut bound: [Object; MAX] = std::array::from_fn(|_| Object::Unbound);
+        bound[..argc].clone_from_slice(&all[..argc]);
+        let mut end = argc;
+        for (n, v) in names.iter().zip(&all[argc..]) {
+            let Object::Str(n) = n else {
+                return None;
+            };
+            let at = argc + params[argc..].iter().position(|p| n.as_ref() == *p)?;
+            if !matches!(bound[at], Object::Unbound) {
+                return None;
+            }
+            bound[at] = v.clone();
+            end = end.max(at + 1);
+        }
+        pure(cls, &bound[..end])
     }
 
     /// `cls(value)` of an enum class whose metaclass's `__call__` and
@@ -34312,6 +34340,20 @@ impl Interpreter {
                     }
                 }
                 Some(false)
+            }
+            // `n in view` of a byte-format memoryview (which has no
+            // `__contains__`: iterating it compares each byte's int with
+            // `n`): a scan of its bytes.
+            Object::MemoryView(mv) if !mv.released.get() && crate::mv_plain_bytes(mv).is_some() => {
+                let n = match *item {
+                    Object::Int(n) => n,
+                    Object::Bool(b) => i64::from(b),
+                    _ => return None,
+                };
+                let Ok(b) = u8::try_from(n) else {
+                    return Some(false);
+                };
+                Some(mv.with_bytes(|bytes| bytes.contains(&b)))
             }
             // `n in range(...)` for a machine int: the arithmetic test
             // CPython's `range_contains_long` makes, with no iteration.
@@ -53989,6 +54031,14 @@ impl Interpreter {
         if let Some(items) = crate::stdlib::elementtree_native::element_items(v) {
             return Ok(items);
         }
+        // A byte-format memoryview's bytes, as ints (`tuple(view)`).
+        if let Object::MemoryView(mv) = v {
+            if !mv.released.get() && crate::mv_plain_bytes(mv).is_some() {
+                return Ok(
+                    mv.with_bytes(|b| b.iter().map(|&x| Object::Int(i64::from(x))).collect())
+                );
+            }
+        }
         // A list, tuple or dict subclass's instance that inherits
         // `__iter__` (`list(counter)`, `sorted(defaultdict)`): its
         // payload's items, as iterating it yields them.
@@ -57814,6 +57864,24 @@ impl Interpreter {
         item: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        // An `xml.etree` element's children, each keeping `object`'s
+        // `__eq__`, against a value that isn't an instance: each equal only
+        // to itself, so a scan by identity.
+        if !matches!(item, Object::Instance(_)) {
+            if let Some(kids) = crate::stdlib::elementtree_native::element_items(container) {
+                let plain = kids.iter().all(|k| {
+                    matches!(k, Object::Instance(i)
+                        if i.class_dunder(crate::types::Dunder::Eq).object_owner())
+                });
+                let found = plain.then(|| kids.iter().any(|k| k.is_same(item)));
+                for k in kids {
+                    self.release(k);
+                }
+                if let Some(found) = found {
+                    return Ok(found);
+                }
+            }
+        }
         let it = match self.make_iter(container, globals) {
             Ok(it) => it,
             // CPython (3.14, gh-127174) reports the non-iterable case as "argument of type

@@ -2046,18 +2046,21 @@ fn install_deque(args: &[Object]) -> Result<Object, RuntimeError> {
 /// to keep `_collections`' `__init__` and slot layout.
 static PURE_NEW_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `deque()`, `deque(xs)` or `deque(xs, maxlen)` of a list or tuple (a
-/// range or str too, without a bound), of the exact class while its
-/// `__init__` is `_collections`' own and its slots are laid out as that
-/// `__init__` stores them: the instance over a copy of the items (the
-/// last `maxlen` of them), as `__init__` leaves it. `None` for any other
-/// call.
+/// `deque()`, `deque(xs)`, `deque(xs, maxlen)` or `deque(maxlen=m)` of a
+/// list or tuple (a range or str too, without a bound), of the exact class
+/// while its `__init__` is `_collections`' own and its slots are laid out
+/// as that `__init__` stores them: the instance over a copy of the items
+/// (the last `maxlen` of them), as `__init__` leaves it. `None` for any
+/// other call.
 fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
     const SLOTS: [&str; 4] = ["_data", "_head", "_maxlen", "_state"];
     // (A positional `maxlen`, `None` or a non-negative `int`: `d.copy()`'s
     // `type(self)(items, maxlen)`. Any other is `__init__`'s to reject.)
     let (source, maxlen) = match args {
         [] => (None, &Object::None),
+        // (`deque(maxlen=m)`: no iterable.)
+        [Object::Unbound, m @ Object::None] => (None, m),
+        [Object::Unbound, m @ Object::Int(n)] if *n >= 0 => (None, m),
         [src] => (Some(src), &Object::None),
         [src, m @ Object::None] => (Some(src), m),
         [src, m @ Object::Int(n)] if *n >= 0 => (Some(src), m),

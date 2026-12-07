@@ -2169,10 +2169,21 @@ impl TypeObject {
     }
 
     /// [`Self::fresh_slots`]'s layout: the member slots the MRO declares,
-    /// base classes first, each name once.
+    /// base classes first, each name once. (A class that declares no
+    /// `__slots__` of its own lays out the members it inherits, beside its
+    /// instances' `__dict__`, unless a base's are served natively.)
     fn member_slot_layout(&self) -> Option<SharedSlice<DictKey>> {
         const MAX: usize = 32;
-        if self.flags.is_exception || !self.declares_slots.get() || self.slots_served_natively() {
+        if self.flags.is_exception || self.slots_served_natively() {
+            return None;
+        }
+        if !self.declares_slots.get()
+            && self
+                .mro
+                .borrow()
+                .iter()
+                .any(|t| t.declares_slots.get() && t.slots_served_natively())
+        {
             return None;
         }
         let mut names: Vec<String> = Vec::new();

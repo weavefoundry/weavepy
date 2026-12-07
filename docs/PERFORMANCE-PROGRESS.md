@@ -6293,6 +6293,33 @@ branch and pull request.
     turns and looked `__next__` up on every row (`csv_ops` +2%
     instructions after the step went into `next()` and the
     interpreter's loops). It now remembers four.
+  - A class without `__slots__` of its own under one with members (an
+    `OrderedDict` view under `MappingView`, a user's subclass of a
+    slotted class) kept the members it inherits by name, so compiled
+    code found no place for them and every read took the slow lanes and
+    a class lookup: 1,410 instructions for `o.x` (CPython 158). Such a
+    class now lays out its inherited members beside its instances'
+    `__dict__`, and the read is 58, as for a slotted class; `len()` of an
+    `OrderedDict` view went from 2,890 to 1,440 (260). Its constructor
+    plan still takes its `__init__`'s stores as dict stores.
+  - Fixed: `dict(zip(it, ...))` with an instance iterator (a deque's
+    iterator, a class with `__next__`) raised its `StopIteration` rather
+    than ending.
+  - A second adapter sweep (`sum`, `max`, `set`, `tuple`, `dict(zip())`,
+    `in`, `map`, `filter`, `any` and `len` over the same containers)
+    found membership and set building taking the iterator protocol.
+    `x in mv` for a byte memoryview now searches its buffer (0.08 of
+    CPython's instructions, from 3.06), as does `set()` of a `bytes`,
+    `bytearray` or memoryview (2.86 to 1.72); `tuple(mv)` is 0.79 (from
+    2.17). `x in elem` for an `xml.etree` element whose children keep
+    `object`'s `__eq__` compares identities (4.39 to 0.87), and
+    `set(d.keys())` copies the stored hashes as `set(d)` does (2.89 to
+    0.98).
+  - `deque(maxlen=n)` with no iterable missed the native constructor,
+    which took keywords only in parameter order, and ran `__init__`:
+    3.6x CPython's instructions, 1.04x now. Fixed: a deque made with
+    `maxlen=True` wasn't bounded (the native methods read only an int);
+    it's bounded at 1, as CPython's is.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
