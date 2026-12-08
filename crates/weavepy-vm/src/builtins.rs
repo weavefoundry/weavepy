@@ -16276,6 +16276,32 @@ pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runt
         {
             Some(int_from_bytes_method(args, &[]))
         }
+        // A list's or tuple's ints, each in `range(256)` (or a `bool`), as
+        // the byte string the full path collects from them (reading them
+        // runs no code; anything else is the full path's to report).
+        [Object::Type(t), src @ (Object::List(_) | Object::Tuple(_)), rest @ ..]
+            if matches!(rest, [] | [Object::Str(_)])
+                && crate::sync::Rc::ptr_eq(t, &builtin_types().int_) =>
+        {
+            let byte = |o: &Object| match o {
+                Object::Int(b) => u8::try_from(*b).ok(),
+                Object::Bool(b) => Some(u8::from(*b)),
+                _ => None,
+            };
+            let data: Vec<u8> = match src {
+                Object::List(l) => l
+                    .try_borrow()
+                    .ok()?
+                    .iter()
+                    .map(byte)
+                    .collect::<Option<_>>()?,
+                Object::Tuple(t) => t.iter().map(byte).collect::<Option<_>>()?,
+                _ => return None,
+            };
+            let mut full = vec![args[0].clone(), Object::new_bytes(data)];
+            full.extend(rest.iter().cloned());
+            Some(int_from_bytes_method(&full, &[]))
+        }
         _ => None,
     }
 }

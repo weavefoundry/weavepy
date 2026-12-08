@@ -6578,6 +6578,35 @@ branch and pull request.
     natively, with each value's own `__eq__` (it used to ignore them).
     `a == a` went from 3,191 instructions to 605 and two equal
     namespaces from 3,715 to 803 (CPython 780 and 903).
+  - `list()`, `tuple()` and `sorted()` of a `csv.reader` collect its
+    rows with the reader's native step, record by record, and hand the
+    rest to the iterator protocol only where that step can't go on (a
+    record that raises, a source it can't read). On the Mac,
+    `list(csv.reader(["a,b,c", "1,2,3"]))` went from 15,743
+    instructions to 8,158 (CPython 5,875).
+  - `int.from_bytes` over a list or tuple of ints reads them as the
+    bytes in place, and a compiled call over a `map` or generator calls
+    the class method's full body directly when its leaf half declines,
+    instead of leaving compiled code. `int.from_bytes([192, 168, 1, 1],
+    "big")` went from 7,263 instructions to 1,208 (CPython 2,844), over
+    `map(int, parts)` from 9,901 to 6,051 (5,268), and
+    `ipaddress.ip_address("192.168.1.1")` from 30,212 to 21,561
+    (19,895).
+  - A class's `__base__`, `__flags__`, `__annotations__`, `__mro__` and
+    `__bases__` are answered in place, read plainly or through
+    `getattr`, rather than through `type`'s full lookup, and a site
+    remembers them for the class's version (reading the links tuple and
+    the annotations off the class at each hit, so a remembered
+    `__mro__` can't keep a dead class alive). `type`'s `__mro__` and
+    `__bases__` getsets return the class's one tuple, so `C.__mro__ is
+    getattr(C, "__mro__")` holds under a metaclass, as it does in
+    CPython, and `getattr(int, "__module__", None)` reads the builtin's
+    module without a miss. On the Mac, `int.__base__` went from 2,726
+    instructions to 167, `cls.__flags__` from 4,475 to 145,
+    `cls.__annotations__` from 3,384 to 771, `cls.__bases__` from 1,116
+    to 297, `cls.__mro__` from 852 to 274 and `getattr(int,
+    "__module__", None)` from 4,503 to 584 (CPython 462, 628, 782,
+    458, 382 and 763).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -13626,7 +13626,7 @@ fn type_attr_memo(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             && !matches!(*m.val, Object::Unbound)
             && module_memo_stands(&m.val) =>
         {
-            Some(memo_value(&m.val, cls))
+            m.get(cls)
         }
         _ => None,
     }
@@ -13703,32 +13703,91 @@ unsafe extern "C" fn h_class_read(dst: *mut Object, src: *const Object) -> u32 {
 
 /// Whether `site` reads one of the names every class answers with a string
 /// of its own (`cls.__name__`, as logging, reprs and error messages read
-/// it), which [`type_name_note`] memoizes. (Assigning any of them moves
-/// the class's version.)
+/// it) or one of `type`'s getsets that answer from the class's links and
+/// state (`cls.__mro__`, `__flags__`), which [`type_name_note`] memoizes.
+/// (Assigning any of them, or a base's `__bases__`, moves the class's
+/// version.)
 fn type_name_site(site: &AttrSite) -> bool {
+    type_site_name(site).is_some_and(|name| {
+        matches!(
+            name,
+            "__name__"
+                | "__module__"
+                | "__qualname__"
+                | "__mro__"
+                | "__bases__"
+                | "__base__"
+                | "__flags__"
+                | "__annotations__"
+        )
+    })
+}
+
+fn type_site_name(site: &AttrSite) -> Option<&str> {
     // SAFETY: the site's code is live (the caller's code runs it).
     let code = unsafe { &*site.code };
     code.names
         .get(code.instructions[site.pc as usize].arg as usize)
-        .is_some_and(|name| matches!(name.as_str(), "__name__" | "__module__" | "__qualname__"))
+        .map(|n| n.as_str())
 }
 
 /// Remember what the full lookup just read for `cls.__name__` (or
-/// `__module__`) at `site`: a string, of a class whose
-/// metaclass is `type` itself, held for the class's current version (any
+/// `__module__`, or a getset [`type_name_site`] names) at `site`: a value
+/// of the kind `type` answers, of a class whose metaclass is `type` itself
+/// or leaves the name to it, held for the class's current version (any
 /// assignment to a class attribute, these among them, moves it).
 fn type_name_note(site: &AttrSite, cls: &Rc<crate::types::TypeObject>, value: &Object) {
     let ver = cls.attr_version.get();
-    if ver == 0
-        || !matches!(value, Object::Str(_))
-        || !(cls.metaclass_is_type() || meta_leaves_names(cls))
-    {
+    if ver == 0 {
         return;
     }
+    let Some(name) = type_site_name(site) else {
+        return;
+    };
+    let fits = match name {
+        "__mro__" | "__bases__" => matches!(value, Object::Tuple(_)),
+        "__base__" => matches!(value, Object::Type(_)),
+        "__flags__" => matches!(value, Object::Int(_)),
+        // (The class's own dict as it stands, not a descriptor's answer.)
+        "__annotations__" => matches!(
+            (value, Interpreter::type_own_annotations(cls)),
+            (Object::Dict(a), Some(Object::Dict(b))) if Rc::ptr_eq(a, &b)
+        ),
+        _ => matches!(value, Object::Str(_)),
+    };
+    if !fits || !(cls.metaclass_is_type() || meta_leaves_names(cls, name)) {
+        return;
+    }
+    // (The links tuple and annotations are read off the class at each
+    // hit: the value the full read gave, which is what the class holds.)
+    let from_class = match name {
+        "__mro__" | "__bases__" => {
+            let bases = name == "__bases__";
+            match (value, cls.links_tuple(bases)) {
+                (Object::Tuple(a), Some(Object::Tuple(b)))
+                    if crate::shared_value::ThinArc::ptr_eq(a, &b) =>
+                {
+                    if bases {
+                        MEMO_BASES
+                    } else {
+                        MEMO_MRO
+                    }
+                }
+                _ => return,
+            }
+        }
+        "__annotations__" => MEMO_ANNOTATIONS,
+        _ => 0,
+    };
     if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
-        *memo = Some(
-            TypeMemo::owned(Rc::as_ptr(cls) as usize, ver, value.clone()).under(meta_version(cls)),
-        );
+        let val = if from_class == 0 {
+            value.clone()
+        } else {
+            Object::None
+        };
+        let mut m = TypeMemo::owned(Rc::as_ptr(cls) as usize, ver, val).under(meta_version(cls));
+        m.from_class = from_class;
+        *memo = Some(m);
     }
 }
 
@@ -13736,7 +13795,7 @@ fn type_name_note(site: &AttrSite, cls: &Rc<crate::types::TypeObject>, value: &O
 /// that leaves `__name__` and `__module__` to `type`: no class on its MRO
 /// before `type` defines them or `__getattribute__`. (The memo is held
 /// under the metaclass's version, which an assignment there moves.)
-fn meta_leaves_names(cls: &crate::types::TypeObject) -> bool {
+fn meta_leaves_names(cls: &crate::types::TypeObject, name: &str) -> bool {
     // SAFETY: GIL-serialized raw read; the reference ends with the check.
     let Some(meta) = (unsafe { (*cls.metaclass.as_ptr()).as_ref() }) else {
         return false;
@@ -13754,6 +13813,8 @@ fn meta_leaves_names(cls: &crate::types::TypeObject) -> bool {
         // (A metaclass's own `__module__` is a string, which a class's read
         // passes over: only a descriptor would intercept it.)
         if d.get(&crate::object::StrKey("__getattribute__")).is_some()
+            || (!matches!(name, "__name__" | "__module__" | "__qualname__")
+                && d.get(&crate::object::StrKey(name)).is_some())
             || ["__name__", "__module__"].iter().any(|n| {
                 !matches!(
                     d.get(&crate::object::StrKey(n)),
@@ -13781,7 +13842,20 @@ pub(crate) struct TypeMemo {
     meta: u64,
     val: std::mem::ManuallyDrop<Object>,
     owned: bool,
+    /// A read the memo answers from the class itself rather than `val`
+    /// (which is `None`): [`MEMO_MRO`], [`MEMO_BASES`] or
+    /// [`MEMO_ANNOTATIONS`], else `0`. (Holding the class's `__mro__`,
+    /// which holds the class, would keep a dead class alive.)
+    from_class: u8,
 }
+
+/// [`TypeMemo::from_class`]: `cls.__mro__`, the class's links tuple.
+const MEMO_MRO: u8 = 1;
+/// [`TypeMemo::from_class`]: `cls.__bases__`, the class's links tuple.
+const MEMO_BASES: u8 = 2;
+/// [`TypeMemo::from_class`]: `cls.__annotations__`, the class's own dict
+/// entry.
+const MEMO_ANNOTATIONS: u8 = 3;
 
 impl TypeMemo {
     fn owned(cls: usize, ver: u64, val: Object) -> Self {
@@ -13791,6 +13865,19 @@ impl TypeMemo {
             meta: 0,
             val: std::mem::ManuallyDrop::new(val),
             owned: true,
+            from_class: 0,
+        }
+    }
+
+    /// The memo's read of `cls`, the class it was made for at its
+    /// current version (the caller checked): its value, or what
+    /// [`Self::from_class`] reads off the class.
+    #[inline]
+    fn get(&self, cls: &Rc<crate::types::TypeObject>) -> Option<Object> {
+        match self.from_class {
+            0 => Some(memo_value(&self.val, cls)),
+            MEMO_ANNOTATIONS => Interpreter::type_own_annotations(cls),
+            k => cls.links_tuple(k == MEMO_BASES),
         }
     }
 
@@ -13831,7 +13918,10 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
                 && module_memo_stands(&m.val)
             {
                 // (`Unbound`: a read this path declined under that version.)
-                return (!matches!(*m.val, Object::Unbound)).then(|| memo_value(&m.val, cls));
+                if matches!(*m.val, Object::Unbound) {
+                    return None;
+                }
+                return m.get(cls);
             }
         }
     }
@@ -14011,6 +14101,7 @@ fn type_attr_resolve(
             meta: meta_ver,
             val: std::mem::ManuallyDrop::new(borrowed),
             owned: false,
+            from_class: 0,
         });
     }
     Some(v)
@@ -32898,7 +32989,8 @@ impl<'a> Lower<'a> {
                 if crate::native_call_ic_safe(f.name) {
                     Some(false)
                 } else {
-                    crate::builtin_method_via_call(f.name).then_some(true)
+                    (crate::builtin_method_via_call(f.name) || crate::class_method_via_call(f.name))
+                        .then_some(true)
                 }
             }
             Some(LeafKind::Fast(_)) => {

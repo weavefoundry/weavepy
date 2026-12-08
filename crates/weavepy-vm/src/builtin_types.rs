@@ -3738,13 +3738,10 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         if ty.mro.borrow().is_empty() && !ty.flags.is_builtin {
             return Ok(Object::None);
         }
-        Ok(Object::new_tuple(
-            ty.mro
-                .borrow()
-                .iter()
-                .map(|b| Object::Type(b.clone()))
-                .collect(),
-        ))
+        // (One tuple while the links stand: `C.__mro__ is C.__mro__`.)
+        Ok(ty
+            .links_tuple(false)
+            .unwrap_or_else(|| Object::new_tuple(Vec::new())))
     }
     fn type_mro_set(_args: &[Object]) -> Result<Object, RuntimeError> {
         Err(crate::error::attribute_error("readonly attribute"))
@@ -3764,6 +3761,9 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
             .get(&DictKey(Object::from_static("__weavepy_bases_obj__")))
         {
             return Ok(orig.clone());
+        }
+        if let Some(t) = ty.links_tuple(true) {
+            return Ok(t);
         }
         Ok(Object::new_tuple(
             ty.bases

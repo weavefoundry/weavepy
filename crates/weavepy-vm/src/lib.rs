@@ -39343,6 +39343,34 @@ impl Interpreter {
                             Some(_) => Decline,
                         };
                     }
+                    // (`type`'s getsets, as `load_attr_type` synthesizes
+                    // them once nothing on the class's MRO answers: a
+                    // class made with a tuple subclass of bases keeps that
+                    // object, and a class still being made has no MRO.)
+                    "__annotations__" => {
+                        return Self::type_own_annotations(cls).map_or(Decline, |v| Found(v, false))
+                    }
+                    "__mro__" | "__bases__" | "__base__" | "__flags__" => {
+                        if cls.lookup(name).is_some() {
+                            return Decline;
+                        }
+                        let v =
+                            match name {
+                                "__mro__" => cls.links_tuple(false),
+                                "__bases__" => {
+                                    if cls.dict.borrow().contains_key(&crate::object::StrKey(
+                                        "__weavepy_bases_obj__",
+                                    )) {
+                                        None
+                                    } else {
+                                        cls.links_tuple(true)
+                                    }
+                                }
+                                "__base__" => Some(type_dunder_base(cls)),
+                                _ => Some(Object::Int(type_dunder_flags(cls))),
+                            };
+                        return v.map_or(Decline, |v| Found(v, false));
+                    }
                     _ => {}
                 }
                 // An attribute `type` supplies that isn't a data
@@ -39365,9 +39393,26 @@ impl Interpreter {
                     Some((v @ Object::ClassMethod(_), owner)) => {
                         BindClass(v, !owner.flags.is_builtin)
                     }
-                    // (`__module__`'s miss is synthesized.)
+                    // (`__module__`'s miss is synthesized: for a builtin
+                    // type, as `load_attr_type` makes it, the module part of
+                    // a C type's dotted name, else `builtins`.)
                     None if name != "__module__" => {
                         Self::type_slot_wrapper_read(cls, name).unwrap_or(Decline)
+                    }
+                    None if cls.flags.is_builtin
+                        && !cls.dict.borrow().contains_key(&crate::object::StrKey(name)) =>
+                    {
+                        Found(
+                            match cls
+                                .c_tp_name
+                                .get()
+                                .and_then(|tn| tn.rfind('.').map(|i| &tn[..i]))
+                            {
+                                Some(m) => Object::from_str(m),
+                                None => Object::from_static("builtins"),
+                            },
+                            false,
+                        )
                     }
                     _ => Decline,
                 };
@@ -41133,7 +41178,15 @@ impl Interpreter {
         let name = code.names.get(name_idx as usize)?.as_str();
         if !matches!(
             name,
-            "__name__" | "__qualname__" | "__mro__" | "__bases__" | "__module__" | "__class__"
+            "__name__"
+                | "__qualname__"
+                | "__mro__"
+                | "__bases__"
+                | "__base__"
+                | "__flags__"
+                | "__annotations__"
+                | "__module__"
+                | "__class__"
         ) || crate::capi_watchers::types_active()
         {
             return None;
@@ -41172,6 +41225,19 @@ impl Interpreter {
                 drop(d);
                 return cls.links_tuple(true);
             }
+            // (`type`'s getsets, which a class's own entry on its MRO
+            // shadows in `load_attr_type`.)
+            "__base__" | "__flags__" => {
+                if cls.lookup(name).is_some() {
+                    return None;
+                }
+                return Some(if name == "__base__" {
+                    type_dunder_base(cls)
+                } else {
+                    Object::Int(type_dunder_flags(cls))
+                });
+            }
+            "__annotations__" => return Self::type_own_annotations(cls),
             // The class's own entry, when it's a string.
             "__module__" => {
                 return match cls
@@ -41195,6 +41261,25 @@ impl Interpreter {
             return Some(v.clone());
         }
         Some(cls.interned_names(name == "__qualname__"))
+    }
+
+    /// `cls.__annotations__` as `type`'s getset answers it once the class
+    /// has them: its own dictionary's `__annotations__` entry, else the
+    /// `__annotations_cache__` the first read stored, when that is a
+    /// plain dict. `None` for a builtin class, anything else stored (a
+    /// descriptor binds) or nothing yet (`__annotate__` makes them).
+    pub(crate) fn type_own_annotations(cls: &Rc<TypeObject>) -> Option<Object> {
+        if cls.flags.is_builtin {
+            return None;
+        }
+        let d = cls.dict.try_borrow().ok()?;
+        match d
+            .get(&crate::object::StrKey("__annotations__"))
+            .or_else(|| d.get(&crate::object::StrKey("__annotations_cache__")))
+        {
+            Some(v @ Object::Dict(_)) => Some(v.clone()),
+            _ => None,
+        }
     }
 
     /// [`Self::type_method_pair`] for the attribute protocol's own dunders
@@ -50500,33 +50585,7 @@ impl Interpreter {
             // `bases[0]`; with multiple bases, prefer the first base whose
             // layout extends `object` (a non-object base), falling back to
             // `bases[0]`. `object.__base__` is None.
-            "__base__" => {
-                let bases = ty.bases.borrow();
-                if bases.is_empty() {
-                    return Ok(Object::None);
-                }
-                // CPython `best_base`: the base whose *solid base* is most
-                // derived wins (`type('C', (B, int), …).__base__` is `int`,
-                // test_builtin TestType.test_new_type); ties keep the first
-                // non-`object` base.
-                let mut best = bases
-                    .iter()
-                    .find(|b| b.name != "object")
-                    .unwrap_or(&bases[0])
-                    .clone();
-                for b in bases.iter() {
-                    match (b.solid_base(), best.solid_base()) {
-                        (Some(sb), Some(sc)) => {
-                            if sb.is_subclass_of(&sc) && !Rc::ptr_eq(&sb, &sc) {
-                                best = b.clone();
-                            }
-                        }
-                        (Some(_), None) => best = b.clone(),
-                        _ => {}
-                    }
-                }
-                return Ok(Object::Type(best));
-            }
+            "__base__" => return Ok(type_dunder_base(ty)),
             "__mro__" => {
                 // Mid-creation (custom metaclass `mro()` running) the MRO
                 // is unset — CPython's `tp_mro == NULL` reads as None.
@@ -50547,23 +50606,7 @@ impl Interpreter {
             // must go through `setattr`). The proxy *shares* the dict, so
             // reads stay live.
             "__dict__" => return Ok(Object::MappingProxy(ty.dict.clone())),
-            "__flags__" => {
-                let mut bits = ty.flags_bits();
-                // RFC 0075 WS8: a class bridged from a *static* C type is
-                // not a heap type, whatever the VM's synthesis says — the
-                // backing struct's `tp_flags` is authoritative for the
-                // bit. numpy's `_needs_add_docstring` keys on it (a static
-                // type's docs can only arrive through `add_docstring`);
-                // misreporting HEAPTYPE drew the "add_newdoc was used on a
-                // pure-python object" UserWarning for every scalar type.
-                const HEAPTYPE: i64 = 1 << 9;
-                if let Some(c_flags) = crate::descr_registry::ext_type_c_flags(ty) {
-                    if c_flags as i64 & HEAPTYPE == 0 {
-                        bits &= !HEAPTYPE;
-                    }
-                }
-                return Ok(Object::Int(bits));
-            }
+            "__flags__" => return Ok(Object::Int(type_dunder_flags(ty))),
             // CPython `tp_basicsize`/`tp_itemsize`. Only `int` reports a
             // nonzero itemsize among the types tests interrogate
             // (`test_long.test___sizeof__` cross-checks it against
@@ -54508,6 +54551,27 @@ impl Interpreter {
                 {
                     let native = native.clone();
                     return self.collect_iterable(&native, globals);
+                }
+            }
+        }
+        // A `csv.reader`'s records (`list(csv.reader(lines))`), each read as
+        // its `__next__`'s leaf half reads it, with no iterator protocol
+        // looked up; a record the full parser must read hands the rest to
+        // the general arm.
+        if let Object::Instance(inst) = v {
+            if let Some(first) = crate::stdlib::csv_mod::reader_for_step(inst) {
+                let mut out = Vec::new();
+                let mut step = Some(first);
+                loop {
+                    match step {
+                        Some(Some(row)) => out.push(row),
+                        Some(None) => return Ok(out),
+                        None => {
+                            out.extend(self.collect_iterable(v, globals)?);
+                            return Ok(out);
+                        }
+                    }
+                    step = crate::stdlib::csv_mod::reader_for_step(inst);
                 }
             }
         }
@@ -97019,6 +97083,9 @@ fn lane_recv_ok(b: &crate::object::BuiltinFn, recv: &Object, via_call: bool) -> 
         // full call (see `Interpreter::builtin_lane`).
         return via_call && matches!(recv, Object::Type(_));
     }
+    if via_call && class_method_via_call(b.name) && matches!(recv, Object::Type(_)) {
+        return true;
+    }
     // (A site settled on a plain instance's native `__init__` may see
     // a dict payload later, which the dispatch routes.)
     (via_call || b.name != "__init__" || native_init_call(b, recv) || container_init_call(b, recv))
@@ -97107,6 +97174,64 @@ fn bm_builtin(callable: &Object) -> Object {
 /// iterate or compare through it): the core loop calls one on its exact
 /// builtin receiver through [`Interpreter::call`] (see
 /// `Interpreter::builtin_lane`).
+/// `cls.__base__` as `type`'s getset answers it: CPython's `tp_base`, the
+/// solid base the layout is inherited from (`None` for `object`).
+fn type_dunder_base(ty: &Rc<TypeObject>) -> Object {
+    let bases = ty.bases.borrow();
+    if bases.is_empty() {
+        return Object::None;
+    }
+    // CPython `best_base`: the base whose *solid base* is most
+    // derived wins (`type('C', (B, int), …).__base__` is `int`,
+    // test_builtin TestType.test_new_type); ties keep the first
+    // non-`object` base.
+    let mut best = bases
+        .iter()
+        .find(|b| b.name != "object")
+        .unwrap_or(&bases[0])
+        .clone();
+    for b in bases.iter() {
+        match (b.solid_base(), best.solid_base()) {
+            (Some(sb), Some(sc)) => {
+                if sb.is_subclass_of(&sc) && !Rc::ptr_eq(&sb, &sc) {
+                    best = b.clone();
+                }
+            }
+            (Some(_), None) => best = b.clone(),
+            _ => {}
+        }
+    }
+    Object::Type(best)
+}
+
+/// `cls.__flags__` as `type`'s getset answers it.
+fn type_dunder_flags(ty: &Rc<TypeObject>) -> i64 {
+    let mut bits = ty.flags_bits();
+    // RFC 0075 WS8: a class bridged from a *static* C type is
+    // not a heap type, whatever the VM's synthesis says — the
+    // backing struct's `tp_flags` is authoritative for the
+    // bit. numpy's `_needs_add_docstring` keys on it (a static
+    // type's docs can only arrive through `add_docstring`);
+    // misreporting HEAPTYPE drew the "add_newdoc was used on a
+    // pure-python object" UserWarning for every scalar type.
+    const HEAPTYPE: i64 = 1 << 9;
+    if let Some(c_flags) = crate::descr_registry::ext_type_c_flags(ty) {
+        if c_flags as i64 & HEAPTYPE == 0 {
+            bits &= !HEAPTYPE;
+        }
+    }
+    bits
+}
+
+/// A builtin type's native classmethod whose body binds its class like a
+/// method's receiver (`int.from_bytes`, bound to `int` or a subclass) and
+/// whose full call drives an iterable argument through the interpreter
+/// (`int.from_bytes(map(f, xs))`): a compiled call site whose leaf half
+/// declined calls it through [`Interpreter::call`], with the class first.
+pub(crate) fn class_method_via_call(name: &str) -> bool {
+    name == "from_bytes"
+}
+
 fn builtin_method_via_call(name: &str) -> bool {
     matches!(
         name,
