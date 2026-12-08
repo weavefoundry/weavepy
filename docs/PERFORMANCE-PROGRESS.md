@@ -6378,6 +6378,34 @@ branch and pull request.
   - A new empty set or dict (`set()`, `{}`) scanned its (absent) items
     before its deferred tracking, as an empty list no longer did:
     `s = set(); s.add(1); 1 in s` went from 1,333 to 1,269 instructions.
+  - `setattr(C, "x", i)` reached `Interpreter::call`'s chain of builtin
+    names, copied the name into a new string and probed the class's dict
+    three times for one store (same object, inert value, insert). It's
+    now an early arm that reads an exact `str` name in place, and the
+    store probes once: 2,328 to 1,491 instructions (CPython 794).
+    `delattr` takes the same arm. An enum's member creation pays this per
+    member, but it's mostly interpreted warm-up: a 40-member class still
+    costs 2.6 times CPython's.
+  - `isinstance(x, K)` and `issubclass(c, K)` with a metaclass hook
+    looked the hook up on the metaclass and inspected it as a possible
+    `abc` forwarder on every call, and the compiled call site asked the
+    in-place `isinstance` lane twice before declining. The hook is now
+    found once per metaclass version, only `ABCMeta`'s own is inspected
+    (a negative verdict is remembered too), and a declined lane isn't
+    asked again: 3,952 to 2,767 instructions (CPython 1,155), and
+    `issubclass` 1,898 to 1,644 (1,200).
+  - `i in [E()]` of an item with a Python `__eq__` asked the native
+    membership test three times in compiled code and then left it for
+    the interpreter. A list or tuple the native tests leave now takes
+    the full test in place, with the frame synced as a dunder call syncs
+    it: 2,258 to 1,355 instructions (CPython 784).
+  - A thread's first string hash zeroed a fresh 24 KB hash memo, and its
+    exit ran `_threading_local._clear_thread` even when it had never
+    touched a `local`. Exited threads' memos now go to a small pool for
+    the next threads, and `_threading_local` keeps the idents that have
+    a namespace, which the exit checks first: starting and joining a
+    thread went from 303,000 to 270,000 instructions (CPython 60,000;
+    the rest is interpreted `threading.py` and about 400 allocations).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -2936,11 +2936,24 @@ impl Interpreter {
             return;
         };
         let func = match &module {
-            Object::Module(m) => m
-                .dict
-                .borrow()
-                .get(&DictKey(Object::from_static("_clear_thread")))
-                .cloned(),
+            Object::Module(m) => {
+                let d = m.dict.borrow();
+                // A thread that never had a namespace in any `local`
+                // (its ident missing from the module's exact dict
+                // `_idents`) has nothing for `_clear_thread` to detach:
+                // its exit skips the call.
+                if matches!(
+                    d.get(&crate::object::StrKey("_idents")),
+                    Some(Object::Dict(ids)) if ids
+                        .try_borrow()
+                        .is_ok_and(|v| !v.contains_key(&DictKey(Object::Int(ident))))
+                ) {
+                    drop(d);
+                    self.run_pending_finalizers();
+                    return;
+                }
+                d.get(&crate::object::StrKey("_clear_thread")).cloned()
+            }
             _ => None,
         };
         let Some(func) = func else {
@@ -35592,8 +35605,18 @@ impl Interpreter {
         key: crate::types::AttrKey,
         name: &str,
     ) -> Option<Rc<crate::object::PyFunction>> {
+        Self::class_dunder_function(inst.cls_raw(), key, name)
+    }
+
+    /// [`Self::instance_dunder_function`] for the class `cls` itself (a
+    /// metaclass's `__instancecheck__`, say): `name` on its MRO when that
+    /// is a plain Python function, found once per class version.
+    pub(crate) fn class_dunder_function(
+        cls: &crate::types::TypeObject,
+        key: crate::types::AttrKey,
+        name: &str,
+    ) -> Option<Rc<crate::object::PyFunction>> {
         use crate::types::LeafAttrKind as K;
-        let cls = inst.cls_raw();
         let ver = cls.attr_version.get();
         match cls.leaf_attrs.get(key, ver) {
             Some(K::Method(w)) => w.upgrade(),
@@ -55478,6 +55501,25 @@ impl Interpreter {
             // The built-in `type.__instancecheck__` is already what
             // we'd compute by default, so skip it to avoid recursion.
             if !Rc::ptr_eq(&meta, &builtin_types().type_) && !meta_check_is_type(&meta, false) {
+                // A plain-function hook, found once per metaclass version:
+                // `abc`'s forwarder runs its native directly, anything
+                // else is called with the class first.
+                if let Some(f) = Self::class_dunder_function(
+                    &meta,
+                    crate::types::AttrKey::vm(crate::types::vm_key::INSTANCECHECK_FN),
+                    "__instancecheck__",
+                ) {
+                    if f.qualname_starts_with("ABCMeta.") {
+                        let hook = Object::Function(f.clone());
+                        if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, false) {
+                            let res = check(&[Object::Type(cls.clone()), obj.clone()])?;
+                            return Ok(Object::Bool(res.is_truthy()));
+                        }
+                    }
+                    let res =
+                        self.call_dunder_function(f, &[Object::Type(cls.clone()), obj.clone()])?;
+                    return Ok(Object::Bool(res.is_truthy()));
+                }
                 if let Some(hook) = meta.lookup("__instancecheck__") {
                     // `abc.ABCMeta.__instancecheck__` only forwards to the
                     // native `_abc_instancecheck`: called directly.
@@ -55665,6 +55707,23 @@ impl Interpreter {
         if let Object::Type(info_cls) = classinfo {
             let meta = info_cls.metaclass_or_type();
             if !Rc::ptr_eq(&meta, &builtin_types().type_) && !meta_check_is_type(&meta, true) {
+                // As `isinstance` takes a plain-function hook.
+                if let Some(f) = Self::class_dunder_function(
+                    &meta,
+                    crate::types::AttrKey::vm(crate::types::vm_key::SUBCLASSCHECK_FN),
+                    "__subclasscheck__",
+                ) {
+                    if f.qualname_starts_with("ABCMeta.") {
+                        let hook = Object::Function(f.clone());
+                        if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, true) {
+                            let res = check(&[Object::Type(info_cls.clone()), cls.clone()])?;
+                            return Ok(Object::Bool(res.is_truthy()));
+                        }
+                    }
+                    let res = self
+                        .call_dunder_function(f, &[Object::Type(info_cls.clone()), cls.clone()])?;
+                    return Ok(Object::Bool(res.is_truthy()));
+                }
                 if let Some(hook) = meta.lookup("__subclasscheck__") {
                     // `abc.ABCMeta.__subclasscheck__` only forwards to the
                     // native `_abc_subclasscheck`: called directly.
@@ -66780,23 +66839,26 @@ impl Interpreter {
         // changes, so the class keeps its version, and every site that
         // remembered a resolution of it keeps that. (A watcher is still
         // owed the store.)
-        if !crate::capi_watchers::types_active()
-            && ty.dict.try_borrow().is_ok_and(|d| {
-                d.get(&crate::object::StrKey(name))
-                    .is_some_and(|held| held.is_same(&value))
-            })
-        {
-            return Ok(());
-        }
-        let inert = ty.dict.try_borrow().is_ok_and(|d| {
-            d.get(&crate::object::StrKey(name))
-                .is_some_and(|held| inert_class_values(held, &value))
-        });
-        let replaced = ty
-            .dict
-            .borrow_mut()
-            .insert(DictKey(Object::from_str(name)), value)
-            .is_some();
+        // (One probe answers all three: same object, inert replacement,
+        // or a new key. The replaced value is released after the dict.)
+        let watched = crate::capi_watchers::types_active();
+        let (replaced, inert, old) = {
+            let mut d = ty.dict.borrow_mut();
+            match d.get_mut(&crate::object::StrKey(name)) {
+                Some(held) => {
+                    if !watched && held.is_same(&value) {
+                        return Ok(());
+                    }
+                    let inert = inert_class_values(held, &value);
+                    (true, inert, Some(std::mem::replace(held, value)))
+                }
+                None => {
+                    d.insert(DictKey(Object::from_str(name)), value);
+                    (false, false, None)
+                }
+            }
+        };
+        drop(old);
         // Any class-attribute write can change what instance attribute
         // lookups resolve to (e.g. installing a `property` over a name
         // instances carry in `__dict__`); advance the resolution version
@@ -66815,7 +66877,7 @@ impl Interpreter {
         // PyType_Watch dispatch (test_capi.test_watchers): a modification
         // of this type fires watchers on it and on any watched subclass,
         // with CPython's version-tag aggregation.
-        if crate::capi_watchers::types_active() {
+        if watched {
             crate::capi_watchers::type_modified(ty);
         }
         // Reassigning `__getattribute__` / `__setattr__` changes the
@@ -69574,6 +69636,56 @@ impl Interpreter {
         all(target_arch = "aarch64", target_os = "macos"),
         unsafe(link_section = "__TEXT,__wp_call")
     )]
+    /// `setattr(obj, name, value)`: the store through the same machinery
+    /// `STORE_ATTR` uses (descriptors, `__slots__`, a user `__setattr__`),
+    /// which the bare builtin, writing straight to the instance dict, would
+    /// bypass. `attr_name_of` also accepts a `str` subclass's name
+    /// (test_str.test_str_subclass_attr).
+    fn do_setattr_call(&mut self, args: &[Object]) -> Result<Object, RuntimeError> {
+        // (An exact str names the attribute without a copy.)
+        if let Object::Str(s) = &args[1] {
+            self.store_attr(&args[0], s.as_str(), args[2].clone())?;
+            return Ok(Object::None);
+        }
+        let Some(name) = crate::attr_name_of(&args[1]) else {
+            return Err(type_error(format!(
+                "attribute name must be string, not '{}'",
+                args[1].type_name()
+            )));
+        };
+        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
+            d.borrow_mut()
+                .insert(DictKey(args[1].clone()), args[2].clone());
+            return Ok(Object::None);
+        }
+        self.store_attr(&args[0], &name, args[2].clone())?;
+        Ok(Object::None)
+    }
+
+    /// `delattr(obj, name)`, as [`Self::do_setattr_call`] stores.
+    fn do_delattr_call(&mut self, args: &[Object]) -> Result<Object, RuntimeError> {
+        if let Object::Str(s) = &args[1] {
+            self.delete_attr(&args[0], s.as_str())?;
+            return Ok(Object::None);
+        }
+        let Some(name) = crate::attr_name_of(&args[1]) else {
+            return Err(type_error(format!(
+                "attribute name must be string, not '{}'",
+                args[1].type_name()
+            )));
+        };
+        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
+            if d.borrow_mut()
+                .shift_remove(&DictKey(args[1].clone()))
+                .is_some()
+            {
+                return Ok(Object::None);
+            }
+        }
+        self.delete_attr(&args[0], &name)?;
+        Ok(Object::None)
+    }
+
     fn call(
         &mut self,
         callable: &Object,
@@ -69639,6 +69751,8 @@ impl Interpreter {
                     ("sort", 1..) => return self.do_list_sort_call(args, kwargs, outer_globals),
                     ("getattr", 2 | 3) => return self.do_getattr_call(args, outer_globals),
                     ("hasattr", 2) => return self.do_hasattr_call(args, outer_globals),
+                    ("setattr", 3) if kwargs.is_empty() => return self.do_setattr_call(args),
+                    ("delattr", 2) if kwargs.is_empty() => return self.do_delattr_call(args),
                     ("hash", 1) => return self.do_hash_call(&args[0], outer_globals),
                     // `xs.extend(it)` of an iterable that steps natively
                     // (a list, tuple, range or string): the chain's every
@@ -70784,45 +70898,10 @@ impl Interpreter {
                     // The bare builtins write straight to the instance dict and
                     // would silently bypass all of that.
                     if b.name == "setattr" && args.len() == 3 {
-                        // `attr_name_of` also accepts a str *subclass* name
-                        // (test_str.test_str_subclass_attr).
-                        let name = match crate::attr_name_of(&args[1]) {
-                            Some(n) => n,
-                            None => {
-                                return Err(type_error(format!(
-                                    "attribute name must be string, not '{}'",
-                                    args[1].type_name()
-                                )))
-                            }
-                        };
-                        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
-                            d.borrow_mut()
-                                .insert(DictKey(args[1].clone()), args[2].clone());
-                            return Ok(Object::None);
-                        }
-                        self.store_attr(&args[0], &name, args[2].clone())?;
-                        return Ok(Object::None);
+                        return self.do_setattr_call(args);
                     }
                     if b.name == "delattr" && args.len() == 2 {
-                        let name = match crate::attr_name_of(&args[1]) {
-                            Some(n) => n,
-                            None => {
-                                return Err(type_error(format!(
-                                    "attribute name must be string, not '{}'",
-                                    args[1].type_name()
-                                )))
-                            }
-                        };
-                        if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
-                            if d.borrow_mut()
-                                .shift_remove(&DictKey(args[1].clone()))
-                                .is_some()
-                            {
-                                return Ok(Object::None);
-                            }
-                        }
-                        self.delete_attr(&args[0], &name)?;
-                        return Ok(Object::None);
+                        return self.do_delattr_call(args);
                     }
                     // The `str.format` / `str.format_map` *methods* are
                     // registered under the sentinel names `.format` /

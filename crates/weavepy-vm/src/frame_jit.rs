@@ -7293,24 +7293,6 @@ unsafe extern "C" fn h_container(
     }
 }
 
-/// `CONTAINS_OP` of the item at `at` and the container above it: `0` or
-/// `1` (found; both left the stack), anything else declined untouched.
-unsafe extern "C" fn h_contains(at: *mut Object) -> u32 {
-    // SAFETY: the code passes two initialized stack slots.
-    unsafe {
-        let (item, container) = (&*at, &*at.add(1));
-        if !droppable(item) || !droppable(container) {
-            return 2;
-        }
-        let Some(found) = Interpreter::leaf_contains(container, item) else {
-            return 2;
-        };
-        crate::drop_hot_at(at.add(1));
-        crate::drop_hot_at(at);
-        u32::from(found)
-    }
-}
-
 /// `CONTAINS_OP` of the item at `item` in the container at `cont`, each
 /// read in place: a local's or constant's (borrowed), or a stack slot's
 /// (owned there, its bit in `owned`: `1` the item, `2` the container),
@@ -7852,8 +7834,8 @@ macro_rules! by_owned {
 /// `CONTAINS_OP` of a local's, constant's or stack slot's item and
 /// container (bit `k` of `owned`: the one owned in the slot `at.add(k)`),
 /// read in place where they lie (see [`contains_fast`]); any other shape
-/// with both operands copied to the stack and through [`h_contains`],
-/// whose result it is.
+/// declined (`2`) with both operands copied to the stack, for
+/// [`h_contains_dunder`] or the core loop.
 unsafe extern "C" fn h_contains_ref(
     item: *const Object,
     cont: *const Object,
@@ -7868,7 +7850,7 @@ unsafe extern "C" fn h_contains_ref(
             return r;
         }
         own_operands(at, &[item, cont], owned);
-        h_contains(at)
+        2
     }
 }
 
@@ -16608,6 +16590,11 @@ unsafe extern "C" fn h_contains_dunder(
         }
         let (pc, slot) = (pc as usize, slot as usize);
         let at = st.stack.add(slot);
+        // A list or tuple whose items the native tests left (one with a
+        // Python `__eq__`): the full test in place, not a JIT exit.
+        if matches!(&*at.add(1), Object::List(_) | Object::Tuple(_)) {
+            return contains_seq(st, pc, slot, invert != 0);
+        }
         let Object::Instance(inst) = &*at.add(1) else {
             return CALL_DECLINED;
         };
@@ -16641,6 +16628,64 @@ unsafe extern "C" fn h_contains_dunder(
             },
             r => r,
         }
+    }
+}
+
+/// [`h_contains_dunder`]'s lane for `item in seq` of the item and an exact
+/// `list` or `tuple` in the two slots from `slot` (the native tests
+/// declined, as an item with a Python `__eq__` makes them): the
+/// interpreter's full membership test, which may run Python code, so the
+/// caller's frame is synced and its shell built first, as
+/// [`contains_rest`] does. `0` or `1` as [`h_contains_dunder`]'s (before
+/// `invert`), the operands gone; `RAISED`, or `RELOAD` with the operator's
+/// `bool` on the frame's stack.
+#[inline(never)]
+unsafe fn contains_seq(st: &mut State, pc: usize, slot: usize, invert: bool) -> u32 {
+    // SAFETY: as `h_contains_dunder`'s, the operands in the two slots.
+    unsafe {
+        let interp = &mut *st.interp.cast_mut();
+        let frame = &mut *st.frame;
+        frame.stack.set_len(slot + 2);
+        frame.pc = pc as u32 + 1;
+        settle(st);
+        let sw = &mut *st.sw;
+        let mut tmp = None;
+        let (cf, _, cshell) = sw.activation((*sw.inl).len(), &mut tmp);
+        interp.flush_lean(&mut *cf, &mut *cshell.cast::<crate::QuietShell<'_>>());
+        let cont = frame.stack.pop().expect("the container");
+        let item = frame.stack.pop().expect("the item");
+        let globals = frame.globals.clone();
+        let r = interp.contains_full(&cont, &item, &globals);
+        drop(cont);
+        drop(item);
+        *sw.last = pc;
+        let in_place = |sw: &crate::CoreSwitch| {
+            sw.pending.is_none()
+                && std::ptr::eq(sw.cur, st.frame)
+                && crate::hot_gates::loop_gen() == st.snap_gen
+        };
+        let b = match r {
+            Ok(b) => b,
+            Err(e) if in_place(sw) => {
+                st.len = slot;
+                st.pc = pc + 1;
+                st.err = Some(e);
+                return RAISED;
+            }
+            Err(e) => {
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
+                return RELOAD;
+            }
+        };
+        if interp.drain_if_maybe_dead() && crate::hot_gates::loop_gen() != st.snap_gen {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Breaker));
+        }
+        if !in_place(sw) {
+            frame.stack.push(Object::Bool(b != invert));
+            return RELOAD;
+        }
+        st.len = slot;
+        u32::from(b)
     }
 }
 
@@ -19526,7 +19571,8 @@ unsafe extern "C" fn h_call(
         }
         // The commonest settled leaf builtins first (`isinstance(x, C)`, a
         // fast half), without the shape checks below; a decline falls
-        // through to them untouched.
+        // through to them untouched (an `isinstance` one isn't asked twice).
+        let mut isinstance_declined = false;
         if let Object::Builtin(b) = &*base.add(start) {
             let kind = ext.method_slot(pc).and_then(|s| s.get_leaf(b));
             if matches!(kind, Some(LeafKind::Isinstance | LeafKind::Fast(_)))
@@ -19553,7 +19599,7 @@ unsafe extern "C" fn h_call(
                         _ => Interpreter::core_isinstance(args),
                     };
                     match r {
-                        None => {}
+                        None => isinstance_declined = matches!(kind, Some(LeafKind::Isinstance)),
                         Some(Ok(v)) => return done(st, v),
                         Some(Err(e)) => {
                             crate::release_run(base.add(start), len - start);
@@ -19778,6 +19824,7 @@ unsafe extern "C" fn h_call(
         }
         let r = match kind {
             LeafKind::Fast(f) => f(args),
+            LeafKind::Isinstance if isinstance_declined => None,
             LeafKind::Isinstance => Interpreter::core_isinstance(args),
             LeafKind::Opaque => Some(match b.call_kw.as_ref() {
                 Some(ckw) => ckw(args, &[]),
@@ -30434,7 +30481,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `CONTAINS_OP` through [`h_contains_ref`], which reads a local or
-    /// constant operand in place (any other through [`h_contains`]): an
+    /// constant operand in place (any other copied to the stack): an
     /// unboxed `bool`.
     fn contains(&mut self, pc: usize, arg: u32) -> bool {
         let bi = self.pop();

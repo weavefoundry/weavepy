@@ -56,6 +56,9 @@ __all__ = ["local"]
 # ``_clear_thread``.
 _locals_lock = _thread.allocate_lock()
 _all_impls = {}
+# Idents of threads that have (or had) a namespace in some ``local``: the
+# native teardown skips ``_clear_thread`` for a thread not listed here.
+_idents = {}
 
 
 def _register_impl(impl):
@@ -90,6 +93,7 @@ def _clear_thread(thread_ident):
     running to finalise what we just unlinked.
     """
     cleared = 0
+    _idents.pop(thread_ident, None)
     with _locals_lock:
         refs = list(_all_impls.values())
     for ref in refs:
@@ -133,6 +137,7 @@ def _slot(self, impl):
     if dct is None:
         dct = {}
         dicts[ident] = dct
+        _idents[ident] = None
         args, kw = impl.localargs
         cls = type(self)
         if cls.__init__ is not object.__init__:
@@ -153,7 +158,9 @@ class local:
         # ``__init__`` call that follows ``__new__`` is this thread's, and
         # a first touch from inside it mustn't run ``__init__`` again
         # (CPython's ``local_new`` and ``_threading_local`` do the same).
-        impl.dicts[_get_ident()] = {}
+        ident = _get_ident()
+        impl.dicts[ident] = {}
+        _idents[ident] = None
         _register_impl(impl)
         return self
 

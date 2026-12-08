@@ -5992,6 +5992,11 @@ impl PyFunction {
         unsafe { (*self.code.as_ptr()).clone() }
     }
 
+    /// Whether the current code's qualified name starts with `prefix`.
+    pub fn qualname_starts_with(&self, prefix: &str) -> bool {
+        self.code().qualname.starts_with(prefix)
+    }
+
     /// The live `__dict__` payload (honours `f.__dict__ = d` swapping).
     pub fn attrs(&self) -> Rc<RefCell<DictData>> {
         if let Some(d) = self.attrs.borrow().as_ref() {
@@ -16255,23 +16260,45 @@ impl SipMemo {
     #[cold]
     #[inline(never)]
     fn allocate(&self) -> *mut SipMemoEntry {
-        // SAFETY: the layout has a non-zero size, and zeroed bytes are empty
-        // entries (`len` is `0`).
-        // (The layout is the entries' own, so the block is aligned for them.)
-        #[allow(clippy::cast_ptr_alignment)]
-        let entries = unsafe {
-            std::alloc::alloc_zeroed(std::alloc::Layout::new::<[SipMemoEntry; SIP_MEMO_SLOTS]>())
-        }
-        .cast::<SipMemoEntry>();
+        // An exited thread's memo, when one is parked: its entries hash
+        // with the process's key, so they stand on any thread (a thread's
+        // start paid for zeroing a fresh one, at its first name hash).
+        let parked = SIP_MEMO_POOL.lock().ok().and_then(|mut v| v.pop());
+        let entries =
+            match parked {
+                Some(p) => p as *mut SipMemoEntry,
+                // SAFETY: the layout has a non-zero size, and zeroed bytes are
+                // empty entries (`len` is `0`).
+                // (The layout is the entries' own, so the block is aligned for
+                // them.)
+                #[allow(clippy::cast_ptr_alignment)]
+                None => unsafe {
+                    std::alloc::alloc_zeroed(std::alloc::Layout::new::<
+                        [SipMemoEntry; SIP_MEMO_SLOTS],
+                    >())
+                }
+                .cast::<SipMemoEntry>(),
+            };
         self.0.set(entries);
         entries
     }
 }
 
+/// Memos of exited threads (see [`SipMemo::allocate`]), each owned by the
+/// pool until a new thread takes it; at most [`SIP_MEMO_POOLED`].
+static SIP_MEMO_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+const SIP_MEMO_POOLED: usize = 4;
+
 impl Drop for SipMemo {
     fn drop(&mut self) {
         let entries = self.0.get();
         if !entries.is_null() {
+            if let Ok(mut v) = SIP_MEMO_POOL.lock() {
+                if v.len() < SIP_MEMO_POOLED {
+                    v.push(entries as usize);
+                    return;
+                }
+            }
             // SAFETY: allocated in `allocate` with this layout.
             unsafe {
                 std::alloc::dealloc(
