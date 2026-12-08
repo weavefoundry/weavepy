@@ -1300,6 +1300,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             TOp::Pop => {
                 self.pop();
             }
+            TOp::ReleaseFresh => {
+                // (The helper runs no code and never fails: no writeback,
+                // no status.)
+                let (pin, _) = self.pop();
+                let sig = self.list_helper_sig();
+                let helper = self
+                    .b
+                    .ins()
+                    .iconst(self.ptr_ty, runtime::release_fresh_helper_addr() as i64);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b
+                    .ins()
+                    .call_indirect(sig, helper, &[self.frame_ptr, pin, zero]);
+            }
             TOp::Dup { depth } => {
                 let len = self.vstack.len();
                 let entry = self.vstack[len - depth as usize];

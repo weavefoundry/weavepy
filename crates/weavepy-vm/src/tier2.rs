@@ -1376,6 +1376,7 @@ impl JitState {
         // RFC 0076 WS8 — object-lane truthiness, generic membership,
         // and set literals.
         weavepy_jit::register_truth_helper(wpjit_truth);
+        weavepy_jit::register_release_fresh_helper(wpjit_release_fresh);
         weavepy_jit::register_contains_dyn_helper(wpjit_contains_dyn);
         weavepy_jit::register_dyn_op_helpers(wpjit_dyn_binop, wpjit_dyn_compare);
         weavepy_jit::register_dyn_item_helpers(
@@ -4968,6 +4969,10 @@ struct CallCtx {
     /// many of those held their object's last reference when it did.
     pins_counted: usize,
     last_ref_pins: usize,
+    /// The pin [`wpjit_call_py`]'s last call pushed fresh for its
+    /// object-lane result, the one new pin of the call (`u64::MAX` for
+    /// none): what [`wpjit_release_fresh`] may give back.
+    fresh_ret: u64,
     /// Set only when a helper is committed to a reconstruction exit.
     /// Generated code exits before another native operation can run.
     pin_pressure_exit: bool,
@@ -6993,6 +6998,7 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         entry_pin_count: 0,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: nc.obj_globals.clone(),
@@ -7605,10 +7611,62 @@ unsafe extern "C" fn wpjit_call_py(
     expect_tag: u32,
 ) -> i64 {
     let epoch = crate::stdlib::weakref_real::weakref_epoch();
+    // SAFETY: the wrapper's contract: `ctx` is the activation's own.
+    #[allow(clippy::cast_ptr_alignment)]
+    let before = unsafe { (*(*frame).ctx.cast::<CallCtx>()).pins.len() };
     // SAFETY: the wrapper passes its own contract on.
     let status = unsafe { wpjit_call_py_inner(frame, token, argc, expect_tag) };
     // SAFETY: as above.
-    unsafe { deopt_after_weakrefs(frame, epoch, status) }
+    let status = unsafe { deopt_after_weakrefs(frame, epoch, status) };
+    // (A result in a pin this call pushed, its only new one: no other
+    // native value can carry its index.)
+    // SAFETY: as above.
+    unsafe {
+        let jf = &*frame;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = &mut *jf.ctx.cast::<CallCtx>();
+        ctx.fresh_ret = if status == CallStatus::Ok as i64
+            && jf.ret_tag == SlotTag::ObjPin as u32
+            && jf.ret_bits == before as u64
+            && ctx.pins.len() == before + 1
+        {
+            before as u64
+        } else {
+            u64::MAX
+        };
+    }
+    status
+}
+
+/// `POP_TOP` of a call's object-lane result ([`weavepy_jit`]'s
+/// `TOp::ReleaseFresh`, right after the call): the pin goes back when
+/// [`wpjit_call_py`] pushed it fresh for this result and it holds a
+/// plain instance whose release runs no code (its last reference, no
+/// weak reference, only atomic values, no `__del__`), so the instance
+/// dies (and pools) here, as the interpreter's `POP_TOP` releases it.
+/// Any other pin stays for the activation to retire. Never fails.
+///
+/// # Safety
+///
+/// `frame` is the live native activation's frame, as for every helper.
+unsafe extern "C" fn wpjit_release_fresh(frame: *mut JitFrame, pin: i64, _: i64) -> i64 {
+    // SAFETY: per the function contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let fresh = std::mem::replace(&mut ctx.fresh_ret, u64::MAX);
+    if fresh == pin as u64
+        && (fresh as usize) + 1 == ctx.pins.len()
+        && fresh as usize >= ctx.entry_pin_count
+        && matches!(
+            ctx.pins.last(),
+            Some(Pin::Obj(Object::Instance(i)))
+                if Rc::strong_count(i) == 1 && Rc::weak_count(i) == 0 && i.dies_by_plain_drop()
+        )
+    {
+        ctx.pins.pop();
+    }
+    0
 }
 
 /// [`wpjit_call_py`]'s body.
@@ -15655,6 +15713,7 @@ pub(crate) fn try_call_native_direct(
         entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.art.obj_globals.clone(),
@@ -16746,6 +16805,7 @@ fn enter_compiled(
         entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.obj_globals.clone(),
@@ -17710,6 +17770,7 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         entry_pin_count: act.entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.obj_globals.clone(),

@@ -18062,17 +18062,7 @@ unsafe fn ctor_store_init(
             return false;
         };
         let interp = &*st.interp;
-        // (The checks `core_new_n` makes first.)
-        if st.sw.is_null()
-            || ty.flags.is_builtin
-            || matches!(code.caches.get(pc as u32), IC::Empty)
-            || interp.lean_snapshot() != Some(st.snap_gen)
-            || !interp.inline_calls_ok()
-            || crate::stdlib::tracemalloc_real::is_tracking()
-            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
-            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
-            || !Interpreter::metaclass_calls_like_type(ty)
-        {
+        if st.sw.is_null() || ty.flags.is_builtin {
             return false;
         }
         // SAFETY: a guard-free read of the memoized plan; nothing runs
@@ -18081,8 +18071,21 @@ unsafe fn ctor_store_init(
             return false;
         };
         let plan = interp.call_plan(plan, ty, argc);
+        // (A class whose `__init__` isn't proven store-only leaves before
+        // the gates below, which `ctor_direct` checks again.)
         if *ver != ty.attr_version.get()
             || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
+        {
+            return false;
+        }
+        // (The rest of the checks `core_new_n` makes first.)
+        if matches!(code.caches.get(pc as u32), IC::Empty)
+            || interp.lean_snapshot() != Some(st.snap_gen)
+            || !interp.inline_calls_ok()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Interpreter::metaclass_calls_like_type(ty)
         {
             return false;
         }

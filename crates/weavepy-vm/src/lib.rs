@@ -22780,7 +22780,7 @@ impl Interpreter {
         let Some(missing) = Self::lean_init_missing(init, code, argc + 1) else {
             return false;
         };
-        self.core_store_init(
+        let done = self.core_store_init(
             frame,
             ty,
             plan,
@@ -22803,7 +22803,13 @@ impl Interpreter {
                 start + 1,
                 start,
                 depth_cell,
-            ))
+            ));
+        // An argument the call held the last reference to died with it:
+        // its finalizer runs now, as at the `__init__` frame's exit.
+        if done {
+            self.run_pending_finalizers();
+        }
+        done
     }
 
     /// [`Self::core_new_n`] (the `argc` arguments below the top of the
@@ -23135,6 +23141,18 @@ impl Interpreter {
         depth_cell: *const std::cell::Cell<usize>,
     ) -> bool {
         let args = self_slot + 1;
+        // An argument the stores leave that this release would free goes
+        // by the general call: its finalizer (or weak reference callback)
+        // runs at the `__init__` frame's exit there, a safe point this
+        // shortcut doesn't have.
+        if let Some(shape) = code_store_init(code) {
+            let n = argc.min(shape.uses.len().saturating_sub(1));
+            if (1..=n)
+                .any(|j| shape.uses[j] == 0 && Self::last_reference(&frame.stack[args + j - 1]))
+            {
+                return false;
+            }
+        }
         let Some(inst) = self.store_init_build(
             ty,
             plan,
@@ -23155,13 +23173,14 @@ impl Interpreter {
         ) else {
             return false;
         };
-        // The class, the self slot and the arguments the stores left.
+        // The arguments the stores left, last first as the `__init__`
+        // frame's locals go, then the self slot and the class.
         // SAFETY: the operands leave the stack, each released once.
         unsafe {
             let base = frame.stack.as_ptr();
             let n = frame.stack.len();
             frame.stack.set_len(callee_slot);
-            for k in callee_slot..n {
+            for k in (args..n).rev().chain(callee_slot..args) {
                 let o = base.add(k).read();
                 if !matches!(o, Object::Unbound) {
                     self.release(o);
@@ -23170,6 +23189,15 @@ impl Interpreter {
         }
         frame.stack.push(inst);
         true
+    }
+
+    /// Whether `v` holds its object's last reference (a scalar holds
+    /// none), so that releasing it frees the object.
+    #[inline]
+    fn last_reference(v: &Object) -> bool {
+        // SAFETY: `v` owns a reference to the live allocation.
+        v.strong_word()
+            .is_some_and(|w| unsafe { (*w).load(std::sync::atomic::Ordering::Relaxed) } <= 1)
     }
 
     /// Tier 2's call of the class `ty` with `argc` arguments, `arg(j)`
@@ -23349,6 +23377,8 @@ impl Interpreter {
             return None;
         }
         let keys = match laid_out {
+            // (An `__init__` that stores nothing reserves nothing.)
+            _ if shape.stores.is_empty() => None,
             Some(_) => None,
             None => match ty.shared_keys.get() {
                 Some(keys) if keys.len() >= shape.stores.len() => Some(keys),
@@ -23550,6 +23580,11 @@ impl Interpreter {
                 // Every return is `return None` (checked above).
                 drop(done);
                 code.jit_hint.note_leaf_hit();
+                // The arguments go last first, as the `__init__` frame's
+                // locals would, then the self slot and the class.
+                for a in frame.stack[self_slot + 1..].iter_mut().rev() {
+                    drop(std::mem::replace(a, Object::Unbound));
+                }
                 frame.stack.truncate(callee_slot);
                 frame.stack.push(inst);
                 true
@@ -41669,6 +41704,7 @@ impl Interpreter {
         !call.present() || call.type_owner()
     }
 
+    #[inline]
     fn plain_metaclass(cls: &TypeObject) -> bool {
         // SAFETY: GIL-serialized raw read (the burst is off in
         // free-threaded mode); the reference does not outlive the compare.
@@ -102936,10 +102972,7 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
             {
                 // The final `return None`: the shape holds when nothing
                 // else follows it.
-                if pc + 2 != ins.len()
-                    || stores.is_empty()
-                    || stores.len() > crate::inst_dict::SHARED_KEYS_CAP
-                {
+                if pc + 2 != ins.len() || stores.len() > crate::inst_dict::SHARED_KEYS_CAP {
                     return None;
                 }
                 let fresh = stores

@@ -188,6 +188,15 @@ pub enum TOp {
         ret: JitType,
         is_self: bool,
     },
+    /// `POP_TOP` of a [`TOp::CallPy`] or [`TOp::CallPyKw`] object-lane
+    /// result, right after the call: pops the pin index and calls the
+    /// registered release helper, which gives the pin back when the call
+    /// pushed it fresh and releasing its object runs no code (a plain
+    /// instance holding atomic values), so a statement call's discarded
+    /// result dies at once, as the interpreter's `POP_TOP` releases it,
+    /// instead of living in the pin table until the activation retires
+    /// it. Never exits.
+    ReleaseFresh,
     /// RFC 0073 WS5 — a Python-to-Python *keyword* call (`CALL_KW`)
     /// through the same `wpjit_call_py` helper. Pops `argc + kwc`
     /// values (positionals below, keyword values above, interpreter

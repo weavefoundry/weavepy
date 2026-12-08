@@ -6696,6 +6696,37 @@ branch and pull request.
     as a bitset, the last one built reused while the caller passes the
     same bytes, as `shlex.quote` does (`shlex.join` 14,187 to 13,872,
     CPython 13,361).
+  - Tier 2 kept a statement call's discarded result alive. Each object
+    result took a pin in the activation's table until 512 of them filled
+    it and the loop left to clear them, so `for i in range(n): P(i, 2)`
+    freed its instances in batches, after the instance pool had filled,
+    and every construction allocated afresh. A `POP_TOP` right after a
+    Python call now gives the pin back when that call pushed it fresh and
+    the instance dies plainly (only atomic values, no weak reference, no
+    `__del__`), so the instance goes back to the pool at once: `P(i, 2)`
+    went from 1,771 instructions to 1,609 on the Mac (CPython 1,369).
+  - An `__init__` whose body is only `pass` is a store-only `__init__`
+    with no stores, built without a frame (1,697 instructions to 1,147
+    with `__slots__ = ()`, CPython 1,071; 1,698 to 1,157 without, CPython
+    1,176). The frame JIT's lane for store-only constructors reads the
+    class's plan before its global checks, which `ctor_direct` makes
+    again for every other class: `C()` of a class with no `__init__` went
+    from 1,216 to 1,108 (997).
+  - The store-only and leaf `__init__` shortcuts released the arguments
+    their `__init__` ignores first to last, and the leaf shortcut left a
+    dying argument's finalizer queued past the call. They now release
+    them last first, as the `__init__` frame's locals go; the leaf
+    shortcut runs queued finalizers at once; and the store-only shortcut
+    leaves a call whose ignored argument would die to the general call.
+    `test_frame_release_order` covers both. The general constructor path
+    also runs such a finalizer late (`x = C(D("a"), D("b"))` with `b`
+    ignored logs `b`'s death after the caller's next statement), in every
+    tier; that's left for a separate fix.
+  - Looked at and left: an `__init__` that computes what it stores
+    (`self.a = a + 1; self.b = [b]`) runs in the leaf-plan interpreter at
+    1.7 times CPython's instructions. Its plan's native code, with stores
+    buffered as effect leaves do, measured slower, as the comment there
+    says.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

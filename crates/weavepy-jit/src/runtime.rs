@@ -1501,6 +1501,24 @@ pub(crate) fn dyn_attr_set_helper_addr() -> usize {
     DYN_ATTR_SET_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
+static RELEASE_FRESH_HELPER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide release helper ([`crate::ir::TOp::ReleaseFresh`]).
+/// Shape: `(frame, pin, reserved) -> status` (the [`ListGetHelper`]
+/// signature; `reserved` is unused, and so is the status). It gives the
+/// pin back when the call just before pinned it fresh and releasing the
+/// object runs no code; otherwise it leaves the pin. Must precede the
+/// first compile of a frame containing `ReleaseFresh` ops.
+pub fn register_release_fresh_helper(f: DynAttrHelper) {
+    RELEASE_FRESH_HELPER.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn release_fresh_helper_addr() -> usize {
+    RELEASE_FRESH_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
 static TRUTH_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// RFC 0076 WS8 — register the process-wide truthiness helper

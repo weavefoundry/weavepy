@@ -9377,8 +9377,35 @@ fn emit_instr(
                 stack.pop();
                 return Ok(());
             }
-            pop_val(stack)?;
-            push(TOp::Pop, None, stack, stmts);
+            let ty = pop_val(stack)?;
+            // A statement call's discarded object: released at once when
+            // the call pinned it fresh (see `TOp::ReleaseFresh`).
+            let fresh_call = ty == JitType::Obj
+                && ins.op == OpCode::PopTop
+                && stmts.last().is_some_and(|s| {
+                    s.pc + 1 == i as u32
+                        && matches!(
+                            s.op,
+                            TOp::CallPy {
+                                ret: JitType::Obj,
+                                is_self: false,
+                                ..
+                            } | TOp::CallPyKw {
+                                ret: JitType::Obj,
+                                ..
+                            }
+                        )
+                });
+            push(
+                if fresh_call {
+                    TOp::ReleaseFresh
+                } else {
+                    TOp::Pop
+                },
+                None,
+                stack,
+                stmts,
+            );
         }
         // RFC 0070 WS2 — the generator prologue's bootstrap-sent
         // `None` (see the abstract pass): a real Obj-lane push so the
