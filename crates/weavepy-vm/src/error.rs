@@ -938,9 +938,11 @@ pub fn io_error_to_py_named2(
 /// Bumped when `locale.setlocale` changes the process locale, so the
 /// per-thread `strerror` texts below are looked up again in the new
 /// language.
+#[cfg(not(windows))]
 static STRERROR_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Forget the cached `strerror` texts (the locale changed).
+#[cfg(unix)]
 pub(crate) fn forget_strerror_texts() {
     STRERROR_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

@@ -3425,11 +3425,15 @@ fn read_fd_intr(
             Ok(buf)
         }
         None => {
-            // Reads of at least 8 KB, growing with what has come so far
-            // (up to 64 KB at a time), until one reads nothing.
+            // Reads into the room left, grown (by what has come so far,
+            // 8 KB to 64 KB) once under 4 KB is left, until one reads
+            // nothing.
             let mut out = Vec::new();
             loop {
-                let want = out.len().clamp(8 * 1024, 64 * 1024);
+                if out.capacity() - out.len() < 4 * 1024 {
+                    out.reserve(out.len().clamp(8 * 1024, 64 * 1024));
+                }
+                let want = out.capacity() - out.len();
                 if read_once(&mut out, want)? == 0 {
                     return Ok(out);
                 }

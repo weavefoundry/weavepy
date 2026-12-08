@@ -6528,6 +6528,14 @@ branch and pull request.
     both now read into a vector's spare room (`with open(p) as f:
     f.read()` of 2.3 KB 84,464 to 19,604 under callgrind, which counts
     the zeroing byte by byte; CPython 36,568).
+  - `zlib` compression and decompression zeroed a 16 KB output block per
+    call (flate2's zlib-rs backend zero-fills even the buffers its
+    `*_uninit` calls take), so the first block is now sized to the input:
+    zlib's compressed-size bound to compress, four times the input (at
+    least 256 bytes) to decompress, with 16 KB blocks after that. A
+    round trip of 240 bytes went from 331,090 instructions under callgrind
+    to 281,751 (CPython 102,656); the rest is zlib-rs clearing its 128 KB
+    hash table on every reset, as zlib-ng does.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

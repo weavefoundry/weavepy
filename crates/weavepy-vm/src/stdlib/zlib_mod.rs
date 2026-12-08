@@ -470,19 +470,33 @@ fn deflate_step(
     input: &[u8],
     flush: FlushCompress,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    // Each call writes into the output's spare room, which the backend
+    // zeroes first: the first is sized to what the input can compress to
+    // (zlib's `compressBound`, plus room for a pending block and the
+    // trailer), so a small input zeroes a few hundred bytes, not 16 KB.
+    const CHUNK: usize = 16 * 1024;
+    let mut room = (input.len() + (input.len() >> 12) + (input.len() >> 14) + 64).min(CHUNK);
+    let mut out: Vec<u8> = Vec::new();
     let mut consumed = 0usize;
     loop {
+        out.reserve(room);
+        let len = out.len();
         let before_out = c.total_out();
         let before_in = c.total_in();
         let status = c
-            .compress(&input[consumed..], &mut buf, flush)
+            .compress_uninit(
+                &input[consumed..],
+                &mut out.spare_capacity_mut()[..room],
+                flush,
+            )
             .map_err(|e| zlib_error(format!("zlib: {e}")))?;
         let din = (c.total_in() - before_in) as usize;
-        let dout = (c.total_out() - before_out) as usize;
-        out.extend_from_slice(&buf[..dout]);
+        let dout = ((c.total_out() - before_out) as usize).min(room);
+        // SAFETY: the compressor wrote the first `dout` bytes of the room.
+        unsafe { out.set_len(len + dout) };
         consumed += din;
+        let full = dout == room;
+        room = CHUNK;
         match status {
             Status::StreamEnd | Status::BufError => break,
             // The canonical zlib drive loop: keep calling only while the
@@ -493,7 +507,7 @@ fn deflate_step(
             // which emit a marker on *every* call and would otherwise spin
             // forever. `Z_FINISH` is terminated by `Status::StreamEnd` above.
             Status::Ok => {
-                if dout < buf.len() && !matches!(flush, FlushCompress::Finish) {
+                if !full && !matches!(flush, FlushCompress::Finish) {
                     break;
                 }
                 if din == 0 && dout == 0 {
@@ -515,27 +529,39 @@ fn inflate_step(
     limit: Option<usize>,
     dict: &[u8],
 ) -> Result<(Vec<u8>, usize, bool), RuntimeError> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    // Each call writes into the output's spare room, which the backend
+    // zeroes first: the first is sized to a few times the input (at least
+    // 256 bytes), so a small stream zeroes little; later ones take 16 KB.
+    const CHUNK: usize = 16 * 1024;
+    let mut out: Vec<u8> = Vec::new();
     let mut consumed = 0usize;
     let mut stream_end = false;
     let mut dict_set = false;
+    let mut step = input.len().saturating_mul(4).clamp(256, CHUNK);
     loop {
         let room = match limit {
             Some(l) => {
                 if out.len() >= l {
                     break;
                 }
-                (l - out.len()).min(buf.len())
+                (l - out.len()).min(step)
             }
-            None => buf.len(),
+            None => step,
         };
+        step = CHUNK;
+        out.reserve(room);
+        let len = out.len();
         let before_in = d.total_in();
         let before_out = d.total_out();
-        let result = d.decompress(&input[consumed..], &mut buf[..room], FlushDecompress::None);
+        let result = d.decompress_uninit(
+            &input[consumed..],
+            &mut out.spare_capacity_mut()[..room],
+            FlushDecompress::None,
+        );
         let din = (d.total_in() - before_in) as usize;
-        let dout = (d.total_out() - before_out) as usize;
-        out.extend_from_slice(&buf[..dout]);
+        let dout = ((d.total_out() - before_out) as usize).min(room);
+        // SAFETY: the decompressor wrote the first `dout` bytes of the room.
+        unsafe { out.set_len(len + dout) };
         consumed += din;
         match result {
             Ok(Status::StreamEnd) => {
