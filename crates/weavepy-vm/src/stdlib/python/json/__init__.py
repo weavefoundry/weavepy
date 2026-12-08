@@ -168,7 +168,17 @@ def dump(obj, fp, *, skipkeys=False, ensure_ascii=True, check_circular=True,
         check_circular and allow_nan and
         cls is None and indent is None and separators is None and
         default is None and not sort_keys and not kw):
-        iterable = _default_encoder.iterencode(obj)
+        # WeavePy: with no `default` hook (so no user code runs to encode
+        # builtin values), encode in one piece and write it once. On an
+        # error, encode again in chunks below, so that `fp` holds what
+        # CPython's chunked writes leave before the same exception.
+        try:
+            s = _default_encoder.encode(obj)
+        except Exception:
+            iterable = _default_encoder.iterencode(obj)
+        else:
+            fp.write(s)
+            return
     else:
         if cls is None:
             cls = JSONEncoder

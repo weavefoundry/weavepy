@@ -1693,6 +1693,14 @@ fn decode_utf32(bytes: &[u8], explicit_be: Option<bool>) -> Result<String, Runti
 }
 
 fn encoding_key(s: &str) -> String {
+    // The spellings nearly every text stream passes, without a pass per
+    // character.
+    match s {
+        "utf-8" | "utf8" | "UTF-8" | "utf_8" | "UTF8" => return "utf8".to_owned(),
+        "ascii" => return "ascii".to_owned(),
+        "latin-1" | "latin1" => return "latin1".to_owned(),
+        _ => {}
+    }
     let normalised: String = s
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')

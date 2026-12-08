@@ -6536,6 +6536,21 @@ branch and pull request.
     round trip of 240 bytes went from 331,090 instructions under callgrind
     to 281,751 (CPython 102,656); the rest is zlib-rs clearing its 128 KB
     hash table on every reset, as zlib-ng does.
+  - `json.dump` with no `default` hook encodes the whole value in one
+    piece and writes it once, instead of a `write` call per chunk; a value
+    that fails to encode is encoded again in chunks, so the file holds
+    what CPython's chunked writes leave before the same exception.
+    Dumping a small dict to a file went from 235,694 instructions to
+    17,864 (CPython 113,520), to a `StringIO` from 226,912 to 22,757
+    (CPython 83,695).
+  - `io.TextIOWrapper` checks its encoding against the codec registry's
+    memo of earlier lookups in place, as CPython's C lookup reads its
+    cache, rather than calling `codecs.lookup` through Python. Its state
+    reads and stores use each field name's remembered hash, replace an
+    existing value in place, and size the dict once; `write` borrows its
+    text and common codec names skip normalization. Wrapping a `BytesIO`,
+    writing and flushing went from 39,241 instructions to 31,831 (CPython
+    20,466); `open` with an explicit encoding shares the faster check.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

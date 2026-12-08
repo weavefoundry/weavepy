@@ -1652,17 +1652,61 @@ fn tw_self(args: &[Object]) -> Result<Rc<crate::types::PyInstance>, RuntimeError
     }
 }
 
+/// The Python hash of a wrapper field name, remembered per thread by the
+/// literal's address (the names are a fixed set of literals, so the
+/// state reads and stores neither hash nor build a key each time).
+#[inline]
+fn tw_name_hash(name: &str) -> i64 {
+    const SLOTS: usize = 64;
+    thread_local! {
+        static HASHES: std::cell::RefCell<[(usize, usize, i64); SLOTS]> =
+            const { std::cell::RefCell::new([(0, 0, 0); SLOTS]) };
+    }
+    let key = (name.as_ptr() as usize, name.len());
+    let ix = ((key.0 >> 3) ^ (key.0 >> 9) ^ key.1) & (SLOTS - 1);
+    HASHES
+        .try_with(|t| {
+            let Ok(mut t) = t.try_borrow_mut() else {
+                return crate::object::py_str_hash(name);
+            };
+            let slot = &mut t[ix];
+            if (slot.0, slot.1) == key {
+                return slot.2;
+            }
+            let hash = crate::object::py_str_hash(name);
+            *slot = (key.0, key.1, hash);
+            hash
+        })
+        .unwrap_or_else(|_| crate::object::py_str_hash(name))
+}
+
 fn tw_get(inst: &crate::types::PyInstance, name: &str) -> Option<Object> {
+    let hash = tw_name_hash(name);
     inst.dict_cell()
         .borrow()
-        .get(&crate::object::StrKey(name))
+        .get(&crate::object::StrKeyHashed { s: name, hash })
         .cloned()
 }
 
 fn tw_set(inst: &crate::types::PyInstance, name: &'static str, value: Object) {
-    inst.dict_cell()
-        .borrow_mut()
-        .insert(DictKey(Object::from_static(name)), value);
+    let hash = tw_name_hash(name);
+    let probe = crate::object::StrKeyHashed { s: name, hash };
+    let mut d = inst.dict_cell().borrow_mut();
+    // An existing field's value is replaced in place (the keys stay put);
+    // the old value drops once the dict is released, since dropping it
+    // can run a finalizer.
+    let old = match d.get_index_of(&probe) {
+        Some(i) => d
+            .map_mut_value_store()
+            .get_index_mut(i)
+            .map(|(_, slot)| std::mem::replace(slot, value)),
+        None => {
+            d.insert_hashed(hash, DictKey(Object::from_static(name)), value);
+            None
+        }
+    };
+    drop(d);
+    drop(old);
 }
 
 fn tw_encoding(inst: &crate::types::PyInstance) -> String {
@@ -2841,6 +2885,14 @@ fn tw_buffer_tell(inst: &crate::types::PyInstance) -> Option<i64> {
 
 fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
+    {
+        // Room for the dozen fields set below, so the dict doesn't grow
+        // twice on the way.
+        let mut d = inst.dict_cell().borrow_mut();
+        if d.is_empty() {
+            d.reserve(12);
+        }
+    }
     // CPython clears `self->ok` at the top of `__init__` and only sets it once
     // initialisation fully succeeds. A failed re-init (`test_initialization`:
     // `__init__(..., newline='xyzzy')`) therefore leaves the object
@@ -3690,20 +3742,22 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     // surrogates; `text` then carries U+FFFD stand-ins for the newline
     // scan and the returned character count.
     let mut wcps: Option<Vec<u32>> = None;
-    let text = match args.get(1) {
-        Some(Object::Str(s)) => s.to_string(),
+    let text: std::borrow::Cow<'_, str> = match args.get(1) {
+        Some(Object::Str(s)) => std::borrow::Cow::Borrowed(s.as_ref()),
         Some(Object::WStr(cps)) => {
             wcps = Some(cps.to_vec());
-            cps.iter()
-                .map(|&c| char::from_u32(c).unwrap_or('\u{FFFD}'))
-                .collect()
+            std::borrow::Cow::Owned(
+                cps.iter()
+                    .map(|&c| char::from_u32(c).unwrap_or('\u{FFFD}'))
+                    .collect(),
+            )
         }
         // A `str` subclass instance contributes its wrapped native payload
         // (CPython's check is `isinstance`-based).
         Some(Object::Instance(inst))
             if matches!(inst.native.get(), Some(Object::Str(_) | Object::WStr(_))) =>
         {
-            match inst.native.get() {
+            std::borrow::Cow::Owned(match inst.native.get() {
                 Some(Object::Str(s)) => s.to_string(),
                 Some(Object::WStr(cps)) => {
                     wcps = Some(cps.to_vec());
@@ -3712,7 +3766,7 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
                         .collect()
                 }
                 _ => unreachable!("checked above"),
-            }
+            })
         }
         Some(other) => {
             return Err(type_error(format!(
@@ -3731,10 +3785,10 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     // Newline translation on write: only `\r`/`\r\n` modes rewrite `\n`.
     // `None` maps `\n`→os.linesep, which is `\n` on WeavePy's Unix targets.
     let has_newline = text.contains('\n') || text.contains('\r');
-    let translated = match tw_newline_mode(&inst) {
-        NewlineMode::Cr => text.replace('\n', "\r"),
-        NewlineMode::CrLf => text.replace('\n', "\r\n"),
-        _ => text.clone(),
+    let translated: std::borrow::Cow<'_, str> = match tw_newline_mode(&inst) {
+        NewlineMode::Cr if has_newline => std::borrow::Cow::Owned(text.replace('\n', "\r")),
+        NewlineMode::CrLf if has_newline => std::borrow::Cow::Owned(text.replace('\n', "\r\n")),
+        _ => std::borrow::Cow::Borrowed(&*text),
     };
     let encoding = tw_encoding(&inst);
     let errors = tw_errors(&inst);
