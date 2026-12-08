@@ -14608,24 +14608,65 @@ pub(crate) fn str_format_map_leaf(args: &[Object]) -> Option<Result<Object, Runt
         return None;
     };
     // SAFETY: a read that runs no code, ended before the engine borrows.
-    let plain = unsafe { d.peek() }.is_some_and(|m| {
-        m.len() <= 32
-            && m.values().all(|v| {
-                matches!(
-                    v,
-                    Object::Str(_)
-                        | Object::Int(_)
-                        | Object::Float(_)
-                        | Object::Bool(_)
-                        | Object::None
-                )
-            })
-    });
-    if !plain {
+    let m = unsafe { d.peek() }?;
+    if !format_map_fields_plain(template, |name| {
+        let key = Object::Str(crate::shared_value::SharedStr::from(name));
+        let probe = crate::object::LeafProbe::new(&key)?;
+        m.get(&probe).map(|v| {
+            matches!(
+                v,
+                Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+            )
+        })
+    }) {
         return None;
     }
     let out = crate::str_format_map_impl(template, d).ok()?;
     Some(Ok(Object::from_str(out)))
+}
+
+/// Whether every replacement field of `template` names a key outright
+/// (no attribute or index trailer, no nested field in its spec) whose
+/// value `plain` finds plain: `Some(true)` for a plain value, `Some(false)`
+/// for any other, `None` for a missing key (the full call raises it).
+fn format_map_fields_plain(template: &str, plain: impl Fn(&str) -> Option<bool>) -> bool {
+    let b = template.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
+            b'{' => {
+                let start = i + 1;
+                let Some(len) = b[start..]
+                    .iter()
+                    .position(|&c| matches!(c, b'.' | b'[' | b'!' | b':' | b'}' | b'{'))
+                else {
+                    return false;
+                };
+                let end = start + len;
+                if !matches!(b[end], b'!' | b':' | b'}') {
+                    return false;
+                }
+                let name = &template[start..end];
+                if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
+                    return false;
+                }
+                if plain(name) != Some(true) {
+                    return false;
+                }
+                // The conversion and spec, with no nested field.
+                let Some(close) = b[end..].iter().position(|&c| matches!(c, b'}' | b'{')) else {
+                    return false;
+                };
+                if b[end + close] == b'{' {
+                    return false;
+                }
+                i = end + close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 fn str_format_map(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -19372,6 +19413,29 @@ pub(crate) fn bytes_translate_fast(args: &[Object]) -> Option<Result<Object, Run
     }
 }
 
+/// The set of the bytes in `bytes`, a bit each. The last set built is
+/// kept by its bytes (a caller's constant deletion set, as `shlex.quote`'s
+/// `translate(None, delete=safe_chars)` passes on every call).
+fn byte_set(bytes: &[u8]) -> [u64; 4] {
+    thread_local! {
+        static LAST: std::cell::RefCell<(Vec<u8>, [u64; 4])> =
+            const { std::cell::RefCell::new((Vec::new(), [0; 4])) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 != bytes {
+            let mut set = [0u64; 4];
+            for &b in bytes {
+                set[usize::from(b >> 6)] |= 1 << (b & 63);
+            }
+            last.0.clear();
+            last.0.extend_from_slice(bytes);
+            last.1 = set;
+        }
+        last.1
+    })
+}
+
 fn bytes_translate_kw(
     args: &[Object],
     kwargs: &[(String, Object)],
@@ -19407,9 +19471,13 @@ fn bytes_translate_kw(
             Some(t)
         }
     };
-    let delete = match delete_obj {
-        None => Vec::new(),
-        Some(o) => bytes_argview(&o)?,
+    // (The bytes to delete, as a set of their own; `None` for none.)
+    let gone = match &delete_obj {
+        None => None,
+        Some(o) => {
+            let delete = bytes_argview_cow(o)?;
+            (!delete.is_empty()).then(|| byte_set(&delete))
+        }
     };
     let table: Option<[u8; 256]> = table.map(|t| {
         let mut a = [0u8; 256];
@@ -19417,19 +19485,14 @@ fn bytes_translate_kw(
         a
     });
     let out: Vec<u8> = with_bytes_data(args, |data| {
-        Ok(match (&table, delete.is_empty()) {
+        Ok(match (&table, gone) {
             // (Nothing deleted: every byte maps to one byte, in one pass.)
-            (Some(t), true) => data.iter().map(|&b| t[b as usize]).collect(),
-            (None, true) => data.to_vec(),
-            _ => {
-                // (The bytes to delete, as a table of their own.)
-                let mut gone = [false; 256];
-                for &b in &delete {
-                    gone[b as usize] = true;
-                }
+            (Some(t), None) => data.iter().map(|&b| t[b as usize]).collect(),
+            (None, None) => data.to_vec(),
+            (_, Some(gone)) => {
                 let mut out = Vec::with_capacity(data.len());
                 for &b in data.iter() {
-                    if !gone[b as usize] {
+                    if gone[usize::from(b >> 6)] & (1 << (b & 63)) == 0 {
                         out.push(match &table {
                             Some(t) => t[b as usize],
                             None => b,

@@ -1829,6 +1829,11 @@ fn array_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     array_over(a, va, run).map(Ok)
 }
 
+/// The class version [`unpack_iter_items`] last found the module's own
+/// `unpack_iterator` class keeping its own `__iter__` and native
+/// `__next__` at.
+static UNPACK_ITEMS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The chunks still to come of an `unpack_iterator` whose class keeps its
 /// own `__iter__` and native `__next__`, as stepping it to its end would
 /// give them, for the containers that collect an iterable
@@ -1843,13 +1848,21 @@ pub(crate) fn unpack_iter_items(recv: &Object) -> Option<Vec<Object>> {
     if std::ptr::from_ref(cls) as usize != UNPACK_ITER_CLASS.load(Relaxed) {
         return None;
     }
-    match cls.lookup("__iter__") {
-        Some(Object::Function(f)) if f.code().qualname == "unpack_iterator.__iter__" => {}
-        _ => return None,
-    }
-    match cls.lookup("__next__") {
-        Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == UNPACK_ITER_NEXT.load(Relaxed) => {}
-        _ => return None,
+    // (Both looked up once per class version.)
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != UNPACK_ITEMS_VER.load(Relaxed) {
+        match cls.lookup("__iter__") {
+            Some(Object::Function(f)) if f.code().qualname == "unpack_iterator.__iter__" => {}
+            _ => return None,
+        }
+        match cls.lookup("__next__") {
+            Some(Object::Builtin(b))
+                if Rc::as_ptr(&b) as usize == UNPACK_ITER_NEXT.load(Relaxed) => {}
+            _ => return None,
+        }
+        if ver != 0 && !crate::gil::free_threading_enabled() {
+            UNPACK_ITEMS_VER.store(ver, Relaxed);
+        }
     }
     let layout = cls.own_slot_layout().filter(|layout| {
         crate::shared_value::SharedSlice::word(layout) == UNPACK_ITER_LAYOUT.load(Relaxed)

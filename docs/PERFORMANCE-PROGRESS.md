@@ -6671,6 +6671,31 @@ branch and pull request.
     100 instructions a call. The rest of such a call is about 1,000
     instructions of lean-frame layers spread evenly, with no line over
     20.
+  - `str.format_map(d)` from compiled code takes its native lane when the
+    fields the template names hold plain values, whatever else the dict
+    holds (it used to need every value plain, so a list beside the
+    fields sent the call down the general path): `"{a}-{c}".format_map(d)`
+    went from 4,688 instructions to 2,743 on the Mac (CPython 3,185).
+  - The hash constructors, `zlib`'s functions, `sys.audit`, `json`'s
+    encoder constructor, `weakref`'s dead-entry callback and `warnings`'
+    lock functions run their bodies directly from compiled code. They
+    were listed for the interpreter's dispatch only to keep them off the
+    native-call caches, and no branch of that dispatch takes them, so
+    each call compared its name against the dispatch's chain of names
+    for nothing. A module attribute store from compiled code finds the
+    name by its cached hash instead of hashing it again. On the Mac,
+    `hashlib.md5(b"hello").hexdigest()` went from 6,087 instructions to
+    2,083 (CPython 7,477) and `with warnings.catch_warnings(): pass` from
+    18,709 to 18,364 (13,595).
+  - `list(struct.iter_unpack(fmt, b))` checks the iterator class's own
+    `__iter__` and `__next__` once per class version, as the loop step
+    already did (5,039 instructions to 4,741 on the Mac, CPython 2,915);
+    a constant slice of ASCII text in a compiled callback (`h[8:12]` in
+    `UUID.__str__`) is cut in place (`str(uuid)` 8,826 to 8,257, CPython
+    7,362); and `bytes.translate(None, delete=...)` keeps its deletion set
+    as a bitset, the last one built reused while the caller passes the
+    same bytes, as `shlex.quote` does (`shlex.join` 14,187 to 13,872,
+    CPython 13,361).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

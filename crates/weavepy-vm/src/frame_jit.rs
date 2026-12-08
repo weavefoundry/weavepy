@@ -9176,7 +9176,10 @@ fn module_store_leaf(m: &Rc<crate::object::PyModule>, key: &Object, value: &Obje
     let Ok(mut d) = m.dict.try_borrow_mut() else {
         return false;
     };
-    let Some(i) = d.get_index_of(&crate::object::StrKey(name)) else {
+    // (The name's own cached hash; an exotic stored key reads as a miss.)
+    let probe =
+        crate::object::LeafProbe::with_hash(key, crate::shared_value::SharedStr::hash_cached(name));
+    let Some(i) = d.get_index_of(&probe) else {
         return false;
     };
     match d.get_index(i) {

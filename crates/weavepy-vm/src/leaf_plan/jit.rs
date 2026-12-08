@@ -1165,6 +1165,18 @@ unsafe extern "C" fn h_subscr(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64,
             };
         }
     }
+    // A run of ASCII text by a constant slice (`h[8:12]`), as `subscr`
+    // slices it.
+    if ta == T_R && tb == T_R {
+        // SAFETY: as above.
+        let (a, k) = unsafe { (&*(pa as *const Object), &*(pb as *const Object)) };
+        if let (Object::Str(s), Object::Slice(sl)) = (a, k) {
+            if let Some(v) = crate::ascii_run_slice(s, sl).and_then(|v| c.owned.own(v)) {
+                c.put(v);
+                return 0;
+            }
+        }
+    }
     match subscr(&mut c.owned, value(ta, pa), value(tb, pb)) {
         Some(v) => {
             c.put(v);

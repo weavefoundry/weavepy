@@ -18849,7 +18849,7 @@ impl Interpreter {
             // (One the dispatch doesn't know by name runs its body
             // directly, as the dispatch ends up running it.)
             None => (!b.binds_instance && builtin_fn_lane_ok(b.name))
-                .then(|| builtin_needs_interp(b.name)),
+                .then(|| builtin_needs_interp(b.name) && !builtin_body_direct(b.name)),
         }
     }
 
@@ -86587,6 +86587,31 @@ fn apply_slice_deletion(data: &mut Vec<Object>, s: &PySlice) -> Result<Vec<Objec
 /// only as far as `stop` and slices the underlying UTF-8 directly, turning a
 /// full scan from O(n^2) into O(n). Negative bounds or a non-unit step fall
 /// back to the general code-point walk.
+/// `s[start:stop]` of ASCII text by a slice of bounds that are `None` or
+/// non-negative ints and no step, as [`str_subscript_slice`] gives it
+/// (the whole text is the text itself); `None` for anything else.
+#[inline]
+pub(crate) fn ascii_run_slice(s: &SharedStr, slc: &PySlice) -> Option<Object> {
+    if !matches!(slc.step, Object::None) || !SharedStr::is_ascii(s) {
+        return None;
+    }
+    let bound = |v: &Object, absent: usize| match *v {
+        Object::None => Some(absent),
+        Object::Int(i) if i >= 0 => Some(usize::try_from(i).unwrap_or(usize::MAX)),
+        _ => None,
+    };
+    let len = s.len();
+    let start = bound(&slc.start, 0)?.min(len);
+    let stop = bound(&slc.stop, len)?.min(len);
+    Some(if start >= stop {
+        Object::from_static("")
+    } else if stop - start == len {
+        Object::Str(s.clone())
+    } else {
+        Object::Str(SharedStr::from_ascii(&s[start..stop]))
+    })
+}
+
 pub(crate) fn str_subscript_slice(s: &SharedStr, slc: &PySlice) -> Result<Object, RuntimeError> {
     let step = match &slc.step {
         Object::None => 1i64,
@@ -97350,6 +97375,31 @@ fn builtin_method_via_call(name: &str) -> bool {
             | "issuperset"
             | "isdisjoint"
             | "fromkeys"
+    )
+}
+
+/// Builtin functions [`builtin_needs_interp`] lists only to keep them off
+/// the native-call inline caches (their bodies may run Python code that
+/// looks up the frame stack: an audit hook, a weakref callback, a lock's
+/// wait), which no arm of [`Interpreter::call`]'s dispatch takes: the core
+/// loop's lane runs their bodies directly, as the dispatch ends up running
+/// them, without its chain of name comparisons.
+fn builtin_body_direct(name: &str) -> bool {
+    matches!(
+        name,
+        "sha256"
+            | "sha1"
+            | "md5"
+            | "crc32"
+            | "adler32"
+            | "compress"
+            | "decompress"
+            | "audit"
+            | "_remove_dead_weakref"
+            | "make_encoder"
+            | "_acquire_lock"
+            | "_release_lock"
+            | "_filters_mutated_lock_held"
     )
 }
 
