@@ -20753,7 +20753,11 @@ impl Interpreter {
         frame.pc = pc as u32 + 1;
         let pending = self.core_pending_enter(sw, frame, pc);
         let next = match &source {
-            Object::LazyIter(l) => self.lazy_iter_next(l, &globals),
+            Object::LazyIter(l) => match self.map_call_step(l, &globals) {
+                Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+                Some(r) => r,
+                None => self.lazy_iter_next(l, &globals),
+            },
             Object::File(f) => crate::builtins::file_iter_next(f),
             Object::Instance(_) => match self.iter_step(&source, &globals) {
                 Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
@@ -20786,6 +20790,59 @@ impl Interpreter {
             sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
         }
         true
+    }
+
+    /// [`Self::core_for_iter_lane`]'s step of a one-source `map` or a
+    /// `filter` over a list's, tuple's or range's cursor whose callback is
+    /// a Python function that runs code (see
+    /// [`crate::seqiter::lazy_calls_python`]): the source's next item and
+    /// the callback's call, without the general step's layers. `None` for
+    /// any other adapter or a source with no item ready (its end
+    /// included), having stepped nothing but the items a filter dropped.
+    #[inline]
+    fn map_call_step(
+        &mut self,
+        l: &Rc<crate::object::PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Option<Object>, RuntimeError>> {
+        use crate::object::LazyIterKind;
+        if !crate::seqiter::lazy_calls_python(l) {
+            return None;
+        }
+        // SAFETY: a view that runs no code, ended before any call.
+        let (f, c, filter) = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map {
+                func: Object::Function(f),
+                iters,
+                strict: false,
+            }) => match iters.as_slice() {
+                [Object::Iter(c)] => (f.clone(), c.clone(), false),
+                _ => return None,
+            },
+            Some(LazyIterKind::Filter {
+                func: Object::Function(f),
+                source: Object::Iter(c),
+            }) => (f.clone(), c.clone(), true),
+            _ => return None,
+        };
+        loop {
+            let v = c.borrow_mut().pure_next()?;
+            let mut args = self.pooled_scratch();
+            if !filter {
+                args.push(v);
+                return Some(self.call_python_owned(&f, args, Vec::new()).map(Some));
+            }
+            args.push(v.clone());
+            let keep = match self.call_python_owned(&f, args, Vec::new()) {
+                Ok(r) => self.obj_truthy(&r, globals),
+                Err(e) => Err(e),
+            };
+            match keep {
+                Ok(true) => return Some(Ok(Some(v))),
+                Ok(false) => self.release(v),
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }
 
     fn core_leaf_call_lane(&mut self, sw: &mut CoreSwitch) -> bool {

@@ -5202,6 +5202,13 @@ unsafe fn for_iter_lazy_rest(
         // SAFETY: as above.
         return unsafe { for_iter_lane(st, it, pc) };
     }
+    // A `map` or `filter` whose callback runs Python code: the core loop's
+    // lane, past the other steps that run none (which decline it, as
+    // `lazy_core_next` would).
+    if crate::seqiter::lazy_calls_python(l) {
+        // SAFETY: as above.
+        return unsafe { for_iter_lane(st, it, pc) };
+    }
     if !tried {
         match interp.lazy_core_next(l) {
             Some(Some(v)) => {

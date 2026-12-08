@@ -3028,6 +3028,36 @@ pub(crate) fn lazy_steps_generator(l: &Rc<PyLazyIter>) -> bool {
     )
 }
 
+/// Whether `func` is a Python function that can't run as a pure callback
+/// (see [`pure_callback_maybe`]) by its recorded verdict: one load for a
+/// pure leaf, ahead of the rest.
+#[inline(always)]
+fn callback_runs_code(func: &Object) -> bool {
+    let Object::Function(f) = func else {
+        return false;
+    };
+    // SAFETY: a function's code is only replaced under the GIL, and the
+    // reference ends here.
+    let code = unsafe { &*f.code.as_ptr() };
+    code.jit_hint.pure_leaf() == Some(false) && !pure_callback_maybe(func)
+}
+
+/// Whether `l` is a `map` or a `filter` (over anything but a generator)
+/// whose callback is a Python function that can't run as a pure callback
+/// (see [`pure_callback_maybe`]): one that calls or stores, say. No step
+/// that runs no code takes one.
+#[inline]
+pub(crate) fn lazy_calls_python(l: &Rc<PyLazyIter>) -> bool {
+    // SAFETY: a read that runs no code, ending with this call.
+    match unsafe { l.state.peek() } {
+        Some(LazyIterKind::Map { func, .. }) => callback_runs_code(func),
+        Some(LazyIterKind::Filter { func, source }) => {
+            !matches!(source, Object::Generator(_)) && callback_runs_code(func)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
     // SAFETY: reads that run no code, ending with this call.
     let Some(st) = (unsafe { l.state.peek() }) else {
@@ -7697,6 +7727,14 @@ impl Interpreter {
                 None => itertools_pure_next(l),
             },
             LazyIterKind::Zip { .. } => lazy_pure_next(l),
+            // (A Python function that can't run as a pure callback, one
+            // that calls or stores say, declines here, past the rest's
+            // frame.)
+            LazyIterKind::Map { func, .. } | LazyIterKind::Filter { func, .. }
+                if callback_runs_code(func) =>
+            {
+                None
+            }
             LazyIterKind::Map { .. }
             | LazyIterKind::Filter { .. }
             | LazyIterKind::StarMap { .. }
@@ -7787,10 +7825,10 @@ impl Interpreter {
         // (pure callbacks call nothing); the view ends with this call.
         let st = unsafe { l.state.peek_mut() }?;
         match st {
-            // (A callback that can't run as a pure leaf, a Python function
-            // that isn't one say, skips the item's peek.)
+            // (Any other callback that can't run as a pure leaf skips the
+            // item's peek: `lazy_core_next` has declined a Python function.)
             LazyIterKind::Map { func, .. } | LazyIterKind::Filter { func, .. }
-                if !pure_callback_maybe(func) =>
+                if !matches!(func, Object::Function(_)) && !pure_callback_maybe(func) =>
             {
                 None
             }

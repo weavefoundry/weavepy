@@ -6655,6 +6655,22 @@ branch and pull request.
     encoding it and copying again around the separators:
     `hexlify(b"abcdef", "-")` went from 1,390 instructions to 1,281
     (CPython 1,121).
+  - A `for` loop over `map` or `filter` whose callback is a Python
+    function that calls or stores (no pure leaf) steps a list's, tuple's
+    or range's next item and calls the callback straight from the core
+    loop's lane, instead of trying the steps that run no code and then
+    going through the general adapter step's six layers. The steps that
+    run no code turn such a callback away with one load of its recorded
+    verdict, before the larger function that peeks the item. Per loop
+    over 10 items on the Mac: `map` went from 31,289 instructions to
+    26,156 (CPython 8,553), `filter` from 31,612 to 26,002 (8,843), and a
+    `map` with a pure-leaf callback from 9,842 to 9,468 (8,393). A
+    native caller's direct entry into tier 2 also skips the tier-2
+    state's lookup for every function tier 2 hasn't compiled with an
+    entry to take (a code bit tier 2 sets when it installs one), about
+    100 instructions a call. The rest of such a call is about 1,000
+    instructions of lean-frame layers spread evenly, with no line over
+    20.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

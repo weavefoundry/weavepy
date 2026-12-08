@@ -2217,6 +2217,11 @@ impl JitState {
             // relaxed load (see `JitHint`).
             code.jit_hint.mark_not_jitable();
         }
+        // (The direct entry of a native caller takes only a body the
+        // interpreter may enter too: see `try_call_native_direct`.)
+        if matches!(&tier, Tier::Compiled(a) if a.cf.interp_entry) {
+            code.jit_hint.mark_tier2_entry();
+        }
         if let Some(entry) = self.cache.get_mut(&key) {
             entry.tier = tier;
         }
@@ -15525,8 +15530,9 @@ pub(crate) fn try_call_native_direct(
     code: &Rc<CodeObject>,
     args: &[Object],
 ) -> Option<Result<Object, RuntimeError>> {
-    // One relaxed load gates every never-compilable callee.
-    if code.jit_hint.is_not_jitable() || jit_off_for_process() {
+    // One relaxed load gates every never-compilable callee, another
+    // every callee tier 2 hasn't compiled (yet) with an entry to take.
+    if code.jit_hint.is_not_jitable() || !code.jit_hint.tier2_entry() || jit_off_for_process() {
         return None;
     }
     // Pending interpreter work and active observers (which need the

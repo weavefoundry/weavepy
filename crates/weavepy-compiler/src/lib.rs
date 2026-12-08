@@ -299,7 +299,9 @@ pub struct JitHint {
     /// callers that enter code from the interpreter prefer to interpret
     /// such bodies. The next two bits: whether the code reads or stores
     /// its variables by name (see [`Self::named_scope`]), `0` not yet
-    /// derived, `1` no, `2` yes.
+    /// derived, `1` no, `2` yes. Bit 4: whether the VM's tier 2 has
+    /// compiled the code with an entry its callers may take (see
+    /// [`Self::tier2_entry`]).
     loops: std::sync::atomic::AtomicU8,
     /// Lean (interpreted) activations so far; the VM warms the tier-2
     /// compile from it so native callers can still reach a compiled form.
@@ -335,6 +337,27 @@ impl JitHint {
     #[must_use]
     pub fn is_not_jitable(&self) -> bool {
         self.not_jitable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the VM's tier 2 may hold compiled code for this code that
+    /// its callers may enter (on any thread): unset means it holds none,
+    /// so a native caller's direct entry attempt can skip the tier-2
+    /// state's lookup. (A loop-free body's compiled form has no such
+    /// entry: the frame JIT runs its calls.)
+    #[inline]
+    #[must_use]
+    pub fn tier2_entry(&self) -> bool {
+        self.loops.load(std::sync::atomic::Ordering::Relaxed) & Self::TIER2_ENTRY != 0
+    }
+
+    /// The bit of `loops` [`Self::tier2_entry`] reads (set only).
+    const TIER2_ENTRY: u8 = 1 << 4;
+
+    /// Record that tier 2 compiled this code with an entry its callers may
+    /// take (see [`Self::tier2_entry`]).
+    pub fn mark_tier2_entry(&self) {
+        self.loops
+            .fetch_or(Self::TIER2_ENTRY, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Back edges per consultation of the tier-2 state.
