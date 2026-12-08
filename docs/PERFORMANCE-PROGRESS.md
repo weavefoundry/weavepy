@@ -6562,6 +6562,22 @@ branch and pull request.
     loop calling `self.cm(i)` went from 629 instructions an iteration to
     345, `cls.cm(i)` from 506 to 323, and `self.sm(i)` from 340 to 279
     (a plain method call stays at 101; CPython 921, 930, 660 and 509).
+  - `hashlib` objects store their attributes the way a plain instance's
+    `__init__` does, in the split layout over the class's shared names
+    (all at once for a fresh object), instead of a dict built key by key.
+    Method loads on a new hasher now hit their caches rather than taking
+    the slow path every time, the handle is read by its remembered hash,
+    and `copy()` has a leaf half. `bytes.ljust` reserves once instead of
+    growing a byte at a time, and the padding methods return an exact
+    `bytes` receiver itself when no fill is needed, as CPython does. On
+    the Mac, `hmac.new(key, msg, hashlib.sha256).hexdigest()` went from
+    46,148 instructions to 37,769 (CPython 37,120), `hashlib.sha256()`
+    from 3,828 to 3,041 (3,275), `h.copy()` from 4,916 to 2,797 (2,861)
+    and `b"key".ljust(64, b"\0")` from 2,028 to 911 (912).
+  - `SimpleNamespace` equality compares the two namespaces' dicts
+    natively, with each value's own `__eq__` (it used to ignore them).
+    `a == a` went from 3,191 instructions to 605 and two equal
+    namespaces from 3,715 to 803 (CPython 780 and 903).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

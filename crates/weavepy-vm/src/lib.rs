@@ -64250,6 +64250,14 @@ impl Interpreter {
                 return Ok(Object::Bool(res));
             }
         }
+        // Two plain namespaces compare as their dicts (CPython
+        // `namespace_richcompare`), values through full rich equality.
+        if matches!(op, CompareKind::Eq | CompareKind::NotEq) {
+            if let (Some(x), Some(y)) = (plain_namespace_dict(a), plain_namespace_dict(b)) {
+                let (x, y) = (Object::Dict(x.clone()), Object::Dict(y.clone()));
+                return self.rich_compare_obj(&x, &y, op, globals);
+            }
+        }
         let (dunder, swapped) = cmp_dunder(op);
         // A reflected/forward dunder may decline by returning
         // `NotImplemented`; treating that sentinel as a truthy result is
@@ -104786,6 +104794,25 @@ fn union_key_hashes() -> (i64, i64, i64) {
     })
 }
 
+/// `obj`'s dict when it's a plain `types.SimpleNamespace`: not a PEP 604
+/// union or PEP 585 alias, which share the representation (a namespace
+/// holding either marker key is left to their paths).
+fn plain_namespace_dict(obj: &Object) -> Option<&Rc<RefCell<DictData>>> {
+    use crate::object::StrKeyHashed as K;
+    static ORIGIN: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let Object::SimpleNamespace(d) = obj else {
+        return None;
+    };
+    let (union_hash, _, _) = union_key_hashes();
+    let origin_hash = *ORIGIN.get_or_init(|| crate::object::py_str_hash("__origin__"));
+    let dict = d.try_borrow().ok()?;
+    // (The dict's key summary rules most names out without a probe.)
+    let holds =
+        |s: &str, hash: i64| dict.may_hold_str_hash(hash) && dict.get(&K { s, hash }).is_some();
+    let marked = holds("__is_pep604_union__", union_hash) || holds("__origin__", origin_hash);
+    (!marked).then_some(d)
+}
+
 /// [`with_pep604_union_args`] for a union of plain classes (`int | None`,
 /// as [`plain_pep604_union`] builds them): every member a class whose
 /// metaclass is `type`, so each hashes and compares by identity and no
@@ -106702,6 +106729,15 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
     if let (Object::SimpleNamespace(_), Object::SimpleNamespace(_)) = (a, b) {
         if let Some(eq) = plain_class_union_eq(a, b) {
             return Some(eq == matches!(op, CompareKind::Eq));
+        }
+        // Two plain namespaces: their dicts, when no value's comparison
+        // can run Python code.
+        if let (Some(x), Some(y)) = (plain_namespace_dict(a), plain_namespace_dict(b)) {
+            if Rc::ptr_eq(x, y) {
+                return Some(matches!(op, CompareKind::Eq));
+            }
+            let (x, y) = (Object::Dict(x.clone()), Object::Dict(y.clone()));
+            return native_dict_eq(&x, &y, 0).map(|eq| eq == matches!(op, CompareKind::Eq));
         }
     }
     // A subclass of a number or a string (`IntEnum`) that inherits their

@@ -256,11 +256,7 @@ fn instance_handle(args: &[Object]) -> Result<i64, RuntimeError> {
         Some(Object::Instance(i)) => i.clone(),
         _ => return Err(type_error("expected hasher instance")),
     };
-    let handle_obj = inst
-        .dict_cell()
-        .borrow()
-        .get(&DictKey(Object::from_static("_handle")))
-        .cloned()
+    let handle_obj = super::handle_table::handle_attr(&inst)
         .ok_or_else(|| value_error("hasher missing _handle"))?;
     match handle_obj {
         Object::Int(v) => Ok(v),
@@ -269,50 +265,85 @@ fn instance_handle(args: &[Object]) -> Result<i64, RuntimeError> {
 }
 
 fn make_hasher_instance(state: AnyHasher) -> Object {
-    let inst = Rc::new(PyInstance::new(hasher_class()));
-    fill_hasher_instance(&inst, state);
+    let cls = hasher_class();
+    let inst = Rc::new(PyInstance::new(cls.clone()));
+    fill_hasher_instance(&inst, state, Some(&cls));
     Object::Instance(inst)
 }
 
+/// The attributes a hasher instance carries, in the order it gets them
+/// (the SHA-3 family's last three only for those).
+static HASHER_KEYS: [&str; 7] = [
+    "_handle",
+    "name",
+    "digest_size",
+    "block_size",
+    "_capacity_bits",
+    "_rate_bits",
+    "_suffix",
+];
+
 /// Bind a hasher state to an instance: register the state and store the
-/// handle plus the read-only metadata attributes on the instance dict.
-fn fill_hasher_instance(inst: &Rc<PyInstance>, state: AnyHasher) {
+/// handle plus the read-only metadata attributes in the instance's
+/// `__dict__`, through the split layout a plain instance's stores take
+/// (so method loads on it hit their caches), else the real dictionary.
+/// `fresh` is the class of an instance no one else holds yet, whose
+/// attributes go down at once.
+fn fill_hasher_instance(inst: &Rc<PyInstance>, state: AnyHasher, fresh: Option<&Rc<TypeObject>>) {
     let (name, digest_size, block_size) = (state.name(), state.digest_size(), state.block_size());
     let sha3 = state.sha3_params();
     let id = register_hasher(inst, state);
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(id));
-        d.insert(
-            DictKey(Object::from_static("name")),
-            Object::from_static(name),
-        );
-        d.insert(
-            DictKey(Object::from_static("digest_size")),
-            Object::Int(digest_size),
-        );
-        d.insert(
-            DictKey(Object::from_static("block_size")),
-            Object::Int(block_size),
-        );
-        if let Some((capacity, rate, suffix)) = sha3 {
-            d.insert(
-                DictKey(Object::from_static("_capacity_bits")),
+    let keys = super::os::static_name_keys(&HASHER_KEYS);
+    let (extra, n) = match sha3 {
+        Some((capacity, rate, suffix)) => (
+            [
                 Object::Int(capacity),
-            );
-            d.insert(
-                DictKey(Object::from_static("_rate_bits")),
                 Object::Int(rate),
-            );
-            d.insert(
-                DictKey(Object::from_static("_suffix")),
                 Object::new_bytes(vec![suffix]),
-            );
+            ],
+            7,
+        ),
+        None => ([Object::None, Object::None, Object::None], 4),
+    };
+    let [e0, e1, e2] = extra;
+    let values = [
+        Object::Int(id),
+        Object::from_static(name),
+        Object::Int(digest_size),
+        Object::Int(block_size),
+        e0,
+        e1,
+        e2,
+    ];
+    let [v0, v1, v2, v3, v4, v5, v6] = values;
+    let mut items = [
+        (&keys[0], Some(v0)),
+        (&keys[1], Some(v1)),
+        (&keys[2], Some(v2)),
+        (&keys[3], Some(v3)),
+        (&keys[4], Some(v4)),
+        (&keys[5], Some(v5)),
+        (&keys[6], Some(v6)),
+    ];
+    match fresh {
+        Some(cls) => super::os::fill_fresh_attrs(inst, cls, &mut items[..n]),
+        None => {
+            for (key, value) in &mut items[..n] {
+                if let Some(value) = value.take() {
+                    super::os::entry_set(inst, key, value);
+                }
+            }
         }
     }
 }
 
+/// The hasher class once built, read without the lock.
+static HASHER_CLASS_BUILT: OnceLock<Rc<TypeObject>> = OnceLock::new();
+
 fn hasher_class() -> Rc<TypeObject> {
+    if let Some(c) = HASHER_CLASS_BUILT.get() {
+        return c.clone();
+    }
     {
         let mut slot = HASHER_CLASS.lock().unwrap();
         if let Some(c) = slot.as_ref() {
@@ -338,10 +369,11 @@ fn hasher_class() -> Rc<TypeObject> {
         method!("digest", hasher_digest);
         method!("hexdigest", hasher_hexdigest);
         method!("copy", hasher_copy);
-        let halves: [(&str, crate::leaf_builtins::Fast); 3] = [
+        let halves: [(&str, crate::leaf_builtins::Fast); 4] = [
             ("update", hasher_update_fast),
             ("digest", hasher_digest_fast),
             ("hexdigest", hasher_hexdigest_fast),
+            ("copy", hasher_copy_fast),
         ];
         for (name, fast) in halves {
             if let Some(Object::Builtin(b)) = dict.get(&DictKey(Object::from_static(name))) {
@@ -363,6 +395,7 @@ fn hasher_class() -> Rc<TypeObject> {
         .inspect(|cls| super::handle_table::watch_owner_class(cls, hasher_died))
         .expect("hasher class must linearise");
         *slot = Some(cls.clone());
+        let _ = HASHER_CLASS_BUILT.set(cls.clone());
         cls
     }
 }
@@ -447,13 +480,8 @@ fn hasher_state_fast(recv: &Object) -> Option<Rc<RefCell<AnyHasher>>> {
     let Object::Instance(inst) = recv else {
         return None;
     };
-    let id = match inst
-        .dict_cell()
-        .try_borrow()
-        .ok()?
-        .get(&DictKey(Object::from_static("_handle")))?
-    {
-        Object::Int(v) => *v,
+    let id = match super::handle_table::handle_attr(inst)? {
+        Object::Int(v) => v,
         _ => return None,
     };
     lookup_hasher(id).ok()
@@ -491,6 +519,17 @@ fn hasher_hexdigest_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
     let state = hasher_state_fast(recv)?;
     let st = state.try_borrow().ok()?;
     (!st.is_xof()).then(|| Ok(Object::from_str(crate::object::hex_lower(&st.digest(None)))))
+}
+
+/// `h.copy()`: a new hasher instance over a copy of the state. A leaf
+/// half: building the instance runs no code.
+fn hasher_copy_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let state = hasher_state_fast(recv)?;
+    let cloned = state.try_borrow().ok()?.clone_state();
+    Some(Ok(make_hasher_instance(cloned)))
 }
 
 fn hasher_copy(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1253,7 +1292,7 @@ fn blake2_init_common(
         return Err(type_error("expected blake2 instance"));
     };
     let state = build(&args[1..], kwargs)?;
-    fill_hasher_instance(inst, state);
+    fill_hasher_instance(inst, state, None);
     Ok(Object::None)
 }
 

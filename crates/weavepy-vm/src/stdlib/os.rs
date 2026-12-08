@@ -4059,7 +4059,7 @@ fn entry_get(inst: &crate::types::PyInstance, key: &DictKey) -> Option<Object> {
 /// entry stays on the compiled method cache, which proves no instance
 /// value shadows the method through that layout), else in the
 /// instance's dictionary.
-fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
+pub(crate) fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
     let Object::Str(name) = &key.0 else {
         return;
     };
@@ -4072,14 +4072,25 @@ fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
 }
 
 /// A fresh `DirEntry` holding `items`, its attributes in the order they
-/// are stored (see [`entry_set`]). The longest run that matches the
-/// class's shared layout from its start goes down at once, the rest
-/// through the stores.
+/// are stored (see [`fill_fresh_attrs`]).
 fn new_dir_entry(
     cls: &Rc<crate::types::TypeObject>,
     items: &mut [(&DictKey, Option<Object>)],
 ) -> crate::types::PyInstance {
     let inst = crate::types::PyInstance::new(cls.clone());
+    fill_fresh_attrs(&inst, cls, items);
+    inst
+}
+
+/// Store `items` as the attributes of `inst`, a fresh instance of `cls`
+/// no one else holds yet, in order (see [`entry_set`]): the longest run
+/// that matches the class's shared layout from its start goes down at
+/// once, the rest through the stores.
+pub(crate) fn fill_fresh_attrs(
+    inst: &crate::types::PyInstance,
+    cls: &Rc<crate::types::TypeObject>,
+    items: &mut [(&DictKey, Option<Object>)],
+) {
     let mut filled = 0;
     if inst.c_body.get() == 0 && !crate::gil::free_threading_enabled() {
         if let Some(keys) = cls.shared_keys.get() {
@@ -4119,10 +4130,9 @@ fn new_dir_entry(
     }
     for (key, value) in &mut items[filled..] {
         if let Some(value) = value.take() {
-            entry_set(&inst, key, value);
+            entry_set(inst, key, value);
         }
     }
-    inst
 }
 
 /// Where a `DirEntry` is on the file system: a path, or a name under an

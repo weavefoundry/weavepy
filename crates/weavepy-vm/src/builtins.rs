@@ -19580,7 +19580,10 @@ fn bytes_expandtabs(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
 
 /// Shared `center`/`ljust`/`rjust` plumbing: parse `(width,
 /// fillchar=b' ')` where fillchar must be a single byte.
-fn bytes_pad_args(args: &[Object], name: &str) -> Result<(Vec<u8>, i64, u8), RuntimeError> {
+fn bytes_pad_args<'a>(
+    args: &'a [Object],
+    name: &str,
+) -> Result<(std::borrow::Cow<'a, [u8]>, i64, u8), RuntimeError> {
     let data = bytes_data(args)?;
     let width = args
         .get(1)
@@ -19602,14 +19605,23 @@ fn bytes_pad_args(args: &[Object], name: &str) -> Result<(Vec<u8>, i64, u8), Run
             }
         }
     };
-    Ok((data.into_owned(), width, fill))
+    Ok((data, width, fill))
+}
+
+/// A `center`/`ljust`/`rjust`/`zfill` result needing no fill: an exact
+/// `bytes` receiver itself, as CPython returns it, else a copy.
+fn bytes_unpadded(args: &[Object], data: std::borrow::Cow<'_, [u8]>) -> Object {
+    match args.first() {
+        Some(o @ Object::Bytes(_)) => o.clone(),
+        _ => bytes_like_result(args, data.into_owned()),
+    }
 }
 
 fn bytes_center(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "center")?;
     let len = data.len() as i64;
     if width <= len {
-        return Ok(bytes_like_result(args, data));
+        return Ok(bytes_unpadded(args, data));
     }
     // CPython biases the extra fill to the right except when `width`
     // is odd (`bytes_center` marg computation).
@@ -19624,16 +19636,21 @@ fn bytes_center(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn bytes_ljust(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "ljust")?;
-    let mut out = data;
-    while (out.len() as i64) < width {
-        out.push(fill);
+    if width <= data.len() as i64 {
+        return Ok(bytes_unpadded(args, data));
     }
+    let mut out = Vec::with_capacity(width as usize);
+    out.extend_from_slice(&data);
+    out.resize(width as usize, fill);
     Ok(bytes_like_result(args, out))
 }
 
 fn bytes_rjust(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "rjust")?;
     let len = data.len() as i64;
+    if width <= len {
+        return Ok(bytes_unpadded(args, data));
+    }
     let mut out = Vec::with_capacity(width.max(len) as usize);
     out.extend(std::iter::repeat_n(fill, (width - len).max(0) as usize));
     out.extend_from_slice(&data);
@@ -19648,7 +19665,7 @@ fn bytes_zfill(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("zfill() expected integer width"))?;
     let len = data.len() as i64;
     if width <= len {
-        return Ok(bytes_like_result(args, data.into_owned()));
+        return Ok(bytes_unpadded(args, data));
     }
     let pad = (width - len) as usize;
     let mut out = Vec::with_capacity(width as usize);
