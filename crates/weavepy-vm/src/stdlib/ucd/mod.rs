@@ -385,10 +385,16 @@ pub fn lookup_named_sequence(name_arg: &str) -> Option<&'static [u32]> {
 // normalization
 // ---------------------------------------------------------------------------
 
-fn comp_index() -> &'static HashMap<(u32, u32), u32> {
-    static IDX: OnceLock<HashMap<(u32, u32), u32>> = OnceLock::new();
+/// The canonical compositions, pair to composite. (Fx-hashed: `normalize`
+/// asks once per adjacent pair, and SipHash cost more than the rest of a
+/// short string's composition.)
+fn comp_index() -> &'static crate::fasthash::FxHashMap<(u32, u32), u32> {
+    static IDX: OnceLock<crate::fasthash::FxHashMap<(u32, u32), u32>> = OnceLock::new();
     IDX.get_or_init(|| {
-        let mut m = HashMap::with_capacity(COMP.len() / 9);
+        let mut m = crate::fasthash::FxHashMap::with_capacity_and_hasher(
+            COMP.len() / 9,
+            crate::fasthash::FxBuildHasher,
+        );
         let mut off = 0;
         while off < COMP.len() {
             let a = u24le(COMP, off);
@@ -528,9 +534,13 @@ fn compose(cps: &mut Vec<u32>, old: bool) {
                 // Next starter: try starter-pair composition (only when no
                 // combining marks are pending after the current composite).
                 if pending.is_empty() && last_cc == -1 {
-                    if let Some(newc) =
-                        hangul_compose(composed, c).or_else(|| pairs.get(&(composed, c)).copied())
-                    {
+                    // (No composition's second half is below U+0300, so
+                    // plain text skips the table.)
+                    if let Some(newc) = hangul_compose(composed, c).or_else(|| {
+                        (c >= MIN_COMPOSITION_SECOND)
+                            .then(|| pairs.get(&(composed, c)).copied())
+                            .flatten()
+                    }) {
                         composed = newc;
                         j += 1;
                         continue;
@@ -558,10 +568,14 @@ fn compose(cps: &mut Vec<u32>, old: bool) {
     *cps = out;
 }
 
+/// The lowest code point that is a canonical composition's second half
+/// (U+0300, the first combining mark); checked against the table in tests.
+const MIN_COMPOSITION_SECOND: u32 = 0x300;
+
 /// Code points that some composition pair takes as its second element,
 /// including the Hangul vowel and trailing jamo.
 fn is_composition_second(cp: u32) -> bool {
-    static SECONDS: OnceLock<std::collections::HashSet<u32>> = OnceLock::new();
+    static SECONDS: OnceLock<crate::fasthash::FxHashSet<u32>> = OnceLock::new();
     if (V_BASE..V_BASE + V_COUNT).contains(&cp) || (T_BASE + 1..T_BASE + T_COUNT).contains(&cp) {
         return true;
     }
@@ -775,4 +789,13 @@ pub fn to_title_full(cp: u32) -> CaseMap {
 /// `_PyUnicode_ToFoldedFull` (`str.casefold()`, no sigma context).
 pub fn to_fold_full(cp: u32) -> CaseMap {
     case_map(cp, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn composition_seconds_start_at_the_combining_marks() {
+        let lowest = super::comp_index().keys().map(|&(_, b)| b).min();
+        assert_eq!(lowest, Some(super::MIN_COMPOSITION_SECOND));
+    }
 }

@@ -17892,6 +17892,35 @@ pub(crate) fn missed_call_entry(code: &CodeObject) -> bool {
     })
 }
 
+/// Whether tier 2 holds compiled code for `code` (loop regions, entered by
+/// OSR) but missed its call entry, which it never attempts again, or keeps
+/// the interpreter's calls out of it, and none of its loops has run: its
+/// calls stay in the interpreter (`asyncio`'s `_cancel_all_tasks` with no
+/// task to cancel), so the frame JIT may take
+/// them, as it takes the calls of cold code whose call entry missed (see
+/// [`missed_call_entry`]).
+pub(crate) fn compiled_without_call_entry(code: &CodeObject) -> bool {
+    if code.jit_hint.backedges_seen() {
+        return false;
+    }
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| match &entry.tier {
+                    // (Or the interpreter's calls don't enter what it
+                    // compiled: see `CompiledFrame::interp_entry`.)
+                    Tier::Compiled(a) => {
+                        entry.probe_misses.contains(&0)
+                            || entry.no_interp_entry
+                            || !a.cf.interp_entry
+                    }
+                    _ => false,
+                })
+        })
+    })
+}
+
 /// Compile attempts that fail before the frame JIT takes code whose loops
 /// tier 2 keeps trying (see [`gave_up_often`]).
 const FAILED_COMPILES_HANDOVER: u8 = 3;

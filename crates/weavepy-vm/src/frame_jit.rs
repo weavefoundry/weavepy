@@ -955,8 +955,15 @@ impl Slot {
             } else {
                 CALL_WAITS
             };
+            // (Compiled code whose call entry tier 2 missed counts as a
+            // missed entry: its calls run interpreted, its loops unrun.)
+            let entryless = left == 0 && crate::tier2::compiled_without_call_entry(code);
             let taken_for_calls = left == 0
-                && (looped || no_call_entry || large || crate::tier2::missed_call_entry(code))
+                && (looped
+                    || no_call_entry
+                    || large
+                    || entryless
+                    || crate::tier2::missed_call_entry(code))
                 && self.call_waits.fetch_add(1, Ordering::Relaxed) + 1 >= waits;
             // (Nor is code tier 2 keeps failing to compile its to keep, nor
             // a loop it carved out of its plan for the loop's own code, a
@@ -977,7 +984,11 @@ impl Slot {
                 && !taken_for_calls
                 && !carved_out
                 && !crate::tier2::gave_up_often(code);
-            if left_to_tier2 || (!carved_out && crate::tier2::holds_compiled(code)) {
+            if left_to_tier2
+                || (!carved_out
+                    && !(taken_for_calls && entryless)
+                    && crate::tier2::holds_compiled(code))
+            {
                 if stats::enabled() {
                     let kind = if left > 0 { "loop" } else { "call" };
                     eprintln!("frame jit: {} left to tier 2 ({kind})", code.qualname);

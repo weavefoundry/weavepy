@@ -6607,6 +6607,29 @@ branch and pull request.
     to 297, `cls.__mro__` from 852 to 274 and `getattr(int,
     "__module__", None)` from 4,503 to 584 (CPython 462, 628, 782,
     458, 382 and 763).
+  - `unicodedata.normalize`'s composition looks pairs up in an
+    Fx-hashed table (SipHash cost more than the rest of a short
+    string's composition) and skips the table for a second code point
+    below U+0300, which no composition takes. On the Mac,
+    `normalize("NFC", "café")` went from 3,369 instructions to
+    2,128 (CPython 3,119).
+  - `binascii.hexlify` with a separator, or a separator and a group
+    size, takes the call's native lane instead of the keyword path:
+    `hexlify(b"abcdef", "-")` went from 1,869 instructions to 1,488 on
+    the Mac (CPython 584). Its separator rules now match CPython's: a
+    one-character `str` up to U+00FF is that byte, a longer or empty
+    separator is "length 1" whatever its type, and a group size of zero
+    leaves the separator out instead of raising.
+  - Code that tier 2 compiled loop regions for but whose call entry it
+    missed, and whose loops never run (`asyncio`'s `_cancel_all_tasks`
+    with no task to cancel, the selector loop's `close`), stayed
+    interpreted for good: the frame JIT left it to tier 2, which never
+    retries a call entry. The frame JIT now takes such code after its
+    usual wait for cold code whose call entry missed. `asyncio.run` of a
+    coroutine that returns at once went from about 543,000 instructions
+    a run to 528,000 late in a long loop (CPython 309,000); the rest of
+    its distance is about 3,500 interpreted bytecodes a run in code
+    called once per run.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -229,7 +229,12 @@ fn truthy_kw(kwargs: &[(String, Object)], key: &str) -> Option<bool> {
 
 fn hex_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
-        [Object::Bytes(_) | Object::ByteArray(_)] => Some(b2a_hex_kw(args, &[])),
+        // (With a separator, and a group size: `hexlify(mac, ":")`.)
+        [Object::Bytes(_) | Object::ByteArray(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::Str(_) | Object::Bytes(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::Str(_) | Object::Bytes(_), Object::Int(_)] => {
+            Some(b2a_hex_kw(args, &[]))
+        }
         _ => None,
     }
 }
@@ -344,11 +349,21 @@ fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     let sep = match sep_obj {
         None | Some(Object::None) => None,
         Some(o) => {
+            // (As CPython's `_Py_strhex_impl` reads it: one character,
+            // whose code point binascii takes as the byte up to U+00FF.)
+            let one = || value_error("sep must be length 1.");
             let s = match &o {
-                Object::Str(s) if s.len() == 1 && s.is_ascii() => s.as_bytes()[0],
+                Object::Str(s) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => u8::try_from(u32::from(c))
+                            .map_err(|_| value_error("sep must be ASCII."))?,
+                        _ => return Err(one()),
+                    }
+                }
                 Object::Bytes(b) if b.len() == 1 => b[0],
                 Object::ByteArray(b) if b.borrow().len() == 1 => b.borrow()[0],
-                Object::Str(_) => return Err(value_error("sep must be ASCII.")),
+                Object::Bytes(_) | Object::ByteArray(_) => return Err(one()),
                 _ => return Err(type_error("sep must be str or bytes.")),
             };
             Some(s)
@@ -358,8 +373,10 @@ fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     let Some(sep) = sep else {
         return Ok(Object::new_bytes(hex));
     };
+    // (A group size of zero leaves the separator out, as CPython's
+    // `_Py_strhex_impl` does.)
     if bps == 0 {
-        return Err(value_error("bytes_per_sep must not be zero"));
+        return Ok(Object::new_bytes(hex));
     }
     Ok(Object::new_bytes(insert_sep(&data, &hex, sep, bps)))
 }
