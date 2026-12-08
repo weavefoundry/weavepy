@@ -323,7 +323,13 @@ fn hex_encode(data: &[u8]) -> Vec<u8> {
 }
 
 fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    let data = buffer_bytes(args.first())?;
+    // (A `bytes` or `bytearray` is encoded from its own buffer below, once
+    // the separator is read; anything else is checked and copied first.)
+    let first = args.first();
+    let copied = match first {
+        Some(Object::Bytes(_) | Object::ByteArray(_)) => None,
+        _ => Some(buffer_bytes(first)?),
+    };
     // sep / bytes_per_sep, positional or keyword. CPython:
     // `b2a_hex(data[, sep[, bytes_per_sep=1]])`.
     let sep_obj = args.get(1).cloned().or_else(|| {
@@ -343,8 +349,6 @@ fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         })
         .and_then(|o| o.as_i64())
         .unwrap_or(1);
-
-    let hex = hex_encode(&data);
 
     let sep = match sep_obj {
         None | Some(Object::None) => None,
@@ -370,45 +374,45 @@ fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         }
     };
 
-    let Some(sep) = sep else {
-        return Ok(Object::new_bytes(hex));
+    let encode = |data: &[u8]| match sep {
+        // (A group size of zero leaves the separator out, as CPython's
+        // `_Py_strhex_impl` does.)
+        Some(sep) if bps != 0 => hex_with_sep(data, sep, bps),
+        _ => hex_encode(data),
     };
-    // (A group size of zero leaves the separator out, as CPython's
-    // `_Py_strhex_impl` does.)
-    if bps == 0 {
-        return Ok(Object::new_bytes(hex));
-    }
-    Ok(Object::new_bytes(insert_sep(&data, &hex, sep, bps)))
+    let out = match (&copied, first) {
+        (Some(data), _) => encode(data),
+        (None, Some(obj)) => obj.with_bytes_view(encode).unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
+    Ok(Object::new_bytes(out))
 }
 
-/// Insert `sep` every `bytes_per_sep` *input* bytes (each input byte is
-/// two hex chars). Positive groups from the right, negative from the left
-/// — mirrors CPython's `binascii.hexlify`.
-fn insert_sep(data: &[u8], hex: &[u8], sep: u8, bytes_per_sep: i64) -> Vec<u8> {
+/// `data` as hex digits with `sep` every `bytes_per_sep` *input* bytes
+/// (two digits a byte), written once into a buffer of the exact size.
+/// Positive groups count from the right, negative from the left, as
+/// CPython's `binascii.hexlify` does.
+fn hex_with_sep(data: &[u8], sep: u8, bytes_per_sep: i64) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let n = data.len();
-    let group = bytes_per_sep.unsigned_abs() as usize;
+    let group = usize::try_from(bytes_per_sep.unsigned_abs()).unwrap_or(usize::MAX);
     if group >= n {
-        return hex.to_vec();
+        return hex_encode(data);
     }
-    let mut out = Vec::with_capacity(hex.len() + n / group);
-    if bytes_per_sep < 0 {
-        // Group from the left: sep after each `group` bytes.
-        for (i, byte_idx) in (0..n).enumerate() {
-            if i != 0 && i.is_multiple_of(group) {
-                out.push(sep);
-            }
-            out.push(hex[byte_idx * 2]);
-            out.push(hex[byte_idx * 2 + 1]);
-        }
+    let mut out = Vec::with_capacity(n * 2 + (n - 1) / group);
+    // (The first group is the short one when counting from the right.)
+    let head = if bytes_per_sep > 0 && !n.is_multiple_of(group) {
+        n % group
     } else {
-        // Group from the right: sep before each `group`-byte block,
-        // counting from the end.
-        for byte_idx in 0..n {
-            if byte_idx != 0 && (n - byte_idx).is_multiple_of(group) {
-                out.push(sep);
-            }
-            out.push(hex[byte_idx * 2]);
-            out.push(hex[byte_idx * 2 + 1]);
+        group
+    };
+    let (first, rest) = data.split_at(head);
+    for (k, chunk) in std::iter::once(first).chain(rest.chunks(group)).enumerate() {
+        if k != 0 {
+            out.push(sep);
+        }
+        for &b in chunk {
+            out.extend_from_slice(&[DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0x0f)]]);
         }
     }
     out

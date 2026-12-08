@@ -20710,6 +20710,17 @@ impl Interpreter {
         // call with the activation waiting, its `StopIteration` the end.
         let source = match frame.stack.last() {
             Some(it @ (Object::LazyIter(_) | Object::File(_))) => it.clone(),
+            // `enumerate(f)` over a file (or `StringIO`), likewise.
+            // SAFETY: reads that run no code.
+            Some(it @ Object::Iter(rc))
+                if unsafe { rc.peek() }.is_some_and(|c| {
+                    matches!(c, crate::object::PyIterator::Enumerate { inner, .. }
+                        if unsafe { inner.peek() }
+                            .is_some_and(|i| matches!(i, crate::object::PyIterator::File { .. })))
+                }) =>
+            {
+                it.clone()
+            }
             Some(it @ Object::Instance(inst))
                 if Self::instance_dunder_function(
                     inst,
@@ -20748,6 +20759,7 @@ impl Interpreter {
                 Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
                 r => r,
             },
+            Object::Iter(rc) => rc.borrow_mut().next_value_checked(),
             _ => unreachable!("matched above"),
         };
         self.core_pending_exit(sw, pending);
@@ -25517,7 +25529,7 @@ impl Interpreter {
     /// iterator from its dict. `Decline`, having changed nothing, for a
     /// size or key change the checked step reports, an exhaustion that
     /// could release anything (a shared iterator, the dict's last
-    /// reference, a subclass keepalive), or a reverse iterator.
+    /// reference, a subclass keepalive). A reverse iterator steps down.
     /// The next key, value or item of a dict or dict-view iterator, for a
     /// leaf `next()`; `None`, having changed nothing, where
     /// [`Self::core_dict_next`] declines or the iterator ends.
@@ -25537,7 +25549,7 @@ impl Interpreter {
             dict: dict @ Some(_),
             len,
             watch,
-            reverse: false,
+            reverse,
             owner,
             odict,
         } = it
@@ -25556,13 +25568,40 @@ impl Interpreter {
         {
             return DictStep::Decline;
         }
-        let Some((k, v)) = data.get_index(*index) else {
+        // (`reversed(d)` walks down from the end: the entry below its
+        // position.)
+        let at = if *reverse {
+            index.checked_sub(1)
+        } else {
+            Some(*index)
+        };
+        let Some((k, v)) = at.and_then(|i| data.get_index(i)) else {
             // (A dict subclass's instance the iterator keeps alive: its
             // release when the iterator goes must not be its last.)
             let owner_dies = owner
                 .as_ref()
                 .is_some_and(|o| !matches!(o, Object::Instance(i) if Rc::strong_count(i) > 1));
-            if !unique || owner_dies || Rc::strong_count(d) == 1 {
+            // (The dict's last reference goes too only when that frees
+            // plain scalars alone: `iter(ChainMap(...))`'s temporary dict.)
+            let plain = |v: &Object| {
+                matches!(
+                    v,
+                    Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Bool(_)
+                        | Object::None
+                        | Object::Str(_)
+                        | Object::Bytes(_)
+                )
+            };
+            if !unique
+                || owner_dies
+                || (Rc::strong_count(d) == 1
+                    && !(owner.is_none()
+                        && odict.is_none()
+                        && Self::core_drops_plain()
+                        && data.iter().all(|(k, v)| plain(&k.0) && plain(v))))
+            {
                 return DictStep::Decline;
             }
             // CPython clears `di_dict` on the first StopIteration.
@@ -25601,7 +25640,11 @@ impl Interpreter {
         if watch.is_none() {
             *watch = Some(crate::object::DictWatch::new(d));
         }
-        *index += 1;
+        if *reverse {
+            *index -= 1;
+        } else {
+            *index += 1;
+        }
         DictStep::Item(item.0, item.1)
     }
 
@@ -97361,7 +97404,7 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "_path_normpath" | "_path_splitroot_ex" | "compile_cached" | "exec_match"
             | "walk" | "strptime" | "tokens" | "ParserCreate" | "_namespaces"
             | "_serialize_xml" | "_set_running_loop" | "get_asyncgen_hooks"
-            | "set_asyncgen_hooks"
+            | "set_asyncgen_hooks" | "getsignal"
             // `decimal.getcontext` (the thread's context), `dict.fromkeys`
             // (an iterable's items come through reentrant calls),
             // `hmac.compare_digest`, `zlib.decompressobj` and `json`'s

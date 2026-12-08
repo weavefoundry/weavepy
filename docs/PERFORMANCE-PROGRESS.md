@@ -6611,12 +6611,12 @@ branch and pull request.
     Fx-hashed table (SipHash cost more than the rest of a short
     string's composition) and skips the table for a second code point
     below U+0300, which no composition takes. On the Mac,
-    `normalize("NFC", "café")` went from 3,369 instructions to
-    2,128 (CPython 3,119).
+    `normalize("NFC", "cafe\u0301")` went from 3,262 instructions to
+    2,352 (CPython 3,130).
   - `binascii.hexlify` with a separator, or a separator and a group
     size, takes the call's native lane instead of the keyword path:
-    `hexlify(b"abcdef", "-")` went from 1,869 instructions to 1,488 on
-    the Mac (CPython 584). Its separator rules now match CPython's: a
+    `hexlify(b"abcdef", "-")` went from 1,685 instructions to 1,390 on
+    the Mac (CPython 1,121). Its separator rules now match CPython's: a
     one-character `str` up to U+00FF is that byte, a longer or empty
     separator is "length 1" whatever its type, and a group size of zero
     leaves the separator out instead of raising.
@@ -6630,6 +6630,31 @@ branch and pull request.
     a run to 528,000 late in a long loop (CPython 309,000); the rest of
     its distance is about 3,500 interpreted bytecodes a run in code
     called once per run.
+  - Loops over more of the iterators the native steps know end in place
+    instead of leaving compiled code at the end: a `ChainMap`'s keys, a
+    `bytearray`, a set, a reversed dict, a dict view, and `chain`, `map`,
+    `filter`, `compress`, `takewhile`, `pairwise`, `product`,
+    `permutations`, `combinations` and `zip_longest` adapters inside a
+    generator expression that `sum()`, `any()` or a comprehension steps.
+    An iterator something else still holds stays exhausted, and one whose
+    dict or set changed size still raises. `enumerate()` steps a set, a
+    reversed dict and a text file or `StringIO` (by its line reader) in
+    place too. Per iteration of a loop over a fresh 8-item source on the
+    Mac: `enumerate` of a set went from 23,558 instructions to 4,711
+    (CPython 4,387), of a reversed dict from 26,008 to 5,404 (4,942), of
+    a `StringIO` from 21,686 to 11,919 (8,923), of `d.items()` from
+    13,033 to 10,400 (5,886) and of a `bytearray` from 9,702 to 7,103
+    (3,968); a comprehension over a reversed dict from 20,514 to 5,385
+    (4,042), over a `bytearray` from 6,809 to 3,628 (3,079) and over a
+    `ChainMap` from 16,898 to 14,871 (10,686); `sum()` over a `chain`
+    from 14,757 to 10,988 (12,093) and `any()` over a `map` from 13,867
+    to 9,292 (7,786). The battery's `os_listdir_walk` and
+    `file_read_binary_chunks` run 23% and 24% fewer instructions.
+  - `binascii.hexlify` with a separator writes the digits and separators
+    in one pass over the bytes' own buffer, instead of copying the input,
+    encoding it and copying again around the separators:
+    `hexlify(b"abcdef", "-")` went from 1,390 instructions to 1,281
+    (CPython 1,121).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

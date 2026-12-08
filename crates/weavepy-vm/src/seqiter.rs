@@ -3079,6 +3079,47 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
     }
 }
 
+/// The end of the dict or dict-view cursor `cur` (an
+/// `enumerate`'s source: `for i, (k, v) in enumerate(d.items())`), as the
+/// checked step finds it: the cursor exhausted, letting go of its hold on
+/// the dict, and `true`, when that frees nothing that could run code (see
+/// `Interpreter::core_dict_next`). `false`, nothing touched, for any
+/// other iterator, an item left, a dict changed since the first step, or
+/// an end the checked step must take.
+pub(crate) fn dict_cursor_end(cur: &mut PyIterator) -> bool {
+    let PyIterator::DictKeys {
+        index,
+        dict: Some(d),
+        len,
+        watch,
+        reverse,
+        ..
+    } = &*cur
+    else {
+        return false;
+    };
+    // (A reversed one ends at the bottom.)
+    if watch
+        .as_ref()
+        .is_some_and(crate::object::DictWatch::changed)
+        // SAFETY: a read that runs no code, ending with the test.
+        || !unsafe { d.peek() }.is_some_and(|data| {
+            data.len() == *len
+                && if *reverse {
+                    *index == 0
+                } else {
+                    data.get_index(*index).is_none()
+                }
+        })
+    {
+        return false;
+    }
+    matches!(
+        crate::Interpreter::core_dict_next(cur, false, true),
+        crate::DictStep::Exhausted
+    )
+}
+
 /// [`lazy_stops_quietly`]'s stop, made: the cursor whose end it found
 /// (a `zip`'s first, an `accumulate`'s source, through an `enumerate`)
 /// exhausted as the general step leaves it, so one someone else holds
@@ -3086,6 +3127,10 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
 /// doesn't stop quietly, or when exhausting that cursor could release a
 /// container whose items run code.
 pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
+    // SAFETY: a read that runs no code; the view ends with the test.
+    if matches!(unsafe { l.state.peek() }, Some(LazyIterKind::Chain { .. })) {
+        return chain_stop_quietly(l);
+    }
     fn ended(l: &PyLazyIter) -> bool {
         // SAFETY: reads that run no code; `exhaust_cursor` runs none
         // either once `quiet_source` holds, and the view ends here.
@@ -3112,6 +3157,58 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
         true
     }
     lazy_stops_quietly(l) && ended(l)
+}
+
+/// `chain`'s end, as its general step finds it, where letting go of its
+/// spent cursors frees nothing that could run code (`any(p(x) for x in
+/// chain(xs, ys))`): the source in progress a plain cursor at its end
+/// whose sequence lives on (or none), and the sources' cursor at its end,
+/// each source plain or held elsewhere too. Both let go, as the general
+/// step's end leaves them, and `true`; `false`, nothing touched,
+/// otherwise.
+fn chain_stop_quietly(l: &PyLazyIter) -> bool {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let Some(LazyIterKind::Chain { source, active }) = (unsafe { l.state.peek_mut() }) else {
+        return false;
+    };
+    if !active.as_ref().is_none_or(spent_cursor_droppable) {
+        return false;
+    }
+    let sources_quiet = match source.as_ref() {
+        None => true,
+        Some(Object::Iter(c)) => {
+            // SAFETY: a read that runs no code.
+            unsafe { c.peek() }.is_some_and(|cur| {
+                cur.plain_at_end()
+                    && (Rc::strong_count(c) > 1
+                        || match cur {
+                            PyIterator::Tuple { items, .. } => {
+                                crate::shared_value::ThinArc::strong_count(items) > 1
+                                    || items.iter().all(|x| plain_value(x) || held_elsewhere(x))
+                            }
+                            _ => quiet_cursor_items(c),
+                        })
+            })
+        }
+        Some(_) => false,
+    };
+    if !sources_quiet {
+        return false;
+    }
+    let a = active.take();
+    let s = source.take();
+    drop(a);
+    drop(s);
+    true
+}
+
+/// Whether another owner holds `v` too (so releasing this reference frees
+/// nothing), while nothing observes releases.
+fn held_elsewhere(v: &Object) -> bool {
+    crate::sync::release_gates() == 0
+        && v.strong_word()
+            // SAFETY: `v` owns a reference to the live allocation.
+            .is_some_and(|w| unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1)
 }
 
 /// Whether `it` is a plain cursor (a tuple's, an unowned list's, a
@@ -6544,6 +6641,15 @@ pub(crate) fn quiet_source_step(src: &Object) -> Option<Object> {
             if matches!(cur, PyIterator::DictKeys { .. }) {
                 return crate::Interpreter::core_dict_next_item(cur);
             }
+            // A file's (or `StringIO`'s) next line waiting in its buffer,
+            // as a loop over the file reads it (`enumerate(f)`).
+            if let PyIterator::File { file } = cur {
+                let line = file.next_line_pure(None)?;
+                if !file.binary {
+                    file.telling.set(false);
+                }
+                return Some(line);
+            }
             None
         }
         Object::Instance(inst) => {
@@ -6613,6 +6719,16 @@ pub(crate) fn enumerate_pure_pair(it: &Object) -> Option<(Object, Object)> {
         let v = crate::Interpreter::core_dict_next_item(src)?;
         let i = std::mem::replace(count, next);
         return Some((Object::Int(i), v));
+    }
+    // A file's (or `StringIO`'s) next line waiting in its buffer (`for i,
+    // line in enumerate(f)`), as a loop over the file reads it.
+    if let PyIterator::File { file } = src {
+        let line = file.next_line_pure(None)?;
+        if !file.binary {
+            file.telling.set(false);
+        }
+        let i = std::mem::replace(count, next);
+        return Some((Object::Int(i), line));
     }
     if !src.pure_ready() {
         return None;
@@ -7829,8 +7945,8 @@ impl Interpreter {
                 Some(Some(next))
             }
             // `enumerate(x)` over a dict's, array's or deque's iterator
-            // with an item left: the item taken in place (the end is the
-            // general step's).
+            // (or a file) with an item left: the item taken in place (the
+            // end is the general step's).
             LazyIterKind::Enumerate {
                 source: source @ (Object::Instance(_) | Object::Iter(_)),
                 count,

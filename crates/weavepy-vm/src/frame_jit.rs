@@ -3243,7 +3243,9 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
         if matches!(&*it, Object::LazyIter(_)) {
             return h_for_iter_lazy(st, it, out, pc);
         }
-        if matches!(&*it, Object::Instance(_)) && !(*st).sw.is_null() {
+        // (Its steps run no code, so a generator stepped with no switch,
+        // `any(x for x in dq)`, takes them too.)
+        if matches!(&*it, Object::Instance(_)) {
             return h_for_iter_inst(st, it, out, pc);
         }
         h_for_iter_rest(st, it, out, pc)
@@ -3353,6 +3355,16 @@ unsafe extern "C" fn h_for_iter_inst(
     }
 }
 
+/// Whether a native adapter whose quiet step just found its end (left as
+/// the general step's end leaves it) may leave the stack by a plain
+/// decrement: another owner holds it too (a generator expression's `.0`,
+/// `any(p(x) for x in map(f, xs))`), so nothing dies. (A loop's own
+/// adapter dies there, and its end is the core loop's to retire.)
+#[inline]
+fn shared_adapter_end(l: &Rc<crate::object::PyLazyIter>) -> bool {
+    Rc::strong_count(l) > 1 && crate::sync::release_gates() == 0
+}
+
 /// [`h_for_iter`] of a native adapter: `islice`'s, `chain`'s, `count`'s
 /// and `cycle`'s commonest steps (see [`crate::seqiter::lazy_hot_next`])
 /// in a small frame of their own; every other step is
@@ -3381,9 +3393,16 @@ unsafe extern "C" fn h_for_iter_lazy(
         // generator has a lane of its own in `for_iter_lazy_rest`).
         let tried = (*st).sw.is_null() || !crate::seqiter::lazy_steps_generator(l);
         if tried {
-            if let Some(Some(v)) = (*(*st).interp).lazy_core_next(l) {
-                out.write(v);
-                return 1;
+            match (*(*st).interp).lazy_core_next(l) {
+                Some(Some(v)) => {
+                    out.write(v);
+                    return 1;
+                }
+                Some(None) if shared_adapter_end(l) => {
+                    drop(it.read());
+                    return 2;
+                }
+                _ => {}
             }
         }
         for_iter_lazy_rest(&mut *st, it, out, pc, tried)
@@ -3479,17 +3498,19 @@ unsafe extern "C" fn h_for_iter_view(
                             return 1;
                         }
                     }
-                    // Exhausted, held by the stack alone, over a list that
-                    // lives on: it leaves the stack, as the core loop's end
-                    // retires it (its release frees nothing).
+                    // Exhausted over a list that lives on: it leaves the
+                    // stack, as the core loop's end retires it (its release
+                    // frees nothing). A shared one (a generator expression's
+                    // `.0` holds it too) lets go of the list first, as its
+                    // own end does.
                     PyIterator::Reversed {
                         items,
                         index,
                         owner: None,
-                    } if *index < 0
-                        && Rc::strong_count(rc) == 1
-                        && crate::sync::Rc::strong_count(items) > 1 =>
-                    {
+                    } if *index < 0 && crate::sync::Rc::strong_count(items) > 1 => {
+                        if Rc::strong_count(rc) > 1 {
+                            *items = crate::object::detached_store();
+                        }
                         drop(it.read());
                         return 2;
                     }
@@ -5182,10 +5203,18 @@ unsafe fn for_iter_lazy_rest(
         return unsafe { for_iter_lane(st, it, pc) };
     }
     if !tried {
-        if let Some(Some(v)) = interp.lazy_core_next(l) {
-            // SAFETY: the slot above the iterator is free.
-            unsafe { out.write(v) };
-            return 1;
+        match interp.lazy_core_next(l) {
+            Some(Some(v)) => {
+                // SAFETY: the slot above the iterator is free.
+                unsafe { out.write(v) };
+                return 1;
+            }
+            Some(None) if shared_adapter_end(l) => {
+                // SAFETY: the iterator leaves the stack.
+                drop(unsafe { it.read() });
+                return 2;
+            }
+            _ => {}
         }
     }
     // A `zip` at the end of its first sequence (or an
@@ -5440,6 +5469,26 @@ unsafe extern "C" fn h_for_iter_rest(
             let Some(inner) = (unsafe { inner.peek_mut() }) else {
                 return 3;
             };
+            // A file's (or `StringIO`'s) next line (`for t in
+            // enumerate(f)`): one waiting in its buffer in place, as a loop
+            // over the file reads it; any other read, and the end, through
+            // the core loop's lane.
+            if let PyIterator::File { file } = &*inner {
+                let Some(line) = file.next_line_pure(None) else {
+                    // SAFETY: the caller's contract.
+                    return unsafe { for_iter_lane(st, it, pc) };
+                };
+                if !file.binary {
+                    file.telling.set(false);
+                }
+                let i = *count;
+                *count += 1;
+                // SAFETY: as below.
+                let v = unsafe { (*st.interp).alloc_tuple_array([Object::Int(i), line]) };
+                // SAFETY: the slot above the iterator is free.
+                unsafe { out.write(v) };
+                return 1;
+            }
             if !inner.pure_ready() {
                 // Exhausted over a list, a tuple or a range: an iterator
                 // only the stack holds leaves it, as the core loop's arm
@@ -5479,6 +5528,20 @@ unsafe extern "C" fn h_for_iter_rest(
                     // runs nothing (`for i, c in enumerate(s)`).
                     PyIterator::Str { s, index } => *index >= s.len(),
                     PyIterator::Bytes { data, index } => *index >= data.len(),
+                    // A bytearray's cursor detaches from its buffer, as its
+                    // own end does (`for i, b in enumerate(buf)`); a dict's
+                    // lets its dict go, when that frees nothing.
+                    cur @ PyIterator::ByteArray { .. } => {
+                        cur.remaining() == Some(0) && cur.next_value().is_none()
+                    }
+                    cur @ PyIterator::DictKeys { .. } => crate::seqiter::dict_cursor_end(cur),
+                    // A set's, its set living on (`enumerate(s)`).
+                    PyIterator::Set { set, index, len } => {
+                        crate::sync::Rc::strong_count(set) > 1
+                            && set
+                                .try_borrow()
+                                .is_ok_and(|s| s.len() == *len && s.get_index(*index).is_none())
+                    }
                     _ => false,
                 };
                 if !frees_nothing {
@@ -5554,6 +5617,14 @@ unsafe extern "C" fn h_for_iter_rest(
             return 2;
         }
         PyIterator::Bytes { data, index } if *index >= data.len() => {
+            // SAFETY: as above.
+            drop(unsafe { it.read() });
+            return 2;
+        }
+        // A bytearray's, detached from its buffer first, as its own end
+        // detaches it (a shared one stays exhausted after an append).
+        cur @ PyIterator::ByteArray { .. } if cur.remaining() == Some(0) => {
+            let _ = cur.next_value();
             // SAFETY: as above.
             drop(unsafe { it.read() });
             return 2;

@@ -12358,6 +12358,9 @@ impl PyIterator {
                 let is_text = !file.binary;
                 if is_text {
                     file.telling.set(false);
+                    // What the in-place step reads next time (as the
+                    // general `readline` works it out).
+                    file.prepare_text_plan();
                 }
                 let line = file.readline_obj().ok().flatten();
                 if is_text && line.is_none() {
@@ -12437,6 +12440,11 @@ impl PyIterator {
             PyIterator::Enumerate { inner, .. } | PyIterator::Shared(inner) => {
                 inner.try_borrow().is_ok_and(|i| i.pure_ready())
             }
+            // A set's next element while the set keeps its size (a change
+            // is the checked step's to raise).
+            PyIterator::Set { set, index, len } => set
+                .try_borrow()
+                .is_ok_and(|s| s.len() == *len && s.get_index(*index).is_some()),
             // A plain dict's forward iterator past its first (checked) step,
             // its dict unchanged and an entry left: the step `next_value`
             // takes is the checked one's.
@@ -12526,6 +12534,15 @@ impl PyIterator {
                     DictViewKind::Values => v.clone(),
                     DictViewKind::Items => Object::new_tuple_array([k.0.clone(), v.clone()]),
                 })
+            }
+            // A set's, as `pure_ready` takes it.
+            PyIterator::Set { set, index, len } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                if s.len() != *len {
+                    return None;
+                }
+                s.get_index(*index).map(|k| k.0.clone())
             }
             _ => None,
         }
@@ -12645,6 +12662,7 @@ impl PyIterator {
                 odict: None,
                 ..
             } => *index += 1,
+            PyIterator::Set { index, .. } => *index += 1,
             _ => return false,
         }
         true
@@ -12991,6 +13009,9 @@ impl PyIterator {
             let is_text = !file.binary;
             if is_text {
                 file.telling.set(false);
+                // What the in-place step reads next time (as the general
+                // `readline` works it out).
+                file.prepare_text_plan();
             }
             let line = file.readline_obj()?;
             if is_text && line.is_none() {
