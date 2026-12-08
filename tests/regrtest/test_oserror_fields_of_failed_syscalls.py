@@ -11,6 +11,7 @@ import unittest
 N = 3000
 
 
+@unittest.skipIf(os.name == "nt", "POSIX errno numbers and messages")
 class FailedStat(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

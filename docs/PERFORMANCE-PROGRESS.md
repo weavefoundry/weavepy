@@ -6515,6 +6515,19 @@ branch and pull request.
     byte, so `with open(p, "rb") as f: f.read(16)` on a 12 KB file reads
     33,150 to 9,020 there, while the Mac's count, where the move is one
     instruction, is unchanged.)
+  - A text file's lines skip their decoding, `\r` scan and later
+    character count when they're ASCII without a `\r`: the read-ahead
+    marks how far its bytes are known to be so, scanning them a word at a
+    time once, and such a line becomes a `str` born with its length.
+    `for line in f` over 200 lines of 18 bytes went from 183,724
+    instructions to 150,454 in user code on Linux (CPython 131,071), and
+    over a `StringIO`'s lines, checked a line at a time, from 50,627 to
+    39,825 for 50 lines (33,845).
+  - A text file's `read()` of the whole file zeroed a fresh 64 KB block
+    per call before reading into it, and `read(n)` zeroed `n` bytes;
+    both now read into a vector's spare room (`with open(p) as f:
+    f.read()` of 2.3 KB 84,464 to 19,604 under callgrind, which counts
+    the zeroing byte by byte; CPython 36,568).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

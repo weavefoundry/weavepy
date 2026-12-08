@@ -3389,14 +3389,23 @@ fn read_fd_intr(
     n: Option<usize>,
     lock: &std::sync::Mutex<()>,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let read_once = |buf: &mut [u8]| -> Result<usize, RuntimeError> {
+    // (Into a vector's spare capacity: nothing is zeroed first, and the
+    // length grows by what the call read.)
+    let read_once = |buf: &mut Vec<u8>, want: usize| -> Result<usize, RuntimeError> {
+        buf.reserve(want);
+        let dst = buf.spare_capacity_mut().as_mut_ptr() as usize;
         loop {
             let r = crate::gil::allow_threads_then(|| {
                 let _serialized = fd_lock(lock);
-                unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+                // SAFETY: `dst` has room for `want` bytes, reserved above.
+                unsafe { libc::read(fd, dst as *mut libc::c_void, want) }
             });
             if r >= 0 {
-                return Ok(r as usize);
+                let k = r as usize;
+                // SAFETY: `read(2)` wrote the first `k` (at most `want`)
+                // bytes of the spare capacity.
+                unsafe { buf.set_len(buf.len() + k) };
+                return Ok(k);
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -3411,20 +3420,19 @@ fn read_fd_intr(
     match n {
         Some(0) => Ok(Vec::new()),
         Some(n) => {
-            let mut buf = vec![0u8; n];
-            let k = read_once(&mut buf)?;
-            buf.truncate(k);
+            let mut buf = Vec::new();
+            read_once(&mut buf, n)?;
             Ok(buf)
         }
         None => {
+            // Reads of at least 8 KB, growing with what has come so far
+            // (up to 64 KB at a time), until one reads nothing.
             let mut out = Vec::new();
-            let mut chunk = vec![0u8; 64 * 1024];
             loop {
-                let k = read_once(&mut chunk)?;
-                if k == 0 {
+                let want = out.len().clamp(8 * 1024, 64 * 1024);
+                if read_once(&mut out, want)? == 0 {
                     return Ok(out);
                 }
-                out.extend_from_slice(&chunk[..k]);
             }
         }
     }
@@ -6995,6 +7003,48 @@ impl IoKind {
 pub struct ReadAhead {
     buf: Vec<u8>,
     pos: usize,
+    /// `buf[..plain]` is known to hold only ASCII bytes other than `\r`
+    /// (see [`Self::plain_prefix`]); reset whenever `buf` is replaced.
+    plain: usize,
+}
+
+/// A text line that is ASCII without a `\r`: its bytes are its text in
+/// every codec a text plan serves, and only a `\n` end is there to tally
+/// in `seennl`.
+#[inline(always)]
+fn plain_text_line(seennl: &crate::sync::Cell<u8>, bytes: &[u8]) -> Object {
+    if seennl.get() & 2 == 0 && bytes.last() == Some(&b'\n') {
+        seennl.set(seennl.get() | 2);
+    }
+    // SAFETY: the callers checked the bytes are ASCII, so UTF-8.
+    let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+    if bytes.len() <= 2 {
+        Object::from_str(text)
+    } else {
+        Object::Str(crate::shared_value::SharedStr::from_ascii(text))
+    }
+}
+
+/// The length of the longest prefix of `bytes` that is ASCII without a
+/// `\r`, a word at a time.
+fn plain_ascii_len(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+    let mut at = 0;
+    while let Some(chunk) = bytes.get(at..at + 8) {
+        let w = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        let x = w ^ CR;
+        // (A high bit, or a byte equal to `\r`: zero after the xor.)
+        if (w | (x.wrapping_sub(LO) & !x)) & HI != 0 {
+            break;
+        }
+        at += 8;
+    }
+    at + bytes[at..]
+        .iter()
+        .position(|&b| b >= 0x80 || b == b'\r')
+        .unwrap_or(bytes.len() - at)
 }
 
 impl ReadAhead {
@@ -7023,7 +7073,21 @@ impl ReadAhead {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            self.plain = 0;
         }
+    }
+
+    /// Whether the next `n` waiting bytes are ASCII without a `\r`: text
+    /// in every codec a text plan serves, with no line end to translate.
+    /// The waiting bytes are scanned once, up to the first that isn't.
+    #[inline]
+    fn plain_prefix(&mut self, n: usize) -> bool {
+        let end = self.pos + n;
+        if end > self.plain {
+            let from = self.plain.max(self.pos);
+            self.plain = from + plain_ascii_len(&self.buf[from..]);
+        }
+        end <= self.plain
     }
 
     /// Hand out everything that's waiting, keeping no storage.
@@ -7033,6 +7097,7 @@ impl ReadAhead {
             buf.drain(..self.pos);
             self.pos = 0;
         }
+        self.plain = 0;
         buf
     }
 
@@ -7041,6 +7106,7 @@ impl ReadAhead {
     fn discard(&mut self) {
         self.buf = Vec::new();
         self.pos = 0;
+        self.plain = 0;
     }
 
     /// Put `bytes` ahead of whatever is waiting.
@@ -7048,6 +7114,7 @@ impl ReadAhead {
         bytes.extend_from_slice(self.rest());
         self.buf = bytes;
         self.pos = 0;
+        self.plain = 0;
     }
 
     /// Storage to read the next block into: the waiting bytes, moved to the
@@ -8404,6 +8471,7 @@ impl PyFile {
             out.push('\n');
             Some(Object::from_str(out))
         };
+        let plain = |bytes: &[u8]| plain_text_line(&self.seennl, bytes);
         // A text limit counts characters: UTF-8's as a byte limit on what's
         // buffered, the single-byte codecs' as it is.
         let cut = |rest: &[u8]| match plan {
@@ -8416,7 +8484,11 @@ impl PyFile {
                 // Bytes wait here only on an open stream that has been read.
                 let mut ra = self.read_ahead.try_borrow_mut().ok()?;
                 let n = line_take(ra.rest(), end, cut(ra.rest()))?;
-                let line = take(make(&ra.rest()[..n])?)?;
+                let line = if plan.is_some() && ra.plain_prefix(n) {
+                    take(plain(&ra.rest()[..n]))?
+                } else {
+                    take(make(&ra.rest()[..n])?)?
+                };
                 ra.consume(n);
                 Some(line)
             }
@@ -8437,7 +8509,12 @@ impl PyFile {
                 }
                 let rest = data.as_bytes().get(*pos..).filter(|r| !r.is_empty())?;
                 let n = line_take(rest, end, utf8_limit(rest, limit)).unwrap_or(rest.len());
-                let line = take(make(&rest[..n])?)?;
+                let bytes = &rest[..n];
+                let line = if plan.is_some() && plain_ascii_len(bytes) == n {
+                    take(plain(bytes))?
+                } else {
+                    take(make(bytes)?)?
+                };
                 *pos += n;
                 Some(line)
             }
