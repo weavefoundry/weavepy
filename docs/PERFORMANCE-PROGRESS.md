@@ -6359,6 +6359,25 @@ branch and pull request.
     function that takes only `*args`, called over a tuple, gets the tuple
     itself, as CPython passes it, rather than its items spread and packed
     again: `star(*t)` went from 1,193 to 977 (795).
+  - `s in ('a', 'b')` and `n in (1, 2, 3)` compared each item through
+    the general member test, and tier 2's helper took the full
+    containment path, about 300 instructions an item: compiled, a `str`
+    missing a four-item tuple read 1,390 instructions against CPython's
+    626. A `str` or machine `int` needle now scans scalar items directly
+    (other items still go to the general test), in the interpreter and
+    in tier 2's helper, for lists there too: 213, and an `int` hit 992 to
+    196. glob's hidden-name test (`path[0] in ('.', b'.'[0])`) is this
+    shape.
+  - `isinstance(x, str)` and `isinstance(x, (bytes, bytearray))` of a
+    builtin value checked each class for an `__instancecheck__` through
+    its metaclass and walked the ABC cache's lanes. A value of a common
+    builtin kind against classes under `type`'s own check now answers
+    from its class's MRO in order: the two checks went from 1,537 to
+    1,376 instructions compiled (CPython 1,230) and 2,103 to 1,941
+    interpreted.
+  - A new empty set or dict (`set()`, `{}`) scanned its (absent) items
+    before its deferred tracking, as an empty list no longer did:
+    `s = set(); s.add(1); 1 in s` went from 1,333 to 1,269 instructions.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

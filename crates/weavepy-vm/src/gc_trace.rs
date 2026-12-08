@@ -1175,10 +1175,7 @@ impl GcState {
     /// without the element scan, which `track` caps at `SCAN_CAP`
     /// elements and so registers every longer list eagerly.
     pub fn track_inert(&self, obj: &Object) {
-        debug_assert!(match obj {
-            Object::List(l) => l.borrow().iter().all(element_is_inert),
-            _ => false,
-        });
+        debug_assert!(!container_can_cycle(obj));
         if !self.defer_container(obj) {
             self.track_now(obj);
         }
@@ -4001,14 +3998,19 @@ pub fn with_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
 
 /// Convenience: track `obj` in the shared, process-global GC.
 pub fn track(obj: &Object) {
-    // A fresh empty list (`[]`, the commonest container born) holds nothing
-    // that could close a cycle: deferred without the element scan.
-    if let Object::List(l) = obj {
-        // SAFETY: a guard-free view that ends before anything runs.
-        if unsafe { l.peek() }.is_some_and(Vec::is_empty) {
-            track_inert(obj);
-            return;
-        }
+    // A fresh empty list, set or dict (`[]`, the commonest container born,
+    // `set()`, `{}`) holds nothing that could close a cycle: deferred
+    // without the element scan.
+    // SAFETY: guard-free views that end before anything runs.
+    let empty = match obj {
+        Object::List(l) => unsafe { l.peek() }.is_some_and(Vec::is_empty),
+        Object::Set(st) => unsafe { st.peek() }.is_some_and(|m| m.is_empty()),
+        Object::Dict(d) => unsafe { d.peek() }.is_some_and(|m| m.is_empty()),
+        _ => false,
+    };
+    if empty {
+        track_inert(obj);
+        return;
     }
     // A frozenset of atomic values (`frozenset((1, 2, 3))`) can never be
     // part of a cycle, whatever happens later: it can't change. It isn't

@@ -26348,6 +26348,11 @@ impl Interpreter {
             return (ic.class_attr_is_plain() && !crate::stdlib::os::is_path_like(cls))
                 .then_some(Ok(Object::Bool(false)));
         }
+        // A common builtin value against plain classes (`isinstance(x,
+        // str)`, `isinstance(x, (bytes, bytearray))`): its class's MRO.
+        if let Some(b) = builtin_value_isinstance(obj, spec) {
+            return Some(Ok(Object::Bool(b)));
+        }
         // One class, or a flat tuple of them (`isinstance(x, (str, int))`
         // asks each in turn), or a union's members (`int | str` asks the
         // same way: `union_instancecheck`).
@@ -34602,6 +34607,11 @@ impl Interpreter {
                 Some(false)
             }
             Object::Tuple(t) => {
+                // `s in ('a', 'b')`: a `str` or `int` needle against
+                // scalar items.
+                if let Some(found) = seq_contains_scalar(t, item) {
+                    return Some(found);
+                }
                 for x in t.iter() {
                     if member(x, item)? {
                         return Some(true);
@@ -86998,6 +87008,50 @@ fn checks_like_type(cls: &TypeObject, hook: &str) -> bool {
     meta.c_ext_ptr.get() == 0 && meta_check_is_type(&meta, hook == "__subclasscheck__")
 }
 
+/// `isinstance(obj, spec)` for a value of a common builtin kind (whose
+/// class is exactly the kind's: a subclass's value is an instance) against
+/// a class, or a tuple of up to eight, under `type`'s own check (no
+/// `__instancecheck__` can answer, and the value's `__class__` is its
+/// class): whether one is on the value's class's MRO. `None` for anything
+/// else.
+#[inline]
+fn builtin_value_isinstance(obj: &Object, spec: &Object) -> Option<bool> {
+    let bt = builtin_types();
+    let own = match obj {
+        Object::Str(_) => &bt.str_,
+        Object::Int(_) => &bt.int_,
+        Object::Bool(_) => &bt.bool_,
+        Object::None => &bt.none_type,
+        Object::Float(_) => &bt.float_,
+        Object::Bytes(_) => &bt.bytes_,
+        Object::Tuple(_) => &bt.tuple_,
+        Object::List(_) => &bt.list_,
+        Object::Dict(_) => &bt.dict_,
+        _ => return None,
+    };
+    let one = |c: &Object| match c {
+        Object::Type(c) if c.metaclass_is_type() => {
+            Some(Rc::ptr_eq(own, c) || own.is_subclass_of(c))
+        }
+        _ => None,
+    };
+    match spec {
+        Object::Type(_) => one(spec),
+        Object::Tuple(items) if items.len() <= 8 => {
+            // In order, as `isinstance` asks: the first match answers, and
+            // an entry before it that isn't a plain class is the full
+            // check's (its error included).
+            for c in items.iter() {
+                if one(c)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn leaf_issubclass(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Type(cls), spec] = args else {
         return None;
@@ -97950,6 +98004,54 @@ impl AttrMega {
             return;
         };
         Self::put(ver, name, MEGA_READ, ix);
+    }
+}
+
+/// `item in items` for a `str` or machine `int` needle when every item it
+/// doesn't equal by kind alone is a scalar its equality settles natively
+/// (`s in ('a', 'b')`, `n in (1, 2, 3)`): `None` for any other needle or
+/// item, which the caller's general test answers.
+#[inline]
+pub(crate) fn seq_contains_scalar(items: &[Object], item: &Object) -> Option<bool> {
+    match item {
+        Object::Str(s) => {
+            for x in items {
+                match x {
+                    Object::Str(x) => {
+                        if x == s {
+                            return Some(true);
+                        }
+                    }
+                    Object::None
+                    | Object::Bool(_)
+                    | Object::Int(_)
+                    | Object::Float(_)
+                    | Object::Bytes(_) => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        Object::Int(n) => {
+            for x in items {
+                match x {
+                    Object::Int(x) => {
+                        if x == n {
+                            return Some(true);
+                        }
+                    }
+                    Object::Bool(b) => {
+                        if i64::from(*b) == *n {
+                            return Some(true);
+                        }
+                    }
+                    Object::None | Object::Str(_) | Object::Bytes(_) => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        _ => None,
     }
 }
 

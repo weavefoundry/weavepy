@@ -14155,6 +14155,13 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
 /// counting only when the probe met no key of another kind (see
 /// [`crate::object::LeafProbe::miss_is_exact`]).
 fn dyn_leaf_contains(container: &Object, item: &Object) -> Option<bool> {
+    // `s in ('a', 'b')`: a scan the needle's kind settles natively.
+    match container {
+        Object::Tuple(t) => return crate::seq_contains_scalar(t, item),
+        // SAFETY: nothing runs code while the items are viewed.
+        Object::List(l) => return crate::seq_contains_scalar(unsafe { l.peek() }?, item),
+        _ => {}
+    }
     let probe = crate::object::LeafProbe::new(item)?;
     let found = match container {
         // SAFETY: nothing runs code while the table is viewed.
