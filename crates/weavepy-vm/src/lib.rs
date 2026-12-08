@@ -38777,6 +38777,12 @@ impl Interpreter {
                 if let Some(v) = function_stored_attr(f, name_obj) {
                     return Some(v);
                 }
+                // (Nothing stored, as the miss below also requires.)
+                if function_stores_none(f, name) {
+                    if let Some(v) = function_unstored_field(f, name) {
+                        return Some(if probe { Object::Bool(true) } else { v });
+                    }
+                }
                 let d = default?;
                 let c = function_miss_class(recv, name)?;
                 return (c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name)
@@ -38832,6 +38838,12 @@ impl Interpreter {
                 if let Some(v) = dict.get(&crate::object::StrKey(name)) {
                     return Some(v.clone());
                 }
+                drop(dict);
+                // (A union's `__origin__`, as the full read answers it next.)
+                if let Some(v) = crate::union_computed_attr(recv, name) {
+                    return Some(v);
+                }
+                let dict = d.try_borrow().ok()?;
                 let default = default?;
                 if name.starts_with('_') || dict.contains_key(&crate::object::StrKey("__origin__"))
                 {
@@ -40062,19 +40074,10 @@ impl Interpreter {
             drop(slots);
             // What the full read makes of an unset slot (`inspect`'s
             // signature reads them).
-            return match name {
-                "__defaults__" if f.defaults.is_empty() => Some(Object::None),
-                "__defaults__" => Some(Object::tuple_from_slice(&f.defaults)),
-                "__kwdefaults__" if f.kw_defaults.is_empty() => Some(Object::None),
-                "__kwdefaults__" => {
-                    let mut d = DictData::default();
-                    for (k, v) in &f.kw_defaults {
-                        d.insert(DictKey(Object::from_str(k)), v.clone());
-                    }
-                    Some(Object::Dict(Rc::new(RefCell::new(d))))
-                }
-                _ => None,
-            };
+            return function_unstored_field(f, name);
+        }
+        if crate::object::is_function_field(name) {
+            return function_unstored_field(f, name);
         }
         {
             let attrs = f.attrs.try_borrow().ok()?;
@@ -40086,12 +40089,7 @@ impl Interpreter {
         }
         // The function type's own fields, under no dict entry (the full
         // read's order).
-        match name {
-            "__code__" => Some(Object::Code(f.code())),
-            "__globals__" => Some(Object::Dict(f.globals.clone())),
-            "__builtins__" => Some(Object::Dict(f.builtins.clone())),
-            _ => None,
-        }
+        function_unstored_field(f, name)
     }
 
     /// A property or missing-field getter whose observed path needs no Python
@@ -48147,14 +48145,8 @@ impl Interpreter {
                 // 3.14 `typing.Union` instance surface: `__origin__` is the
                 // `Union` class itself (`typing.get_origin(int | str)`), and
                 // the union reports the class's `__name__`/`__qualname__`.
-                if is_pep604_union(obj).is_some() {
-                    match name {
-                        "__origin__" => {
-                            return Ok(Object::Type(builtin_types().union_type_.clone()));
-                        }
-                        "__name__" | "__qualname__" => return Ok(Object::from_static("Union")),
-                        _ => {}
-                    }
+                if let Some(v) = union_computed_attr(obj, name) {
+                    return Ok(v);
                 }
                 // CPython `ga_getattro`: a GenericAlias proxies attribute
                 // reads to its `__origin__` (so `dict[int, None].fromkeys`
@@ -48290,6 +48282,8 @@ impl Interpreter {
                     if let Some(v) = f.slot(name) {
                         return Ok(v);
                     }
+                } else if crate::object::is_function_field(name) {
+                    // (The function's own field, never `__dict__`'s.)
                 } else if let Some(v) = f.attr_get(name) {
                     return Ok(v);
                 }
@@ -55946,6 +55940,11 @@ impl Interpreter {
         // (CPython `union_hash`) — the exact expression typing's
         // `_UnionGenericAlias.__hash__` computes, so `hash(int | str) ==
         // hash(typing.Union[int, str])` (test_types.UnionTests.test_hash).
+        // (A union of plain classes: its members' identity hashes, with
+        // no call and no frozenset built.)
+        if let Some(h) = plain_class_union_hash(obj) {
+            return Ok(Object::Int(h));
+        }
         if let Some(members) = crate::is_pep604_union(obj) {
             // 3.14 `union_hash`: args that were unhashable when the union
             // was built make the union unhashable -- re-hash them so the
@@ -55961,11 +55960,21 @@ impl Interpreter {
                     unhashable.len()
                 )));
             }
+            // (`hash(frozenset(args))` from the members' own hashes, which
+            // a metaclass `__hash__` decides.)
+            let mut hashes = Vec::with_capacity(members.len());
             for m in &members {
-                self.do_hash_call(m, globals)?;
+                match self.do_hash_call(m, globals)? {
+                    Object::Int(h) => hashes.push(h),
+                    _ => {
+                        let fs = Object::new_frozenset_from(members);
+                        return self.do_hash_call(&fs, globals);
+                    }
+                }
             }
-            let fs = Object::new_frozenset_from(members);
-            return self.do_hash_call(&fs, globals);
+            return Ok(Object::Int(crate::object::frozenset_style_hash(
+                hashes.into_iter(),
+            )));
         }
         // A tuple subclass that keeps `tuple`'s `__hash__` (a named tuple):
         // its tuple's hash, with no method looked up.
@@ -103515,9 +103524,43 @@ fn function_stored_attr(f: &crate::object::PyFunction, name: &SharedStr) -> Opti
     if crate::object::is_function_slot(name) {
         return f.slots().try_borrow().ok()?.get(&key).cloned();
     }
+    if crate::object::is_function_field(name) {
+        return None;
+    }
     let attrs = f.attrs.try_borrow().ok()?;
     let dict = attrs.as_ref()?.try_borrow().ok()?;
     dict.get(&key).cloned()
+}
+
+/// Function `f`'s own field `name` as `load_attr_inner` computes it when
+/// nothing is stored under the name (in its slots for a slot name, in its
+/// `__dict__` otherwise): an unset slot's default (`__defaults__`,
+/// `__type_params__`, ...) or one of the function's fields (`__code__`,
+/// `__closure__`, ...). `None` for anything else, and for a `__dict__` not
+/// made yet, which the full read creates.
+fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<Object> {
+    match name {
+        "__defaults__" if f.defaults.is_empty() => Some(Object::None),
+        "__defaults__" => Some(Object::tuple_from_slice(&f.defaults)),
+        "__kwdefaults__" if f.kw_defaults.is_empty() => Some(Object::None),
+        "__kwdefaults__" => {
+            let mut d = DictData::default();
+            for (k, v) in &f.kw_defaults {
+                d.insert(DictKey(Object::from_str(k)), v.clone());
+            }
+            Some(Object::Dict(Rc::new(RefCell::new(d))))
+        }
+        // (`typing.get_type_hints` reads both on every call.)
+        "__type_params__" => Some(Object::new_tuple_array([])),
+        "__annotate__" => Some(Object::None),
+        "__code__" => Some(Object::Code(f.code())),
+        "__globals__" => Some(Object::Dict(f.globals.clone())),
+        "__builtins__" => Some(Object::Dict(f.builtins.clone())),
+        "__closure__" if f.closure.is_empty() => Some(Object::None),
+        "__closure__" => Some(Object::tuple_from_slice(&f.closure)),
+        "__dict__" => f.attrs.try_borrow().ok()?.clone().map(Object::Dict),
+        _ => None,
+    }
 }
 
 /// Whether function `f` stores nothing under `name` (in its slots or its
@@ -103531,6 +103574,9 @@ fn function_stores_none(f: &crate::object::PyFunction, name: &str) -> bool {
             .slots()
             .try_borrow()
             .is_ok_and(|d| d.get(&crate::object::StrKey(name)).is_none());
+    }
+    if crate::object::is_function_field(name) {
+        return true;
     }
     let Ok(attrs) = f.attrs.try_borrow() else {
         return false;
@@ -104510,10 +104556,17 @@ fn with_pep604_union_args<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Op
     let Object::SimpleNamespace(d) = obj else {
         return None;
     };
+    let (union_hash, args_hash, _) = union_key_hashes();
     let dict = d.borrow();
-    dict.get(&DictKey(Object::from_static("__is_pep604_union__")))
-        .filter(|v| matches!(v, Object::Bool(true)))?;
-    let args = dict.get(&DictKey(Object::from_static("__args__")))?;
+    dict.get(&crate::object::StrKeyHashed {
+        s: "__is_pep604_union__",
+        hash: union_hash,
+    })
+    .filter(|v| matches!(v, Object::Bool(true)))?;
+    let args = dict.get(&crate::object::StrKeyHashed {
+        s: "__args__",
+        hash: args_hash,
+    })?;
     let Object::Tuple(items) = args else {
         return None;
     };
@@ -104523,6 +104576,93 @@ fn with_pep604_union_args<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Op
 /// Whether `obj` is a PEP 604 union (see [`is_pep604_union`]).
 fn pep604_union_is(obj: &Object) -> bool {
     with_pep604_union_args(obj, |_| ()).is_some()
+}
+
+/// A PEP 604 union's computed attribute, past its namespace's own entries:
+/// 3.14's `typing.Union` instance surface, whose `__origin__` is the
+/// `Union` class itself (`typing.get_origin(int | str)`) and whose
+/// `__name__`/`__qualname__` are the class's. `None` for anything else.
+pub(crate) fn union_computed_attr(obj: &Object, name: &str) -> Option<Object> {
+    if !matches!(name, "__origin__" | "__name__" | "__qualname__") || !pep604_union_is(obj) {
+        return None;
+    }
+    Some(if name == "__origin__" {
+        Object::Type(builtin_types().union_type_.clone())
+    } else {
+        Object::from_static("Union")
+    })
+}
+
+/// The hashes of a union namespace's `__is_pep604_union__`, `__args__`
+/// and `__weave_unhashable_args__` keys, computed once.
+fn union_key_hashes() -> (i64, i64, i64) {
+    static HASHES: std::sync::OnceLock<(i64, i64, i64)> = std::sync::OnceLock::new();
+    *HASHES.get_or_init(|| {
+        let h = crate::object::py_str_hash;
+        (
+            h("__is_pep604_union__"),
+            h("__args__"),
+            h("__weave_unhashable_args__"),
+        )
+    })
+}
+
+/// [`with_pep604_union_args`] for a union of plain classes (`int | None`,
+/// as [`plain_pep604_union`] builds them): every member a class whose
+/// metaclass is `type`, so each hashes and compares by identity and no
+/// member's `__hash__` or `__eq__` can run. `None` for anything else.
+fn with_plain_class_union<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Option<R> {
+    use crate::object::StrKeyHashed as K;
+    let Object::SimpleNamespace(d) = obj else {
+        return None;
+    };
+    let (union_hash, args_hash, unhashable_hash) = union_key_hashes();
+    let dict = d.try_borrow().ok()?;
+    dict.get(&K {
+        s: "__is_pep604_union__",
+        hash: union_hash,
+    })
+    .filter(|v| matches!(v, Object::Bool(true)))?;
+    if dict
+        .get(&K {
+            s: "__weave_unhashable_args__",
+            hash: unhashable_hash,
+        })
+        .is_some()
+    {
+        return None;
+    }
+    let Object::Tuple(items) = dict.get(&K {
+        s: "__args__",
+        hash: args_hash,
+    })?
+    else {
+        return None;
+    };
+    items
+        .iter()
+        .all(|m| matches!(m, Object::Type(class) if class.metaclass_is_type()))
+        .then(|| f(items))
+}
+
+/// `a == b` for two unions of plain classes (CPython `union_richcompare`,
+/// whose frozensets of such members compare by identity): the same
+/// members in any order. `None` unless both are such unions.
+fn plain_class_union_eq(a: &Object, b: &Object) -> Option<bool> {
+    let covers = |xs: &[Object], ys: &[Object]| xs.iter().all(|x| ys.iter().any(|y| x.is_same(y)));
+    with_plain_class_union(a, |xs| {
+        with_plain_class_union(b, |ys| covers(xs, ys) && covers(ys, xs))
+    })?
+}
+
+/// `hash(u)` for a union of plain classes: CPython's `union_hash`, the
+/// hash of the frozenset of its members, from their identity hashes.
+fn plain_class_union_hash(obj: &Object) -> Option<i64> {
+    with_plain_class_union(obj, |members| {
+        crate::object::frozenset_style_hash(members.iter().map(|m| {
+            crate::object::py_hash_value(m).unwrap_or_else(|| crate::object::identity_hash(m))
+        }))
+    })
 }
 
 /// [`make_pep604_union`] over plain classes, `None` and unions of plain
@@ -106378,6 +106518,12 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
         return None;
+    }
+    // Two unions of plain classes (`int | None`): their members as sets.
+    if let (Object::SimpleNamespace(_), Object::SimpleNamespace(_)) = (a, b) {
+        if let Some(eq) = plain_class_union_eq(a, b) {
+            return Some(eq == matches!(op, CompareKind::Eq));
+        }
     }
     // A subclass of a number or a string (`IntEnum`) that inherits their
     // equality compares as its value.

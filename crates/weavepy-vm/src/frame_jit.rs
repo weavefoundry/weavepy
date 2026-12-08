@@ -11961,6 +11961,9 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                     d.try_borrow()
                         .ok()
                         .and_then(|d| d.get(&crate::object::StrKey(name)).cloned())
+                        // (Or a union's `__origin__`, as the full read
+                        // answers it next.)
+                        .or_else(|| crate::union_computed_attr(&*at, name))
                 });
             if let Some(v) = v {
                 if local {

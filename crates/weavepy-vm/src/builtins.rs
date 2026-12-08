@@ -4559,6 +4559,8 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                 if let Some(v) = f.slot(name) {
                     return Some(v);
                 }
+            } else if crate::object::is_function_field(name) {
+                // (The function's own field, never `__dict__`'s.)
             } else if let Some(v) = f.attr_get(name) {
                 return Some(v);
             }

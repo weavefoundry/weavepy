@@ -5978,6 +5978,16 @@ pub fn is_function_slot(name: &str) -> bool {
     )
 }
 
+/// Whether `name` is one of the function type's own fields that no slot
+/// stores (`__code__`, `__closure__`, ...): data descriptors in CPython,
+/// so a `__dict__` entry of the same name never shadows them.
+pub fn is_function_field(name: &str) -> bool {
+    matches!(
+        name,
+        "__code__" | "__globals__" | "__closure__" | "__builtins__" | "__dict__"
+    )
+}
+
 impl PyFunction {
     /// The current code object (honours `f.__code__ = …` rebinding).
     pub fn code(&self) -> Rc<CodeObject> {
@@ -16680,7 +16690,7 @@ pub(crate) fn recorded_key_hash(obj: &Object) -> Option<i64> {
 /// pre-computed element hashes. Shared by the frozenset arm of
 /// [`py_hash_value`] and the PEP 604 union arm (`union_hash` is defined
 /// as `hash(frozenset(args))`).
-fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
+pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     let mut acc: u64 = 0;
     let mut n: u64 = 0;
     for eh in lanes {

@@ -6406,6 +6406,32 @@ branch and pull request.
     a namespace, which the exit checks first: starting and joining a
     thread went from 303,000 to 270,000 instructions (CPython 60,000;
     the rest is interpreted `threading.py` and about 400 allocations).
+  - `typing.get_type_hints(f)` ran at 1.43 times CPython 3.14's
+    instructions, and its pieces showed attribute cliffs: a function's
+    `__type_params__`, `__dict__` and `__closure__` (computed, not
+    stored) missed every in-place read and took the slow attribute
+    helper's lanes, 1,770 to 2,072 instructions against CPython's 450,
+    and `getattr(f, "__type_params__", ())` cost 3,617 (653). The
+    in-place function read now answers every computed field the full
+    read does without running code, `getattr()` and `hasattr()` take it
+    too, and each now costs 640 to 920. A union's `__origin__` (2,372)
+    is answered where the compiled miss reads the namespace's entries
+    (690), and `hasattr(u, "__origin__")` 2,099 to 843.
+  - `int | None == typing.Optional[int]` cost 4,260 instructions (CPython
+    506), and `hash()` of one 3,875 (631): the comparison walked the
+    whole rich-comparison protocol, and the hash built a frozenset of
+    the members after hashing each. A union of plain classes (members
+    whose metaclass is `type`) now compares as an identity set in the
+    native comparison and hashes from its members' identity hashes, with
+    its namespace probed by pre-hashed keys: 1,217 and 1,403.
+  - Two divergences found on the way: a function's `__dict__` entry
+    named `__closure__` (or `__code__`, `__globals__`, `__builtins__`,
+    `__dict__`) shadowed the field, where CPython's data descriptor
+    wins; and a union's hash ignored a metaclass `__hash__` on its
+    members (`hash(A | int) != hash(B | int)` though `A == B` and both
+    hash to 7). Both now match CPython. Sets and frozensets of such
+    classes still ignore the metaclass's `__hash__` and `__eq__`
+    (`len({A, B})` is 2, CPython's 1).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

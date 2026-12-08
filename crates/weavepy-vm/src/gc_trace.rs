@@ -1175,7 +1175,7 @@ impl GcState {
     /// without the element scan, which `track` caps at `SCAN_CAP`
     /// elements and so registers every longer list eagerly.
     pub fn track_inert(&self, obj: &Object) {
-        debug_assert!(!container_can_cycle(obj));
+        debug_assert!(container_all_inert(obj));
         if !self.defer_container(obj) {
             self.track_now(obj);
         }
@@ -4379,6 +4379,26 @@ fn element_is_inert(obj: &Object) -> bool {
     match obj {
         Object::Instance(i) => i.is_gc_deferred(),
         other => is_atomic(other),
+    }
+}
+
+/// Whether every element of list, set or dict `obj` is inert, however
+/// many there are ([`track_inert`]'s precondition, which
+/// [`container_can_cycle`]'s capped scan can't confirm for a long one).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn container_all_inert(obj: &Object) -> bool {
+    match obj {
+        Object::List(l) => {
+            with_read::<true, _, _>(l, |v| v.iter().all(element_is_inert)).unwrap_or(false)
+        }
+        Object::Set(s) => with_read::<true, _, _>(s, |m| m.iter().all(|k| element_is_inert(&k.0)))
+            .unwrap_or(false),
+        Object::Dict(d) => with_read::<true, _, _>(d, |m| {
+            m.iter()
+                .all(|(k, v)| element_is_inert(&k.0) && element_is_inert(v))
+        })
+        .unwrap_or(false),
+        _ => false,
     }
 }
 
