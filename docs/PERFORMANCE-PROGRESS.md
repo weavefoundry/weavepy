@@ -6432,6 +6432,25 @@ branch and pull request.
     hash to 7). Both now match CPython. Sets and frozensets of such
     classes still ignore the metaclass's `__hash__` and `__eq__`
     (`len({A, B})` is 2, CPython's 1).
+  - `inspect.getmembers(G)` of a `typing.Generic` subclass ran at 1.30
+    times CPython's instructions, and `getattr(G, name)` over its 33
+    names at 4.2 times: the in-place class read declined every dunder no
+    dictionary on the MRO holds (`object.__repr__`, `__dir__`, served as
+    slot wrappers by the full path), every class method
+    (`__init_subclass__`, `__class_getitem__`, `__subclasshook__`), and
+    `__doc__`, `__dict__`, `__class__` and `__module__`, each 2,000 to
+    4,900 instructions against CPython's 530 to 790. It now answers each
+    as the full path would, keeping slot wrappers and class methods (to
+    bind at each read) in its memo by class version: single reads cost
+    560 to 960, the 33-name loop 73,000 to 31,500 (CPython 14,450), and
+    `getmembers` 1.13 times CPython.
+  - A builtin method read without a call through an instance of a Python
+    subclass of a builtin (`m = self._queue.append`) binds the method
+    the class's version cached at the compiled site rather than taking
+    the slow helper, and filling a method cache that already holds the
+    same entry is skipped: `threading.Event` set/wait/clear 13,849 to
+    12,532 instructions, `with cond:` 3,163 to 2,723, and an exit stack's
+    callback push 2,908 to 2,468.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

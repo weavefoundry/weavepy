@@ -11114,6 +11114,32 @@ fn fill_method_cache(
     ext: &CodeConstObjects,
     name: u32,
 ) {
+    // SAFETY: an `Object` is 16 bytes; its second word is the payload.
+    let [head, word] = unsafe { std::ptr::from_ref(f).cast::<[u64; 2]>().read() };
+    // (An entry that already says this, a receiver whose own keys the
+    // in-line check can't read refilling it on every call: kept while its
+    // name position stands, the name's own slot in the class's shared keys
+    // or, for a name they lack, their length when it was noted.)
+    let shared = cls.shared_keys.get();
+    if cache.ver == ver
+        && cache.head == head
+        && cache.func == word
+        && cache.keys == shared.map_or(0, |keys| std::ptr::from_ref(keys) as u64)
+    {
+        let settled = shared.is_none_or(|keys| {
+            let at = cache.before as usize;
+            at == keys.len()
+                || (at < keys.len()
+                    && matches!(
+                        (keys.get(at), ext.name_objs.get(name as usize)),
+                        (Some(crate::object::DictKey(Object::Str(k))), Some(Object::Str(n)))
+                            if k.as_bytes() == n.as_bytes()
+                    ))
+        });
+        if settled {
+            return;
+        }
+    }
     let (keys, before) = match cls.shared_keys.get() {
         Some(keys) => {
             let (Some(Object::Str(n)), Some(&hash)) = (
@@ -11129,8 +11155,6 @@ fn fill_method_cache(
         }
         None => (0, 0),
     };
-    // SAFETY: an `Object` is 16 bytes; its second word is the payload.
-    let [head, word] = unsafe { std::ptr::from_ref(f).cast::<[u64; 2]>().read() };
     // The entry it replaces moves down the polymorphic list.
     if cache.ver != 0 && cache.ver != ver {
         cache.poly.copy_within(0..METHOD_POLY - 1, 1);
@@ -12991,6 +13015,15 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, true) {
                     return 0;
                 }
+                // A native method the site bound for this class version (a
+                // lock's `__exit__` read to be called with `*args`): no
+                // lane below answers such a name for the class.
+                if Interpreter::default_getattribute(inst.cls_raw()) {
+                    if let Some(v) = inst_builtin_bound(site, inst, &*at) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
+                }
                 // A named tuple's field, as its stamp remembers it for the
                 // class's version (no memo `h_attr_local` probes holds a
                 // field descriptor's answer): first, since the lanes below
@@ -14143,6 +14176,15 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // reads it first.
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, false) {
                     return read_done(st, site, slot);
+                }
+                // A native method the site bound for this class version, as
+                // `attr_local_slow` reads it first.
+                if Interpreter::default_getattribute(inst.cls_raw()) {
+                    if let Some(v) = inst_builtin_bound(site, inst, &*at) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
                 }
                 // A named tuple's field, as `attr_local_slow` takes it first.
                 if let Some(v) = tuple_stamp_hit(site, inst) {

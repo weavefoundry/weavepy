@@ -39117,6 +39117,7 @@ impl Interpreter {
     ) -> Option<Object> {
         match Self::leaf_type_getattr_how(cls, name, default.is_some()) {
             TypeGetattr::Found(v, _) => Some(v),
+            TypeGetattr::BindClass(cm, _) => Some(Self::type_bind_class_method(cls, &cm)),
             TypeGetattr::Missing => default.cloned(),
             TypeGetattr::Decline => None,
         }
@@ -39174,6 +39175,14 @@ impl Interpreter {
                     });
                     Some(Object::clone(&view))
                 }
+                TypeGetattrKept::BindOwned(cm) => Some(Self::type_bind_class_method(cls, cm)),
+                TypeGetattrKept::BindBorrowed(words) => {
+                    // SAFETY: as `Borrowed`'s.
+                    let view = std::mem::ManuallyDrop::new(unsafe {
+                        std::ptr::from_ref(words).cast::<Object>().read()
+                    });
+                    Some(Self::type_bind_class_method(cls, &view))
+                }
             })
         });
         match hit {
@@ -39210,6 +39219,12 @@ impl Interpreter {
                     std::ptr::from_ref(v).cast::<[u64; 2]>().read()
                 }))
             }
+            // (A builtin class's class method lives as long as the class.)
+            TypeGetattr::BindClass(cm, false) => Some(TypeGetattrKept::BindOwned(cm.clone())),
+            // SAFETY: a plain read of the value's two words.
+            TypeGetattr::BindClass(cm, true) => Some(TypeGetattrKept::BindBorrowed(unsafe {
+                std::ptr::from_ref(cm).cast::<[u64; 2]>().read()
+            })),
             _ => None,
         };
         if let Some(kept) = keep {
@@ -39226,16 +39241,49 @@ impl Interpreter {
         }
         match how {
             TypeGetattr::Found(v, _) => Some(v),
+            TypeGetattr::BindClass(cm, _) => Some(Self::type_bind_class_method(cls, &cm)),
             TypeGetattr::Missing => default.cloned(),
             TypeGetattr::Decline => None,
         }
+    }
+
+    /// A class method read through its class: bound to the class, a
+    /// fresh method each time, as `descriptor_get` binds it.
+    fn type_bind_class_method(cls: &Rc<TypeObject>, cm: &Object) -> Object {
+        let Object::ClassMethod(w) = cm else {
+            unreachable!("only class methods are kept to bind")
+        };
+        Object::BoundMethod(Rc::new(BoundMethod::py_method(
+            Object::Type(cls.clone()),
+            w.func(),
+        )))
+    }
+
+    /// A dunder no dictionary on `cls`'s MRO holds that a builtin base
+    /// supplies as a slot wrapper (`object.__repr__` read through a Python
+    /// class): the same object every time, as `load_attr_type`'s step (6)
+    /// finds it when nothing ahead of it answers. `None` when no builtin
+    /// base supplies it.
+    fn type_slot_wrapper_read(cls: &Rc<TypeObject>, name: &str) -> Option<TypeGetattr> {
+        if name == "__doc__"
+            || !Self::plain_metaclass(cls)
+            || !Self::type_lacks(name)
+            || crate::builtins::builtin_classmethod(&cls.name, name).is_some()
+            || unbound_gen_method_sentinel(cls, name).is_some()
+        {
+            return None;
+        }
+        Some(match builtin_slot_wrapper(cls, name)? {
+            w @ Object::Builtin(_) => TypeGetattr::Found(w, false),
+            _ => TypeGetattr::Decline,
+        })
     }
 
     /// How [`Self::leaf_type_getattr`] answers: the value found, a name
     /// nothing supplies (asked only `with_default`: without one the full
     /// path raises), or neither.
     fn leaf_type_getattr_how(cls: &Rc<TypeObject>, name: &str, with_default: bool) -> TypeGetattr {
-        use TypeGetattr::{Decline, Found, Missing};
+        use TypeGetattr::{BindClass, Decline, Found, Missing};
         // (A VM-native builtin class with a C mirror keeps its own dict
         // authoritative, as in `leaf_load_type_attr`.)
         if cls.native_kind.get() != 0
@@ -39265,7 +39313,55 @@ impl Interpreter {
                 && !matches!(name, "__format__" | "__new_member__")
                 && !(class != Some(false) && Self::type_dunder_unclaimed_rest(cls, name))
             {
-                return Decline;
+                if !Self::plain_metaclass(cls) || name.starts_with("__weavepy") {
+                    return Decline;
+                }
+                match name {
+                    // (`type.__dict__`'s getset, ahead of everything; a
+                    // fresh proxy each time, as in CPython.)
+                    "__dict__" => return Found(Object::MappingProxy(cls.dict.clone()), false),
+                    // (`object.__class__`, a data descriptor on `type`'s
+                    // MRO, answers before the class's own.)
+                    "__class__" => {
+                        return Found(Object::Type(builtin_types().type_.clone()), false)
+                    }
+                    // (`type.__doc__`'s getset: a Python class's own
+                    // docstring, never a base's, and `None` without one.)
+                    "__doc__" if !cls.flags.is_builtin => {
+                        return match cls.dict.borrow().get(&crate::object::StrKey(name)) {
+                            Some(v @ Object::Str(_)) => Found(v.clone(), false),
+                            None | Some(Object::None) => Found(Object::None, false),
+                            Some(_) => Decline,
+                        };
+                    }
+                    _ => {}
+                }
+                // An attribute `type` supplies that isn't a data
+                // descriptor (`__sizeof__`, `__dir__`, `object`'s
+                // `__getstate__`) yields to the class's own MRO, which
+                // must then supply it: the miss is the metaclass's to
+                // bind.
+                if !((class.is_none() || matches!(name, "__dir__" | "__module__"))
+                    && Self::type_attr_nondata(name))
+                {
+                    return Decline;
+                }
+                return match cls.lookup_with_owner(name) {
+                    Some((v @ (Object::None | Object::Str(_) | Object::Builtin(_)), owner)) => {
+                        Found(v, !owner.flags.is_builtin)
+                    }
+                    Some((Object::Function(f), owner)) => {
+                        Found(Object::Function(f), !owner.flags.is_builtin)
+                    }
+                    Some((v @ Object::ClassMethod(_), owner)) => {
+                        BindClass(v, !owner.flags.is_builtin)
+                    }
+                    // (`__module__`'s miss is synthesized.)
+                    None if name != "__module__" => {
+                        Self::type_slot_wrapper_read(cls, name).unwrap_or(Decline)
+                    }
+                    _ => Decline,
+                };
             }
         }
         if !Self::plain_metaclass(cls) {
@@ -39297,6 +39393,15 @@ impl Interpreter {
         let found = cls
             .lookup_with_owner(name)
             .map(|(v, owner)| (v, !owner.flags.is_builtin));
+        // A dunder no dictionary holds that a builtin base supplies as a
+        // slot wrapper (`object.__repr__` read through a Python class), the
+        // same object every time, as `load_attr_type`'s step (6) finds it
+        // when nothing ahead of it answers.
+        if found.is_none() && name.starts_with("__") {
+            if let Some(how) = Self::type_slot_wrapper_read(cls, name) {
+                return how;
+            }
+        }
         match found {
             // (A builtin class's miss the full path remembered, as `hasattr`
             // of `coroutine` finds `_asyncio_future_blocking` missing.)
@@ -39330,6 +39435,7 @@ impl Interpreter {
             Some((Object::Instance(i), _)) if i.cls_raw().lookup("__get__").is_none() => {
                 Found(Object::Instance(i), false)
             }
+            Some((v @ Object::ClassMethod(_), held)) => BindClass(v, held),
             // A static method reads as its function, never bound (the
             // wrapper holds it).
             Some((Object::StaticMethod(w), held)) => match w.func() {
@@ -41298,29 +41404,52 @@ impl Interpreter {
     /// every `getattr(cls, "__wrapped__")` asks, and the answer is the
     /// same until `type` itself changes.
     fn type_lacks(name: &str) -> bool {
+        Self::type_attr_kind(name) & 1 != 0
+    }
+
+    /// Whether `type` (with `object` behind it) supplies no data
+    /// descriptor `name`: nothing, or a function, a native method, a
+    /// class or static method, which a class's own MRO shadows.
+    fn type_attr_nondata(name: &str) -> bool {
+        Self::type_attr_kind(name) & 2 != 0
+    }
+
+    /// [`Self::type_lacks`] (bit 1) and [`Self::type_attr_nondata`] (bit
+    /// 2), remembered by name for `type`'s current attribute version.
+    fn type_attr_kind(name: &str) -> u8 {
         thread_local! {
-            static LACKS: RefCell<(u64, crate::fasthash::FxHashMap<Box<str>, bool>)> =
+            static LACKS: RefCell<(u64, crate::fasthash::FxHashMap<Box<str>, u8>)> =
                 RefCell::new((0, crate::fasthash::FxHashMap::default()));
         }
         let ty = &builtin_types().type_;
+        let kind = || match ty.lookup(name) {
+            None => 3,
+            Some(
+                Object::Function(_)
+                | Object::Builtin(_)
+                | Object::StaticMethod(_)
+                | Object::ClassMethod(_),
+            ) => 2,
+            Some(_) => 0,
+        };
         let ver = ty.attr_version.get();
         if ver == 0 {
-            return ty.lookup(name).is_none();
+            return kind();
         }
         LACKS.with(|c| {
             let Ok(mut memo) = c.try_borrow_mut() else {
-                return ty.lookup(name).is_none();
+                return kind();
             };
             if memo.0 != ver || memo.1.len() >= 256 {
                 memo.0 = ver;
                 memo.1.clear();
             }
-            if let Some(&lacks) = memo.1.get(name) {
-                return lacks;
+            if let Some(&k) = memo.1.get(name) {
+                return k;
             }
-            let lacks = ty.lookup(name).is_none();
-            memo.1.insert(name.into(), lacks);
-            lacks
+            let k = kind();
+            memo.1.insert(name.into(), k);
+            k
         })
     }
 
@@ -90455,6 +90584,9 @@ enum TypeGetattr {
     /// The value the class's MRO supplies, and whether a Python class's
     /// dictionary holds it (for as long as the class's version stands).
     Found(Object, bool),
+    /// A class method the MRO supplies, bound to the class at each read,
+    /// and whether a Python class's dictionary holds it.
+    BindClass(Object, bool),
     /// Nothing supplies the name, certainly: the default answers.
     Missing,
     /// The full path decides.
@@ -90468,6 +90600,9 @@ enum TypeGetattrKept {
     Owned(Object),
     /// A value's two words, held by a class on the MRO.
     Borrowed([u64; 2]),
+    /// A class method to bind, as `Owned` and `Borrowed`.
+    BindOwned(Object),
+    BindBorrowed([u64; 2]),
 }
 
 /// Whether the full path may remember class `t`'s miss of `name` per class
