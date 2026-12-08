@@ -28298,15 +28298,17 @@ impl<'a> Lower<'a> {
         // here and leaves at the `CALL`.
         match self.code.instructions.get(pc + 1).map(|i| i.op) {
             Some(OpCode::LoadMethodAttr)
-                if !self.is_gen()
-                    && crate::method_site_in_place(self.ext, pc + 1)
+                if crate::method_site_in_place(self.ext, pc + 1)
                     && !self.native_body_call(pc + 2) =>
             {
                 // (A callee lowered in line takes the plain method load, and
-                // an inlined body runs only what can't see its frame.)
+                // an inlined body runs only what can't see its frame. A
+                // generator's body takes the kernel alone: see
+                // `raises_via_full_call`.)
                 if !self.method_inlined(pc + 1) {
                     self.method_kernel(pc);
                     if !self.inlining()
+                        && !self.is_gen()
                         && self.simple_call_ahead(pc + 2)
                         && !self.inst_native_call_ahead(pc)
                         && !crate::method_site_other_builtin(self.ext, pc + 1)
@@ -28406,6 +28408,16 @@ impl<'a> Lower<'a> {
         self.code.is_generator || self.code.is_coroutine || self.code.is_async_generator
     }
 
+    /// Whether a builtin method's kernel run in line here, should it raise,
+    /// drops its error for the full call at the same `CALL` (which runs the
+    /// body again and raises through the general paths; a kernel that
+    /// raises has changed nothing): an inlined body's, which raises only
+    /// through its caller's paths, and a generator's, whose resume can't
+    /// raise from here.
+    fn raises_via_full_call(&self) -> bool {
+        self.inlining() || self.is_gen()
+    }
+
     /// `LOAD_FAST x; x.m(<up to two local, constant or small-int
     /// arguments>); CALL` on an exact `list`, `dict`, `set` or `str` whose
     /// method the site settled as a leaf with a [`Kernel`]: the receiver's
@@ -28451,7 +28463,7 @@ impl<'a> Lower<'a> {
         }
         let Some((tag, kind, f)) = crate::builtin_method_site(self.ext, pc + 1, call_pc) else {
             // (An inlined body raises only through its caller's paths.)
-            if self.inlining() {
+            if self.raises_via_full_call() {
                 return;
             }
             if let Some((ver, fast, unwrapped, f)) =
@@ -28479,7 +28491,7 @@ impl<'a> Lower<'a> {
                 (1, crate::LeafKind::ListPop) | (1..=3, crate::LeafKind::Opaque) => None,
                 _ => return,
             };
-            if self.inlining() {
+            if self.raises_via_full_call() {
                 return;
             }
             let args: Vec<(bool, u32)> = args
@@ -28581,7 +28593,7 @@ impl<'a> Lower<'a> {
         self.b.set_cold_block(raise_b);
         self.b.ins().brif(raised, raise_b, &[], declined, &[]);
         self.b.switch_to_block(raise_b);
-        if self.inlining() {
+        if self.raises_via_full_call() {
             self.call(h_kernel_forget as *const () as usize, &[], false);
             self.b.ins().jump(declined, &[]);
         } else {
@@ -31691,7 +31703,7 @@ impl<'a> Lower<'a> {
         if let Some(r) = self.inline_method(pc) {
             return r;
         }
-        if !self.is_gen() && crate::method_site_in_place(self.ext, pc) {
+        if crate::method_site_in_place(self.ext, pc) {
             self.stack_method_kernel(pc);
         }
         self.load_method_site(pc)

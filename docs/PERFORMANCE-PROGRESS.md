@@ -6451,6 +6451,19 @@ branch and pull request.
     same entry is skipped: `threading.Event` set/wait/clear 13,849 to
     12,532 instructions, `with cond:` 3,163 to 2,723, and an exit stack's
     callback push 2,908 to 2,468.
+  - A loop over `zip(a, b, strict=True)` ended through the general
+    path, which steps each source once more to check the lengths: 5,391
+    instructions a short loop against CPython's 3,742. When every source
+    is a plain sequence iterator at its end, the loop's quiet end now
+    exhausts them all and stops in place, and unequal lengths still
+    raise from the full path (3,737).
+  - Builtin method calls on exact `str`, `list`, `dict` and `set` values
+    inside a generator body (`" ".join(w.upper() for w in words)`) took
+    the general call, since a native method that raised there had no
+    way back to the interpreter. The compiled generator now calls them
+    in place as other functions do, and one that raises reruns through
+    the full call, which raises at the same item having changed
+    nothing: 12,819 instructions to 11,215 (1.44 to 1.26 times CPython).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

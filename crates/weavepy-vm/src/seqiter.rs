@@ -2258,8 +2258,13 @@ pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             return Some(Some(fresh_result(result, spare, t)));
         }
     }
-    // (Its first source's end, before the readiness checks.)
-    if !*strict && iters.first().is_some_and(zip_first_end) {
+    // (Its first source's end, before the readiness checks; a strict
+    // one's when every source ends with it.)
+    if if *strict {
+        zip_strict_end(iters)
+    } else {
+        iters.first().is_some_and(zip_first_end)
+    } {
         return Some(None);
     }
     if !srcs_ready(iters, distinct) {
@@ -2948,7 +2953,7 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
     match st {
         LazyIterKind::Zip {
             iters,
-            strict: false,
+            strict,
             result,
             spare,
             held,
@@ -2957,7 +2962,12 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
             let Some(first) = iters.first() else {
                 return false;
             };
-            if !held.is_empty() || !cursor_at_end(first) {
+            // (A strict one's sources must all end together, or the
+            // general step raises.)
+            if !held.is_empty()
+                || !cursor_at_end(first)
+                || (*strict && !iters.iter().all(|i| cursor_at_end(i) && quiet_source(i)))
+            {
                 return false;
             }
             !last
@@ -2996,6 +3006,11 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
         // SAFETY: reads that run no code; `exhaust_cursor` runs none
         // either once `quiet_source` holds, and the view ends here.
         match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Zip {
+                iters,
+                strict: true,
+                ..
+            }) => zip_strict_end(iters),
             Some(LazyIterKind::Zip { iters, .. }) => iters.first().is_some_and(exhaust_quietly),
             Some(LazyIterKind::Accumulate { source, .. }) => exhaust_quietly(source),
             Some(LazyIterKind::Enumerate {
@@ -3040,6 +3055,21 @@ fn cursor_end_quietly(src: &Object) -> Option<Option<Object>> {
     }
     exhaust_cursor(src);
     Some(None)
+}
+
+/// The end of a strict `zip` whose sources are all plain cursors at their
+/// ends, as the general step finds it (each asked in turn, each finding its
+/// end): all exhausted, and `true`. `false`, nothing touched, when any
+/// source has an item left (the general step raises) or isn't such a
+/// cursor, or letting one go could run code.
+fn zip_strict_end(iters: &[Object]) -> bool {
+    if !iters.iter().all(|i| cursor_at_end(i) && quiet_source(i)) {
+        return false;
+    }
+    for i in iters {
+        exhaust_cursor(i);
+    }
+    true
 }
 
 /// The end of a non-strict `zip` whose first source `a` is a plain cursor
