@@ -7913,11 +7913,13 @@ unsafe extern "C" fn h_subscr_ref(
                     }
                 }
             }
-            // A list a local or a field holds, cut by whole-number
-            // bounds and step (`xs[::2]`, `xs[1:-1]`): the items copied
-            // under a plain view into a new list.
+            // A list a local, a field or a global holds (a list the
+            // stack owns, whose release here is a plain decrement), cut
+            // by whole-number bounds and step (`xs[::2]`, `xs[1:-1]`,
+            // `XS[::-1]`): the items copied under a plain view into a new
+            // list.
             if let Object::List(l) = &*cont {
-                if owned & 1 == 0
+                if (owned & 1 == 0 || Rc::strong_count(l) > 1)
                     && matches!(slc.step, Object::None | Object::Int(_))
                     && matches!(slc.start, Object::None | Object::Int(_))
                     && matches!(slc.stop, Object::None | Object::Int(_))
@@ -7927,6 +7929,9 @@ unsafe extern "C" fn h_subscr_ref(
                     if let Some(Ok(items)) = l.peek().map(|v| crate::slice_seq(v, slc)) {
                         if owned & 2 != 0 {
                             crate::drop_hot_at(key);
+                        }
+                        if owned & 1 != 0 {
+                            crate::drop_hot_at(cont);
                         }
                         let out = Object::new_list(items);
                         crate::gc_trace::track_built(&out);

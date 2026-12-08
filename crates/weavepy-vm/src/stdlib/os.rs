@@ -2761,8 +2761,10 @@ fn stat_seq_finish(inst: &crate::types::PyInstance) {
 
 /// A `stat_result`'s named fields as a builder collects them (each name
 /// once), for [`stat_fields_finish`].
+#[cfg(not(unix))]
 struct StatFields(Vec<(&'static str, Object)>);
 
+#[cfg(not(unix))]
 impl StatFields {
     fn insert(&mut self, name: &'static str, value: Object) {
         debug_assert!(self.0.iter().all(|(n, _)| *n != name), "{name} twice");
@@ -2778,6 +2780,7 @@ impl StatFields {
 /// from them directly, and the instance dict laid down in one go, its keys
 /// (and their hashes) made once per thread for each position a builder
 /// fills.
+#[cfg(not(unix))]
 fn stat_fields_finish(inst: &crate::types::PyInstance, fields: StatFields) {
     #[cfg(target_os = "macos")]
     let fields = {
@@ -2836,6 +2839,124 @@ fn stat_fields_finish(inst: &crate::types::PyInstance, fields: StatFields) {
     *inst.dict_cell().borrow_mut() = DictData::from(map);
 }
 
+/// The named fields of a Unix `stat_result`, in the order its instance
+/// dict holds them.
+#[cfg(unix)]
+const UNIX_STAT_NAMES: [&str; UNIX_STAT_LEN] = [
+    "st_size",
+    "st_mode",
+    "st_mtime",
+    "st_atime",
+    "st_ctime",
+    "st_ino",
+    "st_dev",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_rdev",
+    "st_blocks",
+    "st_blksize",
+    "st_mtime_ns",
+    "st_atime_ns",
+    "st_ctime_ns",
+    #[cfg(target_os = "macos")]
+    "st_flags",
+    #[cfg(target_os = "macos")]
+    "st_gen",
+    #[cfg(target_os = "macos")]
+    "st_birthtime",
+];
+
+#[cfg(all(unix, target_os = "macos"))]
+const UNIX_STAT_LEN: usize = 19;
+#[cfg(all(unix, not(target_os = "macos")))]
+const UNIX_STAT_LEN: usize = 16;
+
+/// A `stat_result` from a file's metadata, on Unix: the fields straight from the
+/// `stat(2)` record into their places, the tuple view from them, and the
+/// instance dict a copy of this thread's keyed template with the values
+/// put in, so no key is hashed or placed per call.
+#[cfg(unix)]
+fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
+    use crate::types::PyInstance;
+    use std::os::unix::fs::MetadataExt;
+    // The float times derive from the integer nanosecond fields, so
+    // `st_atime` and `st_atime_ns` describe the same instant.
+    let ns = |s: i64, n: i64| (s as f64) + (n as f64) * 1e-9;
+    let atime = ns(meta.atime(), meta.atime_nsec());
+    let mtime = ns(meta.mtime(), meta.mtime_nsec());
+    let ctime = ns(meta.ctime(), meta.ctime_nsec());
+    let mode = Object::Int(i64::from(meta.mode()));
+    let size = Object::Int(meta.len() as i64);
+    let ino = Object::Int(meta.ino() as i64);
+    let dev = Object::Int(meta.dev() as i64);
+    let nlink = Object::Int(meta.nlink() as i64);
+    let uid = Object::Int(i64::from(meta.uid()));
+    let gid = Object::Int(i64::from(meta.gid()));
+    let seq = Object::new_tuple_array([
+        mode.clone(),
+        ino.clone(),
+        dev.clone(),
+        nlink.clone(),
+        uid.clone(),
+        gid.clone(),
+        size.clone(),
+        Object::Int(atime as i64),
+        Object::Int(mtime as i64),
+        Object::Int(ctime as i64),
+    ]);
+    let values: [Object; UNIX_STAT_LEN] = [
+        size,
+        mode,
+        Object::Float(mtime),
+        Object::Float(atime),
+        Object::Float(ctime),
+        ino,
+        dev,
+        nlink,
+        uid,
+        gid,
+        Object::Int(meta.rdev() as i64),
+        Object::Int(meta.blocks() as i64),
+        Object::Int(meta.blksize() as i64),
+        Object::Int(meta.mtime() * 1_000_000_000 + meta.mtime_nsec()),
+        Object::Int(meta.atime() * 1_000_000_000 + meta.atime_nsec()),
+        Object::Int(meta.ctime() * 1_000_000_000 + meta.ctime_nsec()),
+        // The BSD extras CPython exposes on macOS, off the same record.
+        #[cfg(target_os = "macos")]
+        Object::Int(i64::from(std::os::macos::fs::MetadataExt::st_flags(meta))),
+        #[cfg(target_os = "macos")]
+        Object::Int(i64::from(std::os::macos::fs::MetadataExt::st_gen(meta))),
+        #[cfg(target_os = "macos")]
+        Object::Float(ns(
+            std::os::macos::fs::MetadataExt::st_birthtime(meta),
+            std::os::macos::fs::MetadataExt::st_birthtime_nsec(meta),
+        )),
+    ];
+    thread_local! {
+        static TEMPLATE: crate::gil::ReleaseUnderGil<std::cell::OnceCell<crate::dictmap::DictMap>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
+    }
+    let map = TEMPLATE.with(|t| {
+        let mut map = t
+            .get_or_init(|| {
+                crate::dictmap::DictMap::from_unique_hashed(UNIX_STAT_LEN, |i| {
+                    let key = static_name_key(UNIX_STAT_NAMES[i]);
+                    (crate::object::dict_key_hash(&key.0), key, Object::None)
+                })
+            })
+            .clone();
+        for (slot, value) in map.values_mut().zip(values) {
+            *slot = value;
+        }
+        map
+    });
+    let inst = PyInstance::new(stat_result_type());
+    let _ = inst.native.set(seq);
+    *inst.dict_cell().borrow_mut() = DictData::from(map);
+    Object::Instance(Rc::new(inst))
+}
+
+#[cfg(not(unix))]
 fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
     use crate::types::PyInstance;
     let ty = stat_result_type();

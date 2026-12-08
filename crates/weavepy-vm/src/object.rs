@@ -7036,6 +7036,13 @@ impl ReadAhead {
         buf
     }
 
+    /// Drop everything that's waiting, keeping no storage (and moving no
+    /// unread bytes, as [`Self::take_all`] does to hand them out).
+    fn discard(&mut self) {
+        self.buf = Vec::new();
+        self.pos = 0;
+    }
+
     /// Put `bytes` ahead of whatever is waiting.
     fn put_back(&mut self, mut bytes: Vec<u8>) {
         bytes.extend_from_slice(self.rest());
@@ -9690,7 +9697,7 @@ impl PyFile {
     /// the Python-level `close()` raises it as `OSError`.
     pub fn close_report(&self) -> std::io::Result<()> {
         *self.closed.borrow_mut() = true;
-        self.read_ahead.borrow_mut().take_all();
+        self.read_ahead.borrow_mut().discard();
         // CPython's `TextIOWrapper.close()` closes its underlying buffer
         // layer. The collapsed `PyFile` mints `.buffer` as a memoised
         // *sibling* stream over a dup-ed descriptor (see
@@ -9792,7 +9799,7 @@ impl PyFile {
         *self.closed.borrow_mut() = false;
         self.write_buf.borrow_mut().clear();
         self.unlist_writer();
-        self.read_ahead.borrow_mut().take_all();
+        self.read_ahead.borrow_mut().discard();
         self.text_plan.set(TextPlan::UNKNOWN);
         self.text_start_of_stream.set(true);
         *self.binary_buffer_cache.borrow_mut() = None;

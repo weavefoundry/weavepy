@@ -55,7 +55,12 @@ pub(crate) fn with_sets<R>(
 
 #[inline(always)]
 fn has(s: &SetMap, e: &Bucket<()>) -> bool {
-    s.contains_hashed(e.hash, &e.key)
+    // (An int, `str` or float key by native equality, which a stored key
+    // of another kind leaves undecided for the general lookup.)
+    match s.find_object_native(&e.key.0) {
+        Some((_, found)) => found.is_ok(),
+        None => s.contains_hashed(e.hash, &e.key),
+    }
 }
 
 /// Whether every key of `a` is in `b`.

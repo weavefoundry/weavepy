@@ -6488,6 +6488,33 @@ branch and pull request.
   - Small functions compiled as leaf plans read a tuple's or list's item
     by an int (`lambda kv: -kv[1]` as a sort key) without the general
     subscript: `sorted(d.items(), key=lambda kv: -kv[1])` 8,370 to 8,064.
+  - A slice of a list that a global holds (`XS[::-1]`) copies the list's
+    items without first copying the list (1,367 to 1,166; CPython 1,008);
+    set algebra probes the other set natively for keys that compare
+    natively; `dict()` of a generator of two-item lists (`p.split("=")`)
+    reads each pair directly (a `k=v;...` parse 12,017 to 10,983).
+  - A failed file syscall (`ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`,
+    `EACCES`, `EPERM`) builds its `OSError` with every field in one step,
+    and keeps the OS message per thread until `locale.setlocale` changes
+    the locale, where it used to format and translate the message and a
+    `[Errno N] ...` text that nothing read, then store five fields one at
+    a time. On the Mac, counting the system call's kernel work, a missing
+    path's `os.stat` went from 18,855 instructions to 10,868 (CPython
+    14,082), `os.path.exists` of one from 19,416 to 11,534 (15,050) and a
+    missing `open()` from 21,063 to 13,518 (19,217).
+  - `os.stat` on Unix fills the `stat_result` straight from the
+    metadata, its instance dict a copy of a keyed template with the
+    values put in, instead of collecting named fields and hashing 16 keys
+    per call: `os.path.exists` of a file 20,613 to 18,432 on the Mac
+    (CPython 19,790), 6,605 to 5,382 in user code on Linux (5,342). On
+    macOS it now reports the real `st_flags`, `st_gen` and
+    `st_birthtime` rather than 0, 0 and the change time.
+  - Closing a file dropped its unread read-ahead by handing it out first,
+    which moved every unread byte to the buffer's start only to free it;
+    it now just drops the buffer. (Callgrind counts the move byte by
+    byte, so `with open(p, "rb") as f: f.read(16)` on a 12 KB file reads
+    33,150 to 9,020 there, while the Mac's count, where the move is one
+    instruction, is unchanged.)
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

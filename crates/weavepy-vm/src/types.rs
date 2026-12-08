@@ -3896,12 +3896,18 @@ fn exception_layout(extra: &[&'static str]) -> Option<SharedSlice<DictKey>> {
     static VALUE: Layout = Layout::new();
     static MSG: Layout = Layout::new();
     static NAME: Layout = Layout::new();
+    static OS: Layout = Layout::new();
+    static OS_FILE: Layout = Layout::new();
+    static OS_FILES: Layout = Layout::new();
     let cell = match extra {
         [] => &PLAIN,
         ["value"] => &VALUE,
         ["msg"] => &MSG,
         ["name", "obj"] => &EXC_NAME_OBJ_LAYOUT,
         ["name"] => &NAME,
+        ["errno", "strerror"] => &OS,
+        ["errno", "strerror", "filename"] => &OS_FILE,
+        ["errno", "strerror", "filename", "filename2"] => &OS_FILES,
         _ => return None,
     };
     Some(

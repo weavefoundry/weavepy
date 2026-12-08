@@ -75186,9 +75186,23 @@ impl Interpreter {
                 let mut d =
                     DictData::with_capacity_and_hasher(items.len(), crate::fasthash::FxBuildHasher);
                 for (i, pair) in items.into_iter().enumerate() {
-                    // A 2-tuple is its own pair.
-                    let (key, value) = match &pair {
-                        Object::Tuple(t) if t.len() == 2 => (t[0].clone(), t[1].clone()),
+                    // A 2-tuple is its own pair, and a list of two
+                    // (`p.split("=")`) gives its items as iterating it
+                    // would (reading them runs no code).
+                    let listed = match &pair {
+                        Object::List(l) => {
+                            l.try_borrow()
+                                .ok()
+                                .and_then(|items| match items.as_slice() {
+                                    [k, val] => Some((k.clone(), val.clone())),
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    };
+                    let (key, value) = match (&pair, listed) {
+                        (_, Some(kv)) => kv,
+                        (Object::Tuple(t), None) if t.len() == 2 => (t[0].clone(), t[1].clone()),
                         _ => {
                             let kv = self.collect_iterable(&pair, &globals)?;
                             if kv.len() != 2 {
