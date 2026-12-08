@@ -10484,6 +10484,19 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
                 return 0;
             }
         }
+        // A site with more receiver classes than its caches hold, ahead of
+        // the slow lanes' checks (as `method_slow` takes it first for an
+        // instance).
+        if let Object::Instance(inst) = &*top {
+            if s.mega != MEGA_OFF {
+                if let Some(f) = method_mega(s, inst) {
+                    let recv = top.read();
+                    top.write(f);
+                    (*st).stack.add(s.len as usize).write(recv);
+                    return 0;
+                }
+            }
+        }
         method_slow(st, site)
     }
 }
@@ -10649,15 +10662,6 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // self slot, the receiver released.
         let recv = match &*top {
             Object::Instance(inst) => {
-                // A site with more classes than its caches hold, first.
-                if s.mega != MEGA_OFF {
-                    if let Some(f) = method_mega(s, inst) {
-                        let recv = top.read();
-                        top.write(f);
-                        (*st).stack.add(s.len as usize).write(recv);
-                        return 0;
-                    }
-                }
                 let (ver, keys, idx) = s.own;
                 if ver != 0 && ver == inst.cls_raw().attr_version.get() && droppable(&*top) {
                     let v = if keys == OWN_SLOT {
@@ -21436,10 +21440,19 @@ unsafe fn direct_call_kw(
     }
 }
 
+/// Whether `code`'s only parameter is `*args` (`def f(*args)`), which a
+/// call over a tuple alone binds to the tuple itself.
+#[inline(always)]
+fn star_args_only(code: &CodeObject) -> bool {
+    code.has_varargs && code.arg_count == 0 && code.kwonly_count == 0 && !code.has_varkeywords
+}
+
 /// The `CALL_FUNCTION_EX` at `pc` (its callee at `start`, the self slot
 /// empty) of a compiled plain function, or of a method bound to one, over
 /// the exact tuple at `items_at` with the plain dict at `kw` as its `**`
-/// mapping: the parameters bound by name before anything is touched (see
+/// mapping (or, for a function taking only `*args`, none: `kw` an empty
+/// slot, and the tuple itself its `*args`): the parameters bound by name
+/// before anything is touched (see
 /// `Interpreter::bind_ex_keywords`), and the callee run as a
 /// direct call, so a lazily running caller stays lazy. The tuple, and
 /// with `kw_owned` the dict (an operand slot, which only then may become
@@ -21473,11 +21486,17 @@ unsafe fn ex_kw_direct(
             }
             _ => return None,
         };
-        let (Object::Tuple(items), Object::Dict(d)) = (&*base.add(items_at), &*kw) else {
-            return None;
-        };
         let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
         let callee: &CodeObject = code_rc;
+        let (items, d) = match (&*base.add(items_at), &*kw) {
+            (Object::Tuple(items), Object::Dict(d)) => (items, Some(d)),
+            (Object::Tuple(items), Object::Unbound)
+                if receiver.is_none() && star_args_only(callee) =>
+            {
+                (items, None)
+            }
+            _ => return None,
+        };
         // (A frameless leaf runs in place on the frame; replaced defaults
         // are the general binder's.)
         if f.defaults_maybe_overridden()
@@ -21508,15 +21527,23 @@ unsafe fn ex_kw_direct(
             return None;
         }
         let mut locals = Vec::with_capacity(callee.varnames.len());
-        let take = Interpreter::bind_ex_keywords(
-            f,
-            callee,
-            receiver,
-            items,
-            Some(d),
-            kw_owned,
-            &mut locals,
-        )?;
+        let take = match d {
+            Some(d) => Interpreter::bind_ex_keywords(
+                f,
+                callee,
+                receiver,
+                items,
+                Some(d),
+                kw_owned,
+                &mut locals,
+            )?,
+            None => {
+                // (A counted copy: the spread itself leaves with the
+                // operands, below.)
+                locals.push(crate::clone_hot(&*base.add(items_at)));
+                false
+            }
+        };
         let kw_at = locals.len().wrapping_sub(1);
         crate::fill_unbound(&mut locals, callee.varnames.len());
         let fp = Rc::as_ptr(f);
@@ -22318,6 +22345,20 @@ unsafe extern "C" fn h_call_ex(
         if let Some(r) = spread_leaf(st, start) {
             return r;
         }
+        // A function that takes nothing but `*args`, over a tuple: the
+        // tuple itself is its `*args` (as CPython's handler passes it).
+        if let (Object::Function(f), Object::Tuple(_), Object::Unbound) = (
+            &*st.stack.add(start),
+            &*st.stack.add(start + 2),
+            &*st.stack.add(start + 3),
+        ) {
+            if star_args_only(&*f.code.as_ptr()) {
+                let kw = st.stack.add(start + 3);
+                if let Some(r) = ex_kw_direct(st, pc, start, start + 2, kw, true) {
+                    return r;
+                }
+            }
+        }
         // A plain function's call over a tuple or list: a direct call.
         if let Some(r) = spread_direct(st, pc, start, &mut *site) {
             return r;
@@ -22366,12 +22407,17 @@ unsafe fn spread_leaf(st: &mut State, start: usize) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
         let base = st.stack;
-        let (Object::Unbound, Object::Tuple(items), kw) = (
+        let (Object::Unbound, spread, kw) = (
             &*base.add(start + 1),
             &*base.add(start + 2),
             &*base.add(start + 3),
         ) else {
             return None;
+        };
+        let items = match spread {
+            Object::Tuple(items) => items,
+            Object::List(_) => return spread_leaf_list(st, start),
+            _ => return None,
         };
         match kw {
             Object::Unbound => {}
@@ -22398,6 +22444,62 @@ unsafe fn spread_leaf(st: &mut State, start: usize) -> Option<u32> {
         }
         // Otherwise the operands leave last first, as the full call releases
         // them (a tuple only they held lets its items go last first too).
+        let operands: [Object; 4] = base.add(start).cast::<[Object; 4]>().read();
+        base.add(start).write(r);
+        st.len = start + 1;
+        for o in operands.into_iter().rev() {
+            (*st.interp).release_hot(o);
+        }
+        Some(0)
+    }
+}
+
+/// [`spread_leaf`] over a list (`f(*parts)`): its items as the tuple
+/// CPython's handler makes of it, counted copies that an effect leaf's
+/// change to the list leaves alone.
+///
+/// # Safety
+///
+/// As [`spread_leaf`]'s, the spread a list.
+#[inline(never)]
+unsafe fn spread_leaf_list(st: &mut State, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let (Object::List(l), kw) = (&*base.add(start + 2), &*base.add(start + 3)) else {
+            return None;
+        };
+        match kw {
+            Object::Unbound => {}
+            Object::Dict(d) if d.peek().is_some_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        let (f, head): (&crate::object::PyFunction, &[Object]) = match &*base.add(start) {
+            Object::Function(f) => (f, &[]),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, std::slice::from_ref(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut copied: [Object; 8] = std::array::from_fn(|_| Object::Unbound);
+        let n = {
+            let l = l.try_borrow().ok()?;
+            if l.len() > copied.len() {
+                return None;
+            }
+            for (c, v) in copied.iter_mut().zip(l.iter()) {
+                *c = crate::clone_hot(v);
+            }
+            l.len()
+        };
+        let r = (*st.interp).leaf_call_spread(f, head, &copied[..n])?;
+        // The copies go first, last first, as the tuple would; the list
+        // then lets its items go as it leaves with the other operands, last
+        // first.
+        for c in copied[..n].iter_mut().rev() {
+            (*st.interp).release_hot(std::mem::replace(c, Object::Unbound));
+        }
         let operands: [Object; 4] = base.add(start).cast::<[Object; 4]>().read();
         base.add(start).write(r);
         st.len = start + 1;

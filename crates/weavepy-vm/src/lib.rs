@@ -14393,6 +14393,28 @@ impl Interpreter {
                         last = pc;
                         pc += 1;
                     }
+                    // PEP 709's save of a comprehension's variable: the
+                    // slot's value (`Unbound` included) moves to the stack
+                    // and the slot is cleared, as the full arm does. A slot
+                    // shared with a cell is the full handler's.
+                    OpCode::LoadFastAndClear => {
+                        let i = ins.arg as usize;
+                        if i >= nlocals
+                            || len == cap
+                            || (!code.cellvars.is_empty()
+                                && Self::shared_cell_index(code, i).is_some())
+                        {
+                            break None;
+                        }
+                        // SAFETY: `i < nlocals`, `len < cap`: the value moves.
+                        unsafe {
+                            base.add(len)
+                                .write(std::mem::replace(&mut *lbase.add(i), Object::Unbound));
+                        }
+                        len += 1;
+                        last = pc;
+                        pc += 1;
+                    }
                     // `del x` of a bound plain local (an `except ... as e:`
                     // clause's cleanup, after its `e = None`), as the full
                     // arm runs it: an unbound local raises there, and a slot
@@ -100149,12 +100171,94 @@ pub(crate) fn inst_method_mega(
     inst: &PyInstance,
     name_idx: u32,
 ) -> Option<Object> {
-    if inst.cls_raw().attr_version.get() == 0 || crate::object::exotic_str_keys_possible() {
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.get();
+    if ver == 0 || crate::object::exotic_str_keys_possible() {
         return None;
     }
-    match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
-        (LeafAttr::Method(f), _) => Some(Object::Function(f)),
+    let name = match code_name_obj(code, name_idx) {
+        Some(Object::Str(name)) => Some(name),
         _ => None,
+    };
+    // The function the table holds for the class version and the name,
+    // when the instance doesn't shadow it.
+    if let Some(f) = name.and_then(|n| MethodMega::find(ver, n)) {
+        if !inst_may_shadow(inst, code, name_idx) {
+            return Some(f);
+        }
+    }
+    match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
+        (LeafAttr::Method(f), _) => {
+            let f = Object::Function(f);
+            // (Only the class's own entry: a function the resolution
+            // found elsewhere isn't one the class's dicts keep alive.)
+            if let Some(name) = name {
+                if class_entry_at(cls, name.as_str(), &f).is_some() {
+                    MethodMega::put(ver, name, &f);
+                }
+            }
+            Some(f)
+        }
+        _ => None,
+    }
+}
+
+/// The plain methods megamorphic method sites load (see
+/// [`inst_method_mega`]): `(class attr_version, interned name)` to the
+/// function the class resolves the name to at that version, which its
+/// dicts hold, direct-mapped and shared by every site. An entry holds no
+/// count of its function: it matches only an instance whose class is at
+/// that version, which keeps the class, its dicts and so the function
+/// alive (versions are never reused). Names are keyed as [`AttrMega`]'s.
+struct MethodMega(std::cell::UnsafeCell<[(u64, usize, [u64; 2]); METHOD_MEGA]>);
+
+/// Entries of [`METHOD_MEGA_TABLE`] (a power of two).
+const METHOD_MEGA: usize = 256;
+
+// SAFETY: read and written only from the dispatch loop with the GIL held
+// (the `MethodSlot` invariant).
+unsafe impl Sync for MethodMega {}
+
+static METHOD_MEGA_TABLE: MethodMega =
+    MethodMega(std::cell::UnsafeCell::new([(0, 0, [0; 2]); METHOD_MEGA]));
+
+impl MethodMega {
+    #[inline]
+    fn slot(ver: u64, name: &SharedStr) -> usize {
+        let h = SharedStr::hash_cached(name) as u64;
+        ((ver ^ h).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - METHOD_MEGA.trailing_zeros()))
+            as usize
+    }
+
+    /// A counted reference to the function for `ver` and `name`, if the
+    /// table holds it.
+    #[inline]
+    fn find(ver: u64, name: &SharedStr) -> Option<Object> {
+        // SAFETY: see the type docs.
+        let (v, n, words) = unsafe { (*METHOD_MEGA_TABLE.0.get())[Self::slot(ver, name)] };
+        if v != ver || n != SharedStr::as_ptr(name).cast::<u8>() as usize {
+            return None;
+        }
+        // SAFETY: a matching entry's words are a live function object
+        // (see the type docs), viewed without its count and cloned.
+        let f =
+            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<[u64; 2], Object>(words) });
+        Some(clone_hot(&f))
+    }
+
+    /// Remember `ver` and `name` → `f` (a function the class's dicts hold).
+    #[inline]
+    fn put(ver: u64, name: &SharedStr, f: &Object) {
+        if ver == 0 {
+            return;
+        }
+        // SAFETY: an object's bits, its count not taken (see the type
+        // docs).
+        let words = unsafe { std::ptr::from_ref(f).cast::<[u64; 2]>().read() };
+        let entry = (ver, SharedStr::as_ptr(name).cast::<u8>() as usize, words);
+        // SAFETY: see the type docs; the exclusive access lasts for the
+        // store.
+        unsafe { (*METHOD_MEGA_TABLE.0.get())[Self::slot(ver, name)] = entry };
     }
 }
 
@@ -100521,7 +100625,15 @@ struct PolyMethods {
     next: usize,
     getters: [(u64, GetterRef); POLY_GETTERS],
     getter_next: usize,
+    /// Entries [`MethodSlot::poly_remember`] has overwritten, up to
+    /// [`POLY_CHURN_LIMIT`]: a site loading methods off more classes than
+    /// the entries hold stops turning them over.
+    churn: u8,
 }
+
+/// The overwritten [`PolyMethods`] entries past which a site keeps the
+/// ones it has (each turnover cost two weak counts and a scan).
+const POLY_CHURN_LIMIT: u8 = 32;
 
 /// Earlier `property` getters a polymorphic [`MethodSlot`] keeps (a read
 /// of `x.value` over a token tree's two node classes).
@@ -100680,12 +100792,16 @@ impl MethodSlot {
                 next: 0,
                 getters: std::array::from_fn(|_| (0, GetterRef::empty())),
                 getter_next: 0,
+                churn: 0,
             })
         });
-        if poly.entries.iter().any(|(v, _, _)| v == old_ver) {
+        if poly.churn >= POLY_CHURN_LIMIT || poly.entries.iter().any(|(v, _, _)| v == old_ver) {
             return;
         }
         let i = poly.next;
+        if poly.entries[i].0 != 0 {
+            poly.churn += 1;
+        }
         poly.entries[i] = (*old_ver, w.clone(), is_static);
         poly.next = (i + 1) % POLY_METHODS;
     }
@@ -101102,6 +101218,7 @@ impl MethodSlot {
                             next: 0,
                             getters: std::array::from_fn(|_| (0, GetterRef::empty())),
                             getter_next: 0,
+                            churn: 0,
                         })
                     });
                     if !poly.getters.iter().any(|(v, _)| v == old_ver) {

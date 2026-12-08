@@ -6340,6 +6340,25 @@ branch and pull request.
     `b.sm(1)` went from 1,547 to 1,287 instructions, `b.cm(1)` from
     1,566 to 1,306. An empty view is now read again until the table is
     there, for stamp sites too.
+  - Every inlined comprehension (PEP 709) left the quiet loop at its
+    `LOAD_FAST_AND_CLEAR`, which saves the shadowed local. The loop now
+    runs it in place: an interpreted `sum([x for x in t])` went from
+    2,605 to 2,361 instructions.
+  - A method call at a site that sees more receiver classes than its
+    caches hold (`o.m()` over 20 classes) resolved the method through the
+    class's attribute cache on every call in compiled code, after the
+    slow helper's other checks, and the interpreter's site turned over
+    its three earlier entries each time. A shared table now keeps each
+    class version's function for the name (the instance must still not
+    shadow it), checked first, and a site whose entries keep turning
+    over stops replacing them: compiled, 926 instructions to 750 (CPython
+    626); interpreted, 1,331 to 1,235.
+  - `f(*lst)` of a pure leaf over a list built a tuple and took the
+    general path (1,610 instructions, 1.9x CPython); it now evaluates in
+    place over counted copies of the items, as a tuple does (861). A
+    function that takes only `*args`, called over a tuple, gets the tuple
+    itself, as CPython passes it, rather than its items spread and packed
+    again: `star(*t)` went from 1,193 to 977 (795).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
