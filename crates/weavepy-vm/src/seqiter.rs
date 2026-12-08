@@ -287,6 +287,51 @@ impl Interpreter {
             .is_some_and(|b| crate::stdlib::functools_mod::is_partial_call(&b))
     }
 
+    /// [`Self::seq_drain`]'s `map(f, xs)` of the leaf builtin `b` (its
+    /// kind `kind`) over the plain cursor `src`: each item through the
+    /// builtin's body in place (one it declines or raises on takes the
+    /// full call: a leaf runs no code, so nothing is observed twice), then
+    /// the drain's end when the cursor's end lets go of its sequence
+    /// quietly. `None` leaves the rest (a `str`'s cursor, an end that may
+    /// run a finalizer) to the general drain, from where this one stopped.
+    fn map_leaf_cursor_drain(
+        &mut self,
+        b: &Rc<crate::object::BuiltinFn>,
+        kind: LeafKind,
+        src: &Object,
+        out: &mut Vec<Object>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<bool, RuntimeError>> {
+        use crate::object::PyIterator;
+        let Object::Iter(c) = src else {
+            return None;
+        };
+        if let Some(n) = c.try_borrow().ok().and_then(|c| c.remaining()) {
+            out.reserve(n);
+        }
+        loop {
+            // SAFETY: a step that runs no code, ending here.
+            let Some(v) = (unsafe { c.peek_mut() }).and_then(PyIterator::pure_next) else {
+                break;
+            };
+            let r = match self.leaf_builtin_call(kind, b, std::slice::from_ref(&v)) {
+                Some(Ok(r)) => {
+                    self.release(v);
+                    Ok(r)
+                }
+                _ => self.seq_call1(&Object::Builtin(b.clone()), v, globals),
+            };
+            match r {
+                Ok(r) => out.push(r),
+                // (A callback's `StopIteration` ends the drain, as it ends
+                // a step.)
+                Err(e) if is_stop_iteration(&e) => return Some(Ok(true)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        cursor_end_quietly(src).map(|_| Ok(true))
+    }
+
     /// Drain a builtin adapter into `out` (`list(map(f, xs))`, `sorted`,
     /// `sum`, ...): `false` when `l` is another kind, nothing consumed.
     /// A `map` or `filter` over one source can't change its callback or
@@ -297,6 +342,29 @@ impl Interpreter {
         out: &mut Vec<Object>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        // `map(f, xs)` of a leaf builtin over a list's, tuple's or range's
+        // own cursor (`list(map(len, words))`), the commonest drain: taken
+        // ahead of the other kinds' checks, and ended at the cursor's end
+        // (see `map_leaf_cursor_drain`).
+        // SAFETY: a read that runs no code, ending with the match.
+        let leaf_cursor = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map {
+                func: Object::Builtin(b),
+                iters,
+                ..
+            }) => match iters.as_slice() {
+                [src @ Object::Iter(_)] => Some((b.clone(), src.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((b, src)) = leaf_cursor {
+            if let Some(kind) = self.leaf_call_kind(&b) {
+                if let Some(done) = self.map_leaf_cursor_drain(&b, kind, &src, out, globals) {
+                    return done;
+                }
+            }
+        }
         // `enumerate` over a generator (`list(enumerate(gen))`): the
         // generator's items taken as `list(gen)` takes them (its yields
         // folded straight into a vector rather than a resume each), then
@@ -2682,8 +2750,24 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
         | LazyIterKind::Cwr { .. }
         | LazyIterKind::Repeat { .. } => machine_collect(l),
         LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => window_collect(l),
+        LazyIterKind::Zip { strict: false, .. } => zip_collect(l),
         _ => None,
     }
+}
+
+/// The rows of a `zip` over list and tuple cursors (see [`zip_seq_bulk`])
+/// whose end step lets go of nothing that could run code: `None`, nothing
+/// taken, for any other.
+fn zip_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
+    // SAFETY: a read that runs no code; the view ends with the test.
+    let LazyIterKind::Zip { iters, .. } = (unsafe { l.state.peek() })? else {
+        return None;
+    };
+    if !iters.iter().all(quiet_source) {
+        return None;
+    }
+    let mut out = Vec::new();
+    zip_seq_bulk(l, &mut out).then_some(out)
 }
 
 pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
@@ -3119,16 +3203,20 @@ fn plain_value(v: &Object) -> bool {
 }
 
 impl Interpreter {
-    /// `sep.join(m)` of `m = map(d.__getitem__, it)`, a dict's (or a dict
-    /// subclass's) own `__getitem__` over one `bytes`, tuple or list
-    /// cursor whose every remaining item is a key the table holds (found
-    /// by exact native equality) with an exact `str` value: `join` of
-    /// those values (`None` declines), and the cursor then at its end, as
-    /// draining the map leaves it. `None`, nothing taken, otherwise: a
-    /// miss (a subclass's `__missing__` may serve it), a value `str.join`
-    /// takes another way, a source whose release could run code.
-    /// (`''.join(map(quoter, bs))` in `urllib.parse.quote_from_bytes`,
-    /// whose call left compiled code to run the drain.)
+    /// `sep.join(m)` of `m = map(f, it)` over one `bytes`, tuple or list
+    /// cursor, every remaining item's value settled without running code:
+    /// `join` of those values (`None` declines), and the cursor then at
+    /// its end, as draining the map leaves it. `f` is a dict's (or a dict
+    /// subclass's) own `__getitem__`, each item a key the table holds
+    /// (found by exact native equality) with an exact `str` value
+    /// (`''.join(map(quoter, bs))` in `urllib.parse.quote_from_bytes`); a
+    /// leaf builtin answering a `str` (`map(str.upper, words)`,
+    /// `map(chr, codes)`); or `str` itself (`map(str, ints)`), each item
+    /// an immutable scalar, so no value computed and then dropped on a
+    /// decline was observed. `None`, nothing taken, otherwise: a miss (a
+    /// subclass's `__missing__` may serve it), a value `str.join` takes
+    /// another way, a source whose release could run code. (Without it,
+    /// the call left compiled code to run the drain.)
     pub(crate) fn join_map_lookup(
         &self,
         m: &Object,
@@ -3144,57 +3232,55 @@ impl Interpreter {
         let [src @ Object::Iter(c)] = iters.as_slice() else {
             return None;
         };
-        let Object::BoundMethod(bm) = func else {
-            return None;
-        };
-        let Object::Builtin(b) = &bm.function else {
-            return None;
-        };
-        if bm.redispatch_descriptor
-            || !matches!(self.leaf_call_kind(b), Some(LeafKind::Fast(f))
-                if f as usize
-                    == crate::builtins::dict_getitem_leaf as crate::leaf_builtins::Fast as usize)
-            || !quiet_source(src)
-        {
+        if !quiet_source(src) {
             return None;
         }
-        let d = crate::builtins::leaf_dict_of(&bm.receiver)?
-            .try_borrow()
-            .ok()?;
-        let value = |key: &Object| {
-            let v = d.get(&crate::object::LeafProbe::new(key)?)?;
-            matches!(v, Object::Str(_)).then(|| v.clone())
-        };
-        let joined = {
-            // SAFETY: as above.
-            let values = match unsafe { c.peek() }? {
-                PyIterator::Bytes { data, index } => data
-                    .get(*index..)?
-                    .iter()
-                    .map(|&byte| value(&Object::Int(i64::from(byte))))
-                    .collect::<Option<Vec<_>>>()?,
-                PyIterator::Tuple { items, index } => items
-                    .get(*index..)?
-                    .iter()
-                    .map(value)
-                    .collect::<Option<Vec<_>>>()?,
-                PyIterator::List {
-                    items,
-                    index,
-                    owner: None,
-                } => {
-                    // SAFETY: as above.
-                    let v = unsafe { items.peek() }?;
-                    v.get(*index..)?
-                        .iter()
-                        .map(value)
-                        .collect::<Option<Vec<_>>>()?
+        let one = std::slice::from_ref;
+        let values = match func {
+            Object::BoundMethod(bm) => {
+                let Object::Builtin(b) = &bm.function else {
+                    return None;
+                };
+                if bm.redispatch_descriptor
+                    || !matches!(self.leaf_call_kind(b), Some(LeafKind::Fast(f))
+                        if f as usize
+                            == crate::builtins::dict_getitem_leaf as crate::leaf_builtins::Fast as usize)
+                {
+                    return None;
                 }
-                _ => return None,
-            };
-            join(&values)?
+                let d = crate::builtins::leaf_dict_of(&bm.receiver)?
+                    .try_borrow()
+                    .ok()?;
+                cursor_rest_values(c, |key: &Object| {
+                    let v = d.get(&crate::object::LeafProbe::new(key)?)?;
+                    matches!(v, Object::Str(_)).then(|| v.clone())
+                })?
+            }
+            Object::Builtin(b) => {
+                let kind = self.leaf_call_kind(b)?;
+                cursor_rest_values(c, |x: &Object| {
+                    if !plain_value(x) {
+                        return None;
+                    }
+                    match self.leaf_builtin_call(kind, b, one(x)) {
+                        Some(Ok(v @ Object::Str(_))) => Some(v),
+                        _ => None,
+                    }
+                })?
+            }
+            Object::Type(t) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().str_) => {
+                cursor_rest_values(c, |x: &Object| match x {
+                    Object::Str(_) => Some(x.clone()),
+                    _ if plain_value(x) => match self.leaf_type_call(t, one(x)) {
+                        Some(v @ Object::Str(_)) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                })?
+            }
+            _ => return None,
         };
-        drop(d);
+        let joined = join(&values)?;
         // SAFETY: a step that runs no code (the source releases quietly);
         // the view ends here.
         if let Some(cur) = unsafe { c.peek_mut() } {
@@ -3210,6 +3296,35 @@ impl Interpreter {
         }
         exhaust_cursor(src);
         Some(joined)
+    }
+}
+
+/// `value` of each item a `bytes`, tuple or list cursor has left (a
+/// `bytes` item as its `int`), the cursor untouched: `None` when any
+/// item's is, or for another cursor.
+fn cursor_rest_values(
+    c: &Rc<RefCell<PyIterator>>,
+    value: impl Fn(&Object) -> Option<Object>,
+) -> Option<Vec<Object>> {
+    // SAFETY: reads that run no code (`value` runs none); the view ends
+    // with this call.
+    match unsafe { c.peek() }? {
+        PyIterator::Bytes { data, index } => data
+            .get(*index..)?
+            .iter()
+            .map(|&byte| value(&Object::Int(i64::from(byte))))
+            .collect(),
+        PyIterator::Tuple { items, index } => items.get(*index..)?.iter().map(value).collect(),
+        PyIterator::List {
+            items,
+            index,
+            owner: None,
+        } => {
+            // SAFETY: as above.
+            let v = unsafe { items.peek() }?;
+            v.get(*index..)?.iter().map(value).collect()
+        }
+        _ => None,
     }
 }
 
@@ -3840,7 +3955,7 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
 /// more item from each source before the first exhausted one (dropped,
 /// as it drops them) and that one stepped to its end. Cloning items runs
 /// no code. `false`, touching nothing, for any other `zip`.
-fn zip_seq_bulk(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
+fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
     use crate::object::PyIterator;
     const WIDTH: usize = 8;
     // SAFETY: nothing runs code until the end step, which steps clones of

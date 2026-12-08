@@ -1123,6 +1123,26 @@ unsafe extern "C" fn h_contains(
 unsafe extern "C" fn h_subscr(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64, pb: u64) -> u32 {
     // SAFETY: called by native code with its context.
     let c = unsafe { cx(ctx) };
+    // A tuple's or list's item by an int (`kv[1]` in a sort key), as
+    // `subscr` reads it (an item of a container the evaluation holds
+    // itself is `subscr`'s, which holds the item too).
+    if ta == T_R && tb == T_I {
+        // SAFETY: as `norm`; the views end before anything could change
+        // the container (no Python runs during an evaluation).
+        let items: Option<&[Object]> = match unsafe { &*(pa as *const Object) } {
+            Object::Tuple(t) => Some(&t[..]),
+            Object::List(l) => unsafe { l.peek() }.map(Vec::as_slice),
+            _ => None,
+        };
+        if let Some(xs) = items {
+            let (i, n) = (pb as i64, xs.len() as i64);
+            let j = if i < 0 { i + n } else { i };
+            if (0..n).contains(&j) && !c.owned.holds(pa as *const Object) {
+                c.put(norm(&raw const xs[j as usize]));
+                return 0;
+            }
+        }
+    }
     // A dict read by a `str` key (`env[name]`), the commonest shape, as
     // `subscr` reads it (a dict the evaluation holds itself is `subscr`'s,
     // which holds the value too).

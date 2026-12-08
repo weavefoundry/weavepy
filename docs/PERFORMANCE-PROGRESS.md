@@ -6464,6 +6464,30 @@ branch and pull request.
     in place as other functions do, and one that raises reruns through
     the full call, which raises at the same item having changed
     nothing: 12,819 instructions to 11,215 (1.44 to 1.26 times CPython).
+  - Building a container from a short `map`, `zip` or generator ran at
+    1.3 to 1.9 times CPython's instructions while each item cost the
+    same as CPython's or less: the gap was a fixed 1,200 to 2,300 a call,
+    spread over about ten layers between the compiled call and the
+    drain, each checking for kinds it doesn't serve. `list(map(len,
+    words))` of a leaf builtin over a list's cursor now drains ahead of
+    the other adapters' checks and ends at the cursor's end (one item
+    3,910 to 3,445); a non-strict `zip` of list and tuple cursors whose
+    end runs no code is collected by the pure constructor that's tried
+    first (`list(zip(a, b))` 4,519 to 4,080, `list(zip(*m))` 5,201 to
+    4,764); a generator is drained ahead of the checks for arrays,
+    deques and length hints, and a container's call no longer tries the
+    pure constructors with one (`list(g)` of one item 4,228 to 3,750,
+    `set(g)` 4,587 to 4,081, `dict(g)` 5,127 to 4,571, whose keys skip
+    the hashability check when they're of a kind that always hashes).
+  - `sep.join(map(f, xs))` joins in place, without leaving compiled
+    code, when `f` is a leaf builtin answering a `str` or `str` itself
+    and every item is an immutable scalar (until now only a dict's
+    `__getitem__` did): `",".join(map(str, ints))` 6,075 to 3,452
+    instructions over four items (CPython 4,509), 20,220 to 12,825 over
+    32 (23,718).
+  - Small functions compiled as leaf plans read a tuple's or list's item
+    by an int (`lambda kv: -kv[1]` as a sort key) without the general
+    subscript: `sorted(d.items(), key=lambda kv: -kv[1])` 8,370 to 8,064.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

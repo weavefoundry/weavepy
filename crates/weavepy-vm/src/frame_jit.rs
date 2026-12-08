@@ -17745,9 +17745,17 @@ unsafe extern "C" fn h_call_ctor(
             {
                 let args = std::slice::from_raw_parts(s.stack.add(first), len as usize - first);
                 let interp = &*s.interp;
-                if let Some(v) = interp
-                    .leaf_type_call(t, args)
-                    .or_else(|| crate::seqiter::builtin_ctor_pure(t, args))
+                // (A generator is no pure constructor's: `list(x for x in
+                // xs)` goes straight to the lane below.)
+                let gen_arg =
+                    matches!(args, [Object::Generator(_)]) && Interpreter::core_container_class(t);
+                if let Some(v) = (!gen_arg)
+                    .then(|| {
+                        interp
+                            .leaf_type_call(t, args)
+                            .or_else(|| crate::seqiter::builtin_ctor_pure(t, args))
+                    })
+                    .flatten()
                 {
                     crate::note_type_site(&*code, pc as usize, &*s.stack.add(start));
                     crate::release_operands(interp, s.stack.add(start), len as usize - start);
@@ -20878,7 +20886,14 @@ unsafe extern "C" fn h_call_type(
                 Some(q) => q(&*base.add(start + 2)),
                 None => None,
             };
+            // (A generator is no pure constructor's: `list(x for x in xs)`
+            // goes straight to the lane below.)
+            let gen_arg = matches!(args, [Object::Generator(_)])
+                && Interpreter::core_container_class(&site.cls);
             if let Some(v) = quick.or_else(|| {
+                if gen_arg {
+                    return None;
+                }
                 interp
                     .leaf_type_call(&site.cls, args)
                     .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))

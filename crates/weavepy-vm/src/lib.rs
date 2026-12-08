@@ -20343,6 +20343,15 @@ impl Interpreter {
         .any(|t| Rc::ptr_eq(t, ty))
     }
 
+    /// Whether `ty` is `list`, `tuple`, `set`, `frozenset` or `dict`, whose
+    /// call drains its argument.
+    pub(crate) fn core_container_class(ty: &Rc<TypeObject>) -> bool {
+        let bt = builtin_types();
+        [&bt.list_, &bt.tuple_, &bt.set_, &bt.frozenset_, &bt.dict_]
+            .iter()
+            .any(|t| Rc::ptr_eq(t, ty))
+    }
+
     fn core_type_lane(&mut self, sw: &mut CoreSwitch) -> bool {
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here.
@@ -54432,6 +54441,23 @@ impl Interpreter {
         v: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
+        // A generator (`list(x for x in xs)`): its own iterator, with no
+        // length hint to probe, drained as the general arm below drains
+        // one, ahead of the other kinds' checks.
+        if let Object::Generator(g) = v {
+            let mut out = Vec::new();
+            if let Some(r) = self.gen_fast_collect(g, &mut out) {
+                drop(r);
+                return Ok(out);
+            }
+            loop {
+                let sink = FoldSink::Collect(std::ptr::from_mut(&mut out));
+                match self.gen_drain_next(g, Some(sink), false)? {
+                    Some(x) => out.push(x),
+                    None => return Ok(out),
+                }
+            }
+        }
         if let Some(items) = crate::object::collect_small_int_range(v) {
             return items;
         }
@@ -75109,8 +75135,8 @@ impl Interpreter {
             key: Object,
             value: Object,
         ) -> Result<(), RuntimeError> {
-            crate::builtins::ensure_dict_key(&key)?;
-            *native &= matches!(
+            // (A key of these kinds is always hashable.)
+            let plain = matches!(
                 key,
                 Object::Str(_)
                     | Object::Int(_)
@@ -75119,6 +75145,10 @@ impl Interpreter {
                     | Object::Float(_)
                     | Object::Bytes(_)
             );
+            if !plain {
+                crate::builtins::ensure_dict_key(&key)?;
+            }
+            *native &= plain;
             if *native {
                 d.insert(DictKey(key), value);
             } else {
