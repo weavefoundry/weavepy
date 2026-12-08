@@ -13789,20 +13789,36 @@ impl Interpreter {
         }
         // The colder per-activation state (see the prologue note), read at
         // its uses from the running activation's frame and code extension.
+        // (Read again while it views no table, as `mslots!` below is.)
         macro_rules! stamps {
             ($cache:ident, $frame:expr, $ext:expr) => {
-                *$cache.get_or_insert_with(|| {
-                    if $frame.builtins_obj().is_none() {
-                        $ext.map_or(Sites::empty(), |e| e.stamp_sites())
-                    } else {
-                        Sites::empty()
+                match $cache {
+                    Some(s) if !s.is_empty() => s,
+                    _ => {
+                        let s = if $frame.builtins_obj().is_none() {
+                            $ext.map_or(Sites::empty(), |e| e.stamp_sites())
+                        } else {
+                            Sites::empty()
+                        };
+                        $cache = Some(s);
+                        s
                     }
-                })
+                }
             };
         }
+        // (A view of no table is read again until the table is allocated,
+        // which a warm site does mid-burst: a long loop's first burst
+        // would otherwise miss its slots for good.)
         macro_rules! mslots {
             ($cache:ident, $ext:expr) => {
-                *$cache.get_or_insert_with(|| $ext.map_or(Sites::empty(), |e| e.method_sites()))
+                match $cache {
+                    Some(s) if !s.is_empty() => s,
+                    _ => {
+                        let s = $ext.map_or(Sites::empty(), |e| e.method_sites());
+                        $cache = Some(s);
+                        s
+                    }
+                }
             };
         }
         'reload: loop {
@@ -14252,6 +14268,18 @@ impl Interpreter {
                                             len += 1;
                                             last = pc + 1;
                                             pc += 2;
+                                            continue;
+                                        }
+                                        // A property whose getter is a pure
+                                        // leaf, evaluated in place.
+                                        if let Some(v) =
+                                            self.core_local_getter(ext, code, other, pc + 1)
+                                        {
+                                            base.add(len).write(v);
+                                            len += 1;
+                                            last = pc + 1;
+                                            pc += 2;
+                                            after_release!();
                                             continue;
                                         }
                                     } else if len > 0
@@ -15055,6 +15083,26 @@ impl Interpreter {
                             // An instance whose class's `__getitem__` is a
                             // native fast subscript the site cached.
                             None if ins.op == OpCode::BinarySubscr && len >= 2 => {
+                                // A plain instance whose `__getitem__` is a
+                                // pure leaf: evaluated in place, out of line.
+                                // SAFETY: the `len >= 2` operand slots are
+                                // initialized; on a result both are consumed.
+                                if let Some(v) = unsafe {
+                                    match &*base.add(len - 2) {
+                                        Object::Instance(_) => {
+                                            self.core_leaf_getitem(code, pc, base.add(len - 2))
+                                        }
+                                        _ => None,
+                                    }
+                                } {
+                                    len -= 1;
+                                    // SAFETY: the container's slot is free.
+                                    unsafe { base.add(len - 1).write(v) };
+                                    last = pc;
+                                    pc += 1;
+                                    after_release!();
+                                    continue;
+                                }
                                 // A plain dict without the key raises its
                                 // KeyError here, for the quiet loop's handler
                                 // dispatch (the `try: d[k] except KeyError:`
@@ -15209,6 +15257,31 @@ impl Interpreter {
                                 unsafe { base.add(len - 1).write(r) };
                                 last = pc;
                                 pc += 1;
+                                continue;
+                            }
+                            // A plain instance whose class's method for the
+                            // comparison is a pure leaf (`self == 3`),
+                            // evaluated in place, out of line; else what
+                            // takes no dunder dispatch (identity `==`).
+                            (Object::Instance(i), _) if i.native.get().is_none() => {
+                                // SAFETY: the two top slots are initialized.
+                                let Some(r) =
+                                    (unsafe { self.core_leaf_compare(base.add(len - 2), kind) })
+                                        .or_else(|| unsafe {
+                                            core_plain_compare(base.add(len - 2), kind)
+                                        })
+                                else {
+                                    break None;
+                                };
+                                len -= 1;
+                                // SAFETY: the operands left; the result takes
+                                // the lower one's slot.
+                                unsafe { base.add(len - 1).write(bool_hot(r)) };
+                                last = pc;
+                                pc += 1;
+                                // (An operand only the comparison held may
+                                // have queued its finalizer.)
+                                after_release!();
                                 continue;
                             }
                             // Two exact strings: UTF-8 byte order is code
@@ -25521,12 +25594,15 @@ impl Interpreter {
             return false;
         };
         let ver = inst.cls_raw().attr_version.get();
+        // (A site the core loop found no slot for may have one now: the
+        // loop reads its code's slot table once per reload, so the slot
+        // allocated at the first load is read back here.)
         let slot = || match ms {
             _ if ver == 0 => None,
             Ok(ms) => Some(ms),
             Err(pc) => code_method_slot(code, pc),
         };
-        let (f, self_obj) = match ms.ok().and_then(|ms| ms.get_inst_unbound(ver)) {
+        let (f, self_obj) = match slot().and_then(|ms| ms.get_inst_unbound(ver)) {
             Some((f, false)) => (Object::Function(f), Object::Unbound),
             Some((f, true)) => (Object::Function(f), Object::Type(inst.cls())),
             None => match Self::leaf_resolve_instance_attr(code, inst, name_idx) {
@@ -31305,8 +31381,10 @@ impl Interpreter {
             // interpreted read ~780 instructions first).
             if let Some(ms) = ext.method_slot(attr_pc) {
                 // SAFETY: a read between two instructions; nothing outlives it.
-                if unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }.is_some() {
-                    return None;
+                if let Some((_, getter)) =
+                    unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }
+                {
+                    return Self::field_getter_value(getter, inst);
                 }
             }
         }
@@ -31377,6 +31455,174 @@ impl Interpreter {
             _ => return None,
         }
         Self::leaf_load_attr_with(code, local, cache, attr_pc as u32, name_idx)
+    }
+
+    /// The value of a property whose getter is a pure leaf returning one
+    /// of `self`'s fields (`return self._x`), read from `inst` at the
+    /// getter's cached place, as its frameless evaluation reads it (see
+    /// `leaf_tiny`'s shape 6), with the guards that evaluation's caller
+    /// keeps (no observer, room for the call). `None` for any other
+    /// getter or a read the cache doesn't settle.
+    #[inline]
+    fn field_getter_value(code: &CodeObject, inst: &PyInstance) -> Option<Object> {
+        let ext = code_vm_ext(code)?;
+        if ext.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) != 6
+            || !code_is_pure_leaf(code)
+            || !pure_leaf_warm(code)
+            || crate::trace::any_observers_active()
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let instrs = &code.instructions;
+        let start = usize::from(instrs.first()?.op == OpCode::Resume);
+        if instrs.get(start)?.arg != 0 {
+            return None;
+        }
+        let pc = start + 1;
+        let attr = instrs.get(pc)?;
+        // SAFETY: the caller's local roots `inst` until the value is
+        // cloned; nothing here runs Python.
+        unsafe { Self::leaf_cached_instance_field(ext, code, inst, pc as u32, attr.arg) }
+            .map(Self::clone_operand)
+    }
+
+    /// `a <op> b` for the core loop, the operands at `at` and `at + 1`, `a`
+    /// a plain instance whose class's method for `op` (as
+    /// [`Self::compare_instance_dunder`] picks it) is a warm pure leaf, and
+    /// `b` another instance or a builtin scalar: the method evaluated
+    /// without an activation, as a cached property's getter is (see
+    /// `core_leaf_property`, whose guards it keeps). On a bool answer the
+    /// operands leave their slots; `None` (an answer of anything else, a
+    /// declined evaluation) touches nothing.
+    ///
+    /// # Safety
+    ///
+    /// Both slots are initialized, in the core loop (no observers).
+    #[inline(never)]
+    unsafe fn core_leaf_compare(&self, at: *mut Object, op: CompareKind) -> Option<bool> {
+        // SAFETY: the caller's contract.
+        let (a, b) = unsafe { (&*at, &*at.add(1)) };
+        if !matches!(
+            b,
+            Object::Instance(_)
+                | Object::Int(_)
+                | Object::Bool(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::None
+        ) || !Self::core_droppable(a)
+            || !Self::core_droppable(b)
+        {
+            return None;
+        }
+        let f = Self::compare_instance_dunder(a, b, op)?;
+        // SAFETY: GIL-serialized raw read of the function's code cell; `f`
+        // keeps it alive.
+        let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
+        if !code_is_pure_leaf(code)
+            || !pure_leaf_warm(code)
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let r = self.pure_leaf_eval::<false, false>(
+            code,
+            &f,
+            &[std::ptr::from_ref(a), std::ptr::from_ref(b)],
+        )?;
+        let Object::Bool(r) = r else {
+            drop_hot(r);
+            return None;
+        };
+        // SAFETY: both operands leave by plain decrements (checked).
+        unsafe {
+            drop_hot_at(at.add(1));
+            drop_hot_at(at);
+        }
+        Some(r)
+    }
+
+    /// The core loop's read of a property at `attr_pc` on the local
+    /// `local`, the site's cached getter for its class a warm pure leaf: the
+    /// getter evaluated without an activation, with the guards
+    /// `core_leaf_property` keeps (the offloaded read it saves the core loop
+    /// a hand-off to). `None` for anything else, which the full read takes.
+    #[inline(never)]
+    fn core_local_getter(
+        &self,
+        ext: Option<&CodeConstObjects>,
+        code: &CodeObject,
+        local: &Object,
+        attr_pc: usize,
+    ) -> Option<Object> {
+        let (Some(ext), Object::Instance(inst)) = (ext, local) else {
+            return None;
+        };
+        let ms = ext.method_slot(attr_pc)?;
+        // SAFETY: a read between two instructions; the receiver local and
+        // the slot keep the getter alive while it runs.
+        let (getter, gcode) = unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }?;
+        if failing_attr_site(code, attr_pc)
+            || !code_is_pure_leaf(gcode)
+            || !pure_leaf_warm(gcode)
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        self.pure_leaf_eval::<false, false>(gcode, getter, &[std::ptr::from_ref(local)])
+    }
+
+    /// `container[key]` for the core loop, the operands at `at` and
+    /// `at + 1`, `container` a plain instance whose class's `__getitem__`
+    /// the site's slot holds for its version and is a warm pure leaf: the
+    /// method evaluated without an activation, as
+    /// [`Self::try_leaf_getitem`] evaluates it for the offloaded
+    /// subscript. On a result the operands leave their slots; `None`
+    /// touches nothing.
+    ///
+    /// # Safety
+    ///
+    /// Both slots are initialized, in the core loop (no observers).
+    #[inline(never)]
+    unsafe fn core_leaf_getitem(
+        &self,
+        code: &CodeObject,
+        pc: usize,
+        at: *mut Object,
+    ) -> Option<Object> {
+        // SAFETY: the caller's contract.
+        let (container, key) = unsafe { (&*at, &*at.add(1)) };
+        let Object::Instance(inst) = container else {
+            return None;
+        };
+        if inst.native.get().is_some()
+            || !Self::core_droppable(container)
+            || !Self::core_droppable(key)
+        {
+            return None;
+        }
+        let ver = inst.cls_raw().attr_version.get();
+        let f = code_method_slot(code, pc as u32)?.get_held(ver)?;
+        let gcode = f.code();
+        if gcode.arg_count != 2
+            || !code_is_pure_leaf(&gcode)
+            || !pure_leaf_warm(&gcode)
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let r = self.pure_leaf_eval::<false, false>(
+            &gcode,
+            &f,
+            &[std::ptr::from_ref(container), std::ptr::from_ref(key)],
+        )?;
+        // SAFETY: both operands leave by plain decrements (checked).
+        unsafe {
+            drop_hot_at(at.add(1));
+            drop_hot_at(at);
+        }
+        Some(r)
     }
 
     /// Read a bounded chain of cached instance fields through its root local.
@@ -63412,6 +63658,38 @@ impl Interpreter {
         op: CompareKind,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // A plain instance (no payload, so none of the payload lanes below
+        // answers for it) whose class's method for `op` is a Python
+        // function, against another instance or a builtin value: that
+        // method first, as `do_richcompare` calls it (see
+        // `compare_instance_dunder` for the subclass rule), before any of
+        // the probes below. A `NotImplemented` answer goes on past the
+        // forward call, as the lane further down does.
+        if let Object::Instance(ia) = a {
+            if ia.native.get().is_none()
+                && matches!(
+                    b,
+                    Object::Instance(_)
+                        | Object::Int(_)
+                        | Object::Bool(_)
+                        | Object::Float(_)
+                        | Object::Str(_)
+                        | Object::None
+                        | Object::Bytes(_)
+                        | Object::Tuple(_)
+                        | Object::List(_)
+                        | Object::Dict(_)
+                )
+            {
+                if let Some(f) = Self::compare_instance_dunder(a, b, op) {
+                    let r = self.call_dunder_function(f, &[a.clone(), b.clone()])?;
+                    if !r.is_same(&crate::vm_singletons::not_implemented()) {
+                        return Ok(r);
+                    }
+                    return self.rich_compare_rest(a, b, op, globals, true);
+                }
+            }
+        }
         if let Some(r) = plain_compare(a, b, op) {
             return Ok(Object::Bool(r));
         }
@@ -97097,6 +97375,12 @@ impl<'a, T> Sites<'a, T> {
         }
     }
 
+    /// Whether this is the view of no table.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ranks.is_empty()
+    }
+
     /// The entry of the instruction at `pc`, if it is a site.
     #[inline(always)]
     pub(crate) fn get(&self, pc: usize) -> Option<&'a T> {
@@ -105610,6 +105894,14 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
         || matches!(b, Object::AsyncGenAwait(_))
         || !quiet(a)
         || !quiet(b)
+    {
+        return None;
+    }
+    // A plain instance whose class's method for `op` is a Python function
+    // (`self == 3` of a class defining `__eq__`): its method decides, so
+    // none of the probes below would answer.
+    if matches!(a, Object::Instance(i) if i.native.get().is_none())
+        && Interpreter::cmp_function(a, op).is_some()
     {
         return None;
     }

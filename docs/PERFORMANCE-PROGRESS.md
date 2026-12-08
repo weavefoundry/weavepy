@@ -6320,6 +6320,26 @@ branch and pull request.
     3.6x CPython's instructions, 1.04x now. Fixed: a deque made with
     `maxlen=True` wasn't bounded (the native methods read only an int);
     it's bounded at 1, as CPython's is.
+  - Interpreted descriptor and dunder shapes, swept with both JITs off
+    (`b.p`, `b == 3`, `b < c`, `b[1]`, `b.sm(1)` and others on a plain
+    class), read 1.4x to 3.3x CPython's instructions. The quiet loop
+    evaluated a pure leaf getter, comparison method or `__getitem__`
+    without an activation, but only after handing the instruction off
+    through four or five layers, and `==` probed numeric, sequence and
+    union payloads before calling the class's `__eq__`. The loop now
+    evaluates them in place, and a getter that returns one of `self`'s
+    fields is read at the attribute site's cached place: a property read
+    went from 1,035 to 534 instructions (CPython 469), `b == 3` from
+    2,591 to 914 (862), `b < c` from 2,088 to 925 (892), `b[1]` from
+    1,101 to 746 (452), and a property with an expression body from
+    1,379 to 1,060 (581).
+  - The quiet loop read its code's method-site table once per reload.
+    A loop that started before the table existed (the code warmed up in
+    it) never saw the slots allocated meanwhile, so a static or class
+    method read through an instance was resolved again on every call:
+    `b.sm(1)` went from 1,547 to 1,287 instructions, `b.cm(1)` from
+    1,566 to 1,306. An empty view is now read again until the table is
+    there, for stamp sites too.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
