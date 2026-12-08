@@ -212,6 +212,11 @@ pub(super) struct Plan {
     getter: Option<(u64, i64)>,
     /// How many receiver classes the site recorded for it.
     classes: usize,
+    /// Whether the method load feeding the call resolved it for a receiver
+    /// it passes as `self` (a plain function on the class), so the call
+    /// can fuse with the load: a class method's call fills its self slot
+    /// with the class, which the fused call's guards don't take.
+    bound_to_receiver: bool,
 }
 
 /// A `BINARY_OP` site's guard on the operands (see `dunder_note`), or a
@@ -576,9 +581,6 @@ fn callees_at(
             }
         }
     }
-    for entry in &mut seen {
-        entry.2 = entry.2.max(1);
-    }
     seen
 }
 
@@ -681,7 +683,8 @@ pub(super) fn plan(
                 &mut left,
             ) {
                 Ok(mut p) => {
-                    p.classes = classes;
+                    p.classes = classes.max(1);
+                    p.bound_to_receiver = classes > 0;
                     note(code, pc, "inlined", &callee.qualname);
                     let start = call_start(code, ext, pc, depths[pc]) as usize;
                     plans.need = plans.need.max(start + 2 + p.need);
@@ -949,7 +952,8 @@ fn admit(
                         }
                         let n = call_argc(code, ext, pc);
                         if let Ok(mut p) = admit(&g, &c, self_slot, n, names, poly, path, budget) {
-                            p.classes = classes;
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
                             let start = nlocals + call_start(code, ext, pc, depths[pc]) as usize;
                             inner_need = inner_need.max(start + 2 + p.need);
                             chosen.push(p);
@@ -992,7 +996,8 @@ fn admit(
                             path,
                             budget,
                         ) {
-                            p.classes = classes;
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
                             let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
                             inner_need = inner_need.max(start + 2 + p.need);
                             chosen.push(p);
@@ -1040,6 +1045,7 @@ fn admit(
         dunder: None,
         getter: None,
         classes: 1,
+        bound_to_receiver: false,
     })
 }
 
@@ -1492,7 +1498,10 @@ impl<'a> Lower<'a> {
             return None;
         }
         let plans = self.plan_at(call_pc)?;
-        if !plans.iter().all(|p| p.has_self && p.dunder.is_none()) {
+        if !plans
+            .iter()
+            .all(|p| p.has_self && p.dunder.is_none() && p.bound_to_receiver)
+        {
             return None;
         }
         for i in &ins[attr_pc + 1..last_arg] {

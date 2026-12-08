@@ -6551,6 +6551,17 @@ branch and pull request.
     text and common codec names skip normalization. Wrapping a `BytesIO`,
     writing and flushing went from 39,241 instructions to 31,831 (CPython
     20,466); `open` with an explicit encoding shares the faster check.
+  - A class method called through an instance or a class (`self.cm(x)`,
+    `cls.cm(x)`) was lowered as a fused method call, whose guards take
+    only a receiver bound as `self`: they failed on every call, which
+    then loaded the method on the slow path and ran it as a separate
+    frame. The fused call now takes only functions the method load
+    resolved as plain methods, so a class method's call runs its body in
+    line behind the ordinary load, and the frame JIT's method load reads
+    the site's static- and class-method memo before its other lanes. A
+    loop calling `self.cm(i)` went from 629 instructions an iteration to
+    345, `cls.cm(i)` from 506 to 323, and `self.sm(i)` from 340 to 279
+    (a plain method call stays at 101; CPython 921, 930, 660 and 509).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

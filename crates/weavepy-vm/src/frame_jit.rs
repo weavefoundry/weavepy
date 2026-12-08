@@ -10460,6 +10460,13 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
             (*st).stack.add(s.len as usize).write(recv);
             return 0;
         }
+        // A class's static or class method (as `method_slow` finds it,
+        // without its other lanes' checks).
+        if let Object::Instance(inst) = &*top {
+            if s.desc.is_some() && method_desc_hit(st, s, top, inst) {
+                return 0;
+            }
+        }
         // A native stream's method of the kind the site loaded it for (as
         // `method_slow` finds it, without its other lanes' checks).
         if let (Object::File(_), Some((want, f))) = (&*top, &s.stream) {
@@ -10554,6 +10561,56 @@ unsafe fn method_descr(st: *mut State, s: &mut MethodSite) -> Option<u32> {
 /// of a callable a slot holds), at its position in the class's slot
 /// layout: a data descriptor, which no instance entry shadows.
 const OWN_SLOT: u64 = 2;
+
+/// A `staticmethod` or `classmethod` (or cached-method wrapper) the site
+/// loaded last, while the class version holds and the instance can't
+/// shadow it: its function in the receiver's slot, and the class, the
+/// receiver or an empty self slot above it. `false`, changing nothing,
+/// otherwise.
+///
+/// # Safety
+///
+/// As [`h_method`]'s, `top` the receiver's slot and `inst` its instance.
+#[inline(always)]
+unsafe fn method_desc_hit(
+    st: *mut State,
+    s: &MethodSite,
+    top: *mut Object,
+    inst: &Rc<crate::types::PyInstance>,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Some((ver, binds, func)) = &s.desc else {
+            return false;
+        };
+        let cls = inst.cls_raw();
+        let code = &*s.code;
+        if *ver != cls.attr_version.get()
+            || !droppable(&*top)
+            || !Interpreter::default_getattribute(cls)
+            || crate::inst_may_shadow(inst, code, code.instructions[s.pc as usize].arg)
+        {
+            return false;
+        }
+        if *binds == DESC_INSTANCE {
+            // (The receiver moves up.)
+            let f = crate::clone_hot(func);
+            let recv = top.read();
+            top.write(f);
+            (*st).stack.add(s.len as usize).write(recv);
+            return true;
+        }
+        let self_slot = if *binds == DESC_CLASS {
+            Object::Type(inst.cls())
+        } else {
+            Object::Unbound
+        };
+        let f = crate::clone_hot(func);
+        crate::drop_hot(std::mem::replace(&mut *top, f));
+        (*st).stack.add(s.len as usize).write(self_slot);
+        true
+    }
+}
 
 /// [`h_method`] for a receiver the site's first cache doesn't know.
 #[inline(never)]
@@ -10682,35 +10739,8 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         }
                     }
                 }
-                // A `staticmethod` or `classmethod` the site loaded last, while
-                // the class version holds and the instance can't shadow it:
-                // its function, and the class or an empty self slot.
-                if let Some((ver, binds, func)) = &s.desc {
-                    let cls = inst.cls_raw();
-                    let code = &*s.code;
-                    if *ver == cls.attr_version.get()
-                        && droppable(&*top)
-                        && Interpreter::default_getattribute(cls)
-                        && !crate::inst_may_shadow(inst, code, code.instructions[s.pc as usize].arg)
-                    {
-                        if *binds == DESC_INSTANCE {
-                            // (The receiver moves up.)
-                            let f = crate::clone_hot(func);
-                            let recv = top.read();
-                            top.write(f);
-                            (*st).stack.add(s.len as usize).write(recv);
-                            return 0;
-                        }
-                        let self_slot = if *binds == DESC_CLASS {
-                            Object::Type(inst.cls())
-                        } else {
-                            Object::Unbound
-                        };
-                        let f = crate::clone_hot(func);
-                        crate::drop_hot(std::mem::replace(&mut *top, f));
-                        (*st).stack.add(s.len as usize).write(self_slot);
-                        return 0;
-                    }
+                if method_desc_hit(st, s, top, inst) {
+                    return 0;
                 }
                 // A Python descriptor the site loaded through at this class
                 // version: its `__get__` first (an instance that shadows
