@@ -14060,6 +14060,21 @@ impl Interpreter {
                             break Some(CoreExit::Stop(LeafStop::Step));
                         }
                         handed = pc;
+                        // It left for a block its compile left to this
+                        // loop, and a later compile has since taken the
+                        // code (see `frame_jit::Slot::rewarm`): the
+                        // activation moves to that one (through the other
+                        // copy's switch back, which reads it).
+                        if native.cold_at(pc) {
+                            native.mark_cold(pc);
+                            if ext.is_some_and(|e| !e.frame_jit.is_current(native)) {
+                                break Some(CoreExit::Switch);
+                            }
+                        }
+                    } else if let Some(n) = native {
+                        // (A block left to this loop for never having run
+                        // has run now.)
+                        n.mark_cold(pc);
                     }
                 }
                 // SAFETY: `pc < ninstrs`: checked at entry, and no arm
@@ -15480,6 +15495,19 @@ impl Interpreter {
                                 if ext.frame_jit.get(nlocals).is_some() {
                                     break Some(CoreExit::Switch);
                                 }
+                            }
+                        } else if let (Some(ext), Some(n)) = (ext, native) {
+                            // A loop the code's compile left to this loop
+                            // for never having run: once hot, the code
+                            // compiles again (see `frame_jit::Slot::rewarm`),
+                            // and the activation moves to the new code
+                            // (through the other copy's switch back, which
+                            // reads it).
+                            if n.cold_at(last)
+                                && (!ext.frame_jit.is_current(n)
+                                    || ext.frame_jit.rewarm(code, ext, nlocals, ins.arg.max(1)))
+                            {
+                                break Some(CoreExit::Switch);
                             }
                         }
                     }

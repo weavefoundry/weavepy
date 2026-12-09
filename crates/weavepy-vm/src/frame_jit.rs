@@ -426,6 +426,16 @@ pub(crate) struct Native {
     _caches: Caches,
     /// Where each pc enters (see [`ROUTE_NONE`]): the code addresses it.
     _route: Box<[u32]>,
+    /// By pc: the instructions of the blocks left to the core loop for
+    /// never having run before the compile, while the code may compile
+    /// again once they are hot (see [`Slot::rewarm`]). Empty otherwise.
+    cold: Box<[bool]>,
+    /// By pc: the instructions of those blocks the core loop has run
+    /// since (see [`Self::mark_cold`]).
+    seen: Box<[AtomicBool]>,
+    /// The latest compile of the same code, once one replaced this (see
+    /// [`Slot::rewarm`]): null while this is the code's current form.
+    newer: std::sync::atomic::AtomicPtr<Native>,
 }
 
 /// The per-site caches a lowering allocates, which its code addresses.
@@ -548,6 +558,51 @@ impl Native {
         self.entries
             .get(pc)
             .is_some_and(|e| e.load(Ordering::Relaxed))
+    }
+
+    /// The code's current native form: this one, or the later compile that
+    /// replaced it (for a caller's site that cached this one).
+    #[inline(always)]
+    pub(crate) fn latest(&self) -> &Native {
+        let p = self.newer.load(Ordering::Relaxed);
+        if p.is_null() {
+            return self;
+        }
+        // SAFETY: a later compile lives in the same slot's cells, as long
+        // as this one does.
+        unsafe { &*p }
+    }
+
+    /// The core loop runs the instruction at `pc`: if this compile left
+    /// its block out for never having run, it has now (what a later
+    /// compile goes by, see [`Prune::Later`]).
+    #[inline(always)]
+    pub(crate) fn mark_cold(&self, pc: usize) {
+        if self.cold.get(pc) == Some(&true) {
+            self.mark_seen(pc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_seen(&self, pc: usize) {
+        if let Some(s) = self.seen.get(pc) {
+            if !s.load(Ordering::Relaxed) {
+                s.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether the core loop has run any block this compile left out.
+    fn any_cold_seen(&self) -> bool {
+        self.seen.iter().any(|s| s.load(Ordering::Relaxed))
+    }
+
+    /// Whether the instruction at `pc` is in a block this compile left to
+    /// the core loop that a later compile may take (see [`Slot::rewarm`]).
+    #[inline(always)]
+    pub(crate) fn cold_at(&self, pc: usize) -> bool {
+        self.cold.get(pc).copied().unwrap_or(false)
     }
 
     /// The stack capacity a suspended generator's short resume needs (see
@@ -678,6 +733,132 @@ pub(crate) struct Slot {
     /// `try_early`): `0` until its first count, `u32::MAX` once it has
     /// had its look.
     early_at: AtomicU32,
+    /// The native code activations enter: the first compile's, or the
+    /// latest later one's (see [`Self::rewarm`]). Null until one is
+    /// published. (Earlier ones stay alive in their cells: running
+    /// activations and callers' sites may still be in them.)
+    cur: std::sync::atomic::AtomicPtr<Native>,
+    /// The later compiles (see [`Self::rewarm`]), in order.
+    newer: [std::sync::OnceLock<Box<Native>>; MAX_RECOMPILES],
+    /// How many later compiles have started.
+    regen: AtomicU8,
+    /// The heat of the blocks the current compile left to the core loop
+    /// (see [`Self::rewarm`]).
+    reheat: AtomicU32,
+    /// Whether activations made the code hot for its first compile (a
+    /// loop otherwise): see [`Prune`].
+    by_calls: AtomicBool,
+    /// The activations counted before the first compile, up to two (see
+    /// [`Prune::Evidence`]).
+    calls: AtomicU8,
+}
+
+/// How many times code compiles again for blocks that first ran after a
+/// compile (see [`Slot::rewarm`]).
+const MAX_RECOMPILES: usize = 2;
+
+/// Which of the blocks that never ran before a compile it leaves to the
+/// core loop.
+#[derive(Clone, Copy)]
+pub(crate) enum Prune<'a> {
+    /// None: the code compiles whole.
+    None,
+    /// [`never_ran_blocks`]'s (code its activations made hot: those are
+    /// mostly the paths its work never takes); `rewarm` while a later
+    /// compile may take the ones that get hot after all.
+    All { rewarm: bool },
+    /// Code a loop made hot: those of [`never_ran_blocks`]'s whose
+    /// lowering depends on what their sites have seen (a call or an
+    /// attribute load, which compile to their general helpers without it:
+    /// a loop the code reaches after the loop that made it hot ran its
+    /// `d.get(k)` at more than three times the instructions). In the
+    /// code's first activation, also the blocks after the loop that made
+    /// it hot (`after`, the end of the outermost loop around it) none of
+    /// whose sites has seen anything: the activation hasn't got there
+    /// yet. The core loop
+    /// runs them, filling their sites' caches, and a later compile takes
+    /// the ones that ran.
+    Evidence { after: usize },
+    /// A later compile: the blocks the one before left out (`cold`, by
+    /// instruction) that the core loop still hasn't run (`seen`).
+    Later {
+        cold: &'a [bool],
+        seen: &'a [AtomicBool],
+        rewarm: bool,
+    },
+}
+
+impl Prune<'_> {
+    fn rewarms(self) -> bool {
+        matches!(
+            self,
+            Prune::All { rewarm: true }
+                | Prune::Evidence { .. }
+                | Prune::Later { rewarm: true, .. }
+        )
+    }
+}
+
+/// The last instruction of the outermost loop around the back edge at
+/// `last`.
+fn outermost_loop_end(code: &CodeObject, last: usize) -> usize {
+    let mut end = last;
+    loop {
+        let wider = code
+            .instructions
+            .iter()
+            .enumerate()
+            .skip(end + 1)
+            .filter(|(j, i)| {
+                i.op == OpCode::JumpBackward && (j + 1).saturating_sub(i.arg as usize) <= end
+            })
+            .map(|(j, _)| j)
+            .next_back();
+        match wider {
+            Some(j) => end = j,
+            None => return end,
+        }
+    }
+}
+
+/// The block starts `prune` leaves to the core loop.
+fn pruned_blocks(code: &CodeObject, starts: &[bool], prune: Prune<'_>) -> Vec<bool> {
+    let n = starts.len();
+    match prune {
+        Prune::None => vec![false; n],
+        Prune::All { .. } => never_ran_blocks(code, starts),
+        Prune::Later { cold, seen, .. } => (0..n)
+            .map(|pc| {
+                starts[pc]
+                    && cold.get(pc) == Some(&true)
+                    && !seen.get(pc).is_some_and(|s| s.load(Ordering::Relaxed))
+            })
+            .collect(),
+        Prune::Evidence { after } => {
+            use weavepy_compiler::InlineCache as IC;
+            let mut out = never_ran_blocks(code, starts);
+            let site = |op: OpCode| {
+                matches!(
+                    op,
+                    OpCode::Call
+                        | OpCode::CallKw
+                        | OpCode::LoadAttr
+                        | OpCode::LoadMethodAttr
+                        | OpCode::LoadSuperAttr
+                )
+            };
+            for start in (0..n).filter(|&pc| starts[pc]) {
+                let end = (start + 1..n).find(|&k| starts[k]).unwrap_or(n);
+                let ins = &code.instructions[start..end];
+                out[start] = ins.iter().any(|i| site(i.op))
+                    && (out[start]
+                        || (start > after
+                            && (start..end)
+                                .all(|k| matches!(code.caches.get(k as u32), IC::Empty))));
+            }
+            out
+        }
+    }
 }
 
 impl Slot {
@@ -686,16 +867,135 @@ impl Slot {
     #[inline(always)]
     /// The locals count the native code was compiled for, if compiled.
     pub(crate) fn compiled_nlocals(&self) -> Option<usize> {
-        match self.native.get() {
-            Some(Some(n)) => Some(n.nlocals),
-            _ => None,
+        self.current().map(|n| n.nlocals)
+    }
+
+    /// The published native code, the latest compile's.
+    #[inline(always)]
+    fn current(&self) -> Option<&Native> {
+        let p = self.cur.load(Ordering::Acquire);
+        // SAFETY: `cur` is null or points into one of this slot's cells,
+        // which hold their boxes as long as the slot lives.
+        unsafe { p.as_ref() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, nlocals: usize) -> Option<&Native> {
+        self.current().filter(|n| n.nlocals == nlocals)
+    }
+
+    /// Whether `native` is the code activations enter now (not one a
+    /// later compile replaced).
+    #[inline(always)]
+    pub(crate) fn is_current(&self, native: &Native) -> bool {
+        std::ptr::eq(self.cur.load(Ordering::Relaxed), native)
+    }
+
+    /// Count `weight` of heat for the blocks the current compile left to
+    /// the core loop because they hadn't run (see [`Prune`]): a back edge
+    /// the core loop ran in one counts its loop's instructions, an entry
+    /// from native code a tenth of the code's. At half the heat a first
+    /// compile takes, the code compiles again, with what the core loop's
+    /// runs of those blocks left in their sites' caches; [`MAX_RECOMPILES`]
+    /// times at most, the last one whole when a loop made the code hot.
+    /// `true` when this call published a later compile: the caller's
+    /// activation moves to it at its next reload.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rewarm(
+        &self,
+        code: &CodeObject,
+        ext: &CodeConstObjects,
+        nlocals: usize,
+        weight: u32,
+    ) -> bool {
+        let before = self.cur.load(Ordering::Relaxed);
+        if before.is_null() {
+            return false;
+        }
+        if self.pending.busy() {
+            self.poll_pending(code);
+            return self.cur.load(Ordering::Relaxed) != before;
+        }
+        let regen = self.regen.load(Ordering::Relaxed);
+        if usize::from(regen) >= MAX_RECOMPILES {
+            return false;
+        }
+        let n = code.instructions.len() as u32;
+        let h = self.reheat.load(Ordering::Relaxed).saturating_add(weight);
+        let due = hot().saturating_mul(n) / 2;
+        if h < due {
+            self.reheat.store(h, Ordering::Relaxed);
+            return false;
+        }
+        // (A busy worker, start-up or an import: another look a tenth of
+        // the way on.)
+        if background::saturated() || !crate::tier2::frame_compile_allowed(hot(), hot()) {
+            self.reheat.store(due - due / 10, Ordering::Relaxed);
+            return false;
+        }
+        self.reheat.store(0, Ordering::Relaxed);
+        // (Nothing it left out is known to have run: the same code again.)
+        if !self.current().is_some_and(Native::any_cold_seen) {
+            return false;
+        }
+        self.regen.store(regen + 1, Ordering::Relaxed);
+        if stats::enabled() {
+            eprintln!(
+                "frame jit: {} compiles again ({})",
+                code.qualname,
+                regen + 1
+            );
+        }
+        // (The heat that made the code hot decides what the compile
+        // leaves out, not this trigger's.)
+        self.compile_now(code, ext, nlocals, Heat::Step);
+        self.cur.load(Ordering::Relaxed) != before
+    }
+
+    /// After a publish: a later compile's code takes the calls that enter
+    /// the code directly.
+    fn published(&self, code: &CodeObject, compiled: bool) {
+        if compiled && self.regen.load(Ordering::Relaxed) != 0 {
+            if let Some(n) = self.current() {
+                records::renote_direct(code, n);
+            }
         }
     }
 
-    pub(crate) fn get(&self, nlocals: usize) -> Option<&Native> {
-        match self.native.get() {
-            Some(Some(n)) if n.nlocals == nlocals => Some(n),
-            _ => None,
+    /// What the next compile leaves to the core loop (see [`Prune`]), for
+    /// code `at` made hot.
+    fn prune_for(&self, code: &CodeObject, at: Heat) -> Prune<'_> {
+        let first = self.native.get().is_none();
+        if first {
+            self.by_calls
+                .store(matches!(at, Heat::Call), Ordering::Relaxed);
+        }
+        let by_calls = self.by_calls.load(Ordering::Relaxed);
+        // (A generator's body compiles once: its steps enter native code
+        // through their own lanes, which settle on the code they find.)
+        let more = usize::from(self.regen.load(Ordering::Relaxed)) < MAX_RECOMPILES
+            && !(code.is_generator || code.is_coroutine || code.is_async_generator);
+        match self.current().filter(|_| !first) {
+            // (A loop's code compiles whole the last time, as it did
+            // before any of this: what its activation still hasn't
+            // reached has no later compile to wait for.)
+            Some(n) if more || by_calls => Prune::Later {
+                cold: &n.cold,
+                seen: &n.seen,
+                rewarm: more,
+            },
+            Some(_) => Prune::None,
+            None if by_calls => Prune::All { rewarm: more },
+            None if more => Prune::Evidence {
+                after: match at {
+                    Heat::BackEdge(last) if self.calls.load(Ordering::Relaxed) <= 1 => {
+                        outermost_loop_end(code, last)
+                    }
+                    _ => usize::MAX,
+                },
+            },
+            None => Prune::None,
         }
     }
 
@@ -724,9 +1024,15 @@ impl Slot {
                 0 => {
                     let add = (n / tuning().call_div).max(1);
                     self.call_heat.store(add, Ordering::Relaxed);
+                    self.calls.store(1, Ordering::Relaxed);
                     add
                 }
-                add => add,
+                add => {
+                    if self.calls.load(Ordering::Relaxed) < 2 {
+                        self.calls.store(2, Ordering::Relaxed);
+                    }
+                    add
+                }
             },
         };
         // (A racing thread losing a count is harmless.)
@@ -1024,7 +1330,26 @@ impl Slot {
     /// or generate it here when none takes it.
     fn compile_now(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) {
         let t0 = stats::enabled().then(std::time::Instant::now);
-        let Some(lowered) = compile(code, ext, nlocals, at) else {
+        let prune = self.prune_for(code, at);
+        if stats::enabled() && prune.rewarms() {
+            let starts = block_starts(
+                code,
+                &weavepy_compiler::cpython_code::compute_startdepths(code),
+            );
+            let cold: Vec<usize> = pruned_blocks(code, &starts, prune)
+                .iter()
+                .enumerate()
+                .filter(|(_, &c)| c)
+                .map(|(pc, _)| pc)
+                .collect();
+            if !cold.is_empty() {
+                eprintln!(
+                    "frame jit: {} leaves the blocks at {cold:?} for a later compile",
+                    code.qualname
+                );
+            }
+        }
+        let Some(lowered) = compile(code, ext, nlocals, prune) else {
             let _ = self.native.set(None);
             return;
         };
@@ -1040,6 +1365,7 @@ impl Slot {
             Err(units) => units,
         };
         let compiled = publish(self, install(parts, units));
+        self.published(code, compiled);
         if let Some(t0) = t0 {
             eprintln!(
                 "frame jit: {} compiled: {} ({} instructions, {:?})",
@@ -1071,6 +1397,7 @@ impl Slot {
                 return;
             }
         };
+        self.published(code, compiled);
         if let Some(t0) = t0 {
             eprintln!(
                 "frame jit: {} compiled: {} ({} instructions, {:?})",
@@ -18019,6 +18346,34 @@ unsafe fn attr_lane(
     }
 }
 
+/// Native code reached a block its compile left to the core loop for
+/// never having run (see [`Prune`]): its heat toward a later compile.
+/// (`regen` names the compile: one a later compile replaced counts
+/// nothing, its callers' sites move to the later one at their next call.)
+unsafe extern "C" fn h_cold(
+    code: *const CodeObject,
+    ext: *const CodeConstObjects,
+    nlocals: u64,
+    regen: u64,
+    pc: u64,
+) {
+    // SAFETY: the code passes its own code and extension, which outlive
+    // its native form.
+    unsafe {
+        let (code, ext) = (&*code, &*ext);
+        if u64::from(ext.frame_jit.regen.load(Ordering::Relaxed)) != regen {
+            if !ext.frame_jit.pending.busy() {
+                return;
+            }
+        } else if let Some(n) = ext.frame_jit.current() {
+            // (The current compile is the caller's.)
+            n.mark_cold(pc as usize);
+        }
+        let weight = (code.instructions.len() as u32 / 10).max(1);
+        ext.frame_jit.rewarm(code, ext, nlocals as usize, weight);
+    }
+}
+
 /// A back edge's GIL countdown (at `countdown`) ran out: the fresh count
 /// when nobody waits for the GIL (see `Interpreter::countdown_out`), or
 /// `0` for the core loop's checkpoint.
@@ -18811,7 +19166,9 @@ unsafe fn direct_call<const CALL: bool>(
             crate::burst_stats::note_decline("binding", &code_rc.qualname);
             return None;
         }
-        let native = &*(native as *const Native);
+        // (A later compile of the callee, if the site cached an earlier
+        // one.)
+        let native = (*(native as *const Native)).latest();
         // (Compiled code goes straight in from here on.)
         if CALL && code_rc.jit_hint.direct_entry() == 0 {
             records::note_direct(code_rc, native, packed);
@@ -25399,7 +25756,12 @@ struct Compile {
 /// Lower `code`; `None` leaves it to the core loop. A compiler panic
 /// turns frame compilation off for the process rather than taking the
 /// interpreter down.
-fn compile(code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) -> Option<Compile> {
+fn compile(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    nlocals: usize,
+    prune: Prune<'_>,
+) -> Option<Compile> {
     if code.instructions.is_empty() || code.instructions.len() > MAX_INSTRUCTIONS {
         return None;
     }
@@ -25412,8 +25774,7 @@ fn compile(code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) 
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Only code that finished many activations shows which of its
         // blocks never run: a loop that got hot partway through its first
-        // activation hasn't reached the code after it yet.
-        let prune = matches!(at, Heat::Call);
+        // activation hasn't reached the code after it yet (see `Prune`).
         compile_with(engine, code, ext, nlocals, &depths, prune)
     }));
     match built {
@@ -25431,7 +25792,7 @@ fn compile_with(
     ext: &CodeConstObjects,
     nlocals: usize,
     depths: &[i64],
-    prune: bool,
+    prune: Prune<'_>,
 ) -> Option<(Vec<Unit>, Parts)> {
     let n = code.instructions.len();
     // The attribute sites' field caches (allocated here if no read has
@@ -25530,6 +25891,7 @@ fn compile_with(
                 whole.entries,
                 whole.caches,
                 route,
+                prune,
             ),
         ));
     };
@@ -25563,7 +25925,7 @@ fn compile_chunks(
     depths: &[i64],
     field_slots: crate::Sites<'_, FieldSlot>,
     ranges: Vec<std::ops::Range<usize>>,
-    prune: bool,
+    prune: Prune<'_>,
     t0: Option<std::time::Instant>,
     mut route: Box<[u32]>,
     plans: &inline::Plans,
@@ -25599,7 +25961,7 @@ fn compile_chunks(
     Some((
         chunks,
         parts(
-            code, nlocals, depths, need, true, chunk_at, entries, caches, route,
+            code, nlocals, depths, need, true, chunk_at, entries, caches, route, prune,
         ),
     ))
 }
@@ -25614,14 +25976,10 @@ struct Estimate {
 
 /// About how many IR instructions lowering `code` takes, and where its
 /// blocks are: enough to choose its chunks without lowering it.
-fn estimate_ir(code: &CodeObject, depths: &[i64], prune: bool) -> Estimate {
+fn estimate_ir(code: &CodeObject, depths: &[i64], prune: Prune<'_>) -> Estimate {
     let starts = block_starts(code, depths);
     let n = starts.len();
-    let never_ran = if prune {
-        never_ran_blocks(code, &starts)
-    } else {
-        vec![false; n]
-    };
+    let never_ran = pruned_blocks(code, &starts, prune);
     let mut sizes = vec![0u32; n];
     let mut total = 0usize;
     let mut block = 0;
@@ -25701,7 +26059,7 @@ fn lower_range(
     depths: &[i64],
     field_slots: crate::Sites<'_, FieldSlot>,
     range: std::ops::Range<usize>,
-    prune: bool,
+    prune: Prune<'_>,
     route: *mut u32,
     plans: &inline::Plans,
     need: usize,
@@ -25873,7 +26231,39 @@ fn publish(slot: &Slot, installed: Result<Native, Box<Parts>>) -> bool {
         Ok(native) => (Some(Box::new(native)), None),
         Err(parts) => (None, Some(parts)),
     };
-    let compiled = slot.native.get_or_init(|| native).is_some();
+    // A later compile (see `Slot::rewarm`): the next cell, and the code
+    // activations enter from here on. (A failed one changes nothing.)
+    if slot.native.get().is_some() {
+        if let Some(native) = native {
+            if let Some(cell) = slot.newer.iter().find(|c| c.get().is_none()) {
+                let n: &Native = cell.get_or_init(|| native);
+                let at = std::ptr::from_ref(n).cast_mut();
+                let earlier = slot
+                    .native
+                    .get()
+                    .and_then(|n| n.as_deref())
+                    .into_iter()
+                    .chain(slot.newer.iter().filter_map(|c| c.get().map(|b| &**b)));
+                for old in earlier {
+                    if !std::ptr::eq(old, n) {
+                        old.newer.store(at, Ordering::Release);
+                    }
+                }
+                slot.cur.store(at, Ordering::Release);
+                drop(rest);
+                return true;
+            }
+        }
+        drop(rest);
+        return false;
+    }
+    let published = slot.native.get_or_init(|| native);
+    if let Some(n) = published {
+        let n: &Native = n;
+        slot.cur
+            .store(std::ptr::from_ref(n).cast_mut(), Ordering::Release);
+    }
+    let compiled = published.is_some();
     drop(rest);
     compiled
 }
@@ -25891,6 +26281,8 @@ struct Parts {
     caches: Caches,
     /// Where each pc enters (see [`ROUTE_NONE`]): the code addresses it.
     route: Box<[u32]>,
+    /// See [`Native::cold`].
+    cold: Box<[bool]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -25904,12 +26296,36 @@ fn parts(
     entries: Vec<bool>,
     caches: Caches,
     route: Box<[u32]>,
+    prune: Prune<'_>,
 ) -> Parts {
+    // The blocks left to the core loop that a later compile may take, by
+    // instruction (see `Native::cold_at`).
+    let cold: Box<[bool]> = if prune.rewarms() {
+        let starts = block_starts(code, depths);
+        let never_ran = pruned_blocks(code, &starts, prune);
+        let mut cur = false;
+        let map: Vec<bool> = (0..starts.len())
+            .map(|pc| {
+                if starts[pc] {
+                    cur = never_ran[pc];
+                }
+                cur
+            })
+            .collect();
+        if map.iter().any(|&c| c) {
+            map.into()
+        } else {
+            Box::default()
+        }
+    } else {
+        Box::default()
+    };
     Parts {
         nlocals,
         chunked,
         chunk_at,
         entries,
+        cold,
         name: code.qualname.to_string(),
         ops: code.instructions.iter().map(|i| i.op).collect(),
         depths: depths.into(),
@@ -25941,6 +26357,9 @@ impl Parts {
             need: self.need,
             _caches: self.caches,
             _route: self.route,
+            seen: self.cold.iter().map(|_| AtomicBool::new(false)).collect(),
+            cold: self.cold,
+            newer: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 }
@@ -26264,7 +26683,7 @@ struct Lower<'a> {
     never_ran: Vec<bool>,
     /// Whether to leave the blocks that never ran to the core loop (see
     /// `compile`).
-    prune: bool,
+    prune: Prune<'a>,
     /// Which instructions start blocks, in the whole code.
     starts: Vec<bool>,
     /// The instructions this lowering covers: the whole code, or a chunk
@@ -26567,7 +26986,7 @@ impl<'a> Lower<'a> {
             bound: vec![false; nlocals],
             blocks: Vec::new(),
             never_ran: Vec::new(),
-            prune: false,
+            prune: Prune::None,
             starts: Vec::new(),
             range,
             sizes: Vec::new(),
@@ -27480,11 +27899,7 @@ impl<'a> Lower<'a> {
             .enumerate()
             .map(|(pc, &s)| (s && self.range.contains(&pc)).then(|| self.b.create_block()))
             .collect();
-        self.never_ran = if self.prune {
-            never_ran_blocks(code, &starts)
-        } else {
-            vec![false; n]
-        };
+        self.never_ran = pruned_blocks(code, &starts, self.prune);
         self.starts = starts;
         // The entry: to the block at the state's pc, when the stack has the
         // block's depth.
@@ -27639,7 +28054,21 @@ impl<'a> Lower<'a> {
         self.last_pc = None;
         self.bound.iter_mut().for_each(|b| *b = false);
         if self.never_ran[start] {
-            // The core loop runs it, as it ran it before (or never).
+            // The core loop runs it, as it ran it before (or never). (An
+            // entry from native code counts toward a later compile, see
+            // `Slot::rewarm`.)
+            if self.prune.rewarms() && !self.inlining() {
+                let (code, ext) = (self.code_ptr(), self.ext_ptr());
+                let nl = self.b.ins().iconst(types::I64, self.nlocals as i64);
+                let regen = self.ext.frame_jit.regen.load(Ordering::Relaxed);
+                let regen = self.b.ins().iconst(types::I64, i64::from(regen));
+                let at = self.b.ins().iconst(types::I64, start as i64);
+                self.call(
+                    h_cold as *const () as usize,
+                    &[code, ext, nl, regen, at],
+                    false,
+                );
+            }
             self.exit(INTERP, start);
             return;
         }

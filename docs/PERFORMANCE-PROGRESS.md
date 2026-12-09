@@ -6819,6 +6819,38 @@ branch and pull request.
     40.8 ms; it read 44.9). `test_builtin_method_sites_first_run_late`
     covers sites first run after the compile, including one that sees
     several kinds of receiver and subclasses.
+  - A sweep of 51 operations, each in a function's only loop and in a
+    loop the function reaches after an earlier loop made it hot
+    (`target/mb/i121`), found the later loop 1.4 to 4 times slower for
+    anything with a call or an attribute read: `d.get(k)` 275 against
+    934 instructions, `l.append(i); l.pop()` 285 against 1,158, a
+    property read 220 against 792. The frame JIT lowers each site by
+    what the interpreter's cache for it has seen, and it compiled code a
+    loop made hot whole, so the later loop's sites got their general
+    helpers for good. Code now compiles again, up to twice. A compile a
+    loop set off leaves out the blocks that haven't run and whose
+    lowering depends on what their call and attribute sites have seen:
+    those with an unresolved global, and in the code's first activation
+    those after the loop none of whose sites has a cache. The core loop
+    runs them and marks each one it reaches; their back edges and their
+    entries from native code count toward another compile, at half the
+    first one's heat, which takes the marked blocks with their caches
+    filled. Code its calls made hot, which already left never-run blocks
+    out, compiles those the same way once they get hot. Earlier compiles
+    stay alive for the activations and callers' sites still in them, and
+    direct calls and the direct entry move to the latest. Later loops
+    now run level with first ones or faster: `d.get(k)` 934 to 213
+    (CPython 465), append and pop 1,158 to 152 (525), a property 792 to
+    161 (441), `t.startswith('a')` 954 to 156 (515), `l.copy()` 2,138 to
+    878 (780). The battery reads 0.997 of the build before by
+    instructions (`heapq_bisect` 0.92, `file_read_binary_chunks` 0.96)
+    and the bench fixtures are level. A first version took an empty
+    cache as "hasn't run" in the later compiles too, which cost
+    `difflib_ops` 4%: a call of a bound `set.__contains__` fills no
+    cache, so blocks that ran every iteration stayed out. Hence the
+    marks. `test_code_first_run_after_compile` covers later loops,
+    branches first taken after the compile, handlers, a generator
+    suspended in a later loop and several receiver kinds at a late site.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

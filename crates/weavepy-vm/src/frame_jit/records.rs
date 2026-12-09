@@ -523,6 +523,25 @@ pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usi
     hint.set_direct(native.func as usize, shape);
 }
 
+/// A later compile of `code` (`native`, see `Slot::rewarm`) takes over the
+/// code's direct entry, if it has one and the compile can serve it (the
+/// earlier compile's stays good otherwise).
+pub(super) fn renote_direct(code: &CodeObject, native: &super::Native) {
+    let hint = &code.jit_hint;
+    let nlocals = code.varnames.len();
+    let room = nlocals.max(native.need);
+    if hint.direct_entry() == 0
+        || !native.chunks.is_empty()
+        || !native.enters_at(0)
+        || native.nlocals != nlocals
+        || room > 0x1fff
+    {
+        return;
+    }
+    let shape = hint.direct_shape() & !(0x1fff << 4) | (room as u32) << 4;
+    hint.set_direct(native.func as usize, shape);
+}
+
 /// Move `n` (at most [`FAST_ARGS`]) values, without a call to `memcpy`.
 ///
 /// # Safety
