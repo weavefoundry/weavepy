@@ -6950,6 +6950,51 @@ branch and pull request.
     covers dicts with removed keys, subclasses and ordered dicts, size
     and key changes under a loop (the errors and their messages),
     iterators that stay exhausted, and appends of every kind of value.
+  - `enumerate`, `zip` and `map` loops went through three to five layers
+    a step. A sweep of 26 adapter loops (`target/mb/i125/mp.py`: a `for`
+    over each adapter of a 64-item list) found `map(len, rows)` at 1.30
+    times CPython and `map(abs, xs)` at 1.33, with `enumerate` and `zip`
+    ahead over long lists but behind over short ones, where their
+    constructors (the general type call, an argument tuple and a kind
+    test for each iterable) cost more than the loop.
+    `enumerate(seq)` and `zip(a, b)` of lists and tuples now construct
+    through the site's quick constructor, as `iter` and `reversed`
+    already did: the cursors are built straight from the operands. A
+    loop's pair step reads the inner list or tuple cursor in place
+    (`for i, x in enumerate(l)` writes the item and the count to the two
+    stores without building the pair; `for a, b in zip(x, y)` likewise),
+    and an exhausted loop's own adapter is freed directly with its
+    cursors. Four items under `enumerate` went 2,396 to 1,505
+    instructions in the container (CPython 1,968) and under `zip` 3,489
+    to 2,187 (2,637); 64 items 17,907 to 12,989 (26,653) and 25,010 to
+    17,891 (29,269).
+    A `for` over `map(f, seq)` steps in place for every callback that
+    runs no frame: the compiled loop asks the map for its next result
+    directly, which reads the list or tuple cursor by index (the peek
+    and advance through the general cursor cost 47 instructions an
+    item) and calls a builtin through its leaf kernel, a type through
+    its quick constructor, or a compiled leaf function. The kind of a
+    builtin was looked up in a four-entry table of weak pointers on
+    every call (69 instructions); the entry that answered last is asked
+    first. Over 64 items `map(len, rows)` went 37,516 to 25,874
+    (CPython 28,806), `map(abs, xs)` 36,840 to 25,154 (27,654),
+    `map(str, xs)` 43,760 to 35,162 (59,325), `map(int, strs)` 44,497
+    to 36,016 (45,525), a lambda 42,494 to 35,309 (51,679),
+    `map(str.upper, names)` 59,282 to 47,420 (42,389) and
+    `map(itemgetter(0), pairs)` 41,155 to 33,855 (26,911).
+    What's left in this sweep: `map` with an `itemgetter` 1.26 and with
+    an unbound method 1.12 (each call still goes through the general
+    callback), `sum(map(len, rows))` 1.28 (the sink's own step, not the
+    loop's), `filter(None, xs)` 1.06 and a `deque` loop 1.05.
+    `test_enumerate_and_zip_loops_when_hot` covers start values, nested
+    targets, sources that grow or shrink under the loop, `strict`,
+    iterators and cursors kept past their loop, one site over several
+    kinds of source, and items that die with a temporary sequence;
+    `test_map_loops_with_callbacks_when_hot` covers builtins, types,
+    Python functions, getters, partials, bound methods and callable
+    instances, one site over several callbacks, a callback that raises
+    partway (the rest of the source is left) or raises `StopIteration`,
+    a source that grows under its loop and a cursor shared with the map.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

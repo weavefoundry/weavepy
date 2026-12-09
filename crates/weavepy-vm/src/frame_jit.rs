@@ -3825,6 +3825,17 @@ unsafe extern "C" fn h_for_iter_lazy(
         let Object::LazyIter(l) = &*it else {
             return h_for_iter_rest(st, it, out, pc);
         };
+        // `map(f, xs)` over a list's or tuple's cursor (`map(len, rows)`,
+        // `map(str, xs)`): the callback run in place on the next item, as
+        // the general quiet step below runs it (which takes every other
+        // source, the end, and a call that declines or would raise),
+        // without that step's layers.
+        if let Some(state @ crate::object::LazyIterKind::Map { .. }) = l.state.peek_mut() {
+            if let Some(r) = (*(*st).interp).map_seq_step(state) {
+                out.write(r);
+                return 1;
+            }
+        }
         if let Some(v) = l
             .state
             .peek_mut()
@@ -6205,6 +6216,57 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                         }
                     }
                 }
+                // `enumerate` over a list's or tuple's cursor: the count
+                // and the next item, read in place (any other source, and
+                // a count past the machine word, below).
+                if let PyIterator::Enumerate {
+                    inner,
+                    count,
+                    count_big: None,
+                } = &mut *iter
+                {
+                    if let (Some(src), Some(next)) = (inner.peek_mut(), count.checked_add(1)) {
+                        // (At the end: whether the sequence lives on.)
+                        let (item, kept) = match src {
+                            PyIterator::List {
+                                items,
+                                index,
+                                owner: None,
+                            } => match items.peek() {
+                                Some(xs) => match xs.get(*index) {
+                                    Some(v) => {
+                                        *index += 1;
+                                        (Some(crate::clone_hot(v)), false)
+                                    }
+                                    None => (None, Rc::strong_count(items) > 1),
+                                },
+                                None => (None, false),
+                            },
+                            PyIterator::Tuple { items, index } => match items.get(*index) {
+                                Some(v) => {
+                                    *index += 1;
+                                    (Some(crate::clone_hot(v)), false)
+                                }
+                                None => {
+                                    (None, crate::shared_value::ThinArc::strong_count(items) > 1)
+                                }
+                            },
+                            _ => (None, false),
+                        };
+                        if let Some(v) = item {
+                            out.write(v);
+                            out.add(1)
+                                .write(Object::Int(std::mem::replace(count, next)));
+                            return 0;
+                        }
+                        // The end of a loop's own `enumerate` over its own
+                        // cursor: it leaves the stack here, its release
+                        // freeing nothing else.
+                        if kept && Rc::strong_count(rc) == 1 && Rc::strong_count(inner) == 1 {
+                            return retire_cursor(it);
+                        }
+                    }
+                }
                 match iter {
                     PyIterator::List {
                         items,
@@ -6262,27 +6324,64 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                     },
                 }
             }
-            Object::LazyIter(l) => match fresh_pair(st, it) {
-                Some(pair) => pair,
-                // A `zip` (or an `enumerate` over one) at the end of its
-                // first plain sequence, whose release runs nothing: it
-                // leaves the stack, and the loop ends.
-                None if crate::seqiter::lazy_stop_quietly(l) => {
-                    drop(it.read());
-                    return 2;
-                }
-                // `enumerate(gen)`, or a `zip` with a generator among its
-                // two sources: each generator stepped by its native code.
-                None if !(*st).sw.is_null() => {
-                    let s = &mut *st;
-                    let interp = &mut *s.interp.cast_mut();
-                    match interp.lazy_gen_pair(l, s.snap_gen, s.maybe_dead, s.depth_cell) {
-                        Some(pair) => pair,
-                        None => return 3,
+            Object::LazyIter(l) => {
+                // A `zip` of two lists' or tuples' cursors with an item
+                // left in each: both read in place.
+                if let Some(crate::object::LazyIterKind::Zip {
+                    iters,
+                    held,
+                    strict,
+                    ..
+                }) = l.state.peek_mut()
+                {
+                    if let ([Object::Iter(ca), Object::Iter(cb)], true) =
+                        (iters.as_slice(), held.is_empty())
+                    {
+                        if !Rc::ptr_eq(ca, cb) {
+                            if let (Some(ia), Some(ib)) = (ca.peek_mut(), cb.peek_mut()) {
+                                if let Some((x, y)) = crate::seqiter::seq_cursor_pair(ia, ib) {
+                                    out.write(y);
+                                    out.add(1).write(x);
+                                    return 0;
+                                }
+                                // The end of a loop's own `zip` over
+                                // cursors of its own (a strict one's
+                                // lengths are the general step's to
+                                // compare): it leaves the stack here.
+                                if !*strict
+                                    && Rc::strong_count(l) == 1
+                                    && Rc::strong_count(ca) == 1
+                                    && Rc::strong_count(cb) == 1
+                                    && crate::seqiter::seq_cursor_pair_ended(ia, ib)
+                                {
+                                    return retire_cursor(it);
+                                }
+                            }
+                        }
                     }
                 }
-                None => return 3,
-            },
+                match fresh_pair(st, it) {
+                    Some(pair) => pair,
+                    // A `zip` (or an `enumerate` over one) at the end of its
+                    // first plain sequence, whose release runs nothing: it
+                    // leaves the stack, and the loop ends.
+                    None if crate::seqiter::lazy_stop_quietly(l) => {
+                        drop(it.read());
+                        return 2;
+                    }
+                    // `enumerate(gen)`, or a `zip` with a generator among its
+                    // two sources: each generator stepped by its native code.
+                    None if !(*st).sw.is_null() => {
+                        let s = &mut *st;
+                        let interp = &mut *s.interp.cast_mut();
+                        match interp.lazy_gen_pair(l, s.snap_gen, s.maybe_dead, s.depth_cell) {
+                            Some(pair) => pair,
+                            None => return 3,
+                        }
+                    }
+                    None => return 3,
+                }
+            }
             _ => return 3,
         };
         out.write(pair.1);
@@ -21916,6 +22015,9 @@ pub(crate) struct TypeSite {
     /// [`crate::seqiter::type_site_quick`]), tried ahead of the general
     /// pure constructors.
     quick: Option<fn(&Object) -> Option<Object>>,
+    /// The same for a call with two arguments (see
+    /// [`crate::seqiter::type_site_quick2`]).
+    quick2: Option<fn(&Object, &Object) -> Option<Object>>,
 }
 
 /// [`h_call`] at a site settled on a builtin type `site` names: the callee
@@ -21946,9 +22048,10 @@ unsafe extern "C" fn h_call_type(
         if hit && !s.sw.is_null() {
             let args = std::slice::from_raw_parts(base.add(start + 2), site.argc);
             let interp = &*s.interp;
-            let quick = match site.quick {
-                Some(q) => q(&*base.add(start + 2)),
-                None => None,
+            let quick = match (site.quick, site.quick2) {
+                (Some(q), _) => q(&*base.add(start + 2)),
+                (None, Some(q)) => q(&*base.add(start + 2), &*base.add(start + 3)),
+                _ => None,
             };
             // (A generator is no pure constructor's: `list(x for x in xs)`
             // goes straight to the lane below.)
@@ -34339,11 +34442,17 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
+            let quick2 = if argc == 2 {
+                crate::seqiter::type_site_quick2(&cls)
+            } else {
+                None
+            };
             let site = Box::new(TypeSite {
                 cls,
                 argc,
                 direct,
                 quick,
+                quick2,
             });
             let at = std::ptr::from_ref::<TypeSite>(&site).cast_mut().cast();
             self.type_sites.push(site);

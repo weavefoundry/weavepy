@@ -4848,6 +4848,18 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
         crate::gc_trace::track_built(&obj);
         Some(obj)
     }
+    // `enumerate(xs)` of a list or tuple: the counting iterator over its
+    // cursor, as the constructor builds it.
+    fn quick_enumerate(x: &Object) -> Option<Object> {
+        let inner = seq_cursor_of(x)?;
+        Some(Object::Iter(Rc::new(RefCell::new(
+            crate::object::PyIterator::Enumerate {
+                inner: Rc::new(RefCell::new(inner)),
+                count: 0,
+                count_big: None,
+            },
+        ))))
+    }
     let bt = builtin_types();
     let is = |t: &Rc<TypeObject>| Rc::ptr_eq(cls, t);
     Some(if is(&bt.bool_) {
@@ -4862,9 +4874,112 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
         quick_tuple
     } else if is(&bt.list_) {
         quick_list
+    } else if is(&bt.enumerate_) {
+        quick_enumerate
     } else {
         return None;
     })
+}
+
+/// A list's or tuple's fresh cursor, as `iter()` of it makes one; `None`
+/// for anything else.
+#[inline]
+fn seq_cursor_of(x: &Object) -> Option<crate::object::PyIterator> {
+    match x {
+        Object::List(items) => Some(crate::object::PyIterator::List {
+            items: items.clone(),
+            index: 0,
+            owner: None,
+        }),
+        Object::Tuple(items) => Some(crate::object::PyIterator::Tuple {
+            items: items.clone(),
+            index: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// [`type_site_quick`] for a type called with two arguments: `zip(xs,
+/// ys)` of two lists or tuples, built as [`Interpreter::seq_new_pure`]
+/// builds it, with no walk through the general constructor's sources.
+pub(crate) fn type_site_quick2(
+    cls: &Rc<TypeObject>,
+) -> Option<fn(&Object, &Object) -> Option<Object>> {
+    fn quick_zip(x: &Object, y: &Object) -> Option<Object> {
+        let (a, b) = (seq_cursor_of(x)?, seq_cursor_of(y)?);
+        Some(lazy(LazyIterKind::Zip {
+            iters: vec![
+                Object::Iter(Rc::new(RefCell::new(a))),
+                Object::Iter(Rc::new(RefCell::new(b))),
+            ],
+            strict: false,
+            result: None,
+            spare: None,
+            held: Vec::new(),
+            distinct: None,
+        }))
+    }
+    Rc::ptr_eq(cls, &builtin_types().zip_).then_some(quick_zip)
+}
+
+/// Whether one of two lists' or tuples' cursors is at its end while both
+/// sequences live on elsewhere, so a two-source `zip` nothing else holds,
+/// over cursors of its own, ends here and its release frees nothing else
+/// (the item its general step would take from the first before finding
+/// the second's end goes unseen).
+#[inline]
+pub(crate) fn seq_cursor_pair_ended(
+    ia: &mut crate::object::PyIterator,
+    ib: &mut crate::object::PyIterator,
+) -> bool {
+    use crate::object::PyIterator;
+    let live = |c: &PyIterator| match c {
+        PyIterator::List { items, .. } => Rc::strong_count(items) > 1,
+        PyIterator::Tuple { items, .. } => crate::shared_value::ThinArc::strong_count(items) > 1,
+        _ => false,
+    };
+    if !live(ia) || !live(ib) {
+        return false;
+    }
+    let (Some((xs, i)), Some((ys, j))) = (seq_cursor(ia), seq_cursor(ib)) else {
+        return false;
+    };
+    xs.get(*i).is_none() || ys.get(*j).is_none()
+}
+
+/// The next item of a list's or tuple's cursor, not taken (see
+/// [`seq_cursor_skip`]); `None` for any other iterator, or at its end.
+#[inline(always)]
+pub(crate) fn seq_cursor_item(c: &Rc<RefCell<crate::object::PyIterator>>) -> Option<Object> {
+    // SAFETY: a read that runs no code; the view ends with this call.
+    let (xs, i) = seq_cursor(unsafe { c.peek_mut() }?)?;
+    xs.get(*i).map(crate::clone_hot)
+}
+
+/// Step a list's or tuple's cursor past the item [`seq_cursor_item`]
+/// found.
+#[inline(always)]
+pub(crate) fn seq_cursor_skip(c: &Rc<RefCell<crate::object::PyIterator>>) {
+    // SAFETY: as above.
+    if let Some((_, i)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
+        *i += 1;
+    }
+}
+
+/// The next items of two distinct lists' or tuples' cursors, both taken;
+/// `None` (neither taken) unless both are such cursors with an item left.
+#[inline(always)]
+pub(crate) fn seq_cursor_pair(
+    ia: &mut crate::object::PyIterator,
+    ib: &mut crate::object::PyIterator,
+) -> Option<(Object, Object)> {
+    let (Some((xs, i)), Some((ys, j))) = (seq_cursor(ia), seq_cursor(ib)) else {
+        return None;
+    };
+    let pair = (crate::clone_hot(xs.get(*i)?), crate::clone_hot(ys.get(*j)?));
+    *i += 1;
+    *j += 1;
+    Some(pair)
 }
 
 /// [`builtin_ctor_pure`]'s arms for the builtin types `builtin_types`
@@ -6877,7 +6992,12 @@ fn native_key_eq(a: &Object, b: &Object) -> Option<bool> {
 #[inline]
 fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
     // SAFETY: a read that runs no code; the view ends with this call.
-    unsafe { c.peek() }?.pure_peek()
+    let cur = unsafe { c.peek_mut() }?;
+    // (A list's or tuple's cursor, the commonest, indexed directly.)
+    if let Some(v) = seq_cursor(cur).and_then(|(xs, i)| xs.get(*i)) {
+        return Some(crate::clone_hot(v));
+    }
+    cur.pure_peek()
 }
 
 /// The next items of two distinct plain cursors (a list's, a tuple's or a
@@ -6904,7 +7024,15 @@ fn cursor_pair_next(
 #[inline]
 fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     // SAFETY: as above; the item was found ready.
-    unsafe { c.peek_mut() }?.pure_skip().then_some(())
+    let cur = unsafe { c.peek_mut() }?;
+    // (A list's or tuple's cursor, as `cursor_peek` reads it.)
+    if let Some((xs, i)) = seq_cursor(cur) {
+        if *i < xs.len() {
+            *i += 1;
+            return Some(());
+        }
+    }
+    cur.pure_skip().then_some(())
 }
 
 /// Whether [`Interpreter::pure_callback`] could run `func` at all: not a
@@ -6974,11 +7102,66 @@ impl Interpreter {
         }
     }
 
+    /// One step of a one-source `map` over a list's or tuple's cursor
+    /// with an item left, its callback run in place (a builtin's leaf
+    /// body directly; any other as [`Self::pure_callback_fn`] runs it),
+    /// for a compiled loop's `FOR_ITER`: the general quiet step's (see
+    /// [`Self::lazy_core_next`]) without its layers. `None`, nothing
+    /// taken, for every other state, source and callback, at the end,
+    /// and for a call that declines or would raise.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn map_seq_step(&self, st: &mut LazyIterKind) -> Option<Object> {
+        let LazyIterKind::Map { func, iters, .. } = st else {
+            return None;
+        };
+        let [Object::Iter(c)] = iters.as_slice() else {
+            return None;
+        };
+        // (Each callback's own test first: a builtin's and a type's
+        // need none.)
+        let (v, r);
+        match &*func {
+            Object::Builtin(b) => {
+                v = seq_cursor_item(c)?;
+                r = self
+                    .leaf_call_kind(b)
+                    .and_then(|k| self.leaf_builtin_call(k, b, std::slice::from_ref(&v)))
+                    .and_then(Result::ok)?;
+            }
+            Object::Type(_) => {
+                v = seq_cursor_item(c)?;
+                r = self.pure_callback(func, std::slice::from_ref(&v), true)?;
+            }
+            Object::Function(_) => {
+                if callback_runs_code(func) {
+                    return None;
+                }
+                v = seq_cursor_item(c)?;
+                r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
+            }
+            f => {
+                if !pure_callback_maybe(f) {
+                    return None;
+                }
+                v = seq_cursor_item(c)?;
+                r = self.pure_callback(f, std::slice::from_ref(&v), true)?;
+            }
+        }
+        seq_cursor_skip(c);
+        Some(r)
+    }
+
     /// [`Self::pure_callback`] for an adapter's step, a Python function's
     /// warm leaf entered first and directly (see
     /// [`Self::leaf_fast_call`]).
     #[inline(always)]
-    fn pure_callback_fn(&self, func: &Object, args: &[Object], effects: bool) -> Option<Object> {
+    pub(crate) fn pure_callback_fn(
+        &self,
+        func: &Object,
+        args: &[Object],
+        effects: bool,
+    ) -> Option<Object> {
         #[cfg(feature = "jit")]
         if let Object::Function(f) = func {
             if let Some(r) = self.leaf_fast_call(f, None, args, args.len() == 1) {

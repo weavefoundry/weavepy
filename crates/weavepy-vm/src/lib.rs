@@ -1119,6 +1119,9 @@ pub struct Interpreter {
     /// kind, and the next entry to replace. The weak handles keep the
     /// addresses from being reused while they are remembered.
     leaf_hit: std::cell::RefCell<([LeafKindHit; LEAF_HITS], u8)>,
+    /// The `leaf_hit` entry that answered last, asked first next time
+    /// (`map(len, rows)` asks about one builtin an item).
+    leaf_last: std::cell::Cell<u8>,
     /// The core loop's last native iterator `__next__`, keyed by the
     /// (process-unique) attribute version of the class that resolved it
     /// (see [`Interpreter::core_leaf_next`]): a whole-body leaf with its
@@ -1391,6 +1394,7 @@ impl Default for Interpreter {
             abc_keys: RefCell::new(None),
             abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
+            leaf_last: std::cell::Cell::new(0),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -1559,6 +1563,7 @@ impl Interpreter {
             abc_keys: RefCell::new(None),
             abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
+            leaf_last: std::cell::Cell::new(0),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -38533,9 +38538,23 @@ impl Interpreter {
             return None;
         }
         if let Ok(hit) = self.leaf_hit.try_borrow() {
-            for (w, g, k) in hit.0.iter().flatten() {
-                if std::ptr::eq(w.as_ptr(), Rc::as_ptr(b)) && *g == gen && w.strong_count() > 0 {
-                    return Some(*k);
+            let is = |e: &LeafKindHit| match e {
+                Some((w, g, k))
+                    if std::ptr::eq(w.as_ptr(), Rc::as_ptr(b))
+                        && *g == gen
+                        && w.strong_count() > 0 =>
+                {
+                    Some(*k)
+                }
+                _ => None,
+            };
+            if let Some(k) = is(&hit.0[usize::from(self.leaf_last.get()) % LEAF_HITS]) {
+                return Some(k);
+            }
+            for (i, e) in hit.0.iter().enumerate() {
+                if let Some(k) = is(e) {
+                    self.leaf_last.set(i as u8);
+                    return Some(k);
                 }
             }
         }
