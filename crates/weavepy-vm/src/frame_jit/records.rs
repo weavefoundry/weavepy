@@ -1122,10 +1122,10 @@ pub(super) unsafe extern "C" fn ctor_enter(
         // `__init__` with a direct entry, at its current version: most
         // classes decline on this alone.
         match &*slot {
-            Object::Type(ty) if ty.framed_ctor.get() == ty.attr_version.get() => {
+            Object::Type(ty) if ty.framed_ctor.get() == ty.attr_version.peek() => {
                 ctor_enter_framed(st, slot, call)
             }
-            Object::Type(ty) if ty.store_ctor.get() == ty.attr_version.get() => {
+            Object::Type(ty) if ty.store_ctor.get() == ty.attr_version.peek() => {
                 if ctor_store_lean(st, slot, call) {
                     CTOR_DONE
                 } else {
@@ -1175,7 +1175,7 @@ unsafe fn ctor_store_lean(st: *mut State, slot: *mut Object, call: CallAt) -> bo
             return false;
         };
         let plan = interp.call_plan(plan, ty, argc);
-        if *ver != ty.attr_version.get()
+        if *ver != ty.attr_version.peek()
             || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
         {
             return false;
@@ -1271,7 +1271,7 @@ unsafe extern "C" fn ctor_enter_framed(st: *mut State, slot: *mut Object, call: 
         };
         // SAFETY: GIL-serialized raw read of the function's code cell; only
         // the pointer is compared.
-        if *ver != ty.attr_version.get()
+        if *ver != ty.attr_version.peek()
             || !ctor_framed(plan, code)
             || !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
         {
@@ -1378,7 +1378,7 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
         // SAFETY: a guard-free read of the memoized plan; nothing runs
         // before its last use.
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
-        if *ver != ty.attr_version.get() {
+        if *ver != ty.attr_version.peek() {
             return None;
         }
         let outer = Rc::as_ptr(plan);
@@ -1447,8 +1447,8 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
             let packed = missing | if cells { super::CELLS_BIT as usize } else { 0 };
             note_direct(code, native, packed);
         }
-        if ty.framed_ctor.get() != ty.attr_version.get() && ctor_framed(plan, code) {
-            ty.framed_ctor.set(ty.attr_version.get());
+        if ty.framed_ctor.get() != ty.attr_version.peek() && ctor_framed(plan, code) {
+            ty.framed_ctor.set(ty.attr_version.stamp());
         }
         // Committed: the frame as the core loop's arm has it at the call,
         // the instance made (a collection it sets off may run finalizers).
@@ -1599,7 +1599,7 @@ pub(super) unsafe fn ctor_direct_kw(
         }
         // SAFETY: a guard-free read of the memoized plan.
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
-        if *ver != ty.attr_version.get() || plan.user_new.is_some() || plan.seeds_exception_args {
+        if *ver != ty.attr_version.peek() || plan.user_new.is_some() || plan.seeds_exception_args {
             return None;
         }
         let (init, code) = plan.lean_init.as_ref()?;
@@ -1743,7 +1743,7 @@ pub(super) unsafe fn ctor_ex_direct(
         }
         // SAFETY: a guard-free read of the memoized plan.
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
-        if *ver != ty.attr_version.get() || plan.user_new.is_some() || plan.seeds_exception_args {
+        if *ver != ty.attr_version.peek() || plan.user_new.is_some() || plan.seeds_exception_args {
             return None;
         }
         let (init, code) = plan.lean_init.as_ref()?;

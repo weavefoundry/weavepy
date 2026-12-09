@@ -304,6 +304,191 @@ pub(crate) enum Verdict {
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
 
+/// A class's attribute version ([`TypeObject::attr_version`]): an
+/// [`AttrVersion`] that also knows whether anything may have remembered
+/// one of the class's plain data values under the version it has now.
+///
+/// A read says what it's for. [`Self::get`], the default, is a read that
+/// may stamp anything, a value included, and marks the version *seen*.
+/// [`Self::peek`] is a read for a comparison alone, whose result is kept
+/// nowhere. [`Self::stamp`] is a read for a memo that holds only what
+/// [`TypeObject::bind_version`] could key: functions, descriptors, dunder
+/// entries, the kind of a plain value, an instance's layout, never a
+/// plain value itself. Neither of the two marks it.
+///
+/// A store that replaces one plain data value with another of its kind
+/// ([`TypeObject::bump_attr_version_inert`]) leaves an unseen version
+/// where it is: everything stamped with it still holds. So a class whose
+/// counter is bumped per instance keeps its sites' memos, as long as
+/// none of them remembers the counter.
+#[repr(C)]
+pub struct SeenVersion {
+    /// The version (first: compiled code reads it at the field's offset).
+    ver: std::sync::atomic::AtomicU64,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+/// How many times some class's version went from unseen to seen, a class
+/// was made, or a class joined another's subclasses: while it stands, a
+/// class that found no seen version among its subclasses' has none (see
+/// [`TypeObject::bump_attr_version_inert`]).
+static SEEN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn note_seen_change() {
+    SEEN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl SeenVersion {
+    /// A never-before-used version.
+    pub fn fresh() -> Self {
+        note_seen_change();
+        Self {
+            ver: std::sync::atomic::AtomicU64::new(next_type_version()),
+            seen: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// The version, for any use: it's marked seen.
+    #[inline]
+    #[cfg_attr(all(feature = "seen-trace", unix), track_caller)]
+    pub fn get(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(all(feature = "seen-trace", unix))]
+        seen_trace::note(std::panic::Location::caller());
+        if !self.seen.load(Relaxed) {
+            self.seen.store(true, Relaxed);
+            note_seen_change();
+        }
+        self.ver.load(Relaxed)
+    }
+
+    /// The version, for a comparison alone: what it returns compares
+    /// with a version and goes nowhere else unless the caller says what
+    /// for (see [`Peeked`]).
+    #[inline]
+    pub fn peek(&self) -> Peeked {
+        Peeked(self.ver.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The version, to stamp a memo that holds no plain data value of
+    /// the class's (see the type's docs).
+    #[inline]
+    pub fn stamp(&self) -> u64 {
+        self.ver.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether [`Self::get`] read the version since it last moved.
+    #[inline]
+    pub fn seen(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move to a fresh, never-before-used version, which nothing has
+    /// seen.
+    #[inline]
+    pub fn bump(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ver.store(next_type_version(), Relaxed);
+        self.seen.store(false, Relaxed);
+    }
+}
+
+/// A class's attribute version read without marking it seen
+/// ([`SeenVersion::peek`]). It compares with versions; to hand it on,
+/// the caller names the use: [`Self::key`] for a lookup that only
+/// compares it, [`Self::quiet`] to stamp a memo that holds no plain data
+/// value of the class's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Peeked(u64);
+
+impl Peeked {
+    /// The version, for a lookup that compares it with the versions it
+    /// holds and keeps it nowhere.
+    #[inline]
+    pub fn key(self) -> u64 {
+        self.0
+    }
+
+    /// The version, to stamp a memo that holds no plain data value of
+    /// the class's (as [`SeenVersion::stamp`]).
+    #[inline]
+    pub fn quiet(self) -> u64 {
+        self.0
+    }
+}
+
+impl PartialEq<u64> for Peeked {
+    #[inline]
+    fn eq(&self, other: &u64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Peeked> for u64 {
+    #[inline]
+    fn eq(&self, other: &Peeked) -> bool {
+        *self == other.0
+    }
+}
+
+impl std::fmt::Debug for SeenVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.peek().key())
+    }
+}
+
+/// A diagnostic build's count of [`SeenVersion::get`] calls by caller,
+/// printed at exit when `WEAVEPY_SEEN_TRACE` is set: which reads keep a
+/// class's version seen.
+#[cfg(all(feature = "seen-trace", unix))]
+pub mod seen_trace {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    static ON: AtomicU8 = AtomicU8::new(0);
+    static COUNTS: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+
+    extern "C" fn dump() {
+        let Ok(guard) = COUNTS.lock() else { return };
+        let Some(map) = guard.as_ref() else { return };
+        let mut rows: Vec<_> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1));
+        for ((file, line), n) in rows.iter().take(60) {
+            eprintln!("seen {n:>10}  {file}:{line}");
+        }
+    }
+
+    pub fn note(at: &'static Location<'static>) {
+        let on = match ON.load(Relaxed) {
+            0 => {
+                let on = if std::env::var_os("WEAVEPY_SEEN_TRACE").is_some() {
+                    2
+                } else {
+                    1
+                };
+                ON.store(on, Relaxed);
+                if on == 2 {
+                    // SAFETY: a plain exit hook.
+                    unsafe { libc::atexit(dump) };
+                }
+                on
+            }
+            on => on,
+        };
+        if on == 2 {
+            if let Ok(mut guard) = COUNTS.lock() {
+                *guard
+                    .get_or_insert_with(HashMap::new)
+                    .entry((at.file(), at.line()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+}
+
 impl AttrVersion {
     /// A never-before-used version.
     pub fn fresh() -> Self {
@@ -1429,7 +1614,18 @@ pub struct TypeObject {
     /// so installing e.g. a `property` over a name that instances carry
     /// in `__dict__` is seen by already-specialised call sites. Also keys
     /// the per-thread [`type_cache`] (RFC 0077 WS4).
-    pub attr_version: AttrVersion,
+    pub attr_version: SeenVersion,
+    /// How many times (it stops at 255) a store that replaced one plain
+    /// data value with another had to move [`Self::attr_version`],
+    /// something having seen it: see [`Self::plain_values_move`].
+    pub value_moves: std::sync::atomic::AtomicU8,
+    /// The version [`Self::attr_version`] last moved from (`0` before
+    /// its first move): a dead one, which a site that still holds it
+    /// need not keep beside the class's new one.
+    pub last_version: std::sync::atomic::AtomicU64,
+    /// The count of seen changes (see `SEEN_CHANGES`) at which no live
+    /// subclass's version was seen (`0`, never checked).
+    subclasses_unseen_at: std::sync::atomic::AtomicU64,
     /// The version of where the class's names resolve: it moves with
     /// [`Self::attr_version`] except when a store only replaces the value
     /// of an entry the class already has
@@ -2026,7 +2222,10 @@ impl TypeObject {
             getattribute_kind: Cell::new(0),
             setattr_kind: Cell::new(0),
             mro_kind: std::sync::atomic::AtomicU8::new(0),
-            attr_version: AttrVersion::fresh(),
+            attr_version: SeenVersion::fresh(),
+            value_moves: std::sync::atomic::AtomicU8::new(0),
+            last_version: std::sync::atomic::AtomicU64::new(0),
+            subclasses_unseen_at: std::sync::atomic::AtomicU64::new(0),
             shape_version: AttrVersion::fresh(),
             bind_version: AttrVersion::fresh(),
             has_del: Cell::new(0),
@@ -2599,8 +2798,49 @@ impl TypeObject {
     /// [`Self::bump_attr_version_values`] when the value replaced and the
     /// one that took its place are both plain data
     /// ([`Self::bind_version`] stands too).
+    ///
+    /// A version nothing has seen ([`SeenVersion::seen`]) stays where it
+    /// is, the class's and each subclass's judged on its own: no memo
+    /// stamped with it holds a plain value, so none can tell.
     pub fn bump_attr_version_inert(&self) {
-        self.bump_versions(false, false);
+        use std::sync::atomic::Ordering::Relaxed;
+        let move_on = |t: &TypeObject| {
+            if t.attr_version.seen() {
+                let was = t.attr_version.peek().key();
+                t.attr_version.bump();
+                t.last_version.store(was, Relaxed);
+                t.carry_bound(was);
+                t.mro_kind.store(0, Relaxed);
+                let n = t.value_moves.load(Relaxed);
+                t.value_moves.store(n.saturating_add(1), Relaxed);
+            }
+        };
+        move_on(self);
+        // (A leaf class, the common case, has nothing to walk; nor has a
+        // class none of whose subclasses' versions anything has seen,
+        // which stays so until some version is seen or some class gains
+        // a subclass.)
+        let changes = SEEN_CHANGES.load(Relaxed);
+        if self.subclasses_unseen_at.load(Relaxed) == changes {
+            return;
+        }
+        if !self.subclass_seen(0) {
+            self.subclasses_unseen_at.store(changes, Relaxed);
+            return;
+        }
+        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
+        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
+        while let Some(t) = queue.pop() {
+            let ptr = Rc::as_ptr(&t);
+            if visited.contains(&ptr) {
+                continue;
+            }
+            visited.push(ptr);
+            move_on(&t);
+            queue.extend(t.subclasses());
+        }
+        // (Each seen one moved, and moving marks nothing.)
+        self.subclasses_unseen_at.store(changes, Relaxed);
     }
 
     /// After a bump that left [`Self::bind_version`] standing: what the
@@ -2611,16 +2851,42 @@ impl TypeObject {
         if let Ok(mut plan) = self.instance_plan.try_borrow_mut() {
             if let Some((v, _)) = plan.as_mut() {
                 if *v == was {
-                    *v = self.attr_version.get();
+                    *v = self.attr_version.stamp();
                 }
             }
         }
     }
 
+    /// Whether anything has seen the version of a live subclass of the
+    /// class's (to any depth; `true` past a depth no hierarchy of plain
+    /// classes has, or while the list is being changed).
+    fn subclass_seen(&self, depth: u32) -> bool {
+        let Ok(subs) = self.subclasses.try_borrow() else {
+            return true;
+        };
+        subs.iter().any(|w| {
+            w.upgrade()
+                .is_some_and(|t| depth > 16 || t.attr_version.seen() || t.subclass_seen(depth + 1))
+        })
+    }
+
+    /// Whether the class's plain data values keep being replaced (a
+    /// counter bumped per instance, a flag flipped per call): the stores
+    /// have moved a seen version more than once. What would remember
+    /// such a value under the class's version remembers the entry's
+    /// place instead, and reads it at each hit, or nothing at all, so
+    /// that the version goes unseen and the next such store leaves it
+    /// (and every memo under it) standing.
+    #[inline]
+    pub fn plain_values_move(&self) -> bool {
+        self.value_moves.load(std::sync::atomic::Ordering::Relaxed) >= 2
+    }
+
     fn bump_versions(&self, shape: bool, bind: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let was = self.attr_version.get();
+        let was = self.attr_version.peek().key();
         self.attr_version.bump();
+        self.last_version.store(was, Relaxed);
         if !bind {
             self.carry_bound(was);
         }
@@ -2647,8 +2913,9 @@ impl TypeObject {
                 continue;
             }
             visited.push(ptr);
-            let was = t.attr_version.get();
+            let was = t.attr_version.peek().key();
             t.attr_version.bump();
+            t.last_version.store(was, Relaxed);
             if shape {
                 t.shape_version.bump();
             }
@@ -2800,6 +3067,7 @@ impl TypeObject {
             subs.reserve(room);
         }
         subs.push(Rc::downgrade(sub));
+        note_seen_change();
     }
 
     /// Live direct subclasses, in registration order. Dead weak refs
@@ -2916,14 +3184,15 @@ impl TypeObject {
     /// overridden, and by whom, use this instead of an MRO lookup by name.
     #[inline]
     pub fn dunder(&self, dunder: Dunder) -> DunderInfo {
-        let version = self.attr_version.get();
+        let version = self.attr_version.peek();
         let slot = &self.dunder_memo[dunder as usize];
         let memo = slot.get();
         if memo & u64::from(DunderInfo::VALID) != 0 && memo >> 8 == version {
             return DunderInfo(memo as u8);
         }
         let info = DunderInfo::resolve(self.lookup_with_owner(dunder.name()));
-        slot.set(version << 8 | u64::from(info.0));
+        // (A dunder's resolution: no plain value.)
+        slot.set(version.quiet() << 8 | u64::from(info.0));
         info
     }
 

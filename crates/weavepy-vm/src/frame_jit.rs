@@ -7913,7 +7913,7 @@ unsafe extern "C" fn h_super_attr(
                 Some((
                     Rc::as_ptr(cls) as usize,
                     std::ptr::from_ref(recv) as usize,
-                    recv.attr_version.get(),
+                    recv.attr_version.peek(),
                 ))
             }
             _ => None,
@@ -7957,7 +7957,7 @@ unsafe extern "C" fn h_super_attr(
                     *site = SuperSite {
                         cls,
                         recv,
-                        ver,
+                        ver: ver.quiet(),
                         f: None,
                         getter: Some(g),
                     };
@@ -7983,7 +7983,7 @@ unsafe extern "C" fn h_super_attr(
             *site = SuperSite {
                 cls,
                 recv,
-                ver,
+                ver: ver.quiet(),
                 f,
                 getter: None,
             };
@@ -10205,7 +10205,7 @@ unsafe extern "C" fn h_inst_native(
                 return 1;
             };
             let cls = inst.cls_raw();
-            if cls.attr_version.get() != site.ver
+            if cls.attr_version.peek() != site.ver
                 || !crate::inst_method_unshadowed_by(cls, inst, &site.name, site.hash)
             {
                 return 1;
@@ -10774,7 +10774,7 @@ unsafe extern "C" fn h_load_global(
             {
                 let fp = ext
                     .method_slot(pc + 1)
-                    .and_then(|ms| ms.peek_unbound(cls.attr_version.get()))
+                    .and_then(|ms| ms.peek_unbound(cls.attr_version.peek().key()))
                     .filter(|&fp| crate::fn_is_pure_leaf(&*fp));
                 if let Some(fp) = fp {
                     if let Some((r, call_pc)) = interp.core_pure_global_call(
@@ -11264,7 +11264,7 @@ unsafe extern "C" fn h_load_method(
         let f = match &*top {
             Object::Instance(inst) => {
                 let cls = inst.cls_raw();
-                let ver = cls.attr_version.get();
+                let ver = cls.attr_version.stamp();
                 if !Interpreter::default_getattribute(cls) {
                     return 1;
                 }
@@ -11379,7 +11379,7 @@ unsafe extern "C" fn h_load_method(
             // The class leaves through a plain decrement: its count stays
             // above one.
             Object::Type(cls) if Rc::strong_count(cls) > 1 => {
-                match ms.get_held_unbound(cls.attr_version.get()) {
+                match ms.get_held_unbound(cls.attr_version.peek().key()) {
                     Some(f) => f,
                     // Any other class attribute the core loop's arm loads
                     // (`object.__new__`, a class method, a value).
@@ -11808,7 +11808,7 @@ unsafe fn method_desc_hit(
         };
         let cls = inst.cls_raw();
         let code = &*s.code;
-        if *ver != cls.attr_version.get()
+        if *ver != cls.attr_version.peek()
             || !droppable(&*top)
             || !Interpreter::default_getattribute(cls)
             || crate::inst_may_shadow(inst, code, code.instructions[s.pc as usize].arg)
@@ -11900,10 +11900,10 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // its metaclass's versions hold: it and an empty self slot (or the
         // class, for a class method), the receiver released.
         let type_recv = match &*top {
-            Object::Type(t) if t.flags.is_builtin || t.attr_version.get() != 0 => {
+            Object::Type(t) if t.flags.is_builtin || t.attr_version.peek() != 0 => {
                 let (ptr, ver, meta) = (
                     Rc::as_ptr(t) as usize,
-                    t.attr_version.get(),
+                    t.attr_version.peek(),
                     meta_version(t),
                 );
                 if let Some((p, v, m, attr, binds)) = &s.type_attr {
@@ -11930,7 +11930,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         let recv = match &*top {
             Object::Instance(inst) => {
                 let (ver, keys, idx) = s.own;
-                if ver != 0 && ver == inst.cls_raw().attr_version.get() && droppable(&*top) {
+                if ver != 0 && ver == inst.cls_raw().attr_version.peek() && droppable(&*top) {
                     let v = if keys == OWN_SLOT {
                         // (The class's version settles its layout.)
                         inst.laid_out_slot(idx as usize)
@@ -11968,7 +11968,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 // A Python descriptor the site loaded through at this class
                 // version: its `__get__` first (an instance that shadows
                 // it goes on below).
-                if s.descr_ver != 0 && s.descr_ver == inst.cls_raw().attr_version.get() {
+                if s.descr_ver != 0 && s.descr_ver == inst.cls_raw().attr_version.peek() {
                     match method_descr(st, s) {
                         Some(CALL_DECLINED) => return left(st, s.pc, s.last, s.len as usize),
                         Some(r) => return r,
@@ -12085,7 +12085,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             };
             if let (Some(binds), Object::Builtin(_) | Object::Function(_)) = (binds, callable) {
                 if builtin || class_method_plain(s, ptr, binds) {
-                    s.type_attr = Some((ptr, ver, meta, callable.clone(), binds));
+                    s.type_attr = Some((ptr, ver.quiet(), meta, callable.clone(), binds));
                 }
             }
         }
@@ -12201,7 +12201,7 @@ unsafe fn note_builtin_method(st: *mut State, s: &mut MethodSite) {
 fn slot_member_position(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<u32> {
     let cls = inst.cls_raw();
     if cls.slot_layout.get().is_none_or(Option::is_none)
-        || cls.attr_version.get() == 0
+        || cls.attr_version.peek() == 0
         || !Interpreter::default_getattribute(cls)
     {
         return None;
@@ -12299,7 +12299,7 @@ const DESC_INSTANCE: u8 = 2;
 /// `s` is a live site of running code.
 unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<Object> {
     let cls = inst.cls_raw();
-    if cls.attr_version.get() == s.desc_miss || !Interpreter::default_getattribute(cls) {
+    if cls.attr_version.peek() == s.desc_miss || !Interpreter::default_getattribute(cls) {
         return None;
     }
     // SAFETY: the caller's contract.
@@ -12618,7 +12618,7 @@ unsafe fn slot_hit(
     let Object::Instance(inst) = recv else {
         return None;
     };
-    if ver == 0 || inst.cls_raw().attr_version.get() != ver {
+    if ver == 0 || inst.cls_raw().attr_version.peek() != ver {
         return None;
     }
     // SAFETY: a read between two instructions, running no code (see
@@ -12637,7 +12637,7 @@ fn slot_note(code: &CodeObject, recv: &Object, pc: usize, cache: *const SlotCach
     if let (IC::LoadAttrSlot { key_idx, ver }, Object::Instance(inst)) =
         (code.caches.get(pc as u32), recv)
     {
-        if inst.cls_raw().attr_version.get() == ver {
+        if inst.cls_raw().attr_version.peek() == ver {
             // SAFETY: the site's cache (see `slot_hit`).
             let cache = unsafe { &*cache };
             cache.ver.set(ver);
@@ -12728,6 +12728,9 @@ pub(crate) struct AttrSite {
     /// read for, the getter function and its code, and the property's
     /// getter cell.
     prop_leaf: [Cell<(u64, usize, usize, usize)>; PROP_LEAVES],
+    /// The tags of the classes [`Self::prop_leaf`]'s entries are for (see
+    /// `crate::class_tag`; `0`, none).
+    prop_tag: [Cell<u32>; PROP_LEAVES],
     /// Where an instance with a published dict (one `copy`, `pickle` or
     /// `vars()` made) last had the site's name: its class's version and
     /// the dict position (see [`pub_hit`]).
@@ -12843,22 +12846,25 @@ unsafe fn mega_outgrown(site: &AttrSite, inst: &crate::types::PyInstance) -> boo
     if site.mega.get() != MEGA_OFF {
         return false;
     }
-    let ver = inst.cls_raw().attr_version.get();
+    let ver = inst.cls_raw().attr_version.peek();
     if ver == 0 {
         return false;
     }
+    // (An older version of this class is dead, and no other class: its
+    // entry is this class's to take.)
+    let tag = crate::class_tag(inst.cls_raw());
     let classes = site.class_poly.iter().all(|e| {
         let e = e.get();
-        e.ver != 0 && e.ver != ver
+        e.ver != 0 && e.ver != ver && e.tag != tag
     });
-    let getters = site.prop_leaf.iter().all(|e| {
+    let getters = site.prop_leaf.iter().zip(&site.prop_tag).all(|(e, t)| {
         let held = e.get().0;
-        held != 0 && held != ver
+        held != 0 && held != ver && t.get() != tag
     });
     // SAFETY: the caller's contract.
     classes
         || getters
-        || crate::attr_poly_full_of_others(unsafe { &*site.ext }, site.pc as usize, ver)
+        || crate::attr_poly_outgrown(unsafe { &*site.ext }, site.pc as usize, ver.key(), tag)
 }
 
 /// [`AttrSite::exc_which`] of `args`, and of any other slot name.
@@ -12880,7 +12886,7 @@ const EXC_DEFAULT_OTHER: u8 = 3;
 #[inline]
 fn exc_slot_known(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
     let cls = inst.cls_raw();
-    if !cls.flags.is_exception || site.exc_slot.get() != cls.attr_version.get() {
+    if !cls.flags.is_exception || site.exc_slot.get() != cls.attr_version.peek() {
         return None;
     }
     exc_slot_read(site, inst)
@@ -12902,7 +12908,7 @@ unsafe fn attr_hit<'a>(site: &'a AttrSite, recv: &'a Object) -> Option<&'a Objec
     unsafe {
         match recv {
             Object::Instance(inst) => {
-                let ver = inst.cls_raw().attr_version.get();
+                let ver = inst.cls_raw().attr_version.peek();
                 let v = slot_field_hit(site, inst);
                 if v.is_some() {
                     return v;
@@ -12950,13 +12956,13 @@ unsafe fn field_hit_slow<'a>(
         if poly.is_none() && !published {
             return None;
         }
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         if ver == 0 {
             return None;
         }
         let code = &*site.code;
         let name = code.instructions[site.pc as usize].arg;
-        if let Some(ix) = poly.and_then(|p| p.index(ver)) {
+        if let Some(ix) = poly.and_then(|p| p.index(ver.key())) {
             if let Some((k, v)) = inst.attr_peek_index(ix as usize) {
                 if crate::slot_name_matches(code, name, k) {
                     // A split instance's position is its class's name's,
@@ -12965,12 +12971,12 @@ unsafe fn field_hit_slow<'a>(
                     // the entry again), so the site's next read stops
                     // short of here.
                     if published {
-                        site.pub_hint.set((ver, ix));
+                        site.pub_hint.set((ver.quiet(), ix));
                     } else if inst
                         .split_field(ix as usize)
                         .is_some_and(|f| std::ptr::eq(f, v))
                     {
-                        field_remember(site, ver, ix);
+                        field_remember(site, ver.quiet(), ix);
                     }
                     return Some(v);
                 }
@@ -12986,7 +12992,7 @@ unsafe fn field_hit_slow<'a>(
             if want == ver {
                 if let Some((k, v)) = inst.attr_peek_index(key_idx as usize) {
                     if crate::slot_name_matches(code, name, k) {
-                        site.pub_hint.set((ver, key_idx));
+                        site.pub_hint.set((ver.quiet(), key_idx));
                         return Some(v);
                     }
                 }
@@ -13105,7 +13111,10 @@ unsafe fn attr_miss_quick(
 #[inline]
 fn inst_dict_known(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
     let cls = inst.cls_raw();
-    let (p, ver) = (std::ptr::from_ref(cls) as usize | 1, cls.attr_version.get());
+    let (p, ver) = (
+        std::ptr::from_ref(cls) as usize | 1,
+        cls.attr_version.peek(),
+    );
     let known = site
         .type_attr
         .try_borrow()
@@ -13372,7 +13381,8 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 return 0;
             }
             // (Read now: a stack receiver leaves with the read.)
-            let ver = inst.cls_raw().attr_version.get();
+            let ver = inst.cls_raw().attr_version.peek();
+            let tag = crate::class_tag(inst.cls_raw());
             if let Some(ms) = (*site.ext)
                 .method_slot(site.pc as usize)
                 .filter(|m| m.holds_getter())
@@ -13380,7 +13390,7 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 let (pc, slot) = (site.pc as usize, site.slot as usize);
                 if property_leaf_here(&mut *st, site.code, pc, slot, at, u64::from(local)).is_some()
                 {
-                    site_property_note(site, ver);
+                    site_property_note(site, ver.quiet(), tag);
                     return 0;
                 }
                 // A getter the site cached for the class that runs as an
@@ -13389,11 +13399,11 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 // called now.
                 // A generator's fast step can't run one (it has no switch):
                 // it declines at once, as every read below would.
-                if (*st).sw.is_null() && ms.getter(ver).is_some() {
+                if (*st).sw.is_null() && ms.getter(ver.key()).is_some() {
                     return CALL_DECLINED;
                 }
                 if !(*st).sw.is_null() && !site.direct.is_null() {
-                    if let Some(getter) = ms.getter(ver).map(|(f, _)| f) {
+                    if let Some(getter) = ms.getter(ver.key()).map(|(f, _)| f) {
                         if let Some(r) = property_call(
                             &mut *st,
                             pc,
@@ -13443,7 +13453,7 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // raise.)
         let (ver, dict_miss) = match &*at {
             Object::Instance(inst) => (
-                inst.cls_raw().attr_version.get(),
+                inst.cls_raw().attr_version.stamp(),
                 site_name(site).is_some_and(|n| !crate::slot_member_class(inst.cls_raw(), n)),
             ),
             _ => (0, false),
@@ -13461,7 +13471,7 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // `descr_get` notes. A getter that only declined its first calls,
         // still warming up, is asked again.)
         if let Object::Instance(inst) = &*at {
-            let ver = inst.cls_raw().attr_version.get();
+            let ver = inst.cls_raw().attr_version.peek();
             if !site.descr.get() && site.no_descr.get() != ver {
                 let r = descr_get(st, site, at, local);
                 if r != CALL_DECLINED {
@@ -13626,7 +13636,7 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         let (pc, slot) = (site.pc as usize, site.slot as usize);
         let Some((descr, get)) = Interpreter::descr_getter(code, inst, code.instructions[pc].arg)
         else {
-            site.no_descr.set(inst.cls_raw().attr_version.get());
+            site.no_descr.set(inst.cls_raw().attr_version.stamp());
             return CALL_DECLINED;
         };
         // `member.name` / `member.value` through `enum.property`: the
@@ -13693,7 +13703,7 @@ unsafe fn descr_first(
 ) -> Option<u32> {
     if !site.descr.get()
         || site.direct.is_null()
-        || site.no_descr.get() == inst.cls_raw().attr_version.get()
+        || site.no_descr.get() == inst.cls_raw().attr_version.peek()
     {
         return None;
     }
@@ -13800,7 +13810,7 @@ unsafe fn miss_known(
     local: bool,
     inst: &crate::types::PyInstance,
 ) -> Option<u32> {
-    let ver = inst.cls_raw().attr_version.get();
+    let ver = inst.cls_raw().attr_version.peek();
     if ver == 0 || site.miss.get() != ver {
         return None;
     }
@@ -13845,7 +13855,7 @@ unsafe fn field_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> 
     // the code does.
     unsafe {
         let (want, idx) = (*site.field).get();
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         if want == ver && want != 0 && idx & crate::SLOT_FIELD == 0 {
             return inst.split_field(idx as usize);
         }
@@ -13968,7 +13978,7 @@ unsafe fn slot_field_resolve<'a>(
 #[inline(never)]
 unsafe fn slot_unset_known(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
     let cls = inst.cls_raw();
-    let ver = cls.attr_version.get();
+    let ver = cls.attr_version.peek();
     if ver == 0 || cls.dunder(crate::types::Dunder::GetAttr).present() {
         return false;
     }
@@ -14001,7 +14011,7 @@ unsafe fn slot_unset_known(site: &AttrSite, inst: &crate::types::PyInstance) -> 
 #[inline(never)]
 unsafe fn pub_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> Option<&'a Object> {
     let (ver, idx) = site.pub_hint.get();
-    if ver == 0 || inst.cls_raw().attr_version.get() != ver {
+    if ver == 0 || inst.cls_raw().attr_version.peek() != ver {
         return None;
     }
     // SAFETY: the caller's contract; the site's code is live.
@@ -14101,7 +14111,7 @@ unsafe extern "C" fn h_attr_local_slot(st: *mut State, site: *const AttrSite) ->
         let at = (*st).locals.add(s.local as usize);
         if let Object::Instance(inst) = &*at {
             let (want, idx) = (*s.field).get();
-            if want == inst.cls_raw().attr_version.get() && idx & crate::SLOT_FIELD != 0 {
+            if want == inst.cls_raw().attr_version.peek() && idx & crate::SLOT_FIELD != 0 {
                 if let Some(v) = inst.laid_out_slot((idx & !crate::SLOT_FIELD) as usize) {
                     (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
                     return 0;
@@ -14128,7 +14138,7 @@ unsafe fn poly_split_hit<'a>(
 ) -> Option<&'a Object> {
     // SAFETY: the caller's contract.
     unsafe {
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         if ver == 0 {
             return None;
         }
@@ -14292,7 +14302,7 @@ unsafe fn inst_builtin_bound(
     let (code, ext) = unsafe { (&*site.code, &*site.ext) };
     let b = ext
         .method_slot(site.pc as usize)?
-        .get_inst_builtin(inst.cls_raw().attr_version.get())?;
+        .get_inst_builtin(inst.cls_raw().attr_version.peek().key())?;
     if crate::inst_may_shadow(inst, code, code.instructions[site.pc as usize].arg) {
         return None;
     }
@@ -14309,7 +14319,7 @@ unsafe fn slot_field_hit<'a>(
     site: &AttrSite,
     inst: &'a crate::types::PyInstance,
 ) -> Option<&'a Object> {
-    let ver = inst.cls_raw().attr_version.get();
+    let ver = inst.cls_raw().attr_version.peek();
     if ver == 0 {
         return None;
     }
@@ -14471,7 +14481,7 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // for this class version: the hook first (it checks the
                 // default lookup still misses), ahead of the memos that
                 // can't answer it.
-                let ver = inst.cls_raw().attr_version.get();
+                let ver = inst.cls_raw().attr_version.peek();
                 if ver != 0 && site.py_hook.get() == ver {
                     let code = &*site.code;
                     let arg = code.instructions[site.pc as usize].arg;
@@ -14747,19 +14757,37 @@ const UNMEMOIZED: [u64; 2] = [u64::MAX, u64::MAX];
 
 /// Whether `site`'s memo has an entry, either way, for `inst`'s class.
 fn class_poly_known(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
-    let ver = inst.cls_raw().attr_version.get();
+    let ver = inst.cls_raw().attr_version.peek();
     site.class_poly.iter().any(|e| e.get().ver == ver)
 }
 
 /// Record `val` for the class version `ver` at `site`.
-fn class_poly_put(site: &AttrSite, ver: u64, val: [u64; 2]) {
-    let k = usize::from(site.class_poly_next.get()) % CLASS_POLY;
-    site.class_poly[k].set(ClassPolyEntry {
+/// (In the entry an older version of the class tagged `tag` left, which
+/// is dead, when there is one: a class whose version moved takes no
+/// other class's place, and never makes the site look as if it read more
+/// classes than it has.)
+fn class_poly_put(site: &AttrSite, ver: u64, val: [u64; 2], tag: u32) {
+    // SAFETY: the words are a live `Object`'s (or `UNMEMOIZED`, whose tag
+    // byte is none of these); only the tag is read.
+    let binds = val != UNMEMOIZED
+        && matches!(
+            unsafe { &*std::ptr::from_ref(&val).cast::<Object>() },
+            Object::Function(_) | Object::StaticMethod(_) | Object::ClassMethod(_)
+        );
+    let entry = ClassPolyEntry {
         ver,
         val,
         keys: 0,
         limit: 0,
-    });
+        line: if binds || val == UNMEMOIZED { 0 } else { ver },
+        tag,
+    };
+    if let Some(e) = site.class_poly.iter().find(|e| e.get().tag == tag) {
+        e.set(entry);
+        return;
+    }
+    let k = usize::from(site.class_poly_next.get()) % CLASS_POLY;
+    site.class_poly[k].set(entry);
     site.class_poly_next.set((k + 1) as u8);
 }
 
@@ -14782,6 +14810,15 @@ pub(crate) struct ClassPolyEntry {
     val: [u64; 2],
     keys: u64,
     limit: u64,
+    /// The version again when the value is the read's result as it
+    /// stands, `0` when the read gives what the entry's `__get__` gives
+    /// (a function, staticmethod or classmethod: see `class_poly_hit`) or
+    /// nothing is memoized: the version compiled code compares, which
+    /// copies the value's words (a site compiled while its class held a
+    /// number under the name gave the raw function the class held next).
+    line: u64,
+    /// The class's tag (see `crate::class_tag`; `0`, an empty entry).
+    tag: u32,
 }
 
 /// `inst.name` at `site` where `inst`'s class answered it before with a
@@ -14798,7 +14835,7 @@ unsafe fn class_poly_hit(
     inst: &crate::types::PyInstance,
     recv: &Object,
 ) -> Option<Object> {
-    let ver = inst.cls_raw().attr_version.get();
+    let ver = inst.cls_raw().attr_version.peek();
     if ver == 0 {
         return None;
     }
@@ -14907,15 +14944,16 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
         return;
     }
     let cls = inst.cls_raw();
-    let ver = cls.attr_version.get();
+    let ver = cls.attr_version.peek();
     if ver == 0
         || site.class_poly.iter().any(|e| e.get().ver == ver)
         || crate::object::exotic_str_keys_possible()
     {
         return;
     }
+    let tag = crate::class_tag(cls);
     if !Interpreter::default_getattribute(cls) {
-        class_poly_put(site, ver, UNMEMOIZED);
+        class_poly_put(site, ver.quiet(), UNMEMOIZED, tag);
         return;
     }
     // SAFETY: the caller's contract.
@@ -14942,7 +14980,7 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
         };
         // SAFETY: as below.
         let val = unsafe { std::ptr::from_ref(entry).cast::<[u64; 2]>().read() };
-        class_poly_put(site, ver, val);
+        class_poly_put(site, ver.quiet(), val, tag);
         return;
     }
     // The class's own entry, the very value the read gave (else the read
@@ -14952,13 +14990,26 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
         (a, b) => a.is_same(b),
     });
     if !same {
-        class_poly_put(site, ver, UNMEMOIZED);
+        class_poly_put(site, ver.quiet(), UNMEMOIZED, tag);
+        return;
+    }
+    // (A plain data value is held under a version marked as seen, which
+    // the next store of another moves; a class whose plain values keep
+    // moving gets no memo of one, and its version stays.)
+    let held = crate::inert_class_kind(v);
+    if held && cls.plain_values_move() {
+        class_poly_put(site, ver.quiet(), UNMEMOIZED, tag);
         return;
     }
     // SAFETY: an `Object` is two words (a scalar's padding is never read
     // back as anything but padding).
     let val = unsafe { std::ptr::from_ref(v).cast::<[u64; 2]>().read() };
-    class_poly_put(site, ver, val);
+    let ver = if held {
+        cls.attr_version.get()
+    } else {
+        ver.quiet()
+    };
+    class_poly_put(site, ver, val, tag);
 }
 
 /// `cls.name` of a class whose metaclass is `type`, where the attribute
@@ -14971,7 +15022,7 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
 /// its current version.
 #[inline]
 fn type_attr_memo(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option<Object> {
-    let (p, ver) = (Rc::as_ptr(cls) as usize, cls.attr_version.get());
+    let (p, ver) = (Rc::as_ptr(cls) as usize, cls.attr_version.peek());
     let memo = site.type_attr.try_borrow().ok()?;
     match memo.as_ref()? {
         m if m.cls == p
@@ -14981,6 +15032,9 @@ fn type_attr_memo(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             && !matches!(*m.val, Object::Unbound)
             && module_memo_stands(&m.val) =>
         {
+            if m.from_class == MEMO_ENTRY {
+                return memo_entry(site, cls, &m.val);
+            }
             m.get(cls)
         }
         _ => None,
@@ -15211,6 +15265,13 @@ const MEMO_BASES: u8 = 2;
 /// [`TypeMemo::from_class`]: `cls.__annotations__`, the class's own dict
 /// entry.
 const MEMO_ANNOTATIONS: u8 = 3;
+/// [`TypeMemo::from_class`]: a plain data value of a class whose plain
+/// values keep being replaced (see
+/// `types::TypeObject::plain_values_move`), read at each hit from its
+/// entry's place, which the memo's value holds as an integer (see
+/// `crate::class_entry_at`). The site reads it (see [`memo_entry`]), not
+/// [`TypeMemo::get`].
+const MEMO_ENTRY: u8 = 4;
 
 impl TypeMemo {
     fn owned(cls: usize, ver: u64, val: Object) -> Self {
@@ -15232,6 +15293,8 @@ impl TypeMemo {
         match self.from_class {
             0 => Some(memo_value(&self.val, cls)),
             MEMO_ANNOTATIONS => Interpreter::type_own_annotations(cls),
+            // (The site's own read: see `memo_entry`.)
+            MEMO_ENTRY => None,
             k => cls.links_tuple(k == MEMO_BASES),
         }
     }
@@ -15262,7 +15325,7 @@ impl Drop for TypeMemo {
 }
 
 fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option<Object> {
-    let (p, ver) = (Rc::as_ptr(cls) as usize, cls.attr_version.get());
+    let (p, ver) = (Rc::as_ptr(cls) as usize, cls.attr_version.peek());
     let meta = meta_version(cls);
     if let Ok(memo) = site.type_attr.try_borrow() {
         if let Some(m) = memo.as_ref() {
@@ -15276,6 +15339,9 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
                 if matches!(*m.val, Object::Unbound) {
                     return None;
                 }
+                if m.from_class == MEMO_ENTRY {
+                    return memo_entry(site, cls, &m.val);
+                }
                 return m.get(cls);
             }
         }
@@ -15283,15 +15349,30 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
     if ver == 0 || crate::object::exotic_str_keys_possible() {
         return None;
     }
-    let v = type_attr_resolve(site, cls, p, ver, meta);
+    let v = type_attr_resolve(site, cls, p, meta);
     // A declined read (a property, a bound class method) is remembered
-    // too, so that the site's later misses skip the lookups.
+    // too, so that the site's later misses skip the lookups. (What a
+    // read declines on is a value's kind, never a plain value.)
     if v.is_none() {
         if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
+            let ver = cls.attr_version.stamp();
             *memo = Some(TypeMemo::owned(p, ver, Object::Unbound).under(meta));
         }
     }
     v
+}
+
+/// A [`MEMO_ENTRY`] memo's read: the value at the place `val` holds, when
+/// the entry there still has the site's name.
+fn memo_entry(site: &AttrSite, cls: &Rc<crate::types::TypeObject>, val: &Object) -> Option<Object> {
+    let Object::Int(bits) = val else {
+        return None;
+    };
+    let bits = *bits as u64;
+    // SAFETY: the site's code is live (the caller's code runs it).
+    let code = unsafe { &*site.code };
+    let name_idx = code.instructions[site.pc as usize].arg;
+    crate::class_value_at(code, cls, name_idx, (bits >> 32) as u32, bits as u32)
 }
 
 /// [`type_attr_read`] past its memo: the class's value, memoized, or
@@ -15301,9 +15382,11 @@ fn type_attr_resolve(
     site: &AttrSite,
     cls: &Rc<crate::types::TypeObject>,
     p: usize,
-    ver: u64,
     meta_ver: u64,
 ) -> Option<Object> {
+    // (A native function or descriptor's memo holds no plain value; one
+    // that holds a plain value marks the version seen.)
+    let ver = cls.attr_version.stamp();
     // SAFETY: the site's code is live (the caller's code runs it).
     let code = unsafe { &*site.code };
     let name: &str = code
@@ -15421,6 +15504,22 @@ fn type_attr_resolve(
     // adding a `__get__` would move this class's version), or a builtin
     // container, which is never one (an enum class's `_member_map_`):
     // borrowed, so the memo never keeps a replaced one alive.
+    // Of a class whose plain values keep being replaced (a counter
+    // bumped per instance), the memo holds the entry's place and reads
+    // it at each hit: nothing marks the version, so the stores leave it,
+    // and every memo under it, standing.
+    if crate::inert_class_kind(&v) && cls.plain_values_move() {
+        if let Some(bits) = crate::class_entry_at(cls, name, &v) {
+            if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
+                let mut m = TypeMemo::owned(p, ver, Object::Int(bits as i64)).under(meta_ver);
+                m.from_class = MEMO_ENTRY;
+                *memo = Some(m);
+            }
+            return Some(v);
+        }
+    }
+    // (Every memo from here on may hold a plain value.)
+    let ver = cls.attr_version.get();
     let v = match v {
         v if plain => {
             if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -15742,7 +15841,7 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // A read the class's Python `__getattr__` answered before,
                 // for this class version, as `attr_local_slow` takes it
                 // first (the hook checks the default lookup still misses).
-                let ver = inst.cls_raw().attr_version.get();
+                let ver = inst.cls_raw().attr_version.peek();
                 if ver != 0 && site.py_hook.get() == ver && droppable(&*at) {
                     let code = &*site.code;
                     let arg = code.instructions[site.pc as usize].arg;
@@ -16065,7 +16164,7 @@ unsafe extern "C" fn h_stack_attr(
                 None => {
                     let cls = inst.cls_raw();
                     match code.caches.get(pc as u32) {
-                        IC::LoadAttrInstance { key_idx, ver } if cls.attr_version.get() == ver => {
+                        IC::LoadAttrInstance { key_idx, ver } if cls.attr_version.peek() == ver => {
                             match inst.attr_peek_index(key_idx as usize) {
                                 Some((k, v)) if crate::slot_name_matches(code, arg, k) => {
                                     crate::field_slot_note(ext, code, pc, inst, key_idx);
@@ -18489,7 +18588,7 @@ unsafe extern "C" fn h_super_property(
             (g, Object::Type(cls), Object::Instance(inst), Some(f))
                 if Rc::as_ptr(cls) as usize == ssite.cls
                     && std::ptr::from_ref(inst.cls_raw()) as usize == ssite.recv
-                    && inst.cls_raw().attr_version.get() == ssite.ver
+                    && inst.cls_raw().attr_version.peek() == ssite.ver
                     && crate::is_super_callable(g)
                     && Interpreter::lean_getter_ok(f) =>
             {
@@ -18737,7 +18836,7 @@ unsafe extern "C" fn h_property(
         };
         let Some((getter, _)) = crate::code_vm_ext(&*code)
             .and_then(|ext| ext.method_slot(pc))
-            .and_then(|ms| ms.getter(inst.cls_raw().attr_version.get()))
+            .and_then(|ms| ms.getter(inst.cls_raw().attr_version.peek().key()))
         else {
             return lane(st);
         };
@@ -18778,14 +18877,14 @@ unsafe fn getter_first(
             return None;
         }
         let cls = inst.cls_raw();
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.peek();
         if ver == 0 || !Interpreter::default_getattribute(cls) {
             return None;
         }
-        if crate::code_is_pure_leaf(ms.getter_peek(ver)?.1) {
+        if crate::code_is_pure_leaf(ms.getter_peek(ver.key())?.1) {
             return None;
         }
-        let (getter, _) = ms.getter(ver)?;
+        let (getter, _) = ms.getter(ver.key())?;
         let (pc, slot) = (site.pc as usize, site.slot as usize);
         property_call(
             &mut *st,
@@ -18978,7 +19077,7 @@ unsafe fn property_leaf_here(
         };
         let (getter, gcode) = crate::code_vm_ext(&*code)
             .and_then(|ext| ext.method_slot(pc))
-            .and_then(|ms| ms.getter(inst.cls_raw().attr_version.get()))?;
+            .and_then(|ms| ms.getter(inst.cls_raw().attr_version.peek().key()))?;
         if !(crate::code_is_pure_leaf(&gcode)
             && crate::pure_leaf_warm(&gcode)
             && crate::recursion::current_depth() < crate::recursion::recursion_limit()
@@ -19020,7 +19119,7 @@ unsafe fn site_property_leaf(
         let Object::Instance(inst) = &*at else {
             return false;
         };
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         let (held, f, code, cell) = site.prop_leaf[0].get();
         let (f, code, cell) = if held == ver {
             (f, code, cell)
@@ -19060,16 +19159,23 @@ unsafe fn site_property_leaf(
 /// Remember at `site` the pure leaf getter its slot holds for the class
 /// version `ver`, which [`property_leaf_here`] just ran (see
 /// [`site_property_leaf`]).
-fn site_property_note(site: &AttrSite, ver: u64) {
+fn site_property_note(site: &AttrSite, ver: u64, tag: u32) {
     // SAFETY: the site's code and extension are live.
     let ext = unsafe { &*site.ext };
     if let Some((f, cell)) = crate::property_site_getter_at(ext, site.pc as usize, ver) {
         let code = Rc::as_ptr(&f.code()) as usize;
         let new = (ver, Rc::as_ptr(&f) as usize, code, cell as usize);
-        // (A site reading two classes in turn keeps both.)
+        // (A site reading two classes in turn keeps both; an older
+        // version of the class, which is dead, yields its own place.)
+        if site.prop_tag[1].get() == tag && site.prop_tag[0].get() != tag {
+            site.prop_leaf[1].set(new);
+            return;
+        }
         let old = site.prop_leaf[0].replace(new);
-        if old.0 != ver {
+        let old_tag = site.prop_tag[0].replace(tag);
+        if old.0 != ver && old_tag != tag {
             site.prop_leaf[1].set(old);
+            site.prop_tag[1].set(old_tag);
         }
     }
 }
@@ -19369,7 +19475,7 @@ unsafe fn ctor_store_init(
         let plan = interp.call_plan(plan, ty, argc);
         // (A class whose `__init__` isn't proven store-only leaves before
         // the gates below, which `ctor_direct` checks again.)
-        if *ver != ty.attr_version.get()
+        if *ver != ty.attr_version.peek()
             || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
         {
             return false;
@@ -28319,7 +28425,7 @@ impl<'a> Lower<'a> {
     ) -> Value {
         let ptr = self.ptr;
         let entry_at = std::mem::offset_of!(AttrSite, class_poly) as i32;
-        let ver_at = entry_at + std::mem::offset_of!(ClassPolyEntry, ver) as i32;
+        let ver_at = entry_at + std::mem::offset_of!(ClassPolyEntry, line) as i32;
         let val_at = entry_at + std::mem::offset_of!(ClassPolyEntry, val) as i32;
         let keys_at = entry_at + std::mem::offset_of!(ClassPolyEntry, keys) as i32;
         let limit_at = entry_at + std::mem::offset_of!(ClassPolyEntry, limit) as i32;
@@ -33630,6 +33736,7 @@ impl<'a> Lower<'a> {
             class_poly_next: Cell::new(0),
             builtin_attr: std::cell::RefCell::new(None),
             prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
+            prop_tag: [const { Cell::new(0) }; PROP_LEAVES],
             pub_hint: Cell::new((0, 0)),
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),

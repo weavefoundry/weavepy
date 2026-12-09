@@ -3282,7 +3282,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         // SAFETY: GIL-serialized; nothing here runs Python, so nothing
         // rebinds the getter or its code, or changes the class.
-        let (f, fcode) = unsafe { slot.getter_peek(cls.attr_version.get()) }?;
+        let (f, fcode) = unsafe { slot.getter_peek(cls.attr_version.peek().key()) }?;
         if !Self::default_getattribute(cls)
             || !crate::code_is_pure_leaf(fcode)
             || !Self::leaf_code_ok(fcode)
@@ -3332,14 +3332,17 @@ impl Interpreter {
                 if !Self::default_getattribute(cls) {
                     return None;
                 }
-                let fp = ms.peek_fn(cls.attr_version.get())?;
+                let fp = ms.peek_fn(cls.attr_version.peek().key())?;
                 // The instance's attributes must not shadow the method.
                 if crate::inst_may_shadow(inst, code, u32::from(name)) {
                     return None;
                 }
                 Some((V::Fn(fp), V::R(p)))
             }
-            Object::Type(cls) => Some((V::Fn(ms.peek_unbound(cls.attr_version.get())?), V::Null)),
+            Object::Type(cls) => Some((
+                V::Fn(ms.peek_unbound(cls.attr_version.peek().key())?),
+                V::Null,
+            )),
             recv => {
                 let b = self.leaf_builtin_method_ptr(ms, recv, code, name)?;
                 Some((V::Bi(b), V::R(p)))

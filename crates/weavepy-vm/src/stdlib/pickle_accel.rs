@@ -411,7 +411,7 @@ impl UnpicklerGuard {
     }
 
     fn matches_class(&self, class: &Rc<TypeObject>) -> bool {
-        Rc::as_ptr(class) == self.class.as_ptr() && class.attr_version.get() == self.version
+        Rc::as_ptr(class) == self.class.as_ptr() && class.attr_version.peek() == self.version
     }
 
     /// Whether the functions that a stream of `opcodes` would run are still
@@ -844,7 +844,7 @@ impl ClassFunctionsGuard {
         // each one's code and defaults can still change in place.
         self.class.strong_count() > 0
             // SAFETY: a live strong count keeps the class allocated.
-            && unsafe { &*self.class.as_ptr() }.attr_version.get() == self.version
+            && unsafe { &*self.class.as_ptr() }.attr_version.peek() == self.version
             && (proven || self.functions.iter().all(FunctionGuard::holds_live))
     }
 }

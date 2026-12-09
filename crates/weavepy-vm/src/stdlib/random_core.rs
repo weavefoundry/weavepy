@@ -540,7 +540,7 @@ fn plain_random(recv: &Object) -> Option<&Rc<PyInstance>> {
     if crate::trace::any_observers_active()
         || std::ptr::from_ref(cls) as usize
             != PY_RANDOM_CLASS.load(std::sync::atomic::Ordering::Relaxed)
-        || cls.attr_version.get() != PY_RANDOM_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+        || cls.attr_version.peek() != PY_RANDOM_VERSION.load(std::sync::atomic::Ordering::Relaxed)
         || shadowed(inst)
     {
         return None;

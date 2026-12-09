@@ -185,7 +185,7 @@ impl State {
                 .aux
                 .iter()
                 .zip(self.aux_ver)
-                .all(|(c, v)| c.upgrade().is_some_and(|c| c.attr_version.get() == v))
+                .all(|(c, v)| c.upgrade().is_some_and(|c| c.attr_version.peek() == v))
             && METHODS
                 .iter()
                 .zip(&self.methods)

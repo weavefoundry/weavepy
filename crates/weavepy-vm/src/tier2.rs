@@ -2393,7 +2393,7 @@ impl JitState {
                     // `__new__` anywhere on the MRO, or an exception's
                     // seeded `args`, is the allocation the native
                     // construction doesn't run.)
-                    if ver != t.attr_version.get() || !plan_constructs_natively(t, &plan) {
+                    if ver != t.attr_version.peek() || !plan_constructs_natively(t, &plan) {
                         return None;
                     }
                     match plan.init_fn.as_ref() {
@@ -3903,7 +3903,7 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         .get()
         .map_or(0, |k| std::ptr::from_ref(k) as usize);
     let published = inst.dict.published().is_some();
-    if ver != cls.attr_version.get()
+    if ver != cls.attr_version.peek()
         || word(cls_p, type_shared_keys) != keys
         || (word(arc_p, inst_dict_lazy) != 0) != published
     {
@@ -5508,9 +5508,10 @@ fn callee_guards_hold(
             // is memoised on `attr_version`, so an unchanged class
             // revalidates with a version compare.
             Object::Type(t) => {
-                let ver = t.attr_version.get();
+                let ver = t.attr_version.peek();
                 let memo = ctor_vers.get(i);
-                if memo.is_some_and(|m| m.get() == ver) && ctor_still_inits_with(t, ver, code_snap)
+                if memo.is_some_and(|m| m.get() == ver)
+                    && ctor_still_inits_with(t, ver.key(), code_snap)
                 {
                     continue;
                 }
@@ -5522,7 +5523,8 @@ fn callee_guards_hold(
                     return false;
                 }
                 if let Some(m) = memo {
-                    m.set(ver);
+                    // (The constructor's shape: no plain value.)
+                    m.set(ver.quiet());
                 }
             }
             _ => return false,
@@ -5992,7 +5994,7 @@ fn scalar_update_class_value_stable(receiver: &Object, name: &str, ver: u64) -> 
                     | Object::Complex(_)
             )
         )
-        && cls.attr_version.get() == ver
+        && cls.attr_version.peek() == ver
 }
 
 /// [`scalar_update_class_value_stable`] for a `__slots__` member: the
@@ -6009,7 +6011,7 @@ fn scalar_update_slot_stable(receiver: &Object, name: &str, ver: u64) -> bool {
     cls.native_kind.get() == 0
         && super::Interpreter::default_getattribute(&cls)
         && matches!(cls.lookup(name), Some(Object::SlotDescriptor(sd)) if sd.name == name)
-        && cls.attr_version.get() == ver
+        && cls.attr_version.peek() == ver
 }
 
 fn scalar_field_update_plan(
@@ -6172,7 +6174,7 @@ unsafe fn native_scalar_field_update(
         return None;
     };
     let cls = inst.cls_raw();
-    if cls.attr_version.get() != guard.ver
+    if cls.attr_version.peek() != guard.ver
         || cls.native_kind.get() != 0
         || !super::Interpreter::default_getattribute(cls)
     {
@@ -6263,7 +6265,7 @@ fn arm_update(entry: &MethodEntry, nc: &NativeCallee, receiver: &Object, argc: u
         (None, 1) => (1, 0),
         _ => return,
     };
-    if guard.split_idx == u32::MAX || guard.ver != entry.ver || cls.attr_version.get() != entry.ver
+    if guard.split_idx == u32::MAX || guard.ver != entry.ver || cls.attr_version.peek() != entry.ver
     {
         return;
     }
@@ -7296,7 +7298,7 @@ unsafe fn try_native_ctor(
     {
         let plan = cls.instance_plan.try_borrow().ok()?;
         let (ver, plan) = plan.as_ref()?;
-        if *ver != cls.attr_version.get() || !plan_constructs_natively(cls, plan) {
+        if *ver != cls.attr_version.peek() || !plan_constructs_natively(cls, plan) {
             return None;
         }
     }
@@ -11439,9 +11441,9 @@ fn key_is(key: &DictKey, name: &SharedStr) -> bool {
 #[inline(always)]
 fn attr_class_ok(inst: &crate::types::PyInstance, ver: u64) -> bool {
     if crate::gil::free_threading_enabled() {
-        return inst.class.borrow().attr_version.get() == ver;
+        return inst.class.borrow().attr_version.peek() == ver;
     }
-    inst.cls_raw().attr_version.get() == ver
+    inst.cls_raw().attr_version.peek() == ver
 }
 
 /// Reuse a pin only when it still owns the exact attribute result. A hint
@@ -12596,7 +12598,7 @@ unsafe fn try_dyn_native(
                 // (Only the default pipeline: a class whose `__new__` is
                 // Python code allocates through it, see
                 // `plan_constructs_natively`.)
-                if ver != t.attr_version.get() || !plan_constructs_natively(t, &plan) {
+                if ver != t.attr_version.peek() || !plan_constructs_natively(t, &plan) {
                     return None;
                 }
                 match plan.init_fn.as_ref() {

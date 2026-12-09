@@ -944,7 +944,7 @@ impl Interpreter {
                 let placed = match (&v, &place) {
                     (Object::Instance(i), Some((cls, ver, idx)))
                         if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
-                            && cls.attr_version.get() == *ver
+                            && cls.attr_version.peek() == *ver
                             && i.native.get().is_none() =>
                     {
                         // SAFETY: a read that runs no code, the value
@@ -1000,7 +1000,7 @@ impl Interpreter {
                         // the instance's own are made again.)
                         Some((cls, ver, f))
                             if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
-                                && cls.attr_version.get() == *ver
+                                && cls.attr_version.peek() == *ver
                                 && i.native.get().is_none()
                                 && i.c_body.get() == 0
                                 && i.attr_get_str(&name).is_none() =>
@@ -6210,7 +6210,7 @@ fn part_key(key: &Object) -> Option<crate::PartShape> {
 fn placed_miss(place: Option<&(Rc<TypeObject>, u64, usize)>, v: &Object) -> bool {
     match (place, v) {
         (Some((cls, ver, _)), Object::Instance(i)) => {
-            !std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls)) || cls.attr_version.get() != *ver
+            !std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls)) || cls.attr_version.peek() != *ver
         }
         (None, Object::Instance(_)) => true,
         _ => false,

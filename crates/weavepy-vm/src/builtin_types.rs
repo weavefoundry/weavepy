@@ -1989,7 +1989,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
             .instance_plan
             .borrow()
             .as_ref()
-            .is_some_and(|(v, plan)| *v == cls.attr_version.get() && plan.object_new_plain);
+            .is_some_and(|(v, plan)| *v == cls.attr_version.peek() && plan.object_new_plain);
         if plain {
             return Ok(plain_instance(cls));
         }

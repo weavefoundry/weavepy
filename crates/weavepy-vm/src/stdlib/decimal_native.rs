@@ -5196,7 +5196,7 @@ pub(crate) fn leaf_hash(i: &PyInstance) -> Option<i64> {
 
 #[inline]
 fn sealed(st: &State, cls: &TypeObject) -> bool {
-    cls.attr_version.get() == st.sealed
+    cls.attr_version.peek() == st.sealed
 }
 
 /// `a OP b` for an exact `Decimal` left operand, or `None` (full path).

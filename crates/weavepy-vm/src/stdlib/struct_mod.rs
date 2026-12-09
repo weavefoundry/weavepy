@@ -2469,7 +2469,7 @@ pub(crate) fn array_iter_lane(v: &Object) -> Option<Object> {
     }
     let ver = cls.attr_version.get();
     let memo = ARRAY_ITER_MEMO.with(|m| match &*m.borrow() {
-        Some((v, it_cls, it_ver)) if *v == ver && it_cls.attr_version.get() == *it_ver => {
+        Some((v, it_cls, it_ver)) if *v == ver && it_cls.attr_version.peek() == *it_ver => {
             Some(it_cls.clone())
         }
         _ => None,

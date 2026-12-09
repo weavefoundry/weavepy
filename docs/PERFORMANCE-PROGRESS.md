@@ -7214,6 +7214,69 @@ branch and pull request.
     source is consumed when the adapter stops, returned values at the
     adapter's end, `__del__` order, and a generator whose body steps
     the adapter that is stepping it.
+  - A class attribute store that replaced one plain value with another
+    (`Counted.count += 1` in `__init__`, a flag flipped around a call)
+    moved the class's attribute version, and each subclass's, every
+    time, so every site that remembered anything under it (a method, a
+    field's place, a property's getter, the constructor's plan)
+    resolved it again at its next use: a small shapes program whose
+    base class counts its instances took 98,885 instructions an
+    iteration where the same program without the counter took 38,683
+    (CPython: 59,858 and 35,156). A version now records whether anything
+    read it in a way that could hold one of the class's plain values
+    (`SeenVersion`): `get()` marks it, `peek()` returns a value that
+    only compares (a type of its own, so passing it on takes a
+    `.key()` for a lookup or a `.quiet()` for a memo that holds a
+    function, a descriptor or a position, and the compiler rejects
+    anything else), and `stamp()` is the same promise for a memo's
+    writer. A store of one plain value over another moves only the
+    versions that are marked, the class's own and its subclasses'; an
+    unmarked one stands, with every memo under it. Unconverted readers
+    still mark, so the rule is safe by default, and the readers on the
+    paths that warm up (the interpreter's caches, the frame JIT's site
+    memos and miss chains, the leaf plans, the constructor records) are
+    converted. A class whose plain values have moved twice gets its
+    value memos by position instead (the place in the owner's dict,
+    read at each use), so a constant beside the counter still reads
+    without a lookup and marks nothing. A build with the `seen-trace`
+    feature prints, at exit under `WEAVEPY_SEEN_TRACE=1`, the readers
+    that marked a version and how often, which is how the remaining
+    ones were found. Three things kept such programs slow after the
+    versions held, each fixed here: a site's polymorphic entries, its
+    class memo and its property getters filled up with dead versions of
+    one class during warm-up and the site took the megamorphic lane for
+    good (entries now carry a tag of their class, and a class's new
+    version takes its own dead entry's place); the leaf plans' compiled
+    helpers marked the version at each miss, which moved it at the next
+    store and made the next call miss, until 64 misses in a row revoked
+    a sort key's leaf verdict; and the store walked the subclass tree
+    at every store to find nothing marked (a process-wide count of
+    marks and new subclasses now says whether anything could have
+    changed since the last walk). In the container, with CPython 3.14
+    in parentheses: the shapes program went 98,885 to 43,699
+    instructions an iteration (59,858), three constructors under a
+    counting base class 26,427 to 11,652 (16,034), `K(i).get()` with
+    `K.n += 1` in `__init__` 6,717 to 2,397 (4,219), handing out ids
+    from a class counter 4,500 to 2,388 (3,280), `type(self).n += 1`
+    2,960 to 2,063 (2,446) and a classmethod factory that counts 4,559
+    to 2,125 (2,578); the same programs without a counter are within
+    1%. The stress test written for this (random stores of fifteen
+    kinds of value on four classes, every read route, compared with
+    CPython in four tier settings) also found a wrong answer that
+    predates it: compiled code that read a class's number through an
+    instance in line (`self.x`) copied the site memo's first entry
+    whenever its version matched, and the memo also keeps functions,
+    staticmethods and classmethods, whose reads bind; after `Cls.x`
+    became a function, `self.x` gave the raw function, or the
+    `staticmethod` object itself. The entry now carries a second
+    version that only a value read as it stands sets, and compiled
+    code compares that one.
+    `test_class_plain_value_stores_when_hot` covers counters through
+    the class, `type(self)`, `cls` and a metaclass, each kind of plain
+    value replaced and read back through eighteen routes, containers
+    freed by the store, subclass overrides and deletions, instances
+    that shadow the name, and properties, functions, staticmethods and
+    classmethods taking a plain value's place and giving it back.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

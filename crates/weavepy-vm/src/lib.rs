@@ -10981,7 +10981,7 @@ impl Interpreter {
             return None;
         };
         let slot = code_vm_ext(&frame.code)?.method_slot(pc)?;
-        slot.getter(inst.cls_raw().attr_version.get())
+        slot.getter(inst.cls_raw().attr_version.peek().key())
     }
 
     /// [`Self::try_lean_property`] as an inline activation (CPython's
@@ -11000,7 +11000,7 @@ impl Interpreter {
                 if let (Some(Object::Instance(inst)), Some(slot)) =
                     (frame.stack.last(), code_method_slot(&frame.code, pc as u32))
                 {
-                    slot.set_getter(inst.cls_raw().attr_version.get(), &prop, &getter, &code);
+                    slot.set_getter(inst.cls_raw().attr_version.stamp(), &prop, &getter, &code);
                 }
                 (getter, code)
             }
@@ -11691,7 +11691,7 @@ impl Interpreter {
                 let ran = self.leaf_setter_eval(&f, receiver, value);
                 // The site remembers the setter under the class's version
                 // (see `setter_site_hit`), its property in `keys`.
-                if ran && inst.cls_raw().attr_version.get() == ver {
+                if ran && inst.cls_raw().attr_version.peek() == ver {
                     if let Some(ext) = code_vm_ext(code) {
                         leaf_site_set(
                             ext,
@@ -13776,7 +13776,7 @@ impl Interpreter {
                 // effect leaf only when `CALLING_EFFECTS` (see above).
                 let mut missed = false;
                 if let (Object::Instance(i), Some(ext)) = (other, ext) {
-                    if let Some(site) = leaf_site_hit(ext, pc + 1, i.cls_raw().attr_version.get())
+                    if let Some(site) = leaf_site_hit(ext, pc + 1, i.cls_raw().attr_version.peek().key())
                         // SAFETY: the site's code is its live function's.
                         .filter(|h| {
                             CALLING_EFFECTS || !h.effect || !code_recurses(unsafe { &*h.code })
@@ -13810,7 +13810,7 @@ impl Interpreter {
                 // would miss, and so would a second try of this one).
                 if let (Object::Instance(i), Some(ms)) = (other, mslots.get(pc + 1)) {
                     if ms
-                        .peek_inst_builtin(i.cls_raw().attr_version.get())
+                        .peek_inst_builtin(i.cls_raw().attr_version.peek().key())
                         .is_some()
                     {
                         return self.core_native_method(
@@ -13828,7 +13828,7 @@ impl Interpreter {
                 let pure_site = !missed
                     && match (other, mslots.get(pc + 1)) {
                         (Object::Instance(i), Some(ms)) => ms
-                            .peek_fn(i.cls_raw().attr_version.get())
+                            .peek_fn(i.cls_raw().attr_version.peek().key())
                             // SAFETY: the slot's function is alive (its class
                             // version matched).
                             .is_some_and(|fp| {
@@ -17603,12 +17603,12 @@ impl Interpreter {
                                 && simple_args_prefix(&code.instructions, pc + 2)
                                 && mslots!(cold_mslots, ext)
                                     .get(pc + 1)
-                                    .and_then(|ms| ms.peek_unbound(cls.attr_version.get()))
+                                    .and_then(|ms| ms.peek_unbound(cls.attr_version.peek().key()))
                                     .is_some_and(|fp| fn_is_pure_leaf(unsafe { &*fp })) =>
                             {
                                 let fp = mslots!(cold_mslots, ext)
                                     .get(pc + 1)
-                                    .and_then(|ms| ms.peek_unbound(cls.attr_version.get()))
+                                    .and_then(|ms| ms.peek_unbound(cls.attr_version.peek().key()))
                                     .expect("checked by the guard");
                                 match self.core_pure_global_call(
                                     code,
@@ -17826,10 +17826,10 @@ impl Interpreter {
                                 // by the class's (process-unique) attribute
                                 // version (the checks above passed).
                                 let cls = inst.cls_raw();
-                                let ver = cls.attr_version.get();
-                                let f = match ms.get_held(ver) {
+                                let ver = cls.attr_version.peek();
+                                let f = match ms.get_held(ver.key()) {
                                     Some(f) => Object::Function(f),
-                                    None => match ms.get_inst_builtin(ver) {
+                                    None => match ms.get_inst_builtin(ver.key()) {
                                         Some(b) => Object::Builtin(b),
                                         // A polymorphic site: the receiver
                                         // class's own cache.
@@ -17839,7 +17839,7 @@ impl Interpreter {
                                                 Object::Str(n) => class_cached_method_held(
                                                     cls,
                                                     crate::types::AttrKey::name(n),
-                                                    ver,
+                                                    ver.key(),
                                                 ),
                                                 _ => None,
                                             }) {
@@ -17849,7 +17849,7 @@ impl Interpreter {
                                                 // `MethodSlot::poly_remember`),
                                                 // so its fused leaf-call
                                                 // path serves it next time.
-                                                ms.set(ver, &f);
+                                                ms.set(ver.quiet(), &f);
                                                 Object::Function(f)
                                             }
                                             // A static or class method.
@@ -17887,7 +17887,7 @@ impl Interpreter {
                             // The class leaves through a plain decrement: its
                             // count stays above one (no drop glue here).
                             Object::Type(cls) if Rc::strong_count(cls) > 1 => {
-                                match ms.get_held_unbound(cls.attr_version.get()) {
+                                match ms.get_held_unbound(cls.attr_version.peek().key()) {
                                     Some(f) => f,
                                     None => offload!(OFFLOAD_HELPER),
                                 }
@@ -18087,7 +18087,7 @@ impl Interpreter {
                             }
                         };
                         let cls = inst.cls_raw();
-                        if cls.attr_version.get() != ver
+                        if cls.attr_version.peek() != ver
                             || cls.native_kind.get() != 0
                             || !Self::core_droppable(unsafe { &*top })
                         {
@@ -22561,7 +22561,7 @@ impl Interpreter {
             // before its last use.
             && unsafe { ty.instance_plan.peek() }
                 .and_then(Option::as_ref)
-                .is_some_and(|(v, plan)| *v == ty.attr_version.get() && plan.bare_alloc)
+                .is_some_and(|(v, plan)| *v == ty.attr_version.peek() && plan.bare_alloc)
         {
             // SAFETY: the class's slot is initialized and leaves the stack
             // with the (`Unbound`) self slot, which has no drop glue.
@@ -22587,7 +22587,7 @@ impl Interpreter {
         // SAFETY: as above.
         let proven = unsafe { ty.instance_plan.peek() }
             .and_then(Option::as_ref)
-            .filter(|(v, _)| *v == ty.attr_version.get())
+            .filter(|(v, _)| *v == ty.attr_version.peek())
             .map(|(_, plan)| self.call_plan(plan, ty, argc))
             .filter(|plan| plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1)
             .and_then(|plan| {
@@ -23399,7 +23399,7 @@ impl Interpreter {
         // anything runs.
         let plan = match unsafe { ty.instance_plan.peek() }.and_then(Option::as_ref) {
             Some((ver, plan))
-                if *ver == ty.attr_version.get()
+                if *ver == ty.attr_version.peek()
                     && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1 =>
             {
                 plan.clone()
@@ -25944,7 +25944,7 @@ impl Interpreter {
         let Object::Instance(inst) = (unsafe { &*top }) else {
             return false;
         };
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         // (A site the core loop found no slot for may have one now: the
         // loop reads its code's slot table once per reload, so the slot
         // allocated at the first load is read back here.)
@@ -25953,19 +25953,19 @@ impl Interpreter {
             Ok(ms) => Some(ms),
             Err(pc) => code_method_slot(code, pc),
         };
-        let (f, self_obj) = match slot().and_then(|ms| ms.get_inst_unbound(ver)) {
+        let (f, self_obj) = match slot().and_then(|ms| ms.get_inst_unbound(ver.key())) {
             Some((f, false)) => (Object::Function(f), Object::Unbound),
             Some((f, true)) => (Object::Function(f), Object::Type(inst.cls())),
             None => match Self::leaf_resolve_instance_attr(code, inst, name_idx) {
                 Some(LeafAttr::Value(Object::Function(f))) => {
                     if let Some(ms) = slot() {
-                        ms.set_static(ver, &f);
+                        ms.set_static(ver.quiet(), &f);
                     }
                     (Object::Function(f), Object::Unbound)
                 }
                 Some(LeafAttr::ClassMethod(f)) => {
                     if let Some(ms) = slot() {
-                        ms.set_class_fn(ver, &f);
+                        ms.set_class_fn(ver.quiet(), &f);
                     }
                     (Object::Function(f), Object::Type(inst.cls()))
                 }
@@ -26321,20 +26321,25 @@ impl Interpreter {
         let meta = unsafe { cls.metaclass.peek() }.and_then(|m| m.clone());
         let meta = meta.filter(|m| !Rc::ptr_eq(m, &builtin_types().type_));
         let meta_ver = meta.as_ref().map_or(0, |m| m.attr_version.get());
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.peek();
         let Some(slot) = code_method_slot(code, pc as u32) else {
             return false;
         };
-        let v = match slot.class_value(ver, meta_ver) {
+        let v = match slot.class_value(ver.key(), meta_ver) {
             // (A remembered decline: the helper's.)
             Some(Object::Unbound) => return false,
             Some(v) => Self::clone_operand(v),
             None => {
                 let Some(v) = Self::plain_class_value(cls, meta.as_deref(), code, name_idx) else {
-                    slot.set_class_value(ver, meta_ver, &Object::Unbound);
+                    slot.set_class_value(cls.attr_version.get(), meta_ver, &Object::Unbound);
                     return false;
                 };
-                slot.set_class_value(ver, meta_ver, &v);
+                // (The slot borrows the value: a class whose plain values
+                // keep being replaced gets no memo, and so no mark on its
+                // version, which the stores then leave standing.)
+                if !(cls.plain_values_move() && inert_class_kind(&v)) {
+                    slot.set_class_value(cls.attr_version.get(), meta_ver, &v);
+                }
                 v
             }
         };
@@ -27090,7 +27095,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         let b = mslots
             .get(attr_pc)?
-            .peek_inst_builtin(cls.attr_version.get())?;
+            .peek_inst_builtin(cls.attr_version.peek().key())?;
         if !Self::default_getattribute(cls) {
             return None;
         }
@@ -27298,7 +27303,9 @@ impl Interpreter {
         if !Self::default_getattribute(cls) {
             return None;
         }
-        let fp = mslots.get(attr_pc)?.peek_fn(cls.attr_version.get())?;
+        let fp = mslots
+            .get(attr_pc)?
+            .peek_fn(cls.attr_version.peek().key())?;
         // Scalars only (small ints): nothing to drop on the way out.
         let mut scratch = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
         let mut args: [*const Object; 8] = [std::ptr::null(); 8];
@@ -27329,7 +27336,7 @@ impl Interpreter {
         // SAFETY: as in `core_pure_fused_eval`.
         let f = unsafe { &*fp };
         let callee: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.stamp();
         if nargs + 1 == callee.arg_count as usize {
             let held = mslots
                 .get(attr_pc)?
@@ -28050,8 +28057,8 @@ impl Interpreter {
         cache_pc: u32,
         name_idx: u32,
     ) -> Option<&'a Object> {
-        let ver = inst.cls_raw().attr_version.get();
-        let ix = ext.attr_poly_slot(cache_pc as usize)?.index(ver)?;
+        let ver = inst.cls_raw().attr_version.peek();
+        let ix = ext.attr_poly_slot(cache_pc as usize)?.index(ver.key())?;
         if ix & SLOT_FIELD != 0 {
             // A `__slots__` member's place in the class's layout (see
             // `leaf_attr_resolve_site`), while the instance is laid out
@@ -28106,7 +28113,7 @@ impl Interpreter {
             // SAFETY: forwarded contract.
             _ => return unsafe { Self::leaf_poly_field(ext, code, inst, cache_pc, name_idx) },
         };
-        if cls.attr_version.get() != cached {
+        if cls.attr_version.peek() != cached {
             // SAFETY: forwarded contract.
             return unsafe { Self::leaf_poly_field(ext, code, inst, cache_pc, name_idx) };
         }
@@ -31738,7 +31745,7 @@ impl Interpreter {
             if let Some(ms) = ext.method_slot(attr_pc) {
                 // SAFETY: a read between two instructions; nothing outlives it.
                 if let Some((_, getter)) =
-                    unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }
+                    unsafe { ms.getter_peek(inst.cls_raw().attr_version.peek().key()) }
                 {
                     return Self::field_getter_value(getter, inst);
                 }
@@ -31754,7 +31761,7 @@ impl Interpreter {
             if cls.native_kind.get() != 0 {
                 return None;
             }
-            let now = cls.attr_version.get();
+            let now = cls.attr_version.peek();
             if now != ver {
                 // Another class's instance: the site's polymorphic entry
                 // for it (an instance field's place, recorded by the full
@@ -31763,9 +31770,9 @@ impl Interpreter {
                 // (A site with more classes than entries: the shared
                 // table's, see `AttrMega`.)
                 let poly = code_attr_poly(code, attr_pc as u32)?;
-                return poly.hit(code, inst, now, name_idx).or_else(|| {
-                    poly.full_of_others(now)
-                        .then(|| AttrMega::hit(code, inst, now, name_idx))?
+                return poly.hit(code, inst, now.key(), name_idx).or_else(|| {
+                    poly.full_of_others(now.key())
+                        .then(|| AttrMega::hit(code, inst, now.key(), name_idx))?
                 });
             }
             let names: &[Object] = ext.map_or(&[], |t| &t.name_objs);
@@ -31796,11 +31803,11 @@ impl Interpreter {
                     let poly = ext.and_then(|ext| {
                         warm_site(ext, code, &ext.attr_poly, attr_pc, AttrPoly::empty)
                     });
-                    let now = i.cls_raw().attr_version.get();
+                    let now = i.cls_raw().attr_version.peek();
                     if let Some(v) = poly.and_then(|poly| {
-                        poly.hit(code, i, now, name_idx).or_else(|| {
-                            poly.full_of_others(now)
-                                .then(|| AttrMega::hit(code, i, now, name_idx))?
+                        poly.hit(code, i, now.key(), name_idx).or_else(|| {
+                            poly.full_of_others(now.key())
+                                .then(|| AttrMega::hit(code, i, now.key(), name_idx))?
                         })
                     }) {
                         return Some(v);
@@ -31918,7 +31925,7 @@ impl Interpreter {
         let ms = ext.method_slot(attr_pc)?;
         // SAFETY: a read between two instructions; the receiver local and
         // the slot keep the getter alive while it runs.
-        let (getter, gcode) = unsafe { ms.getter_peek(inst.cls_raw().attr_version.get()) }?;
+        let (getter, gcode) = unsafe { ms.getter_peek(inst.cls_raw().attr_version.peek().key()) }?;
         if failing_attr_site(code, attr_pc)
             || !code_is_pure_leaf(gcode)
             || !pure_leaf_warm(gcode)
@@ -32120,7 +32127,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         let ext = code_vm_ext(code);
         if let Some((ver, idx)) = ext.and_then(|e| e.field_slot(attr_pc)).map(FieldSlot::get) {
-            if cls.attr_version.get() != ver {
+            if cls.attr_version.peek() != ver {
                 // Another class's (or version's) shortcut: this class's
                 // entry at a site that stores into several classes'
                 // instances, else the site's cache below decides.
@@ -32167,7 +32174,7 @@ impl Interpreter {
         match code.caches.get(attr_pc as u32) {
             IC::StoreAttrInstance { key_idx, ver } => {
                 if cls.native_kind.get() != 0
-                    || cls.attr_version.get() != ver
+                    || cls.attr_version.peek() != ver
                     || crate::capi_watchers::dicts_active()
                 {
                     return false;
@@ -32195,7 +32202,7 @@ impl Interpreter {
             IC::StoreAttrNewKey { ver } => {
                 Self::core_store_new_attr(code, inst, cls, attr_pc, name_idx, ver, value)
             }
-            IC::StoreAttrSlot { key_idx, ver } if cls.attr_version.get() == ver => {
+            IC::StoreAttrSlot { key_idx, ver } if cls.attr_version.peek() == ver => {
                 Self::core_store_slot(code, inst, attr_pc, key_idx, name_idx, value)
             }
             _ => false,
@@ -32221,14 +32228,14 @@ impl Interpreter {
         name_idx: u32,
         value: &Object,
     ) -> Option<bool> {
-        let now = inst.cls_raw().attr_version.get();
+        let now = inst.cls_raw().attr_version.peek();
         if now == 0 {
             return None;
         }
         let idx = ext.attr_poly_slot(attr_pc).and_then(|p| {
-            p.index(now).or_else(|| {
-                p.full_of_others(now)
-                    .then(|| AttrMega::store_index(code, now, name_idx))?
+            p.index(now.key()).or_else(|| {
+                p.full_of_others(now.key())
+                    .then(|| AttrMega::store_index(code, now.key(), name_idx))?
             })
         });
         if let Some(idx) = idx {
@@ -32371,7 +32378,7 @@ impl Interpreter {
         cursor: &mut Option<usize>,
     ) -> Option<bool> {
         let (ver, idx) = ext.field_slot(attr_pc)?.get();
-        if inst.cls_raw().attr_version.get() != ver {
+        if inst.cls_raw().attr_version.peek() != ver {
             return None;
         }
         if idx & SLOT_FIELD != 0 {
@@ -32402,13 +32409,13 @@ impl Interpreter {
         let ver = match code.caches.get(attr_pc as u32) {
             IC::StoreAttrInstance { ver, .. } | IC::StoreAttrNewKey { ver } => ver,
             IC::StoreAttrSlot { key_idx, ver } => {
-                return cls.attr_version.get() == ver
+                return cls.attr_version.peek() == ver
                     && Self::core_store_slot_ready(code, inst, key_idx, name_idx);
             }
             _ => return false,
         };
         if cls.native_kind.get() != 0
-            || cls.attr_version.get() != ver
+            || cls.attr_version.peek() != ver
             || crate::capi_watchers::dicts_active()
         {
             return false;
@@ -32528,7 +32535,8 @@ impl Interpreter {
                 cls,
                 attr_pc,
                 name_idx,
-                cls.attr_version.get(),
+                // (Compared, then stamped on the site's layout memo.)
+                cls.attr_version.stamp(),
                 value,
             ))
             // (A `__slots__` member, which the plain store declines.)
@@ -32569,7 +32577,7 @@ impl Interpreter {
             let prev = ext.field_slot(attr_pc).map_or((0, 0), FieldSlot::get);
             slot_field_note_with(code, ext, attr_pc, inst, i as u32, name_idx, false);
             let now = ext.field_slot(attr_pc).map_or((0, 0), FieldSlot::get);
-            store_poly_note(ext, code, attr_pc, name_idx, prev, now);
+            store_poly_note(ext, code, attr_pc, name_idx, prev, now, inst.cls_raw());
         }
         true
     }
@@ -32647,7 +32655,7 @@ impl Interpreter {
     ) -> bool {
         use weavepy_compiler::InlineCache as IC;
         if cls.native_kind.get() != 0
-            || cls.attr_version.get() != ver
+            || cls.attr_version.peek() != ver
             || crate::capi_watchers::dicts_active()
         {
             return false;
@@ -35927,8 +35935,8 @@ impl Interpreter {
         name: &str,
     ) -> Option<Rc<crate::object::PyFunction>> {
         use crate::types::LeafAttrKind as K;
-        let ver = cls.attr_version.get();
-        match cls.leaf_attrs.get(key, ver) {
+        let ver = cls.attr_version.peek();
+        match cls.leaf_attrs.get(key, ver.key()) {
             Some(K::Method(w)) => w.upgrade(),
             Some(_) => None,
             None => {
@@ -35943,7 +35951,7 @@ impl Interpreter {
                     K::Method(w) => w.upgrade(),
                     _ => None,
                 };
-                cls.leaf_attrs.set(key, ver, kind);
+                cls.leaf_attrs.set(key, ver.quiet(), kind);
                 found
             }
         }
@@ -37091,7 +37099,7 @@ impl Interpreter {
     fn default_setattr(cls: &TypeObject) -> bool {
         use crate::types::LeafAttrKind as K;
         let key = crate::types::AttrKey::vm(crate::types::vm_key::SETATTR);
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.stamp();
         match cls.leaf_attrs.get(key, ver) {
             Some(K::InstanceOnly) => true,
             Some(_) => false,
@@ -37121,7 +37129,7 @@ impl Interpreter {
     fn default_delattr(cls: &TypeObject) -> bool {
         use crate::types::LeafAttrKind as K;
         let key = crate::types::AttrKey::vm(crate::types::vm_key::DELATTR);
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.stamp();
         match cls.leaf_attrs.get(key, ver) {
             Some(K::InstanceOnly) => true,
             Some(_) => false,
@@ -40430,7 +40438,7 @@ impl Interpreter {
         use weavepy_compiler::InlineCache as IC;
         match (cache, receiver) {
             (IC::LoadAttrInstance { key_idx, ver }, Object::Instance(inst)) => {
-                if inst.cls_raw().attr_version.get() != ver {
+                if inst.cls_raw().attr_version.peek() != ver {
                     return None;
                 }
                 inst.attr_index_map(key_idx as usize, |k, v| {
@@ -40438,7 +40446,7 @@ impl Interpreter {
                 })?
             }
             (IC::LoadAttrSlot { key_idx, ver }, Object::Instance(inst)) => {
-                if inst.cls_raw().attr_version.get() != ver {
+                if inst.cls_raw().attr_version.peek() != ver {
                     return None;
                 }
                 let slots = inst.slots.try_borrow().ok()?;
@@ -40752,9 +40760,9 @@ impl Interpreter {
         // place from the shared table (see `AttrMega`), ahead of the
         // lookups below, which such a site would repeat at every read.
         let poly = code_attr_poly(code, cache_pc);
-        let ver = inst.cls_raw().attr_version.get();
-        if poly.is_some_and(|p| p.full_of_others(ver)) {
-            if let Some(v) = AttrMega::hit(code, inst, ver, name_idx) {
+        let ver = inst.cls_raw().attr_version.peek();
+        if poly.is_some_and(|p| p.full_of_others(ver.key())) {
+            if let Some(v) = AttrMega::hit(code, inst, ver.key(), name_idx) {
                 return Some(v);
             }
         }
@@ -40782,7 +40790,7 @@ impl Interpreter {
                     if let (Some(p), Some((i, _))) =
                         (code_attr_poly(code, cache_pc), inst.laid_out_position(name))
                     {
-                        p.record(ver, i | SLOT_FIELD);
+                        p.record(ver, i | SLOT_FIELD, class_tag(cls));
                     }
                 }
                 return inst
@@ -40811,7 +40819,7 @@ impl Interpreter {
         // `BuiltinMethod` arm below), which the instance doesn't shadow.
         if let Some(b) = code_vm_ext(code)
             .and_then(|e| e.method_slot(cache_pc as usize))
-            .and_then(|s| s.get_inst_builtin(ver))
+            .and_then(|s| s.get_inst_builtin(ver.key()))
         {
             if !inst_may_shadow(inst, code, name_idx) {
                 return Some(Object::BoundMethod(Rc::new(BoundMethod::new(
@@ -40824,7 +40832,7 @@ impl Interpreter {
         // shape; the polymorphic entries serve it from the second class on.
         let unspecialized = matches!(code.caches.get(cache_pc), IC::Empty);
         if !unspecialized {
-            if let Some(v) = poly.and_then(|p| p.hit(code, inst, ver, name_idx)) {
+            if let Some(v) = poly.and_then(|p| p.hit(code, inst, ver.key(), name_idx)) {
                 return Some(v);
             }
         }
@@ -40835,16 +40843,22 @@ impl Interpreter {
             (LeafAttr::Value(v), ix) => {
                 if let Some(ix) = ix {
                     if unspecialized {
-                        code.caches
-                            .set(cache_pc, IC::LoadAttrInstance { key_idx: ix, ver });
+                        code.caches.set(
+                            cache_pc,
+                            IC::LoadAttrInstance {
+                                key_idx: ix,
+                                ver: ver.quiet(),
+                            },
+                        );
                     } else if let Some(p) = poly {
                         // (A site out of entries keeps them, and leaves
                         // this class's place in the shared table: the
                         // entries would turn over at every read.)
-                        if p.full_of_others(ver) {
-                            AttrMega::record(code, ver, name_idx, ix);
+                        let tag = class_tag(inst.cls_raw());
+                        if p.takes(ver.key(), tag) {
+                            p.record(ver.quiet(), ix, tag);
                         } else {
-                            p.record(ver, ix);
+                            AttrMega::record(code, ver.quiet(), name_idx, ix);
                         }
                     }
                 } else {
@@ -40863,7 +40877,7 @@ impl Interpreter {
             // site at the class's version (see `inst_class_attr_quick`).
             (LeafAttr::Method(f), _) => {
                 if let Some(slot) = code_method_slot(code, cache_pc) {
-                    slot.set(ver, &f);
+                    slot.set(ver.quiet(), &f);
                 }
                 Some(Object::BoundMethod(Rc::new(BoundMethod::new(
                     receiver.clone(),
@@ -40874,7 +40888,7 @@ impl Interpreter {
             // its descriptor binds it, and remembered for the site.
             (LeafAttr::BuiltinMethod(b), _) => {
                 if let Some(slot) = code_method_slot(code, cache_pc) {
-                    slot.set_inst_builtin(ver, &b);
+                    slot.set_inst_builtin(ver.quiet(), &b);
                 }
                 Some(Object::BoundMethod(Rc::new(BoundMethod::new(
                     receiver.clone(),
@@ -41019,8 +41033,8 @@ impl Interpreter {
             return None;
         };
         let name_key = crate::types::AttrKey::name(name_obj);
-        let ver = cls.attr_version.get();
-        if let Some(k) = cls.leaf_attrs.get(name_key, ver) {
+        let ver = cls.attr_version.peek();
+        if let Some(k) = cls.leaf_attrs.get(name_key, ver.key()) {
             return match k {
                 K::InstanceOnly => Some(LeafAttr::InstanceOnly),
                 K::Method(w) => Some(LeafAttr::Method(w.upgrade()?)),
@@ -41164,7 +41178,28 @@ impl Interpreter {
             K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
             K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
         };
-        cls.leaf_attrs.set(name_key, ver, kind);
+        // A plain value the cache would hold (or a container's weak
+        // handle, which a replaced one may outlive) marks the version
+        // seen; of a class whose plain values keep being replaced, the
+        // cache holds the entry's place instead, or nothing.
+        let holds = match &out {
+            Some(LeafAttr::Value(v)) => inert_class_kind(v) && !matches!(kind, K::ValueAt { .. }),
+            _ => false,
+        };
+        if !holds {
+            cls.leaf_attrs.set(name_key, ver.quiet(), kind);
+        } else if !cls.plain_values_move() {
+            cls.leaf_attrs.set(name_key, cls.attr_version.get(), kind);
+        } else if let Some(bits) = out.as_ref().and_then(|o| match o {
+            LeafAttr::Value(v) => class_entry_at(cls, name, v),
+            _ => None,
+        }) {
+            let at = K::ValueAt {
+                mro_idx: (bits >> 32) as u32,
+                dict_idx: bits as u32,
+            };
+            cls.leaf_attrs.set(name_key, ver.quiet(), at);
+        }
         out
     }
 
@@ -41206,7 +41241,7 @@ impl Interpreter {
             return None;
         };
         let name_key = crate::types::AttrKey::name(name_obj);
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.peek().key();
         if cls.leaf_attrs.get(name_key, ver).is_none() {
             // (Fills the entry.)
             Self::leaf_class_attr(code, cls, name_idx);
@@ -41221,7 +41256,7 @@ impl Interpreter {
             return None;
         };
         let descr = descr.upgrade()?;
-        if descr.cls_raw().attr_version.get() != *dver {
+        if descr.cls_raw().attr_version.peek() != *dver {
             return None;
         }
         Some((descr, get.upgrade()?, *data))
@@ -41241,14 +41276,14 @@ impl Interpreter {
         cache_pc: u32,
         name_idx: u32,
     ) -> Option<Object> {
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.peek();
         let slot = code_method_slot(code, cache_pc);
-        if let Some(f) = slot.and_then(|s| s.get_held_unbound(ver)) {
+        if let Some(f) = slot.and_then(|s| s.get_held_unbound(ver.key())) {
             return Some(Object::Function(f));
         }
         // A native function this site last read off the class under its
         // plain metaclass (`object.__new__`, see below).
-        if let Some(v @ Object::Builtin(_)) = slot.and_then(|s| s.class_value(ver, 0)) {
+        if let Some(v @ Object::Builtin(_)) = slot.and_then(|s| s.class_value(ver.key(), 0)) {
             if Self::plain_metaclass(cls) {
                 return Some(Self::clone_operand(v));
             }
@@ -41256,7 +41291,7 @@ impl Interpreter {
         // A class method (native or Python) this site last bound (see
         // below), under a metaclass version no real one has.
         if let Some(Object::ClassMethod(cm)) =
-            slot.and_then(|s| s.class_value(ver, NATIVE_CLASSMETHOD_META))
+            slot.and_then(|s| s.class_value(ver.key(), NATIVE_CLASSMETHOD_META))
         {
             if Self::plain_metaclass(cls) && (cls.c_ext_ptr.get() == 0 || cls.flags.is_builtin) {
                 return Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
@@ -41381,7 +41416,7 @@ impl Interpreter {
                         // (The site remembers the entry, which the class's
                         // dict holds while its version stands.)
                         if let Some(s) = slot {
-                            s.set_class_value(ver, NATIVE_CLASSMETHOD_META, &entry);
+                            s.set_class_value(ver.quiet(), NATIVE_CLASSMETHOD_META, &entry);
                         }
                         return Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
                             Object::Type(cls.clone()),
@@ -41394,7 +41429,7 @@ impl Interpreter {
         match Self::leaf_class_attr(code, cls, name_idx)? {
             LeafAttr::Method(f) => {
                 if let Some(s) = slot {
-                    s.set(ver, &f);
+                    s.set(ver.quiet(), &f);
                 }
                 Some(Object::Function(f))
             }
@@ -41402,7 +41437,7 @@ impl Interpreter {
             // method's (the only function-valued `Value`).
             LeafAttr::Value(Object::Function(f)) => {
                 if let Some(s) = slot {
-                    s.set_static(ver, &f);
+                    s.set_static(ver.quiet(), &f);
                 }
                 Some(Object::Function(f))
             }
@@ -41412,7 +41447,7 @@ impl Interpreter {
             // stands, its metaclass staying `type`.
             LeafAttr::Value(v @ Object::Builtin(_)) => {
                 if let Some(s) = slot {
-                    s.set_class_value(ver, 0, &v);
+                    s.set_class_value(ver.quiet(), 0, &v);
                 }
                 Some(v)
             }
@@ -41425,7 +41460,7 @@ impl Interpreter {
                     if matches!(&entry, Object::ClassMethod(cm)
                         if matches!(cm.func(), Object::Function(g) if Rc::ptr_eq(&g, &f)))
                     {
-                        s.set_class_value(ver, NATIVE_CLASSMETHOD_META, &entry);
+                        s.set_class_value(ver.quiet(), NATIVE_CLASSMETHOD_META, &entry);
                     }
                 }
                 Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
@@ -41440,7 +41475,7 @@ impl Interpreter {
             LeafAttr::BuiltinMethod(b) => {
                 let v = Object::Builtin(b);
                 if let Some(s) = slot {
-                    s.set_class_value(ver, 0, &v);
+                    s.set_class_value(ver.quiet(), 0, &v);
                 }
                 Some(v)
             }
@@ -41925,7 +41960,7 @@ impl Interpreter {
             }
             _ => return None,
         };
-        let ver = recv_cls.attr_version.get();
+        let ver = recv_cls.attr_version.peek();
         let cls_id = Rc::as_ptr(cls) as usize as u64;
         let slot = code_method_slot(code, cache_pc);
         let stamp = code_stamp_slot(code, cache_pc);
@@ -41933,12 +41968,12 @@ impl Interpreter {
         // method that binds its receiver (2), `BaseException.__init__`.
         match stamp.map(|s| s.get()) {
             Some([c, v, 1]) if c == cls_id && v == ver => {
-                if let Some(f) = slot.and_then(|s| s.get(ver)) {
+                if let Some(f) = slot.and_then(|s| s.get(ver.key())) {
                     return Some(Object::Function(f));
                 }
             }
             Some([c, v, 2]) if c == cls_id && v == ver => {
-                if let Some(b) = slot.and_then(|s| s.get_inst_builtin(ver)) {
+                if let Some(b) = slot.and_then(|s| s.get_inst_builtin(ver.key())) {
                     return Some(Object::Builtin(b));
                 }
             }
@@ -41979,15 +42014,15 @@ impl Interpreter {
         match found? {
             Object::Function(f) => {
                 if let (Some(s), Some(st)) = (slot, stamp) {
-                    s.set(ver, &f);
-                    st.set([cls_id, ver, 1]);
+                    s.set(ver.quiet(), &f);
+                    st.set([cls_id, ver.quiet(), 1]);
                 }
                 Some(Object::Function(f))
             }
             Object::Builtin(b) if b.binds_instance => {
                 if let (Some(s), Some(st)) = (slot, stamp) {
-                    s.set_inst_builtin(ver, &b);
-                    st.set([cls_id, ver, 2]);
+                    s.set_inst_builtin(ver.quiet(), &b);
+                    st.set([cls_id, ver.quiet(), 2]);
                 }
                 Some(Object::Builtin(b))
             }
@@ -42008,19 +42043,19 @@ impl Interpreter {
         cache_pc: u32,
         name_idx: u32,
     ) -> Option<Object> {
-        let ver = k.attr_version.get();
+        let ver = k.attr_version.peek();
         let cls_id = Rc::as_ptr(cls) as usize as u64;
         let slot = code_method_slot(code, cache_pc);
         let stamp = code_stamp_slot(code, cache_pc);
         // (The kinds past the instance receivers' 1 and 2.)
         match stamp.map(|s| s.get()) {
             Some([c, v, 3]) if c == cls_id && v == ver => {
-                if let Some(f) = slot.and_then(|s| s.get(ver)) {
+                if let Some(f) = slot.and_then(|s| s.get(ver.key())) {
                     return Some(Object::Function(f));
                 }
             }
             Some([c, v, 4]) if c == cls_id && v == ver => {
-                if let Some(b) = slot.and_then(|s| s.get_inst_builtin(ver)) {
+                if let Some(b) = slot.and_then(|s| s.get_inst_builtin(ver.key())) {
                     return Some(Object::Builtin(b));
                 }
             }
@@ -42067,12 +42102,12 @@ impl Interpreter {
         if let (Some(s), Some(st)) = (slot, stamp) {
             match &f {
                 Object::Function(func) => {
-                    s.set(ver, func);
-                    st.set([cls_id, ver, 3]);
+                    s.set(ver.quiet(), func);
+                    st.set([cls_id, ver.quiet(), 3]);
                 }
                 Object::Builtin(b) => {
-                    s.set_inst_builtin(ver, b);
-                    st.set([cls_id, ver, 4]);
+                    s.set_inst_builtin(ver.quiet(), b);
+                    st.set([cls_id, ver.quiet(), 4]);
                 }
                 _ => {}
             }
@@ -42119,7 +42154,7 @@ impl Interpreter {
             };
         };
         let cls = inst.cls_raw();
-        if cls.attr_version.get() != ver {
+        if cls.attr_version.peek() != ver {
             // Another class than the site specialized for (a polymorphic
             // site): the class's own cache decides, and remembers the
             // answer for the core loop's method-form arm.
@@ -42183,7 +42218,7 @@ impl Interpreter {
             // A validated `__slots__` member: the write goes to the slot
             // side table (see the full handler's `StoreAttrSlot`).
             if let IC::StoreAttrSlot { key_idx, ver } = cache {
-                if inst.cls_raw().attr_version.get() != ver {
+                if inst.cls_raw().attr_version.peek() != ver {
                     return None;
                 }
                 let mut slots = inst.slots.try_borrow_mut().ok()?;
@@ -42215,7 +42250,7 @@ impl Interpreter {
             } else {
                 let cache = match cache {
                     IC::StoreAttrInstance { ver, .. } | IC::StoreAttrNewKey { ver }
-                        if inst.cls_raw().attr_version.get() == ver =>
+                        if inst.cls_raw().attr_version.peek() == ver =>
                     {
                         cache
                     }
@@ -43064,7 +43099,7 @@ impl Interpreter {
                                     Some(Object::Instance(inst)) => {
                                         let guard_ok = {
                                             let cls = inst.class.borrow();
-                                            cls.attr_version.get() == ver
+                                            cls.attr_version.peek() == ver
                                         };
                                         if guard_ok {
                                             inst.attr_index_map(key_idx as usize, |k, v| {
@@ -54572,7 +54607,9 @@ impl Interpreter {
     ) -> Option<Rc<crate::object::PyFunction>> {
         if let Some(c) = &*self.abc_keys.borrow() {
             if (c.mapping.attr_version.get(), c.view.attr_version.get()) == c.versions
-                && c.others.iter().all(|(t, ver)| t.attr_version.get() == *ver)
+                && c.others
+                    .iter()
+                    .all(|(t, ver)| t.attr_version.peek() == *ver)
             {
                 return Some(c.keys.clone());
             }
@@ -55224,7 +55261,7 @@ impl Interpreter {
             }
         });
         let map = match hit {
-            Some((mv, map)) if mv == cls.metaclass_or_type().attr_version.get() => map,
+            Some((mv, map)) if mv == cls.metaclass_or_type().attr_version.peek() => map,
             _ => {
                 if cls.metaclass_is_type() {
                     return None;
@@ -55281,7 +55318,7 @@ impl Interpreter {
             }
         });
         let lists = match hit {
-            Some((mv, lists)) if mv == cls.metaclass_or_type().attr_version.get() => lists,
+            Some((mv, lists)) if mv == cls.metaclass_or_type().attr_version.peek() => lists,
             _ => {
                 let meta = cls.metaclass_or_type();
                 let Some(Object::Function(f)) = meta.lookup("__contains__") else {
@@ -59322,7 +59359,7 @@ impl Interpreter {
                             && inst.native.get().is_none()
                             && cls.native_kind.get() == 0
                             && cls.c_ext_ptr.get() == 0
-                            && cls.attr_version.get() != 0
+                            && cls.attr_version.peek() != 0
                             && matches!(cls.lookup("__getitem__"), Some(Object::Function(_)))
                         {
                             self.legacy_seq
@@ -65912,7 +65949,7 @@ impl Interpreter {
             return None;
         };
         let cls = inst.class.borrow();
-        if cls.attr_version.get() != ver {
+        if cls.attr_version.peek() != ver {
             return None;
         }
         if inst_may_shadow(inst, &frame.code, name_idx) {
@@ -66149,7 +66186,7 @@ impl Interpreter {
                 if let Object::Instance(inst) = &receiver {
                     let guard_ok = {
                         let cls = inst.class.borrow();
-                        cls.attr_version.get() == ver
+                        cls.attr_version.peek() == ver
                     };
                     if guard_ok {
                         let hit = inst
@@ -66192,7 +66229,7 @@ impl Interpreter {
                 if let Object::Instance(inst) = &receiver {
                     let guard_ok = {
                         let cls = inst.class.borrow();
-                        cls.attr_version.get() == ver
+                        cls.attr_version.peek() == ver
                     };
                     if guard_ok {
                         // Read the ordered slot entry directly; the class was
@@ -66241,7 +66278,7 @@ impl Interpreter {
             } => {
                 let func = if let Object::Instance(inst) = &receiver {
                     let cls = inst.class.borrow();
-                    if cls.attr_version.get() == ver {
+                    if cls.attr_version.peek() == ver {
                         // Per-instance shadow guard: an instance dict
                         // entry beats a non-data descriptor. The
                         // specialised site saw an empty/missing entry;
@@ -66290,7 +66327,7 @@ impl Interpreter {
             IC::LoadAttrType { key_idx, ver } => {
                 let hit = if let Object::Instance(inst) = &receiver {
                     let cls = inst.class.borrow();
-                    if cls.attr_version.get() == ver {
+                    if cls.attr_version.peek() == ver {
                         // Per-instance shadow guard: an instance dict entry
                         // beats a plain class attribute. The specialised
                         // site saw the name missing from *that* receiver's
@@ -66458,7 +66495,7 @@ impl Interpreter {
                     // path, as in the fast lanes.)
                     let guard_ok = {
                         let cls = inst.class.borrow();
-                        cls.attr_version.get() == ver
+                        cls.attr_version.peek() == ver
                     } && !crate::capi_watchers::dicts_active();
                     if guard_ok {
                         // Validate the cached index still holds *this* name:
@@ -66506,7 +66543,7 @@ impl Interpreter {
                 if let Object::Instance(inst) = &receiver {
                     let guard_ok = {
                         let cls = inst.class.borrow();
-                        cls.attr_version.get() == ver
+                        cls.attr_version.peek() == ver
                     };
                     if guard_ok {
                         // Validated at specialisation time (and guarded by
@@ -66643,7 +66680,7 @@ impl Interpreter {
                 if let Object::Instance(inst) = &receiver {
                     let guard_ok = {
                         let cls = inst.class.borrow();
-                        cls.attr_version.get() == ver
+                        cls.attr_version.peek() == ver
                     };
                     if guard_ok {
                         // The class was validated at specialisation time: a
@@ -74854,14 +74891,14 @@ impl Interpreter {
     /// when the class's `attr_version` moved since the cached copy.
     /// `pub(crate)` for tier-2's class-constructor probe (RFC 0071 WS2).
     pub(crate) fn instance_plan(&self, cls: &Rc<TypeObject>) -> Rc<crate::types::InstancePlan> {
-        let ver = cls.attr_version.get();
+        let ver = cls.attr_version.peek();
         if let Some((v, plan)) = cls.instance_plan.borrow().as_ref() {
             if *v == ver {
                 return plan.clone();
             }
         }
         let plan = Rc::new(self.build_instance_plan(cls));
-        *cls.instance_plan.borrow_mut() = Some((ver, plan.clone()));
+        *cls.instance_plan.borrow_mut() = Some((ver.quiet(), plan.clone()));
         plan
     }
 
@@ -89268,22 +89305,29 @@ pub(crate) fn await_send_after(code: &CodeObject, pc: usize) -> Option<usize> {
 /// nothing which depends on what the name binds, or on its value's kind,
 /// can tell the store happened (see `TypeObject::bind_version`).
 fn inert_class_values(held: &Object, new: &Object) -> bool {
-    std::mem::discriminant(held) == std::mem::discriminant(new)
-        && matches!(
-            new,
-            Object::None
-                | Object::Bool(_)
-                | Object::Int(_)
-                | Object::Long(_)
-                | Object::Float(_)
-                | Object::Str(_)
-                | Object::Bytes(_)
-                | Object::Tuple(_)
-                | Object::List(_)
-                | Object::Dict(_)
-                | Object::Set(_)
-                | Object::FrozenSet(_)
-        )
+    std::mem::discriminant(held) == std::mem::discriminant(new) && inert_class_kind(new)
+}
+
+/// Whether `v` is plain data as [`inert_class_values`] means it: a class
+/// attribute one of these stores may replace with another of its kind
+/// while the class's version stands (see `types::SeenVersion`), so what
+/// remembers the value itself must mark the version seen.
+pub(crate) fn inert_class_kind(v: &Object) -> bool {
+    matches!(
+        v,
+        Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+    )
 }
 
 /// The `END_SEND` that the `GET_ANEXT` at `pc` of `code` ends at when the
@@ -90502,7 +90546,7 @@ pub(crate) fn object_new_plain_memo(cls: &TypeObject) -> bool {
     // its last use.
     unsafe { cls.instance_plan.peek() }
         .and_then(Option::as_ref)
-        .is_some_and(|(v, plan)| *v == cls.attr_version.get() && plan.object_new_plain)
+        .is_some_and(|(v, plan)| *v == cls.attr_version.peek() && plan.object_new_plain)
 }
 
 /// Whether `object.__new__(cls)` is unsafe (CPython `tp_new_wrapper`'s
@@ -91662,7 +91706,7 @@ fn seqiter_new(seq: &Object) -> Option<Object> {
     SEQITER_TYPES.with(|held| {
         let held = held.try_borrow().ok()?;
         let cls = held[0].as_ref()?;
-        if cls.attr_version.get() != SEQITER_VERSION[0].load(Ordering::Relaxed) {
+        if cls.attr_version.peek() != SEQITER_VERSION[0].load(Ordering::Relaxed) {
             return None;
         }
         let layout = cls.own_slot_layout()?;
@@ -91700,7 +91744,7 @@ fn seqiter_kind(inst: &PyInstance) -> Option<bool> {
     } else {
         return None;
     };
-    (cls.attr_version.get() == SEQITER_VERSION[usize::from(rev)].load(Ordering::Relaxed))
+    (cls.attr_version.peek() == SEQITER_VERSION[usize::from(rev)].load(Ordering::Relaxed))
         .then_some(rev)
 }
 
@@ -98695,7 +98739,18 @@ fn code_call_slot(code: &CodeObject, pc: usize) -> Option<&CallSlot> {
 /// in one state — the state in which the class cache resolved the name
 /// to the instance dict (no data descriptor, default
 /// `__getattribute__`); the index is a hint the name check validates.
-struct AttrPoly(std::cell::UnsafeCell<[(u64, u32); ATTR_POLY]>);
+/// Each entry also keeps a tag of its class (see [`class_tag`]; `0` when
+/// the writer didn't know it), so that a class whose version moved takes
+/// its own dead entry's place and not another class's: a site that reads
+/// one class stays a site of one class however often its version moves.
+struct AttrPoly(std::cell::UnsafeCell<[(u64, u32, u32); ATTR_POLY]>);
+
+/// A class's tag in an [`AttrPoly`] entry: never `0`, and equal for two
+/// classes only by accident (which costs an entry its place, no more).
+#[inline]
+pub(crate) fn class_tag(cls: &crate::types::TypeObject) -> u32 {
+    ((std::ptr::from_ref(cls) as usize >> 4) as u32) | 1
+}
 
 /// Receiver classes an [`AttrPoly`] remembers.
 const ATTR_POLY: usize = 4;
@@ -98707,7 +98762,7 @@ unsafe impl Sync for AttrPoly {}
 
 impl AttrPoly {
     const fn empty() -> Self {
-        Self(std::cell::UnsafeCell::new([(0, 0); ATTR_POLY]))
+        Self(std::cell::UnsafeCell::new([(0, 0, 0); ATTR_POLY]))
     }
 
     /// The instance-dict value an entry for `ver` points at, when its
@@ -98753,16 +98808,39 @@ impl AttrPoly {
         entries.iter().all(|e| e.0 != 0 && e.0 != ver)
     }
 
-    /// Remember `ver` → `ix` (the oldest of full entries yields).
+    /// Whether an entry would take the version `ver` of the class tagged
+    /// `tag` (`0`: unknown) without another class's yielding: its own, an
+    /// older one of the same class, or an empty one.
     #[inline]
-    fn record(&self, ver: u64, ix: u32) {
+    fn takes(&self, ver: u64, tag: u32) -> bool {
+        // SAFETY: see the type docs.
+        let entries = unsafe { &*self.0.get() };
+        entries
+            .iter()
+            .any(|e| e.0 == 0 || e.0 == ver || (tag != 0 && e.2 == tag))
+    }
+
+    /// Remember `ver` → `ix` for the class tagged `tag` (`0`: unknown):
+    /// in the entry of an older version of that class, which is dead,
+    /// else an empty one, else the oldest yields.
+    #[inline]
+    fn record(&self, ver: u64, ix: u32, tag: u32) {
         // SAFETY: see the type docs.
         let entries = unsafe { &mut *self.0.get() };
-        if let Some(e) = entries.iter_mut().find(|e| e.0 == ver || e.0 == 0) {
-            *e = (ver, ix);
+        if let Some(e) = entries.iter_mut().find(|e| e.0 == ver) {
+            *e = (ver, ix, tag);
+        } else if let Some(e) = entries
+            .iter_mut()
+            .find(|e| e.0 == 0 || (tag != 0 && e.2 == tag))
+        {
+            // (Entries fill from the front, so an empty one comes after
+            // every live one: the class's own dead entry, if any, is
+            // found first only when it precedes the empty ones, and then
+            // it's the one to take.)
+            *e = (ver, ix, tag);
         } else {
             entries.rotate_left(1);
-            entries[ATTR_POLY - 1] = (ver, ix);
+            entries[ATTR_POLY - 1] = (ver, ix, tag);
         }
     }
 }
@@ -99882,7 +99960,7 @@ unsafe fn field_slot_hit<'a>(
     inst: &'a PyInstance,
 ) -> Option<&'a Object> {
     let (ver, idx) = ext.field_slot(pc)?.get();
-    if inst.cls_raw().attr_version.get() != ver {
+    if inst.cls_raw().attr_version.peek() != ver {
         return None;
     }
     if idx & SLOT_FIELD != 0 {
@@ -99996,7 +100074,7 @@ fn field_slot_note(
     }
     let slots = ext.alloc_sites(code, &ext.field_slots, FieldSlot::empty);
     if let Some(slot) = slots.get(pc) {
-        slot.set((inst.cls_raw().attr_version.get(), idx));
+        slot.set((inst.cls_raw().attr_version.stamp(), idx));
     }
 }
 
@@ -100015,7 +100093,7 @@ fn store_site_note(
     let prev = ext.field_slot(pc).map_or((0, 0), FieldSlot::get);
     field_slot_note(ext, code, pc, inst, idx);
     let now = ext.field_slot(pc).map_or((0, 0), FieldSlot::get);
-    store_poly_note(ext, code, pc, name_idx, prev, now);
+    store_poly_note(ext, code, pc, name_idx, prev, now, inst.cls_raw());
 }
 
 /// Remember at the `STORE_ATTR` at `pc`, whose [`FieldSlot`] went from
@@ -100035,6 +100113,7 @@ fn store_poly_note(
     name_idx: u32,
     prev: (u64, u32),
     now: (u64, u32),
+    cls: &crate::types::TypeObject,
 ) {
     if prev.0 == 0 || now.0 == 0 || prev.0 == now.0 {
         return;
@@ -100042,14 +100121,17 @@ fn store_poly_note(
     let Some(poly) = warm_site(ext, code, &ext.attr_poly, pc, AttrPoly::empty) else {
         return;
     };
-    for (ver, idx) in [prev, now] {
-        if poly.index(ver) == Some(idx) {
+    // (`now` is `cls`'s; `prev` is another class's, or `cls`'s own before
+    // its version last moved, which is dead and remembered nowhere.)
+    let dead = cls.last_version.load(std::sync::atomic::Ordering::Relaxed);
+    for (ver, idx, tag) in [(prev.0, prev.1, 0), (now.0, now.1, class_tag(cls))] {
+        if poly.index(ver) == Some(idx) || ver == dead {
             continue;
         }
-        if poly.full_of_others(ver) {
-            AttrMega::record_store(code, ver, name_idx, idx);
+        if poly.takes(ver, tag) {
+            poly.record(ver, idx, tag);
         } else {
-            poly.record(ver, idx);
+            AttrMega::record_store(code, ver, name_idx, idx);
         }
     }
 }
@@ -101047,7 +101129,7 @@ fn inst_dict_attr_named(code: &CodeObject, inst: &PyInstance, pc: usize) -> Opti
 #[inline(always)]
 fn tuple_field_hit(slot: &StampSlot, inst: &PyInstance) -> Option<Object> {
     let [ver, tag, bits] = slot.get();
-    if tag != TUPLE_FIELD || ver != inst.cls_raw().attr_version.get() {
+    if tag != TUPLE_FIELD || ver != inst.cls_raw().attr_version.peek() {
         return None;
     }
     match inst.native.get()? {
@@ -101081,7 +101163,9 @@ pub(crate) fn inst_class_attr_quick(
         let name_idx = code.instructions.get(pc)?.arg;
         return (!inst_may_shadow(inst, code, name_idx)).then_some(v);
     }
-    let f = ext.method_slot(pc)?.get_held(cls.attr_version.get())?;
+    let f = ext
+        .method_slot(pc)?
+        .get_held(cls.attr_version.peek().key())?;
     let name_idx = code.instructions.get(pc)?.arg;
     if inst_may_shadow(inst, code, name_idx) {
         return None;
@@ -101105,11 +101189,11 @@ pub(crate) fn inst_attr_mega(
     name_idx: u32,
 ) -> Option<Object> {
     let cls = inst.cls_raw();
-    let ver = cls.attr_version.get();
+    let ver = cls.attr_version.peek();
     if ver == 0 || cls.native_kind.get() != 0 {
         return None;
     }
-    if let Some(v) = AttrMega::hit(code, inst, ver, name_idx) {
+    if let Some(v) = AttrMega::hit(code, inst, ver.key(), name_idx) {
         return Some(v);
     }
     if crate::object::exotic_str_keys_possible() {
@@ -101119,7 +101203,7 @@ pub(crate) fn inst_attr_mega(
     // of each node class), which the instance doesn't shadow: read at its
     // place, past the class cache's resolution.
     if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
-        if let Some((mro_idx, dict_idx)) = AttrMega::find_class(ver, name) {
+        if let Some((mro_idx, dict_idx)) = AttrMega::find_class(ver.key(), name) {
             if !inst_may_shadow(inst, code, name_idx) {
                 if let Some(v) = class_value_at(code, cls, name_idx, mro_idx, dict_idx) {
                     return Some(v);
@@ -101135,7 +101219,7 @@ pub(crate) fn inst_attr_mega(
         if let Some(name) = code.names.get(name_idx as usize) {
             if slot_member_class(cls, name) {
                 if let Some((i, _)) = inst.laid_out_position(name) {
-                    AttrMega::record(code, ver, name_idx, i | SLOT_FIELD);
+                    AttrMega::record(code, ver.quiet(), name_idx, i | SLOT_FIELD);
                 }
                 return inst
                     .slot_get(name)
@@ -101146,14 +101230,19 @@ pub(crate) fn inst_attr_mega(
     match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
         (LeafAttr::Value(v), ix) => {
             match ix {
-                Some(ix) => AttrMega::record(code, ver, name_idx, ix),
+                Some(ix) => AttrMega::record(code, ver.quiet(), name_idx, ix),
                 // The class's own value: its place on the MRO, when the
                 // entry there is the value itself (not a wrapper the
                 // resolution unwrapped).
                 None => {
                     if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
                         if let Some(bits) = class_entry_at(cls, name.as_str(), &v) {
-                            AttrMega::put_class(ver, name, (bits >> 32) as u32, bits as u32);
+                            AttrMega::put_class(
+                                ver.quiet(),
+                                name,
+                                (bits >> 32) as u32,
+                                bits as u32,
+                            );
                         }
                     }
                 }
@@ -101175,7 +101264,7 @@ pub(crate) fn inst_method_mega(
     name_idx: u32,
 ) -> Option<Object> {
     let cls = inst.cls_raw();
-    let ver = cls.attr_version.get();
+    let ver = cls.attr_version.peek();
     if ver == 0 || crate::object::exotic_str_keys_possible() {
         return None;
     }
@@ -101185,7 +101274,7 @@ pub(crate) fn inst_method_mega(
     };
     // The function the table holds for the class version and the name,
     // when the instance doesn't shadow it.
-    if let Some(f) = name.and_then(|n| MethodMega::find(ver, n)) {
+    if let Some(f) = name.and_then(|n| MethodMega::find(ver.key(), n)) {
         if !inst_may_shadow(inst, code, name_idx) {
             return Some(f);
         }
@@ -101197,7 +101286,7 @@ pub(crate) fn inst_method_mega(
             // found elsewhere isn't one the class's dicts keep alive.)
             if let Some(name) = name {
                 if class_entry_at(cls, name.as_str(), &f).is_some() {
-                    MethodMega::put(ver, name, &f);
+                    MethodMega::put(ver.quiet(), name, &f);
                 }
             }
             Some(f)
@@ -101278,7 +101367,7 @@ pub(crate) fn inst_property_mega(
     name_idx: u32,
 ) -> Option<(Rc<PyFunction>, Rc<CodeObject>)> {
     let cls = inst.cls_raw();
-    if cls.attr_version.get() == 0
+    if cls.attr_version.peek() == 0
         || crate::object::exotic_str_keys_possible()
         || cls.dunder(crate::types::Dunder::GetAttr).present()
     {
@@ -101308,11 +101397,10 @@ pub(crate) fn inst_property_mega(
 }
 
 /// Whether the attribute site at `pc` holds entries for as many other
-/// class versions as it has room for, none of them `ver` (see
-/// [`AttrPoly::full_of_others`]).
-pub(crate) fn attr_poly_full_of_others(ext: &CodeConstObjects, pc: usize, ver: u64) -> bool {
-    ext.attr_poly_slot(pc)
-        .is_some_and(|p| p.full_of_others(ver))
+/// classes as it has room for, none of them the class tagged `tag` at
+/// `ver` or before (see [`AttrPoly::takes`]).
+pub(crate) fn attr_poly_outgrown(ext: &CodeConstObjects, pc: usize, ver: u64, tag: u32) -> bool {
+    ext.attr_poly_slot(pc).is_some_and(|p| !p.takes(ver, tag))
 }
 
 /// Whether the `LOAD_ATTR` at `pc` has read a scalar class attribute
@@ -101335,7 +101423,7 @@ fn class_attr_hit_via(
     via: u64,
 ) -> Option<Object> {
     let [ver, tag, bits] = slot.get();
-    if ver != cls.attr_version.get() {
+    if ver != cls.attr_version.peek() {
         return None;
     }
     match tag ^ via {
@@ -101391,6 +101479,11 @@ fn class_attr_fill_via(
         }
         _ => return,
     };
+    // A class whose plain values keep being replaced: the entry's place,
+    // read at each hit, so the stamp marks nothing.
+    if cls.plain_values_move() {
+        return class_entry_fill(code, cls, pc, v, via);
+    }
     if let Some(slot) = code_stamp_slot(code, pc as u32) {
         slot.set([cls.attr_version.get(), tag ^ via, bits]);
     }
@@ -101416,7 +101509,8 @@ fn class_entry_fill(
         return;
     }
     if let Some(bits) = class_entry_of(code, cls, pc, v) {
-        slot.set([cls.attr_version.get(), CLASS_ATTR_ENTRY ^ via, bits]);
+        // (The entry's place, read again at each hit: no value.)
+        slot.set([cls.attr_version.stamp(), CLASS_ATTR_ENTRY ^ via, bits]);
         slot.1.set(owner);
     }
 }
@@ -101438,12 +101532,12 @@ pub(crate) fn meta_entry_hit(
 ) -> Option<Object> {
     let slot = code_stamp_slot(code, pc as u32)?;
     let [ver, tag, bits] = slot.get();
-    if tag != META_CLASS_ENTRY || ver != cls.attr_version.get() {
+    if tag != META_CLASS_ENTRY || ver != cls.attr_version.peek() {
         return None;
     }
     // SAFETY: GIL-serialized raw read; the reference ends with the compare.
     let meta = unsafe { (*cls.metaclass.as_ptr()).as_ref() }?;
-    if slot.value() != meta.attr_version.get() {
+    if slot.value() != meta.attr_version.peek() {
         return None;
     }
     // SAFETY: reads between two instructions, running no code; the view
@@ -101526,8 +101620,9 @@ fn class_entry_of(
 fn class_entry_at(cls: &crate::types::TypeObject, name: &str, v: &Object) -> Option<u64> {
     // SAFETY: reads between two instructions, running no code.
     let mro = unsafe { cls.mro.peek() }?;
-    // The type cache's entry for the name, which the read just resolved.
-    let ver = cls.attr_version.get();
+    // The type cache's entry for the name, which the read just resolved
+    // (under the version of where names resolve, as the lookup files it).
+    let ver = cls.shape_version.get();
     let h = crate::types::type_cache::name_hash(name);
     if let Some(crate::types::type_cache::Hit::At { mro_idx, dict_idx }) =
         crate::types::type_cache::probe(std::ptr::from_ref(cls) as usize, ver, name, h)
@@ -101586,7 +101681,7 @@ fn class_entry_hit(
     pc: usize,
 ) -> Option<Object> {
     let [ver, tag, bits] = slot.get();
-    if tag != CLASS_ATTR_ENTRY ^ via || ver != cls.attr_version.get() {
+    if tag != CLASS_ATTR_ENTRY ^ via || ver != cls.attr_version.peek() {
         return None;
     }
     // SAFETY: reads between two instructions, running no code; the view
@@ -104092,7 +104187,7 @@ fn exc_family_bit(name: &str) -> u16 {
 #[inline]
 pub(crate) fn exc_family_flags(cls: &crate::types::TypeObject) -> u16 {
     let memo = cls.exc_families.get();
-    if memo & 1 != 0 && memo >> 12 == cls.attr_version.get() {
+    if memo & 1 != 0 && memo >> 12 == cls.attr_version.peek() {
         return ((memo >> 1) & 0x7FF) as u16;
     }
     exc_family_flags_slow(cls)
@@ -107092,8 +107187,8 @@ fn meta_check_is_type(meta: &TypeObject, subclass: bool) -> bool {
         ("__instancecheck__", vm_key::TYPE_INSTANCECHECK)
     };
     let key = AttrKey::vm(key);
-    let ver = meta.attr_version.get();
-    match meta.leaf_attrs.get(key, ver) {
+    let ver = meta.attr_version.peek();
+    match meta.leaf_attrs.get(key, ver.key()) {
         Some(K::InstanceOnly) => return true,
         Some(_) => return false,
         None => {}
@@ -107102,8 +107197,11 @@ fn meta_check_is_type(meta: &TypeObject, subclass: bool) -> bool {
         .lookup_with_owner(name)
         .is_some_and(|(_, owner)| Rc::ptr_eq(&owner, &builtin_types().type_));
     if !crate::object::exotic_str_keys_possible() {
-        meta.leaf_attrs
-            .set(key, ver, if is_type { K::InstanceOnly } else { K::Other });
+        meta.leaf_attrs.set(
+            key,
+            ver.quiet(),
+            if is_type { K::InstanceOnly } else { K::Other },
+        );
     }
     is_type
 }

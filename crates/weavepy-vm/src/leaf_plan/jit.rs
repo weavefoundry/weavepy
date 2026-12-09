@@ -648,7 +648,7 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         }
     }
     if let Some(inst) = inst {
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.peek();
         for e in &cache.entries {
             let (v, idx) = e.get();
             if v == ver && v != 0 {
@@ -695,7 +695,7 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
     if let (0, Some(inst)) = (status, inst) {
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.stamp();
         // A property's getter answered (see `plan_getter`): nothing to
         // remember.
         let site = ext.method_slot((pc_name & 0xffff) as usize);
@@ -792,13 +792,13 @@ unsafe extern "C" fn h_method(
                 (ext.name_objs.get(i), ext.name_hashes.get(i))
             {
                 let limit = cls.shared_keys.get().map_or(0, |k| k.names_before(n, hash));
-                cache.inst_ver.set(cls.attr_version.get());
+                cache.inst_ver.set(cls.attr_version.stamp());
                 cache.inst_func.set(fp as u64);
                 cache.inst_limit.set(limit as u64);
             }
         }
         (V::Fn(fp), Object::Type(cls)) if matches!(recv, V::Null) => {
-            cache.type_ver.set(cls.attr_version.get());
+            cache.type_ver.set(cls.attr_version.stamp());
             cache.type_func.set(fp as u64);
         }
         _ => {}

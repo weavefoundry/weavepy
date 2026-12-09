@@ -805,7 +805,7 @@ fn getter_instance<const N: usize>(
     values: [Object; N],
 ) -> Option<Object> {
     let reg = cls.native_ext.get()?.downcast_ref::<GetterCtor>()?;
-    if reg.version != cls.attr_version.get() || reg.slots.len() != N {
+    if reg.version != cls.attr_version.peek() || reg.slots.len() != N {
         return None;
     }
     let layout = cls.own_slot_layout()?;
