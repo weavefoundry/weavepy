@@ -1398,6 +1398,23 @@ impl<'a> Lower<'a> {
         None
     }
 
+    /// In a generator's code, ahead of a call's bodies lowered in line: a
+    /// fast step (no switch: see `gen_fast`) runs none of them, and goes to
+    /// the block returned, which the call's ordinary lowering starts (the
+    /// caller jumps there too once the bodies' guards are laid). `None`,
+    /// emitting nothing, for any other code, and for a body being lowered
+    /// in line (its outermost call was checked).
+    fn step_guard(&mut self, nested: bool) -> Option<Block> {
+        if nested || !self.is_gen() {
+            return None;
+        }
+        let step = self.b.create_block();
+        let sw = self.b.ins().load(self.ptr, FLAGS, self.st, S_SW);
+        let none = self.b.ins().icmp_imm(IntCC::Equal, sw, 0);
+        self.branch_out(none, step);
+        Some(step)
+    }
+
     /// `CALL` at `pc` of the callees `plans` lower in line: each one's guards
     /// and body in turn, then the ordinary call for anything their guards
     /// don't take. The result on the stack where the callable was.
@@ -1423,6 +1440,7 @@ impl<'a> Lower<'a> {
         self.flush();
         let call_last = self.last_pc;
         let join = self.b.create_block();
+        let step = self.step_guard(nested);
         let mut slow = None;
         for plan in plans
             .iter()
@@ -1439,6 +1457,10 @@ impl<'a> Lower<'a> {
         // Anything the guards didn't take.
         if let Some(slow) = slow {
             self.b.set_cold_block(slow);
+        }
+        if let Some(step) = step {
+            self.b.ins().jump(step, &[]);
+            self.b.switch_to_block(step);
         }
         self.vs = args;
         self.depth = start + 2 + argc;
@@ -1543,6 +1565,7 @@ impl<'a> Lower<'a> {
             ext: std::ptr::from_ref(self.ext),
             name: ins[attr_pc].arg,
         });
+        let step = self.step_guard(nested);
         let mut slow = None;
         for plan in plans.iter().filter(|p| binds_in_place(p, &items, 0)) {
             let next = self.b.create_block();
@@ -1566,6 +1589,10 @@ impl<'a> Lower<'a> {
         }
         if let Some(slow) = slow {
             self.b.set_cold_block(slow);
+        }
+        if let Some(step) = step {
+            self.b.ins().jump(step, &[]);
+            self.b.switch_to_block(step);
         }
         // Anything else: the method's load, what the guards need for next
         // time, and the call.

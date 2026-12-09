@@ -7122,6 +7122,45 @@ branch and pull request.
     first and what `zip` leaves of the other, a shared adapter going
     on, a body that steps its own adapter, raises with their
     tracebacks, the body's view of its caller, and `__del__` order.
+  - A generator whose body calls anything took none of the fast
+    resumes: a `CALL` kept its body off the native steps, because a
+    step runs with no activation to raise through or to show as the
+    callee's caller. A step now makes the calls that run no frame
+    itself (`yield len(x)`, `yield x.strip()`, `yield int(s)`,
+    `d.get(k)`): a leaf builtin's body, a builtin method's kernel or an
+    exact builtin type's pure constructor on the operands in place,
+    with the generator's frame listed for anything that walks the
+    stack (a warning's line, `sys._getframe` in a hook the builtin
+    reaches). What the call raises is kept on the frame as a pending
+    raise and the step stops; the general resume that takes the frame
+    next raises it at the call's instruction, so the body's handlers,
+    its `finally` blocks, the traceback and the context of whatever
+    the consumer was handling are the general loop's own. A callee
+    that runs a frame (a Python function, a `__len__` hook) stops the
+    step at the call untouched, and a body that keeps stopping there
+    is marked, after 64 such stops, as one nothing steps, so its
+    consumers go back to the resumes that suit it (a `for` loop's lazy
+    one, a pair loop's synchronous one). Callee bodies lowered in line
+    are skipped in a step, which has no depth cell or switch for them.
+    In the container, an item, with CPython 3.14 in parentheses:
+    `for x in gen` with `yield len(x)` went 914 to 683 instructions
+    (364), with `yield x.upper()` 962 to 731 (565), a method generator
+    yielding `x.strip()` 1,022 to 791 (458), `enumerate(gen)` 1,780 to
+    1,187 (582), `zip(gen, xs)` 1,913 to 1,439 (620), a comprehension
+    over it 974 to 743 (434), `next(gen, None)` 1,206 to 938 (653),
+    `islice(gen, n)` 2,485 to 987 (486), `filter(None, gen)` 2,502 to
+    975 (539), `yield from gen` 2,173 to 1,012 (492) and `x in gen`
+    1,453 to 889 (526). What's left for these is the resume's own
+    bookkeeping, about 280 instructions an item before the body runs,
+    and about 200 in the body's compiled code for a loop step, a
+    call and a yield.
+    `test_generator_builtin_calls_in_steps_when_hot` covers every
+    consumer (loops, sinks, adapters, `next`, unpacking, `send`,
+    `throw`, `close`), raises with their tracebacks, messages and
+    context, handlers and `finally` blocks in the body,
+    `StopIteration` turned into `RuntimeError`, `__len__` and
+    `__hash__` hooks among builtin items and what they see as their
+    caller, `__del__` order, and a warning's line.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

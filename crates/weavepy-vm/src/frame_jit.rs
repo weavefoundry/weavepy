@@ -19437,6 +19437,11 @@ unsafe extern "C" fn h_call_site(
     // below the arguments and its self slot, and `site` is this `CALL`'s
     // own cache.
     unsafe {
+        // (A generator's fast step: see `step_call`.)
+        if (*st).sw.is_null() {
+            let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+            return step_call(&mut *st, &*code, &*ext, pc, len as usize, None);
+        }
         let at = (*st).stack.add(len as usize - argc - 2);
         if matches!(&*at, Object::BoundMethod(_)) {
             h_unpack_bound(at);
@@ -20879,6 +20884,10 @@ unsafe extern "C" fn h_call(
         let st = &mut *st;
         let interp = &*st.interp;
         let (code, ext, pc, len) = (&*code, &*ext, pc as usize, len as usize);
+        // (A generator's fast step: see `step_call`.)
+        if st.sw.is_null() {
+            return step_call(st, code, ext, pc, len, None);
+        }
         let argc = code.instructions[pc].arg as usize;
         if len < argc + 2 {
             return CALL_DECLINED;
@@ -21634,6 +21643,17 @@ unsafe extern "C" fn h_call_kernel(
     // SAFETY: as `h_call`'s; the site is this `CALL`'s, and the code holds
     // its builtin.
     unsafe {
+        // (A generator's fast step: see `step_call`.)
+        if (*st).sw.is_null() {
+            return step_call(
+                &mut *st,
+                &*code,
+                &*ext,
+                pc as usize,
+                len as usize,
+                Some(&*site),
+            );
+        }
         match call_kernel_in_place(&mut *st, &*site, len as usize) {
             0 => return 0,
             KERNEL_RAISED => {
@@ -21779,6 +21799,17 @@ unsafe extern "C" fn h_call_leaf(
     // SAFETY: as `h_call`'s; the site is this `CALL`'s, and the code holds
     // its builtin.
     unsafe {
+        // (A generator's fast step: see `step_call`.)
+        if (*st).sw.is_null() {
+            return step_call(
+                &mut *st,
+                &*code,
+                &*ext,
+                pc as usize,
+                len as usize,
+                Some(&*site),
+            );
+        }
         if let Some(r) = call_leaf_in_place(&mut *st, &*site, pc, len as usize) {
             return r;
         }
@@ -21950,6 +21981,164 @@ unsafe fn call_leaf_in_place(
             }
         }
         None
+    }
+}
+
+/// The `CALL` at `pc` (its operands up the `len`-deep stack) in a
+/// generator's fast step, which runs with no switch (see `gen_fast`): a
+/// leaf builtin's body (a function's, or a method's on its receiver; the
+/// kernel `site` settled on first, if it names one) or an exact builtin
+/// type's pure constructor, run on the operands in place, which are
+/// released after. `0` leaves the result in the callee's slot; `RAISED`
+/// leaves the error in the state past the call, for the step to hand to
+/// the general resume (`Frame::set_step_err`); [`CALL_DECLINED`] touched
+/// nothing (a Python callee, a body that may run Python code, an operand
+/// shape a body declines), and the step stops there for the general loop.
+///
+/// The generator's frame isn't on the spine during a step: it is synced
+/// and listed with the pending lean callers while the body runs, so a body
+/// that looks (a warning's frame, a traceback) finds it where the general
+/// resume would have put it. Anything that looked ends the step past the
+/// call (the general loop goes on from there, with the frame's shell as a
+/// resumed generator's).
+///
+/// # Safety
+///
+/// As [`h_call`]'s, with a null switch.
+#[inline(never)]
+unsafe fn step_call(
+    st: &mut State,
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    pc: usize,
+    len: usize,
+    site: Option<&BuiltinSite>,
+) -> u32 {
+    use crate::LeafKind;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let argc = code.instructions[pc].arg as usize;
+        if len < argc + 2 || crate::sync::release_gates() != 0 {
+            return CALL_DECLINED;
+        }
+        let base = st.stack;
+        let start = len - argc - 2;
+        let interp = &mut *st.interp.cast_mut();
+        // The frame as anything that looks must find it: its stack's
+        // length, and its pc past the call (the raise convention).
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        frame.pc = pc as u32 + 1;
+        let mut act = crate::LeanAct {
+            frame: st.frame,
+            shell: None,
+        };
+        let addr = std::ptr::from_mut(&mut act) as usize;
+        interp.lean_pending.push(addr);
+        let r: Option<Result<Object, RuntimeError>> = match &*base.add(start) {
+            Object::Builtin(b) if Rc::strong_count(b) > 1 => {
+                let has_self = !matches!(&*base.add(start + 1), Object::Unbound);
+                let first = start + 2 - usize::from(has_self);
+                let args = std::slice::from_raw_parts(base.add(first).cast_const(), len - first);
+                let site = site.filter(|s| std::ptr::eq(s.f, Rc::as_ptr(b)) && s.argc == argc);
+                let kernel = site.and_then(|s| {
+                    let k = s.kernel?;
+                    (has_self && (*base.add(start + 1)).tag() == s.recv_tag).then_some(k)
+                });
+                let ran = kernel.and_then(|kernel| {
+                    let arg = |k: usize| {
+                        if k <= argc {
+                            base.add(start + 1 + k).cast_const()
+                        } else {
+                            std::ptr::null()
+                        }
+                    };
+                    let mut out = std::mem::MaybeUninit::<Object>::uninit();
+                    match kernel(
+                        out.as_mut_ptr(),
+                        base.add(start + 1),
+                        arg(1),
+                        arg(2),
+                        Rc::as_ptr(b),
+                    ) {
+                        0 => Some(Ok(out.assume_init())),
+                        KERNEL_RAISED => kernel_err_take().map(Err),
+                        _ => None,
+                    }
+                });
+                ran.or_else(|| {
+                    let kind = match site {
+                        Some(s) => s.kind,
+                        None => ext
+                            .method_slot(pc)
+                            .and_then(|slot| slot.get_leaf(b))
+                            .or_else(|| interp.leaf_call_kind(b)),
+                    };
+                    let body = || {
+                        Some(match b.call_kw.as_ref() {
+                            Some(ckw) => ckw(args, &[]),
+                            None => (b.call)(args),
+                        })
+                    };
+                    match kind? {
+                        LeafKind::Fast(f) => f(args),
+                        LeafKind::Len => len_fast(args),
+                        LeafKind::Isinstance => Interpreter::core_isinstance(args),
+                        LeafKind::Opaque => body(),
+                        LeafKind::Scalar => {
+                            if args.iter().all(|a| {
+                                matches!(a, Object::Int(_) | Object::Float(_) | Object::Bool(_))
+                            }) {
+                                body()
+                            } else {
+                                None
+                            }
+                        }
+                        k => interp.leaf_builtin_call(k, b, args),
+                    }
+                })
+            }
+            Object::Type(t)
+                if t.flags.is_builtin && matches!(&*base.add(start + 1), Object::Unbound) =>
+            {
+                interp.core_builtin_ctor(base, start, len).map(Ok)
+            }
+            _ => None,
+        };
+        interp.lean_pending_exit(Some(addr));
+        // Something looked: the shell it pushed for the frame leaves the
+        // spine again (the frame keeps it, as a resumed generator's does).
+        let looked = act.shell.take().is_some();
+        if looked {
+            interp.pop_frame_shell();
+        }
+        match r {
+            None if looked => {
+                // (Nothing ran to an end, but the frame was seen at the
+                // call: the general loop makes it from the start.)
+                st.len = len;
+                st.pc = pc;
+                LEFT_INTERP
+            }
+            None => CALL_DECLINED,
+            Some(Ok(v)) => {
+                crate::release_operands(&*st.interp, base.add(start), len - start);
+                base.add(start).write(v);
+                st.len = start + 1;
+                if looked {
+                    left_marked(st, pc as u32, start + 1)
+                } else {
+                    0
+                }
+            }
+            Some(Err(e)) => {
+                crate::release_operands(&*st.interp, base.add(start), len - start);
+                st.len = start;
+                st.pc = pc + 1;
+                st.err = Some(e);
+                RAISED
+            }
+        }
     }
 }
 
@@ -22449,6 +22638,10 @@ unsafe extern "C" fn h_call_type(
     // SAFETY: as `h_call`'s; the site is this `CALL`'s.
     unsafe {
         let s = &mut *st;
+        // (A generator's fast step: see `step_call`.)
+        if s.sw.is_null() {
+            return step_call(s, &*code, &*ext, pc as usize, len as usize, None);
+        }
         let site = &*site;
         let lenu = len as usize;
         let start = lenu - site.argc - 2;
@@ -22659,6 +22852,10 @@ unsafe extern "C" fn h_call_native(
     unsafe {
         let s = &mut *st;
         let site = &*site;
+        // (A generator's fast step: see `step_call`.)
+        if s.sw.is_null() {
+            return step_call(s, &*code, &*ext, pc as usize, len as usize, Some(site));
+        }
         let (pcu, lenu) = (pc as usize, len as usize);
         let start = lenu - site.argc - 2;
         let base = s.stack;

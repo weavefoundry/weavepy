@@ -341,6 +341,14 @@ struct FrameExc {
     /// cleanup tails). Set only by `RERAISE k>0`; consumed by the
     /// immediately following `handle_exception`.
     pending_lasti: Option<u32>,
+    /// What a call in a generator's fast step raised (see `gen_fast`): the
+    /// step left the frame past the raising instruction, as a step that
+    /// stopped partway leaves it, and the general resume that takes the
+    /// frame next raises this there, as if its own step had (handlers,
+    /// traceback, context and all). Nothing but that resume runs the
+    /// frame meanwhile: every shorter one declines a frame with saved
+    /// exception state, which this counts as.
+    step_err: Option<RuntimeError>,
 }
 
 impl Frame {
@@ -373,10 +381,33 @@ impl Frame {
         self.exc.get_or_insert_with(Box::default)
     }
 
-    /// Whether the frame holds detached [`FrameExc::saved`] entries.
+    /// Whether the frame holds detached [`FrameExc::saved`] entries, or a
+    /// fast step's pending raise ([`FrameExc::step_err`]): state only the
+    /// general resume restores.
     #[inline]
     fn has_saved_exc_info(&self) -> bool {
-        self.exc.as_ref().is_some_and(|e| !e.saved.is_empty())
+        self.exc
+            .as_ref()
+            .is_some_and(|e| !e.saved.is_empty() || e.step_err.is_some())
+    }
+
+    /// Keep what a fast step's call raised ([`FrameExc::step_err`]).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_step_err(&mut self, err: RuntimeError) {
+        self.exc_mut().step_err = Some(err);
+    }
+
+    /// Whether a fast step left a pending raise ([`FrameExc::step_err`]).
+    #[inline]
+    pub(crate) fn has_step_err(&self) -> bool {
+        self.exc.as_ref().is_some_and(|e| e.step_err.is_some())
+    }
+
+    /// Take the pending raise a fast step left ([`FrameExc::step_err`]).
+    #[inline]
+    pub(crate) fn take_step_err(&mut self) -> Option<RuntimeError> {
+        self.exc.as_mut()?.step_err.take()
     }
 
     /// The innermost [`FrameExc::saved`] entry.
@@ -4780,6 +4811,12 @@ impl Interpreter {
         if let Some(v) = sent {
             frame.push(v);
         }
+        // What a call in the generator's last fast step raised (see
+        // `FrameExc::step_err`): the loop below takes it as its own first
+        // step's outcome, at the instruction that raised.
+        let step_raise = frame
+            .take_step_err()
+            .map(|e| (Err(e), frame.pc.saturating_sub(1) as usize));
         // A lean activation further up the native stack may be waiting
         // for its shell (native code it called, a builtin method body, runs
         // this one): the spine below this frame must be whole first.
@@ -4915,7 +4952,12 @@ impl Interpreter {
         // native frame short-circuits the interpreter loop; a deopt
         // rewrites `frame` and falls through to resume interpretation.
         #[cfg(feature = "jit")]
-        if !is_resume && !observers_active && frame.pc == 0 && frame.stack.is_empty() {
+        if !is_resume
+            && !observers_active
+            && frame.pc == 0
+            && frame.stack.is_empty()
+            && step_raise.is_none()
+        {
             match crate::tier2::try_enter(self, frame) {
                 crate::tier2::JitEntry::Ran(v) => {
                     burst_stats::note_call(burst_stats::CALL_TIER2);
@@ -4969,7 +5011,7 @@ impl Interpreter {
         // with the just-pushed sent value on top. `Skip` leaves the
         // frame untouched and the interpreter resumes as before.
         #[cfg(feature = "jit")]
-        if is_resume && !observers_active && frame.code.is_generator {
+        if is_resume && !observers_active && frame.code.is_generator && step_raise.is_none() {
             match crate::tier2::try_enter_resume(self, frame) {
                 crate::tier2::JitEntry::Ran(v) => {
                     self.pop_frame_shell();
@@ -5020,7 +5062,7 @@ impl Interpreter {
             py_frame_slot,
             exc_depth_on_entry,
             is_gen_bootstrap,
-            None,
+            step_raise,
         )
     }
 
@@ -61292,8 +61334,11 @@ impl Interpreter {
         // exception machinery below both read them.
         #[cfg(feature = "jit")]
         crate::tier2::materialize_parked(&mut frame);
-        // A frame a fast step left partway takes the exception at its pc.
+        // A frame a fast step left partway takes the exception at its pc
+        // (in place of one its own call raised, which the resume that
+        // follows such a step would have delivered).
         frame.sent_consumed = false;
+        drop(frame.take_step_err());
         // PEP 3134: an exception thrown into a generator suspended inside
         // an `except`/`with` block chains to the exception that block was
         // handling. Done before delegation/handling so the `__context__`
@@ -62201,7 +62246,15 @@ impl Interpreter {
                 let native = self.gen_step_native(frame, fold.is_some());
                 #[cfg(not(feature = "jit"))]
                 let native = None;
-                let run = if guard.depth() % 4 == 0 {
+                let run = if let Some(err) = frame.take_step_err() {
+                    // A call in the fast step raised (see
+                    // `FrameExc::step_err`): the general loop takes the
+                    // raise as its own step's, at the call.
+                    QuietExit::Outcome {
+                        stepped: Err(err),
+                        cur_pc: frame.pc.saturating_sub(1) as usize,
+                    }
+                } else if guard.depth() % 4 == 0 {
                     stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
                         self.quiet_run_from(
                             frame,

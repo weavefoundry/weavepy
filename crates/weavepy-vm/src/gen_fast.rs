@@ -66,6 +66,12 @@ const MAX_DEPTH: u8 = 8;
 /// frame is synced for the general loop, which runs it first.
 #[cfg(feature = "jit")]
 const MARKED_AT: usize = usize::MAX - 1;
+/// [`Interpreter::gen_native_yield`]'s answer for native code a call
+/// raised in: the error is the frame's pending raise
+/// (`Frame::set_step_err`), for the general resume that takes the frame
+/// next.
+#[cfg(feature = "jit")]
+const RAISED_AT: usize = usize::MAX - 2;
 
 /// The instructions a fast step runs (see the module docs). The scan
 /// also admits the generator prologue's `RETURN_GENERATOR` and the
@@ -106,9 +112,10 @@ fn op_supported(op: OpCode) -> bool {
 }
 
 /// The instructions a fast step leaves to the body's native form (see
-/// `frame_jit`), whose lowering of them never raises or switches in a
-/// fast step (its helpers decline without a running activation): a body
-/// whose steady state needs them takes fast steps once it's compiled.
+/// `frame_jit`), whose lowering of them never switches in a fast step (its
+/// helpers decline without a running activation; what a call raises there
+/// becomes the frame's pending raise, see [`RAISED_AT`]): a body whose
+/// steady state needs them takes fast steps once it's compiled.
 fn op_native(code: &CodeObject, pc: usize) -> bool {
     let ins = code.instructions[pc];
     match ins.op {
@@ -131,6 +138,15 @@ fn op_native(code: &CodeObject, pc: usize) -> bool {
                 // (An exact tuple's or list's items, or the step stops
                 // there untouched: `for k, v in pairs: yield ...`.)
                 | OpCode::UnpackSequence
+                // (A leaf builtin's body, or an exact builtin type's pure
+                // constructor, on the operands in place; a Python callee
+                // stops the step there untouched. See
+                // `frame_jit::step_call`.)
+                | OpCode::Call
+                | OpCode::PushNull
+                // (A method's load for such a call: its helper runs no
+                // code, and a builtin method's kernel runs in line.)
+                | OpCode::LoadMethodAttr
         ),
     }
 }
@@ -160,6 +176,36 @@ const PROLOGUE_SHIFT: u32 = 4;
 /// resume declines on this bit alone (see
 /// [`Interpreter::gen_native_next`]).
 const NEVER_STEPS: u8 = 0x80;
+/// Beside it: a body with no `yield from` and no sequence walk, whose
+/// native steps are all that step it. One whose steps keep stopping at a
+/// call they can't make (a Python callee in its loop, say) is then marked
+/// [`NEVER_STEPS`] for good, its verdicts [`CODE_NO`] (see
+/// [`note_call_stall`]).
+const PLAIN_BODY: u8 = 0x40;
+
+/// A step of the body `code` (`ext` is its extension table) stopped at
+/// `pc` with the rest left to the general resume: where that's a `CALL`,
+/// counted against [`STALL_LIMIT`], at which a [`PLAIN_BODY`] stops taking
+/// steps altogether (every resume after declines on the verdict alone,
+/// and its consumers take their resumes for a body nothing steps: a `for`
+/// loop's lazy one, a pair loop's synchronous one). A stop anywhere else
+/// (the eval breaker, a queued finalizer, a site not settled yet) is the
+/// lean resume's to count, which keeps retrying.
+#[cfg(feature = "jit")]
+#[inline]
+fn note_call_stall(code: &CodeObject, ext: &crate::CodeConstObjects, pc: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if code.instructions.get(pc as usize).map(|i| i.op) != Some(OpCode::Call) {
+        return;
+    }
+    let stalls = ext.gen_stalls.load(Relaxed);
+    if stalls + 1 < STALL_LIMIT {
+        ext.gen_stalls.store(stalls + 1, Relaxed);
+    } else if ext.gen_fast.load(Relaxed) & PLAIN_BODY != 0 {
+        ext.gen_fast
+            .store(CODE_NO | (CODE_NO << PROLOGUE_SHIFT) | NEVER_STEPS, Relaxed);
+    }
+}
 
 /// Whether nothing here ever steps `g`'s body (see [`NEVER_STEPS`]).
 #[cfg(feature = "jit")]
@@ -196,7 +242,7 @@ fn code_ok(code: &CodeObject) -> u8 {
 fn verdicts(code: &CodeObject, ext: &crate::CodeConstObjects) -> u8 {
     match ext.gen_fast.load(std::sync::atomic::Ordering::Relaxed) {
         0 => code_ok_scan(code, ext),
-        v => v & !NEVER_STEPS,
+        v => v & !(NEVER_STEPS | PLAIN_BODY),
     }
 }
 
@@ -542,9 +588,13 @@ fn code_ok_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> u8 {
     } > 1;
     #[cfg(not(feature = "jit"))]
     let walks = false;
-    let never = v & CODE_MASK == CODE_NO && !walks && !instrs.iter().any(|i| i.op == OpCode::Send);
-    ext.gen_fast
-        .store(v | if never { NEVER_STEPS } else { 0 }, Ordering::Relaxed);
+    let plain = !walks && !instrs.iter().any(|i| i.op == OpCode::Send);
+    let flags = match (plain, v & CODE_MASK == CODE_NO) {
+        (true, true) => NEVER_STEPS,
+        (true, false) => PLAIN_BODY,
+        (false, _) => 0,
+    };
+    ext.gen_fast.store(v | flags, Ordering::Relaxed);
     v
 }
 
@@ -956,6 +1006,8 @@ impl Interpreter {
         // every jump lands on an instruction and the last can't fall
         // through, so `pc < ninstrs` whenever an instruction is read).
         let mut returned = None;
+        #[cfg(feature = "jit")]
+        let mut raised: Option<crate::RuntimeError> = None;
         let yielded = loop {
             #[cfg(feature = "jit")]
             if pc != handed {
@@ -999,11 +1051,15 @@ impl Interpreter {
                     // SAFETY: the body's activation state, as this loop
                     // holds it (its locals count checked above).
                     let status = unsafe { native.run(nst) };
-                    // (Its helpers never raise without a running activation.)
-                    debug_assert!(nst.err.is_none());
                     len = nst.len;
                     pc = nst.pc;
                     handed = pc;
+                    // A call raised (the state past it): the frame's
+                    // pending raise, for the general resume.
+                    if let Some(err) = nst.err.take() {
+                        raised = Some(err);
+                        break None;
+                    }
                     // A release queued a finalizer: the general loop runs it
                     // before the next instruction.
                     if pc >= ninstrs || status == crate::frame_jit::MARKED {
@@ -1285,6 +1341,11 @@ impl Interpreter {
         // pops moved values out).
         unsafe { frame.stack.set_len(len) };
         frame.pc = pc as u32;
+        #[cfg(feature = "jit")]
+        if let Some(err) = raised {
+            frame.set_step_err(err);
+            return GenStep::Bail;
+        }
         match (yielded, returned) {
             (Some(v), _) => GenStep::Yielded(v),
             (None, Some(v)) => GenStep::Returned(v),
@@ -1395,11 +1456,15 @@ impl Interpreter {
         };
         // SAFETY: the body's activation state, as `gen_fast_step` holds it.
         let status = unsafe { native.run(&mut st) };
-        debug_assert!(st.err.is_none());
         let (len, pc) = (st.len, st.pc);
         // SAFETY: the native code leaves the first `len` slots initialized.
         unsafe { frame.stack.set_len(len) };
         frame.pc = pc as u32;
+        // A call raised (the state past it, its operands gone).
+        if let Some(err) = st.err.take() {
+            frame.set_step_err(err);
+            return Err(RAISED_AT);
+        }
         match code.instructions.get(pc) {
             Some(ins) if ins.op == OpCode::YieldValue && len > 0 => {
                 frame.pc += 1;
@@ -2664,7 +2729,7 @@ impl Interpreter {
     ) -> GenNext {
         let frame: &mut Frame = &mut boxed;
         #[cfg(feature = "jit")]
-        let step = if handed == MARKED_AT {
+        let step = if handed == MARKED_AT || handed == RAISED_AT {
             GenStep::Bail
         } else {
             self.gen_fast_step(frame, ext, snap_gen, depth, fold, dead, true, handed)
@@ -2680,17 +2745,23 @@ impl Interpreter {
                 self.retire_gen(g, boxed);
                 return GenNext::Exhausted(v);
             }
-            GenStep::Bail if frame.pc == start => {
+            // (A call that raised ran: the frame keeps the raise for the
+            // general resume, whatever its pc.)
+            GenStep::Bail if frame.pc == start && !frame.has_step_err() => {
                 // Nothing ran: the resume is undone.
                 if partial {
                     frame.sent_consumed = true;
                 } else {
                     frame.stack.pop();
                 }
+                #[cfg(feature = "jit")]
+                note_call_stall(&frame.code, ext, frame.pc);
                 GenNext::Declined
             }
             GenStep::Bail => {
                 frame.sent_consumed = true;
+                #[cfg(feature = "jit")]
+                note_call_stall(&frame.code, ext, frame.pc);
                 GenNext::Partial
             }
         };
