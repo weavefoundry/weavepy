@@ -3825,11 +3825,17 @@ unsafe extern "C" fn h_for_iter_lazy(
         let Object::LazyIter(l) = &*it else {
             return h_for_iter_rest(st, it, out, pc);
         };
-        // `enumerate(gen)`, or a `zip` over a generator, whose generator's
-        // body no native step runs: the core loop's lane, past the steps
-        // below (which all decline it).
-        if !(*st).sw.is_null() && Interpreter::lazy_gen_never_steps(l) {
-            return for_iter_lane(&mut *st, it, pc);
+        // An adapter over a generator (`islice(gen, n)`, `map(f, gen)`,
+        // `zip(gen, xs, ys)`, `enumerate(zip(gen, xs))`): its own step,
+        // past the ones below (which all decline it). One whose
+        // generator's body no native step runs: the core loop's lane.
+        if !(*st).sw.is_null() {
+            use crate::seqiter::GenLane;
+            match crate::seqiter::lazy_gen_lane(l, false) {
+                GenLane::No => {}
+                GenLane::Never => return for_iter_lane(&mut *st, it, pc),
+                lane => return for_iter_gen(&mut *st, it, out, pc, lane),
+            }
         }
         // `map(f, xs)` over a list's or tuple's cursor (`map(len, rows)`,
         // `map(str, xs)`): the callback run in place on the next item, as
@@ -3850,23 +3856,19 @@ unsafe extern "C" fn h_for_iter_lazy(
             out.write(v);
             return 1;
         }
-        // Any other step that runs no code (an adapter stepping a
-        // generator has a lane of its own in `for_iter_lazy_rest`).
-        let tried = (*st).sw.is_null() || !crate::seqiter::lazy_steps_generator(l);
-        if tried {
-            match (*(*st).interp).lazy_core_next(l) {
-                Some(Some(v)) => {
-                    out.write(v);
-                    return 1;
-                }
-                Some(None) if shared_adapter_end(l) => {
-                    drop(it.read());
-                    return 2;
-                }
-                _ => {}
+        // Any other step that runs no code.
+        match (*(*st).interp).lazy_core_next(l) {
+            Some(Some(v)) => {
+                out.write(v);
+                return 1;
             }
+            Some(None) if shared_adapter_end(l) => {
+                drop(it.read());
+                return 2;
+            }
+            _ => {}
         }
-        for_iter_lazy_rest(&mut *st, it, out, pc, tried)
+        for_iter_lazy_rest(&mut *st, it, out, pc, true)
     }
 }
 
@@ -5684,11 +5686,61 @@ pub(crate) unsafe fn core_lazy_resume(
     }
 }
 
+/// `FOR_ITER` of the adapter at `it` by `lane`, the step that steps its
+/// generator in place (see [`crate::seqiter::lazy_gen_lane`]; one of
+/// `One`, `Pair` and `Row`), from a running activation: `1` the item
+/// written to `out` (a pair or a row as its tuple), `2` a `zip`'s quiet
+/// end, and anything else the core loop's lane's.
+///
+/// # Safety
+///
+/// As [`for_iter_lazy_rest`]'s, the state's switch present.
+#[inline(never)]
+unsafe fn for_iter_gen(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+    lane: crate::seqiter::GenLane,
+) -> u32 {
+    use crate::seqiter::GenLane;
+    // SAFETY: the caller passes an initialized slot holding the adapter.
+    let Object::LazyIter(l) = (unsafe { &*it }) else {
+        return 3;
+    };
+    // SAFETY: the code passes its live state, whose interpreter is
+    // dormant while the helper runs.
+    let interp = unsafe { &mut *st.interp.cast_mut() };
+    let (g, dead, depth) = (st.snap_gen, st.maybe_dead, st.depth_cell);
+    let v = match lane {
+        GenLane::One => interp.lazy_gen_one(l, g, dead, depth),
+        GenLane::Row => interp.lazy_gen_row(l, g, dead, depth),
+        GenLane::Pair => interp
+            .lazy_gen_pair(l, g, dead, depth)
+            .map(|(a, b)| Object::new_tuple_array([a, b])),
+        GenLane::No | GenLane::Never => None,
+    };
+    if let Some(v) = v {
+        // SAFETY: the slot above the iterator is free.
+        unsafe { out.write(v) };
+        return 1;
+    }
+    // (A `zip` at the end of its first plain sequence, whose release runs
+    // nothing, leaves the stack as the core loop's end does.)
+    if crate::seqiter::lazy_stop_quietly(l) {
+        // SAFETY: the iterator leaves the stack.
+        drop(unsafe { it.read() });
+        return 2;
+    }
+    // SAFETY: as above.
+    unsafe { for_iter_lane(st, it, pc) }
+}
+
 /// [`h_for_iter_rest`] of a native adapter: a step that runs no code
 /// (`zip` of native iterators, `map` with a pure callback, ...) in place;
 /// any other (a Python callback, exhaustion) through the core loop's lane.
 /// `tried` when the caller already took (and was declined) the step that
-/// runs no code.
+/// runs no code, and the one that steps a generator.
 #[inline(never)]
 unsafe fn for_iter_lazy_rest(
     st: &mut State,
@@ -5704,18 +5756,17 @@ unsafe fn for_iter_lazy_rest(
     // SAFETY: the code passes its live state, whose interpreter
     // is dormant while the helper runs.
     let interp = unsafe { &*st.interp };
-    // A `chain`, `filter` or `islice` over a generator: its own
-    // step, past the ones that can't take it.
-    if !st.sw.is_null() && crate::seqiter::lazy_steps_generator(l) {
-        // SAFETY: as above.
-        let interp = unsafe { &mut *st.interp.cast_mut() };
-        if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
-            // SAFETY: the slot above the iterator is free.
-            unsafe { out.write(v) };
-            return 1;
+    // An adapter over a generator: its own step, past the ones that
+    // can't take it.
+    if !tried && !st.sw.is_null() {
+        use crate::seqiter::GenLane;
+        match crate::seqiter::lazy_gen_lane(l, false) {
+            GenLane::No => {}
+            // SAFETY: as above.
+            GenLane::Never => return unsafe { for_iter_lane(st, it, pc) },
+            // SAFETY: as above, the switch checked.
+            lane => return unsafe { for_iter_gen(st, it, out, pc, lane) },
         }
-        // SAFETY: as above.
-        return unsafe { for_iter_lane(st, it, pc) };
     }
     // A `map` or `filter` whose callback runs Python code: the core loop's
     // lane, past the other steps that run none (which decline it, as
@@ -5746,23 +5797,6 @@ unsafe fn for_iter_lazy_rest(
         // SAFETY: the iterator leaves the stack.
         drop(unsafe { it.read() });
         return 2;
-    }
-    // `enumerate(gen)` and a two-source `zip` over a generator, as
-    // `h_for_iter_pair` steps them, here with the pair's tuple.
-    if !st.sw.is_null() {
-        // SAFETY: as above.
-        let interp = unsafe { &mut *st.interp.cast_mut() };
-        if let Some((a, b)) = interp.lazy_gen_pair(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
-            // SAFETY: the slot above the iterator is free.
-            unsafe { out.write(Object::new_tuple_array([a, b])) };
-            return 1;
-        }
-        // `chain` and `islice` over a generator, likewise.
-        if let Some(v) = interp.lazy_gen_one(l, st.snap_gen, st.maybe_dead, st.depth_cell) {
-            // SAFETY: as above.
-            unsafe { out.write(v) };
-            return 1;
-        }
     }
     // SAFETY: as above.
     unsafe { for_iter_lane(st, it, pc) }
@@ -6168,7 +6202,7 @@ const NO_PAIR_PC: u64 = u64::MAX;
 
 /// [`h_for_iter_pair`] (the `FOR_ITER` at `pc`) of `enumerate(gen)` or a
 /// two-source `zip` over a generator whose body no native step runs (see
-/// `Interpreter::lazy_gen_never_steps`): each source stepped through
+/// [`crate::seqiter::GenLane::Never`]): each source stepped through
 /// the iterator protocol, as the core loop's lane steps the adapter
 /// (`Interpreter::core_for_iter_lane`), the frame synced and waiting on
 /// the pending list meanwhile, without that lane's layers or the pair's
@@ -6437,8 +6471,28 @@ unsafe extern "C" fn h_for_iter_pair(
                 // generator's body no native step runs (it calls): the
                 // sources stepped through the protocol from here, past
                 // the steps below (which all decline it).
-                if pc != NO_PAIR_PC && !(*st).sw.is_null() && Interpreter::lazy_gen_never_steps(l) {
-                    return for_iter_pair_gen(&mut *st, it, out, pc as usize);
+                // `enumerate(gen)`, or a `zip` with a generator among its
+                // two sources, otherwise: each generator stepped by its
+                // native code, likewise past them.
+                if !(*st).sw.is_null() {
+                    use crate::seqiter::GenLane;
+                    match crate::seqiter::lazy_gen_lane(l, false) {
+                        GenLane::Never if pc != NO_PAIR_PC => {
+                            return for_iter_pair_gen(&mut *st, it, out, pc as usize);
+                        }
+                        GenLane::Pair => {
+                            let s = &mut *st;
+                            let interp = &mut *s.interp.cast_mut();
+                            if let Some((x, y)) =
+                                interp.lazy_gen_pair(l, s.snap_gen, s.maybe_dead, s.depth_cell)
+                            {
+                                out.write(y);
+                                out.add(1).write(x);
+                                return 0;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // A `zip` of two lists' or tuples' cursors with an item
                 // left in each: both read in place.
@@ -6572,7 +6626,21 @@ unsafe extern "C" fn h_for_iter_store(st: *mut State, it: *mut Object, local: *m
         if !(plain_scalar(a) || held_elsewhere(a)) || !(plain_scalar(b) || held_elsewhere(b)) {
             return 3;
         }
-        let Some((x, y)) = fresh_pair(st, it) else {
+        let pair = match &*it {
+            // `enumerate(gen)`, or a `zip` with a generator among its two
+            // sources: each generator stepped by its native code (whose
+            // calls run no frame, so nothing reaches the local).
+            Object::LazyIter(l)
+                if !(*st).sw.is_null()
+                    && crate::seqiter::lazy_gen_lane(l, false) == crate::seqiter::GenLane::Pair =>
+            {
+                let s = &mut *st;
+                let interp = &mut *s.interp.cast_mut();
+                interp.lazy_gen_pair(l, s.snap_gen, s.maybe_dead, s.depth_cell)
+            }
+            _ => fresh_pair(st, it),
+        };
+        let Some((x, y)) = pair else {
             return 3;
         };
         // (The old items released last first, as a tuple's release goes.)

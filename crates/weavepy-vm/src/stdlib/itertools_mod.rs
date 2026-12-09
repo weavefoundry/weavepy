@@ -1604,6 +1604,9 @@ fn lazy_state(args: &[Object]) -> Result<Object, RuntimeError> {
             source.clone().unwrap_or(Object::None),
             active.clone().unwrap_or(Object::None),
         ],
+        LazyIterKind::Ahead { item, rest } => {
+            vec![item.clone().unwrap_or(Object::None), rest.clone()]
+        }
         LazyIterKind::Compress { data, selectors } => {
             vec![data.clone(), selectors.clone()]
         }

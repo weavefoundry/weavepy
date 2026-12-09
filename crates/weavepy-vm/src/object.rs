@@ -11533,6 +11533,12 @@ pub struct PyLazyIter {
     /// kinds (`map`, `filter`, `zip`, `enumerate`), whose types are
     /// native, and for the cores held by subclass instances.
     pub cls: Option<Rc<crate::types::TypeObject>>,
+    /// Set once the frame JIT's classifier has found that none of the
+    /// steps that step a generator in place can ever take this adapter
+    /// (no generator among its sources, nor among theirs: see
+    /// `seqiter::lazy_gen_lane`), so a loop over a plain adapter asks
+    /// only this. A hint: a stale one costs a lane, never a result.
+    pub no_gen_lane: std::sync::atomic::AtomicBool,
 }
 
 impl PyLazyIter {
@@ -11541,6 +11547,7 @@ impl PyLazyIter {
         Self {
             state: RefCell::new(kind),
             cls: None,
+            no_gen_lane: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -11598,6 +11605,10 @@ impl PyLazyIter {
             LazyIterKind::Pairwise { source, old } => {
                 opt(source, visit);
                 opt(old, visit);
+            }
+            LazyIterKind::Ahead { item, rest } => {
+                opt(item, visit);
+                visit(rest);
             }
             LazyIterKind::ZipLongest {
                 iters, fillvalue, ..
@@ -11706,6 +11717,7 @@ impl PyLazyIter {
             LazyIterKind::Count { .. } => "count",
             LazyIterKind::Cycle { .. } => "cycle",
             LazyIterKind::Chain { .. } => "chain",
+            LazyIterKind::Ahead { .. } => "_ahead",
             LazyIterKind::Compress { .. } => "compress",
             LazyIterKind::DropWhile { .. } => "dropwhile",
             LazyIterKind::TakeWhile { .. } => "takewhile",
@@ -11787,6 +11799,13 @@ pub enum LazyIterKind {
         source: Option<Object>,
         active: Option<Object>,
     },
+    /// An adapter's source with an item taken from it put back ahead
+    /// (the frame JIT's in-place steps hand a step they can't finish to
+    /// the general one this way, see `Interpreter::filter_put_back`):
+    /// `item` first, then `rest`'s own steps as they are, its end and
+    /// what that carries (`StopIteration(value)`) included. Only ever
+    /// another adapter's source, never a value Python code holds.
+    Ahead { item: Option<Object>, rest: Object },
     /// `itertools.compress(data, selectors)`.
     Compress { data: Object, selectors: Object },
     /// `itertools.dropwhile(func, source)`; `started` once the

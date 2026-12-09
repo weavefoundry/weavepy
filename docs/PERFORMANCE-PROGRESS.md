@@ -7161,6 +7161,59 @@ branch and pull request.
     `StopIteration` turned into `RuntimeError`, `__len__` and
     `__hash__` hooks among builtin items and what they see as their
     caller, `__del__` order, and a warning's line.
+  - An adapter over a generator stepped the generator through the
+    general step's layers unless it was one of the few shapes with a
+    step of their own (`enumerate(gen)`, a two-source `zip`,
+    `islice`, `chain`, `filter(None, gen)`): `map(f, gen)` took 2,400
+    instructions an item where the generator's own loop takes 680. One
+    classifier (`lazy_gen_lane`) now names the step an adapter takes
+    from its kind, its sources and its callback, and a loop's helper
+    asks it once: `map` (of up to six sources), `filter`,
+    `filterfalse`, `takewhile`, `dropwhile`, `starmap`, `accumulate`
+    and `pairwise` over a generator call a callback that runs no frame
+    (a builtin, a type, a compiled leaf function) in place on the item
+    the generator's native step gave; a `zip` of up to six sources and
+    a `zip_longest` build their row from cursors read in place and
+    generators stepped where they stand; and a source may itself be
+    one of these adapters, one level down (`enumerate(zip(gen, xs))`,
+    `map(f, filter(p, gen))`, `starmap(f, zip(gen, xs))`). A loop that
+    keeps the pair whole (`for t in zip(gen, xs)`) refills its tuple
+    in place as the unpacking loops do. The general step
+    (`next(m)`, `sum(map(len, gen))`, `any(...)`, a comprehension over
+    the adapter) takes the same steps. An item a callback can't take
+    in place (it would run a frame, or raise) goes back ahead of its
+    source in a wrapper that gives it first and then the source's own
+    steps as they are, so the general step makes the call, and what
+    the generator returns at its end still rides the adapter's
+    `StopIteration` where CPython carries it (not through `chain`,
+    `zip_longest` or a strict `map` or `zip`, which clear it). An
+    adapter with no generator among its sources, nor among theirs, is
+    marked on its first step and never asks the classifier again. In
+    the container, an item, with CPython 3.14 in parentheses: `for x
+    in map(len, gen)` went 2,399 to 1,390 instructions (713),
+    `map(str, gen)` 2,298 to 1,296 (1,094), a Python leaf callback
+    2,456 to 1,423 (978), `map(add, gen, xs)` 3,029 to 1,463 (702),
+    `filter(str.isdigit, gen)` 2,384 to 1,504 (743), `takewhile`
+    2,488 to 1,149 (593), `dropwhile` 2,297 to 1,122 (599),
+    `accumulate(gen)` 2,825 to 1,122 (589), `starmap(add, zip(gen,
+    xs))` 4,067 to 2,003 (746), `pairwise(gen)` 2,847 to 1,808 (593),
+    `zip(gen, xs, ys)` 3,807 to 1,772 (712), `zip_longest` 3,535 to
+    2,017 (659), `enumerate(zip(gen, xs))` 4,738 to 1,785 (821), `for
+    t in zip(gen, xs)` 2,124 to 1,146 (646), `for t in enumerate(gen)`
+    1,717 to 1,044 (604), `sum(map(len, gen))` 1,747 to 1,552 (691)
+    and `list(zip(gen, xs, ys))` 1,557 to 1,351 (731); loops over
+    adapters of plain lists got a little cheaper too (`map(len, xs)`
+    over 64 items 27,668 to 26,207, `enumerate(zip(xs, ys))` 43,806 to
+    42,437). What's left is mostly the generator's own resume and
+    body (about 500 instructions an item between them), which every
+    one of these shares.
+    `test_callback_adapters_over_generators_when_hot` covers
+    each adapter under every consumer, adapters over adapters,
+    callbacks and truth hooks that run Python code or raise partway
+    (the item acted on once, the adapter going on after), how far each
+    source is consumed when the adapter stops, returned values at the
+    adapter's end, `__del__` order, and a generator whose body steps
+    the adapter that is stepping it.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

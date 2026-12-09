@@ -1176,6 +1176,13 @@ pub struct Interpreter {
     core_truth_more: ThreadCell<[Option<(u64, NativeTruth)>; 3]>,
     /// `WP_DBG_SAMPLE`: periodic frame-entry sampling to stderr.
     dbg_sample: bool,
+    /// What a generator returned when an adapter's lane stepped it to its
+    /// end (`return 42` under `next(map(f, gen))`), kept while the flag
+    /// asks for it (see [`Self::lazy_iter_step`]): the adapter's general
+    /// step then finds the generator finished, and its bare end carries
+    /// this value, as the generator's own `StopIteration` would have.
+    #[cfg(feature = "jit")]
+    gen_lane_stop: (bool, Option<Object>),
     /// The GIL, held while the fields above drop (see the `Drop` impl).
     /// Last, so that it is released after every other field.
     drop_gil: crate::gil::GilScope,
@@ -1441,6 +1448,8 @@ impl Default for Interpreter {
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
+            #[cfg(feature = "jit")]
+            gen_lane_stop: (false, None),
             drop_gil: crate::gil::GilScope::idle(),
         };
         // RFC 0025: publish the shared parts of this interpreter
@@ -1612,6 +1621,8 @@ impl Interpreter {
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
+            #[cfg(feature = "jit")]
+            gen_lane_stop: (false, None),
             drop_gil: crate::gil::GilScope::idle(),
         }
     }
@@ -59870,12 +59881,85 @@ impl Interpreter {
         l: &Rc<crate::object::PyLazyIter>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
-        // Steps that run no code first (pure state machines, native
-        // sources with an item ready, pure callbacks), under one borrow.
+        // An adapter over a generator: the generator stepped by its
+        // native code where it stands, past the steps below (the first
+        // declines it, the general one has layers this one hasn't).
+        #[cfg(feature = "jit")]
+        {
+            use crate::seqiter::GenLane;
+            let lane = crate::seqiter::lazy_gen_lane(l, false);
+            if !matches!(lane, GenLane::No | GenLane::Never) {
+                // (A generator's return value is asked for, the asking
+                // of any step this one runs inside put back after.)
+                let outer = std::mem::replace(&mut self.gen_lane_stop, (true, None));
+                let stepped = self.lazy_gen_step(l, lane);
+                let (_, returned) = std::mem::replace(&mut self.gen_lane_stop, outer);
+                if let Some(v) = stepped {
+                    return Ok(Some(v));
+                }
+                // A generator the lane stepped returned a value: the
+                // steps below find it finished, and where the adapter
+                // ends on that with no value of its own, the end is the
+                // generator's `StopIteration(value)`.
+                if let Some(v) = returned {
+                    let rest = match self.lazy_core_next(l) {
+                        Some(r) => Ok(r),
+                        None => self.lazy_iter_step_general(l, globals),
+                    };
+                    return match rest {
+                        Ok(None) => Err(stop_iteration_with(v)),
+                        Err(RuntimeError::PyException(e))
+                            if crate::seqiter::is_stop_iteration_exc(&e)
+                                && matches!(exception_value(&e.instance), Object::None) =>
+                        {
+                            Err(stop_iteration_with(v))
+                        }
+                        r => r,
+                    };
+                }
+            }
+        }
+        // Steps that run no code (pure state machines, native sources
+        // with an item ready, pure callbacks), under one borrow.
         if let Some(r) = self.lazy_core_next(l) {
             return Ok(r);
         }
         self.lazy_iter_step_general(l, globals)
+    }
+
+    /// One step of the adapter `l` by `lane`, the step that steps its
+    /// generator in place (see [`crate::seqiter::lazy_gen_lane`]), from
+    /// anywhere a generator's fast resume may run (as
+    /// [`Self::generator_next_fast`] asks): the item, a pair or a row as
+    /// its tuple. `None` when the lane gave none; the general step then
+    /// finds the adapter and its sources as they stand.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn lazy_gen_step(
+        &mut self,
+        l: &Rc<crate::object::PyLazyIter>,
+        lane: crate::seqiter::GenLane,
+    ) -> Option<Object> {
+        use crate::seqiter::GenLane;
+        let snap_gen = self.lean_snapshot()?;
+        if self.dbg_sample
+            || crate::trace::eval_frame_record_active()
+            || crate::stdlib::greenlet_native::on_greenlet_stack()
+        {
+            return None;
+        }
+        let (dead, depth) = (
+            crate::gc_trace::maybe_dead_flag(),
+            crate::recursion::depth_cell(),
+        );
+        match lane {
+            GenLane::No | GenLane::Never => None,
+            GenLane::One => self.lazy_gen_one(l, snap_gen, dead, depth),
+            GenLane::Row => self.lazy_gen_row(l, snap_gen, dead, depth),
+            GenLane::Pair => self
+                .lazy_gen_pair(l, snap_gen, dead, depth)
+                .map(|(a, b)| Object::new_tuple_array([a, b])),
+        }
     }
 
     /// [`Self::lazy_iter_step`] past the steps that run no code.
@@ -59959,6 +60043,10 @@ impl Interpreter {
                 source: Option<Object>,
                 old: Option<Object>,
             },
+            Ahead {
+                waiting: bool,
+                rest: Object,
+            },
             ZipLongest {
                 iters: Vec<Option<Object>>,
                 fillvalue: Object,
@@ -60019,6 +60107,10 @@ impl Interpreter {
             LazyIterKind::Chain { source, active } => Snap::Chain {
                 source: source.clone(),
                 active: active.clone(),
+            },
+            LazyIterKind::Ahead { item, rest } => Snap::Ahead {
+                waiting: item.is_some(),
+                rest: rest.clone(),
             },
             LazyIterKind::Compress { data, selectors } => Snap::Compress {
                 data: data.clone(),
@@ -60201,6 +60293,20 @@ impl Interpreter {
                         }
                     }
                 }
+            }
+            // The item put back ahead, then the source's own step as it
+            // is: its end carries what it carries.
+            Snap::Ahead { waiting, rest } => {
+                if waiting {
+                    let taken = match &mut *l.state.borrow_mut() {
+                        LazyIterKind::Ahead { item, .. } => item.take(),
+                        _ => None,
+                    };
+                    if let Some(v) = taken {
+                        return Ok(Some(v));
+                    }
+                }
+                self.iter_step(&rest, globals)
             }
             Snap::Compress { data, selectors } => loop {
                 let Some(item) = self.iter_step(&data, globals)? else {
