@@ -11515,6 +11515,17 @@ pub(crate) struct AttrSite {
     /// The class version under which the site's read last turned out not
     /// to be such a descriptor's.
     no_descr: Cell<u64>,
+    /// The class version under which the site's read last missed for
+    /// certain (see [`attr_miss_raise`]): the slow path raises first for an
+    /// instance of that class, the miss checked again.
+    miss: Cell<u64>,
+    /// Whether that miss was the instance dict's (no `__slots__` member
+    /// of the class has the name): its instance half is all a later miss
+    /// under the version checks.
+    miss_dict: Cell<bool>,
+    /// The message of the last `AttributeError` the site raised for a
+    /// certain miss, reused while it reads the same.
+    miss_msg: std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>,
     /// The class version under which a receiver's Python `__getattr__`
     /// last answered the site's read in place (see `attr_miss`): the slow
     /// path tries that hook first.
@@ -12021,6 +12032,14 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 return 0;
             }
         }
+        // A name the receiver's class missed under its version the last
+        // time: raised at once if the instance lacks it too (the lanes
+        // below answer only names that exist).
+        if let Object::Instance(inst) = &*at {
+            if let Some(r) = miss_known(st, site, at, local, inst) {
+                return r;
+            }
+        }
         // (A live frame's line with the running activation's own
         // instruction, as `h_property`'s frame read has it.)
         let running = match &*at {
@@ -12246,7 +12265,18 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         }
         // A certain miss (an unset `__slots__` member among them) raises in
         // place, as the full handler would, whatever else the site can do.
+        // (The class version read first: a stack receiver leaves with the
+        // raise.)
+        let (ver, dict_miss) = match &*at {
+            Object::Instance(inst) => (
+                inst.cls_raw().attr_version.get(),
+                site_name(site).is_some_and(|n| !crate::slot_member_class(inst.cls_raw(), n)),
+            ),
+            _ => (0, false),
+        };
         if let Some(r) = attr_miss_raise(st, site, at, local, false) {
+            site.miss.set(ver);
+            site.miss_dict.set(dict_miss);
             return r;
         }
         if site.direct.is_null() {
@@ -12558,7 +12588,7 @@ unsafe fn attr_miss_raise(
         }
         let recv = &*at;
         let name_obj = (&*site.ext).name_objs.get(ins.arg as usize);
-        let err = match crate::certain_miss_error_obj(recv, name, name_obj) {
+        let err = match crate::certain_miss_error_memo(recv, name, name_obj, Some(&site.miss_msg)) {
             crate::RuntimeError::PyException(mut exc) => {
                 (*st.interp.cast_mut()).attach_implicit_context(&mut exc);
                 Interpreter::sync_exc_attrs(&exc);
@@ -12578,6 +12608,51 @@ unsafe fn attr_miss_raise(
         }
         Some(RAISED)
     }
+}
+
+/// [`attr_miss_raise`] for a read of `inst` whose class missed the site's
+/// name under its present version the last time (see `AttrSite::miss`):
+/// the miss checked again and raised, ahead of the lanes that answer only
+/// names that exist. `None` for any other read.
+///
+/// # Safety
+///
+/// As [`attr_miss_raise`]'s; `at` holds `inst`.
+#[inline(always)]
+unsafe fn miss_known(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    inst: &crate::types::PyInstance,
+) -> Option<u32> {
+    let ver = inst.cls_raw().attr_version.get();
+    if ver == 0 || site.miss.get() != ver {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        // An unset `__slots__` member the site knows, or a name the
+        // instance's own dict lacks where the class's half of the lookup
+        // is settled by its version: no full lookup.
+        let known = slot_unset_known(site, inst)
+            || (site.miss_dict.get()
+                && inst.c_body.get() == 0
+                && inst.native.get().is_none()
+                && site_name(site).is_some_and(|n| crate::inst_dict_misses(inst, n)));
+        attr_miss_raise(st, site, at, local, known)
+    }
+}
+
+/// The name a `LOAD_ATTR` site reads.
+#[inline]
+fn site_name(site: &AttrSite) -> Option<&str> {
+    // SAFETY: the site's code lives as long as the site.
+    let code = unsafe { &*site.code };
+    let ins = code.instructions.get(site.pc as usize)?;
+    (ins.op == OpCode::LoadAttr)
+        .then(|| code.names.get(ins.arg as usize).map(|n| n.as_str()))
+        .flatten()
 }
 
 /// The instance's field `site` remembers, in its split values: the
@@ -13156,6 +13231,10 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                         (*st).stack.add(slot).write(v);
                         return 0;
                     }
+                }
+                // A name this class missed under its version the last time.
+                if let Some(r) = miss_known(st, site, at, true, inst) {
+                    return r;
                 }
                 // A site with more classes than entries.
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, true) {
@@ -14410,6 +14489,10 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                             return read_done(st, site, slot);
                         }
                     }
+                }
+                // A name this class missed under its version the last time.
+                if let Some(r) = miss_known(st, site, at, false, inst) {
+                    return r;
                 }
                 // A site with more classes than entries, as `attr_local_slow`
                 // reads it.
@@ -31779,6 +31862,9 @@ impl<'a> Lower<'a> {
             class_attr: Cell::new(false),
             descr: Cell::new(false),
             no_descr: Cell::new(0),
+            miss: Cell::new(0),
+            miss_dict: Cell::new(false),
+            miss_msg: std::cell::RefCell::new(None),
             py_hook: Cell::new(0),
             py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),

@@ -91069,7 +91069,7 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
 
 /// Whether `inst`'s own `__dict__` certainly lacks `name` (see
 /// [`default_lookup_misses`], whose class half its caller settled).
-fn inst_dict_misses(inst: &PyInstance, name: &str) -> bool {
+pub(crate) fn inst_dict_misses(inst: &PyInstance, name: &str) -> bool {
     match inst.dict.published() {
         // (Probed without running Python: a stored key that only a user
         // `__eq__` could equate to the name leaves the miss uncertain, for
@@ -91097,14 +91097,25 @@ pub(crate) fn certain_miss_error_obj(
     name: &str,
     name_obj: Option<&Object>,
 ) -> RuntimeError {
+    certain_miss_error_memo(obj, name, name_obj, None)
+}
+
+/// [`certain_miss_error_obj`] with a message memo (see
+/// `error::attribute_error_parts_memo`).
+pub(crate) fn certain_miss_error_memo(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    memo: Option<&std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>>,
+) -> RuntimeError {
     match obj {
         Object::Instance(inst) if slot_member_class(inst.cls_raw(), name) => {
             let cls = inst.cls();
             cls.with_fully_qualified_name(|qual| {
-                crate::error::attribute_error_parts(obj, name, name_obj, qual)
+                crate::error::attribute_error_parts_memo(obj, name, name_obj, qual, memo)
             })
         }
-        _ => crate::error::attribute_error_named_obj(obj, name, name_obj),
+        _ => crate::error::attribute_error_named_memo(obj, name, name_obj, memo),
     }
 }
 
@@ -91450,7 +91461,7 @@ fn slot_member_unset(cls: &Rc<TypeObject>, inst: &PyInstance, name: &str) -> boo
 /// The class half of [`slot_member_unset`]: `name` is a `__slots__` member
 /// without a default that `cls`'s default lookup finds first (memoized
 /// until the class or a base changes).
-fn slot_member_class(cls: &TypeObject, name: &str) -> bool {
+pub(crate) fn slot_member_class(cls: &TypeObject, name: &str) -> bool {
     use crate::types::Dunder;
     cls.memo_verdict(crate::types::Verdict::SlotMember, name, || {
         cls.dunder(Dunder::GetAttribute).object_owner()

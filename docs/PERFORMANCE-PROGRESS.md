@@ -6772,6 +6772,38 @@ branch and pull request.
     instructions per IR instruction. Charged to the backend's own source
     lines through each instruction's inline stack
     (`target/cgx/inl.py`), the profile is flat: no line reaches 2%.
+  - A property that caches through `try: return self._x` and
+    `except AttributeError:`, read on a fresh instance (`pathlib`'s
+    `_tail` and `__str__`), cost 9,878 instructions for a plain instance
+    on the Mac (CPython 6,730) and 9,905 for a slotted one (6,840). Each miss ran about a dozen lanes of the slow attribute
+    path and the full lookup before raising, and formatted the message
+    anew. A site that missed a name for certain now keeps the class
+    version it missed under: the next miss under that version checks
+    only the instance (its own dict, or the unset slot the site knows)
+    and raises. The site also keeps its last message, reused while it
+    reads the same (for a plain class, while the class version stands):
+    8,026 and 8,260 instructions, and `str(p)` through two such caches
+    16,039 to 15,083 (12,900). `test_repeated_attribute_misses` covers
+    class changes, a property or `__getattr__` added later, an instance
+    that gains the name, and renames.
+  - Fixed on the way: a class renamed by `C.__name__ = "New"` was named
+    by its old name in a missing attribute's message (CPython names the
+    new one).
+  - Fixed: `tracemalloc` checks whether a traced object is still alive
+    through a weak reference, which keeps a dead `bytes` object's whole
+    allocation, and it dropped the dead objects' traces only when queried
+    or every 65,536 traces. A loop that built and discarded a 200 KB
+    `bytes` under tracing held all of them (3,000 calls 706 MB,
+    `test_tracemalloc_warm_code`'s 30,000 calls 6 GB, which ran the
+    Linux container out of memory), and the traced peak counted them
+    all. Traces are now also swept once the bytes traced since the last
+    sweep pass 16 MB, or the total that sweep left when that's larger,
+    and before the peak is read: 51 MB, with a peak of 16 MB where
+    CPython's is 195 KB. `test_tracemalloc_dead_traces` covers it.
+  - Looked at and left: the caught `AttributeError` still costs a frame
+    registration (the getter's frame joins the core loop so the handler
+    can run, about 780 instructions), the exception's construction and
+    traceback (about 900), and the handler's exception operations.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

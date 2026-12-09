@@ -304,23 +304,81 @@ pub(crate) fn attribute_error_named_obj(
     name: &str,
     name_obj: Option<&Object>,
 ) -> RuntimeError {
+    attribute_error_named_memo(obj, name, name_obj, None)
+}
+
+/// [`attribute_error_named_obj`] with a message memo (see
+/// [`attribute_error_parts_memo`]).
+pub(crate) fn attribute_error_named_memo(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    memo: Option<&std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>>,
+) -> RuntimeError {
     // Built in one step (message, `args` and both fields): a failing
     // lookup under `getattr(o, n, default)` or `except AttributeError`
     // is a hot path.
     // (An instance's class name is borrowed, not copied.)
+    // A message kept for the receiver's class at its present version
+    // (which renaming the class moves) and the same name: reused.
+    let ver = match obj {
+        Object::Instance(inst) => inst.cls_raw().attr_version.get(),
+        _ => 0,
+    };
+    if ver != 0 {
+        let kept = memo.and_then(|m| {
+            let m = m.try_borrow().ok()?;
+            let (v, s) = m.as_ref()?;
+            let b = s.as_bytes();
+            (*v == ver
+                && b.len() > name.len() + 1
+                && b[b.len() - 1 - name.len()..b.len() - 1] == *name.as_bytes())
+            .then(|| s.clone())
+        });
+        if let Some(message) = kept {
+            return attribute_error_message(obj, name, name_obj, message);
+        }
+    }
     let cls = match obj {
         Object::Instance(inst) => Some(inst.cls()),
         _ => None,
     };
+    // (A class renamed by `C.__name__ = ...` keeps the new name in its
+    // dict, which `type`'s getset reads first, as the message does.)
+    // (The dict's key summary rules the name out without a probe.)
+    static NAME_HASH: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let renamed = cls.as_ref().and_then(|c| {
+        let hash = *NAME_HASH.get_or_init(|| crate::object::py_str_hash("__name__"));
+        let d = c.dict.try_borrow().ok()?;
+        if !d.may_hold_str_hash(hash) {
+            return None;
+        }
+        let key = crate::object::StrKeyHashed {
+            s: "__name__",
+            hash,
+        };
+        match d.get(&key) {
+            Some(Object::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    });
     let owned;
-    let type_name: &str = match &cls {
-        Some(c) if c.c_tp_name.get().is_none() => &c.name,
+    let type_name: &str = match (&cls, &renamed) {
+        (Some(c), Some(r)) if c.c_tp_name.get().is_none() => r,
+        (Some(c), None) if c.c_tp_name.get().is_none() => &c.name,
         _ => {
             owned = obj.type_name_owned();
             &owned
         }
     };
-    attribute_error_parts(obj, name, name_obj, type_name)
+    let message =
+        crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"]);
+    if ver != 0 {
+        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
+            *m = Some((ver, message.clone()));
+        }
+    }
+    attribute_error_message(obj, name, name_obj, message)
 }
 
 /// [`attribute_error_named`] whose message names the type `type_name`
@@ -338,13 +396,59 @@ pub(crate) fn attribute_error_parts(
     name_obj: Option<&Object>,
     type_name: &str,
 ) -> RuntimeError {
-    let message = crate::shared_value::SharedStr::concat(&[
-        "'",
-        type_name,
-        "' object has no attribute '",
-        name,
-        "'",
-    ]);
+    attribute_error_parts_memo(obj, name, name_obj, type_name, None)
+}
+
+/// The middle of an [`attribute_error_parts`] message.
+const NO_ATTRIBUTE: &str = "' object has no attribute '";
+
+/// Whether `m` is the [`attribute_error_parts`] message for `type_name`
+/// and `name`, byte for byte.
+fn attribute_message_is(m: &str, type_name: &str, name: &str) -> bool {
+    let (b, t, n) = (m.as_bytes(), type_name.len(), name.len());
+    b.len() == t + n + NO_ATTRIBUTE.len() + 2
+        && b[0] == b'\''
+        && b[b.len() - 1] == b'\''
+        && b[1..=t] == *type_name.as_bytes()
+        && b[1 + t..1 + t + NO_ATTRIBUTE.len()] == *NO_ATTRIBUTE.as_bytes()
+        && b[b.len() - 1 - n..b.len() - 1] == *name.as_bytes()
+}
+
+/// [`attribute_error_parts`] whose message is `memo`'s when that reads
+/// the same, and is kept there otherwise (a site that misses one name on
+/// one class formats the message once).
+pub(crate) fn attribute_error_parts_memo(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    type_name: &str,
+    memo: Option<&std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>>,
+) -> RuntimeError {
+    let kept = memo.and_then(|m| {
+        m.try_borrow()
+            .ok()?
+            .as_ref()
+            .filter(|(_, s)| attribute_message_is(s, type_name, name))
+            .map(|(_, s)| s.clone())
+    });
+    let message = kept.unwrap_or_else(|| {
+        let message =
+            crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"]);
+        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
+            *m = Some((0, message.clone()));
+        }
+        message
+    });
+    attribute_error_message(obj, name, name_obj, message)
+}
+
+/// The `AttributeError` for `name` missing on `obj`, with `message`.
+fn attribute_error_message(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    message: crate::shared_value::SharedStr,
+) -> RuntimeError {
     let name_obj = match name_obj {
         Some(n @ Object::Str(s)) if &**s == name => n.clone(),
         _ => Object::from_str(name),
