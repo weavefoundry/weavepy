@@ -6879,6 +6879,77 @@ branch and pull request.
     counts at and past the word's edges, negative counts, results that
     outgrow the word, powers with negative, big, bool and float
     operands, and items read by index.
+  - Two more sweeps, over builtin method calls by the shape of their
+    arguments (`target/mb/i123`) and over loops by iterable and length
+    (`target/mb/i124`), found the frame JIT's costs sitting next to the
+    shapes it had been tuned on. `s.add(i & 7)` cost 750 instructions an
+    iteration where `s.add(k)` cost 233 (CPython 498): a method call
+    whose argument is an expression took the fused local-method helper,
+    which is built for Python methods and costs a builtin about 430.
+    Builtin method sites stay off that path now, the method kernels
+    take an argument that is one operator on locals and small ints
+    (computed in line; anything but two ints goes to the general call),
+    and a builtin method loads in line. `s.add(i & 7)` runs in 227,
+    `d.get(i & 7, 0)` went 694 to 188 (CPython 601), `s.startswith('ab',
+    i & 3)` 764 to 181 (599), `l.insert(0, i + 1); l.pop()` 685 to 313
+    (1,020). An argument the kernels can't read in place (an attribute,
+    a subscript) reaches the `CALL` with the method and its operands on
+    the stack, where the site's helper cost 126 of about 400: compiled
+    code now checks the callee and the receiver's kind itself, calls the
+    kernel, and releases the operands in line where that is a plain
+    decrement. `d.get(o.k, 0)` 429 to 313 (CPython 545), `s.add(tp[1])`
+    416 to 300 (454).
+    Loops over a dict were the larger find. The interpreter's fast loop
+    steps a dict's iterator in place and never settled the site's cache,
+    so compiled code tried a list's, a range's and a tuple's step in
+    line, then the general helper, then the dict's: 222 instructions a
+    key against CPython's 142. The fast loop settles the cache at the
+    loop's end, and the dict's step is a leaf now (it called the table's
+    indexed read, which also serves tables with lazily removed keys; a
+    table without them is read in line) that takes values as well as
+    keys; items views and sets got steps of their own. Over 64 entries,
+    a whole loop: `for k in d` 14,216 to 9,264 (CPython 9,128), `for v
+    in d.values()` 18,925 to 11,950 (10,152), `for k, v in d.items()`
+    18,472 to 12,333 (15,367), `for x in s` 13,843 to 10,154 (10,730),
+    `[k for k in d]` 17,395 to 11,934 (12,056).
+    Short loops pay a loop's fixed costs, which ran a fifth to a half
+    over CPython's. `GET_ITER` moves the stack's reference to a list,
+    tuple, dict or set into its iterator instead of taking a count and
+    giving one back; a loop's own exhausted iterator is freed directly
+    rather than through the general release (about 140 instructions of
+    finalizer, nesting and kind tests for an object that holds one
+    reference); a range's, a set's, a str's and a plain dict's end no
+    longer go through the general step; and a dict loop's watch of its
+    dict is set by the first step itself and reuses the last loop's
+    version cell. An empty list loop went 467 to 379 (CPython 385), four
+    items 852 to 764 (729), four dict keys 1,597 to 1,209 (1,087), an
+    empty dict 740 to 414 (552), a four-item set 1,199 to 1,018 (1,103),
+    four chars of a str 1,267 to 1,149 (960).
+    Smaller ones from the same sweeps: an append onto a list with room
+    is written in line, for a comprehension's `LIST_APPEND` and for
+    `l.append(x)` (`[x for x in l]` over 64 ints 9,807 to 9,209, CPython
+    8,817; the append loop 10,574 to 9,602, CPython 13,389); a flush of
+    two or three operands to the stack copies them in line in hot code
+    instead of through one call (`[(x, x) for x in l]` 25,696 to
+    23,311); `t + 'x'` builds its result in one allocation with the
+    char count carried over, and a store over a str local that another
+    owner keeps is a plain decrement (723 to 503, CPython 596); and tier
+    2 takes a single range loop in a function's first activation from
+    16K operations of work left, not 64K, which is nearer what its
+    compile costs (a 6,000-iteration empty loop 1.54M instructions to
+    0.30M whole, CPython 0.97M).
+    What these sweeps left: an empty comprehension is still 1.42 times
+    CPython (889 against 624, spread over the list's build, its deferred
+    tracking and its release), a set comprehension 1.25 (the probe and
+    insert), `zip` and `enumerate` over four items 1.2 to 1.3 (their
+    constructors), `sep.join` of a built list 1.38.
+    `test_method_calls_with_computed_arguments` covers operands of every
+    kind, results past the machine word, operators that raise, kernels
+    that raise, arguments finalized after each call and receivers of
+    several kinds at one site; `test_dict_set_loops_and_appends_when_hot`
+    covers dicts with removed keys, subclasses and ordered dicts, size
+    and key changes under a loop (the errors and their messages),
+    iterators that stay exhausted, and appends of every kind of value.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

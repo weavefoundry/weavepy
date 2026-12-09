@@ -1550,6 +1550,17 @@ impl<V> Table<V> {
             .map(|b| (&b.key, &b.value))
     }
 
+    /// [`Self::get_index`] of a table without tombstones, with no call
+    /// (an iterator's step, which must stay a leaf): `None` for a table
+    /// with one too, which the caller reads through `get_index`.
+    #[inline(always)]
+    pub fn get_index_dense(&self, i: usize) -> Option<(&DictKey, &V)> {
+        if self.dead != 0 {
+            return None;
+        }
+        self.entries.get(i).map(|b| (&b.key, &b.value))
+    }
+
     #[inline]
     pub fn get_index_mut(&mut self, i: usize) -> Option<(&DictKey, &mut V)> {
         let p = self.entry_of(i);

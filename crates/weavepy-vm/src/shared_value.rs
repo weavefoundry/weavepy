@@ -829,6 +829,10 @@ impl SharedStr {
     /// owner (see `ThinArc::<StrStorage>::try_extend_unique`); `false`
     /// leaves it untouched.
     pub fn try_append(this: &mut Self, suffix: &str) -> bool {
+        // (Another owner: nothing below can succeed.)
+        if Self::strong_count(this) != 1 {
+            return false;
+        }
         // Keep a known count known: `len(s)` after `s += t` in a loop would
         // otherwise recount the whole string each time.
         let extra_chars = if this.0.storage().chars.load(Ordering::Relaxed) == CHARS_UNKNOWN {
@@ -857,6 +861,24 @@ impl SharedStr {
                 for p in parts {
                     out.push(p.as_bytes());
                 }
+            })
+        }
+    }
+
+    /// `a + b` in one allocation, born knowing its code-point count when
+    /// both operands know theirs (`len(a + b)` then counts nothing).
+    pub fn concat_pair(a: &Self, b: &Self) -> Self {
+        let (ca, cb) = (
+            a.0.storage().chars.load(Ordering::Relaxed),
+            b.0.storage().chars.load(Ordering::Relaxed),
+        );
+        let chars = (ca != CHARS_UNKNOWN && cb != CHARS_UNKNOWN).then(|| ca + cb);
+        // SAFETY: a concatenation of `str`s is UTF-8, of the operands'
+        // code points.
+        unsafe {
+            Self::build_unchecked(a.len() + b.len(), chars, |out| {
+                out.push(a.as_bytes());
+                out.push(b.as_bytes());
             })
         }
     }

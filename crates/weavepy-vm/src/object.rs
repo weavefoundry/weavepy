@@ -5220,6 +5220,10 @@ struct DictWatches {
     /// dict address, shared structural version, live watcher count.
     small: Vec<(usize, Rc<Cell<u64>>, usize)>,
     big: std::collections::HashMap<usize, (Rc<Cell<u64>>, usize), crate::fasthash::FxBuildHasher>,
+    /// The version cell of the entry last dropped, for the next fresh
+    /// watch to reuse once its last watcher has let go of it (a loop over
+    /// a small dict otherwise allocates and frees one a run).
+    spare: Option<Rc<Cell<u64>>>,
 }
 
 /// How many watched dicts the scanned vector holds before the map takes
@@ -5253,14 +5257,14 @@ impl DictWatches {
             let e = &mut self.small[i];
             e.2 = e.2.saturating_sub(1);
             if e.2 == 0 {
-                self.small.swap_remove(i);
+                self.spare = Some(self.small.swap_remove(i).1);
             }
             return;
         }
         if let Some(e) = self.big.get_mut(&ptr) {
             e.1 = e.1.saturating_sub(1);
             if e.1 == 0 {
-                self.big.remove(&ptr);
+                self.spare = self.big.remove(&ptr).map(|e| e.0);
             }
         }
     }
@@ -5299,7 +5303,19 @@ impl DictWatch {
         let ptr = std::ptr::from_ref::<RefCell<DictData>>(&**d) as usize;
         let version = DICT_WATCHES.with(|w| {
             let mut w = w.borrow_mut();
-            let v = w.enter(ptr, || Rc::new(Cell::new(0)));
+            // (The spare cell, when its last watcher is gone: no other
+            // watch reads it.)
+            let mut spare = w.spare.take();
+            let v = w.enter(ptr, || match spare.take() {
+                Some(v) if Rc::strong_count(&v) == 1 => {
+                    v.set(0);
+                    v
+                }
+                _ => Rc::new(Cell::new(0)),
+            });
+            if spare.is_some() {
+                w.spare = spare;
+            }
             DICT_WATCH_COUNT.with(|c| c.set(w.len()));
             v
         });

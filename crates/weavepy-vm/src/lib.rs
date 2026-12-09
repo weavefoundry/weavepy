@@ -15980,6 +15980,19 @@ impl Interpreter {
                                     }
                                     DictStep::Item(v, None) => v,
                                     DictStep::Exhausted => {
+                                        // (The site's cache settles on the
+                                        // kind, which only the full arm's
+                                        // steps would note: compiled code
+                                        // then takes a dict's step first.)
+                                        if matches!(
+                                            code.caches.get(pc as u32),
+                                            weavepy_compiler::InlineCache::Empty
+                                        ) {
+                                            code.caches.set(
+                                                pc as u32,
+                                                weavepy_compiler::InlineCache::ForIterDict,
+                                            );
+                                        }
                                         // The iterator (its sole owner is the
                                         // stack) leaves it, and the loop exits
                                         // past its `END_FOR`/`POP_ITER` pair.
@@ -23753,7 +23766,7 @@ impl Interpreter {
     fn core_str_binop(a: &Object, b: &Object, kind: BinOpKind) -> Option<Object> {
         Some(match (a, b) {
             (Object::Str(x), Object::Str(y)) if kind == BinOpKind::Add => {
-                Object::Str(SharedStr::concat(&[x, y]))
+                Object::Str(SharedStr::concat_pair(x, y))
             }
             (Object::Str(s), Object::Int(k)) | (Object::Int(k), Object::Str(s))
                 if kind == BinOpKind::Mult =>

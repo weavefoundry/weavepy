@@ -2267,6 +2267,9 @@ struct SeqLayout {
     list_borrow: i32,
     list_ptr: i32,
     list_len: i32,
+    /// The vector's capacity (an append with room is a write past its
+    /// last item).
+    list_cap: i32,
     tuple_len: i32,
     tuple_items: i32,
     /// Whether a tuple's count is its payload word's first (an owned
@@ -2552,6 +2555,7 @@ fn seq_layout() -> Option<SeqLayout> {
     let words: [u64; 3] = unsafe { std::ptr::read((alloc + data + vec) as *const [u64; 3]) };
     let ptr = words.iter().position(|&w| w == vp)?;
     let len = words.iter().position(|&w| w == vl)?;
+    let cap = (0..3).find(|k| *k != ptr && *k != len)?;
     // SAFETY: the second item's two words, inside the vector.
     let second: [u64; 2] = unsafe { std::ptr::read((vp as usize + 16) as *const [u64; 2]) };
     let counter = unsafe { &*((alloc + data + borrow) as *const std::sync::atomic::AtomicI32) };
@@ -2576,6 +2580,7 @@ fn seq_layout() -> Option<SeqLayout> {
     let third = unsafe { *((first + 32 + 8) as *const i64) };
     (payload(&list) == alloc
         && ptr != len
+        && words[cap] == v.capacity() as u64
         && second[1] == (MARK + 1) as u64
         && (second[0] & 0xff) as u8 == int_tag
         && idle == 0
@@ -2590,6 +2595,7 @@ fn seq_layout() -> Option<SeqLayout> {
         list_borrow: off(data + borrow)?,
         list_ptr: off(data + vec + 8 * ptr)?,
         list_len: off(data + vec + 8 * len)?,
+        list_cap: off(data + vec + 8 * cap)?,
         tuple_len: off(8 * tuple_len)?,
         tuple_items: off(tuple_items)?,
         tuple_counted: counted_at_payload(&tuple, tw as u64),
@@ -2770,6 +2776,61 @@ unsafe extern "C" fn h_kernel_result(
     0
 }
 
+/// A [`Kernel`] run in line at a `CALL` (see `Lower::kernel_in_line`)
+/// answered `r`, not `0`: the error its body kept raised past the call
+/// ([`KERNEL_RAISED`], as [`h_call_kernel`] raises it), anything else
+/// through [`h_call`], as that helper goes on.
+#[cold]
+unsafe extern "C" fn h_kernel_failed(st: *mut State, site: *const CallSite, r: u32) -> u32 {
+    // SAFETY: the code passes its live state and its `CALL`'s site, whose
+    // cache is the builtin's site, with the operands untouched.
+    unsafe {
+        let c = &*site;
+        if c.last != NO_LAST {
+            (*st).last = c.last as usize;
+        }
+        if r == KERNEL_RAISED {
+            let b = &*c.site.cast::<BuiltinSite>();
+            if let Some(r) = kernel_raise_in_place(&mut *st, b, u64::from(c.pc), c.len as usize) {
+                return r;
+            }
+        }
+        let r = h_call(st, c.code, c.ext, u64::from(c.pc), u64::from(c.len));
+        call_status(st, c, r)
+    }
+}
+
+/// After a [`Kernel`] run in line at a `CALL` (see `Lower::kernel_in_line`)
+/// wrote its result to the callee's slot: the operands above it from the
+/// `from`th on (the receiver is the first; the code released those before
+/// it) released as the full call releases its operands (promptly reaped),
+/// the stack one past the result: `0`, or `LEFT_MARKED` past the `CALL`
+/// when a finalizer must run first, as [`call_status`] leaves after a
+/// call.
+unsafe extern "C" fn h_kernel_done(st: *mut State, site: *const CallSite, from: u64) -> u32 {
+    // SAFETY: the code passes its live state and its `CALL`'s site, with
+    // the operands from `from` on initialized above the result.
+    unsafe {
+        let c = &*site;
+        let s = &mut *st;
+        if c.last != NO_LAST {
+            s.last = c.last as usize;
+        }
+        let start = (c.len - c.argc - 2) as usize;
+        let from = from as usize;
+        crate::release_operands(
+            &*s.interp,
+            s.stack.add(start + 1 + from),
+            c.argc as usize + 1 - from,
+        );
+        s.len = start + 1;
+        if (*s.maybe_dead).get() {
+            return left_marked(st, c.pc, start + 1);
+        }
+    }
+    0
+}
+
 unsafe extern "C" fn h_pop(slot: *mut Object) -> u32 {
     // SAFETY: the code passes an initialized stack slot.
     unsafe {
@@ -2789,6 +2850,14 @@ unsafe extern "C" fn h_store(st: *mut State, site: SlotWord) -> u32 {
     unsafe {
         let local = (*st).locals.add(site.local());
         if plain_release(&*local) {
+            local.write((*st).stack.add(site.slot()).read());
+            return 0;
+        }
+        // A string's last reference (`v = t + 'x'` over the string the
+        // iteration before built): freeing it runs nothing and nothing
+        // observes it, so it goes here, without the general release.
+        if matches!(&*local, Object::Str(_)) && crate::sync::release_gates() == 0 {
+            crate::drop_hot_at(local);
             local.write((*st).stack.add(site.slot()).read());
             return 0;
         }
@@ -3462,6 +3531,38 @@ packed_call!(h_site_leaf, h_call_leaf, |c| u64::from(c.pc));
 packed_call!(h_site_native, h_call_native, |c| u64::from(c.pc));
 packed_call!(h_site_type, h_call_type, |c| u64::from(c.pc));
 
+/// Release the exhausted iterator at `it`, which leaves the stack: one the
+/// stack holds alone has its payload moved out and its allocation freed
+/// directly (a list's or tuple's cursor then gives up its sequence, a
+/// range's holds nothing), without the general release's tests for a
+/// finalizer, a nested release and the payload's kind; any other is
+/// dropped as before. Returns `2`, a `FOR_ITER` helper's answer for an
+/// iterator that left the stack (out of line, and called last, so the
+/// helpers' steps stay as small as they were).
+///
+/// # Safety
+///
+/// `it` is an initialized slot that isn't read again, and nothing borrows
+/// the iterator.
+#[inline(never)]
+unsafe extern "C" fn retire_cursor(it: *mut Object) -> u32 {
+    // SAFETY: the caller's contract.
+    match unsafe { it.read() } {
+        Object::Iter(rc) => match Rc::try_unwrap(rc) {
+            Ok(cell) => match cell.into_inner() {
+                PyIterator::List { items, .. } => drop(items),
+                PyIterator::Tuple { items, .. } => drop(items),
+                PyIterator::Str { s, .. } => drop(s),
+                PyIterator::Range { .. } => {}
+                other => drop(other),
+            },
+            Err(rc) => drop(rc),
+        },
+        other => drop(other),
+    }
+    2
+}
+
 /// `FOR_ITER` over a range, list or tuple iterator at `it` (the next value
 /// goes to `out`, the slot above): `0` an `int` in `st.out`, `1` another
 /// value written to `out`, `2` the exhausted iterator retired (it left the
@@ -3479,10 +3580,18 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
                         current,
                         stop,
                         step,
-                    } if (*step > 0 && *current < *stop) || (*step < 0 && *current > *stop) => {
-                        (*st).out = *current as u64;
-                        *current = current.wrapping_add(*step);
-                        return 0;
+                    } => {
+                        if (*step > 0 && *current < *stop) || (*step < 0 && *current > *stop) {
+                            (*st).out = *current as u64;
+                            *current = current.wrapping_add(*step);
+                            return 0;
+                        }
+                        // The end of a loop's own cursor: it holds nothing,
+                        // and leaves the stack here.
+                        if Rc::strong_count(rc) == 1 {
+                            return retire_cursor(it);
+                        }
+                        return h_for_iter_rest(st, it, out, pc);
                     }
                     PyIterator::List {
                         items,
@@ -3501,8 +3610,7 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
                             && items.peek().is_some()
                             && Rc::strong_count(rc) == 1 =>
                         {
-                            drop(it.read());
-                            return 2;
+                            return retire_cursor(it);
                         }
                         None => return h_for_iter_rest(st, it, out, pc),
                     },
@@ -3518,17 +3626,40 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
                         None if Rc::strong_count(rc) == 1
                             && crate::shared_value::ThinArc::strong_count(items) > 1 =>
                         {
-                            drop(it.read());
-                            return 2;
+                            return retire_cursor(it);
                         }
                         None => return h_for_iter_rest(st, it, out, pc),
                     },
+                    // A set's next key, the set the size it was (a changed
+                    // one is the general step's); the end of a loop's own
+                    // cursor over a set that lives on leaves the stack
+                    // here.
+                    PyIterator::Set { set, index, len } => {
+                        let Some(s) = set.peek().filter(|s| s.len() == *len) else {
+                            return h_for_iter_rest(st, it, out, pc);
+                        };
+                        match s.get_index(*index) {
+                            Some(k) => {
+                                *index += 1;
+                                &k.0
+                            }
+                            None if Rc::strong_count(rc) == 1 && Rc::strong_count(set) > 1 => {
+                                return retire_cursor(it);
+                            }
+                            None => return h_for_iter_rest(st, it, out, pc),
+                        }
+                    }
                     // A string's next ASCII character (a shared one).
                     PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
                         Some(&c) if c < 0x80 => {
                             *index += 1;
                             out.write(Object::Str(crate::shared_value::SharedStr::ascii_char(c)));
                             return 1;
+                        }
+                        // The end of a loop's own cursor: it leaves the
+                        // stack here (its release runs no code).
+                        None if Rc::strong_count(rc) == 1 => {
+                            return retire_cursor(it);
                         }
                         _ => return h_for_iter_rest(st, it, out, pc),
                     },
@@ -3723,45 +3854,99 @@ unsafe extern "C" fn h_for_iter_lazy(
 }
 
 /// `FOR_ITER` at a site whose cache settled on a dict's iterator (`for k
-/// in d`): a plain dict's next key, the dict unchanged since the
-/// iterator's first step, read ahead of every other shape's checks (as
-/// [`h_for_iter_view`] reads it, which takes everything else).
+/// in d`, `for v in d.values()`): a plain dict's next key or value, the
+/// dict unchanged since the iterator's first step and without a lazily
+/// removed key, read ahead of every other shape's checks and with no call
+/// (as [`h_for_iter_view`] reads it, which takes everything else).
 unsafe extern "C" fn h_for_iter_dict(
     st: *mut State,
     it: *mut Object,
     out: *mut Object,
     pc: u64,
 ) -> u32 {
+    use crate::object::DictViewKind;
     // SAFETY: as `h_for_iter_rest`'s; nothing here runs code while the
     // iterator is borrowed.
     unsafe {
         if let Object::Iter(rc) = &*it {
             if let Some(PyIterator::DictKeys {
-                kind: crate::object::DictViewKind::Keys,
+                kind: kind @ (DictViewKind::Keys | DictViewKind::Values),
                 index,
                 dict: Some(d),
                 len,
-                watch: Some(w),
+                watch,
                 reverse: false,
                 odict: None,
-                ..
+                owner,
             }) = rc.peek_mut()
             {
-                if !w.changed() {
+                if !watch
+                    .as_ref()
+                    .is_some_and(crate::object::DictWatch::changed)
+                {
                     if let Some(data) = d.peek() {
                         if data.len() == *len {
-                            if let Some((k, _)) = data.get_index(*index) {
+                            if let Some((k, v)) = data.get_index_dense(*index) {
+                                // (The first step sets the watch.)
+                                if watch.is_none() {
+                                    return h_for_iter_dict_first(st, it, out, pc);
+                                }
                                 *index += 1;
-                                if let Object::Int(i) = k.0 {
+                                let v = if matches!(kind, DictViewKind::Keys) {
+                                    &k.0
+                                } else {
+                                    v
+                                };
+                                if let Object::Int(i) = *v {
                                     (*st).out = i as u64;
                                     return 0;
                                 }
-                                out.write(crate::clone_hot(&k.0));
+                                out.write(crate::clone_hot(v));
                                 return 1;
+                            }
+                            // The end of a loop's own cursor over a plain
+                            // dict that lives on: it leaves the stack here
+                            // (as the general step ends it, without that
+                            // step's dispatch).
+                            if *index >= *len
+                                && owner.is_none()
+                                && Rc::strong_count(rc) == 1
+                                && Rc::strong_count(d) > 1
+                            {
+                                return retire_cursor(it);
                             }
                         }
                     }
                 }
+            }
+        }
+        h_for_iter_view(st, it, out, pc)
+    }
+}
+
+/// [`h_for_iter_dict`]'s first step of a plain dict's keys or values: the
+/// iterator's watch of its dict set, as the general step sets it with the
+/// first item it gives, and the step run (out of line, so the step itself
+/// calls nothing).
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn h_for_iter_dict_first(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: as `h_for_iter_dict`'s; registering the watch runs no code.
+    unsafe {
+        if let Object::Iter(rc) = &*it {
+            if let Some(PyIterator::DictKeys {
+                dict: Some(d),
+                watch: watch @ None,
+                ..
+            }) = rc.peek_mut()
+            {
+                *watch = Some(crate::object::DictWatch::new(d));
+                return h_for_iter_dict(st, it, out, pc);
             }
         }
         h_for_iter_view(st, it, out, pc)
@@ -5977,6 +6162,49 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                 let Some(iter) = rc.peek_mut() else {
                     return 3;
                 };
+                // A plain dict's next item, the dict unchanged since the
+                // iterator's first step and without a lazily removed key:
+                // read ahead of the other shapes, with no call (the
+                // general step below takes every other view).
+                if let PyIterator::DictKeys {
+                    kind: crate::object::DictViewKind::Items,
+                    index,
+                    dict: Some(d),
+                    len,
+                    watch,
+                    reverse: false,
+                    odict: None,
+                    owner,
+                } = &mut *iter
+                {
+                    if !watch
+                        .as_ref()
+                        .is_some_and(crate::object::DictWatch::changed)
+                    {
+                        if let Some(data) = d.peek().filter(|data| data.len() == *len) {
+                            if let Some((k, v)) = data.get_index_dense(*index) {
+                                // (The first step sets the watch, as the
+                                // general step does.)
+                                if watch.is_none() {
+                                    *watch = Some(crate::object::DictWatch::new(d));
+                                }
+                                *index += 1;
+                                out.write(crate::clone_hot(v));
+                                out.add(1).write(crate::clone_hot(&k.0));
+                                return 0;
+                            }
+                            // The end of a loop's own cursor over a plain
+                            // dict that lives on: it leaves the stack here.
+                            if *index >= *len
+                                && owner.is_none()
+                                && Rc::strong_count(rc) == 1
+                                && Rc::strong_count(d) > 1
+                            {
+                                return retire_cursor(it);
+                            }
+                        }
+                    }
+                }
                 match iter {
                     PyIterator::List {
                         items,
@@ -8474,6 +8702,13 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
                     crate::drop_hot_at(at.add(1));
                     return 0;
                 }
+                // Held elsewhere (`v = t + 'x'`): the new string, built
+                // here ahead of the other shapes' tests; the operands'
+                // releases run nothing.
+                let r = crate::shared_value::SharedStr::concat_pair(x, t);
+                crate::drop_hot_at(at.add(1));
+                drop(std::mem::replace(&mut *at, Object::Str(r)));
+                return 0;
             }
         }
         let (a, b) = (&*at, &*at.add(1));
@@ -25303,24 +25538,43 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
         // A list or a tuple, the commonest loops' (a short inner loop
         // pays this once an outer step): its iterator built here, ahead
         // of the other kinds' tests.
-        let it = match v {
-            Object::List(items) => Some(PyIterator::List {
-                items: items.clone(),
-                index: 0,
-                owner: None,
-            }),
-            Object::Tuple(items) => Some(PyIterator::Tuple {
-                items: items.clone(),
-                index: 0,
-            }),
+        // (The stack's reference moves into the iterator: no count
+        // changes, and nothing is released.)
+        if matches!(v, Object::List(_) | Object::Tuple(_)) {
+            let it = match at.read() {
+                Object::List(items) => PyIterator::List {
+                    items,
+                    index: 0,
+                    owner: None,
+                },
+                Object::Tuple(items) => PyIterator::Tuple { items, index: 0 },
+                _ => unreachable!("matched above"),
+            };
+            at.write(Object::Iter(Rc::new(crate::sync::RefCell::new(it))));
+            return 0;
+        }
+        // A dict's and a set's likewise, with the size its loop must keep.
+        let len = match v {
+            Object::Dict(d) => d.peek().map(|d| d.len()),
+            Object::Set(s) => s.peek().map(|s| s.len()),
             _ => None,
         };
-        if let Some(it) = it {
-            if !droppable(v) {
-                return 1;
-            }
-            let it = Object::Iter(Rc::new(crate::sync::RefCell::new(it)));
-            crate::drop_hot(std::mem::replace(&mut *at, it));
+        if let Some(len) = len {
+            let it = match at.read() {
+                Object::Dict(d) => PyIterator::DictKeys {
+                    kind: crate::object::DictViewKind::Keys,
+                    index: 0,
+                    dict: Some(d),
+                    len,
+                    watch: None,
+                    reverse: false,
+                    owner: None,
+                    odict: None,
+                },
+                Object::Set(set) => PyIterator::Set { set, index: 0, len },
+                _ => unreachable!("matched above"),
+            };
+            at.write(Object::Iter(Rc::new(crate::sync::RefCell::new(it))));
             return 0;
         }
         if matches!(
@@ -26593,6 +26847,23 @@ fn stack_need(depths: &[i64]) -> usize {
     depths.iter().copied().max().unwrap_or(0).max(0) as usize + 4
 }
 
+/// An argument of a method call a [`Kernel`] takes in place (see
+/// `Lower::kernel_args`).
+#[derive(Clone, Copy)]
+enum KernelArg {
+    Local(u32),
+    Const(u32),
+    Small(u32),
+    /// `a <kind> b` of the local `a` and a local (`Ok`) or small int
+    /// (`Err`), both ints at run time (checked: nothing else runs here, so
+    /// a decline repeats nothing), computed in line.
+    Expr {
+        a: u32,
+        b: Result<u32, u32>,
+        kind: u8,
+    },
+}
+
 /// A value on the virtual operand stack: where it lives until something
 /// needs it on the frame's stack.
 #[derive(Clone, Copy)]
@@ -26731,6 +27002,9 @@ struct Lower<'a> {
     inst_methods: Vec<Box<InstMethodSite>>,
     /// The flushes' lists (see [`h_copies`]).
     copies: Vec<Box<[CopyItem]>>,
+    /// Whether the instruction being lowered is hot code (see
+    /// [`in_loop`]): a flush there copies a few operands in line.
+    hot: bool,
     /// The truth tests' sites (see [`TruthSite`]).
     #[allow(clippy::vec_box)]
     truth_sites: Vec<Box<TruthSite>>,
@@ -26996,6 +27270,7 @@ impl<'a> Lower<'a> {
             method_sites: Vec::new(),
             inst_methods: Vec::new(),
             copies: Vec::new(),
+            hot: false,
             truth_sites: Vec::new(),
             binop_sites: Vec::new(),
             call_sites: Vec::new(),
@@ -27370,13 +27645,32 @@ impl<'a> Lower<'a> {
         let base = self.depth - self.vs.len();
         let items = std::mem::take(&mut self.vs);
         // Two or more copies: one call, not one call (or a scalar test in
-        // line) each.
+        // line) each; in hot code, up to three in line (a count's bump
+        // each, where the call's loop costs twice that an operand).
         let copies = items
             .iter()
             .filter(|i| matches!(i, Item::Local(_) | Item::Const(_)))
             .count();
         // (An inlined body's locals aren't in the state's array.)
         let copies = if self.inlining() { 0 } else { copies };
+        if self.hot && (2..=3).contains(&copies) && !cfg!(debug_assertions) {
+            for (k, item) in items.into_iter().enumerate() {
+                match item {
+                    Item::Const(c)
+                        if !matches!(
+                            self.ext.objects[c as usize],
+                            Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+                        ) =>
+                    {
+                        let src = self.const_addr(c);
+                        let dst = self.slot_addr(base + k);
+                        self.copy_value(dst, src);
+                    }
+                    item => self.materialize(item, base + k),
+                }
+            }
+            return;
+        }
         if copies >= 2 {
             let mut list = Vec::with_capacity(copies);
             for (k, item) in items.iter().enumerate() {
@@ -28102,6 +28396,7 @@ impl<'a> Lower<'a> {
     /// (a jump, an exit).
     fn instruction(&mut self, pc: usize) -> bool {
         let ins = self.code.instructions[pc];
+        self.hot = in_loop(self.code, pc);
         let next = pc + 1;
         if op_disabled(ins.op) {
             self.exit(INTERP, pc);
@@ -29227,6 +29522,7 @@ impl<'a> Lower<'a> {
                         && !self.is_gen()
                         && self.simple_call_ahead(pc + 2)
                         && !self.inst_native_call_ahead(pc)
+                        && !self.builtin_call_ahead(pc)
                         && !crate::method_site_other_builtin(self.ext, pc + 1)
                     {
                         self.method_call(pc)
@@ -29317,6 +29613,19 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether the method call `LOAD_FAST x; x.m(...)` at `pc` is of a
+    /// list's, dict's, set's or str's method whose `CALL` settled on a
+    /// leaf: with an argument the kernel above doesn't take (`s.add(i &
+    /// 7)`, `d.get(i & 7, 0)`), the method load and the call site's own
+    /// kernel serve it in a little over half what the fused call's general
+    /// builtin call takes (750 instructions against 420).
+    fn builtin_call_ahead(&self, pc: usize) -> bool {
+        let call_pc = (pc + 2..self.code.instructions.len())
+            .take(16)
+            .find(|&k| self.code.instructions[k].op == OpCode::Call);
+        call_pc.is_some_and(|k| crate::builtin_method_site(self.ext, pc + 1, k).is_some())
+    }
+
     /// Whether the code is a generator's, coroutine's or async generator's
     /// body: its resume can't raise from here (its calls are the general
     /// loop's).
@@ -29334,6 +29643,139 @@ impl<'a> Lower<'a> {
         self.inlining() || self.is_gen()
     }
 
+    /// The arguments of a method call a [`Kernel`] can take in place, read
+    /// from `from` up to their positional `CALL` (whose pc is returned, the
+    /// instruction after it a block's start): at most two, each a local, a
+    /// constant, a small int, or one arithmetic operation over a local and
+    /// a local or small int (`s.add(i & 7)`, `t.find(c, pos + 1)`: see
+    /// [`KernelArg::Expr`]).
+    fn kernel_args(&self, from: usize) -> Option<(Vec<KernelArg>, usize)> {
+        use KernelArg as Arg;
+        let ins = &self.code.instructions;
+        let local = |i: &weavepy_compiler::Instruction| {
+            matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow)
+                && (i.arg as usize) < self.nlocals
+        };
+        let mut args: Vec<Arg> = Vec::new();
+        let mut k = from;
+        let call_pc = loop {
+            let i = ins.get(k)?;
+            // `a <op> b` over a local and a local or small int, for the
+            // operators two ints run in line.
+            if let (true, Some(y), Some(op)) = (local(i), ins.get(k + 1), ins.get(k + 2)) {
+                let b = match y.op {
+                    OpCode::LoadSmallInt => Some(Err(y.arg)),
+                    _ if local(y) => Some(Ok(y.arg)),
+                    _ => None,
+                };
+                let raw = op.arg & !weavepy_compiler::BINARY_OP_INPLACE_FLAG;
+                let kind = raw as u8;
+                let runs = [
+                    BinOpKind::Add,
+                    BinOpKind::Sub,
+                    BinOpKind::Mult,
+                    BinOpKind::BitAnd,
+                    BinOpKind::BitOr,
+                    BinOpKind::BitXor,
+                    BinOpKind::LShift,
+                    BinOpKind::RShift,
+                    BinOpKind::FloorDiv,
+                    BinOpKind::Mod,
+                ]
+                .iter()
+                .any(|&o| o as u8 == kind);
+                if let (Some(b), OpCode::BinaryOp, true, true) = (b, op.op, runs, raw < 256) {
+                    args.push(Arg::Expr { a: i.arg, b, kind });
+                    if args.len() > 2 {
+                        return None;
+                    }
+                    k += 3;
+                    continue;
+                }
+            }
+            match i.op {
+                _ if local(i) => args.push(Arg::Local(i.arg)),
+                OpCode::LoadConst if (i.arg as usize) < self.ext.objects.len() => {
+                    args.push(Arg::Const(i.arg));
+                }
+                OpCode::LoadSmallInt => args.push(Arg::Small(i.arg)),
+                OpCode::Call if i.arg as usize == args.len() => break k,
+                _ => return None,
+            }
+            if args.len() > 2 {
+                return None;
+            }
+            k += 1;
+        };
+        (call_pc + 1 < ins.len() && self.starts.get(call_pc + 1).copied().unwrap_or(false))
+            .then_some((args, call_pc))
+    }
+
+    /// Where a [`Kernel`] reads each of `args`: a local's or constant's
+    /// own address (no reference taken), and for a small int or a computed
+    /// one the scratch slot `scratch + j` it's written to. An unbound
+    /// local, a computed argument's operand that isn't an `int`, and a
+    /// result the core loop's arm wouldn't compute in line (an overflow, a
+    /// zero or negative divisor) go to `declined`, nothing done.
+    fn kernel_arg_addrs(
+        &mut self,
+        args: &[KernelArg],
+        scratch: usize,
+        declined: Block,
+    ) -> Vec<Value> {
+        use KernelArg as Arg;
+        let mut addrs = Vec::with_capacity(2);
+        for (j, arg) in args.iter().enumerate() {
+            let at = match *arg {
+                Arg::Local(i) => {
+                    let at = self.local_addr(i);
+                    if self.maybe_unbound[i as usize] && !self.bound[i as usize] {
+                        let t = self.tag_at(at);
+                        let unbound =
+                            self.b
+                                .ins()
+                                .icmp_imm(IntCC::Equal, t, i64::from(self.tags.unbound));
+                        self.branch_out(unbound, declined);
+                    }
+                    at
+                }
+                Arg::Const(c) => self.const_addr(c),
+                // A scalar in the slot the argument would take.
+                Arg::Small(v) => {
+                    let at = self.slot_addr(scratch + j);
+                    self.write_tag(at, self.tags.int);
+                    let v = self.b.ins().iconst(types::I64, i64::from(v));
+                    self.b.ins().store(FLAGS, v, at, 8);
+                    at
+                }
+                Arg::Expr { a, b, kind } => {
+                    let int = i64::from(self.tags.int);
+                    let word = |this: &mut Self, i: u32| {
+                        let at = this.local_addr(i);
+                        let t = this.tag_at(at);
+                        let other = this.b.ins().icmp_imm(IntCC::NotEqual, t, int);
+                        this.branch_out(other, declined);
+                        this.b.ins().load(types::I64, FLAGS, at, 8)
+                    };
+                    let x = word(self, a);
+                    let y = match b {
+                        Ok(i) => word(self, i),
+                        Err(v) => self.b.ins().iconst(types::I64, i64::from(v)),
+                    };
+                    let r = self
+                        .int_op(kind, x, y, declined)
+                        .expect("an operator two ints run in line");
+                    let at = self.slot_addr(scratch + j);
+                    self.write_tag(at, self.tags.int);
+                    self.b.ins().store(FLAGS, r, at, 8);
+                    at
+                }
+            };
+            addrs.push(at);
+        }
+        addrs
+    }
+
     /// `LOAD_FAST x; x.m(<up to two local, constant or small-int
     /// arguments>); CALL` on an exact `list`, `dict`, `set` or `str` whose
     /// method the site settled as a leaf with a [`Kernel`]: the receiver's
@@ -29343,43 +29785,14 @@ impl<'a> Lower<'a> {
     /// where the receiver is something else or the kernel declines;
     /// nothing is emitted for a site without a kernel.
     fn method_kernel(&mut self, pc: usize) {
-        #[derive(Clone, Copy)]
-        enum Arg {
-            Local(u32),
-            Const(u32),
-            Small(u32),
-        }
-        let code = self.code;
-        let ins = &code.instructions;
-        let n = ins.len();
-        let mut args: Vec<Arg> = Vec::new();
-        let mut k = pc + 2;
-        let call_pc = loop {
-            let Some(i) = ins.get(k) else {
-                return;
-            };
-            match i.op {
-                OpCode::LoadFast | OpCode::LoadFastBorrow if (i.arg as usize) < self.nlocals => {
-                    args.push(Arg::Local(i.arg));
-                }
-                OpCode::LoadConst if (i.arg as usize) < self.ext.objects.len() => {
-                    args.push(Arg::Const(i.arg));
-                }
-                OpCode::LoadSmallInt => args.push(Arg::Small(i.arg)),
-                OpCode::Call if i.arg as usize == args.len() => break k,
-                _ => return,
-            }
-            if args.len() > 2 {
-                return;
-            }
-            k += 1;
-        };
-        if call_pc + 1 >= n || !self.starts.get(call_pc + 1).copied().unwrap_or(false) {
+        use KernelArg as Arg;
+        let Some((args, call_pc)) = self.kernel_args(pc + 2) else {
             return;
-        }
+        };
+        let computed = args.iter().any(|a| matches!(a, Arg::Expr { .. }));
         let Some((tag, kind, f)) = crate::builtin_method_site(self.ext, pc + 1, call_pc) else {
             // (An inlined body raises only through its caller's paths.)
-            if self.raises_via_full_call() {
+            if self.raises_via_full_call() || computed {
                 return;
             }
             if let Some((ver, fast, unwrapped, f)) =
@@ -29391,6 +29804,7 @@ impl<'a> Lower<'a> {
                         Arg::Local(i) => (true, i),
                         Arg::Const(c) => (false, c),
                         Arg::Small(v) => (false, u32::MAX - v.min(u32::MAX - 1)),
+                        Arg::Expr { .. } => unreachable!("plain arguments"),
                     })
                     .collect();
                 let want = self.tags.instance;
@@ -29407,7 +29821,7 @@ impl<'a> Lower<'a> {
                 (1, crate::LeafKind::ListPop) | (1..=3, crate::LeafKind::Opaque) => None,
                 _ => return,
             };
-            if self.raises_via_full_call() {
+            if self.raises_via_full_call() || computed {
                 return;
             }
             let args: Vec<(bool, u32)> = args
@@ -29416,6 +29830,7 @@ impl<'a> Lower<'a> {
                     Arg::Local(i) => (true, i),
                     Arg::Const(c) => (false, c),
                     Arg::Small(v) => (false, u32::MAX - v.min(u32::MAX - 1)),
+                    Arg::Expr { .. } => unreachable!("plain arguments"),
                 })
                 .collect();
             let want = match tag {
@@ -29440,43 +29855,59 @@ impl<'a> Lower<'a> {
         let t = self.tag_at(recv);
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, t, i64::from(want));
         self.branch_out(other, declined);
-        let mut addrs = Vec::with_capacity(2);
-        for (j, arg) in args.iter().enumerate() {
-            let at = match *arg {
-                Arg::Local(i) => {
-                    let at = self.local_addr(i);
-                    if self.maybe_unbound[i as usize] && !self.bound[i as usize] {
-                        let t = self.tag_at(at);
-                        let unbound =
-                            self.b
-                                .ins()
-                                .icmp_imm(IntCC::Equal, t, i64::from(self.tags.unbound));
-                        self.branch_out(unbound, declined);
-                    }
-                    at
-                }
-                Arg::Const(c) => self.const_addr(c),
-                // A scalar in the slot the argument would take.
-                Arg::Small(v) => {
-                    let at = self.slot_addr(slot + 2 + j);
-                    self.write_tag(at, self.tags.int);
-                    let v = self.b.ins().iconst(types::I64, i64::from(v));
-                    self.b.ins().store(FLAGS, v, at, 8);
-                    at
-                }
-            };
-            addrs.push(at);
-        }
+        let addrs = self.kernel_arg_addrs(&args, slot + 2, declined);
         let null = self.b.ins().iconst(self.ptr, 0);
         let a = addrs.first().copied().unwrap_or(null);
         let b = addrs.get(1).copied().unwrap_or(null);
         let fp = self.b.ins().iconst(self.ptr, Rc::as_ptr(&f) as i64);
         self.held.push(f);
         let out = self.slot_addr(slot);
+        // `l.append(x)` onto a list with room, its cell not borrowed (nor
+        // cells shared), as the kernel peeks it: the value written past
+        // its last item, in a loop.
+        let appended = match (self.tags.seq_layout, tag, kind) {
+            (Some(l), 1, crate::LeafKind::ListAppend)
+                if !cfg!(debug_assertions) && in_loop(self.code, pc) =>
+            {
+                let joined = self.b.create_block();
+                let kernel_b = self.b.create_block();
+                let flag = self
+                    .b
+                    .ins()
+                    .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
+                let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
+                self.branch_out(unguarded, kernel_b);
+                let obj = self.b.ins().load(self.ptr, FLAGS, recv, 8);
+                let borrow = self.b.ins().load(types::I32, FLAGS, obj, l.list_borrow);
+                self.branch_out(borrow, kernel_b);
+                let len = self.b.ins().load(types::I64, FLAGS, obj, l.list_len);
+                let cap = self.b.ins().load(types::I64, FLAGS, obj, l.list_cap);
+                let full = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+                self.branch_out(full, kernel_b);
+                let buf = self.b.ins().load(self.ptr, FLAGS, obj, l.list_ptr);
+                let byte = self.b.ins().ishl_imm(len, 4);
+                let dst = self.b.ins().iadd(buf, byte);
+                self.copy_value(dst, a);
+                let len = self.b.ins().iadd_imm(len, 1);
+                self.b.ins().store(FLAGS, len, obj, l.list_len);
+                self.write_tag(out, self.tags.none);
+                self.b.ins().jump(joined, &[]);
+                self.b.switch_to_block(kernel_b);
+                Some(joined)
+            }
+            _ => None,
+        };
         let r = self
             .call(kernel as *const () as usize, &[out, recv, a, b, fp], true)
             .expect("returns");
         self.kernel_status(r, declined, call_pc);
+        if let Some(joined) = appended {
+            self.b.ins().jump(joined, &[]);
+            self.b.switch_to_block(joined);
+        }
         // Ran: the result in the receiver's slot, as after the `CALL`.
         let (depth, last) = (self.depth, self.last_pc);
         self.push(Item::Mem(slot));
@@ -31353,6 +31784,52 @@ impl<'a> Lower<'a> {
             let vi = self.pop();
             let slot = self.depth;
             let (value, own) = self.ref_or_own(vi, slot);
+            // A list with room, its cell not borrowed (nor cells shared),
+            // as the helper peeks it: the value written past its last
+            // item, in a loop.
+            let done = self.b.create_block();
+            if let (Some(l), false, true) = (
+                self.tags.seq_layout,
+                cfg!(debug_assertions),
+                in_loop(self.code, pc),
+            ) {
+                let helper_b = self.b.create_block();
+                let tag = self.tag_at(list);
+                let other = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.list));
+                self.branch_out(other, helper_b);
+                let flag = self
+                    .b
+                    .ins()
+                    .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
+                let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
+                self.branch_out(unguarded, helper_b);
+                let obj = self.b.ins().load(self.ptr, FLAGS, list, 8);
+                let borrow = self.b.ins().load(types::I32, FLAGS, obj, l.list_borrow);
+                self.branch_out(borrow, helper_b);
+                let len = self.b.ins().load(types::I64, FLAGS, obj, l.list_len);
+                let cap = self.b.ins().load(types::I64, FLAGS, obj, l.list_cap);
+                let full = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+                self.branch_out(full, helper_b);
+                let buf = self.b.ins().load(self.ptr, FLAGS, obj, l.list_ptr);
+                let byte = self.b.ins().ishl_imm(len, 4);
+                let dst = self.b.ins().iadd(buf, byte);
+                if own {
+                    self.copy16(dst, value);
+                } else {
+                    self.copy_value(dst, value);
+                }
+                let len = self.b.ins().iadd_imm(len, 1);
+                self.b.ins().store(FLAGS, len, obj, l.list_len);
+                self.b.ins().jump(done, &[]);
+                self.b.set_cold_block(helper_b);
+                self.b.switch_to_block(helper_b);
+            }
             let owned = self.b.ins().iconst(types::I32, i64::from(own));
             let r = self
                 .call(
@@ -31364,6 +31841,8 @@ impl<'a> Lower<'a> {
             let restore = if own { Item::Mem(slot) } else { vi };
             let out = self.exit_with(pc, &[restore], INTERP);
             self.branch_out(r, out);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
             self.set_last(pc);
             return true;
         }
@@ -32639,40 +33118,9 @@ impl<'a> Lower<'a> {
     /// continues (at the general method load) where the receiver is
     /// something else or the kernel declines.
     fn stack_method_kernel(&mut self, pc: usize) {
-        #[derive(Clone, Copy)]
-        enum Arg {
-            Local(u32),
-            Const(u32),
-            Small(u32),
-        }
-        let code = self.code;
-        let ins = &code.instructions;
-        let n = ins.len();
-        let mut args: Vec<Arg> = Vec::new();
-        let mut k = pc + 1;
-        let call_pc = loop {
-            let Some(i) = ins.get(k) else {
-                return;
-            };
-            match i.op {
-                OpCode::LoadFast | OpCode::LoadFastBorrow if (i.arg as usize) < self.nlocals => {
-                    args.push(Arg::Local(i.arg));
-                }
-                OpCode::LoadConst if (i.arg as usize) < self.ext.objects.len() => {
-                    args.push(Arg::Const(i.arg));
-                }
-                OpCode::LoadSmallInt => args.push(Arg::Small(i.arg)),
-                OpCode::Call if i.arg as usize == args.len() => break k,
-                _ => return,
-            }
-            if args.len() > 2 {
-                return;
-            }
-            k += 1;
-        };
-        if call_pc + 1 >= n || !self.starts.get(call_pc + 1).copied().unwrap_or(false) {
+        let Some((args, call_pc)) = self.kernel_args(pc + 1) else {
             return;
-        }
+        };
         let Some((tag, kind, f)) = crate::builtin_method_site(self.ext, pc, call_pc) else {
             return;
         };
@@ -32692,33 +33140,7 @@ impl<'a> Lower<'a> {
         let t = self.tag_at(recv);
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, t, i64::from(want));
         self.branch_out(other, declined);
-        let mut addrs = Vec::with_capacity(2);
-        for (j, arg) in args.iter().enumerate() {
-            let at = match *arg {
-                Arg::Local(i) => {
-                    let at = self.local_addr(i);
-                    if self.maybe_unbound[i as usize] && !self.bound[i as usize] {
-                        let t = self.tag_at(at);
-                        let unbound =
-                            self.b
-                                .ins()
-                                .icmp_imm(IntCC::Equal, t, i64::from(self.tags.unbound));
-                        self.branch_out(unbound, declined);
-                    }
-                    at
-                }
-                Arg::Const(c) => self.const_addr(c),
-                // A scalar in a slot above the result's.
-                Arg::Small(v) => {
-                    let at = self.slot_addr(slot + 2 + j);
-                    self.write_tag(at, self.tags.int);
-                    let v = self.b.ins().iconst(types::I64, i64::from(v));
-                    self.b.ins().store(FLAGS, v, at, 8);
-                    at
-                }
-            };
-            addrs.push(at);
-        }
+        let addrs = self.kernel_arg_addrs(&args, slot + 2, declined);
         // (The receiver leaves after the kernel runs: one whose release
         // could run code takes the general path.)
         let keep = self
@@ -32811,10 +33233,50 @@ impl<'a> Lower<'a> {
             .ins()
             .iconst(self.ptr, std::ptr::from_ref::<MethodSite>(&site) as i64);
         self.method_sites.push(site);
+        // An exact builtin receiver of the kind the site loaded its method
+        // for: the method (a count taken) in the receiver's slot and the
+        // receiver above it, in line, as `h_method` writes them.
+        let done = (builtin_recv != u8::MAX).then(|| {
+            let helper = self.b.create_block();
+            let done = self.b.create_block();
+            let recv = self.slot_addr(self.depth - 1);
+            let above = self.slot_addr(self.depth);
+            let tag = self.tag_at(recv);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(builtin_recv));
+            let rflag = self.b.ins().iconst(
+                self.ptr,
+                std::ptr::from_ref(crate::sync::rc_shared_flag()) as i64,
+            );
+            let rshared = self.b.ins().uload8(types::I64, FLAGS, rflag, 0);
+            let rshared = self.b.ins().icmp_imm(IntCC::NotEqual, rshared, 0);
+            let bad = self.b.ins().bor(other, rshared);
+            self.b.set_cold_block(helper);
+            self.b.ins().brif(bad, helper, &[], done, &[]);
+            self.b.switch_to_block(done);
+            let f = self.b.ins().iconst(types::I64, builtin[1] as i64);
+            let head = self.b.ins().iconst(types::I64, builtin[0] as i64);
+            let count = self.b.ins().load(types::I64, FLAGS, f, 0);
+            let count = self.b.ins().iadd_imm(count, 1);
+            self.b.ins().store(FLAGS, count, f, 0);
+            self.copy16(above, recv);
+            self.b.ins().store(FLAGS, head, recv, 0);
+            self.b.ins().store(FLAGS, f, recv, 8);
+            let next = self.b.create_block();
+            self.b.ins().jump(next, &[]);
+            self.b.switch_to_block(helper);
+            next
+        });
         let r = self
             .call(h_method as *const () as usize, &[self.st, c], true)
             .expect("returns");
         self.after_helper(r);
+        if let Some(next) = done {
+            self.b.ins().jump(next, &[]);
+            self.b.switch_to_block(next);
+        }
         self.depth += 1;
         self.set_last(pc);
         true
@@ -33447,6 +33909,8 @@ impl<'a> Lower<'a> {
             Some(self.direct_native_call(pc, argc))
         } else if helper == h_site_leaf as *const () as usize && argc == 1 {
             self.len_in_line(pc)
+        } else if helper == h_site_kernel as *const () as usize {
+            self.kernel_in_line(pc, argc, c)
         } else {
             None
         };
@@ -33463,6 +33927,155 @@ impl<'a> Lower<'a> {
         self.depth -= argc + 1;
         self.set_last(pc);
         true
+    }
+
+    /// The `CALL` at `pc` whose site settled on a list's, dict's, set's or
+    /// str's leaf method with a [`Kernel`], its operands on the stack
+    /// (`d.get(o.key)`, `s.add(t[0])`: an argument the method kernels at
+    /// the load don't take), in line: the callee checked to be that
+    /// builtin by its payload word and the receiver in the self slot to be
+    /// the kernel's variant, then the kernel called on the operands in
+    /// place with the callee's slot for its result (written only when it
+    /// ran; the callee's count, which this code holds too, given up
+    /// through its address), and the receiver and arguments released (in
+    /// line where that is a plain decrement, by [`h_kernel_done`] from the
+    /// first where it isn't). The block a status goes to, which takes it as a
+    /// parameter (a kernel that declined or raised, having changed
+    /// nothing, goes on through [`h_kernel_failed`]); lowering goes on, in
+    /// the cold block, for anything else (another callee or receiver, a
+    /// release gate set). `None`, emitting nothing, for another site.
+    fn kernel_in_line(&mut self, pc: usize, argc: usize, site: Value) -> Option<Block> {
+        use crate::LeafKind;
+        if cfg!(debug_assertions) || argc > 2 {
+            return None;
+        }
+        let (f, kind, _) = crate::call_site_builtin(self.ext, pc)?;
+        let kind = kind.filter(|k| *k != LeafKind::Opaque)?;
+        let (kernel, t) = (1..=4).find_map(|t| kernel_for(t, kind, argc).map(|k| (k, t)))?;
+        let recv_tag = match t {
+            1 => self.tags.list,
+            2 => self.tags.dict,
+            3 => self.tags.set,
+            _ => self.tags.str,
+        };
+        let sample = Object::Builtin(f.clone());
+        // SAFETY: an object is two words: its tag's byte first, its payload
+        // the second word.
+        let (ftag, fword) = unsafe {
+            let p = std::ptr::from_ref(&sample);
+            (*p.cast::<u8>(), *p.cast::<u64>().add(1))
+        };
+        drop(sample);
+        // (Its count is its payload word's first: see `tags`.)
+        if ftag >= 64 || self.tags.rc_counted & (1i64 << ftag) == 0 {
+            return None;
+        }
+        let fp = self.b.ins().iconst(self.ptr, Rc::as_ptr(&f) as i64);
+        self.held.push(f);
+        let start = self.depth - argc - 2;
+        let joined = self.b.create_block();
+        self.b.append_block_param(joined, types::I32);
+        let helper = self.b.create_block();
+        let callee = self.slot_addr(start);
+        let ct = self.tag_at(callee);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, ct, i64::from(ftag));
+        self.branch_out(other, helper);
+        let cw = self.b.ins().load(types::I64, FLAGS, callee, 8);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, cw, fword as i64);
+        self.branch_out(other, helper);
+        let recv = self.slot_addr(start + 1);
+        let rt = self.tag_at(recv);
+        let other = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::NotEqual, rt, i64::from(recv_tag));
+        self.branch_out(other, helper);
+        // (No switch: the kernel isn't run, as `call_kernel_in_place`
+        // doesn't run it.)
+        let sw = self.b.ins().load(self.ptr, FLAGS, self.st, S_SW);
+        let none = self.b.ins().icmp_imm(IntCC::Equal, sw, 0);
+        self.branch_out(none, helper);
+        let gates = self
+            .b
+            .ins()
+            .iconst(self.ptr, crate::sync::release_gates_ptr() as i64);
+        let gates = self.b.ins().uload32(FLAGS, gates, 0);
+        self.branch_out(gates, helper);
+        let null = self.b.ins().iconst(self.ptr, 0);
+        let a = if argc >= 1 {
+            self.slot_addr(start + 2)
+        } else {
+            null
+        };
+        let b = if argc >= 2 {
+            self.slot_addr(start + 3)
+        } else {
+            null
+        };
+        let r = self
+            .call(
+                kernel as *const () as usize,
+                &[callee, recv, a, b, fp],
+                true,
+            )
+            .expect("returns");
+        // Declined or raised (nothing changed): the general call, or the
+        // error it kept, without a second run.
+        let failed = self.b.create_block();
+        self.b.set_cold_block(failed);
+        let ran = self.b.create_block();
+        self.b.ins().brif(r, failed, &[], ran, &[]);
+        self.b.switch_to_block(failed);
+        let s = self
+            .call(
+                h_kernel_failed as *const () as usize,
+                &[self.st, site, r],
+                true,
+            )
+            .expect("returns");
+        self.b.ins().jump(joined, &[s.into()]);
+        // Ran: the result is in the callee's slot.
+        self.b.switch_to_block(ran);
+        let cn = self.b.ins().load(types::I64, FLAGS, cw, 0);
+        let cn = self.b.ins().iadd_imm(cn, -1);
+        self.b.ins().store(FLAGS, cn, cw, 0);
+        // The receiver and each argument: a scalar has nothing to give
+        // up, and a value another owner keeps gives up its reference by a
+        // plain decrement; from the first that is neither (a last
+        // reference), the helper releases the rest.
+        let mut rest = Vec::with_capacity(argc + 1);
+        for k in 0..=argc {
+            let at = self.slot_addr(start + 1 + k);
+            let next = self.b.create_block();
+            if k > 0 {
+                let tag = self.tag_at(at);
+                let scalar = self.is_scalar(tag);
+                let heap = self.b.create_block();
+                self.b.ins().brif(scalar, next, &[], heap, &[]);
+                self.b.switch_to_block(heap);
+            }
+            let slow = self.b.create_block();
+            self.plain_release_in_line(at, next, slow);
+            rest.push((slow, k));
+            self.b.switch_to_block(next);
+        }
+        let zero = self.b.ins().iconst(types::I32, 0);
+        self.b.ins().jump(joined, &[zero.into()]);
+        for (slow, k) in rest {
+            self.b.set_cold_block(slow);
+            self.b.switch_to_block(slow);
+            let from = self.b.ins().iconst(types::I64, k as i64);
+            let r = self
+                .call(
+                    h_kernel_done as *const () as usize,
+                    &[self.st, site, from],
+                    true,
+                )
+                .expect("returns");
+            self.b.ins().jump(joined, &[r.into()]);
+        }
+        self.b.switch_to_block(helper);
+        Some(joined)
     }
 
     /// `len(x)` at the `CALL` at `pc` (one argument, its site settled on

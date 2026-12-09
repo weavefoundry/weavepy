@@ -16068,7 +16068,7 @@ fn note_entry_guard_failure(code: &Rc<CodeObject>) {
 /// Below this much remaining straight-line scalar work, a first activation
 /// can finish in the interpreter before compilation is likely to pay off.
 /// Calls, nested loops, and unknown iteration counts keep the usual policy.
-const FIRST_RANGE_WORK_BUDGET: u64 = 64 * 1024;
+const FIRST_RANGE_WORK_BUDGET: u64 = 16 * 1024;
 
 fn short_scalar_range(frame: &super::Frame) -> bool {
     use weavepy_compiler::{BinOpKind, OpCode, BINARY_OP_INPLACE_FLAG};
