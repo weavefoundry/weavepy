@@ -964,6 +964,58 @@ impl<T: ?Sized> Weak<T> {
     }
 }
 
+impl<T: 'static> Weak<T> {
+    /// Whether this handle alone still holds the allocation of a payload
+    /// that has died (dropped when its last strong owner went, with no
+    /// other weak handle left): one [`Self::revive`] can fill again.
+    ///
+    /// # Safety
+    ///
+    /// The bias holds.
+    #[inline(always)]
+    pub(crate) unsafe fn sole_dead(&self) -> bool {
+        let p = self.0.as_ptr();
+        // (A handle with no allocation holds the address `usize::MAX`.)
+        if p.cast::<()>() as usize == usize::MAX {
+            return false;
+        }
+        // SAFETY: the allocation is live (this handle keeps it), the
+        // counts are the two words before the payload, and this thread
+        // alone updates them while the bias holds. (A payload that is
+        // still being dropped has its owners' shared weak reference: the
+        // count reads two.)
+        unsafe {
+            let strong = &*strong_word(p);
+            let weak = &*ptr::from_ref(strong).add(1);
+            strong.load(Ordering::Relaxed) == 0 && weak.load(Ordering::Relaxed) == 1
+        }
+    }
+
+    /// `value` in a strong owner of its own, in the allocation of the dead
+    /// payload this handle alone still holds: the handle then refers to
+    /// the new owner's payload, as one downgraded from it would.
+    ///
+    /// # Safety
+    ///
+    /// The bias holds, and [`Self::sole_dead`] just answered `true`.
+    #[inline(always)]
+    pub(crate) unsafe fn revive(&self, value: T) -> Rc<T> {
+        let p = self.0.as_ptr();
+        // SAFETY: per the caller, the allocation holds no payload and
+        // nothing else refers to it. The dead payload's slot is written,
+        // not dropped; the strong owners' shared weak reference comes
+        // back with the first of them.
+        unsafe {
+            let strong = &*strong_word(p);
+            let weak = &*ptr::from_ref(strong).add(1);
+            ptr::write(p.cast_mut(), value);
+            weak.store(2, Ordering::Relaxed);
+            strong.store(1, Ordering::Relaxed);
+            Rc::from_raw(p)
+        }
+    }
+}
+
 impl<T: ?Sized> Clone for Weak<T> {
     fn clone(&self) -> Self {
         if refcounts_biased() {

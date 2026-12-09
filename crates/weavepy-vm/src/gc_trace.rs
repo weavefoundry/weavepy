@@ -4075,6 +4075,95 @@ pub fn track_built(obj: &Object) {
     }
 }
 
+/// One of the last two deferred containers that has died, of the kind
+/// `pick` takes, with nothing else holding its allocation: a new container
+/// of that kind can be born in it, under the same deferral. A loop that
+/// builds a container and drops the one before it (`t = []` each time
+/// around, a literal passed to a call) otherwise frees one allocation,
+/// makes another and swaps their deferrals each time.
+#[inline(always)]
+fn dead_deferred<T: 'static>(
+    pick: fn(&DeferredContainer) -> Option<&crate::sync::Weak<T>>,
+) -> Option<&'static crate::sync::Weak<T>> {
+    if !crate::rc::refcounts_biased() {
+        return None;
+    }
+    // SAFETY: nothing runs code while the list is viewed; the caller uses
+    // the handle at once, before anything can touch the list.
+    let deferred = unsafe { GC_STATE.deferred.peek_mut() }?;
+    let n = deferred.len();
+    // (The last: a temporary that died before this one was built. The one
+    // before it: a binding the last one replaced.)
+    for k in [n.wrapping_sub(1), n.wrapping_sub(2)] {
+        if let Some(weak) = deferred.get(k).and_then(pick) {
+            // SAFETY: the bias holds (checked above).
+            if unsafe { weak.sole_dead() } {
+                return Some(weak);
+            }
+        }
+    }
+    None
+}
+
+/// A list of `items` that native code built, tracked as [`track_built`]
+/// tracks one (in a dead predecessor's allocation: see [`dead_deferred`]).
+#[inline]
+pub fn built_list(items: Vec<Object>) -> Object {
+    fn pick(e: &DeferredContainer) -> Option<&crate::sync::Weak<crate::RefCell<Vec<Object>>>> {
+        match e {
+            DeferredContainer::List(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: the bias holds and the handle is a sole dead one's.
+        return Object::List(unsafe { weak.revive(crate::RefCell::new(items)) });
+    }
+    let obj = Object::new_list(items);
+    track_built(&obj);
+    obj
+}
+
+/// [`built_list`] for a dict.
+#[inline]
+pub fn built_dict(data: crate::object::DictData) -> Object {
+    fn pick(
+        e: &DeferredContainer,
+    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::DictData>>> {
+        match e {
+            DeferredContainer::Dict(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: as `built_list`'s.
+        return Object::Dict(unsafe { weak.revive(crate::RefCell::new(data)) });
+    }
+    let obj = Object::Dict(crate::Rc::new(crate::RefCell::new(data)));
+    track_built(&obj);
+    obj
+}
+
+/// [`built_list`] for a set.
+#[inline]
+pub fn built_set(data: crate::object::SetData) -> Object {
+    fn pick(
+        e: &DeferredContainer,
+    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::SetData>>> {
+        match e {
+            DeferredContainer::Set(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: as `built_list`'s.
+        return Object::Set(unsafe { weak.revive(crate::RefCell::new(data)) });
+    }
+    let obj = Object::Set(crate::Rc::new(crate::RefCell::new(data)));
+    track_built(&obj);
+    obj
+}
+
 /// [`track`] for a fresh list, dict or set its builder knows holds only
 /// atomic values (a `list(range(..))`): such a container is deferred
 /// whatever it holds, so the element scan [`container_can_cycle`] would

@@ -6273,14 +6273,20 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                         index,
                         owner: None,
                     } => {
-                        let Some(Object::Tuple(t)) = items.peek().and_then(|xs| xs.get(*index))
-                        else {
-                            return 3;
+                        let pair = match items.peek().and_then(|xs| xs.get(*index)) {
+                            Some(Object::Tuple(t)) => {
+                                let [a, b] = &t[..] else {
+                                    return 3;
+                                };
+                                (crate::clone_hot(a), crate::clone_hot(b))
+                            }
+                            // (A row that is a list, `for a, b in rows`.)
+                            Some(Object::List(l)) => match l.peek().map(|xs| &xs[..]) {
+                                Some([a, b]) => (crate::clone_hot(a), crate::clone_hot(b)),
+                                _ => return 3,
+                            },
+                            _ => return 3,
                         };
-                        let [a, b] = &t[..] else {
-                            return 3;
-                        };
-                        let pair = (crate::clone_hot(a), crate::clone_hot(b));
                         *index += 1;
                         pair
                     }
@@ -8219,6 +8225,64 @@ unsafe fn unpack_fast(
     unsafe {
         let n = n as usize;
         let s = &*src;
+        // An exact tuple, ahead of the other shapes' tests. One read in
+        // place (a local's, a constant's) or that another owner keeps
+        // alive (an item of the tuple unpacked before it, `(a, b), (c, d)
+        // = t`) gives its items by their counts alone; one the stack alone
+        // holds (a call's result) gives them up, and is parked for reuse.
+        // (The items live in the tuple's own allocation, not in the slot
+        // an owned one leaves, and another owner keeps that allocation
+        // once `plain_release` has given this one up.)
+        if let Object::Tuple(t) = s {
+            if t.len() != n {
+                return 1;
+            }
+            let items = &raw const t[..];
+            if owned == 0 || plain_release(s) {
+                for (k, item) in (&*items).iter().rev().enumerate() {
+                    dst.add(k).write(crate::clone_hot(item));
+                }
+                return 0;
+            }
+            if crate::shared_value::ThinArc::strong_count(t) == 1 {
+                let Object::Tuple(mut t) = src.read() else {
+                    unreachable!("checked above")
+                };
+                if let Some(slots) = crate::shared_value::ThinArc::get_mut(&mut t) {
+                    for (k, item) in slots.iter_mut().rev().enumerate() {
+                        dst.add(k).write(std::mem::replace(item, Object::Unbound));
+                    }
+                    interp.park_tuple(t);
+                    return 0;
+                }
+                // (A weak reference holds it: the general path below.)
+                src.cast_mut().write(Object::Tuple(t));
+            }
+        }
+        // An exact list, likewise; one the stack alone holds (`a, b =
+        // line.split('=')`) gives its items up, and dies empty.
+        if let Object::List(l) = s {
+            let Some(xs) = l.peek_mut().filter(|xs| xs.len() == n) else {
+                return 1;
+            };
+            if owned == 0 || plain_release(s) {
+                let items = &raw const xs[..];
+                for (k, item) in (&*items).iter().rev().enumerate() {
+                    dst.add(k).write(crate::clone_hot(item));
+                }
+                return 0;
+            }
+            if Rc::strong_count(l) == 1 && droppable(s) {
+                let mut taken = std::mem::take(xs);
+                let held = src.read();
+                for (k, item) in taken.drain(..).rev().enumerate() {
+                    dst.add(k).write(item);
+                }
+                drop(taken);
+                crate::drop_hot(held);
+                return 0;
+            }
+        }
         // A tuple subclass's instance (a `namedtuple`'s) whose class has no
         // Python `__iter__` unpacks its tuple, as the generic unpack's
         // iteration of it would.
@@ -8279,6 +8343,9 @@ unsafe fn unpack_fast(
             dst.write(one);
             return 0;
         }
+        if !matches!(s, Object::Tuple(_) | Object::List(_)) {
+            return unpack_other(dst, src, n, owned, interp);
+        }
         let fits = match s {
             Object::Tuple(t) => t.len() == n,
             Object::List(l) => l.peek().is_some_and(|xs| xs.len() == n),
@@ -8335,6 +8402,242 @@ unsafe fn unpack_fast(
             Some(seq @ Object::Tuple(_)) if unique => interp.maybe_donate_tuple(seq),
             Some(seq) => crate::drop_hot(seq),
             None => {}
+        }
+        0
+    }
+}
+
+/// How many items [`unpack_other`] unpacks at most.
+const UNPACK_OTHER_MAX: usize = 8;
+
+/// [`unpack_fast`] of the other builtin iterables whose iteration runs no
+/// code, when they hold exactly `n` items (at most
+/// [`UNPACK_OTHER_MAX`]): a `str`'s characters, a `bytes`' or
+/// `bytearray`'s ints, a range's, a set's or frozenset's items, an exact
+/// dict's keys and a plain dict's view's keys, values or pairs; and of an
+/// iterator whose steps run none (a list's, tuple's, range's or string's
+/// cursor, `reversed(xs)`, and a native adapter such as `map(int, parts)`
+/// or `zip(xs, ys)` while [`Interpreter::lazy_core_next`] steps it)
+/// that yields `n` items and then ends. The compiled code's only other
+/// way to run these is to leave for the interpreter, at three to five
+/// times the instruction's cost. `1`, the source untouched, for any other
+/// value or length (the general path raises a wrong length's error).
+///
+/// An iterator can't be asked for its length, and its steps can't be
+/// taken back: one that declines a step after giving items (a callback
+/// that would raise, an end that isn't a plain one, an item too many)
+/// leaves the items it gave with the interpreter
+/// ([`Interpreter::unpack_prefix`]), whose general unpacking of the same
+/// iterator, run next, starts from them.
+#[inline(never)]
+unsafe fn unpack_other(
+    dst: *mut Object,
+    src: *const Object,
+    n: usize,
+    owned: u32,
+    interp: &Interpreter,
+) -> u32 {
+    use crate::object::{DictViewKind, PyIterator};
+    use std::mem::MaybeUninit;
+    // SAFETY: as `unpack_fast`'s; nothing below runs code, and the items
+    // are written only once the source has given all of them.
+    unsafe {
+        let s = &*src;
+        if n > UNPACK_OTHER_MAX || (owned != 0 && !droppable(s)) {
+            return 1;
+        }
+        let mut buf: [MaybeUninit<Object>; UNPACK_OTHER_MAX + 1] =
+            [const { MaybeUninit::uninit() }; UNPACK_OTHER_MAX + 1];
+        let mut got = 0usize;
+        macro_rules! put {
+            ($v:expr) => {{
+                buf[got].write($v);
+                got += 1;
+            }};
+        }
+        match s {
+            Object::Str(text) => {
+                let bytes = text.as_bytes();
+                if bytes.len() == n && bytes.is_ascii() {
+                    for &b in bytes {
+                        put!(Object::Str(crate::shared_value::SharedStr::ascii_char(b)));
+                    }
+                } else if bytes.len() > n
+                    && bytes.len() <= 4 * n
+                    && crate::shared_value::SharedStr::char_count(text) == n
+                {
+                    for ch in text.chars() {
+                        put!(Object::from_char(ch));
+                    }
+                } else {
+                    return 1;
+                }
+            }
+            Object::Bytes(b) => {
+                if b.len() != n {
+                    return 1;
+                }
+                for &x in b.iter() {
+                    put!(Object::Int(i64::from(x)));
+                }
+            }
+            Object::ByteArray(b) => {
+                let Some(b) = b.peek().filter(|b| b.len() == n) else {
+                    return 1;
+                };
+                for &x in b {
+                    put!(Object::Int(i64::from(x)));
+                }
+            }
+            Object::Range(r) => {
+                if r.big.is_some() || r.step == 0 {
+                    return 1;
+                }
+                // (Its length, as `len(range(...))` counts it.)
+                let span = if r.step > 0 {
+                    r.stop.checked_sub(r.start)
+                } else {
+                    r.start.checked_sub(r.stop)
+                };
+                let Some(span) = span.filter(|&d| d > 0) else {
+                    return 1;
+                };
+                if (span - 1) / r.step.abs() + 1 != n as i128 {
+                    return 1;
+                }
+                let mut cur = r.start;
+                for _ in 0..n {
+                    put!(crate::object::int_from_i128(cur));
+                    cur += r.step;
+                }
+            }
+            Object::Set(set) => {
+                let Some(d) = set.peek().filter(|d| d.len() == n) else {
+                    return 1;
+                };
+                for k in d.iter() {
+                    put!(crate::clone_hot(&k.0));
+                }
+            }
+            Object::FrozenSet(fs) => {
+                if fs.len() != n {
+                    return 1;
+                }
+                for k in fs.iter() {
+                    put!(crate::clone_hot(&k.0));
+                }
+            }
+            Object::Dict(d) => {
+                let Some(d) = d.peek().filter(|d| d.len() == n) else {
+                    return 1;
+                };
+                for (k, _) in d.iter() {
+                    put!(crate::clone_hot(&k.0));
+                }
+            }
+            Object::DictView(view) if view.owner.is_none() => {
+                let Some(d) = view.dict.peek().filter(|d| d.len() == n) else {
+                    return 1;
+                };
+                for (k, v) in d.iter() {
+                    put!(match view.kind {
+                        DictViewKind::Keys => crate::clone_hot(&k.0),
+                        DictViewKind::Values => crate::clone_hot(v),
+                        DictViewKind::Items =>
+                            interp.alloc_tuple_array([crate::clone_hot(&k.0), crate::clone_hot(v)]),
+                    });
+                }
+            }
+            Object::Iter(_) | Object::LazyIter(_) => {
+                // One step: an item, the end (`Some(None)`), or a step
+                // that isn't this lane's (`None`, nothing taken).
+                let step = || -> Option<Option<Object>> {
+                    match s {
+                        Object::Iter(c) => {
+                            let cur = c.peek_mut()?;
+                            if cur.pure_ready() {
+                                return cur.next_value().map(Some);
+                            }
+                            let ended = cur.plain_at_end()
+                                || match cur {
+                                    PyIterator::Reversed {
+                                        index, owner: None, ..
+                                    } => *index < 0,
+                                    PyIterator::Enumerate {
+                                        inner,
+                                        count_big: None,
+                                        ..
+                                    } => inner.peek().is_some_and(PyIterator::plain_at_end),
+                                    _ => false,
+                                };
+                            if !ended {
+                                return None;
+                            }
+                            // (The step that finds the end, as the general
+                            // unpacking's last step leaves the cursor.)
+                            let end = cur.next_value();
+                            debug_assert!(end.is_none());
+                            drop(end);
+                            Some(None)
+                        }
+                        Object::LazyIter(l) => {
+                            // (`map(int, parts)` over a list's or tuple's
+                            // cursor: its step without the general one's
+                            // layers, which take the end.)
+                            if let Some(state @ crate::object::LazyIterKind::Map { .. }) =
+                                l.state.peek_mut()
+                            {
+                                if let Some(r) = interp.map_seq_step(state) {
+                                    return Some(Some(r));
+                                }
+                            }
+                            interp.lazy_core_next(l)
+                        }
+                        _ => None,
+                    }
+                };
+                // (One step past `n`: the end, or the item too many.)
+                let mut ended = false;
+                let mut declined = false;
+                while got <= n {
+                    match step() {
+                        Some(Some(v)) => put!(v),
+                        Some(None) => {
+                            ended = true;
+                            break;
+                        }
+                        None => {
+                            declined = true;
+                            break;
+                        }
+                    }
+                }
+                if !(ended && got == n) {
+                    // Nothing taken: the general path's from the start.
+                    // Anything else (too few, one too many, or a step
+                    // declined partway): its to finish, from these items.
+                    if got != 0 || !declined {
+                        let items: Vec<Object> =
+                            (0..got).map(|j| buf[j].assume_init_read()).collect();
+                        // (With the iterator itself, so no other value
+                        // comes to its address while the items wait.)
+                        interp.unpack_prefix.set(Some((crate::clone_hot(s), items)));
+                    }
+                    return 1;
+                }
+            }
+            _ => return 1,
+        }
+        debug_assert_eq!(got, n);
+        // An owned source leaves its slot (the first item's) before the
+        // items land; its release runs nothing (a finalizer it queues is
+        // the code's check after the instruction to find).
+        let held = if owned != 0 { Some(src.read()) } else { None };
+        for k in 0..n {
+            dst.add(k).write(buf[n - 1 - k].assume_init_read());
+        }
+        if let Some(held) = held {
+            crate::drop_hot(held);
         }
         0
     }
@@ -15913,13 +16216,14 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
                 return 1;
             }
             let items: Vec<Object> = (0..n).map(|j| at.add(j).read()).collect();
-            let obj = Object::new_list(items);
             // (Deferred as a built list is, a collection promoting it once
             // it can anchor a cycle; a call's spread arguments, which only
             // the stack holds until they become a tuple, aren't.)
-            if list == 1 {
-                crate::gc_trace::track_built(&obj);
-            }
+            let obj = if list == 1 {
+                crate::gc_trace::built_list(items)
+            } else {
+                Object::new_list(items)
+            };
             at.write(obj);
             return 0;
         }
@@ -15972,9 +16276,7 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
             let item = crate::object::DictKey(at.add(j).read());
             let _ = crate::object::key_cmp_scope(|| data.insert(item));
         }
-        let obj = Object::Set(Rc::new(crate::sync::RefCell::new(data)));
-        crate::gc_trace::track_built(&obj);
-        at.write(obj);
+        at.write(crate::gc_trace::built_set(data));
     }
     0
 }
@@ -16058,6 +16360,12 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
         {
             return 1;
         }
+        if n == 0 {
+            at.write(crate::gc_trace::built_dict(
+                crate::object::DictData::default(),
+            ));
+            return 0;
+        }
         // Keys that are natively served values (a `date`, a `datetime`, a
         // `Decimal`) or instances whose `__hash__` is a pure leaf (a frozen
         // dataclass's) beside `str` and `int` ones: each by its native or
@@ -16100,9 +16408,7 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
                 let v = at.add(2 * j + 1).read();
                 d.insert_unique_hashed(h, crate::object::DictKey(k), v);
             }
-            let obj = Object::Dict(Rc::new(crate::sync::RefCell::new(d)));
-            crate::gc_trace::track_built(&obj);
-            at.write(obj);
+            at.write(crate::gc_trace::built_dict(d));
             return 0;
         }
         if !(0..n).all(|j| {
@@ -16139,11 +16445,9 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
             }
             d.insert(crate::object::DictKey(k), v);
         }
-        let obj = Object::Dict(Rc::new(crate::sync::RefCell::new(d)));
         // (Deferred as a built dict is, a collection promoting it once it
         // can anchor a cycle.)
-        crate::gc_trace::track_built(&obj);
-        at.write(obj);
+        at.write(crate::gc_trace::built_dict(d));
     }
     0
 }

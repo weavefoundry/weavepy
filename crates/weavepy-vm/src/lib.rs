@@ -1126,6 +1126,11 @@ pub struct Interpreter {
     /// with it unshared, emptied, for the next one (see
     /// [`Self::spare_or_empty_varkw`] and `frame_jit::records::keep_varkw`).
     pub(crate) spare_varkw: std::cell::Cell<Option<Rc<RefCell<DictData>>>>,
+    /// The items the frame JIT's in-place unpacking took from an iterator
+    /// (held here with them) before a step it couldn't take, when it left
+    /// the instruction to the interpreter: [`Self::pull_for_unpack`] of
+    /// that iterator, which runs next, starts from them.
+    pub(crate) unpack_prefix: std::cell::Cell<Option<(Object, Vec<Object>)>>,
     /// The core loop's last native iterator `__next__`, keyed by the
     /// (process-unique) attribute version of the class that resolved it
     /// (see [`Interpreter::core_leaf_next`]): a whole-body leaf with its
@@ -1400,6 +1405,7 @@ impl Default for Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
+            unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -1570,6 +1576,7 @@ impl Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
+            unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -14557,8 +14564,7 @@ impl Interpreter {
                             .map(|j| unsafe { base.add(j).read() })
                             .collect();
                         len -= n;
-                        let obj = Object::new_list(items);
-                        gc_trace::track_built(&obj);
+                        let obj = gc_trace::built_list(items);
                         // SAFETY: `len < cap` (the operands' slots were freed).
                         unsafe { base.add(len).write(obj) };
                         len += 1;
@@ -33886,9 +33892,7 @@ impl Interpreter {
                         break;
                     }
                     let items = stack.split_off(stack.len() - n);
-                    let obj = Object::new_list(items);
-                    gc_trace::track_built(&obj);
-                    stack.push(obj);
+                    stack.push(gc_trace::built_list(items));
                     last = pc;
                     pc += 1;
                 }
@@ -33901,9 +33905,7 @@ impl Interpreter {
                     {
                         break;
                     }
-                    let obj = Object::Set(Rc::new(RefCell::new(crate::object::SetData::default())));
-                    gc_trace::track_built(&obj);
-                    stack.push(obj);
+                    stack.push(gc_trace::built_set(crate::object::SetData::default()));
                     last = pc;
                     pc += 1;
                 }
@@ -33938,9 +33940,7 @@ impl Interpreter {
                         d.insert(DictKey(k), v);
                     }
                     stack.truncate(split);
-                    let obj = Object::Dict(Rc::new(RefCell::new(d)));
-                    gc_trace::track_built(&obj);
-                    stack.push(obj);
+                    stack.push(gc_trace::built_dict(d));
                     last = pc;
                     pc += 1;
                 }
@@ -55515,7 +55515,12 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
         let it = self.make_iter(v, globals)?;
-        let mut out = Vec::with_capacity(n + 1);
+        // (The items compiled code's own unpacking of this iterator took
+        // before it left the rest to this one: see `unpack_prefix`.)
+        let mut out = match self.unpack_prefix.take() {
+            Some((of, items)) if of.payload_addr() == v.payload_addr() => items,
+            _ => Vec::with_capacity(n + 1),
+        };
         while out.len() <= n {
             match self.iter_next(&it, globals)? {
                 Some(x) => out.push(x),

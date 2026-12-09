@@ -11272,7 +11272,8 @@ unsafe extern "C" fn wpjit_build_map(frame: *mut JitFrame, n: i64) -> i64 {
     let obj = Object::Dict(Rc::new(GilRefCell::new(d)));
     // The interpreter tracks every dict it builds; a natively built one
     // is deferred as a built dict is, a collection promoting it once it
-    // can anchor a cycle.
+    // can anchor a cycle. (Not in a dead predecessor's allocation: this
+    // code's pins keep the ones before it alive.)
     crate::gc_trace::track_built(&obj);
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::Obj(obj));

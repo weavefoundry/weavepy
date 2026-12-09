@@ -7032,6 +7032,55 @@ branch and pull request.
     never handed out twice), 20 keywords then few, recursion, values
     that die with their call, and the binding errors' messages between
     good calls.
+  - An idiom sweep (87 cases) put unpacking anything but a tuple or
+    list at 2 to 5 times CPython's instructions: `a, b, c = "abc"`,
+    `k1, k2 = d` or `x, y = map(int, parts)` left compiled code for the
+    interpreter and came back, about 1,500 instructions a round trip.
+    Compiled code now unpacks a `str`, `bytes`, `bytearray`, `range`,
+    set, frozenset, dict and a dict's views in place, and steps a quiet
+    iterator (a list's, tuple's or range's cursor, `reversed`,
+    `enumerate`, `zip`, `map` of a callback that runs no frame) up to
+    its count and once more for the end. An iterator that comes up
+    short or raises partway hands the items it gave to the general
+    unpack, which asks the same iterator for the rest, so nothing is
+    consumed twice and the error is CPython's. An exact tuple or list
+    is tested ahead of the other shapes; a list the stack alone holds
+    (`a, b = line.split('=')`) gives its items up instead of copying
+    them, and a `for a, b in rows` step takes rows that are lists in
+    place as it takes tuples. The same sweep had `t = []` at 536
+    instructions against CPython's 344: a list, dict or set literal
+    built in hot code now goes into the allocation of the literal built
+    just before it when that one is dead with only the collector's
+    deferred weak handle left, so a loop that builds and drops a
+    container stops paying an allocation, a free and a deferred-list
+    entry each time. (Tier 2's code keeps its own sites on the old
+    path: its pins keep the previous literal alive, so the check never
+    hits there.) In the container, with CPython 3.14 in parentheses:
+    unpacking a `str` went 2,178 to 370 instructions (653), a dict
+    3,369 to 323 (691), `d.values()` 3,490 to 584 (1,038), `d.items()`
+    into pairs 4,191 to 1,034 (1,484), `bytes` 1,722 to 282 (652), a
+    set 1,722 to 291 (734), `range(3)` 2,185 to 895 (906),
+    `reversed(l)` 3,025 to 1,446 (1,094), `map(int, l)` 4,230 to 2,491
+    (1,976), `zip(x, y)` 4,237 to 2,710 (2,200), `enumerate(l)` 4,120
+    to 2,528 (1,534), nested tuples 562 to 417 (344), a call's result
+    458 to 435 (690), `divmod` 643 to 623 (802), `partition` 740 to 685
+    (781), a tuple local 217 to 183 (241), a list local 235 to 190
+    (258), and `for a, b in rows_of_lists` 449 to 252 (224). Literals
+    in the frame JIT's code: `t = []` 536 to 418 (344), `{}` 662 to 492
+    (379), `[i]` 637 to 520 (484), `[i, i, i]` 680 to 557 (557), `{i}`
+    889 to 762 (701), an empty list comprehension 852 to 738 (651) and
+    one over four items 1,465 to 1,350 (1,211). What's left: unpacking
+    a generator 1.99 and `a, *b = s` 1.92 (both still leave compiled
+    code), a pair loop that tier 2 compiles 1.74 (its step helper),
+    `enumerate` 1.65 and `reversed` 1.32 (building the adapter), and
+    the literals' remaining 1.1 to 1.3 (the helper call and release).
+    `test_unpacking_other_iterables_when_hot` covers each kind at one
+    site and several kinds at one site, fresh and shared lists, rows
+    that change length, dicts and views that change, pairs being new
+    tuples, native adapters, generators and instances, iterators that
+    keep the rest, too few and too many items with CPython's messages,
+    a callback that raises partway, literals' identity, `__del__`
+    order, weak references and collections between literals.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
