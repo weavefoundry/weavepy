@@ -5375,8 +5375,13 @@ fn pin_memo_note(p: &Pin, ix: usize, memo: &mut PinMemo) {
 /// (see [`pin_memo_hit`]); `None` at the pin cap.
 #[inline]
 fn pin_reusing(v: &Object, pins: &mut PinTable, memo: &mut PinMemo) -> Option<u64> {
-    if let Some(bits) = pin_memo_hit(v, pins, memo) {
-        return Some(bits);
+    // (An instance whose only reference is `v`, a call's fresh result
+    // above all, has no pin to reuse: a pin holds a reference.)
+    let sole = matches!(v, Object::Instance(i) if Rc::strong_count(i) == 1);
+    if !sole {
+        if let Some(bits) = pin_memo_hit(v, pins, memo) {
+            return Some(bits);
+        }
     }
     if pins.len() >= RUNTIME_PIN_CAP || finalizes_on_release(v) {
         return None;
@@ -7641,9 +7646,11 @@ unsafe extern "C" fn wpjit_call_py(
 /// `POP_TOP` of a call's object-lane result ([`weavepy_jit`]'s
 /// `TOp::ReleaseFresh`, right after the call): the pin goes back when
 /// [`wpjit_call_py`] pushed it fresh for this result and it holds a
-/// plain instance whose release runs no code (its last reference, no
-/// weak reference, only atomic values, no `__del__`), so the instance
-/// dies (and pools) here, as the interpreter's `POP_TOP` releases it.
+/// plain instance whose release runs no code of its own (its last
+/// reference, no weak reference, no `__del__`, and either only atomic
+/// values or a place in the young set: any finalizer its values owe is
+/// queued), so the instance dies (and pools) here, as the interpreter's
+/// `POP_TOP` releases it.
 /// Any other pin stays for the activation to retire. Never fails.
 ///
 /// # Safety
@@ -7661,7 +7668,8 @@ unsafe extern "C" fn wpjit_release_fresh(frame: *mut JitFrame, pin: i64, _: i64)
         && matches!(
             ctx.pins.last(),
             Some(Pin::Obj(Object::Instance(i)))
-                if Rc::strong_count(i) == 1 && Rc::weak_count(i) == 0 && i.dies_by_plain_drop()
+                if Rc::strong_count(i) == 1 && Rc::weak_count(i) == 0
+                    && (i.dies_by_plain_drop() || i.dies_young_and_plainly())
         )
     {
         ctx.pins.pop();

@@ -6727,6 +6727,51 @@ branch and pull request.
     1.7 times CPython's instructions. Its plan's native code, with stores
     buffered as effect leaves do, measured slower, as the comment there
     says.
+  - An instance that holds a list or a dict (`self.items = []`) wasn't
+    pooled: the instance pool took only instances whose values are all
+    atomic, so `for i in range(n): Lst(i)` allocated each one afresh. An
+    instance still in the collector's young set, of a plain Python class
+    with no `__del__`, now goes back to the pool too, leaving the young
+    set and the weak reference and handle tables as a dying one does, and
+    tier 2 gives back the pin of such a discarded call result at once
+    (2,047 instructions to 1,946 in the Linux container, CPython 1,430).
+    One whose `__dict__` was read stays out: its next tenant would start
+    with a published dict, which every attribute store goes through
+    (`logging_ops` read 10% more instructions with it pooled, from
+    `Formatter.format`'s `record.__dict__`).
+    `test_pooled_container_holders` checks that no state carries over,
+    that the held values die with the holder, that a kept `__dict__`
+    keeps its values and that cycles are still collected.
+  - `sep.join(g)` over a fresh generator whose steps run no Python code
+    drains it in place, as `list(g)` already did, instead of going
+    through the full call path, which registered the caller's frame and
+    left compiled code at its return: `''.join(gen(s))` went from 6,884
+    instructions to 3,975 on the Mac (CPython 3,007). A generator that
+    can't be drained that way (one that calls, or has started) keeps the
+    old path, with the items already taken put back in front of it. A
+    non-`str` item raises CPython's `TypeError`.
+    `test_str_join_generator_drain` covers it.
+  - Reading a method off a `bytearray`, `bytes` or `tuple` as a value
+    (`append = res.extend`, as `urllib.parse.unquote` does) takes compiled
+    code's builtin method lane, as lists, dicts and strings already did:
+    4,337 instructions to 2,341 (CPython 2,660). With the join above,
+    `unquote("a%20b")` went from 27,516 to 25,070 (21,700).
+  - The check for pending weak reference callbacks at the end of a
+    constructor returns at once when no finalizer of any kind is pending,
+    instead of reaching its thread-local queue (about 40 instructions per
+    construction).
+  - Looked at and left: an `__init__` that computes its values still
+    costs 1.5 to 1.6 times CPython's instructions, spread over the frame
+    JIT's constructor layers and the leaf-plan interpreter; tier 2 hands
+    loops that dense in calls back to the frame JIT on purpose.
+    `difflib`'s `find_longest_match` and `parse_qs` are spread over
+    dictionary and keyword-call helpers.
+  - Looked at and left: JIT compiling is 4.4% of the instructions across
+    ten profiled battery cases (up to 10% in `difflib` and
+    `threading_queue`), most of it code generation, at about 2,100
+    instructions per IR instruction. Charged to the backend's own source
+    lines through each instruction's inline stack
+    (`target/cgx/inl.py`), the profile is flat: no line reaches 2%.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -150,7 +150,7 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
         } else if Arc::weak_count(&inst) == 0
             // (One with a native payload, a named tuple's, never pools.)
             && inst.native.get().is_none()
-            && inst.dies_by_plain_drop()
+            && (inst.dies_by_plain_drop() || inst.dies_young_and_plainly())
         {
             // Back to the pool, as `Interpreter::release` sends one (see
             // `PyInstance::try_recycle`), for the next instance's allocation.
@@ -264,6 +264,11 @@ pub fn push_pending_weakref_callback(callback: Object, weakref_obj: Object) {
 /// can skip publishing the interpreter pointer when there is nothing to
 /// run. Teardown-safe: reports `false` once TLS is gone.
 pub fn has_pending_weakref_callbacks() -> bool {
+    // (The count covers this queue too: none pending anywhere answers
+    // without the TLS borrow.)
+    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     PENDING_WEAKREF_CALLBACKS
         .try_with(|cell| cell.try_borrow().map(|q| !q.is_empty()).unwrap_or(false))
         .unwrap_or(false)

@@ -5434,8 +5434,26 @@ impl PyInstance {
         if m.native.get().is_some() || m.finalize_ran.get() || m.c_body.get() != 0 {
             return Err(inst);
         }
-        // Split values are atomic (the instance is deferred): clearing
-        // them runs no code. The allocation stays for the next tenant.
+        if !m.deferred.get() {
+            // A tracked instance (see `dies_young_and_plainly`) leaves its
+            // young set and runs the death hooks `Drop` would; its values
+            // may be containers, whose release queues any finalizer it
+            // reaches rather than running it. One that grew a `__dict__`
+            // dies as usual: its tenant would start with a published dict,
+            // which every attribute store then goes through. (Checked
+            // before the hooks run, which `Drop` would run again.)
+            let slot = m.gc_slot.get();
+            if !m.gc_slot.is_young() || m.dict.published().is_some() {
+                return Err(inst);
+            }
+            // (Leaving clears the slot.)
+            crate::gc_trace::forget_instance(m, slot);
+            let cls_addr = Rc::as_ptr(m.class.get_mut()) as usize;
+            crate::stdlib::handle_table::on_instance_death(m, cls_addr);
+            crate::weakref_registry::on_death(owner as u64);
+        }
+        // Clearing the split values (atomic ones, for a deferred instance)
+        // runs no code. The allocation stays for the next tenant.
         m.dict.split_mut().reset();
         // An instance that never grew a `__dict__` is the common case
         // now and needs no reset; one that did keeps it for the next
@@ -5508,6 +5526,21 @@ impl PyInstance {
             return false;
         };
         self.class_lets_die_plainly(&cls)
+    }
+
+    /// Whether a dying instance that was tracked may still go back to the
+    /// pool (see [`Self::recycle`]): it's in the young set, not the
+    /// collector's registry, owns no C body and no published `__dict__`,
+    /// and its plain Python class owes no finalizer. (The caller checks
+    /// there's no weak reference.)
+    #[inline]
+    pub fn dies_young_and_plainly(&self) -> bool {
+        if self.c_body.get() != 0 || !self.gc_slot.is_young() || self.dict.published().is_some() {
+            return false;
+        }
+        // SAFETY: as in `dies_by_plain_drop`.
+        unsafe { self.class.peek() }
+            .is_some_and(|cls| cls.native_kind.get() == 0 && !cls.instances_need_finalize())
     }
 
     /// [`Self::dies_by_plain_drop`]'s verdict for the class `cls`.

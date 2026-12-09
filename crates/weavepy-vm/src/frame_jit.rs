@@ -12004,7 +12004,13 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // the checks below, none of which such a receiver meets.
         if matches!(
             &*at,
-            Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Str(_)
+            Object::List(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::Str(_)
+                | Object::ByteArray(_)
+                | Object::Bytes(_)
+                | Object::Tuple(_)
         ) {
             if let Some(v) = builtin_attr_read(st, site, &*at, local) {
                 if local {
@@ -13138,7 +13144,20 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
-                // A site with more classes than entries, first.
+                // A natively served value's public field (`td.days`), read
+                // off its packed state: every read of one comes here (the
+                // site keeps nothing for it), and with the class's own
+                // fields verified and the default `__getattribute__`, no
+                // lane below answers otherwise, so it goes first.
+                let native = inst.cls_raw().native_kind.get() != 0;
+                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
+                if native_first {
+                    if let Some(v) = native_field_read(site, inst) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
+                }
+                // A site with more classes than entries.
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, true) {
                     return 0;
                 }
@@ -13158,19 +13177,6 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 if let Some(v) = tuple_stamp_hit(site, inst) {
                     (*st).stack.add(slot).write(v);
                     return 0;
-                }
-                // A natively served value's public field (`td.days`), read
-                // off its packed state: every read of one comes here (the
-                // site keeps nothing for it), and with the class's own
-                // fields verified and the default `__getattribute__`, no
-                // lane below answers otherwise, so it goes first.
-                let native = inst.cls_raw().native_kind.get() != 0;
-                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
-                if native_first {
-                    if let Some(v) = native_field_read(site, inst) {
-                        (*st).stack.add(slot).write(v);
-                        return 0;
-                    }
                 }
                 // A `threading.local`'s native `__getattribute__`, which
                 // answers every read of it: called first, past lanes that
@@ -13389,6 +13395,10 @@ unsafe fn builtin_attr_read(
         Object::Dict(_) => 2,
         Object::Set(_) => 3,
         Object::Str(_) => 4,
+        // (`append = res.extend` of a `bytearray`: `urllib`'s unquoting.)
+        Object::ByteArray(_) => 5,
+        Object::Bytes(_) => 6,
+        Object::Tuple(_) => 7,
         _ => return None,
     };
     // (A stack receiver's release follows the read.)
@@ -14390,8 +14400,19 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A natively served value's public field (`(a - b).days`),
+                // first, as `attr_local_slow` reads it.
+                let native = inst.cls_raw().native_kind.get() != 0;
+                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
+                if native_first {
+                    if let Some(v) = native_field_read(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
+                }
                 // A site with more classes than entries, as `attr_local_slow`
-                // reads it first.
+                // reads it.
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, false) {
                     return read_done(st, site, slot);
                 }
@@ -14408,17 +14429,6 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 if let Some(v) = tuple_stamp_hit(site, inst) {
                     if receiver_leaves(at, v) {
                         return read_done(st, site, slot);
-                    }
-                }
-                // A natively served value's public field (`(a - b).days`),
-                // first, as `attr_local_slow` reads it.
-                let native = inst.cls_raw().native_kind.get() != 0;
-                let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
-                if native_first {
-                    if let Some(v) = native_field_read(site, inst) {
-                        if receiver_leaves(at, v) {
-                            return read_done(st, site, slot);
-                        }
                     }
                 }
                 // A `threading.local`'s native `__getattribute__`, as
@@ -19320,12 +19330,34 @@ unsafe fn ctor_drain(
             // where its steps left it.
             return Some(CALL_DECLINED);
         }
-        // What the drain took, then (unless it finished) the rest.
+        drained_back(st, slot, g, items, finished);
+        Some(CALL_DECLINED)
+    }
+}
+
+/// Put what a drain of the generator `g` took (`items`, not empty) back in
+/// the generator's argument slot `slot`: a list of them, then (unless the
+/// drain `finished` it) the rest of `g`, as a `chain`, for the ordinary
+/// path to go on from.
+///
+/// # Safety
+///
+/// As [`ctor_drain`]'s, `slot` holding `g`.
+unsafe fn drained_back(
+    st: &mut State,
+    slot: *mut Object,
+    g: Rc<crate::object::PyGenerator>,
+    items: Vec<Object>,
+    finished: bool,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
         let taken = Object::new_list(items);
         crate::gc_trace::track(&taken);
         let arg = if finished {
             taken
         } else {
+            let interp = &mut *st.interp.cast_mut();
             let globals = (*st.frame).globals.clone();
             let (Ok(active), Ok(source)) = (
                 interp.make_iter(&taken, &globals),
@@ -19345,7 +19377,88 @@ unsafe fn ctor_drain(
         };
         drop(g);
         drop(std::mem::replace(&mut *slot, arg));
-        Some(CALL_DECLINED)
+    }
+}
+
+/// [`h_call`]'s `sep.join(gen)` (`sep` an exact `str`, `b` `str.join`, the
+/// operands from `start` up a `len`-deep stack, `gen` the argument) when
+/// `gen` is a fresh generator whose body takes fast steps: the steps drain
+/// it, and when every yield is a `str`, the joined text goes in place
+/// without the frame registering for the core loop's drain (which made the
+/// caller's return leave compiled code). Anything else (`None`) goes on
+/// through `h_call`'s other lanes: with the generator as its steps left it,
+/// or with what they took and the rest, as [`ctor_drain`] hands it back.
+///
+/// # Safety
+///
+/// As `h_call`'s, with a non-null switch.
+#[inline(never)]
+unsafe fn join_drain(
+    st: &mut State,
+    b: &Rc<crate::object::BuiltinFn>,
+    sep: &crate::shared_value::SharedStr,
+    start: usize,
+    len: usize,
+) -> Option<u32> {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let slot = st.stack.add(start + 2);
+        let Object::Generator(g) = &*slot else {
+            return None;
+        };
+        if !matches!(
+            g.state_raw().peek(),
+            Some(crate::object::GeneratorState::Created(_))
+        ) || !crate::gen_fast::may_step(g)
+            || !Interpreter::core_drops_plain()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::gc_trace::auto_collect_due()
+            || !matches!(
+                crate::builtins::lookup_method(&Object::Str(sep.clone()), b.name),
+                Some(Object::Builtin(m)) if Rc::ptr_eq(&m, b)
+            )
+        {
+            return None;
+        }
+        let g = g.clone();
+        let interp = &mut *st.interp.cast_mut();
+        let mut items: Vec<Object> = Vec::new();
+        let r = interp.gen_fast_drain(
+            &g,
+            crate::FoldSink::Collect(&raw mut items),
+            st.snap_gen,
+            st.maybe_dead,
+        );
+        let finished = match r {
+            GenNext::Exhausted(v) => {
+                drop(v);
+                true
+            }
+            // (A collecting sink takes every yield.)
+            GenNext::Yielded(v) => {
+                items.push(v);
+                false
+            }
+            GenNext::Partial | GenNext::Declined => false,
+        };
+        if finished {
+            if let Some(v) = crate::builtins::join_exact_strings(&items, sep) {
+                drop(items);
+                drop(g);
+                crate::release_run(st.stack.add(start), len - start);
+                st.stack.add(start).write(v);
+                st.len = start + 1;
+                return Some(0);
+            }
+        }
+        // The other lanes go on with the generator from where its steps
+        // left it, or with what they took and the rest.
+        if !items.is_empty() {
+            drained_back(st, slot, g, items, finished);
+        }
+        None
     }
 }
 
@@ -19792,6 +19905,28 @@ unsafe extern "C" fn h_call(
             ) {
                 if b.name == "extend" {
                     if let Some(r) = extend_drain(st, b, recv, start, len) {
+                        return r;
+                    }
+                }
+            }
+        }
+        // `sep.join(gen)` of a fresh generator with a simple body: its fast
+        // steps drain it and the text is joined in place.
+        if argc == 1 && !st.sw.is_null() {
+            let (b, sep) = match (&*base.add(start), &*base.add(start + 1)) {
+                (Object::Builtin(b), Object::Str(sep)) => (Some(b), Some(sep)),
+                (Object::BoundMethod(bm), Object::Unbound) if !bm.redispatch_descriptor => {
+                    match (&bm.function, &bm.receiver) {
+                        (Object::Builtin(b), Object::Str(sep)) => (Some(b), Some(sep)),
+                        _ => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
+            if let (Some(b), Some(sep), Object::Generator(_)) = (b, sep, &*base.add(start + 2)) {
+                if b.name == "join" {
+                    let (b, sep) = (b.clone(), sep.clone());
+                    if let Some(r) = join_drain(st, &b, &sep, start, len) {
                         return r;
                     }
                 }
