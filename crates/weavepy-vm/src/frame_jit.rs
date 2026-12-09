@@ -3825,6 +3825,12 @@ unsafe extern "C" fn h_for_iter_lazy(
         let Object::LazyIter(l) = &*it else {
             return h_for_iter_rest(st, it, out, pc);
         };
+        // `enumerate(gen)`, or a `zip` over a generator, whose generator's
+        // body no native step runs: the core loop's lane, past the steps
+        // below (which all decline it).
+        if !(*st).sw.is_null() && Interpreter::lazy_gen_never_steps(l) {
+            return for_iter_lane(&mut *st, it, pc);
+        }
         // `map(f, xs)` over a list's or tuple's cursor (`map(len, rows)`,
         // `map(str, xs)`): the callback run in place on the next item, as
         // the general quiet step below runs it (which takes every other
@@ -5787,7 +5793,7 @@ unsafe extern "C" fn h_for_iter_rest(
         Object::Generator(g) => {
             // SAFETY: as above.
             let interp = unsafe { &mut *st.interp.cast_mut() };
-            return match interp.gen_fast_next(g, st.snap_gen, st.gen_depth + 1, st.maybe_dead) {
+            return match interp.gen_nested_next(g, st.snap_gen, st.gen_depth + 1, st.maybe_dead) {
                 crate::gen_fast::GenNext::Yielded(v) => {
                     // SAFETY: the slot above the iterator is free.
                     unsafe { out.write(v) };
@@ -6156,6 +6162,97 @@ unsafe extern "C" fn h_for_iter_rest(
     1
 }
 
+/// [`h_for_iter_pair`]'s `pc` from code inlined into its caller, whose
+/// frame isn't the state's: no step there publishes the activation.
+const NO_PAIR_PC: u64 = u64::MAX;
+
+/// [`h_for_iter_pair`] (the `FOR_ITER` at `pc`) of `enumerate(gen)` or a
+/// two-source `zip` over a generator whose body no native step runs (see
+/// `Interpreter::lazy_gen_never_steps`): each source stepped through
+/// the iterator protocol, as the core loop's lane steps the adapter
+/// (`Interpreter::core_for_iter_lane`), the frame synced and waiting on
+/// the pending list meanwhile, without that lane's layers or the pair's
+/// tuple (2,100 instructions an item less for `for i, x in
+/// enumerate(gen)`). `0` the pair as [`h_for_iter_pair`] leaves it; `2`
+/// the adapter at its end, retired; `FOR_SWITCHED` anything else for the
+/// core loop, the frame as its own `FOR_ITER` leaves it (the pair's tuple
+/// pushed, or the adapter gone, past the loop) with a raise or a stop
+/// pending; `3` nothing done.
+///
+/// # Safety
+///
+/// As [`h_for_iter_pair`]'s, `st` with a switch and `it` holding the
+/// adapter.
+#[inline(never)]
+unsafe fn for_iter_pair_gen(st: &mut State, it: *mut Object, out: *mut Object, pc: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Object::LazyIter(l) = &*it else {
+            return 3;
+        };
+        let Some((a, b)) = Interpreter::gen_pair_sources(l) else {
+            return 3;
+        };
+        settle(st);
+        if !std::ptr::eq((*st.sw).cur, st.frame) {
+            return 3;
+        }
+        // (Held while its sources run: the body may drop the loop's.)
+        let l = l.clone();
+        let slot = it.offset_from(st.stack) as usize;
+        let frame = &mut *st.frame;
+        frame.stack.set_len(slot + 1);
+        frame.pc = pc as u32;
+        settle(st);
+        let sw = &mut *st.sw;
+        *sw.last = st.last;
+        let interp = &mut *st.interp.cast_mut();
+        let globals = frame.globals.clone();
+        frame.pc = pc as u32 + 1;
+        let pending = interp.core_pending_enter(sw, frame, pc);
+        let next = match interp.gen_pair_step(&l, &a, b.as_ref(), &globals) {
+            Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+            r => r,
+        };
+        interp.core_pending_exit(sw, pending);
+        drop((a, b, l, globals));
+        // (The step ran nested activations of its own, never this one.)
+        let frame = &mut *st.frame;
+        *sw.last = pc;
+        let quiet = |sw: &crate::CoreSwitch| {
+            sw.pending.is_none()
+                && std::ptr::eq(sw.cur, st.frame)
+                && !(*sw.maybe_dead).get()
+                && crate::hot_gates::loop_gen() == st.snap_gen
+        };
+        match next {
+            Ok(Some((x, y))) => {
+                if quiet(sw) {
+                    out.write(y);
+                    out.add(1).write(x);
+                    return 0;
+                }
+                // (The slot above the adapter is free.)
+                out.write(Object::new_tuple_array([x, y]));
+                frame.stack.set_len(slot + 2);
+            }
+            Ok(None) => {
+                frame.stack.set_len(slot);
+                frame.pc = for_iter_exit(&frame.code, pc) as u32;
+                interp.release(it.read());
+                if quiet(sw) {
+                    return 2;
+                }
+            }
+            Err(e) => sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e))),
+        }
+        if sw.pending.is_none() && (*sw.maybe_dead).get() {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+        }
+        FOR_SWITCHED
+    }
+}
+
 /// `FOR_ITER` fused with the `UNPACK_SEQUENCE 2` after it, for an iterator
 /// at `it` whose next step is a pair and runs no code: `enumerate` over a
 /// cursor, a dict's items, a two-source `zip`, or a list's or tuple's next
@@ -6164,7 +6261,12 @@ unsafe extern "C" fn h_for_iter_rest(
 /// built); `2` a `zip`'s quiet end (see [`crate::seqiter::lazy_stop_quietly`]),
 /// the iterator released; anything else declined untouched (the unfused
 /// helpers take it, every other exhaustion included).
-unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut Object) -> u32 {
+unsafe extern "C" fn h_for_iter_pair(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
     // SAFETY: the code passes an initialized slot with two free ones above
     // it; nothing below runs code while the iterator is borrowed.
     unsafe {
@@ -6331,6 +6433,13 @@ unsafe extern "C" fn h_for_iter_pair(st: *mut State, it: *mut Object, out: *mut 
                 }
             }
             Object::LazyIter(l) => {
+                // `enumerate(gen)`, or a `zip` over a generator, whose
+                // generator's body no native step runs (it calls): the
+                // sources stepped through the protocol from here, past
+                // the steps below (which all decline it).
+                if pc != NO_PAIR_PC && !(*st).sw.is_null() && Interpreter::lazy_gen_never_steps(l) {
+                    return for_iter_pair_gen(&mut *st, it, out, pc as usize);
+                }
                 // A `zip` of two lists' or tuples' cursors with an item
                 // left in each: both read in place.
                 if let Some(crate::object::LazyIterKind::Zip {
@@ -32853,10 +32962,17 @@ impl<'a> Lower<'a> {
         // straight onto the stack, past the `UNPACK_SEQUENCE`, when the
         // step allows; any other step below.
         if fused_pair_at(self.code, pc) {
+            // (Inlined code's frame isn't the state's: see `NO_PAIR_PC`.)
+            let at = if self.inlining() {
+                NO_PAIR_PC as i64
+            } else {
+                pc as i64
+            };
+            let at = self.b.ins().iconst(types::I64, at);
             let r = self
                 .call(
                     h_for_iter_pair as *const () as usize,
-                    &[self.st, it, out_slot],
+                    &[self.st, it, out_slot, at],
                     true,
                 )
                 .expect("returns");
@@ -32880,6 +32996,19 @@ impl<'a> Lower<'a> {
             self.set_last(pc);
             self.goto(for_iter_exit(self.code, pc));
             self.depth = depth;
+            self.b.switch_to_block(single);
+            // A step that ran code and left the rest to the core loop (see
+            // `for_iter_pair_gen`): it reloads from the frame.
+            let switched = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, r, i64::from(FOR_SWITCHED));
+            let leave = self.b.create_block();
+            let single = self.b.create_block();
+            self.b.ins().brif(switched, leave, &[], single, &[]);
+            self.b.switch_to_block(leave);
+            let reload = self.b.ins().iconst(types::I32, i64::from(RELOAD));
+            self.leave(reload);
             self.b.switch_to_block(single);
         }
         // A loop that stores a fresh pair whole (`for t in enumerate(xs)`):

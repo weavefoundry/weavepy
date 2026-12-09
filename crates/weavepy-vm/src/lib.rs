@@ -20863,10 +20863,19 @@ impl Interpreter {
         frame.pc = pc as u32 + 1;
         let pending = self.core_pending_enter(sw, frame, pc);
         let next = match &source {
-            Object::LazyIter(l) => match self.map_call_step(l, &globals) {
-                Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
-                Some(r) => r,
-                None => self.lazy_iter_next(l, &globals),
+            // `enumerate(gen)` and a two-source `zip` over a generator: the
+            // sources stepped directly, past the adapter's other steps
+            // (which decline them one by one).
+            Object::LazyIter(l) => match Self::gen_pair_sources(l) {
+                Some((a, b)) => match self.gen_pair_step(l, &a, b.as_ref(), &globals) {
+                    Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+                    r => r.map(|pair| pair.map(|(x, y)| Object::new_tuple_array([x, y]))),
+                },
+                None => match self.map_call_step(l, &globals) {
+                    Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+                    Some(r) => r,
+                    None => self.lazy_iter_next(l, &globals),
+                },
             },
             Object::File(f) => crate::builtins::file_iter_next(f),
             Object::Instance(_) => match self.iter_step(&source, &globals) {

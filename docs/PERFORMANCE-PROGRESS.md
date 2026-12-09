@@ -7081,6 +7081,47 @@ branch and pull request.
     keep the rest, too few and too many items with CPython's messages,
     a callback that raises partway, literals' identity, `__del__`
     order, weak references and collections between literals.
+
+  - A sweep of generator loops (`target/mb/i129/gen.py` and `sink.py`)
+    found three shapes far behind the rest. A generator that only
+    passes another generator's items on (`for x in inner(): yield x`)
+    resumed its own body for every item to run one `FOR_ITER` and one
+    `YIELD_VALUE`: a `for` walk whose loop is over a generator now
+    steps that generator where it stands and stores the item in the
+    loop's name, the outer frame untouched, through up to eight
+    levels, and declines untouched for anything the
+    plain resume would treat differently (a frame object, saved
+    exception state, a generator over itself, an inner body that can't
+    step). A `for` walk also skips the second walk attempt its resume
+    made, and `yield from` a list reads the list's cursor in place.
+    `for i, x in enumerate(gen)` and `for a, b in zip(gen, xs)` whose
+    generator's body calls something went through every step that
+    can't take them (five declined probes, then the core loop's lane,
+    the adapter's general step, and a tuple that the next instruction
+    unpacked): the loop's fused step now recognizes the shape first,
+    steps each source through the iterator protocol with the frame
+    published, and writes the pair straight to the stack; the core
+    loop's lane takes the same shortcut for the interpreter and for a
+    loop that keeps the pair whole. In the container, with CPython 3.14
+    in parentheses: a generator relaying another's 64 items went 84,316
+    to 45,135 instructions (24,891), `yield from` a 64-item list 31,446
+    to 26,514 (14,315), `for i, x in enumerate(gen)` with a call in the
+    body 3,329 to 1,780 an item (582), and `zip(gen, xs)` 4,249 to
+    1,913 (620). What's left is the resume itself, which is flat: a
+    body that calls costs about 510 instructions of bookkeeping an item
+    on the loop's lazy resume and about 700 when a native adapter
+    resumes it (a nested run), a body that doesn't about 280, against
+    CPython's whole 270 to 370 an item, and a generator's creation and
+    teardown 2,400 against 1,255. Closing that needs a generator's
+    activation to stay bound between resumes.
+    `test_generators_over_generators_when_hot` covers relays one to
+    seventeen levels deep, shared and closed inner generators, a
+    generator over itself, raises partway and lifetimes;
+    `test_pairs_over_calling_generators_when_hot` covers the counts
+    (a start past the machine word included), either source ending
+    first and what `zip` leaves of the other, a shared adapter going
+    on, a body that steps its own adapter, raises with their
+    tracebacks, the body's view of its caller, and `__del__` order.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

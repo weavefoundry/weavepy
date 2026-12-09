@@ -7504,6 +7504,120 @@ impl Interpreter {
         }
     }
 
+    /// The sources of an adapter [`Self::lazy_gen_pair`] steps: an
+    /// `enumerate` over a generator (the second `None`), or a non-strict
+    /// two-source `zip` holding nothing with a generator among its sources
+    /// and the other a generator or a cursor. `None` for anything else.
+    pub(crate) fn gen_pair_sources(l: &PyLazyIter) -> Option<(Object, Option<Object>)> {
+        let direct = |s: &Object| matches!(s, Object::Generator(_)) || matches!(s, Object::Iter(_));
+        // SAFETY: a read that runs no code; the view ends with the match.
+        match unsafe { l.state.peek() }? {
+            LazyIterKind::Enumerate {
+                source: source @ Object::Generator(_),
+                count,
+                count_big: None,
+            } if *count < i64::MAX => Some((source.clone(), None)),
+            LazyIterKind::Zip {
+                iters,
+                strict: false,
+                held,
+                ..
+            } if held.is_empty() => match iters.as_slice() {
+                [a, b]
+                    if direct(a)
+                        && direct(b)
+                        && (matches!(a, Object::Generator(_))
+                            || matches!(b, Object::Generator(_))) =>
+                {
+                    Some((a.clone(), Some(b.clone())))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `l` is an adapter [`Self::gen_pair_sources`] takes with a
+    /// generator among its sources whose body no native step runs (it
+    /// calls, see `gen_fast`): [`Self::lazy_gen_pair`] declines its every
+    /// step, which is [`Self::gen_pair_step`]'s from the start.
+    #[cfg(feature = "jit")]
+    pub(crate) fn lazy_gen_never_steps(l: &PyLazyIter) -> bool {
+        let never =
+            |s: &Object| matches!(s, Object::Generator(g) if crate::gen_fast::never_steps(g));
+        let direct = |s: &Object| matches!(s, Object::Generator(_)) || matches!(s, Object::Iter(_));
+        // SAFETY: a read that runs no code; the view ends with the match.
+        match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Enumerate {
+                source,
+                count,
+                count_big: None,
+            }) => *count < i64::MAX && never(source),
+            Some(LazyIterKind::Zip {
+                iters,
+                strict: false,
+                held,
+                ..
+            }) if held.is_empty() => match iters.as_slice() {
+                [a, b] => direct(a) && direct(b) && (never(a) || never(b)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// One step of the adapter `l` whose sources [`Self::gen_pair_sources`]
+    /// gave (`a`, and for a `zip` `b`), each stepped through the iterator
+    /// protocol as the adapter's general step steps it (the calling
+    /// activation published by the caller): the pair, `None` at the end
+    /// of either source (what a `zip`'s first gave is released, as the
+    /// `zip` drops it), or a source's raise.
+    pub(crate) fn gen_pair_step(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        a: &Object,
+        b: Option<&Object>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<(Object, Object)>, RuntimeError> {
+        let Some(x) = self.seq_step_source(a, globals)? else {
+            return Ok(None);
+        };
+        let Some(b) = b else {
+            // `enumerate`: the index, counted now that the item is in hand.
+            {
+                let mut st = l.state.borrow_mut();
+                if let LazyIterKind::Enumerate {
+                    count,
+                    count_big: None,
+                    ..
+                } = &mut *st
+                {
+                    if let Some(next) = count.checked_add(1) {
+                        return Ok(Some((Object::Int(std::mem::replace(count, next)), x)));
+                    }
+                }
+            }
+            // (A count past the machine word, or a state the body replaced
+            // under the step: the general pairing's.)
+            let pair = Self::enumerate_advance(l, x);
+            let Object::Tuple(t) = &pair else {
+                unreachable!("a pair")
+            };
+            return Ok(Some((t[0].clone(), t[1].clone())));
+        };
+        match self.seq_step_source(b, globals) {
+            Ok(Some(y)) => Ok(Some((x, y))),
+            Ok(None) => {
+                self.release(x);
+                Ok(None)
+            }
+            Err(e) => {
+                self.release(x);
+                Err(e)
+            }
+        }
+    }
+
     /// One step of `enumerate(gen)`, or of a two-source `zip` with a
     /// generator among its sources (the other a generator or a plain
     /// cursor), from a running activation whose recursion depth is at
@@ -7527,36 +7641,9 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<(Object, Object)> {
-        let direct = |s: &Object| matches!(s, Object::Generator(_)) || matches!(s, Object::Iter(_));
         // The sources are copied out: a generator's body may reach this
         // very adapter, so no view of its state survives a step.
-        let (a, b) = {
-            // SAFETY: a read that runs no code; the view ends with the block.
-            match unsafe { l.state.peek() }? {
-                LazyIterKind::Enumerate {
-                    source: source @ Object::Generator(_),
-                    count,
-                    count_big: None,
-                } if *count < i64::MAX => (source.clone(), None),
-                LazyIterKind::Zip {
-                    iters,
-                    strict: false,
-                    held,
-                    ..
-                } if held.is_empty() => match iters.as_slice() {
-                    [a, b]
-                        if direct(a)
-                            && direct(b)
-                            && (matches!(a, Object::Generator(_))
-                                || matches!(b, Object::Generator(_))) =>
-                    {
-                        (a.clone(), Some(b.clone()))
-                    }
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        };
+        let (a, b) = Self::gen_pair_sources(l)?;
         let x = self.lazy_gen_pull(&a, snap_gen, dead, depth_cell)?;
         let Some(b) = b else {
             // `enumerate`: the index, counted now that the item is in hand.
