@@ -6804,6 +6804,21 @@ branch and pull request.
     registration (the getter's frame joins the core loop so the handler
     can run, about 780 instructions), the exception's construction and
     traceback (about 900), and the handler's exception operations.
+  - The Windows bench gate failed twice on `dict_ops` (1.16 times the
+    merge base; Linux read 1.03 to 1.12) with instructions only 1.5%
+    over the merge base's. A cache simulation (`--cache-sim=yes`) showed
+    28% more instruction-cache misses. A method call site's cache of a
+    list's, dict's, set's or str's method was filled only when the
+    frame JIT compiled the code, from the interpreter's cache for the
+    site. The fixture's function compiles during its first loop, before
+    its second loop's `d.get(...)` has run, so that site never cached the
+    method and every call took the slow load with its cold code. The
+    slow load now fills the site's cache: 456.6M to 439.9M instructions
+    in the container (merge base 449.9M), cache misses 1.89M to 0.47M,
+    and the fixture's time level with the merge base's (40.1 against
+    40.8 ms; it read 44.9). `test_builtin_method_sites_first_run_late`
+    covers sites first run after the compile, including one that sees
+    several kinds of receiver and subclasses.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

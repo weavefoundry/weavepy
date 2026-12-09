@@ -10452,6 +10452,10 @@ pub(crate) struct MethodSite {
     /// metaclass's, the attribute, and whether the class itself goes in
     /// the self slot (a class method) or it stays empty.
     type_attr: Option<(usize, u64, u64, Object, bool)>,
+    /// The method [`Self::builtin`] names when the site's run filled it
+    /// (see `method_slow`), held for the site's life: the compile holds the
+    /// one it found itself.
+    builtin_held: Option<Rc<crate::object::BuiltinFn>>,
     /// The site's direct-call cache, for a Python descriptor's `__get__`
     /// ([`method_descr`]; null in an inlined body).
     direct: *mut DirectSite,
@@ -10917,6 +10921,13 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             }
             return left(st, s.pc, s.last, s.len as usize);
         }
+        // A list's, dict's, set's or str's method the compile found no
+        // cache for (code compiled before the site first ran, as an earlier
+        // loop's entry compiles it): the first cache, as the compile would
+        // have filled it from the interpreter's slot the load just used.
+        if s.builtin_recv == u8::MAX && recv.is_none() {
+            note_builtin_method(st, s);
+        }
         // A plain method the site's caches missed: after enough of them,
         // the site's megamorphic lane loads the next.
         if s.mega == MEGA_OFF {
@@ -11017,6 +11028,42 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             return left_marked(st, s.pc, s.len as usize + 1);
         }
         0
+    }
+}
+
+/// Fill `s`'s first cache with the builtin method the load just left on
+/// the stack (see `method_slow`), when the receiver is a list, dict, set
+/// or str (whose kind alone decides its methods) and the interpreter's
+/// slot for the load holds that method for the kind.
+#[cold]
+unsafe fn note_builtin_method(st: *mut State, s: &mut MethodSite) {
+    // SAFETY: as `method_slow`'s: the load left the method and its
+    // receiver at the site's depth.
+    unsafe {
+        let (callable, this) = (
+            &*(*st).stack.add(s.len as usize - 1),
+            &*(*st).stack.add(s.len as usize),
+        );
+        let (
+            Object::Builtin(b),
+            Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Str(_),
+        ) = (callable, this)
+        else {
+            return;
+        };
+        let Some((key, f)) = crate::load_method_builtin(&*s.ext, s.pc as usize) else {
+            return;
+        };
+        if !Rc::ptr_eq(&f, b) || crate::builtin_recv_tag(this) != Some(key) {
+            return;
+        }
+        let obj = Object::Builtin(f.clone());
+        // SAFETY: an `Object` is 16 bytes; a counted variant's two words
+        // are all there is of it (held by `builtin_held` from here on).
+        s.builtin = std::ptr::from_ref(&obj).cast::<[u64; 2]>().read();
+        drop(obj);
+        s.builtin_held = Some(f);
+        s.builtin_recv = this.tag();
     }
 }
 
@@ -32339,6 +32386,7 @@ impl<'a> Lower<'a> {
             mega_misses: 0,
             desc_miss: 0,
             type_attr: None,
+            builtin_held: None,
             stream: None,
             direct,
             descr_ver: 0,

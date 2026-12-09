@@ -98368,7 +98368,7 @@ impl CallSlot {
 /// method memo serves (see [`builtins::lookup_method`]): the container
 /// tags the leaf tables use, and one per other kind above them.
 #[inline]
-fn builtin_recv_tag(recv: &Object) -> Option<u64> {
+pub(crate) fn builtin_recv_tag(recv: &Object) -> Option<u64> {
     Some(match recv {
         Object::List(_) => 1,
         Object::Dict(_) => 2,
