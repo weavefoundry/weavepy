@@ -51,8 +51,15 @@ pub enum ArithKind {
     And,
     Or,
     Xor,
-    /// Float `**` (float lanes only; an integral operand promotes).
+    /// `**`: a float's (an integral operand promotes), or two machine
+    /// integers' when the result is one (a negative exponent's float and
+    /// a wider `int` are the interpreter's).
     Pow,
+    /// `int << int` and `int >> int` (integer lanes only): a negative
+    /// count, or a left shift whose result leaves the machine word, is
+    /// the interpreter's.
+    Shl,
+    Shr,
 }
 
 /// Comparison operators (six-way), matching `CompareKind`.
@@ -1616,6 +1623,9 @@ impl TOp {
                     | ArithKind::Mul
                     | ArithKind::FloorDiv
                     | ArithKind::Mod
+                    | ArithKind::Shl
+                    | ArithKind::Shr
+                    | ArithKind::Pow
             ) | TOp::IntNeg
                 | TOp::IntTrueDiv
                 | TOp::FloatArith(ArithKind::TrueDiv)

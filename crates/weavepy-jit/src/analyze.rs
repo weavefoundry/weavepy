@@ -6755,8 +6755,9 @@ fn bin_result_type(kind: ArithKind, a: JitType, b: JitType) -> Result<JitType, J
     let b_int = b.is_integral();
     if a_int && b_int {
         match kind {
-            // `int ** int` can go big or float: interpreted.
-            ArithKind::Pow => Err(JitVerdict::UnsupportedOpcode("int pow")),
+            // (`int ** int` that goes big, or float for a negative
+            // exponent, leaves for the interpreter: see
+            // `runtime::int_pow`.)
             ArithKind::TrueDiv => Ok(JitType::Float),
             ArithKind::And | ArithKind::Or | ArithKind::Xor => {
                 // bool∘bool stays bool in Python; we bail on that rare
@@ -7039,6 +7040,8 @@ fn bin_kind(arg: u32) -> Result<ArithKind, JitVerdict> {
         x if x == BinOpKind::BitXor as u32 => ArithKind::Xor,
         x if x == BinOpKind::BitAnd as u32 => ArithKind::And,
         x if x == BinOpKind::Pow as u32 => ArithKind::Pow,
+        x if x == BinOpKind::LShift as u32 => ArithKind::Shl,
+        x if x == BinOpKind::RShift as u32 => ArithKind::Shr,
         _ => return Err(JitVerdict::UnsupportedOpcode("BINARY_OP kind")),
     };
     Ok(k)
@@ -10062,7 +10065,6 @@ fn str_accumulator(code: &CodeObject, i: usize) -> bool {
 fn lower_bin(kind: ArithKind, a: JitType, b: JitType) -> Result<(TOp, JitType), JitVerdict> {
     if a.is_integral() && b.is_integral() {
         match kind {
-            ArithKind::Pow => Err(JitVerdict::UnsupportedOpcode("int pow")),
             ArithKind::TrueDiv => Ok((TOp::IntTrueDiv, JitType::Float)),
             ArithKind::And | ArithKind::Or | ArithKind::Xor => {
                 if a == JitType::Bool && b == JitType::Bool {

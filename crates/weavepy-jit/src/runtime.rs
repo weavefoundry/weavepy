@@ -1356,6 +1356,16 @@ static FLOAT_FLOORDIV_HELPER: std::sync::atomic::AtomicUsize =
 static FLOAT_MOD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FLOAT_POW_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `a ** b` of two machine integers, for native code: [`i64::MIN`] when
+/// the answer is the interpreter's to compute (a negative exponent's
+/// float, a result wider than the machine word, or `i64::MIN` itself).
+pub(crate) extern "C" fn int_pow(a: i64, b: i64) -> i64 {
+    u32::try_from(b)
+        .ok()
+        .and_then(|e| a.checked_pow(e))
+        .unwrap_or(i64::MIN)
+}
+
 /// Register the float `**` helper (libm `pow`, as the interpreter's
 /// `float_pow`). Must precede the first compile of a frame containing
 /// float `**` ops.

@@ -12474,6 +12474,25 @@ fn pin_any(v: Object, pins: &mut PinTable) -> Option<u64> {
     Some((pins.len() - 1) as u64)
 }
 
+/// [`pin_any`] of a value its caller owns, which comes back when it takes
+/// no pin (cap pressure): no reference is counted and dropped again, as
+/// `pin_any(v.clone(), ..)` does on every generic result.
+fn pin_owned(v: Object, pins: &mut PinTable) -> Result<u64, Object> {
+    if matches!(v, Object::None) {
+        return Ok(u64::MAX);
+    }
+    if let Some(Pin::Obj(last)) = pins.last() {
+        if pin_reusable(last, &v) {
+            return Ok((pins.len() - 1) as u64);
+        }
+    }
+    if pins.len() >= RUNTIME_PIN_CAP || finalizes_on_release(&v) {
+        return Err(v);
+    }
+    pins.push(Pin::Obj(v));
+    Ok((pins.len() - 1) as u64)
+}
+
 /// Whether releasing `v` runs a finalizer (an instance of a class with
 /// `__del__`): a pin keeps its object alive until the activation retires
 /// its table, so such a value (a call's fresh result above all, `D(i)`)
@@ -12661,12 +12680,12 @@ fn finish_dyn_native_result(jf: &mut JitFrame, ctx: &mut CallCtx, int_result: bo
     }
     if jf.ret_tag != SlotTag::ObjPin as u32 {
         let v = unpack(jf.ret_bits, jf.ret_tag);
-        match pin_any(v.clone(), &mut ctx.pins) {
-            Some(bits) => {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
                 jf.ret_bits = bits;
                 jf.ret_tag = SlotTag::ObjPin as u32;
             }
-            None => {
+            Err(v) => {
                 // Cap pressure: the call completed — park and deopt
                 // after it, never re-executing (the `Boxed` contract).
                 ctx.parked = Some(v);
@@ -13259,19 +13278,25 @@ unsafe fn dyn_call_result(
                 &ctx.callees,
                 &ctx.math,
             );
-            if still_valid {
-                if int_result {
-                    if let Object::Int(value) = &v {
-                        jf.ret_bits = *value as u64;
-                        jf.ret_tag = SlotTag::Int as u32;
-                        return CallStatus::Ok as i64;
-                    }
-                } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-                    jf.ret_bits = bits;
-                    jf.ret_tag = SlotTag::ObjPin as u32;
+            let v = if !still_valid {
+                v
+            } else if int_result {
+                if let Object::Int(value) = &v {
+                    jf.ret_bits = *value as u64;
+                    jf.ret_tag = SlotTag::Int as u32;
                     return CallStatus::Ok as i64;
                 }
-            }
+                v
+            } else {
+                match pin_owned(v, &mut ctx.pins) {
+                    Ok(bits) => {
+                        jf.ret_bits = bits;
+                        jf.ret_tag = SlotTag::ObjPin as u32;
+                        return CallStatus::Ok as i64;
+                    }
+                    Err(v) => v,
+                }
+            };
             ctx.parked = Some(v);
             CallStatus::Boxed as i64
         }
@@ -13393,17 +13418,23 @@ fn dyn_bound_leaf(
 }
 
 fn dyn_leaf_result(jf: &mut JitFrame, ctx: &mut CallCtx, v: Object, int_result: bool) -> i64 {
-    if int_result {
+    let v = if int_result {
         if let Object::Int(value) = &v {
             jf.ret_bits = *value as u64;
             jf.ret_tag = SlotTag::Int as u32;
             return CallStatus::Ok as i64;
         }
-    } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-        jf.ret_bits = bits;
-        jf.ret_tag = SlotTag::ObjPin as u32;
-        return CallStatus::Ok as i64;
-    }
+        v
+    } else {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
+                jf.ret_bits = bits;
+                jf.ret_tag = SlotTag::ObjPin as u32;
+                return CallStatus::Ok as i64;
+            }
+            Err(v) => v,
+        }
+    };
     ctx.parked = Some(v);
     CallStatus::Boxed as i64
 }
@@ -14261,15 +14292,21 @@ fn deliver_dyn_result(
         &ctx.callees,
         &ctx.math,
     );
-    if still_valid {
-        if ctx.temporary_pin_limit_reached() {
-            // Leave to reclaim the temporaries (see `relax_pin_limit`).
-            ctx.pin_pressure_exit = true;
-        } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-            jf.ret_bits = bits;
-            return 0;
+    let v = if !still_valid {
+        v
+    } else if ctx.temporary_pin_limit_reached() {
+        // Leave to reclaim the temporaries (see `relax_pin_limit`).
+        ctx.pin_pressure_exit = true;
+        v
+    } else {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
+                jf.ret_bits = bits;
+                return 0;
+            }
+            Err(v) => v,
         }
-    }
+    };
     ctx.parked = Some(v);
     2
 }
@@ -14366,14 +14403,18 @@ unsafe extern "C" fn wpjit_dyn_binop(frame: *mut JitFrame, arg: i64, _unused: i6
     if arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG == 0 {
         // SAFETY: native code staged both operands.
         if let Some(v) = unsafe { dyn_leaf_binop(jf, ctx, kind) } {
-            if !ctx.temporary_pin_limit_reached() {
-                if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-                    jf.ret_bits = bits;
-                    return 0;
-                }
-            } else {
+            let v = if ctx.temporary_pin_limit_reached() {
                 ctx.pin_pressure_exit = true;
-            }
+                v
+            } else {
+                match pin_owned(v, &mut ctx.pins) {
+                    Ok(bits) => {
+                        jf.ret_bits = bits;
+                        return 0;
+                    }
+                    Err(v) => v,
+                }
+            };
             ctx.parked = Some(v);
             return 2;
         }
@@ -14418,14 +14459,18 @@ unsafe extern "C" fn wpjit_dyn_getitem(frame: *mut JitFrame, _arg: i64, _unused:
     // guard can have changed, so none is rechecked.
     // SAFETY: native code staged both operands.
     if let Some(v) = unsafe { dyn_leaf_getitem(jf, ctx) } {
-        if !ctx.temporary_pin_limit_reached() {
-            if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-                jf.ret_bits = bits;
-                return 0;
-            }
-        } else {
+        let v = if ctx.temporary_pin_limit_reached() {
             ctx.pin_pressure_exit = true;
-        }
+            v
+        } else {
+            match pin_owned(v, &mut ctx.pins) {
+                Ok(bits) => {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
+                Err(v) => v,
+            }
+        };
         ctx.parked = Some(v);
         return 2;
     }

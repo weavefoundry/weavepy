@@ -6851,6 +6851,34 @@ branch and pull request.
     marks. `test_code_first_run_after_compile` covers later loops,
     branches first taken after the compile, handlers, a generator
     suspended in a later loop and several receiver kinds at a late site.
+  - The same sweep, with one binary operator or one subscript in the
+    loop (`target/mb/i122`), found three things tier 2 did worse than
+    the frame JIT it had taken the loop from. It rejected any function
+    with `>>` or `<<` in it, so `t += i >> 1` ran at 103 instructions an
+    iteration; two ints' shifts are typed now, a left shift leaving
+    compiled code when it overflows the machine word or its count is
+    past 63, a right shift's count clamped, a negative count leaving for
+    the `ValueError`: 14 an iteration, and 20 for `(i & 7) << 2` (113
+    before). `int ** int` went through the generic operator helper and
+    pinned its result (1,048 an iteration, CPython 799); it's a typed
+    op with a checked power now, 49, and leaves compiled code for a
+    negative exponent or a result past the word. And a loop that reads
+    objects by index (`v = names[i & 7]`) and does little typed work
+    with them cost 327 an iteration in tier 2 (its generic subscript
+    helper, a pin and a release a read) where the frame JIT's in-line
+    read takes 149: tier 2 declines such a loop unless its typed
+    arithmetic or typed calls outweigh the reads, as it already did for
+    loops that chase pointers. In the battery only `difflib`'s
+    `find_longest_match` gets that verdict (`difflib_ops` 0.98). The
+    frame JIT's rule for code after the loop that made a function hot
+    also widened, from blocks with a call or attribute site to any block
+    none of whose sites has seen anything: a `for` over a range held in
+    a local compiles to its general step without its cache, so an inner
+    `for a in range(3): pass` in a later loop went 1,106 to 120
+    (CPython 1,012). `test_int_shifts_and_powers_in_loops` covers shift
+    counts at and past the word's edges, negative counts, results that
+    outgrow the word, powers with negative, big, bool and float
+    operands, and items read by index.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

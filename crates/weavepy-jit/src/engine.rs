@@ -1160,7 +1160,49 @@ fn analyze_admitted(
     if chases_pointers(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("pointer-chasing loop"));
     }
+    if indexes_objects(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("object-index loop"));
+    }
     Ok(tfunc)
+}
+
+/// Whether `tfunc`'s loops read items of no known type (`names[i]` of a
+/// list of strings, `rows[i]` of a list of lists) with too little typed
+/// work to repay the reads. Such a read goes through a helper that
+/// unpacks its staged operands and pins its result (a table entry the
+/// activation holds until it leaves, and leaves for every 512 of them),
+/// where the frame JIT's read counts a reference: `for i in range(n): v
+/// = l[i & 7]` ran at 327 instructions an iteration in tier 2 against 176
+/// in the frame JIT. The frame JIT runs such code instead, unless the
+/// loops do enough typed arithmetic for each read or make a typed Python
+/// call (as for [`steps_objects`]).
+fn indexes_objects(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
+        return false;
+    }
+    let (mut reads, mut typed) = (0usize, 0usize);
+    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
+        match st.op {
+            TOp::DynGetItem => reads += 1,
+            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
+                    && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
+            {
+                typed += call_weight();
+            }
+            TOp::IntArith(_)
+            | TOp::FloatArith(_)
+            | TOp::IntTrueDiv
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::IntNeg
+            | TOp::FloatNeg
+            | TOp::IntInvert => typed += 1,
+            _ => {}
+        }
+    }
+    reads > 0 && typed < reads * PAIR_LOOP_TYPED_WORK
 }
 
 /// Whether `tfunc`'s loops walk a linked structure (`n = n.next`, `node =

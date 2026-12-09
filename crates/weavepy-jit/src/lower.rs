@@ -5869,8 +5869,64 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ArithKind::Or => self.emit_int_bitop(BitOp::Or),
             ArithKind::Xor => self.emit_int_bitop(BitOp::Xor),
             ArithKind::TrueDiv => self.emit_int_truediv(pc),
-            ArithKind::Pow => unreachable!("int pow is never admitted"),
+            ArithKind::Pow => self.emit_int_pow(pc),
+            ArithKind::Shl | ArithKind::Shr => self.emit_int_shift(kind, pc),
         }
+    }
+
+    /// `a ** b` of two machine integers through [`runtime::int_pow`],
+    /// whose refusal (a negative exponent, a result wider than the
+    /// machine word) leaves for the interpreter.
+    fn emit_int_pow(&mut self, pc: u32) {
+        let snapshot = self.vstack.clone();
+        let (b, _) = self.pop();
+        let (a, _) = self.pop();
+        let mut sig = Signature::new(self.b.func.signature.call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let sig = self.b.import_signature(sig);
+        let helper = self
+            .b
+            .ins()
+            .iconst(self.ptr_ty, runtime::int_pow as *const () as usize as i64);
+        let call = self.b.ins().call_indirect(sig, helper, &[a, b]);
+        let r = self.b.inst_results(call)[0];
+        let refused = self.b.ins().icmp_imm(IntCC::Equal, r, i64::MIN);
+        let cont = self.guard(refused, pc, &snapshot);
+        self.b.switch_to_block(cont);
+        self.vstack.push((r, JitType::Int));
+    }
+
+    /// `a << b` and `a >> b` of two machine integers. A negative count
+    /// (a `ValueError`) leaves for the interpreter, and so does a left
+    /// shift that loses bits (a count over 63, or a result that doesn't
+    /// shift back to `a`: an `int` wider than the machine word). A right
+    /// shift by more than 63 is one by 63 (`0`, or `-1` for a negative
+    /// `a`).
+    fn emit_int_shift(&mut self, kind: ArithKind, pc: u32) {
+        let snapshot = self.vstack.clone();
+        let (b, _) = self.pop();
+        let (a, _) = self.pop();
+        let r = if matches!(kind, ArithKind::Shl) {
+            let wide = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, b, 63);
+            let r = self.b.ins().ishl(a, b);
+            let back = self.b.ins().sshr(r, b);
+            let lost = self.b.ins().icmp(IntCC::NotEqual, back, a);
+            let leave = self.b.ins().bor(wide, lost);
+            let cont = self.guard(leave, pc, &snapshot);
+            self.b.switch_to_block(cont);
+            r
+        } else {
+            let negative = self.b.ins().icmp_imm(IntCC::SignedLessThan, b, 0);
+            let cont = self.guard(negative, pc, &snapshot);
+            self.b.switch_to_block(cont);
+            let most = self.b.ins().iconst(types::I64, 63);
+            let over = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, b, 63);
+            let count = self.b.ins().select(over, most, b);
+            self.b.ins().sshr(a, count)
+        };
+        self.vstack.push((r, JitType::Int));
     }
 
     fn emit_int_bitop(&mut self, op: BitOp) {

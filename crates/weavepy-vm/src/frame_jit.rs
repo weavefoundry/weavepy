@@ -767,17 +767,18 @@ pub(crate) enum Prune<'a> {
     /// mostly the paths its work never takes); `rewarm` while a later
     /// compile may take the ones that get hot after all.
     All { rewarm: bool },
-    /// Code a loop made hot: those of [`never_ran_blocks`]'s whose
-    /// lowering depends on what their sites have seen (a call or an
-    /// attribute load, which compile to their general helpers without it:
-    /// a loop the code reaches after the loop that made it hot ran its
-    /// `d.get(k)` at more than three times the instructions). In the
-    /// code's first activation, also the blocks after the loop that made
-    /// it hot (`after`, the end of the outermost loop around it) none of
-    /// whose sites has seen anything: the activation hasn't got there
-    /// yet. The core loop
-    /// runs them, filling their sites' caches, and a later compile takes
-    /// the ones that ran.
+    /// Code a loop made hot: [`never_ran_blocks`]'s, and in the code's
+    /// first activation the blocks after the loop that made it hot
+    /// (`after`, the end of the outermost loop around it) none of whose
+    /// sites has seen anything: the activation hasn't got there yet, and
+    /// what they compile to depends on what their sites see (a call, an
+    /// attribute load or a `for` over a local compiles to its general
+    /// helper without it: a loop the code reaches after the loop that
+    /// made it hot ran its `d.get(k)` at more than three times the
+    /// instructions, and stepped a `range` held in a local at 102
+    /// instructions where a first loop takes 8). The core loop runs
+    /// them, filling their sites' caches, and a later compile takes the
+    /// ones that ran.
     Evidence { after: usize },
     /// A later compile: the blocks the one before left out (`cold`, by
     /// instruction) that the core loop still hasn't run (`seen`).
@@ -837,24 +838,9 @@ fn pruned_blocks(code: &CodeObject, starts: &[bool], prune: Prune<'_>) -> Vec<bo
         Prune::Evidence { after } => {
             use weavepy_compiler::InlineCache as IC;
             let mut out = never_ran_blocks(code, starts);
-            let site = |op: OpCode| {
-                matches!(
-                    op,
-                    OpCode::Call
-                        | OpCode::CallKw
-                        | OpCode::LoadAttr
-                        | OpCode::LoadMethodAttr
-                        | OpCode::LoadSuperAttr
-                )
-            };
-            for start in (0..n).filter(|&pc| starts[pc]) {
+            for start in (0..n).filter(|&pc| starts[pc] && pc > after) {
                 let end = (start + 1..n).find(|&k| starts[k]).unwrap_or(n);
-                let ins = &code.instructions[start..end];
-                out[start] = ins.iter().any(|i| site(i.op))
-                    && (out[start]
-                        || (start > after
-                            && (start..end)
-                                .all(|k| matches!(code.caches.get(k as u32), IC::Empty))));
+                out[start] |= (start..end).all(|k| matches!(code.caches.get(k as u32), IC::Empty));
             }
             out
         }
