@@ -6995,6 +6995,43 @@ branch and pull request.
     instances, one site over several callbacks, a callback that raises
     partway (the rest of the source is left) or raises `StopIteration`,
     a source that grows under its loop and a cursor shared with the map.
+  - A call-shape sweep (22 shapes, then wrappers and `*args`/`**kwargs`
+    forwarding) found every shape at 0.2 to 0.9 times CPython's
+    instructions except calls into a function that takes `**kwargs`:
+    its code had no direct entry, so a positional call built its frame
+    through the general binder (835 instructions over the same call
+    without `**kwargs`, CPython 240) and a keyword call through the
+    names binder (1,480 over, CPython 620). Code whose only extended
+    parameters are `*args` and `**kwargs` now takes the direct entry: a
+    positional call writes the `*args` tuple and an empty dict beside
+    its arguments. A `CALL_KW` site whose cache holds a keyword
+    permutation enters the callee in line as a positional site does:
+    the helper checks the function, its defaults and every permutation
+    entry before it moves anything, then writes positional arguments,
+    defaults and keywords to their slots and the keywords with no
+    parameter into the dict. A callee's `**kwargs` dict that nothing
+    else holds at return (the usual wrapper, which only spreads it into
+    the next call) is emptied and kept for the next such call instead
+    of being freed and allocated again; one the callee returned, stored
+    or captured isn't kept. In the container, with CPython 3.14 in
+    parentheses: `f(a, b)` into `def f(a, b, **kw)` went 1,984 to 1,493
+    instructions (1,348), with a keyword given 2,628 to 1,882 (1,732),
+    into `def f(*args, **kw)` 2,045 to 1,539 (1,367); a wrapper
+    forwarding `*args, **kwargs` 2,148 to 1,523 (1,456), one counting
+    its calls 2,399 to 1,955 (2,192), one called with a keyword 3,229
+    to 2,527 (2,761), a forwarding method 4,021 to 3,519 (3,585), and a
+    call that leaves a keyword-only default alone 1,033 to 560 (705).
+    What's left in this sweep: a pure leaf with `**kwargs` called with
+    keywords 1.24 (its keyword binder), a two-level `*args` wrapper
+    1.12 (the spread call rebuilds the tuple) and a `*args`-only callee
+    1.16. `test_double_star_callees_when_hot` covers positional and
+    keyword binding with defaults, call order, methods and closures,
+    forwarding wrappers, one site over several callees, functions that
+    share code but not defaults, a replaced `__defaults__`, dicts that
+    are returned, stored, changed, rebound or captured (a kept dict is
+    never handed out twice), 20 keywords then few, recursion, values
+    that die with their call, and the binding errors' messages between
+    good calls.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

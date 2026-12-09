@@ -22691,6 +22691,18 @@ unsafe fn direct_call_kw(
         {
             return None;
         }
+        // (Compiled code goes straight in from here on: see
+        // `records::h_direct_enter_kw`.)
+        let native = native.latest();
+        if code_rc.jit_hint.direct_entry() == 0 {
+            let packed = if cells { CELLS_BIT as usize } else { 0 }
+                | if Interpreter::has_extended_params(callee) {
+                    EXTENDED_BIT as usize
+                } else {
+                    0
+                };
+            records::note_direct(callee, native, packed);
+        }
         direct_enter(
             st,
             pc,
@@ -27056,6 +27068,8 @@ struct Lower<'a> {
     dispatch: Block,
     /// [`records::h_direct_enter`]'s signature, once imported.
     enter_sig: Option<SigRef>,
+    /// [`records::h_direct_enter_kw_regs`]'s signature.
+    enter_kw_sig: Option<SigRef>,
     /// The code's route table (see [`ROUTE_NONE`]): the code addresses it,
     /// and this lowering fills the entries of its range.
     route: *mut u32,
@@ -27393,6 +27407,7 @@ impl<'a> Lower<'a> {
             inline_ir: 0,
             need,
             enter_sig: None,
+            enter_kw_sig: None,
         }
     }
 
@@ -34596,7 +34611,113 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
-        self.call_with(pc, h_call_kw as *const () as usize, false)
+        self.call_kw_site(pc)
+    }
+
+    /// How many keywords the `CALL_KW` at `pc` passes, when its names are
+    /// the constant tuple the instruction before loads (in the same
+    /// block).
+    fn kw_count_at(&self, pc: usize) -> Option<usize> {
+        let before = self.code.instructions.get(pc.checked_sub(1)?)?;
+        if before.op != OpCode::LoadConst || self.starts.get(pc).copied().unwrap_or(true) {
+            return None;
+        }
+        match self.code.constants.get(before.arg as usize)? {
+            weavepy_compiler::Constant::Tuple(names) => Some(names.len()),
+            _ => None,
+        }
+    }
+
+    /// `CALL_KW` at `pc` through [`h_call_kw`] (as [`Self::call_with`]),
+    /// a function with a direct entry entered straight from here first,
+    /// its keywords bound by [`records::h_direct_enter_kw`] (as
+    /// [`Self::direct_native_call`] enters a `CALL`'s).
+    fn call_kw_site(&mut self, pc: usize) -> bool {
+        let helper = h_call_kw as *const () as usize;
+        let argc = self.code.instructions[pc].arg as usize;
+        let after = self.depths.get(pc + 1).copied().unwrap_or(-1);
+        let Some(kwc) = self.kw_count_at(pc).filter(|kwc| {
+            after >= 0
+                && self.depth >= argc + kwc + 3
+                && pc < 1 << 13
+                && !stats::enabled()
+                && !crate::burst_stats::enabled()
+        }) else {
+            return self.call_with(pc, helper, false);
+        };
+        self.flush();
+        self.store_last();
+        let start = self.depth - argc - kwc - 3;
+        let joined = self.b.create_block();
+        self.b.append_block_param(joined, types::I32);
+        let run = self.b.create_block();
+        let slow = self.b.create_block();
+        let callee = self.slot_addr(start);
+        let code = self.code_ptr();
+        let sig = *self.enter_kw_sig.get_or_insert_with(|| {
+            let conv = records::ENTER_CONV.unwrap_or(self.b.func.signature.call_conv);
+            let mut sig = Signature::new(conv);
+            sig.params.push(AbiParam::new(self.ptr));
+            sig.params.push(AbiParam::new(self.ptr));
+            sig.params.push(AbiParam::new(types::I64));
+            sig.params.push(AbiParam::new(self.ptr));
+            sig.returns.push(AbiParam::new(self.ptr));
+            sig.returns.push(AbiParam::new(self.ptr));
+            self.b.import_signature(sig)
+        });
+        // (The call's operands above the self slot: the arguments, the
+        // keyword values and the names.)
+        let call_bits = records::CallAt::new(pc, start, argc + kwc + 1, self.last_pc).bits();
+        let enter = self.b.ins().iconst(
+            self.ptr,
+            records::h_direct_enter_kw_regs as *const () as usize as i64,
+        );
+        let call = self.b.ins().iconst(types::I64, call_bits);
+        let inst = self
+            .b
+            .ins()
+            .call_indirect(sig, enter, &[self.st, callee, call, code]);
+        let (cst, entry) = (self.b.inst_results(inst)[0], self.b.inst_results(inst)[1]);
+        self.b.ins().brif(cst, run, &[], slow, &[]);
+        self.b.switch_to_block(run);
+        let sig = self.sig(&[self.ptr], Some(types::I32));
+        let inst = self.b.ins().call_indirect(sig, entry, &[cst]);
+        let status = self.b.inst_results(inst)[0];
+        let r = self
+            .call(
+                records::h_direct_leave as *const () as usize,
+                &[self.st, cst, status],
+                true,
+            )
+            .expect("returns");
+        self.b.ins().jump(joined, &[r.into()]);
+        self.b.switch_to_block(slow);
+        let pcv = self.b.ins().iconst(types::I64, pc as i64);
+        let len = self.b.ins().iconst(types::I64, self.depth as i64);
+        let r = self
+            .call(helper, &[self.st, code, pcv, len], true)
+            .expect("returns");
+        self.b.ins().jump(joined, &[r.into()]);
+        self.b.switch_to_block(joined);
+        let r = self.b.block_params(joined)[0];
+        let out = self.exit_with(pc, &[], INTERP);
+        let ran = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.ins().brif(r, other, &[], ran, &[]);
+        self.b.switch_to_block(other);
+        let declined = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, r, i64::from(CALL_DECLINED));
+        let leave = self.b.create_block();
+        self.b.ins().brif(declined, out, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.leave(r);
+        self.b.switch_to_block(ran);
+        self.depth = after as usize;
+        self.set_last(pc);
+        self.check_released(pc + 1);
+        true
     }
 
     /// `CALL_FUNCTION_EX` through [`h_call_ex`] (as [`Self::call_kw`]).

@@ -13575,6 +13575,7 @@ unsafe fn dyn_kw_site_bind(
         covered,
         kwc,
         eff_argc,
+        None,
     );
     interp.recycle_scratch(staged);
     Some((f.clone(), locals))

@@ -1122,6 +1122,10 @@ pub struct Interpreter {
     /// The `leaf_hit` entry that answered last, asked first next time
     /// (`map(len, rows)` asks about one builtin an item).
     leaf_last: std::cell::Cell<u8>,
+    /// The `**kwargs` dictionary of the last direct call that returned
+    /// with it unshared, emptied, for the next one (see
+    /// [`Self::spare_or_empty_varkw`] and `frame_jit::records::keep_varkw`).
+    pub(crate) spare_varkw: std::cell::Cell<Option<Rc<RefCell<DictData>>>>,
     /// The core loop's last native iterator `__next__`, keyed by the
     /// (process-unique) attribute version of the class that resolved it
     /// (see [`Interpreter::core_leaf_next`]): a whole-body leaf with its
@@ -1395,6 +1399,7 @@ impl Default for Interpreter {
             abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
+            spare_varkw: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -1564,6 +1569,7 @@ impl Interpreter {
             abc_keys_class: std::cell::Cell::new((0, 0)),
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
+            spare_varkw: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
@@ -9980,11 +9986,7 @@ impl Interpreter {
             });
         }
         if code.has_varkeywords {
-            let d = Object::Dict(Rc::new(RefCell::new(DictData::default())));
-            if !varkw_stays_local(code) {
-                gc_trace::track_built(&d);
-            }
-            v.push(d);
+            v.push(empty_varkw(code));
         }
     }
 
@@ -10165,6 +10167,47 @@ impl Interpreter {
                 || Self::kwonly_defaults(f, code).all(|d| d.is_some()))
     }
 
+    /// [`empty_varkw`] for a direct call, which takes the dictionary the
+    /// last one left unshared, if any (as CPython's dict free list hands
+    /// an empty one back).
+    #[inline(never)]
+    pub(crate) fn spare_or_empty_varkw(&self, code: &CodeObject) -> Object {
+        let d = match self.spare_varkw.take() {
+            Some(d) => Object::Dict(d),
+            None => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        };
+        if !varkw_stays_local(code) {
+            gc_trace::track_built(&d);
+        }
+        d
+    }
+
+    /// The `**kwargs` dictionary of a direct keyword call of `code`, empty
+    /// with room for `n` keys (the spare one, if any), registered with the
+    /// collector as [`empty_varkw`]'s is.
+    #[inline(never)]
+    pub(crate) fn varkw_for(&self, code: &CodeObject, n: usize) -> Object {
+        let d = match self.spare_varkw.take() {
+            Some(mut d) => {
+                if let Some(data) = Rc::get_mut(&mut d).map(RefCell::get_mut) {
+                    if data.capacity() < n {
+                        data.reserve(n);
+                    }
+                }
+                d
+            }
+            None => Rc::new(RefCell::new(DictData::with_capacity_and_hasher(
+                n,
+                crate::fasthash::FxBuildHasher,
+            ))),
+        };
+        let d = Object::Dict(d);
+        if !varkw_stays_local(code) {
+            gc_trace::track_built(&d);
+        }
+        d
+    }
+
     /// Append to `v` the parameters of a positional call of `f` (running
     /// `code`, which has `*args`, `**kwargs` or keyword-only parameters)
     /// from the `nargs` arguments at `src`, in the locals' parameter order:
@@ -10223,11 +10266,7 @@ impl Interpreter {
         }
         v.extend(star);
         if code.has_varkeywords {
-            let d = Object::Dict(Rc::new(RefCell::new(DictData::default())));
-            if !varkw_stays_local(code) {
-                gc_trace::track_built(&d);
-            }
-            v.push(d);
+            v.push(empty_varkw(code));
         }
     }
 
@@ -10413,6 +10452,8 @@ impl Interpreter {
     /// permuted slots, the positional run (with a real self as slot 0)
     /// in order, its surplus as a `*args` callee's tuple, defaults for
     /// the rest. The callable and its self slot stay on the stack.
+    /// `spare` is an empty dictionary nothing else holds, for a
+    /// `**kwargs` callee's to be (see [`Self::spare_varkw`]).
     #[allow(clippy::too_many_arguments)]
     fn kw_names_fill_locals(
         locals: &mut Vec<Object>,
@@ -10424,6 +10465,7 @@ impl Interpreter {
         covered: u32,
         kwc: usize,
         eff_argc: usize,
+        spare: Option<Rc<RefCell<DictData>>>,
     ) {
         let npos = code.arg_count as usize;
         let total = npos + code.kwonly_count as usize;
@@ -10432,20 +10474,35 @@ impl Interpreter {
         let len = stack.depth();
         // A `**kwargs` callee's dict: the keywords it collects, in call
         // order (always a fresh dict, empty when none).
-        let mut varkw: Option<DictData> = code.has_varkeywords.then(|| {
+        let mut varkw: Option<Rc<RefCell<DictData>>> = code.has_varkeywords.then(|| {
             // One slot per keyword that actually lands in `**kwargs`, so
             // the table never rehashes while the call fills it.
             let collected = (0..kwc)
                 .filter(|j| (perm >> (4 * j)) & 0xF == specialize::KW_TO_VARKW)
                 .count();
-            DictData::with_capacity_and_hasher(collected, crate::fasthash::FxBuildHasher)
+            match spare {
+                Some(mut d) => {
+                    if let Some(data) = Rc::get_mut(&mut d).map(RefCell::get_mut) {
+                        if data.capacity() < collected {
+                            data.reserve(collected);
+                        }
+                    }
+                    d
+                }
+                None => Rc::new(RefCell::new(DictData::with_capacity_and_hasher(
+                    collected,
+                    crate::fasthash::FxBuildHasher,
+                ))),
+            }
         });
+        let mut filling: Option<&mut DictData> =
+            varkw.as_mut().and_then(Rc::get_mut).map(RefCell::get_mut);
         for (j, v) in stack.take_from(len - kwc).enumerate() {
             let nibble = (perm >> (4 * j)) & 0xF;
             if nibble == specialize::KW_TO_VARKW {
                 // (Distinct names, appended without a probe: see
                 // `core_pure_kw_call`.)
-                if let (Some(d), Some(name)) = (varkw.as_mut(), names.get(j)) {
+                if let (Some(d), Some(name)) = (filling.as_mut(), names.get(j)) {
                     let key = DictKey(name.clone());
                     let hash = crate::dictmap::Probe::probe_hash(&key);
                     d.insert_unique_hashed(hash, key, v);
@@ -10471,7 +10528,7 @@ impl Interpreter {
             drop(run);
         }
         if let Some(d) = varkw {
-            let d = Object::Dict(Rc::new(RefCell::new(d)));
+            let d = Object::Dict(d);
             if !varkw_stays_local(code) {
                 gc_trace::track_built(&d);
             }
@@ -10647,6 +10704,7 @@ impl Interpreter {
             covered,
             kwc,
             eff_argc,
+            None,
         );
         if !has_self {
             frame.stack.pop(); // the NULL self slot
@@ -43871,6 +43929,7 @@ impl Interpreter {
                                     covered,
                                     kwc,
                                     eff_argc,
+                                    None,
                                 );
                                 if !has_self {
                                     frame.pop()?; // the Unbound self slot
@@ -89344,6 +89403,18 @@ fn varkw_use_reads(code: &CodeObject, pc: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// The empty `**kwargs` dictionary of a positional call of `code`,
+/// registered with the collector unless it can't outlive its call (see
+/// [`varkw_stays_local`]).
+#[inline(never)]
+pub(crate) fn empty_varkw(code: &CodeObject) -> Object {
+    let d = Object::Dict(Rc::new(RefCell::new(DictData::default())));
+    if !varkw_stays_local(code) {
+        gc_trace::track_built(&d);
+    }
+    d
 }
 
 fn spare_kw_dict(n: usize) -> Rc<RefCell<DictData>> {
