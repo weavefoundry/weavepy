@@ -1102,6 +1102,20 @@ pub struct Interpreter {
     /// the spine or reads it; `0` when none runs lazily. (An address, as
     /// for `lean_pending`.)
     pub(crate) lazy_top: std::cell::Cell<usize>,
+    /// The generator whose relay chain last declined as a whole (see
+    /// `Interpreter::gen_relay_chain`), by address, `0` for none: the
+    /// `FOR_ITER` that asked takes it for its lazy resume's hint.
+    pub(crate) relay_declined: std::cell::Cell<usize>,
+    /// With it, the generator whose step stopped the chain (the levels
+    /// from the first down to it resume lazily, without each trying its
+    /// own chain).
+    pub(crate) relay_stop: std::cell::Cell<usize>,
+    /// Set (to [`Self::relay_stop`]) around the lazy resume of such a
+    /// chain's first level, until the generator named is itself resumed
+    /// lazily: the levels in between, each resumed by the one above it,
+    /// decline their own chains at once (see
+    /// `frame_jit::for_iter_gen_lazy`). `0` otherwise.
+    pub(crate) relay_skip: std::cell::Cell<usize>,
     /// The records direct calls between compiled functions run on (see
     /// `frame_jit::DirectRecs`).
     pub(crate) recs: frame_jit::DirectRecs,
@@ -1426,6 +1440,9 @@ impl Default for Interpreter {
                 && !Self::locals_fast_off(),
             lean_pending: Vec::new(),
             lazy_top: std::cell::Cell::new(0),
+            relay_declined: std::cell::Cell::new(0),
+            relay_stop: std::cell::Cell::new(0),
+            relay_skip: std::cell::Cell::new(0),
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             leaf_fns: std::cell::OnceCell::new(),
@@ -1597,6 +1614,9 @@ impl Interpreter {
                 && !Self::locals_fast_off(),
             lean_pending: Vec::new(),
             lazy_top: std::cell::Cell::new(0),
+            relay_declined: std::cell::Cell::new(0),
+            relay_stop: std::cell::Cell::new(0),
+            relay_skip: std::cell::Cell::new(0),
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             // (The same builtins, so the same function objects: the
@@ -62748,9 +62768,11 @@ impl Interpreter {
                 )));
             }
         };
-        // On the first call, `sent` must be None (or omitted).
+        // On the first call, `sent` must be None (or omitted). The
+        // generator stays unstarted: a second such send raises again, and
+        // `next()` still runs the body from its top.
         if first_resume && !matches!(sent, Object::None) {
-            Self::park_suspended_boxed(gen, boxed);
+            *gen.state().borrow_mut() = GeneratorState::Created(boxed);
             return Err(type_error(format!(
                 "can't send non-None value to a just-started {}",
                 gen.kind.word()
@@ -98182,6 +98204,15 @@ struct CodeConstObjects {
     /// of this body resumes at by the short path (see
     /// `gen_fast::lean_pc`).
     pub(crate) gen_lean: std::sync::atomic::AtomicU64,
+    /// The pcs (up to four, 16 bits each) a suspended generator of this
+    /// body rests at in a relay loop, `for x in inner: yield x` anywhere
+    /// in the body (see `gen_fast::relay_scan`): `0` not yet scanned,
+    /// `0xffff` none.
+    pub(crate) gen_relay: std::sync::atomic::AtomicU64,
+    /// For each of them (a byte each), the times a generator rested
+    /// there over something that isn't a generator (see
+    /// `gen_fast::relay_miss`).
+    pub(crate) gen_relay_miss: std::sync::atomic::AtomicU32,
     /// Where the code runs the sequence walk a suspended generator steps
     /// without a resume (see `gen_fast::walk_site`): 0 not yet scanned,
     /// 1 nowhere, else the walk's first pc plus 2.
@@ -103840,6 +103871,8 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 gen_fast: std::sync::atomic::AtomicU8::new(0),
                 gen_stalls: std::sync::atomic::AtomicU32::new(0),
                 gen_lean: std::sync::atomic::AtomicU64::new(0),
+                gen_relay: std::sync::atomic::AtomicU64::new(0),
+                gen_relay_miss: std::sync::atomic::AtomicU32::new(0),
                 gen_walk: std::sync::atomic::AtomicU32::new(0),
                 varkw_local: std::sync::atomic::AtomicU8::new(0),
                 gen_start: std::sync::atomic::AtomicU32::new(0),

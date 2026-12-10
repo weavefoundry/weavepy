@@ -4519,7 +4519,11 @@ unsafe fn for_iter_fold(
 
 /// [`h_for_iter_gen`] of a generator its fast step declined: resumed
 /// lazily ([`lazy_gen_resume`]), or else as an inline activation
-/// ([`for_iter_gen_switch`]).
+/// ([`for_iter_gen_switch`]). One whose relay chain just declined as a
+/// whole (see `Interpreter::gen_relay_chain`) has its levels resumed
+/// lazily one inside the other from here, none trying its own chain on
+/// the way down to the generator that stopped it (see
+/// `Interpreter::relay_skip`).
 ///
 /// # Safety
 ///
@@ -4535,7 +4539,21 @@ unsafe fn for_iter_gen_lazy(st: &mut State, it: *mut Object, out: *mut Object, p
         let pc = pc as usize;
         let len = it.offset_from(st.stack) as usize + 1;
         let arg = (&*st.frame).code.instructions[pc].arg;
-        match lazy_gen_resume(
+        let interp = &*st.interp;
+        let at = Rc::as_ptr(g) as usize;
+        let declined = interp.relay_declined.get();
+        let first = declined == at;
+        if declined != 0 {
+            interp.relay_declined.set(0);
+            if first {
+                interp.relay_skip.set(interp.relay_stop.get());
+            }
+        } else if interp.relay_skip.get() == at {
+            // The generator that stopped the chain: what it iterates in
+            // turn steps as usual.
+            interp.relay_skip.set(0);
+        }
+        let ran = lazy_gen_resume(
             st,
             g,
             std::ptr::null_mut(),
@@ -4544,7 +4562,11 @@ unsafe fn for_iter_gen_lazy(st: &mut State, it: *mut Object, out: *mut Object, p
             arg,
             len,
             pc + 1,
-        ) {
+        );
+        if first {
+            interp.relay_skip.set(0);
+        }
+        match ran {
             LazyGen::Yielded(v) => {
                 out.write(v);
                 1
@@ -5825,6 +5847,20 @@ unsafe extern "C" fn h_for_iter_rest(
         // `FOR_ITER` arm takes it (and on the same terms: a body it can't
         // step leaves the instruction to that arm).
         Object::Generator(g) => {
+            // A finished one (a relay step ran it to its end, and this
+            // is its outer body's resume: see
+            // `Interpreter::gen_relay_chain`) is the loop's exit, as the
+            // general step finds it.
+            // SAFETY: a read between two instructions.
+            if matches!(
+                unsafe { g.state_raw().peek() },
+                Some(crate::object::GeneratorState::Finished)
+            ) && droppable(top)
+            {
+                // SAFETY: the finished generator leaves the stack.
+                drop(unsafe { it.read() });
+                return 2;
+            }
             // SAFETY: as above.
             let interp = unsafe { &mut *st.interp.cast_mut() };
             return match interp.gen_nested_next(g, st.snap_gen, st.gen_depth + 1, st.maybe_dead) {
@@ -17944,6 +17980,21 @@ unsafe extern "C" fn h_iter_dunder(
     unsafe {
         let st = &mut *st;
         let (pc, slot) = (pc as usize, slot as usize);
+        // An `__iter__` that is a generator function of `self` alone (a
+        // tree's nodes, a container walking its items): the generator,
+        // made here as `h_await_iter` makes a `yield from`'s. No frame
+        // runs, so a generator's fast step takes it too, and goes on to
+        // step the new generator at its `FOR_ITER` (it stopped here
+        // otherwise, its frame parked where no native code enters, and
+        // the core loop ran the rest of every such resume).
+        let at = st.stack.add(slot);
+        if matches!(&*at, Object::Instance(_)) && Interpreter::core_droppable(&*at) {
+            if let Some(gen) = (*st.interp).instance_gen_call(&*at, "__iter__") {
+                // The instance (droppable) is replaced in place.
+                crate::drop_hot(std::mem::replace(&mut *at, gen));
+                return 0;
+            }
+        }
         // (The call takes the slot above the operand for the method.)
         if st.sw.is_null() || slot + 2 > st.cap {
             return CALL_DECLINED;

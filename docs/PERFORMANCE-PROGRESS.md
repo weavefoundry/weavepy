@@ -7277,6 +7277,58 @@ branch and pull request.
     freed by the store, subclass overrides and deletions, instances
     that shadow the name, and properties, functions, staticmethods and
     classmethods taking a plain value's place and giving it back.
+  - A generator that relays another (`for x in inner: yield x`) had
+    two slow shapes left. The first was a tree walked through
+    `__iter__`: compiled code's `GET_ITER` on an instance whose
+    `__iter__` is a generator function declined whenever it ran in a
+    generator's fast step, which parked the frame at a bytecode with
+    no native entry, so every later resume of every node's generator
+    was interpreted. The helper now makes the generator in place.
+    The second was the relay loop itself. Only a body that was
+    nothing but the loop stepped its inner generator directly, and
+    only one level at a time, each level through its own fast-step
+    entry. A scan now records up to four relay loops anywhere in a
+    body, and a generator resting in one walks the whole chain of
+    resting levels below it in a loop (up to eight), marks each one
+    running, steps the innermost, and stores the item in each level's
+    loop name on the way back: no frame but the innermost's resumes.
+    A whole-body relay retires when its inner generator ends; any
+    other level is resumed where it stands, finds the finished
+    generator, and what its resume comes to goes up in its place. A
+    chain that can't step (the innermost's body makes a Python call)
+    declines as a whole with every level untouched, and the lazy
+    resumes that follow go down level by level without any of them
+    walking its own chain again, which had cost a chain over such a
+    body a number of resumes quadratic in its depth. A loop of the
+    relay's shape over a range or a list (`for i in range(n): yield
+    i`) is dropped from the record after 32 rests, so those bodies
+    pay one test a resume. In the container, instructions an
+    iteration (CPython 3.14 in parentheses): a 63-node tree whose
+    `__iter__` relays its children 819,868 to 249,580 (141,675); the
+    same tree with a method call in each node 532,121 to 373,722
+    (162,969); one node 3,760 to 2,980 (1,770); eight items through
+    three whole-body relays 20,066 to 18,159 (11,006), through six
+    33,983 to 27,635 (16,979), through three relays in longer bodies
+    30,320 to 23,879 (14,012); three relays over a body that calls
+    49,637 to 39,658 (13,894), in longer bodies 86,318 to 47,883
+    (16,900). One relay over a generator that walks a 64-item list
+    costs 3.7% more than before (45,324 to 46,999), the price of the
+    more general level test; `yield from` chains and plain generator
+    loops are within 0.6%. What's left is flat: a level resumed
+    lazily costs about 700 instructions an item, and a generator
+    made, stepped once and retired costs 2,458 (1,308). The
+    randomized stress written for this (chains of six kinds of level
+    over eight kinds of source and trees, driven by `next`, `send`,
+    `throw`, `close`, frame reads and partial drains, compared with
+    CPython in four tier settings) also found a wrong answer that
+    predates it: `g.send(5)` to a generator not yet started raised
+    `TypeError` and then left it marked suspended, so a second
+    `g.send(5)` ran the body. It stays unstarted now.
+    `test_generator_relay_loops` covers trees through `__iter__`,
+    chains of one to twenty levels and their mixes, what each level
+    shows meanwhile (its loop name, frame locals, `gi_running`,
+    re-entry), ends, raises, `close`, `throw` and `send` through the
+    levels, tracing and profiling, and the refused first send.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
