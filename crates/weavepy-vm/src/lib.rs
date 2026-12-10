@@ -2531,6 +2531,18 @@ impl Interpreter {
     /// `Ok(None)` for `StopIteration`. Used by `PyIter_Next` in the
     /// C-API.
     pub fn iter_next_object(&mut self, iter: Object) -> Result<Option<Object>, RuntimeError> {
+        // A list's, tuple's or range's own cursor with an item ready (a
+        // native's loop over a plain sequence, as `math.sumprod(xs, ys)`
+        // steps its arguments): taken where it is. The guards below cost
+        // 400 instructions an item and serve a step that runs code; the
+        // cursor's end still goes through them.
+        if let Object::Iter(c) = &iter {
+            // SAFETY: a step that runs no code, the view ending with it.
+            if let Some(v) = unsafe { c.peek_mut() }.and_then(crate::object::PyIterator::pure_next)
+            {
+                return Ok(Some(v));
+            }
+        }
         let _interp_guard =
             crate::vm_singletons::publish_interpreter_ptr(std::ptr::from_mut::<Self>(self));
         let _handles = self.activate_thread_handles();
@@ -46756,6 +46768,162 @@ impl Interpreter {
         Some(v.clone())
     }
 
+    /// [`blind_check_moves`] for a body that reads globals, copies values
+    /// or stores into a dict (`body` starts at `body_pc`): each value the
+    /// body's stack would hold is followed to where it lives now, so a
+    /// store's container and key are known before anything is changed.
+    /// `None` as the moves' check answers it, for a global the site can't
+    /// answer without a lookup, a second store into one local, or a dict
+    /// store that isn't [`blind_dict_store_stays`]'s.
+    ///
+    /// # Safety
+    ///
+    /// As [`blind_check_moves`]'s.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn blind_check_wide(
+        &self,
+        frame: &Frame,
+        ext: &CodeConstObjects,
+        locals: *const Object,
+        consts: &[Object],
+        body: &[weavepy_compiler::Instruction],
+        body_pc: usize,
+        depth: usize,
+    ) -> Option<usize> {
+        // Values with no home of their own (a small int, a global's value)
+        // live here while the check runs.
+        let mut held: [Object; BLIND_BODY + 1] = std::array::from_fn(|_| Object::None);
+        let held = held.as_mut_ptr();
+        let mut nheld = 0usize;
+        let mut vals = [std::ptr::null::<Object>(); BLIND_BODY + 2];
+        let mut k = 1usize;
+        let mut stored = [(u32::MAX, std::ptr::null::<Object>()); BLIND_BODY];
+        let mut nstored = 0usize;
+        let mut peak = depth + 1;
+        for (i, ins) in body.iter().enumerate() {
+            match ins.op {
+                OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                    vals[k] = match stored[..nstored].iter().rev().find(|s| s.0 == ins.arg) {
+                        Some(&(_, v)) => v,
+                        None => {
+                            // SAFETY: the caller's contract.
+                            let v = unsafe { locals.add(ins.arg as usize) };
+                            // SAFETY: as above.
+                            if matches!(unsafe { &*v }, Object::Unbound) {
+                                return None;
+                            }
+                            v
+                        }
+                    };
+                    k += 1;
+                }
+                OpCode::LoadConst => {
+                    vals[k] = std::ptr::from_ref(consts.get(ins.arg as usize)?);
+                    k += 1;
+                }
+                OpCode::LoadDeref => {
+                    // SAFETY: a read between two instructions.
+                    let v = unsafe { frame.cells.get(ins.arg as usize)?.peek() }?;
+                    if matches!(v, Object::Unbound) {
+                        return None;
+                    }
+                    vals[k] = std::ptr::from_ref(v);
+                    k += 1;
+                }
+                OpCode::LoadSmallInt | OpCode::LoadGlobal => {
+                    let v = if ins.op == OpCode::LoadSmallInt {
+                        Object::Int(i64::from(ins.arg))
+                    } else {
+                        self.global_peek(frame, ext, body_pc + i, ins.arg)?
+                    };
+                    // SAFETY: the analysis bounds the body's loads by
+                    // `BLIND_BODY`; the slot holds `None`.
+                    unsafe {
+                        held.add(nheld).write(v);
+                        vals[k] = held.add(nheld);
+                    }
+                    nheld += 1;
+                    k += 1;
+                }
+                OpCode::CopyTop => {
+                    vals[k] = vals[k - (ins.arg as usize).max(1)];
+                    k += 1;
+                }
+                OpCode::StoreFast => {
+                    k -= 1;
+                    if stored[..nstored].iter().any(|s| s.0 == ins.arg) {
+                        return None;
+                    }
+                    // SAFETY: the caller's contract.
+                    if !blind_store_stays(unsafe { &*locals.add(ins.arg as usize) }) {
+                        return None;
+                    }
+                    stored[nstored] = (ins.arg, vals[k]);
+                    nstored += 1;
+                }
+                OpCode::PopTop => k -= 1,
+                OpCode::Swap => vals.swap(k - 1, k - ins.arg as usize),
+                OpCode::StoreSubscr => {
+                    k -= 3;
+                    // (A list the body builds is no dict and no key.)
+                    if vals[k + 1].is_null() || vals[k + 2].is_null() {
+                        return None;
+                    }
+                    // SAFETY: each points at a live value (a local, a
+                    // constant, a cell's or one held above).
+                    let (cont, key) = unsafe { (&*vals[k + 1], &*vals[k + 2]) };
+                    if !blind_dict_store_stays(cont, key) {
+                        return None;
+                    }
+                }
+                // A list the body builds: no value yet (null), only a
+                // place on the stack. An allocation that would start a
+                // collection, or one a fixture watches, takes the full
+                // handler, as the core loop's arm leaves it.
+                OpCode::BuildList => {
+                    if crate::stdlib::tracemalloc_real::is_tracking()
+                        || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+                        || gc_trace::auto_collect_due()
+                    {
+                        return None;
+                    }
+                    k -= ins.arg as usize;
+                    vals[k] = std::ptr::null();
+                    k += 1;
+                }
+                // A tuple, which a store may take as its key: built here
+                // as the body will build it.
+                OpCode::BuildTuple => {
+                    if crate::stdlib::tracemalloc_real::is_tracking()
+                        || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+                    {
+                        return None;
+                    }
+                    let n = ins.arg as usize;
+                    let items = &vals[k - n..k];
+                    if items.iter().any(|v| v.is_null()) {
+                        return None;
+                    }
+                    // SAFETY: live values, as above.
+                    let t =
+                        Object::new_tuple(items.iter().map(|v| unsafe { &**v }.clone()).collect());
+                    k -= n;
+                    // SAFETY: as the loads' slots above.
+                    unsafe {
+                        held.add(nheld).write(t);
+                        vals[k] = held.add(nheld);
+                    }
+                    nheld += 1;
+                    k += 1;
+                }
+                _ => {}
+            }
+            peak = peak.max(depth + k);
+        }
+        Some(peak)
+    }
+
     /// An exception of class `cls`, raised by the instruction at
     /// `raise_pc` of `frame` with `len` slots left on its stack, caught by
     /// a clause that can't observe it (see [`blind_handler`]) when nothing
@@ -46843,7 +47011,11 @@ impl Interpreter {
         let consts: &[Object] = &ext.objects;
         // SAFETY: `locals` are the activation's (`frame`'s), which the
         // body's instructions name.
-        let peak = if blind.arith {
+        let peak = if blind.wide {
+            unsafe {
+                self.blind_check_wide(frame, ext, locals, consts, body, blind.body as usize, depth)?
+            }
+        } else if blind.arith {
             unsafe { blind_check_arith(frame, locals, consts, body, depth)? }
         } else {
             unsafe { blind_check_moves(frame, locals, consts, body, depth)? }
@@ -46866,11 +47038,44 @@ impl Interpreter {
             }
             stack.add(depth).write(Object::None);
             let mut n = depth + 1;
-            for ins in body {
+            for (i, ins) in body.iter().enumerate() {
                 match ins.op {
                     OpCode::LoadFast | OpCode::LoadFastBorrow => {
                         stack.add(n).write((*locals.add(ins.arg as usize)).clone());
                         n += 1;
+                    }
+                    // (Answered a moment ago by the check, nothing having
+                    // run since.)
+                    OpCode::LoadGlobal => {
+                        let v = self.global_peek(frame, ext, blind.body as usize + i, ins.arg);
+                        stack.add(n).write(v.unwrap_or(Object::None));
+                        n += 1;
+                    }
+                    OpCode::CopyTop => {
+                        let v = (*stack.add(n - (ins.arg as usize).max(1))).clone();
+                        stack.add(n).write(v);
+                        n += 1;
+                    }
+                    OpCode::BuildList | OpCode::BuildTuple => {
+                        let k = ins.arg as usize;
+                        let items: Vec<Object> = (n - k..n).map(|j| stack.add(j).read()).collect();
+                        n -= k;
+                        stack.add(n).write(if ins.op == OpCode::BuildList {
+                            gc_trace::built_list(items)
+                        } else {
+                            Object::new_tuple(items)
+                        });
+                        n += 1;
+                    }
+                    OpCode::StoreSubscr => {
+                        n -= 3;
+                        let value = stack.add(n).read();
+                        let cont = stack.add(n + 1).read();
+                        let key = stack.add(n + 2).read();
+                        blind_dict_store(value, &cont, &key);
+                        // (Each is held by where the body loaded it from.)
+                        drop(key);
+                        drop(cont);
                     }
                     OpCode::LoadConst => {
                         stack.add(n).write(consts[ins.arg as usize].clone());
@@ -56022,6 +56227,14 @@ impl Interpreter {
                     }
                 }
             }
+            // (A leaf builtin of two arguments over two such cursors, a
+            // dot product's `map(mul, xs, ys)` or `starmap(mul, zip(xs,
+            // ys))`: both items read, the half run, both stepped.)
+            if let Some((fast, a, b)) = self.lazy_pair_leaf_hoist(l) {
+                while let Some(x) = crate::seqiter::pair_leaf_step(fast, &a, &b) {
+                    total.add(self, x)?;
+                }
+            }
             loop {
                 let x = match self.lazy_core_next(l) {
                     Some(Some(x)) => x,
@@ -56101,16 +56314,34 @@ impl Interpreter {
         let mut pure = key_fn
             .as_ref()
             .is_some_and(|f| leaf.is_none() && crate::seqiter::pure_callback_maybe(f));
+        // (A getter's half takes the getter first; a leaf method bound to
+        // its exact builtin receiver, `key=xs.__getitem__` of an argmax,
+        // takes the receiver.)
         let call_fast = match &key_fn {
-            Some(f) if pure => self.instance_call_fast(f),
+            Some(Object::BoundMethod(bm)) if pure && !bm.redispatch_descriptor => {
+                match &bm.function {
+                    Object::Builtin(b)
+                        if b.binds_instance
+                            && crate::builtins::method_memo_tag(&bm.receiver).is_some() =>
+                    {
+                        match self.leaf_call_kind(b) {
+                            Some(LeafKind::Fast(fast)) => Some((fast, &bm.receiver)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Some(f) if pure => self.instance_call_fast(f).map(|fast| (fast, f)),
             _ => None,
         };
         let mut key_of = |slf: &mut Self, item: &Object| -> Result<Object, RuntimeError> {
-            if let (Some(fast), Some(f)) = (call_fast, &key_fn) {
-                // SAFETY: bitwise views of the live key function and item,
-                // never dropped (the fast half clones what it keeps).
+            if let Some((fast, first)) = call_fast {
+                // SAFETY: bitwise views of the live key function (or its
+                // receiver) and item, never dropped (the fast half clones
+                // what it keeps).
                 let views = std::mem::ManuallyDrop::new(unsafe {
-                    [std::ptr::read(f), std::ptr::read(item)]
+                    [std::ptr::read(first), std::ptr::read(item)]
                 });
                 if let Some(Ok(k)) = fast(&views[..]) {
                     return Ok(k);
@@ -56164,6 +56395,15 @@ impl Interpreter {
             let take = match (&candidate_key, &best_key) {
                 // (Two machine ints compare natively.)
                 (Object::Int(c), Object::Int(b)) => {
+                    if want_max {
+                        c > b
+                    } else {
+                        c < b
+                    }
+                }
+                // (Two floats likewise; a NaN is never taken, as `>` and
+                // `<` answer for one.)
+                (Object::Float(c), Object::Float(b)) => {
                     if want_max {
                         c > b
                     } else {
@@ -97345,6 +97585,9 @@ pub(crate) struct BlindHandler {
     pub(crate) end: u32,
     /// Whether the body does arithmetic (see [`blind_arith`]).
     arith: bool,
+    /// Whether the body reads a global, copies a value or stores into a
+    /// dict (see [`Interpreter::blind_check_wide`]).
+    wide: bool,
 }
 
 /// The most instructions a blind clause's body runs.
@@ -97356,7 +97599,9 @@ const BLIND_BODY: usize = 12;
 /// exception, and its body only moves constants, locals and closure
 /// variables' values (`pass`, `x = default`, `continue`, `return -1`) and
 /// adds, subtracts or multiplies them (`missed += 1`; see
-/// [`blind_arith`]).
+/// [`blind_arith`]), or stores them into a dict by a key that hashes
+/// natively (`counts[k] = 1`, `v = cache[k] = default`; see
+/// [`blind_dict_store_stays`]).
 /// Nothing runs between the raise and the clause's
 /// `POP_EXCEPT` that could read the exception, its traceback or
 /// `sys.exception()`, so a raise such a clause catches needs none of
@@ -97401,6 +97646,8 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
     pc += 1;
     let body = pc;
     let mut arith = false;
+    let mut wide = false;
+    let mut lists = 0;
     // The body's stack over the previous exception's slot (`true`).
     let mut sim = vec![true];
     loop {
@@ -97413,6 +97660,49 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
             | OpCode::LoadFastBorrow
             | OpCode::LoadDeref => {
                 sim.push(false);
+            }
+            OpCode::LoadGlobal => {
+                sim.push(false);
+                wide = true;
+            }
+            // (An argument of zero copies the top, as one does.)
+            OpCode::CopyTop => {
+                let (n, d) = (sim.len(), (ins.arg as usize).max(1));
+                if d > n || sim[n - d] {
+                    return None;
+                }
+                sim.push(false);
+                wide = true;
+            }
+            // (The value, the container and the key, the key on top.)
+            OpCode::StoreSubscr => {
+                for _ in 0..3 {
+                    if sim.pop() != Some(false) {
+                        return None;
+                    }
+                }
+                wide = true;
+            }
+            // A short list or tuple of such values (`groups[k] = [v]`,
+            // `seen[a, b] = 1`). One list at most: the check asks once
+            // whether an allocation would start a collection.
+            OpCode::BuildList | OpCode::BuildTuple => {
+                if ins.arg > 3 {
+                    return None;
+                }
+                if ins.op == OpCode::BuildList {
+                    lists += 1;
+                    if lists > 1 {
+                        return None;
+                    }
+                }
+                for _ in 0..ins.arg {
+                    if sim.pop() != Some(false) {
+                        return None;
+                    }
+                }
+                sim.push(false);
+                wide = true;
             }
             OpCode::StoreFast | OpCode::PopTop => {
                 if sim.pop() != Some(false) {
@@ -97448,12 +97738,17 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
             return None;
         }
     }
+    // (One check simulates numbers, the other the values a store takes.)
+    if arith && wide {
+        return None;
+    }
     Some(BlindHandler {
         names: names as u32,
         nnames: nnames as u32,
         body: body as u32,
         end: pc as u32,
         arith,
+        wide,
     })
 }
 
@@ -97518,6 +97813,65 @@ fn blind_store_stays(old: &Object) -> bool {
             // SAFETY: the local owns a reference to the live allocation.
             unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
         })
+}
+
+/// Whether a blind clause's `cont[key] = value` runs no code and lets
+/// nothing die: an exact dict nothing is borrowing, a key that hashes and
+/// compares natively, and either no entry for it yet or one whose value
+/// stays alive (see [`blind_store_stays`]: a value dying inside the clause
+/// would run its finalizer with the exception still being handled).
+fn blind_dict_store_stays(cont: &Object, key: &Object) -> bool {
+    let Object::Dict(cell) = cont else {
+        return false;
+    };
+    if crate::capi_watchers::dicts_active() {
+        return false;
+    }
+    let Some(probe) = crate::object::LeafProbe::new(key) else {
+        return false;
+    };
+    // SAFETY: a probe that runs no code and changes nothing; the view ends
+    // with this call.
+    let Some(d) = (unsafe { cell.peek_mut() }) else {
+        return false;
+    };
+    match d.probe_entry(&probe) {
+        crate::dictmap::ProbeEntry::Occupied(e) => blind_store_stays(e.get()),
+        crate::dictmap::ProbeEntry::Vacant(_) => probe.miss_is_exact(),
+    }
+}
+
+/// The store [`blind_dict_store_stays`] accepted, as the core loop's
+/// `STORE_SUBSCR` arm makes it: the value moved in, a displaced one (held
+/// elsewhere, as checked) released after.
+fn blind_dict_store(value: Object, cont: &Object, key: &Object) {
+    let Object::Dict(cell) = cont else {
+        return;
+    };
+    let Some(probe) = crate::object::LeafProbe::new(key) else {
+        return;
+    };
+    // SAFETY: a store that runs no code (checked by the caller's
+    // analysis); the view ends before the displaced value's release.
+    let Some(d) = (unsafe { cell.peek_mut() }) else {
+        return;
+    };
+    let (old, changed) = match d.probe_entry(&probe) {
+        crate::dictmap::ProbeEntry::Occupied(e) => {
+            let slot = e.into_mut();
+            let old = std::mem::replace(slot, value);
+            let changed = !old.is_same(slot);
+            (old, changed)
+        }
+        crate::dictmap::ProbeEntry::Vacant(e) => {
+            e.insert(crate::object::DictKey(key.clone()), value);
+            (Object::None, true)
+        }
+    };
+    if changed {
+        crate::object::dict_mutation_event(cell);
+    }
+    drop(old);
 }
 
 /// `Interpreter::blind_catch`'s run-time check of a body that only moves

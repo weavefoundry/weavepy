@@ -7520,6 +7520,61 @@ branch and pull request.
     deques from short, long and big ranges, zero-padded bytes
     formats, and `OrderedDict` sources that yield odd items, raise
     partway, read the dict or feed themselves.
+  - Numeric vector idioms, comparisons of `Fraction`s, folds over
+    several sets, and `except` clauses that store into a dict, found
+    by sweeps of dot products, number-tower operations and memoizing
+    wrappers. `math.sumprod(xs, ys)` stepped both arguments through
+    the general iterator protocol, 400 instructions an item for a
+    guard that serves steps that run code; two exact lists or tuples
+    of machine ints, or of floats from the first pair on, are now
+    summed where they lie with the same exact accumulators, and any
+    native loop over a list's, tuple's or range's own cursor takes
+    its items without the guard. `sum(map(operator.mul, xs, ys))`,
+    `sum(starmap(operator.mul, zip(xs, ys)))` and `list(map(f, xs,
+    ys))` read the builtin and both cursors once for the whole fold;
+    `starmap` over a `zip` of two cursors no longer builds a pair to
+    unpack it; `list(accumulate(xs, operator.mul))` (or `max`) runs
+    the builtin's body item by item with no adapter step between.
+    `max(range(len(xs)), key=xs.__getitem__)` called the bound method
+    through the general call for every index: a list's or tuple's
+    `__getitem__` has a leaf half for a machine int, `min` and `max`
+    settle a bound builtin key once, and two float keys compare in
+    line. `f > 1` of a `Fraction` left compiled code three times a
+    comparison: the compare site held the running total as a copy
+    still to be made, so it got no direct-call record for `__gt__`;
+    a site that has run an instance's comparison method now puts
+    what lies below its operands on the frame's stack first, and
+    `other.denominator` of an int (and `numerator`, `real`, `imag`
+    of ints, floats and complex numbers) is computed at the read
+    where it left compiled code every time. `a.intersection(b, c)`
+    and `a.difference(b, c)` of sets fold over the operands' tables
+    in one native call each, as `union` did. And an `except` clause
+    whose body stores into a dict ran with its exception built,
+    pushed and released, and in a directly entered function with its
+    frame registered for the traceback: some 3,600 instructions more
+    than a clause that only assigns. The clause that can't observe
+    its exception may now also read globals, copy a value, build a
+    short list or tuple, and store into an exact dict by a key that
+    hashes natively when the store displaces nothing that would die
+    there (`counts[k] = 1`, `groups[k] = [v]`, `seen[a, b] = 1`,
+    `v = cache[k] = default`); a `__setitem__`, a key's `__hash__`,
+    a displaced value's finalizer or an error the store raises still
+    sees the exception. In the container, instructions an iteration
+    (CPython 3.14 in parentheses): `math.sumprod(xs, ys)` of twelve
+    floats 14,649 to 2,533 (2,876); `sum(starmap(mul, zip(xs, ys)))`
+    21,778 to 9,569 (7,321); `sum(map(mul, xs, ys))` 11,114 to 8,525
+    (5,729); the argmax 11,130 to 4,848 (4,961);
+    `list(accumulate(xs, mul))` 10,997 to 7,952 (6,113); `f > 1` of
+    a `Fraction` 12,420 to 3,203 (3,890); `s.intersection(*sets)`
+    5,457 to 2,852 (2,590); `s.intersection(a, b)` 5,954 to 2,105
+    (2,394); `s.difference(a, b)` 5,458 to 2,179 (1,894); a miss
+    whose clause stores `d[k] = 9` 5,439 to 2,872 (2,843); counting
+    eight words with `try: d[w] += 1` / `except KeyError: d[w] = 1`
+    19,304 to 12,871 (11,079); grouping them with `d[w] = [i]` 20,350
+    to 14,252 (11,925); `x = d[w] = i` 17,436 to 11,712 (11,330). A
+    clause whose body calls (a memoizing wrapper's `v = cache[a] =
+    fn(*a)`) still builds its exception: 5,640 against CPython's
+    3,250.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -13308,6 +13308,31 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 return 0;
             }
         }
+        // A number's data attribute (`other.denominator` of an int in
+        // `Fraction._richcmp`, `x.real`, `z.imag`): computed here. (The
+        // read left compiled code before, every time.)
+        if matches!(
+            &*at,
+            Object::Int(_)
+                | Object::Float(_)
+                | Object::Bool(_)
+                | Object::Long(_)
+                | Object::Complex(_)
+        ) {
+            let code = &*site.code;
+            let v = code
+                .names
+                .get(code.instructions[site.pc as usize].arg as usize)
+                .and_then(|name| crate::numeric_data_attr(&*at, name));
+            if let Some(v) = v {
+                if local {
+                    (*st).stack.add(site.slot as usize).write(v);
+                } else {
+                    crate::drop_hot(std::mem::replace(&mut *at, v));
+                }
+                return 0;
+            }
+        }
         // A name the receiver's class missed under its version the last
         // time: raised at once if the instance lacks it too (the lanes
         // below answer only names that exist).
@@ -33620,6 +33645,19 @@ impl<'a> Lower<'a> {
         };
         let bi = self.pop();
         let ai = self.pop();
+        // A site that has run an instance's comparison method: what lies
+        // below the operands goes to the frame's stack first, where the
+        // method's direct call needs it (see `operand_site_growing`).
+        // `t += f > 1` held `t` as a copy still to be made, so the site
+        // got no direct-call record and the comparison left compiled
+        // code every time (a `Fraction` against an int: 12,400
+        // instructions against CPython's 3,900).
+        if !self.inlining()
+            && crate::instance_site(self.ext, pc)
+            && !self.vs.iter().all(|i| matches!(i, Item::Mem(_)))
+        {
+            self.flush();
+        }
         // A site the core loop has run on natively served operands: through
         // the helper (see `binary`).
         if crate::native_site(self.ext, pc) {

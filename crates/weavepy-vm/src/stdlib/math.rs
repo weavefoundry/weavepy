@@ -1632,6 +1632,50 @@ fn math_sumprod(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
 
+    // Two exact lists or tuples of one length whose pairs are all machine
+    // ints with no overflow, or all on the float path from the first pair
+    // on (the commonest calls: two vectors of floats): the same sums over
+    // the items where they lie, with no iterator made or stepped. The
+    // general loop below takes anything else from the start, nothing
+    // having run.
+    fn plain_items(o: &Object) -> Option<&[Object]> {
+        match o {
+            // SAFETY: a read that runs no code; the view ends before any
+            // code can run (the sums below are native).
+            Object::List(l) => unsafe { l.peek() }.map(Vec::as_slice),
+            Object::Tuple(t) => Some(&t[..]),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (plain_items(&args[0]), plain_items(&args[1])) {
+        if a.len() == b.len() && !a.is_empty() {
+            let ints = a.iter().zip(b).try_fold(0_i64, |t, pair| match pair {
+                (Object::Int(x), Object::Int(y)) => t.checked_add(x.checked_mul(*y)?),
+                _ => None,
+            });
+            if let Some(t) = ints {
+                return Ok(Object::Int(t));
+            }
+            // (A first pair of two ints starts on the int path, whose
+            // partial sum joins the total ahead of the floats'.)
+            let int = |o: &Object| matches!(o, Object::Int(_) | Object::Long(_));
+            if !(int(&a[0]) && int(&b[0])) {
+                let mut t = TripleLength::ZERO;
+                let all = a.iter().zip(b).all(|(p, q)| match try_float_pair(p, q) {
+                    Ok(Some((fp, fq))) => {
+                        t = t.fma(fp, fq);
+                        t.hi.is_finite()
+                    }
+                    _ => false,
+                });
+                if all {
+                    // (The int zero the total starts from, added as the
+                    // general path adds it: a sum of `-0.0` is `0.0`.)
+                    return Ok(Object::Float(0.0 + t.to_f64()));
+                }
+            }
+        }
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()
         .ok_or_else(|| type_error("sumprod() requires an active interpreter"))?;
     // SAFETY: published by an enclosing live VM frame; GIL-exclusive.

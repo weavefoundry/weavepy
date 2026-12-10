@@ -527,6 +527,29 @@ fn iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     c.next_value().map(Ok)
 }
 
+/// `xs.__getitem__(i)`'s leaf half for a list or tuple and a machine int
+/// in range (`max(range(len(xs)), key=xs.__getitem__)`, `map(xs.
+/// __getitem__, idx)`): the item. `None`, for the method itself, for a
+/// slice, another index or one out of range (it raises).
+fn seq_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [seq, Object::Int(i)] = args else {
+        return None;
+    };
+    let at = |len: usize| -> Option<usize> {
+        let i = if *i < 0 { *i + len as i64 } else { *i };
+        usize::try_from(i).ok().filter(|i| *i < len)
+    };
+    match seq {
+        Object::List(l) => {
+            // SAFETY: a read that runs no code, the view ending with it.
+            let xs = unsafe { l.peek() }?;
+            Some(Ok(xs[at(xs.len())?].clone()))
+        }
+        Object::Tuple(t) => Some(Ok(t[at(t.len())?].clone())),
+        _ => None,
+    }
+}
+
 fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
     let memo = METHOD_MEMO.get_or_init(|| RefCell::new(Vec::new()));
     // (The memo is one cache for the process: a lookup that finds it in
@@ -561,6 +584,12 @@ fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
     if let (Object::Iter(_), Some(Object::Builtin(b))) = (obj, &found) {
         if name == "__next__" {
             crate::leaf_builtins::register_fast(b, iter_next_fast);
+        }
+    }
+    // A list's or tuple's item by a machine int.
+    if let (Object::List(_) | Object::Tuple(_), Some(Object::Builtin(b))) = (obj, &found) {
+        if name == "__getitem__" {
+            crate::leaf_builtins::register_fast(b, seq_getitem_fast);
         }
     }
     // A set's `add` and `update` of values that hash and compare natively.
@@ -17405,40 +17434,49 @@ fn set_isdisjoint_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
     set_test_fast(args, crate::setalg::disjoint, false)
 }
 
-/// `a.union(*others)`, `a.intersection(b)`, `a.difference(b)` and
-/// `a.symmetric_difference(b)`'s leaf half: sets and frozensets whose keys
-/// compare natively, the result's kind the receiver's. `None` for anything
-/// else.
+/// `a.union(*others)`, `a.intersection(*others)`, `a.difference(*others)`
+/// and `a.symmetric_difference(b)`'s leaf half: sets and frozensets whose
+/// keys compare natively, the result's kind the receiver's, more than one
+/// other folded by `many` where the method has such a fold. `None` for
+/// anything else.
 fn set_algebra_fast(
     args: &[Object],
     f: fn(&crate::object::SetData, &crate::object::SetData) -> crate::object::SetData,
-    many: bool,
+    many: Option<fn(&[Object]) -> Option<crate::object::SetData>>,
 ) -> Option<Result<Object, RuntimeError>> {
     if !all_sets(args) || set_ops_pending() {
         return None;
     }
-    let out = match args {
-        [_, _] => set_pair_pure(args, f)?,
-        [_, _, _, ..] if many => crate::setalg::pure(|| crate::setalg::union_many(args))??,
+    let out = match (args, many) {
+        ([_, _], _) => set_pair_pure(args, f)?,
+        ([_, _, _, ..], Some(many)) => crate::setalg::pure(|| many(args))??,
         _ => return None,
     };
     Some(Ok(set_result_like(args.first(), out)))
 }
 
 fn set_union_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    set_algebra_fast(args, crate::setalg::union, true)
+    set_algebra_fast(args, crate::setalg::union, Some(crate::setalg::union_many))
 }
 
 fn set_intersection_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    set_algebra_fast(args, crate::setalg::intersection, false)
+    set_algebra_fast(
+        args,
+        crate::setalg::intersection,
+        Some(crate::setalg::intersection_many),
+    )
 }
 
 fn set_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    set_algebra_fast(args, crate::setalg::difference, false)
+    set_algebra_fast(
+        args,
+        crate::setalg::difference,
+        Some(crate::setalg::difference_many),
+    )
 }
 
 fn set_symmetric_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    set_algebra_fast(args, crate::setalg::symmetric_difference, false)
+    set_algebra_fast(args, crate::setalg::symmetric_difference, None)
 }
 
 /// `s.add(x)`'s leaf half: a plain set, a value that hashes and compares

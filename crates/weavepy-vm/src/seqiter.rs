@@ -504,6 +504,19 @@ impl Interpreter {
                 }
             }
         }
+        // A leaf builtin of two arguments over two plain cursors
+        // (`list(map(operator.add, xs, ys))`), and `accumulate(xs, f)` of
+        // one (`list(accumulate(xs, operator.mul))`): the half run item by
+        // item with the builtin and the cursors read once. Either leaves
+        // the adapter where its own steps would, and the general drain
+        // below takes the end, or the item a half declined.
+        if let Some((fast, a, b)) = self.lazy_pair_leaf_hoist(l) {
+            while let Some(x) = pair_leaf_step(fast, &a, &b) {
+                out.push(x);
+            }
+        } else {
+            self.accumulate_leaf_drain(l, out);
+        }
         // `map(f, xs)` of an `operator` getter or methodcaller over such
         // a cursor, its call settled once likewise.
         // SAFETY: a read that runs no code, ending with the match.
@@ -7681,6 +7694,24 @@ fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     cur.pure_skip().then_some(())
 }
 
+/// The next result of a hoisted two-source call (see
+/// `Interpreter::lazy_pair_leaf_hoist`): the half's answer for the two
+/// cursors' items, both stepped past. `None`, neither stepped, at either
+/// end or where the half declines or raises (the adapter's own step goes
+/// on from there, and raises what the call raises).
+#[inline]
+pub(crate) fn pair_leaf_step(
+    fast: crate::leaf_builtins::Fast,
+    a: &Rc<RefCell<PyIterator>>,
+    b: &Rc<RefCell<PyIterator>>,
+) -> Option<Object> {
+    let args = [cursor_peek(a)?, cursor_peek(b)?];
+    let r = fast(&args)?.ok()?;
+    cursor_advance(a)?;
+    cursor_advance(b)?;
+    Some(r)
+}
+
 /// A `map`'s callback of one argument, settled once for a whole drain or
 /// fold instead of classified at every item
 /// ([`Interpreter::map_call_of`]).
@@ -9228,6 +9259,104 @@ impl Interpreter {
         Some((self.map_call_of(&func)?, c))
     }
 
+    /// A `map` of a leaf builtin's fast half over two distinct plain
+    /// sequence cursors (`map(operator.mul, xs, ys)`), or a `starmap` of
+    /// one over a `zip` of two (`starmap(operator.mul, zip(xs, ys))`):
+    /// the half and the cursors, for [`pair_leaf_step`]. The builtin and
+    /// the adapter's sources never change, so they are read once for a
+    /// whole fold.
+    pub(crate) fn lazy_pair_leaf_hoist(
+        &self,
+        l: &PyLazyIter,
+    ) -> Option<(
+        crate::leaf_builtins::Fast,
+        Rc<RefCell<PyIterator>>,
+        Rc<RefCell<PyIterator>>,
+    )> {
+        // SAFETY: reads that run no code; the views end here.
+        let (func, a, b) = match unsafe { l.state.peek() }? {
+            LazyIterKind::Map {
+                func: Object::Builtin(f),
+                iters,
+                ..
+            } => match iters.as_slice() {
+                [Object::Iter(a), Object::Iter(b)] => (f.clone(), a.clone(), b.clone()),
+                _ => return None,
+            },
+            LazyIterKind::StarMap {
+                func: Object::Builtin(f),
+                source: Object::LazyIter(z),
+            } => match unsafe { z.state.peek() }? {
+                LazyIterKind::Zip { iters, held, .. } if held.is_empty() => {
+                    match iters.as_slice() {
+                        [Object::Iter(a), Object::Iter(b)] => (f.clone(), a.clone(), b.clone()),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if Rc::ptr_eq(&a, &b) || func.binds_instance {
+            return None;
+        }
+        match self.leaf_call_kind(&func)? {
+            LeafKind::Fast(fast) => Some((fast, a, b)),
+            _ => None,
+        }
+    }
+
+    /// `accumulate(xs, f)` of a leaf builtin over a plain cursor, its
+    /// running values pushed onto `out` while the builtin's body answers
+    /// (`operator.mul`, `max`): the adapter is left as its own steps
+    /// leave it, at the end or at the first item the body declines. The
+    /// running value is a plain scalar throughout, as the single step
+    /// asks (anything else may die with a step, which runs code).
+    pub(crate) fn accumulate_leaf_drain(&self, l: &PyLazyIter, out: &mut Vec<Object>) {
+        // SAFETY: nothing below runs code (a leaf builtin's body, clones
+        // of plain values); the view ends with this call.
+        let Some(LazyIterKind::Accumulate {
+            source: Object::Iter(c),
+            func: Some(Object::Builtin(f)),
+            total,
+            initial: None,
+        }) = (unsafe { l.state.peek_mut() })
+        else {
+            return;
+        };
+        if f.binds_instance {
+            return;
+        }
+        let Some(kind) = self.leaf_call_kind(f) else {
+            return;
+        };
+        loop {
+            let Some(item) = cursor_peek(c) else {
+                return;
+            };
+            let next = match &*total {
+                None => item,
+                Some(t) if plain_value(t) => {
+                    let args = [t.clone(), item];
+                    let r = match kind {
+                        LeafKind::Fast(fast) => fast(&args),
+                        kind => self.leaf_builtin_call(kind, f, &args),
+                    };
+                    match r {
+                        Some(Ok(v)) => v,
+                        _ => return,
+                    }
+                }
+                Some(_) => return,
+            };
+            if cursor_advance(c).is_none() {
+                return;
+            }
+            *total = Some(next.clone());
+            out.push(next);
+        }
+    }
+
     /// The next item of a hoisted `map` (see [`Self::lazy_map_leaf_hoist`]):
     /// the callback's result, its item taken; `None`, nothing taken, at the
     /// end or a call the settled one declines (the adapter's own step goes
@@ -9439,6 +9568,34 @@ impl Interpreter {
                 };
                 let r = self.pure_callback_fn(func, t, true)?;
                 cursor_advance(c)?;
+                Some(Some(r))
+            }
+            // `starmap(f, zip(xs, ys))` (a dot product's `starmap(mul,
+            // zip(a, b))`): both items read, the callback run on them,
+            // then both cursors stepped, with no pair built. An end, a
+            // held item or a declining callback leaves both where they
+            // were for the general step (which made the pair, cloned it
+            // into a vector and went through the snapshot: 1,400
+            // instructions a step against CPython's 400).
+            LazyIterKind::StarMap {
+                func,
+                source: Object::LazyIter(z),
+            } if pure_callback_maybe(func) => {
+                // SAFETY: another adapter's state, read with no code run;
+                // the view ends with this arm.
+                let LazyIterKind::Zip { iters, held, .. } = unsafe { z.state.peek() }? else {
+                    return None;
+                };
+                let [Object::Iter(a), Object::Iter(b)] = iters.as_slice() else {
+                    return None;
+                };
+                if !held.is_empty() || Rc::ptr_eq(a, b) {
+                    return None;
+                }
+                let args = [cursor_peek(a)?, cursor_peek(b)?];
+                let r = self.pure_callback_fn(func, &args, true)?;
+                cursor_advance(a)?;
+                cursor_advance(b)?;
                 Some(Some(r))
             }
             // `takewhile(pred, xs)` over a plain cursor: the item while the

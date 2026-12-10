@@ -146,6 +146,41 @@ pub(crate) fn intersection(a: &SetMap, b: &SetMap) -> SetMap {
     out
 }
 
+/// `a & b & c ...` of exact sets and frozensets (`common =
+/// first.intersection(*rest)`): the first's keys that every other holds,
+/// in the first's order, as the general fold over the arguments leaves
+/// them. `None` when one isn't a set or frozenset, or is being changed.
+pub(crate) fn intersection_many(sets: &[Object]) -> Option<SetMap> {
+    fold_many(sets, true)
+}
+
+/// `a - b - c ...` likewise: the first's keys that no other holds.
+pub(crate) fn difference_many(sets: &[Object]) -> Option<SetMap> {
+    fold_many(sets, false)
+}
+
+/// The first set's keys each of the others holds (`keep`) or lacks, in
+/// the first's order: one filtered copy for each other operand, the first
+/// read where it is.
+fn fold_many(sets: &[Object], keep: bool) -> Option<SetMap> {
+    let (first, rest) = sets.split_first()?;
+    let (second, rest) = rest.split_first()?;
+    let filter = |from: &SetMap, by: &SetMap| {
+        let mut out = SetMap::new();
+        for e in from.as_entries() {
+            if has(by, e) == keep {
+                out.insert_unique_hashed(e.hash, e.key.clone());
+            }
+        }
+        out
+    };
+    let mut out = with_sets(first, second, filter)?;
+    for o in rest {
+        out = with_set(o, |by| filter(&out, by))?;
+    }
+    Some(out)
+}
+
 /// `a - b`: `a`'s keys that `b` lacks, in order. A `b` much smaller than
 /// `a` is looked up in a copy of `a` (whose table is copied whole, with no
 /// key probed) and its hits taken out, as CPython's
