@@ -19041,6 +19041,16 @@ impl Interpreter {
         if self.leaf_call_kind(b).is_some() {
             return None;
         }
+        Self::builtin_lane_of(b, recv)
+    }
+
+    /// [`Self::builtin_lane`]'s answer whether or not `b` has a leaf half:
+    /// for a call that half declined (`s.union(*dicts)`, whose half takes
+    /// sets), which the body runs in place as it runs any other's.
+    pub(crate) fn builtin_lane_of(
+        b: &Rc<crate::object::BuiltinFn>,
+        recv: Option<&Object>,
+    ) -> Option<bool> {
         match recv {
             Some(recv) => {
                 if !b.binds_instance {
@@ -55998,9 +56008,18 @@ impl Interpreter {
         // code taken straight, the rest through the adapter's full step.
         if let Object::LazyIter(l) = &iter {
             // (A leaf builtin over a list or tuple, its kind settled once.)
+            // (Or an `operator` getter or methodcaller, while the totals
+            // are scalars: an addition that could run code ends the hoist,
+            // since it could store to the callback's fields.)
             if let Some(h) = self.lazy_map_leaf_hoist(l) {
+                let fixed = h.0.fixed();
                 while let Some(x) = self.lazy_map_leaf_step(&h) {
-                    total.add(self, x)?;
+                    if fixed {
+                        total.add(self, x)?;
+                    } else if !total.add_scalar(&x) {
+                        total.add(self, x)?;
+                        break;
+                    }
                 }
             }
             loop {
@@ -60621,6 +60640,18 @@ impl Interpreter {
                 let Some(item) = self.iter_step(&source, globals)? else {
                     return Ok(None);
                 };
+                // A callback that runs no code over the tuple's own items
+                // (`starmap(operator.mul, zip(xs, ys))`): no vector, no
+                // general call.
+                if let Object::Tuple(items) = &item {
+                    if !matches!(func, Object::Function(_))
+                        && crate::seqiter::pure_callback_maybe(&func)
+                    {
+                        if let Some(r) = self.pure_callback(&func, items, true) {
+                            return Ok(Some(r));
+                        }
+                    }
+                }
                 let call_args: Vec<Object> = match &item {
                     Object::Tuple(items) => crate::object::cloned_vec(items),
                     other => self.collect_iterable(other, globals)?,
@@ -61939,7 +61970,7 @@ impl Interpreter {
     /// flag) and not delegating, has no cleanup to run — it finishes
     /// without a `GeneratorExit` (and, like CPython's, without unwind
     /// events while no tool observes them). Returns whether it did.
-    fn gen_close_quiet(&mut self, g: &Rc<PyGenerator>) -> bool {
+    pub(crate) fn gen_close_quiet(&mut self, g: &Rc<PyGenerator>) -> bool {
         let Some(boxed) = Self::gen_close_quiet_detached(g) else {
             return false;
         };
@@ -92361,13 +92392,20 @@ unsafe fn core_gen_method(code: &CodeObject, name_idx: u32, top: *mut Object) ->
     // `gen.send(v)`: the unbound method and the generator as its self (the
     // `CALL` passes it as the first argument), with no bound method made;
     // the `CALL` arms resume the generator inline.
-    if name == "send" {
+    // (`gen.close()` likewise: a compiled `CALL` finishes a generator
+    // with no cleanup to run in place.)
+    if name == "send" || (name == "close" && !agen) {
         // SAFETY: the caller's contract.
         let coro = matches!(unsafe { &*top }, Object::Coroutine(_));
+        let f = if name == "send" {
+            gen_send_unbound(coro)
+        } else {
+            gen_close_unbound(coro)
+        };
         // SAFETY: the generator moves up to the self slot, which is free.
         unsafe {
             let gen = top.read();
-            top.write(gen_send_unbound(coro));
+            top.write(f);
             top.add(1).write(gen);
         }
         return true;
@@ -92407,6 +92445,27 @@ pub(crate) fn gen_send_unbound(coro: bool) -> Object {
         .get_or_init(|| {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: if coro { ".u.cor_send" } else { ".u.gen_send" },
+                binds_instance: false,
+                call: Box::new(|_args| {
+                    Err(RuntimeError::Internal(
+                        "unbound generator method must be dispatched via Interpreter::call"
+                            .to_owned(),
+                    ))
+                }),
+                call_kw: None,
+            }))
+        })
+        .clone()
+}
+
+/// The unbound `close` of generators (or coroutines), as
+/// [`gen_send_unbound`] is their `send`.
+pub(crate) fn gen_close_unbound(coro: bool) -> Object {
+    static METHODS: [std::sync::OnceLock<Object>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    METHODS[usize::from(coro)]
+        .get_or_init(|| {
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: if coro { ".u.cor_close" } else { ".u.gen_close" },
                 binds_instance: false,
                 call: Box::new(|_args| {
                     Err(RuntimeError::Internal(
@@ -94574,8 +94633,8 @@ fn star_arg_int(v: &Object) -> Result<i64, RuntimeError> {
 /// instances through `__str__` / `__repr__` (returning `Some(rendered)`),
 /// falling back to the built-in conversion when it returns `None`.
 /// `bytes % args` for the plain conversions (`%d`, `%i`, `%u`, `%x`, `%s`
-/// and `%b` without flags, width or precision, and `%%`) over ints and
-/// `bytes`, straight into the output; `None` for anything else, which the
+/// and `%b` without flags, width or precision, the integer ones also with
+/// a zero flag and a short width, and `%%`) over ints and `bytes`, straight into the output; `None` for anything else, which the
 /// general engine formats (and raises for).
 pub(crate) fn bytes_percent_simple(template: &[u8], value: &Object) -> Option<Vec<u8>> {
     let one;
@@ -94596,21 +94655,51 @@ pub(crate) fn bytes_percent_simple(template: &[u8], value: &Object) -> Option<Ve
             break;
         };
         out.extend_from_slice(&template[i..i + k]);
-        let conv = *template.get(i + k + 1)?;
-        i += k + 2;
+        let mut at = i + k + 1;
+        let mut conv = *template.get(at)?;
         if conv == b'%' {
             out.push(b'%');
+            i = at + 1;
             continue;
         }
+        // (`%04d`, `%3d`: a zero flag and a width of one or two digits, as
+        // a record's fixed-width field is written.)
+        let zero = conv == b'0';
+        if zero {
+            at += 1;
+            conv = *template.get(at)?;
+        }
+        let (mut width, mut digits) = (0usize, 0);
+        while conv.is_ascii_digit() && digits < 2 {
+            width = width * 10 + usize::from(conv - b'0');
+            digits += 1;
+            at += 1;
+            conv = *template.get(at)?;
+        }
+        i = at + 1;
+        let plain = !zero && width == 0;
         match (conv, next.next()?) {
             (b'd' | b'i' | b'u', Object::Int(n)) => {
-                out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes());
+                let mut buf = itoa::Buffer::new();
+                let text = buf.format(*n).as_bytes();
+                if text.len() >= width {
+                    out.extend_from_slice(text);
+                } else if zero {
+                    // (The sign ahead of the zeros.)
+                    let signed = usize::from(*n < 0);
+                    out.extend_from_slice(&text[..signed]);
+                    out.resize(out.len() + width - text.len(), b'0');
+                    out.extend_from_slice(&text[signed..]);
+                } else {
+                    out.resize(out.len() + width - text.len(), b' ');
+                    out.extend_from_slice(text);
+                }
             }
-            (b'x', Object::Int(n)) if *n >= 0 => {
+            (b'x', Object::Int(n)) if *n >= 0 && plain => {
                 use std::io::Write;
                 write!(out, "{n:x}").ok()?;
             }
-            (b's' | b'b', Object::Bytes(b)) => out.extend_from_slice(b),
+            (b's' | b'b', Object::Bytes(b)) if plain => out.extend_from_slice(b),
             _ => return None,
         }
     }
@@ -103743,6 +103832,22 @@ const LEAF_BAIL_LIMIT: u64 = 64;
 /// again (see [`LEAF_BAIL_LIMIT`]): once in this many calls.
 const LEAF_RETRY_EVERY: u64 = 1024;
 
+/// Whether `code`'s frameless evaluations have given up (see
+/// [`LEAF_BAIL_LIMIT`]): a leaf by its verdict whose calls are ordinary
+/// ones but for a retry now and then, so a caller with a direct call to
+/// offer takes it (`fn(*args)` in a memoizing decorator of a recursive
+/// function, whose own name is the decorated wrapper and never evaluates
+/// in line).
+#[inline]
+pub(crate) fn leaf_gave_up(code: &CodeObject) -> bool {
+    let Some(ext) = code_vm_ext_existing(code) else {
+        return false;
+    };
+    let tries = ext.leaf_tries.load(std::sync::atomic::Ordering::Relaxed);
+    let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+    bails >= LEAF_BAIL_LIMIT && bails > done
+}
+
 /// Whether `code` is an effect leaf (a body that stores attributes) the
 /// frame JIT has compiled: its frameless evaluation, which holds the
 /// stores back until the body ends, costs some 1,400 instructions more
@@ -107685,8 +107790,16 @@ fn inherited_eq_payload(o: &Object) -> Option<&Object> {
 /// because neither operand defines any (`x == None`, two instances or two
 /// classes with the default `__eq__`, a `str` against an `int`). `None`
 /// for everything else, which the full path decides.
-#[inline(never)]
+#[inline]
 pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+    plain_compare_at(a, b, op, 0)
+}
+
+/// [`plain_compare`] at `depth` containers down (a list's item, a dict's
+/// value): past a small depth nothing is decided, and the full path, which
+/// counts its recursion, takes over.
+#[inline(never)]
+fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
     use std::cmp::Ordering;
     let by_ord = |ord: Option<Ordering>| match op {
         CompareKind::Eq => ord == Some(Ordering::Equal),
@@ -107713,7 +107826,7 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
         }
         (Object::Bytes(x), Object::Bytes(y)) => return Some(by_ord(Some(x[..].cmp(&y[..])))),
         (Object::Tuple(_), Object::Tuple(_)) | (Object::List(_), Object::List(_)) => {
-            return native_seq_compare(a, b, op, 0);
+            return native_seq_compare(a, b, op, depth);
         }
         // Big ints, against each other or a machine int (one past the
         // machine range is above or below every machine int by its sign).
@@ -107725,7 +107838,7 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
         (Object::Dict(_), Object::Dict(_))
             if matches!(op, CompareKind::Eq | CompareKind::NotEq) =>
         {
-            return native_dict_eq(a, b, 0).map(|eq| eq == (op == CompareKind::Eq));
+            return native_dict_eq(a, b, depth).map(|eq| eq == (op == CompareKind::Eq));
         }
         (Object::Set(_) | Object::FrozenSet(_), Object::Set(_) | Object::FrozenSet(_)) => {
             return native_set_compare(a, b, op);
@@ -107751,7 +107864,7 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
                 return Some(matches!(op, CompareKind::Eq));
             }
             let (x, y) = (Object::Dict(x.clone()), Object::Dict(y.clone()));
-            return native_dict_eq(&x, &y, 0).map(|eq| eq == matches!(op, CompareKind::Eq));
+            return native_dict_eq(&x, &y, depth).map(|eq| eq == matches!(op, CompareKind::Eq));
         }
     }
     // A subclass of a number or a string (`IntEnum`) that inherits their
@@ -107759,7 +107872,7 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
     if let (Object::Instance(_), _) | (_, Object::Instance(_)) = (a, b) {
         let (va, vb) = (inherited_eq_value(a), inherited_eq_value(b));
         if va.is_some() || vb.is_some() {
-            return plain_compare(va.unwrap_or(a), vb.unwrap_or(b), op);
+            return plain_compare_at(va.unwrap_or(a), vb.unwrap_or(b), op, depth);
         }
     }
     // Likewise a list, tuple, set or dict subclass that inherits its
@@ -107768,7 +107881,7 @@ pub(crate) fn plain_compare(a: &Object, b: &Object, op: CompareKind) -> Option<b
     if let (Object::Instance(_), _) | (_, Object::Instance(_)) = (a, b) {
         let (va, vb) = (inherited_eq_payload(a), inherited_eq_payload(b));
         if va.is_some() || vb.is_some() {
-            return plain_compare(va.unwrap_or(a), vb.unwrap_or(b), op);
+            return plain_compare_at(va.unwrap_or(a), vb.unwrap_or(b), op, depth);
         }
     }
     let same = match (eq_class(a)?, eq_class(b)?) {
@@ -107815,7 +107928,7 @@ fn native_dict_eq(a: &Object, b: &Object, depth: u32) -> Option<bool> {
         }
         match (v, w) {
             (Object::Dict(_), Object::Dict(_)) => native_dict_eq(v, w, depth + 1),
-            _ => plain_compare(v, w, CompareKind::Eq),
+            _ => plain_compare_at(v, w, CompareKind::Eq, depth + 1),
         }
     };
     // Two dicts whose keys are the same `str` objects or equal machine
@@ -107968,7 +108081,13 @@ fn native_seq_compare(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Op
             {
                 native_seq_compare(x, y, CompareKind::Eq, depth + 1)?
             }
-            None => return None,
+            // (Any other pair that settles without code: a dict or a set
+            // among a list's items, as parsed JSON or a config holds them,
+            // `None` against a value, an int against a float. A list with
+            // one such item sent the whole comparison, and every level of
+            // it, down the full path: 6,100 instructions for a small
+            // nested config against CPython's 2,100.)
+            None => plain_compare_at(x, y, CompareKind::Eq, depth + 1)?,
         };
         if !eq {
             if matches!(op, CompareKind::Eq | CompareKind::NotEq) {

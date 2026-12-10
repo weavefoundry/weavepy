@@ -7448,6 +7448,78 @@ branch and pull request.
     `__init__` and a setter replaced after warm-up, and class names
     over many classes, after renames and through a visitor whose
     methods come and go.
+  - Pipelines over the `operator` module's callables, memoizing
+    wrappers and a group of standard-library idioms that each left
+    compiled code or ran a Python-level loop, found by a third set of
+    mini programs and per-piece sweeps (`operators` was 2.38 times
+    CPython, `decorators` 1.95). `map(methodcaller("upper"), xs)`
+    called the method through the general call for every item; a
+    drain of a `map` over a list's, tuple's or range's cursor, or
+    over another adapter, now settles the callback once (a leaf
+    builtin, an `itemgetter` or `attrgetter`, or a `methodcaller`
+    whose method is a leaf builtin of the item's kind, remembered by
+    kind) and applies it in place, and `sum`, `reduce` and `starmap`
+    take the same settled callbacks (`operator.and_`, `or_` and `xor`
+    joined the in-place binary operators). A wrapper that looks its
+    arguments up in a dict and calls `fn(*args)` on a miss lost the
+    star call's direct entry whenever the wrapped function had been a
+    pure leaf that later gave up its verdict (a recursive function
+    does on its first deep call); the star-call lanes now treat a
+    function whose leaf evaluation gave up as the compiled body it
+    is. `g.close()` runs at the call site through the same unbound
+    builtin `g.send` uses. `b"name%04d" % n` formats a zero flag and
+    a width in place. `==` of nested lists, tuples and dicts whose
+    elements are containers compares them in one native walk instead
+    of leaving for the general compare at the first nested element.
+    `accumulate` over another adapter, `chain` over ranges, a
+    two-name loop over `product` of two pools or `combinations(xs,
+    2)`, and `zip_longest` past its shorter source step in place.
+    `deque(range(n), maxlen=m)` builds natively from a short range,
+    in tier 2's keyword call as well as the frame JIT's, and
+    `d.extend(range(n))` likewise. A star call of a builtin method
+    whose leaf half declined (`s.union(*maps)` over dicts,
+    `s.intersection(*sets)`, `ChainMap.__len__`'s
+    `set().union(*self.maps)`) runs the method's body in place where
+    it left compiled code. A method read off a constant (`", ".join`
+    kept in a local, `"{} {}".format(*xs)`, `(1, 2, 3).index`) left
+    compiled code at the read because the constant wasn't on the
+    frame's stack yet; it's now put there first. And
+    `OrderedDict.update` (so the constructor too) steps a generator
+    of pairs natively, each pair stored as it arrives, an item that
+    isn't an exact two-item tuple handed back to the Python loop,
+    which goes on from where the generator rests; other iterators'
+    pairs are stored by one native call each. In the container,
+    instructions an iteration (CPython 3.14 in parentheses):
+    `map(methodcaller("upper"), xs)` 3,956 an item to 772 (749);
+    `sum(map(itemgetter("v"), rows))` 9,638 to 6,388 (5,074);
+    `reduce(operator.xor, vs, i)` 8,376 to 2,741 (4,668);
+    `starmap(operator.mul, zip(xs, ys))` 17,129 to 14,396 (5,756);
+    a memoizing wrapper over a recursive function 15,112 to 8,300
+    (8,766); `g.close()` 5,459 to 2,828 (1,563); `b"name%04d" % n`
+    5,366 to 1,177 (1,805); `!=` and `==` of two nested
+    configurations 16,506 to 3,816 (4,279);
+    `list(accumulate(chain(range(5), range(3))))` 23,572 to 10,350
+    (5,638); `sum(a * b for a, b in product(range(4), repeat=2))`
+    25,629 to 15,638 (13,507); `deque(range(10), maxlen=12)` 10,404
+    to 3,186 (3,682), and a program that rotates, extends and reads
+    one 19,381 to 9,153 (5,550); `s.union(*maps)` 6,805 to 3,712
+    (2,288); `s.intersection(*sets)` 8,617 to 5,429 (2,590);
+    `len(chainmap)` 9,809 to 5,212 (3,236); `"{} {}".format(*xs)`
+    3,910 to 2,234 (2,298); `j = ",".join; j(xs)` 3,125 to 1,718
+    (1,343); `OrderedDict((w, len(w)) for w in words)` over eleven
+    words 38,856 to 27,447 (19,383). Still behind and flat: a
+    non-blind `except` in a directly entered callee (a `try:
+    return cache[a]` memo's miss, 6,958 against 3,924), a
+    generator's creation, close and `StopIteration.value`, and
+    `OrderedDict`'s store itself, which keeps two tables (620
+    instructions a new key). `test_operator_pipelines_and_memo_wrappers`
+    covers the settled callbacks over every item kind and their
+    errors, wrappers whose functions change shape, nested equality
+    with elements that define `__eq__`, the adapters mixed with
+    `next`, star calls whose arguments raise or run code, bounded
+    deques from short, long and big ranges, zero-padded bytes
+    formats, and `OrderedDict` sources that yield odd items, raise
+    partway, read the dict or feed themselves.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

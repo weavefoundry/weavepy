@@ -312,6 +312,9 @@ fn binary_fast(args: &[Object], op: BinOpKind) -> Option<Result<Object, RuntimeE
                 B::Add => x.checked_add(*y),
                 B::Sub => x.checked_sub(*y),
                 B::Mult => x.checked_mul(*y),
+                B::BitAnd => Some(x & y),
+                B::BitOr => Some(x | y),
+                B::BitXor => Some(x ^ y),
                 _ => None,
             };
             Some(match r {
@@ -344,6 +347,9 @@ const BINARY_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
     ("pow", |a| binary_fast(a, BinOpKind::Pow)),
     ("lshift", |a| binary_fast(a, BinOpKind::LShift)),
     ("rshift", |a| binary_fast(a, BinOpKind::RShift)),
+    ("and_", |a| binary_fast(a, BinOpKind::BitAnd)),
+    ("or_", |a| binary_fast(a, BinOpKind::BitOr)),
+    ("xor", |a| binary_fast(a, BinOpKind::BitXor)),
 ];
 
 /// The leaf halves of the unary and comparison functions: a plain int or

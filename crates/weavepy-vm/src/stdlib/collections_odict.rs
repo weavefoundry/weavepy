@@ -745,6 +745,13 @@ fn od_keys_equal(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `OrderedDict` (in its order), or a `list`/`tuple` of exact two-item
 /// tuples and lists. The caller vouches that `self`'s class keeps the
 /// native `__setitem__`. `False` (nothing done) for every other shape.
+///
+/// A generator (`OrderedDict((k, f(k)) for k in keys)`) is stepped here,
+/// each `(key, value)` tuple stored as it comes: `True` once it ends,
+/// `False` when its body can't step in place (the caller's loop goes on
+/// from where the generator rests), or a one-item tuple of an item taken
+/// that isn't such a pair, for the caller to store by the general steps
+/// before its loop.
 fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
     let [od, other] = args else {
         return Err(type_error(
@@ -752,6 +759,9 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
         ));
     };
     receiver(args, "update")?;
+    if let Object::Generator(g) = other {
+        return od_drain_generator(od, g);
+    }
     let pairs: Vec<(Object, Object)> = match other {
         Object::Dict(d) if od_dict_into(od, d) => return Ok(Object::Bool(true)),
         Object::Dict(d) => d
@@ -807,6 +817,63 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
         od_setitem(&[od.clone(), k, v])?;
     }
     Ok(Object::Bool(true))
+}
+
+/// [`od_update_fast`] of a generator: its yields by the fast step
+/// (`Interpreter::generator_next_fast`, which declines with nothing run
+/// when anything observes frames), a pair's store by the leaf half where
+/// it takes the key and the full store otherwise. (The caller's loop in
+/// Python tested, unpacked and stored each pair for 2,000 instructions
+/// against CPython's 800.)
+fn od_drain_generator(
+    od: &Object,
+    g: &Rc<crate::object::PyGenerator>,
+) -> Result<Object, RuntimeError> {
+    if g.kind != crate::object::CoroutineKind::Generator {
+        return Ok(Object::Bool(false));
+    }
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return Ok(Object::Bool(false));
+    };
+    loop {
+        // SAFETY: published by the enclosing VM frame on this thread; the
+        // borrow ends with the step.
+        let item = match unsafe { &mut *ptr }.generator_next_fast(g, false) {
+            None => return Ok(Object::Bool(false)),
+            Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => {
+                return Ok(Object::Bool(true));
+            }
+            Some(Err(e)) => return Err(e),
+            Some(Ok(item)) => item,
+        };
+        let pair = match &item {
+            Object::Tuple(t) if t.len() == 2 => [od.clone(), t[0].clone(), t[1].clone()],
+            _ => return Ok(Object::new_tuple_array([item])),
+        };
+        drop(item);
+        if od_setitem_leaf(&pair).is_none() {
+            od_setitem(&pair)?;
+        }
+    }
+}
+
+/// `store_pair(self, pair)`: `self[key] = value` for `pair` an exact
+/// `(key, value)` tuple whose key the store's leaf half takes
+/// ([`od_setitem_leaf`]): `True`, stored; `False`, nothing done, for
+/// anything else. No Python code runs. For `update`'s loop over an
+/// iterator of pairs (`OrderedDict((k, f(k)) for k in keys)`), whose
+/// type test, unpacking and store of each pair in Python cost 2,400
+/// instructions against CPython's 800. The caller vouches that `self`'s
+/// class keeps the native `__setitem__`.
+fn od_store_pair(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [od @ Object::Instance(inst), Object::Tuple(t)] = args else {
+        return Ok(Object::Bool(false));
+    };
+    if t.len() != 2 || !is_odict_class(inst.cls_raw()) {
+        return Ok(Object::Bool(false));
+    }
+    let done = od_setitem_leaf(&[od.clone(), t[0].clone(), t[1].clone()]);
+    Ok(Object::Bool(matches!(done, Some(Ok(_)))))
 }
 
 /// `dst.update(src)` for an empty `dst` (`od.copy()`'s fresh one) and an
@@ -1296,13 +1363,15 @@ pub(crate) fn exports() -> Vec<(&'static str, &'static str, Body, Option<Kw>)> {
         ("od_setdefault", "setdefault", od_setdefault, None),
         ("od_keys_equal", "keys_equal", od_keys_equal, None),
         ("od_update_fast", "update_fast", od_update_fast, None),
+        ("od_store_pair", "store_pair", od_store_pair, None),
         ("install_odict", "install_odict", install_odict, None),
     ]
 }
 
 /// The exports whose whole body runs no Python code (receiver checks,
 /// iterator and view construction).
-pub(crate) const LEAVES: [&str; 11] = [
+pub(crate) const LEAVES: [&str; 12] = [
+    "od_store_pair",
     "od_iter",
     "od_reversed",
     "od_keys",

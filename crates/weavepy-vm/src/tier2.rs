@@ -13089,6 +13089,42 @@ unsafe fn call_dyn_impl(
             }
         }
     }
+    // `deque(xs, maxlen=5)`: a class whose pure constructor takes its
+    // keywords in their parameters' places (see
+    // `Interpreter::core_pure_new_kw`), as the frame JIT's `CALL_KW`
+    // builds it. (The general call below ran the class's `__init__` in
+    // Python: 7,000 instructions against the lane's 1,500.)
+    if kwc > 0 && (argc + kwc) as usize <= 4 {
+        if let Object::Type(t) = &callee {
+            if t.pure_new_kw.get().is_some() {
+                // SAFETY: per the function contract, the activation keeps
+                // its code object alive.
+                let code = unsafe { &*ctx.code_ptr };
+                if let Some(names_obj @ Object::Tuple(name_items)) =
+                    crate::code_const_objects(code).get(names as usize)
+                {
+                    let n = (argc + kwc) as usize;
+                    if name_items.len() == kwc as usize {
+                        let mut ops = [const { Object::None }; 7];
+                        ops[0] = callee.clone();
+                        ops[1] = Object::Unbound;
+                        for (j, slot) in ops[2..2 + n].iter_mut().enumerate() {
+                            // SAFETY: native code wrote `argc + kwc` entries.
+                            let (bits, tag) =
+                                unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                            *slot = unpack_pins(bits, tag, &ctx.pins);
+                        }
+                        ops[2 + n] = names_obj.clone();
+                        if let Some(v) =
+                            crate::Interpreter::core_pure_new_kw(&ops[..n + 3], argc as usize)
+                        {
+                            return dyn_leaf_result(jf, ctx, v, int_result);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // A keyword call of a warm pure leaf evaluates frameless on its
     // marshaled values (no Python runs, so nothing needs revalidating).
     // It isn't counted against the native driver, though the frame JIT

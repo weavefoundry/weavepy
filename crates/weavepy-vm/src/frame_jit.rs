@@ -11916,13 +11916,19 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         if s.builtin_recv == u8::MAX {
             if let r @ (Object::Generator(_) | Object::Coroutine(_)) = &*top {
                 let code = &*s.code;
-                let send = code
+                let name = code
                     .instructions
                     .get(s.pc as usize)
                     .and_then(|i| code.names.get(i.arg as usize))
-                    .is_some_and(|n| n == "send");
-                if send {
-                    let f = crate::gen_send_unbound(matches!(r, Object::Coroutine(_)));
+                    .map_or("", |n| n.as_str());
+                // (`gen.close()` likewise: see `h_call`'s lane.)
+                if name == "send" || name == "close" {
+                    let coro = matches!(r, Object::Coroutine(_));
+                    let f = if name == "send" {
+                        crate::gen_send_unbound(coro)
+                    } else {
+                        crate::gen_close_unbound(coro)
+                    };
                     // (The kind's method lives as long as the process, so
                     // its words need no count of their own.)
                     s.builtin = std::ptr::from_ref(&f).cast::<[u64; 2]>().read();
@@ -21488,6 +21494,26 @@ unsafe extern "C" fn h_call(
                 return gen_call(st, pc, start, len);
             }
         }
+        // `gen.close()` of a generator with no cleanup to run (one never
+        // started, or resting at a yield under no handler of its own):
+        // finished here, as `Interpreter::gen_method_close` finishes it
+        // (the call otherwise left compiled code for the dispatch: 3,900
+        // instructions against CPython's 1,560 for a close).
+        if argc == 0 {
+            if let (Object::Builtin(b), Object::Generator(g) | Object::Coroutine(g)) =
+                (&*base.add(start), &*base.add(start + 1))
+            {
+                if b.name.len() == 12
+                    && matches!(b.name, ".u.gen_close" | ".u.cor_close")
+                    && (*st.interp.cast_mut()).gen_close_quiet(g)
+                {
+                    crate::release_run(base.add(start), 2);
+                    base.add(start).write(Object::None);
+                    st.len = start + 1;
+                    return 0;
+                }
+            }
+        }
         // `gen.send(v)`: likewise, with the value sent in.
         if argc == 1
             && !st.sw.is_null()
@@ -24368,7 +24394,9 @@ unsafe fn spread_direct(
             };
             if bm.redispatch_descriptor
                 || !matches!(&bm.function, Object::Function(f)
-                    if !crate::fn_is_leaf(f) || effect_leaf_body(f, n + 1))
+                    if !crate::fn_is_leaf(f)
+                        || crate::leaf_gave_up(&*f.code.as_ptr())
+                        || effect_leaf_body(f, n + 1))
             {
                 return None;
             }
@@ -24487,6 +24515,9 @@ unsafe fn spread_function(
         // `effect_leaf_body`.)
         let takes = match &*base.add(start) {
             Object::Function(f) if !crate::fn_is_leaf(f) => true,
+            // (One whose evaluations gave up: `spread_leaf`, ahead of
+            // this, counts its skipped calls and retries.)
+            Object::Function(f) if crate::leaf_gave_up(&*f.code.as_ptr()) => true,
             Object::Function(f) => {
                 let n = match &*base.add(start + 2) {
                     Object::Tuple(t) => Some(t.len()),
@@ -24748,6 +24779,30 @@ unsafe fn spread_native(st: &mut State, pc: usize, start: usize) -> Option<u32> 
                 None => unreachable!("a leaf kind"),
             };
             let Some(r) = r else {
+                // Declined by the leaf half (`s.union(*maps)` of dicts,
+                // `s.intersection(*sets)` of several): the body in place,
+                // as the lane below runs a builtin with no half. (The call
+                // left compiled code otherwise: 6,800 instructions against
+                // CPython's 2,300.)
+                let (rc, recv) = match &*base.add(start) {
+                    Object::Builtin(rc) => (Some(rc), None),
+                    Object::BoundMethod(bm) => match &bm.function {
+                        Object::Builtin(rc) => (Some(rc), Some(&bm.receiver)),
+                        _ => (None, None),
+                    },
+                    _ => (None, None),
+                };
+                let lane = rc.and_then(|rc| {
+                    Interpreter::builtin_lane_of(rc, recv)
+                        .filter(|via| recv.is_none_or(|r| crate::lane_recv_ok(rc, r, *via)))
+                });
+                if let Some(via_call) = lane {
+                    let r = native_body_here(st, pc, start, len, f, via_call);
+                    let interp = &mut *st.interp.cast_mut();
+                    interp.release(spread);
+                    interp.release(mapping);
+                    return Some(r);
+                }
                 // Declined: the operands as they were.
                 for k in start + 2..len {
                     drop(base.add(k).read());
@@ -34447,11 +34502,18 @@ impl<'a> Lower<'a> {
             self.flush();
         }
         let item = self.pop();
-        if !matches!(item, Item::Local(_) | Item::Mem(_)) {
-            self.push(item);
-            self.exit(INTERP, pc);
-            return false;
-        }
+        // A receiver that isn't in memory yet, a constant (`", ".join`
+        // read as a value, `"{} {}".format` ahead of a star call, `(1, 2,
+        // 3).index`): on the frame's stack first, where the helper reads
+        // any other. (The read left compiled code before, every time:
+        // 3,100 instructions against CPython's 1,300.)
+        let item = if matches!(item, Item::Local(_) | Item::Mem(_)) {
+            item
+        } else {
+            let s = self.depth;
+            self.materialize(item, s);
+            Item::Mem(s)
+        };
         self.load_attr_shared(pc, item)
     }
 

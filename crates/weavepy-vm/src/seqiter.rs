@@ -338,6 +338,139 @@ impl Interpreter {
         cursor_end_quietly(src).map(|_| Ok(true))
     }
 
+    /// [`Self::seq_drain`]'s `map(f, xs)` over the plain cursor or the
+    /// adapter `src` for a callback settled once as `how` (see [`MapCall`]:
+    /// `list(map(methodcaller("strip"), lines))`, `sorted(map(itemgetter(
+    /// "v"), rows))`): each item through the settled call in place. The
+    /// first item it declines (an instance, a method that isn't a leaf, a
+    /// missing key) takes the full call, which may run code, and the rest
+    /// go to the general drain from there (`None`). Before, each item read
+    /// the callable's fields by name and classified it again: a
+    /// methodcaller over strings cost 1,650 instructions an item against
+    /// CPython's 750.
+    fn map_settled_cursor_drain(
+        &mut self,
+        func: &Object,
+        how: &MapCall,
+        src: &Object,
+        out: &mut Vec<Object>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<bool, RuntimeError>> {
+        use crate::object::PyIterator;
+        if let Object::Iter(c) = src {
+            if let Some(n) = c.try_borrow().ok().and_then(|c| c.remaining()) {
+                out.reserve(n);
+            }
+        }
+        loop {
+            let v = match src {
+                // SAFETY: a step that runs no code, ending here.
+                Object::Iter(c) => {
+                    match (unsafe { c.peek_mut() }).and_then(PyIterator::pure_next) {
+                        Some(v) => v,
+                        None => break,
+                    }
+                }
+                // Another adapter (`map(up, map(get, rows))`): its steps
+                // that run no code, its end the drain's; a step that needs
+                // the interpreter is the general drain's from here.
+                Object::LazyIter(inner) => match self.lazy_core_next(inner) {
+                    Some(Some(v)) => v,
+                    Some(None) => return Some(Ok(true)),
+                    None => return None,
+                },
+                _ => return None,
+            };
+            match self.map_call_apply(how, &v) {
+                Some(r) => {
+                    self.release(v);
+                    out.push(r);
+                }
+                None => {
+                    return match self.seq_call1(func, v, globals) {
+                        Ok(r) => {
+                            out.push(r);
+                            None
+                        }
+                        // (A callback's `StopIteration` ends the drain, as
+                        // it ends a step.)
+                        Err(e) if is_stop_iteration(&e) => Some(Ok(true)),
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+            }
+        }
+        cursor_end_quietly(src).map(|_| Ok(true))
+    }
+
+    /// `func` as a `map`'s callback of one argument settled once for a
+    /// drain or a fold (see [`MapCall`]); `None` for a callback that
+    /// isn't one of its kinds.
+    pub(crate) fn map_call_of(&self, func: &Object) -> Option<MapCall> {
+        match func {
+            Object::Builtin(b) => Some(MapCall::Leaf(self.leaf_call_kind(b)?, b.clone())),
+            Object::Instance(inst) => {
+                if let Some(shape) = Self::getter_part(inst) {
+                    return Some(MapCall::Part(shape));
+                }
+                if !Self::is_methodcaller(inst) {
+                    return None;
+                }
+                let (name @ Object::Str(_), stored) =
+                    crate::stdlib::operator_accel::methodcaller_parts(inst)?
+                else {
+                    return None;
+                };
+                if !matches!(&stored, Object::Tuple(t) if t.len() <= 2) {
+                    return None;
+                }
+                Some(MapCall::Method {
+                    name,
+                    stored,
+                    found: std::cell::RefCell::new(None),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `how`'s call of `v`, run in place: `None`, nothing having happened,
+    /// for an item the settled call declines or would raise on.
+    #[inline]
+    pub(crate) fn map_call_apply(&self, how: &MapCall, v: &Object) -> Option<Object> {
+        match how {
+            MapCall::Leaf(kind, b) => self
+                .leaf_builtin_call(*kind, b, std::slice::from_ref(v))?
+                .ok(),
+            MapCall::Part(shape) => crate::part_value(shape, v),
+            MapCall::Method {
+                name,
+                stored,
+                found,
+            } => {
+                let (Object::Str(name), Object::Tuple(stored)) = (name, stored) else {
+                    return None;
+                };
+                let kind_of = std::mem::discriminant(v);
+                let mut found = found.try_borrow_mut().ok()?;
+                if !matches!(&*found, Some((k, _, _)) if *k == kind_of) {
+                    *found = self.leaf_builtin_method(v, name).and_then(|m| {
+                        let kind = self.leaf_call_kind(&m)?;
+                        Some((kind_of, m, kind))
+                    });
+                }
+                let (_, m, kind) = found.as_ref()?;
+                match &stored[..] {
+                    [] => self.leaf_builtin_call(*kind, m, std::slice::from_ref(v)),
+                    [a] => self.leaf_builtin_call(*kind, m, &[v.clone(), a.clone()]),
+                    [a, b] => self.leaf_builtin_call(*kind, m, &[v.clone(), a.clone(), b.clone()]),
+                    _ => None,
+                }?
+                .ok()
+            }
+        }
+    }
+
     /// Drain a builtin adapter into `out` (`list(map(f, xs))`, `sorted`,
     /// `sum`, ...): `false` when `l` is another kind, nothing consumed.
     /// A `map` or `filter` over one source can't change its callback or
@@ -367,6 +500,38 @@ impl Interpreter {
         if let Some((b, src)) = leaf_cursor {
             if let Some(kind) = self.leaf_call_kind(&b) {
                 if let Some(done) = self.map_leaf_cursor_drain(&b, kind, &src, out, globals) {
+                    return done;
+                }
+            }
+        }
+        // `map(f, xs)` of an `operator` getter or methodcaller over such
+        // a cursor, its call settled once likewise.
+        // SAFETY: a read that runs no code, ending with the match.
+        let settled_cursor = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map {
+                func: func @ Object::Instance(_),
+                iters,
+                ..
+            }) => match iters.as_slice() {
+                [src @ (Object::Iter(_) | Object::LazyIter(_))] => {
+                    Some((func.clone(), src.clone()))
+                }
+                _ => None,
+            },
+            // (A leaf builtin over another adapter: `map(len, map(...))`.)
+            Some(LazyIterKind::Map {
+                func: func @ Object::Builtin(_),
+                iters,
+                ..
+            }) => match iters.as_slice() {
+                [src @ Object::LazyIter(_)] => Some((func.clone(), src.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((func, src)) = settled_cursor {
+            if let Some(how) = self.map_call_of(&func) {
+                if let Some(done) = self.map_settled_cursor_drain(&func, &how, &src, out, globals) {
                     return done;
                 }
             }
@@ -2153,8 +2318,8 @@ fn chain_pure_ready(source: Option<&Object>, active: Option<&Object>) -> bool {
 
 /// `chain`'s next item where no code runs: the current source's, a plain
 /// cursor's; or, that one spent (or none begun), the first item of the
-/// next source, an exact list or tuple with items that a plain cursor
-/// over the sources holds next. `None`, touching nothing, otherwise.
+/// next source, an exact list or tuple or a machine range with items
+/// that a plain cursor over the sources holds next. `None`, touching nothing, otherwise.
 /// (Releasing a spent cursor frees nothing: its sequence is held
 /// elsewhere.)
 fn chain_pure_next(source: &mut Option<Object>, active: &mut Option<Object>) -> Option<Object> {
@@ -2197,6 +2362,9 @@ fn chain_next_source(source: Option<&Object>) -> Option<(&Rc<RefCell<PyIterator>
         // SAFETY: a read that runs no code.
         Object::List(l) => unsafe { l.peek() }.is_some_and(|v| !v.is_empty()),
         Object::Tuple(t) => !t.is_empty(),
+        // (A machine range, `chain(range(5), range(3))`: one with no item
+        // gives the caller's peek none, and nothing is taken.)
+        Object::Range(r) => r.big.is_none(),
         _ => false,
     };
     nonempty.then_some((sources, next))
@@ -2539,6 +2707,63 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
             if let [Some(a), Some(b)] = iters.as_slice() {
                 return cursor_pair(a, b);
             }
+        }
+        // A `product` of two pools (`for a, b in product(xs, ys)`): the
+        // next pair by its indices, the last index turning first, as
+        // `machine_step` advances them (its end, and the first step of
+        // an empty pool, are that step's). The tuple it built for each
+        // pair was unpacked and dropped at once.
+        if let LazyIterKind::Product {
+            pools,
+            indices,
+            started,
+            stopped: false,
+        } = st
+        {
+            let [p, q] = pools.as_slice() else {
+                return None;
+            };
+            if !*started {
+                if p.is_empty() || q.is_empty() {
+                    return None;
+                }
+                *started = true;
+                indices.clear();
+                indices.resize(2, 0);
+            } else if indices[1] + 1 < q.len() {
+                indices[1] += 1;
+            } else if indices[0] + 1 < p.len() {
+                indices[0] += 1;
+                indices[1] = 0;
+            } else {
+                return None;
+            }
+            return Some((p[indices[0]].clone(), q[indices[1]].clone()));
+        }
+        // `combinations(xs, 2)`, likewise.
+        if let LazyIterKind::Combinations {
+            pool,
+            r: 2,
+            indices,
+            started,
+            stopped: false,
+        } = st
+        {
+            let n = pool.len();
+            if indices.len() != 2 || n < 2 {
+                return None;
+            }
+            if !*started {
+                *started = true;
+            } else if indices[1] + 1 < n {
+                indices[1] += 1;
+            } else if indices[0] + 2 < n {
+                indices[0] += 1;
+                indices[1] = indices[0] + 1;
+            } else {
+                return None;
+            }
+            return Some((pool[indices[0]].clone(), pool[indices[1]].clone()));
         }
         return None;
     };
@@ -3281,6 +3506,42 @@ fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
     }
 }
 
+/// One step of the adapter `l`, another adapter's source, when its kind
+/// steps without the interpreter (a `chain`, an `islice`, a `count`, a
+/// `zip` of plain cursors, the `itertools` state machines): as
+/// [`Interpreter::lazy_core_next`] routes those kinds. `None`, nothing
+/// consumed, for a kind with a callback or a step that needs the general
+/// path.
+#[cfg(feature = "jit")]
+fn nested_pure_next(l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
+    // SAFETY: the steps below run no code; `l` is a source's own cell,
+    // distinct from the adapter's that the caller views.
+    let st = unsafe { l.state.peek_mut() }?;
+    match st {
+        LazyIterKind::Islice { .. }
+        | LazyIterKind::Chain { .. }
+        | LazyIterKind::Count { .. }
+        | LazyIterKind::Cycle { .. } => match lazy_hot_step(st) {
+            Some(v) => Some(Some(v)),
+            None => itertools_pure_next(l),
+        },
+        LazyIterKind::Zip { .. } => lazy_pure_next(l),
+        LazyIterKind::Map { .. }
+        | LazyIterKind::Filter { .. }
+        | LazyIterKind::StarMap { .. }
+        | LazyIterKind::TakeWhile { .. }
+        | LazyIterKind::DropWhile { .. }
+        | LazyIterKind::FilterFalse { .. }
+        | LazyIterKind::Enumerate { .. }
+        | LazyIterKind::GroupBy { .. }
+        | LazyIterKind::Grouper { .. }
+        | LazyIterKind::Accumulate { func: Some(_), .. }
+        | LazyIterKind::CallIter { .. }
+        | LazyIterKind::Ahead { .. } => None,
+        _ => itertools_pure_next(l),
+    }
+}
+
 /// Put `v`, an item taken from the adapter source at `src`, back ahead
 /// of it: the source becomes a [`LazyIterKind::Ahead`] of the two (the
 /// one already there, emptied by the step that took `v`, is refilled, so
@@ -3540,7 +3801,11 @@ fn chain_stop_quietly(l: &PyLazyIter) -> bool {
                         || match cur {
                             PyIterator::Tuple { items, .. } => {
                                 crate::shared_value::ThinArc::strong_count(items) > 1
-                                    || items.iter().all(|x| plain_value(x) || held_elsewhere(x))
+                                    || items.iter().all(|x| {
+                                        plain_value(x)
+                                            || held_elsewhere(x)
+                                            || matches!(x, Object::Range(_))
+                                    })
                             }
                             _ => quiet_cursor_items(c),
                         })
@@ -4825,6 +5090,44 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             if cursor_at_end(source) {
                 return Some(None);
             }
+            // Over another adapter whose step runs no code
+            // (`accumulate(chain(xs, ys))`): its item taken, and put back
+            // ahead of it when the sum isn't one of these (the general
+            // step then takes it as its own). Each total went through the
+            // general step before, the chain's item through another:
+            // 2,900 instructions an item against CPython's 700.
+            #[cfg(feature = "jit")]
+            if let Object::LazyIter(inner) = &*source {
+                if matches!(total, Some(v) if !matches!(v, Object::Int(_) | Object::Float(_))) {
+                    return None;
+                }
+                let item = match nested_pure_next(inner) {
+                    Some(Some(v)) => v,
+                    Some(None) => return Some(None),
+                    // (A `chain` at its end, ended as its own step ends
+                    // it when that runs nothing.)
+                    None => {
+                        // SAFETY: a read that runs no code.
+                        let chain = matches!(
+                            unsafe { inner.state.peek() },
+                            Some(LazyIterKind::Chain { .. })
+                        );
+                        return (chain && chain_stop_quietly(inner)).then_some(None);
+                    }
+                };
+                let next = match (&*total, &item) {
+                    (None, _) => Some(item.clone()),
+                    (Some(Object::Int(a)), Object::Int(b)) => a.checked_add(*b).map(Object::Int),
+                    (Some(Object::Float(a)), Object::Float(b)) => Some(Object::Float(a + b)),
+                    _ => None,
+                };
+                let Some(next) = next else {
+                    put_ahead(source, item);
+                    return None;
+                };
+                *total = Some(next.clone());
+                return Some(Some(next));
+            }
             let Object::Iter(c) = source else {
                 return None;
             };
@@ -4944,6 +5247,23 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
                 if let Some((x, y)) = cursor_pair(a, b) {
                     return Some(Some(Object::new_tuple_array([x, y])));
                 }
+            }
+            // One of two sources finished on an earlier step: the other's
+            // item beside the fill value.
+            match iters.as_slice() {
+                [Some(Object::Iter(a)), None] => {
+                    if let Some(x) = cursor_peek(a) {
+                        cursor_advance(a)?;
+                        return Some(Some(Object::new_tuple_array([x, fillvalue.clone()])));
+                    }
+                }
+                [None, Some(Object::Iter(b))] => {
+                    if let Some(y) = cursor_peek(b) {
+                        cursor_advance(b)?;
+                        return Some(Some(Object::new_tuple_array([fillvalue.clone(), y])));
+                    }
+                }
+                _ => {}
             }
             // (A source passed twice, `zip_longest(it, it)`, steps twice:
             // the general step's.)
@@ -7361,6 +7681,35 @@ fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     cur.pure_skip().then_some(())
 }
 
+/// A `map`'s callback of one argument, settled once for a whole drain or
+/// fold instead of classified at every item
+/// ([`Interpreter::map_call_of`]).
+pub(crate) enum MapCall {
+    /// A leaf builtin's body, by its kind (`len`, `str.upper`).
+    Leaf(LeafKind, Rc<BuiltinFn>),
+    /// The one part an `operator.itemgetter` or `attrgetter` reads.
+    Part(crate::PartShape),
+    /// An `operator.methodcaller` of a name and at most two positional
+    /// arguments, no keywords: the builtin method's leaf body found for
+    /// the last item's kind of value.
+    Method {
+        name: Object,
+        stored: Object,
+        found:
+            std::cell::RefCell<Option<(std::mem::Discriminant<Object>, Rc<BuiltinFn>, LeafKind)>>,
+    },
+}
+
+impl MapCall {
+    /// Whether nothing a program does can change what the callback calls
+    /// (a builtin's body; a getter's or methodcaller's fields are its
+    /// instance's slots, which code that runs between items could store
+    /// to).
+    pub(crate) fn fixed(&self) -> bool {
+        matches!(self, MapCall::Leaf(..))
+    }
+}
+
 /// Whether [`Interpreter::pure_callback`] could run `func` at all: not a
 /// Python function (or a method over one) whose code isn't a pure leaf,
 /// one load where that verdict is recorded.
@@ -7645,7 +7994,12 @@ impl Interpreter {
                 // An `operator.methodcaller` whose method is a pure-leaf
                 // Python function of the item's plain class: evaluated in
                 // place with the item first, then the stored arguments.
-                if Self::is_methodcaller(inst) {
+                // (Any other item, a `str` or a list say, is the
+                // registered half's below: its builtin method's leaf body.
+                // Declining here sent `map(methodcaller("upper"), names)`
+                // through the attribute read, a bound method and the
+                // general call for every item.)
+                if matches!(a, Object::Instance(_)) && Self::is_methodcaller(inst) {
                     let (f, stored) = crate::stdlib::operator_accel::methodcaller_target(inst, a)?;
                     let Object::Tuple(stored) = &stored else {
                         return None;
@@ -8852,41 +9206,39 @@ impl Interpreter {
         }
     }
 
-    /// A `map` of a leaf builtin over one plain sequence cursor
-    /// (`sum(map(len, words))`): the builtin's kind settled once, for
-    /// [`Self::lazy_map_leaf_step`].
+    /// A `map` over one plain sequence cursor whose callback settles
+    /// once (`sum(map(len, words))`, `sum(map(itemgetter("v"), rows))`),
+    /// for [`Self::lazy_map_leaf_step`].
     pub(crate) fn lazy_map_leaf_hoist(
         &self,
         l: &PyLazyIter,
-    ) -> Option<(LeafKind, Rc<BuiltinFn>, Rc<RefCell<PyIterator>>)> {
+    ) -> Option<(MapCall, Rc<RefCell<PyIterator>>)> {
         // SAFETY: a read that runs no code; the view ends here.
-        let (b, c) = match unsafe { l.state.peek() }? {
+        let (func, c) = match unsafe { l.state.peek() }? {
             LazyIterKind::Map {
-                func: Object::Builtin(b),
+                func: func @ (Object::Builtin(_) | Object::Instance(_)),
                 iters,
                 ..
             } => match iters.as_slice() {
-                [Object::Iter(c)] => (b.clone(), c.clone()),
+                [Object::Iter(c)] => (func.clone(), c.clone()),
                 _ => return None,
             },
             _ => return None,
         };
-        Some((self.leaf_call_kind(&b)?, b, c))
+        Some((self.map_call_of(&func)?, c))
     }
 
     /// The next item of a hoisted `map` (see [`Self::lazy_map_leaf_hoist`]):
-    /// the builtin's result, its item taken; `None`, nothing taken, at the
-    /// end or a call the leaf body declines (the adapter's own step goes
+    /// the callback's result, its item taken; `None`, nothing taken, at the
+    /// end or a call the settled one declines (the adapter's own step goes
     /// on from there).
     pub(crate) fn lazy_map_leaf_step(
         &self,
-        h: &(LeafKind, Rc<BuiltinFn>, Rc<RefCell<PyIterator>>),
+        h: &(MapCall, Rc<RefCell<PyIterator>>),
     ) -> Option<Object> {
-        let (kind, b, c) = h;
+        let (how, c) = h;
         let v = cursor_peek(c)?;
-        let Some(Ok(r)) = self.leaf_builtin_call(*kind, b, std::slice::from_ref(&v)) else {
-            return None;
-        };
+        let r = self.map_call_apply(how, &v)?;
         cursor_advance(c)?;
         Some(r)
     }

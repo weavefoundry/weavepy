@@ -87,6 +87,7 @@ from _weave_collections import (
     od_items as _od_items,
     od_keys as _od_keys,
     od_setitem as _od_setitem,
+    od_store_pair as _od_store_pair,
     od_update_fast as _od_update_fast,
     od_values as _od_values,
     odv_items_iter as _odv_items_iter,
@@ -694,8 +695,13 @@ class OrderedDict(dict):
         # class keeping the native `__setitem__` takes the common sources
         # natively.
         if type(self).__setitem__ is _od_setitem:
-            if not _od_update_fast(self, other):
-                self.__update_from(other)
+            done = _od_update_fast(self, other)
+            if done is not True:
+                # (A generator's item the native loop took but couldn't
+                # store comes back in a tuple.)
+                if done is not False:
+                    self.__store_pair(done[0])
+                self.__update_from(other, _od_store_pair)
             if kwds:
                 _od_update_fast(self, kwds)
             return
@@ -703,7 +709,7 @@ class OrderedDict(dict):
         for key, value in kwds.items():
             self[key] = value
 
-    def __update_from(self, other):
+    def __update_from(self, other, store=None):
         if type(other) is dict:
             for key, value in list(other.items()):
                 self[key] = value
@@ -716,25 +722,35 @@ class OrderedDict(dict):
         items = getattr(other, "items", None)
         if items is not None:
             other = items()
+        if store is not None:
+            # (The native `__setitem__`: an exact pair with a plain key
+            # is stored by one native call, anything else as below.)
+            for pair in other:
+                if not store(self, pair):
+                    self.__store_pair(pair)
+            return
         for pair in other:
-            # (A 2-tuple, the common pair, unpacks as the steps below
-            # would; anything else goes through them for their errors.)
+            # (A 2-tuple, the common pair, unpacks as `__store_pair`
+            # would; anything else goes through it for its errors.)
             if type(pair) is tuple and len(pair) == 2:
                 key, value = pair
                 self[key] = value
                 continue
-            it = iter(pair)
-            try:
-                key = next(it)
-            except StopIteration:
-                raise ValueError("need more than 0 values to unpack") from None
-            try:
-                value = next(it)
-            except StopIteration:
-                raise ValueError("need more than 1 value to unpack") from None
-            for _ in it:
-                raise ValueError("too many values to unpack (expected 2)")
-            self[key] = value
+            self.__store_pair(pair)
+
+    def __store_pair(self, pair):
+        it = iter(pair)
+        try:
+            key = next(it)
+        except StopIteration:
+            raise ValueError("need more than 0 values to unpack") from None
+        try:
+            value = next(it)
+        except StopIteration:
+            raise ValueError("need more than 1 value to unpack") from None
+        for _ in it:
+            raise ValueError("too many values to unpack (expected 2)")
+        self[key] = value
 
     def update(self, other=(), /, **kwds):
         self.__update(other, kwds)

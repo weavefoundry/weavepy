@@ -742,6 +742,32 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                     return Ok(Object::None);
                 }
             }
+            // A range of a few items (`deque(range(10), maxlen=12)`, whose
+            // `__init__` extends with it): its items read by a cursor that
+            // runs no code and can't fail midway, then taken in at once
+            // like a tuple's. (A longer one steps below, so a bounded
+            // deque never holds a source's worth.)
+            if let [recv @ Object::Instance(_), src @ Object::Range(_)] = a {
+                const AT_ONCE: usize = 1024;
+                if let Ok(mut cur) = src.make_iter() {
+                    let mut items = Vec::new();
+                    while items.len() <= AT_ONCE {
+                        match cur.pure_next() {
+                            Some(v) => items.push(v),
+                            None => break,
+                        }
+                    }
+                    if items.len() <= AT_ONCE && cur.plain_at_end() {
+                        let items = Object::new_tuple(items);
+                        let side = Object::Bool(left);
+                        if let Object::Bool(true) =
+                            deque_extend_items(&[recv.clone(), items, side])?
+                        {
+                            return Ok(Object::None);
+                        }
+                    }
+                }
+            }
             let interp = crate::builtins::reentrant_interp()?;
             let globals = interp.builtins_dict();
             // Any other iterable (a generator, a range, a dict's keys):
@@ -2076,11 +2102,26 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
         None => Vec::new(),
         Some(Object::List(l)) => kept(&l.try_borrow().ok()?),
         Some(Object::Tuple(t)) => kept(t),
-        // An unbounded deque of a range's ints or a string's characters,
-        // as iterating them yields them (a range too long to hold is
-        // `__init__`'s to report).
-        Some(r @ Object::Range(_)) if matches!(maxlen, Object::None) => {
-            crate::object::collect_small_int_range(r)?.ok()?
+        // A deque of a range's ints or a string's characters, as
+        // iterating them yields them (a range too long to hold is
+        // `__init__`'s to report), the last `maxlen` under a bound
+        // (`deque(range(10), maxlen=12)`).
+        Some(r @ Object::Range(range)) => {
+            if let Object::Int(_) = maxlen {
+                // (A bounded deque never holds a long source's worth:
+                // `__init__` steps that one.)
+                let (a, b, by) = (range.start, range.stop, range.step);
+                let short =
+                    range.big.is_none() && by != 0 && a.abs_diff(b) / by.unsigned_abs() <= 4096;
+                if !short {
+                    return None;
+                }
+            }
+            let mut all = crate::object::collect_small_int_range(r)?.ok()?;
+            if let Object::Int(m) = maxlen {
+                all.drain(..all.len().saturating_sub(*m as usize));
+            }
+            all
         }
         Some(Object::Str(s)) if matches!(maxlen, Object::None) => {
             s.chars().map(Object::from_char).collect()
