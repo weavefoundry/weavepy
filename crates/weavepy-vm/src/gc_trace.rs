@@ -3376,8 +3376,13 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
                     }
                 });
             } else if let Some(dict) = i.dict.get_shared() {
+                // (A dict subclass whose `__dict__` is its own payload,
+                // `self.__dict__ = self`: one dict, walked once, as the
+                // payload below.)
+                let own_payload = matches!(i.native.get(), Some(Object::Dict(p)) if crate::sync::Rc::ptr_eq(p, &dict));
                 let dict_obj = Object::Dict(dict);
-                if is_tracked(&dict_obj) {
+                if own_payload {
+                } else if is_tracked(&dict_obj) {
                     visit.visit(&dict_obj);
                 } else if let Object::Dict(dict) = &dict_obj {
                     if let Ok(m) = dict.try_borrow() {
@@ -3847,7 +3852,13 @@ pub fn clear_object_fields(obj: &Object) -> bool {
                     .unwrap_or_default();
                 drop(values);
             }
-            if i.dict.strong_count() > 1 {
+            // (A dict subclass whose `__dict__` is its own payload holds
+            // that dict twice itself.)
+            let own_payload = matches!(
+                (i.native.get(), i.dict.published()),
+                (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(crate::sync::Rc::as_ptr(p), d)
+            );
+            if i.dict.strong_count() > 1 + usize::from(own_payload) {
                 // Shared `__dict__`: leave its contents to the other
                 // holder (see the doc comment).
                 return false;

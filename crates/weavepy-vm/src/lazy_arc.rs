@@ -92,6 +92,29 @@ impl<T: 'static> LazyArc<T> {
         }
     }
 
+    /// Publish `value` in place of whatever is published, returning the
+    /// owner it replaces (`None` when nothing was).
+    ///
+    /// # Safety
+    ///
+    /// [`Self::get`] and [`Self::get_or_init`] hand out references that
+    /// live as long as `self` is borrowed, on the promise that the
+    /// published value is never replaced. The caller keeps the returned
+    /// owner alive for as long as any such reference may be in use (an
+    /// instance's replaced `__dict__` is kept until the instance dies).
+    pub unsafe fn replace(&self, value: Arc<T>) -> Option<Arc<T>> {
+        let old = self
+            .pointer
+            .swap(Arc::into_raw(value).cast_mut(), Ordering::AcqRel);
+        if old.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null pointer owned one strong count, which
+            // moves to the caller.
+            Some(unsafe { Arc::from_raw(old) })
+        }
+    }
+
     pub fn strong_count(&self) -> usize {
         let pointer = self.pointer.load(Ordering::Acquire);
         if pointer.is_null() {

@@ -1177,6 +1177,36 @@ impl InstDict {
         self.lazy.strong_count()
     }
 
+    /// `inst.__dict__ = dict`: `dict` itself becomes the instance's
+    /// dictionary, as CPython aliases it (`self.__dict__ = self` of a
+    /// dict subclass, a shared-state class's `self.__dict__ = state`).
+    /// Gives back the dictionary it replaces, if one was published, and
+    /// the split values the instance held otherwise, for the caller to
+    /// release once the instance is consistent. `Err(dict)` when the
+    /// split values are borrowed (the caller copies instead).
+    ///
+    /// # Safety
+    ///
+    /// As [`LazyArc::replace`]: the caller keeps the replaced dictionary
+    /// alive until the instance dies.
+    #[allow(clippy::type_complexity)]
+    pub(crate) unsafe fn adopt(
+        &self,
+        dict: Rc<RefCell<DictData>>,
+    ) -> Result<(Option<Rc<RefCell<DictData>>>, Vec<Object>), Rc<RefCell<DictData>>> {
+        let values = if self.lazy.get().is_none() {
+            match self.split.try_borrow_mut() {
+                Ok(mut s) => s.take(),
+                Err(_) => return Err(dict),
+            }
+        } else {
+            Vec::new()
+        };
+        // SAFETY: the caller's contract.
+        let old = unsafe { self.lazy.replace(dict) };
+        Ok((old, values))
+    }
+
     /// Move the split values into a published dictionary.
     #[cold]
     #[inline(never)]

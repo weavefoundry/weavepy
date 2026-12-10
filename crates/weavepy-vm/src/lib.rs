@@ -56487,7 +56487,13 @@ impl Interpreter {
                     };
                     // (Keys that compare without running code, two
                     // `(len(w), w)` tuples among them, natively.)
-                    match plain_compare(&candidate_key, &best_key, op) {
+                    // (A plain instance's own method decides: no probe.)
+                    let plain = if plain_order_candidate(&candidate_key) {
+                        plain_compare(&candidate_key, &best_key, op)
+                    } else {
+                        None
+                    };
+                    match plain {
                         Some(t) => t,
                         None => self.op_compare(&candidate_key, &best_key, op)?,
                     }
@@ -57755,7 +57761,11 @@ impl Interpreter {
         {
             return None;
         }
-        cls.memo_verdict(crate::types::Verdict::SeqComparePlain, "", || {
+        let ver = cls.bind_version.get();
+        let memo = cls.seq_cmp_plain.get();
+        let plain = if memo != 0 && memo >> 1 == ver {
+            memo & 1 != 0
+        } else {
             let bt = crate::builtin_types::builtin_types();
             let base = match payload {
                 Object::List(_) => &bt.list_,
@@ -57763,13 +57773,15 @@ impl Interpreter {
                 Object::Str(_) => &bt.str_,
                 _ => &bt.bytes_,
             };
-            ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+            let plain = ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
                 .iter()
                 .all(|name| {
                     matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
-                })
-        })
-        .then_some(payload)
+                });
+            cls.seq_cmp_plain.set(ver << 1 | u64::from(plain));
+            plain
+        };
+        plain.then_some(payload)
     }
 
     /// `a OP b` for a list, tuple, `str` or `bytes` subclass's instance
@@ -69216,11 +69228,12 @@ impl Interpreter {
             crate::rare_events::bump(crate::rare_events::SET_CLASS);
             return Ok(());
         }
-        // `obj.__dict__ = d` (CPython's `__dict__` getset descriptor):
-        // replace the instance dict's contents wholesale. Inline-values
-        // state is permanently cleared. Divergence: CPython aliases `d`
-        // itself as the instance dict; our `Rc` field can't be swapped,
-        // so we copy `d`'s contents instead.
+        // `obj.__dict__ = d` (CPython's `__dict__` getset descriptor): `d`
+        // itself becomes the instance's dict, as CPython aliases it
+        // (`self.__dict__ = self` of a dict subclass, a shared-state
+        // class's `self.__dict__ = state`). Inline-values state is
+        // permanently cleared. A few shapes copy `d`'s contents instead
+        // (another instance's dict payload, a C body, free threading).
         if name == "__dict__" && !inst.cls().forbids_dict {
             // A module subclass inherits `module.__dict__`, a read-only
             // getset: the namespace stays mutable but the attribute itself
@@ -69251,6 +69264,40 @@ impl Interpreter {
                     )))
                 }
             };
+            // An exact dict, or the instance's own dict payload: aliased.
+            // (Another instance's payload is that instance's to walk for
+            // the collector, which would count its entries twice.)
+            let exact = matches!(&value, Object::Dict(_));
+            let own_payload = matches!(&value, Object::Instance(i) if Rc::ptr_eq(i, inst));
+            if (exact || own_payload)
+                && inst.c_body.get() == 0
+                && !crate::gil::free_threading_enabled()
+                && !crate::capi_watchers::dicts_active()
+            {
+                if inst
+                    .dict
+                    .published()
+                    .is_some_and(|d| std::ptr::eq(d, Rc::as_ptr(&src)))
+                {
+                    return Ok(());
+                }
+                inst.ensure_gc_tracked();
+                // A dict that still guards another instance's deferred
+                // tracking (`b.__dict__ = a.__dict__`): that instance is
+                // tracked now, and the dict becomes a candidate of its
+                // own, one edge from each instance that holds it.
+                // SAFETY: only the atomic record is read (as
+                // `PyInstance::drop` reads it past a borrow).
+                let owner = unsafe { (*src.as_ptr()).take_deferred_owner() };
+                gc_trace::track_deferred_owner(owner);
+                if exact {
+                    gc_trace::track(&value);
+                }
+                if inst.adopt_dict(src.clone()) {
+                    inst.inline_values.set(false);
+                    return Ok(());
+                }
+            }
             let copied = src.borrow().clone();
             inst.ensure_gc_tracked();
             *inst.dict_cell().borrow_mut() = copied;
@@ -69751,6 +69798,24 @@ impl Interpreter {
                 return Err(attribute_error(
                     "attribute '__dict__' of 'module' objects is not writable".to_owned(),
                 ));
+            }
+            // A dict something else holds too (`d = obj.__dict__`, a
+            // shared-state class's, a dict subclass's own payload) keeps
+            // its entries, as CPython only drops the instance's
+            // reference: the instance takes a fresh one.
+            let own_payload = matches!(
+                (inst.native.get(), inst.dict.published()),
+                (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(Rc::as_ptr(p), d)
+            );
+            if inst.dict.strong_count() > 1 + usize::from(own_payload) || own_payload {
+                inst.ensure_gc_tracked();
+                if inst.c_body.get() == 0
+                    && !crate::gil::free_threading_enabled()
+                    && inst.adopt_dict(Rc::new(RefCell::new(DictData::default())))
+                {
+                    inst.inline_values.set(false);
+                    return Ok(());
+                }
             }
             inst.dict_cell().borrow_mut().clear();
             inst.inline_values.set(false);
@@ -108465,7 +108530,7 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
     // `__ne__` (`state == State.RUN` of enum members, a `match` over
     // them): identity, settled ahead of the probes below, which came to
     // the same answer through some 400 instructions of them.
-    let identical = match (a, b, op) {
+    let identical = |a: &Object, b: &Object| match (a, b, op) {
         (Object::Instance(x), Object::Instance(y), CompareKind::Eq | CompareKind::NotEq)
             if matches!(eq_class(a), Some(EqClass::Identity))
                 && matches!(eq_class(b), Some(EqClass::Identity)) =>
@@ -108474,7 +108539,11 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
         }
         _ => None,
     };
-    let r = if let Some(r) = identical {
+    // Two named tuples of one class: their payloads, ahead of the probes.
+    let payloads = same_class_seq_payloads(a, b).and_then(|(x, y)| native_seq_compare(x, y, op, 0));
+    let r = if let Some(r) = payloads {
+        r
+    } else if let Some(r) = identical(a, b) {
         r
     } else {
         // A plain instance whose class's method for `op` is a Python
@@ -108602,6 +108671,30 @@ fn inherited_eq_payload(o: &Object) -> Option<&Object> {
     .then_some(v)
 }
 
+/// The payloads of two instances of one tuple or list subclass that keeps
+/// its base's six comparisons (two named tuples of one class), which
+/// compare as the payloads do; `None` for any other pair, at the first
+/// test for two plain instances.
+#[inline(always)]
+fn same_class_seq_payloads<'a>(a: &'a Object, b: &'a Object) -> Option<(&'a Object, &'a Object)> {
+    let (Object::Instance(ia), Object::Instance(ib)) = (a, b) else {
+        return None;
+    };
+    let (Some(Object::Tuple(_) | Object::List(_)), Some(y)) = (ia.native.get(), ib.native.get())
+    else {
+        return None;
+    };
+    if !std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
+        return None;
+    }
+    let x = Interpreter::plain_cmp_payload(a)?;
+    matches!(
+        (x, y),
+        (Object::Tuple(_), Object::Tuple(_)) | (Object::List(_), Object::List(_))
+    )
+    .then_some((x, y))
+}
+
 /// Whether [`plain_compare`] may settle an ordering with `a` on the left:
 /// anything but a plain instance, whose class's own method decides (a
 /// heap's or a `bisect`'s items of a user class skip the probe).
@@ -108675,30 +108768,16 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         }
         _ => {}
     }
+    // Two instances of one tuple or list subclass that keeps its base's
+    // comparisons (two named tuples under `==` or `<`, a heap's or a
+    // `bisect`'s entries): their payloads, as the base's method compares
+    // them. (One class: no reflected method comes first.)
+    // (Two plain instances, whose class's own method decides, leave at
+    // the first test.)
+    if let Some((x, y)) = same_class_seq_payloads(a, b) {
+        return native_seq_compare(x, y, op, depth);
+    }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
-        // Two instances of one tuple or list subclass that keeps its
-        // base's comparisons (two named tuples under `<`, a heap's or a
-        // `bisect`'s entries): their payloads, as `tuple.__lt__` compares
-        // them. (One class: no reflected method comes first.)
-        // (Two plain instances, whose class's own method decides, leave
-        // at the first test.)
-        if let (Object::Instance(ia), Object::Instance(ib)) = (a, b) {
-            if let (Some(Object::Tuple(_) | Object::List(_)), Some(y)) =
-                (ia.native.get(), ib.native.get())
-            {
-                if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
-                    if let Some(x) = Interpreter::plain_cmp_payload(a) {
-                        if matches!(
-                            (x, y),
-                            (Object::Tuple(_), Object::Tuple(_))
-                                | (Object::List(_), Object::List(_))
-                        ) {
-                            return native_seq_compare(x, y, op, depth);
-                        }
-                    }
-                }
-            }
-        }
         return None;
     }
     // Two unions of plain classes (`int | None`): their members as sets.

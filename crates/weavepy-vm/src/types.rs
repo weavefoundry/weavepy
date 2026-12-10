@@ -272,10 +272,8 @@ pub(crate) enum Verdict {
     /// state is its instance dictionary and its slots' values (see
     /// `Interpreter::reduce_newobj_plain`); `name` unused.
     SlottedNewobj = 28,
-    /// The class, a `list`, `tuple`, `str` or `bytes` subclass, keeps its
-    /// base's six comparison methods: its instances compare as their
-    /// payloads do (see `Interpreter::plain_cmp_payload`); `name` unused.
-    SeqComparePlain = 29,
+    // (29 was the sequence subclasses' comparison verdict, now a word on
+    // the class: `TypeObject::seq_cmp_plain`.)
     /// The class, an `int` or `float` subclass, keeps its base's
     /// conversion method `name` (`__int__` or `__float__`): `int(x)` and
     /// `float(x)` of its instances convert their payloads (see
@@ -1643,6 +1641,13 @@ pub struct TypeObject {
     /// instance's layout (never such a value itself) may be keyed by it:
     /// the verdict memos ([`Self::memo_verdict`]) are.
     pub bind_version: AttrVersion,
+    /// Whether instances of the class (a list, tuple, `str` or `bytes`
+    /// subclass) compare as their payloads do, for
+    /// `Interpreter::plain_cmp_payload`: [`Self::bind_version`] shifted
+    /// left one, the verdict in the low bit; `0` before the first
+    /// question. (One word read at each comparison of two named tuples,
+    /// where the verdict memo's probe cost some sixty instructions.)
+    pub seq_cmp_plain: Cell<u64>,
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
     pub leaf_attrs: LeafAttrCache,
@@ -2235,6 +2240,7 @@ impl TypeObject {
             subclasses_unseen_at: std::sync::atomic::AtomicU64::new(0),
             shape_version: AttrVersion::fresh(),
             bind_version: AttrVersion::fresh(),
+            seq_cmp_plain: Cell::new(0),
             has_del: Cell::new(0),
             dunder_memo: Default::default(),
             instance_plan: RefCell::new(None),
@@ -5893,6 +5899,37 @@ impl PyInstance {
         crate::gc_trace::track_cleared_instance(self);
     }
 
+    /// Make `dict` itself the instance's `__dict__` (`obj.__dict__ = d`),
+    /// for an instance the collector already tracks: the dictionary it
+    /// replaces is kept until the instance dies ([`retire_instance_dict`]),
+    /// emptied first when nothing else holds it, as CPython frees it.
+    /// `false`, having changed nothing, when the instance's split values
+    /// are borrowed.
+    pub(crate) fn adopt_dict(&self, dict: Rc<RefCell<DictData>>) -> bool {
+        // SAFETY: the replaced dictionary is retired below, which keeps it
+        // until the instance dies.
+        let Ok((old, values)) = (unsafe { self.dict.adopt(dict) }) else {
+            return false;
+        };
+        let mut spilled = None;
+        if let Some(old) = old {
+            // (Its deferred-tracking record named this instance.)
+            // SAFETY: only the atomic record is touched (as `drop` reads
+            // it past a borrow).
+            unsafe { (*old.as_ptr()).take_deferred_owner() };
+            if Rc::strong_count(&old) == 1 {
+                if let Ok(mut d) = old.try_borrow_mut() {
+                    spilled = Some(std::mem::take(&mut *d));
+                }
+            }
+            retire_instance_dict(self, old);
+        }
+        // (Released last: a finalizer they run sees the new dictionary.)
+        drop(values);
+        drop(spilled);
+        true
+    }
+
     /// A value is about to be stored outside the `__dict__` (a slot):
     /// track a deferred instance unless the value is atomic.
     #[inline]
@@ -6077,10 +6114,65 @@ impl PyInstance {
     }
 }
 
+/// How many live instances have a replaced `__dict__` kept for them (see
+/// [`retire_instance_dict`]): zero in nearly every process, so a dying
+/// instance pays one load.
+static RETIRED_DICT_OWNERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The dictionaries `obj.__dict__ = d` replaced, by their instance's
+/// address, as raw owners (`Rc::into_raw`).
+fn retired_dicts() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+/// Keep `old`, the dictionary `inst.__dict__ = d` replaced, until `inst`
+/// dies: Rust frames below the assignment may hold references into it
+/// that were taken through the instance (see
+/// `LazyArc::replace`), and they end with the instance at the latest.
+pub(crate) fn retire_instance_dict(inst: &PyInstance, old: Rc<RefCell<DictData>>) {
+    let addr = std::ptr::from_ref(inst) as usize;
+    let raw = Rc::into_raw(old) as usize;
+    let Ok(mut table) = retired_dicts().lock() else {
+        // (A poisoned table: the dictionary is simply never released.)
+        return;
+    };
+    let entry = table.entry(addr).or_default();
+    if entry.is_empty() {
+        RETIRED_DICT_OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    entry.push(raw);
+}
+
+/// Release the dictionaries kept for the dying instance at `addr`.
+#[cold]
+fn release_retired_dicts(addr: usize) {
+    let taken = match retired_dicts().lock() {
+        Ok(mut table) => table.remove(&addr),
+        Err(_) => None,
+    };
+    let Some(taken) = taken else {
+        return;
+    };
+    RETIRED_DICT_OWNERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    for raw in taken {
+        // SAFETY: each entry is one owner `retire_instance_dict` leaked,
+        // released exactly once (the entry left the table above).
+        drop(unsafe { Rc::from_raw(raw as *const RefCell<DictData>) });
+    }
+}
+
 impl Drop for PyInstance {
     /// An instance dies when its last reference goes, as in CPython, and
     /// the weak references watching it clear.
     fn drop(&mut self) {
+        // Dictionaries an assignment to `__dict__` replaced, kept until
+        // now.
+        if RETIRED_DICT_OWNERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            release_retired_dicts(std::ptr::from_ref(self) as usize);
+        }
         // A deferred-tracking record names this instance; the dict may
         // outlive it (`d = obj.__dict__`), so retire the record first.
         if let Some(d) = self.dict.published() {

@@ -12928,6 +12928,10 @@ pub(crate) struct AttrSite {
     /// Whether the site reads `__name__` (a class's own name by its stamp,
     /// see `TypeObject::own_name_quick`).
     own_name: bool,
+    /// Whether the site reads `__dict__`: the slow paths try an instance's
+    /// dict first (see [`inst_dict_known`]), where it stood behind a dozen
+    /// lanes that can't answer the name (some 350 instructions a read).
+    dict_name: bool,
     /// The site's standing as one that reads more classes than its entries
     /// hold (see [`mega_read`]): [`MEGA_OFF`], a score from [`MEGA_ON`] up
     /// that misses raise and hits lower, or [`MEGA_RETIRED`].
@@ -14882,10 +14886,25 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // helper is the general one, not `h_attr_local_slot`):
                 // first, as `h_attr_stack` reads it, ahead of ten lanes
                 // that can't answer such a name for the class (240
-                // instructions a read).
-                if let Some(v) = slot_field_hit(site, inst) {
-                    (*st).stack.add(slot).write(crate::clone_hot(v));
-                    return 0;
+                // instructions a read). (Only a class that lays members
+                // out has any.)
+                if inst
+                    .cls_raw()
+                    .slot_layout
+                    .get()
+                    .is_some_and(Option::is_some)
+                {
+                    if let Some(v) = slot_field_hit(site, inst) {
+                        (*st).stack.add(slot).write(crate::clone_hot(v));
+                        return 0;
+                    }
+                }
+                // `inst.__dict__`, as the site answered it before.
+                if site.dict_name {
+                    if let Some(v) = inst_dict_known(site, inst) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
                 }
                 // A name this class missed under its version the last time.
                 if let Some(r) = miss_known(st, site, at, true, inst) {
@@ -16240,6 +16259,14 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 let native_first = native && Interpreter::default_getattribute(inst.cls_raw());
                 if native_first {
                     if let Some(v) = native_field_read(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
+                }
+                // `inst.__dict__`, as the site answered it before.
+                if site.dict_name {
+                    if let Some(v) = inst_dict_known(site, inst) {
                         if receiver_leaves(at, v) {
                             return read_done(st, site, slot);
                         }
@@ -34494,6 +34521,11 @@ impl<'a> Lower<'a> {
                 .names
                 .get(self.code.instructions[pc].arg as usize)
                 .is_some_and(|n| n.as_str() == "__name__"),
+            dict_name: self
+                .code
+                .names
+                .get(self.code.instructions[pc].arg as usize)
+                .is_some_and(|n| n.as_str() == "__dict__"),
         });
         let c = self
             .b

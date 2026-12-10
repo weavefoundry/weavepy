@@ -7770,6 +7770,49 @@ branch and pull request.
     keyword-only defaults. One divergence turned up and is not fixed:
     after `f.__defaults__` is rebound, the function's original default
     objects stay alive until the function dies.
+  - `obj.__dict__ = d` aliases `d`, and what the sweeps behind it
+    found. A test written for a `__dict__` read lane showed that an
+    assignment to `__dict__` copied the dict's entries into the
+    instance's own, a divergence the setter's comment recorded: the
+    attribute-dict idiom (`self.__dict__ = self` in a dict subclass)
+    lost every key set after construction, and a shared-state class
+    (`self.__dict__ = self._state`) shared nothing. The instance's dict
+    pointer can now be replaced: the assigned dict becomes the
+    instance's own, the split values or the dict it replaces are
+    released (a replaced dict nothing else holds is emptied at once, as
+    CPython frees it, and its shell is kept until the instance dies,
+    because Rust frames below the assignment may hold references taken
+    through the instance), and `del obj.__dict__` gives the instance a
+    fresh dict when something else holds the old one instead of
+    clearing it under its other holders. The collector already walked
+    shared instance dicts; an aliased exact dict is tracked as a
+    candidate of its own (one edge from each instance that holds it), a
+    dict subclass whose `__dict__` is its own payload is walked once,
+    and a dict that still guarded another instance's deferred tracking
+    hands that instance over first. Another instance's dict payload, an
+    instance with a C body and free threading still copy. On the
+    performance side: `==` and `!=` of two named tuples of one class go
+    to the payload comparison ahead of four class probes and a
+    recursion, in the plain comparison and at the compare site's entry,
+    and the class's "compares as its payload" verdict is one word on
+    the class instead of a probe of the verdict memo (some sixty
+    instructions); `obj.__dict__` at a site that reads that name is
+    tried first in the slow chain, where it stood behind a dozen lanes
+    that can't answer it; `min` and `max` skip the plain-comparison
+    probe for plain instances, whose own method decides; and the
+    `__slots__` lane batch 49 put first in the slow chain is tried only
+    for a class that lays members out. Instructions in the container,
+    before, after and CPython 3.14's: `p == q` of named tuples 756, 519
+    (333); `p < q` 610, 542 (424); `obj.__dict__` 736, 360 (344);
+    `min(objs)` of instances with a Python `__lt__` 1,180, 1,126 an
+    item (1,486). Two more sweeps (inheritance and class machinery, 58
+    cases; stdlib helpers such as `os.path`, `pathlib`, `urllib.parse`,
+    `random` and `inspect`, 97 cases) found little else that isn't a
+    flat layer: `list[int]` builds its alias as a five-key namespace
+    dict (3.8 times CPython), `isinstance` against a runtime-checkable
+    protocol runs `typing`'s Python (2.2 times), and a property that
+    calls another property (`UUID.hex`, `PurePath.parts`) pays about
+    300 instructions in the out-of-line direct call each time.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
