@@ -3308,7 +3308,18 @@ pub(crate) fn coerce_f64_opt(o: &Object) -> Result<Option<f64>, RuntimeError> {
                 let native = native.clone();
                 return coerce_f64_opt(&native);
             }
-            for dunder in ["__float__", "__index__"] {
+            for (key, dunder) in [
+                (crate::types::vm_key::FLOAT_FN, "__float__"),
+                (crate::types::vm_key::INDEX_FN, "__index__"),
+            ] {
+                // (A Python method, called directly: `math.sqrt(v)`.)
+                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
+                    // SAFETY: as below.
+                    let interp = unsafe { &mut *ptr };
+                    if let Some(r) = interp.py_unary_dunder(o, key, dunder) {
+                        return coerce_f64_opt(&r?);
+                    }
+                }
                 if let Some(method) = crate::instance_method(o, dunder) {
                     if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                         // SAFETY: published by an enclosing VM frame still live

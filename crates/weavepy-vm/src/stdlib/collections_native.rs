@@ -2507,6 +2507,13 @@ fn tally_one(
         }
     }
     crate::builtins::ensure_hashable(key)?;
+    // An instance key (a class with a Python `__hash__`): one probe for
+    // the read and the store.
+    if matches!(key, Object::Instance(_)) && !crate::capi_watchers::dicts_active() {
+        return crate::object::dict_reentrant_tally(d, key, &mut |old| {
+            interp.binary_op_public(old, &Object::Int(1), weavepy_compiler::BinOpKind::Add)
+        });
+    }
     let new = match crate::builtins::dict_lookup(d, key)? {
         None => Object::Int(1),
         Some(old) => {

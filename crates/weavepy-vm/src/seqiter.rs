@@ -280,15 +280,29 @@ impl Interpreter {
             // `__call__` made for the general call.
             Object::Instance(inst) => {
                 if let Some(f) = Self::instance_call_function(inst) {
-                    // (A pure leaf `__call__` evaluates frameless.)
+                    // (A pure leaf `__call__` evaluates frameless; one with
+                    // a kept activation is no pure leaf.)
                     let fo = Object::Function(f.clone());
                     let pair = [func.clone(), v];
-                    if let Some(r) = self.pure_callback(&fo, &pair, true) {
-                        let [recv, v] = pair;
-                        self.release(v);
-                        drop(recv);
-                        return Ok(r);
+                    #[cfg(feature = "jit")]
+                    let kept = self.lean_kept(&f);
+                    #[cfg(not(feature = "jit"))]
+                    let kept = false;
+                    if !kept {
+                        if let Some(r) = self.pure_callback(&fo, &pair, true) {
+                            let [recv, v] = pair;
+                            self.release(v);
+                            drop(recv);
+                            return Ok(r);
+                        }
                     }
+                    // (A compiled body, in the activation its last call
+                    // left, as a bound method's.)
+                    #[cfg(feature = "jit")]
+                    let pair = match self.lean_callback(&f, pair) {
+                        Ok(r) => return r,
+                        Err(pair) => pair,
+                    };
                     let mut args = self.pooled_scratch();
                     args.extend(pair);
                     return self.call_python_owned(&f, args, Vec::new());

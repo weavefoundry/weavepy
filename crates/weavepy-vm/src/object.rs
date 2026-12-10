@@ -5075,6 +5075,64 @@ pub(crate) fn dict_reentrant_insert(
     }
 }
 
+/// Reentrant-safe `d[key] = d.get(key, 0) + 1` (a `Counter`'s tally of an
+/// instance with a Python `__hash__`): one probe, so one `__hash__` call,
+/// as CPython's `_count_elements` hashes a key once. A count that is
+/// absent or a machine int below the largest is stored in place; any
+/// other is `add`'s answer for it (which may run code), stored at the key
+/// found, or under `key` when that key has gone meanwhile.
+pub(crate) fn dict_reentrant_tally(
+    d: &RefCell<DictData>,
+    key: &Object,
+    add: &mut dyn FnMut(&Object) -> Result<Object, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let probe = dict_reentrant_probe(d, key)?;
+    let target = probe.stored.as_ref().unwrap_or(key);
+    let old = {
+        let mut m = d.borrow_mut();
+        match m.find_by_hash(probe.hash, |k| k.0.is_same(target)) {
+            Some(i) => match m.get_index_mut(i) {
+                Some((_, Object::Int(n))) if *n < i64::MAX => {
+                    *n += 1;
+                    drop(m);
+                    dict_mutation_event(d);
+                    return Ok(());
+                }
+                Some((_, v)) => v.clone(),
+                None => return Ok(()),
+            },
+            None => {
+                m.insert_unique_hashed(probe.hash, DictKey(key.clone()), Object::Int(1));
+                drop(m);
+                dict_watch_bump(d);
+                dict_mutation_event(d);
+                return Ok(());
+            }
+        }
+    };
+    let new = add(&old)?;
+    drop(old);
+    let mut m = d.borrow_mut();
+    match m.find_by_hash(probe.hash, |k| k.0.is_same(target)) {
+        Some(i) => {
+            let Some((_, slot)) = m.get_index_mut(i) else {
+                return Ok(());
+            };
+            let old = std::mem::replace(slot, new);
+            drop(m);
+            // (The count replaced dies with no borrow held.)
+            drop(old);
+        }
+        None => {
+            m.insert_unique_hashed(probe.hash, DictKey(key.clone()), new);
+            drop(m);
+            dict_watch_bump(d);
+        }
+    }
+    dict_mutation_event(d);
+    Ok(())
+}
+
 /// Reentrant-safe `d.setdefault(key, default)`: one probe, one `__hash__`
 /// call (`test_setdefault_atomic` counts them). Returns the stored value
 /// (existing, or the freshly inserted default).

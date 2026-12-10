@@ -155,7 +155,16 @@ fn tuple_item_lt(a: &Object, b: &Object) -> Option<bool> {
 #[inline]
 fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, RuntimeError> {
     // SAFETY: a view that runs no code, ending with the statement.
-    let native = unsafe { heap.peek() }.and_then(|h| native_item_lt(h.get(i)?, h.get(j)?));
+    let native = unsafe { heap.peek() }.and_then(|h| {
+        let (x, y) = (h.get(i)?, h.get(j)?);
+        // (Then any other pair that settles without code: named tuples,
+        // tuples that nest.)
+        native_item_lt(x, y).or_else(|| {
+            crate::plain_order_candidate(x)
+                .then(|| crate::plain_compare(x, y, CompareKind::Lt))
+                .flatten()
+        })
+    });
     if let Some(lt) = native {
         return Ok(lt);
     }

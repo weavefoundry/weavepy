@@ -3038,6 +3038,9 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
             if r != CALL_DECLINED {
                 return r;
             }
+            if let Some(r) = percent_rest(&mut *st, s) {
+                return r;
+            }
         }
         if s.raisable {
             if let Some(r) = binop_number_error(st, s) {
@@ -3045,6 +3048,91 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
             }
         }
         left(st, s.pc, s.last, s.slot as usize + 2)
+    }
+}
+
+/// [`binop_method`]'s `template % args` of an exact `str` template whose
+/// arguments the plain renderers declined (an instance with a Python
+/// `__str__` or `__repr__`, a tuple that holds one: `"%s" % obj`,
+/// `"%s=%r" % (name, obj)`), at a site that may call a method (nothing
+/// virtual below the operands): the full operator where the read stands
+/// (`Interpreter::op_binary`, the core loop's own answer, which runs the
+/// instance's methods), the caller's frame synced and its shell built
+/// first as [`inplace_rest`] syncs it, where the site left compiled code
+/// at every pass. `Some(0)` the result at the site's slot, `Some(RAISED)`
+/// or `Some(RELOAD)` as [`h_call`]'s; `None` touches nothing.
+#[cold]
+#[inline(never)]
+unsafe fn percent_rest(st: &mut State, s: &BinopSite) -> Option<u32> {
+    // SAFETY: as `h_binop_site`'s, the stack below the operands the
+    // frame's own.
+    unsafe {
+        if st.sw.is_null() || s.arg as u8 != BinOpKind::Mod as u8 {
+            return None;
+        }
+        let (pc, slot) = (s.pc as usize, s.slot as usize);
+        let at = st.stack.add(slot);
+        if !matches!(
+            (&*at, &*at.add(1)),
+            (Object::Str(_), Object::Instance(_) | Object::Tuple(_))
+        ) {
+            return None;
+        }
+        let (a, b) = (std::ptr::read(at), std::ptr::read(at.add(1)));
+        let interp = &mut *st.interp.cast_mut();
+        let frame = &mut *st.frame;
+        frame.stack.set_len(slot);
+        frame.pc = pc as u32 + 1;
+        settle(st);
+        let sw = &mut *st.sw;
+        let mut tmp = None;
+        let (cf, _, cshell) = sw.activation((*sw.inl).len(), &mut tmp);
+        interp.flush_lean(&mut *cf, &mut *cshell.cast::<crate::QuietShell<'_>>());
+        // (`str`'s `%` never defers to an operand that is no `str`
+        // subclass's instance: its left slot directly, past the
+        // operator's general dispatch.)
+        let r = match &b {
+            Object::Instance(inst) if inst.native.get().is_some() => {
+                interp.op_binary(&a, &b, BinOpKind::Mod)
+            }
+            _ => {
+                let globals = frame.globals.clone();
+                interp.percent_mod_left_slot(&a, &b, &globals)
+            }
+        };
+        // (The operands go as the core loop releases them: an instance
+        // this was the last holder of dies before the next instruction.)
+        interp.release(b);
+        interp.release(a);
+        *sw.last = pc;
+        let in_place = |sw: &crate::CoreSwitch| {
+            sw.pending.is_none()
+                && std::ptr::eq(sw.cur, st.frame)
+                && crate::hot_gates::loop_gen() == st.snap_gen
+        };
+        let v = match r {
+            Ok(v) => v,
+            Err(e) if in_place(sw) => {
+                st.len = slot;
+                st.pc = pc + 1;
+                st.err = Some(e);
+                return Some(RAISED);
+            }
+            Err(e) => {
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
+                return Some(RELOAD);
+            }
+        };
+        if interp.drain_if_maybe_dead() && crate::hot_gates::loop_gen() != st.snap_gen {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Breaker));
+        }
+        if !in_place(sw) {
+            frame.stack.push(v);
+            return Some(RELOAD);
+        }
+        st.stack.add(slot).write(v);
+        st.len = slot + 1;
+        Some(0)
     }
 }
 
@@ -14788,6 +14876,17 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                         return 0;
                     }
                 }
+                // A `__slots__` member either of the site's entries names
+                // for the class at its version (a site compiled before it
+                // first ran, a method only frameless calls had run: its
+                // helper is the general one, not `h_attr_local_slot`):
+                // first, as `h_attr_stack` reads it, ahead of ten lanes
+                // that can't answer such a name for the class (240
+                // instructions a read).
+                if let Some(v) = slot_field_hit(site, inst) {
+                    (*st).stack.add(slot).write(crate::clone_hot(v));
+                    return 0;
+                }
                 // A name this class missed under its version the last time.
                 if let Some(r) = miss_known(st, site, at, true, inst) {
                     return r;
@@ -14836,13 +14935,7 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 if let Some(r) = descr_first(st, site, at, true, inst) {
                     return r;
                 }
-                // A `__slots__` member either of the site's entries names
-                // for the class (its second receiver class's).
-                if let Some(v) = slot_field_hit(site, inst) {
-                    (*st).stack.add(slot).write(crate::clone_hot(v));
-                    return 0;
-                }
-                // An unset one: the raise, at once.
+                // An unset `__slots__` member: the raise, at once.
                 if slot_unset_known(site, inst) {
                     if let Some(r) = attr_miss_raise(st, site, at, true, true) {
                         return r;

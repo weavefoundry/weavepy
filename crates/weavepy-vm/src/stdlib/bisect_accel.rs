@@ -199,7 +199,16 @@ fn item_at(interp: &mut crate::Interpreter, a: &Object, i: i64) -> Result<Object
 fn less(interp: &mut crate::Interpreter, a: &Object, b: &Object) -> Result<bool, RuntimeError> {
     match crate::native_scalar_compare(a, b, CompareKind::Lt) {
         Some(lt) => Ok(lt),
-        None => interp.op_compare(a, b, CompareKind::Lt),
+        // (Then any other pair that settles without code: tuples, named
+        // tuples.)
+        None => {
+            if crate::plain_order_candidate(a) {
+                if let Some(lt) = crate::plain_compare(a, b, CompareKind::Lt) {
+                    return Ok(lt);
+                }
+            }
+            interp.op_compare(a, b, CompareKind::Lt)
+        }
     }
 }
 

@@ -2420,6 +2420,13 @@ impl Interpreter {
                         UnaryKind::Pos => "__pos__",
                         _ => "__invert__",
                     };
+                    // (A Python method, called directly:
+                    // `map(operator.neg, vs)`.)
+                    if let Object::Instance(inst) = v {
+                        if let Some(f) = Self::unary_dunder_function(inst, op as u32) {
+                            return self.call_dunder_function(f, std::slice::from_ref(v));
+                        }
+                    }
                     // (A native dunder's body directly: `-td`, `+dec`.)
                     if let Some(r) = instance_native_dunder(v, dunder, None) {
                         return r;
@@ -36641,6 +36648,28 @@ impl Interpreter {
             .is_some()
     }
 
+    /// `type(v).name(v)` for an instance `v` whose class's `name` (a
+    /// one-operand dunder: `__abs__`, `__neg__`, `__float__`, `__index__`)
+    /// is a plain Python function, memoized per class version under the
+    /// VM key `key`: the function called directly
+    /// ([`Self::call_dunder_function`]), where the general path looked
+    /// the name up twice, built a bound method and made a general call of
+    /// it (some 1,000 instructions for `abs(v)` under `map`). `None` for
+    /// anything else, nothing done.
+    #[inline]
+    pub(crate) fn py_unary_dunder(
+        &mut self,
+        v: &Object,
+        key: u32,
+        name: &str,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let f = Self::instance_dunder_function(inst, crate::types::AttrKey::vm(key), name)?;
+        Some(self.call_dunder_function(f, std::slice::from_ref(v)))
+    }
+
     /// Call a class's dunder `f` (see [`Self::instance_dunder_function`])
     /// with `args` (the instance first): a warm pure or effect leaf
     /// evaluates in place, anything else runs as an ordinary call.
@@ -53361,6 +53390,10 @@ impl Interpreter {
         v: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // (A Python `__abs__`, called directly.)
+        if let Some(r) = self.py_unary_dunder(v, crate::types::vm_key::ABS_FN, "__abs__") {
+            return r;
+        }
         // (A native `__abs__`'s body directly: `abs(td)`, `abs(dec)`.)
         if let Some(r) = instance_native_dunder(v, "__abs__", None) {
             return r;
@@ -53770,8 +53803,15 @@ impl Interpreter {
             }
             // Otherwise fall back to `__float__` then `__index__` — CPython's
             // `PyNumber_Float`, each hook carrying its own return-type contract.
-            if let Some(method) = instance_method(a, "__float__") {
-                let r = self.call(&method, &[], &[], globals)?;
+            let direct = self.py_unary_dunder(a, crate::types::vm_key::FLOAT_FN, "__float__");
+            let direct = match direct {
+                Some(r) => Some(r?),
+                None => match instance_method(a, "__float__") {
+                    Some(method) => Some(self.call(&method, &[], &[], globals)?),
+                    None => None,
+                },
+            };
+            if let Some(r) = direct {
                 return match r {
                     Object::Float(_) => Ok(r),
                     other => Err(type_error(format!(
@@ -58362,6 +58402,41 @@ impl Interpreter {
     /// native one for `str`, `int` or `float` keys (and for tuples whose
     /// first items are one of those), else Python's `<`.
     fn sort_keyed<T>(
+        &mut self,
+        v: &mut [T],
+        key: impl Fn(&T) -> &Object + Copy,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<(), RuntimeError> {
+        // Instances of one tuple subclass that keeps `tuple`'s comparisons
+        // (named tuples, `sorted(rows)`): sorted by their tuples, with the
+        // comparison the pre-sort check picks for those, where each `<`
+        // went through the general comparison (CPython's
+        // `safe_object_compare` reaches `tuple`'s own for them).
+        let mut keys = v.iter().map(key);
+        if let Some(first @ Object::Instance(fi)) = keys.next() {
+            let cls = fi.cls_raw();
+            if matches!(Self::plain_cmp_payload(first), Some(Object::Tuple(_)))
+                && keys.all(|k| {
+                    matches!(k, Object::Instance(i)
+                        if std::ptr::eq(i.cls_raw(), cls)
+                            && matches!(i.native.get(), Some(Object::Tuple(_))))
+                })
+            {
+                return self.sort_keyed_in(
+                    v,
+                    move |t| match key(t) {
+                        Object::Instance(i) => i.native.get().unwrap_or(key(t)),
+                        k => k,
+                    },
+                    globals,
+                );
+            }
+        }
+        self.sort_keyed_in(v, key, globals)
+    }
+
+    /// [`Self::sort_keyed`] over the keys as they are.
+    fn sort_keyed_in<T>(
         &mut self,
         v: &mut [T],
         key: impl Fn(&T) -> &Object + Copy,
@@ -64822,6 +64897,15 @@ impl Interpreter {
     ) -> Result<bool, RuntimeError> {
         if let Some(r) = native_scalar_compare(a, b, op) {
             return Ok(r);
+        }
+        // Two exact tuples or two exact lists whose compared items settle
+        // natively (a `bisect`'s or a `min`'s tuple entries, a named
+        // tuple's payload from the lane below): the sequence comparison
+        // itself, ahead of the protocol's layers.
+        if let (Object::Tuple(_), Object::Tuple(_)) | (Object::List(_), Object::List(_)) = (a, b) {
+            if let Some(r) = native_seq_compare(a, b, op, 0) {
+                return Ok(r);
+            }
         }
         // (The two lanes below need an instance that carries a payload: a
         // pair of plain instances, a heap's or a sort's items, skips them.)
@@ -78090,9 +78174,13 @@ impl Interpreter {
         // SAFETY: a read of the function's current code under the GIL
         // (see `PyFunction::code`), held by the function for this call.
         let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        // (Any other count of arguments is the binder's: defaults to fill,
-        // or the error to raise.)
-        if code.arg_count as usize != N {
+        // (Trailing parameters the call leaves out take the function's
+        // own defaults, `lambda x, k=k: ...` under `map`; any other count
+        // of arguments is the binder's: the error to raise.)
+        let total = code.arg_count as usize;
+        if total != N
+            && (total < N || f.defaults.len() < total - N || f.defaults_maybe_overridden())
+        {
             return Err(args);
         }
         let kept = {
@@ -78131,7 +78219,8 @@ impl Interpreter {
             // its lean cells handle: the frame borrows the three for this
             // activation (the handles they replace are stale borrows,
             // overwritten undropped). The kept locals are solely owned,
-            // with a slot (unbound) for each of the code's `N` parameters.
+            // with a slot (unbound) for each of the code's `total`
+            // parameters.
             unsafe {
                 std::ptr::write(&raw mut frame.cells, borrowed_rc(cells));
                 std::ptr::write(&raw mut frame.globals, borrowed_rc(&f.globals));
@@ -78139,6 +78228,13 @@ impl Interpreter {
                 let base = frame.locals.as_mut_ptr();
                 for (k, a) in args.into_iter().enumerate() {
                     base.add(k).write(a);
+                }
+                if total != N {
+                    let defs = &f.defaults;
+                    let from = defs.len() - (total - N);
+                    for (k, d) in defs[from..].iter().enumerate() {
+                        base.add(N + k).write(d.clone());
+                    }
                 }
             }
             // (As a fresh frame starts.)
@@ -78226,7 +78322,8 @@ impl Interpreter {
     }
 
     /// A kept activation's storage for `f`'s code `code` called with
-    /// exactly its `nargs` positional parameters, when that call is a
+    /// `nargs` of its positional parameters (all of them, or the rest
+    /// filled from its defaults by the caller), when that call is a
     /// lean activation of a compiled body that tier 2 leaves alone (what
     /// [`Self::call_lean_compiled`] takes): fresh from the pools. `None`
     /// for any other code, which is then not looked at again for a few
@@ -78254,11 +78351,11 @@ impl Interpreter {
         }
         let nlocals = code.varnames.len();
         let fits = !(code.is_generator || code.is_coroutine || code.is_async_generator)
-            && code.arg_count as usize == nargs
+            && code.arg_count as usize >= nargs
             && !code.has_varargs
             && !code.has_varkeywords
             && code.kwonly_count == 0
-            && nargs <= nlocals
+            && code.arg_count as usize <= nlocals
             && crate::tier2::leaves_calls(code)
             && Self::lean_code_ok(code)
             // (A pure leaf's calls, a forwarding wrapper's and a part
@@ -108505,6 +108602,14 @@ fn inherited_eq_payload(o: &Object) -> Option<&Object> {
     .then_some(v)
 }
 
+/// Whether [`plain_compare`] may settle an ordering with `a` on the left:
+/// anything but a plain instance, whose class's own method decides (a
+/// heap's or a `bisect`'s items of a user class skip the probe).
+#[inline(always)]
+pub(crate) fn plain_order_candidate(a: &Object) -> bool {
+    !matches!(a, Object::Instance(i) if i.native.get().is_none())
+}
+
 /// `a <op> b` when the answer runs no Python code and needs no dunder
 /// dispatch: numbers, strings and bytes by value, the sequences
 /// [`native_seq_compare`] takes, and equality that comes down to identity
@@ -108571,6 +108676,29 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         _ => {}
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
+        // Two instances of one tuple or list subclass that keeps its
+        // base's comparisons (two named tuples under `<`, a heap's or a
+        // `bisect`'s entries): their payloads, as `tuple.__lt__` compares
+        // them. (One class: no reflected method comes first.)
+        // (Two plain instances, whose class's own method decides, leave
+        // at the first test.)
+        if let (Object::Instance(ia), Object::Instance(ib)) = (a, b) {
+            if let (Some(Object::Tuple(_) | Object::List(_)), Some(y)) =
+                (ia.native.get(), ib.native.get())
+            {
+                if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
+                    if let Some(x) = Interpreter::plain_cmp_payload(a) {
+                        if matches!(
+                            (x, y),
+                            (Object::Tuple(_), Object::Tuple(_))
+                                | (Object::List(_), Object::List(_))
+                        ) {
+                            return native_seq_compare(x, y, op, depth);
+                        }
+                    }
+                }
+            }
+        }
         return None;
     }
     // Two unions of plain classes (`int | None`): their members as sets.

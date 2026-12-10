@@ -7714,6 +7714,62 @@ branch and pull request.
     a Python `__hash__` and `__eq__` under set construction (2.4
     times CPython), and the native-method protocol around a
     `defaultdict` factory (about 600 a miss).
+  - Named tuples under `<`, and dunders and callbacks that native code
+    reached the long way, found by two sweeps (user classes behind
+    native drivers; dataclass and named tuple operations). `p < q` of
+    two named tuples had no native answer at all: the plain comparison
+    declined every ordering of two instances, so each one went through
+    the general comparison's payload lane and back into itself. Two
+    instances of one tuple or list subclass that keeps its base's six
+    comparisons now compare as their payloads in the plain comparison;
+    a sort whose items are all instances of one such tuple subclass
+    sorts by the payloads with the comparison the pre-sort check picks
+    for tuples; the general comparison tries the native sequence
+    comparison for two exact tuples or lists before its protocol
+    layers; and `heapq` and `bisect` try the plain comparison before
+    the general one. `abs(v)`, `operator.neg(v)` (and `pos`, `invert`)
+    and the `__float__` or `__index__` behind `math.sqrt(v)` of an
+    instance whose class defines the method in Python looked the name
+    up twice, built a bound method and made a general call of it; they
+    now call the class's function directly, found once per class
+    version, as `hash` and `next` do. A callback whose trailing
+    parameters take defaults (`lambda x, k=k: f(x) * k` under `map`)
+    runs in its kept activation with the defaults filled from the
+    function at each call, where the binder's keyword path ran; a
+    callable instance whose `__call__` is a Python function takes the
+    kept activation as a bound method does. `"%s" % obj` and
+    `"%s=%r" % (name, obj)` of an instance with a Python `__str__` or
+    `__repr__` left compiled code at every pass; the frame JIT's
+    operator fallback now runs `str`'s `%` where the read stands, with
+    the frame synced as an in-place operator's fallback syncs it.
+    `Counter(keys)` and `Counter.update(keys)` of instances with a
+    Python `__hash__` hash each key once and probe once (CPython's
+    count: twenty hashes for twenty keys, where the get and the store
+    made forty). A method that had only ever run frameless before it was
+    compiled (an `__iadd__` that stores) reads its `__slots__` members
+    through the general helper, whose slow chain now tries the site's
+    slot entry first. Instructions an item in the container, before,
+    after and CPython 3.14's: `p < q` of named tuples 2,032, 610
+    (424); `sorted(pts)` 595, 304 (347); reversed 759, 470 (383);
+    `min(pts)` 714, 415 (324); a heapify and pop of twenty 1,885,
+    1,179 (733); `bisect_left(pts, p)` 4,461, 3,305 (1,791);
+    `list(map(abs, objs))` 2,584, 1,764 (940);
+    `sorted(objs, key=abs)` 2,494, 1,674 (963);
+    `map(operator.neg, objs)` 3,689, 3,043 (1,795);
+    `map(math.sqrt, objs)` 2,252, 1,629 (1,122); `"%s" % obj` 3,991,
+    2,840 (2,078); `map(lambda x, k=k: f(x) * k, xs)` 2,270, 1,322
+    (1,055); `map(obj, xs)` of a callable instance 2,296, 1,708
+    (1,424); `Counter(keys)` 3,547, 2,081 (1,913); `t += v` of slotted
+    vectors 2,309, 2,095 (1,163). Still behind, with no single cause
+    (each layer costs about a hundred instructions): `==` of two named
+    tuples (752 against 333), `max(a, b)` of two instances, `sum` and
+    `reduce` over instances with a Python `__add__` (1.7 times),
+    `zip` over a user iterator (2.3 times), unpacking through a
+    generator `__iter__` (2.4 to 2.8 times), `range(obj)` through
+    `__index__` (3.5 times), and callbacks with `*args` or
+    keyword-only defaults. One divergence turned up and is not fixed:
+    after `f.__defaults__` is rebound, the function's original default
+    objects stay alive until the function dies.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
