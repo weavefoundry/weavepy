@@ -7652,6 +7652,68 @@ branch and pull request.
     `pairwise`, `filter` and `map` over a dict's cursor and anything
     over an `OrderedDict`'s still step through the guarded path, and a
     `for` loop over a transpose is at 1.75 times CPython.
+  - Callbacks that aren't leaves under native drivers, and `defaultdict`
+    factories that run code, found by a sweep of key functions,
+    comparison methods and itertools callbacks whose bodies call or
+    loop. A function that can't be evaluated frameless (it calls another
+    function, or loops) ran as a full bound call from `map`, `min`,
+    `sorted`, `reduce` and the itertools adapters: a scratch vector, the
+    binder's layout, a frame from the pools, and the same again to give
+    it back. The interpreter now keeps the last such activation's whole
+    lean frame per code object (two of them, so `map(f, map(g, xs))`
+    keeps both), rewrites only its borrowed globals, builtins and cells
+    for the function at hand, and runs the frame JIT's body over it; a
+    frame that anything captured (a traceback, `sys._getframe`), a call
+    that raised and a call with any other number of arguments go the
+    usual way. Nothing of the function is held between calls, so
+    functions, closures and arguments die when they did. Code with a
+    kept activation skips the frameless probes that had declined it at
+    every call. Tier 2's frameless entry leaves loop-free code that
+    constructs an instance, or calls a function tier 2 itself leaves to
+    the frame JIT (`lambda a, b: a + f(b)` where `f` has a short loop),
+    to the frame JIT, where each inner call had cost tier 2 its
+    framing; code that calls itself, or only functions tier 2 enters
+    natively, keeps tier 2's body (leaving every loop-free caller to
+    the frame JIT ran the `fib` fixture at 7.7 times the instructions).
+    The general
+    itertools step reads its state without a guard when nothing else
+    borrows it, and `takewhile`, `dropwhile`, `filterfalse`, `starmap`
+    and `accumulate` take a list's, tuple's or range's next item in one
+    view. `d[key]` of a `defaultdict` whose factory is a lambda, a
+    function, a class or a `partial` left compiled code at every miss
+    and went through the generic instance paths; the frame JIT's
+    subscript helper now runs the native `__missing__` where the read
+    stands, with the factory's call nested in it, and `__missing__`
+    stores a natively hashed key with one probe. Instructions an item
+    in the container, before, after and CPython 3.14's:
+    `min(xs, key=f)` of a key that calls a function with a short loop
+    3,336, 1,280 (923); `sorted(xs, key=f)` 3,509, 1,441 (970);
+    `reduce(f, xs)` 3,145, 1,168 (933); `list(map(f, xs))` 3,354, 1,276
+    (1,014); of a constructor 3,720, 2,311 (1,724);
+    `bisect_left(xs, v, key=f)` 2,386, 1,144 (642);
+    `list(takewhile(f, xs))` 4,265, 1,980 (1,007);
+    `list(accumulate(xs, f))` 4,342, 2,136 (1,104);
+    `starmap` 4,586, 2,296 (1,051); `groupby` with a key 4,618, 2,524
+    (1,229); `any(map(f, xs))` 3,776, 1,698 (943); a miss of
+    `defaultdict(lambda: 0)` 8,879, 1,851 (1,300); of
+    `defaultdict(lambda: [])` 9,526, 2,478 (1,442); of a class 11,526,
+    4,342 (2,187); of a function 10,831, 3,114 (1,972); of a `partial`
+    11,826, 4,759 (2,395); a nested `defaultdict` of `defaultdict(int)`
+    12,023, 4,326 (2,623). Two bugs turned up on the way, both older
+    than this work. `dict.__getitem__(d, key)` and
+    `super().__getitem__(key)` of a `dict` subclass skipped
+    `__missing__` (a `defaultdict` subclass that wraps `__getitem__`
+    raised `KeyError`): the type's method shim handed the native the
+    instance's payload, so it never saw the class. And a comparison
+    method that had warmed as a pure leaf ran frameless under
+    `sys.settrace`, so the tracer missed its call; every frameless call
+    now declines while a trace or profile function is set. Still
+    behind: what a kept activation's call costs is now the run layers
+    under it (about 425 instructions of set-up around the compiled
+    body), the itertools adapters' step plumbing (about 450 an item),
+    a Python `__hash__` and `__eq__` under set construction (2.4
+    times CPython), and the native-method protocol around a
+    `defaultdict` factory (about 600 a miss).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

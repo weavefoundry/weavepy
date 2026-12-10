@@ -2269,7 +2269,7 @@ fn dd_missing(args: &[Object]) -> Result<Object, RuntimeError> {
             crate::builtins::class_of(recv).name
         )));
     };
-    let factory = inst.slot_get("default_factory").unwrap_or(Object::None);
+    let factory = dd_factory(inst).unwrap_or(Object::None);
     if matches!(factory, Object::None) {
         return Err(crate::error::key_error_object(key.clone()));
     }
@@ -2280,7 +2280,22 @@ fn dd_missing(args: &[Object]) -> Result<Object, RuntimeError> {
     if matches!(value, Object::List(_) | Object::Dict(_) | Object::Set(_)) {
         crate::gc_trace::track(&value);
     }
-    crate::builtins::dict_setdefault(&[recv.clone(), key.clone(), value])
+    let args = [recv.clone(), key.clone(), value];
+    // (A key that hashes natively is stored by one native probe.)
+    if let Some(r) = crate::builtins::dict_setdefault_leaf(&args) {
+        return r;
+    }
+    crate::builtins::dict_setdefault(&args)
+}
+
+/// A `defaultdict`'s factory (its first slot, as the constructor lays it
+/// out), `None` unset.
+fn dd_factory(inst: &crate::types::PyInstance) -> Option<Object> {
+    // SAFETY: the view ends with the clone, before anything runs.
+    match unsafe { inst.slots.peek() } {
+        Some(slots) => slots.get_hinted(0, "default_factory").cloned(),
+        None => inst.slot_get("default_factory"),
+    }
 }
 
 /// The native `defaultdict.__missing__` the module installs, by address
@@ -2298,6 +2313,12 @@ pub(crate) fn dd_missing_pure(
     d: &Rc<RefCell<DictData>>,
     key: &Object,
 ) -> Option<Object> {
+    // (The factory first: any other one declines at once.)
+    let value = {
+        // SAFETY: the view ends with this block, which runs no code.
+        let slots = unsafe { inst.slots.peek() }?;
+        builtin_factory_value(slots.get_hinted(0, "default_factory")?)?
+    };
     let ours = DD_MISSING.load(std::sync::atomic::Ordering::Relaxed);
     // (The class's `__missing__` is the native one, remembered per class
     // version.)
@@ -2315,13 +2336,6 @@ pub(crate) fn dd_missing_pure(
     if crate::capi_watchers::dicts_active() {
         return None;
     }
-    let factory = inst
-        .slots
-        .try_borrow()
-        .ok()?
-        .get("default_factory")
-        .cloned()?;
-    let value = builtin_factory_value(&factory)?;
     let probe = crate::object::LeafProbe::new(key)?;
     {
         let mut m = d.try_borrow_mut().ok()?;
@@ -2338,6 +2352,52 @@ pub(crate) fn dd_missing_pure(
     crate::object::dict_watch_bump(d);
     crate::object::dict_mutation_event(d);
     Some(value)
+}
+
+/// The native `__missing__` that `d[key]` of the `defaultdict` `inst`
+/// ends up calling: it has a factory, its payload misses `key` (one that
+/// hashes natively,
+/// so the miss ran no code and is exact), and its class keeps `dict`'s
+/// `__getitem__` and the native `__missing__`. For a caller that runs the
+/// method where the read stands (the factory may be any callable); the
+/// method is the class's own, alive while the class's version stands.
+/// `None` for anything else, nothing touched.
+pub(crate) fn dd_missing_callable(
+    inst: &crate::types::PyInstance,
+    key: &Object,
+) -> Option<*const crate::object::BuiltinFn> {
+    {
+        // SAFETY: the view ends with this block, which runs no code.
+        let slots = unsafe { inst.slots.peek() }?;
+        if matches!(slots.get_hinted(0, "default_factory")?, Object::None) {
+            return None;
+        }
+    }
+    let Some(Object::Dict(d)) = inst.native.get() else {
+        return None;
+    };
+    let probe = crate::object::LeafProbe::new(key)?;
+    // SAFETY: a read that runs no code, ending before anything does.
+    let m = unsafe { d.peek() }?;
+    if m.get_hot(&probe).is_some() || !probe.miss_is_exact() {
+        return None;
+    }
+    let ours = DD_MISSING.load(std::sync::atomic::Ordering::Relaxed);
+    let cls = inst.cls_raw();
+    if ours == 0
+        || !cls.memo_verdict(crate::types::Verdict::DefaultDictMissing, "", || {
+            matches!(
+                cls.lookup("__missing__"),
+                Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == ours
+            )
+        })
+        || !inst
+            .class_dunder(crate::types::Dunder::GetItem)
+            .dict_owner()
+    {
+        return None;
+    }
+    Some(ours as *const crate::object::BuiltinFn)
 }
 
 // ---------------------------------------------------------------------

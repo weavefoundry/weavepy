@@ -1006,6 +1006,10 @@ pub struct Interpreter {
     /// no traceback) hands the allocation back here instead. CPython's
     /// analogue is the `_PyFreeListState` frame/object freelists.
     frame_locals_pool: ThreadCell<Vec<Rc<RefCell<Vec<Object>>>>>,
+    /// The storage of the lean activation a native driver's callback last
+    /// ran in, ready for that code's next call (see
+    /// [`Self::lean_callback`]).
+    lean_keep: ThreadCell<[Option<LeanKeep>; 2]>,
     /// Parked inline activations (see [`InlineAct`]), reused so an
     /// inline call allocates nothing. The `Box` is load-bearing, not
     /// indirection for its own sake: a parked activation keeps a stable
@@ -1422,6 +1426,7 @@ impl Default for Interpreter {
             globals_missing_asks: Cell::new(0),
             internal_import_depth: 0,
             frame_locals_pool: ThreadCell::new(Vec::new()),
+            lean_keep: ThreadCell::new([None, None]),
             inline_pool: Vec::new(),
             inl_spares: Vec::new(),
             gen_spares: ThreadCell::new(Vec::new()),
@@ -1596,6 +1601,7 @@ impl Interpreter {
             globals_missing_asks: Cell::new(0),
             internal_import_depth: 0,
             frame_locals_pool: ThreadCell::new(Vec::new()),
+            lean_keep: ThreadCell::new([None, None]),
             inline_pool: Vec::new(),
             inl_spares: Vec::new(),
             gen_spares: ThreadCell::new(Vec::new()),
@@ -12610,11 +12616,28 @@ impl Interpreter {
         locals: Rc<RefCell<Vec<Object>>>,
         cells: &Rc<Vec<Rc<RefCell<Object>>>>,
     ) -> LeanFrame {
+        // SAFETY: the caller's contract.
+        unsafe { Self::lean_frame_over(f, code, locals, cells, self.pooled_stack()) }
+    }
+
+    /// [`Self::lean_frame`] over the empty operand stack `stack`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::lean_frame`]'s.
+    #[inline(always)]
+    unsafe fn lean_frame_over(
+        f: &PyFunction,
+        code: Rc<CodeObject>,
+        locals: Rc<RefCell<Vec<Object>>>,
+        cells: &Rc<Vec<Rc<RefCell<Object>>>>,
+        stack: frame_slots::FrameStack,
+    ) -> LeanFrame {
         LeanFrame(std::mem::ManuallyDrop::new(Frame {
             code,
             locals: frame_slots::FrameLocals::from_shared(locals),
             cells: borrowed_rc(cells),
-            stack: self.pooled_stack(),
+            stack,
             globals: borrowed_rc(&f.globals),
             builtins: borrowed_rc(&f.builtins),
             rare: None,
@@ -28330,6 +28353,11 @@ impl Interpreter {
         effect: bool,
         depth: usize,
     ) -> Option<Object> {
+        // (A trace or profile function is told of every call: the framed
+        // path's, whichever caller came here.)
+        if crate::trace::any_observers_active() {
+            return None;
+        }
         let ext = code_vm_ext(code)?;
         let tries = ext.leaf_tries.load(std::sync::atomic::Ordering::Relaxed);
         let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
@@ -28435,8 +28463,9 @@ impl Interpreter {
     #[inline(always)]
     fn leaf_call_entry(code: &CodeObject) -> bool {
         // An eval-frame probe logs every call at frame entry, so it needs a
-        // frame.
-        if crate::trace::eval_frame_record_active() {
+        // frame; so does a trace or profile function, which is told of the
+        // call (a comparison method under `sys.settrace`).
+        if crate::trace::eval_frame_record_active() || crate::trace::any_observers_active() {
             return false;
         }
         // A frameless call is an activation the JIT's warm-up never sees:
@@ -60476,9 +60505,14 @@ impl Interpreter {
                 return r;
             }
         }
-        // The pure state machines under a guarded borrow (the unguarded
-        // view above is unavailable while cells are shared across threads).
-        if let Some(r) = crate::seqiter::machine_step(&mut l.state.borrow_mut()) {
+        // The pure state machines, under a guarded borrow where the
+        // unguarded view is unavailable (cells shared across threads).
+        // SAFETY: a state machine's step runs no code.
+        let stepped = match unsafe { l.state.peek_mut() } {
+            Some(st) => crate::seqiter::machine_step(st),
+            None => crate::seqiter::machine_step(&mut l.state.borrow_mut()),
+        };
+        if let Some(r) = stepped {
             return Ok(r);
         }
         if let Some(r) = self.groupby_lazy_next(l, globals) {
@@ -60562,7 +60596,18 @@ impl Interpreter {
                 strict: bool,
             },
         }
-        let snap = match &*l.state.borrow() {
+        // (The copy clones handles and runs no code: an unguarded view
+        // where there is one.)
+        let guard;
+        // SAFETY: the view ends with the copy, before anything runs.
+        let st: &LazyIterKind = match unsafe { l.state.peek() } {
+            Some(st) => st,
+            None => {
+                guard = l.state.borrow();
+                &guard
+            }
+        };
+        let snap = match st {
             LazyIterKind::Islice {
                 source,
                 next_idx,
@@ -60823,10 +60868,10 @@ impl Interpreter {
                 started,
             } => {
                 if started {
-                    return self.iter_step(&source, globals);
+                    return self.seq_step_source(&source, globals);
                 }
                 loop {
-                    let Some(item) = self.iter_step(&source, globals)? else {
+                    let Some(item) = self.seq_step_source(&source, globals)? else {
                         return Ok(None);
                     };
                     let verdict = self.seq_call1(&func, item.clone(), globals)?;
@@ -60848,7 +60893,7 @@ impl Interpreter {
                 if stopped {
                     return Ok(None);
                 }
-                let Some(item) = self.iter_step(&source, globals)? else {
+                let Some(item) = self.seq_step_source(&source, globals)? else {
                     return Ok(None);
                 };
                 let verdict = self.seq_call1(&func, item.clone(), globals)?;
@@ -60862,7 +60907,7 @@ impl Interpreter {
                 }
             }
             Snap::FilterFalse { func, source } => loop {
-                let Some(item) = self.iter_step(&source, globals)? else {
+                let Some(item) = self.seq_step_source(&source, globals)? else {
                     return Ok(None);
                 };
                 let truthy = match &func {
@@ -60877,7 +60922,7 @@ impl Interpreter {
                 }
             },
             Snap::StarMap { func, source } => {
-                let Some(item) = self.iter_step(&source, globals)? else {
+                let Some(item) = self.seq_step_source(&source, globals)? else {
                     return Ok(None);
                 };
                 // A callback that runs no code over the tuple's own items
@@ -61034,7 +61079,7 @@ impl Interpreter {
                     }
                     return Ok(Some(init));
                 }
-                let Some(item) = self.iter_step(&source, globals)? else {
+                let Some(item) = self.seq_step_source(&source, globals)? else {
                     return Ok(None);
                 };
                 let new_total = match total {
@@ -72501,35 +72546,6 @@ impl Interpreter {
                         }
                     }
                 }
-                // `dict.__getitem__` invoked as a *bound method* on a `dict`
-                // subclass — e.g. `quoter = Quoter(safe).__getitem__;
-                // quoter(b)` (urllib.parse's byte quoter) — must dispatch a
-                // user `__missing__(key)` on a cache miss, exactly like the
-                // `BINARY_SUBSCR` opcode does for `obj[key]`. The native
-                // `dict_getitem` is a plain `fn(&[Object])` with no VM access,
-                // so the dispatch has to happen here, at the interpreter-aware
-                // call site.
-                if let Object::Builtin(b) = &bm.function {
-                    if b.name == "__getitem__"
-                        && matches!(&bm.receiver, Object::Instance(_))
-                        && matches!(bm.receiver.native_value(), Some(Object::Dict(_)))
-                    {
-                        let mut combined: Vec<Object> = Vec::with_capacity(args.len() + 1);
-                        combined.push(bm.receiver.clone());
-                        combined.extend_from_slice(args);
-                        return match self.call(&bm.function, &combined, kwargs, outer_globals) {
-                            Err(RuntimeError::PyException(exc))
-                                if exc.type_name() == "KeyError" =>
-                            {
-                                match instance_method(&bm.receiver, "__missing__") {
-                                    Some(miss) => self.call(&miss, args, &[], outer_globals),
-                                    None => Err(RuntimeError::PyException(exc)),
-                                }
-                            }
-                            other => other,
-                        };
-                    }
-                }
                 if args.is_empty() {
                     // The bound method roots its receiver throughout this
                     // call, including reentry. Borrow that owner for a
@@ -77379,8 +77395,38 @@ impl Interpreter {
         kwargs: &[(String, Object)],
     ) -> Result<Object, RuntimeError> {
         if kwargs.is_empty() {
-            if let Some(v) = self.call_pure_leaf(f, args) {
-                return Ok(v);
+            // (Code with a kept activation is no pure leaf: see
+            // `lean_keep_for`.)
+            #[cfg(feature = "jit")]
+            let kept = self.lean_kept(f);
+            #[cfg(not(feature = "jit"))]
+            let kept = false;
+            if !kept {
+                if let Some(v) = self.call_pure_leaf(f, args) {
+                    return Ok(v);
+                }
+            }
+            // (A compiled body a native caller calls again and again, a
+            // `key=` function, `reduce`'s, a comparison method under a
+            // sort: in the activation its last call left.)
+            #[cfg(feature = "jit")]
+            match args {
+                [] => {
+                    if let Ok(r) = self.lean_callback(f, []) {
+                        return r;
+                    }
+                }
+                [a] => {
+                    if let Ok(r) = self.lean_callback(f, [a.clone()]) {
+                        return r;
+                    }
+                }
+                [a, b] => {
+                    if let Ok(r) = self.lean_callback(f, [a.clone(), b.clone()]) {
+                        return r;
+                    }
+                }
+                _ => {}
             }
             // The exact positional shape (`call_python_owned`'s first):
             // the fast locals straight from the arguments, in a pooled
@@ -78018,6 +78064,231 @@ impl Interpreter {
         // (No compiled body yet: the bound call warms one.)
         code_vm_ext(code)?.frame_jit.get(code.varnames.len())?;
         self.try_call_lean(f, code, args)
+    }
+
+    /// `f(*args)` for a native driver that calls one function item after
+    /// item (`map`, `filter`, a sort's or `max`'s `key=`, `reduce`): the
+    /// lean activation [`Self::call_lean_compiled`] would run, in the
+    /// locals and operand stack the last such call of the same code left
+    /// behind (see [`LeanKeep`]), with none of the bound call's staging
+    /// (the scratch vector, the binder's layout, the pools' round trips)
+    /// and the code's admission settled once for a run of calls. `Err`
+    /// hands the arguments back, nothing done: code that hasn't a kept
+    /// activation's shape (see [`Self::lean_keep_for`]), or a loop that
+    /// isn't quiet.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn lean_callback<const N: usize>(
+        &mut self,
+        f: &Rc<PyFunction>,
+        args: [Object; N],
+    ) -> Result<Result<Object, RuntimeError>, [Object; N]> {
+        // (Not quiet, or free threading, which shares no code reads.)
+        let Some(snap_gen) = self.lean_snapshot() else {
+            return Err(args);
+        };
+        // SAFETY: a read of the function's current code under the GIL
+        // (see `PyFunction::code`), held by the function for this call.
+        let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
+        // (Any other count of arguments is the binder's: defaults to fill,
+        // or the error to raise.)
+        if code.arg_count as usize != N {
+            return Err(args);
+        }
+        let kept = {
+            let mut slots = self.lean_keep.borrow_mut();
+            let hit = |k: &Option<LeanKeep>| {
+                k.as_ref()
+                    .is_some_and(|k| Rc::ptr_eq(&k.frame.code, code) && k.uses > 0)
+            };
+            if hit(&slots[0]) {
+                slots[0].take()
+            } else if hit(&slots[1]) {
+                slots[1].take()
+            } else {
+                None
+            }
+        };
+        let mut keep = match kept {
+            Some(k) => k,
+            None => match self.lean_keep_for(f, code, N) {
+                Some(k) => k,
+                None => return Err(args),
+            },
+        };
+        let cells = if keep.closed && f.closure.is_empty() {
+            Some(crate::object::empty_cells_ref())
+        } else {
+            f.lean_cells_ref(code)
+        };
+        let Some(cells) = cells else {
+            self.lean_keep_store(keep);
+            return Err(args);
+        };
+        {
+            let frame: &mut Frame = &mut keep.frame;
+            // SAFETY: the caller holds `f` across the call, and `cells` is
+            // its lean cells handle: the frame borrows the three for this
+            // activation (the handles they replace are stale borrows,
+            // overwritten undropped). The kept locals are solely owned,
+            // with a slot (unbound) for each of the code's `N` parameters.
+            unsafe {
+                std::ptr::write(&raw mut frame.cells, borrowed_rc(cells));
+                std::ptr::write(&raw mut frame.globals, borrowed_rc(&f.globals));
+                std::ptr::write(&raw mut frame.builtins, borrowed_rc(&f.builtins));
+                let base = frame.locals.as_mut_ptr();
+                for (k, a) in args.into_iter().enumerate() {
+                    base.add(k).write(a);
+                }
+            }
+            // (As a fresh frame starts.)
+            frame.pc = 0;
+            frame.agen_yielded_value = true;
+            frame.suppress_call_event = false;
+            frame.gen_first_resume = false;
+            frame.sent_consumed = false;
+        }
+        let result = self.run_frame_lean(&mut keep.frame, snap_gen);
+        let frame: &mut Frame = &mut keep.frame;
+        // The activation left the frame as it found it but for its locals:
+        // no frame object, exception state or parked native code, an empty
+        // operand stack, the locals held by nothing else.
+        let plain = result.is_ok()
+            && frame.parked_native.is_none()
+            && frame.rare.is_none()
+            && frame.exc.is_none()
+            && frame.py_frame.is_none()
+            && frame.shell_cache.is_none()
+            && frame.stack.is_empty()
+            && !frame.locals.is_shared();
+        if plain {
+            // SAFETY: sole owner; the vector forgets its values before
+            // they are released, then holds unbound slots again.
+            unsafe {
+                let v = &mut *frame.locals.shared().as_ptr();
+                let n = v.len();
+                release_locals(v);
+                let base = v.as_mut_ptr();
+                for k in 0..n {
+                    base.add(k).write(Object::Unbound);
+                }
+                v.set_len(n);
+            }
+            keep.uses -= 1;
+            self.lean_keep_store(keep);
+        } else {
+            self.retire_lean_frame(keep.into_frame());
+        }
+        Ok(result)
+    }
+
+    /// Whether `f`'s code has a kept activation waiting (see
+    /// [`Self::lean_callback`]).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn lean_kept(&self, f: &PyFunction) -> bool {
+        // SAFETY: a read of the function's current code under the GIL.
+        let code: *const CodeObject = unsafe { Rc::as_ptr(&*f.code.as_ptr()) };
+        let slots = self.lean_keep.borrow();
+        slots.iter().any(|k| {
+            k.as_ref()
+                .is_some_and(|k| std::ptr::eq(Rc::as_ptr(&k.frame.code), code) && k.uses > 0)
+        })
+    }
+
+    /// Keep `keep` for its code's next call, ahead of the other kept
+    /// activation (a callback's inside another's, `map(f, map(g, xs))`,
+    /// keeps both); the storage of a third goes back to the frame pools.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn lean_keep_store(&self, keep: LeanKeep) {
+        let old = {
+            let mut slots = self.lean_keep.borrow_mut();
+            let slots = &mut *slots;
+            if slots[0].is_none() {
+                slots[0] = Some(keep);
+                return;
+            }
+            slots.swap(0, 1);
+            slots[0].replace(keep)
+        };
+        if let Some(old) = old {
+            self.lean_keep_retire(old);
+        }
+    }
+
+    /// Give a kept activation's storage back to the frame pools.
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn lean_keep_retire(&self, keep: LeanKeep) {
+        self.retire_lean_frame(keep.into_frame());
+    }
+
+    /// A kept activation's storage for `f`'s code `code` called with
+    /// exactly its `nargs` positional parameters, when that call is a
+    /// lean activation of a compiled body that tier 2 leaves alone (what
+    /// [`Self::call_lean_compiled`] takes): fresh from the pools. `None`
+    /// for any other code, which is then not looked at again for a few
+    /// dozen calls (a body not yet compiled gets there through the bound
+    /// call's warming).
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn lean_keep_for(
+        &self,
+        f: &Rc<PyFunction>,
+        code: &Rc<CodeObject>,
+        nargs: usize,
+    ) -> Option<LeanKeep> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const WAIT: u8 = 48;
+        /// The calls a kept activation serves before its code's standing
+        /// (tier 2 may have taken its calls since) is checked again.
+        const USES: u32 = 4096;
+        let ext = code_vm_ext(code)?;
+        let left = ext.keep_wait.load(Relaxed);
+        if left > 0 {
+            ext.keep_wait.store(left - 1, Relaxed);
+            return None;
+        }
+        let nlocals = code.varnames.len();
+        let fits = !(code.is_generator || code.is_coroutine || code.is_async_generator)
+            && code.arg_count as usize == nargs
+            && !code.has_varargs
+            && !code.has_varkeywords
+            && code.kwonly_count == 0
+            && nargs <= nlocals
+            && crate::tier2::leaves_calls(code)
+            && Self::lean_code_ok(code)
+            // (A pure leaf's calls, a forwarding wrapper's and a part
+            // reader's are their frameless evaluations', which a kept
+            // activation's calls go ahead of.)
+            && !code_is_pure_leaf(code)
+            && !code_forwards(code)
+            && !code_reads_part(code)
+            && f.lean_cells_ref(code).is_some()
+            && ext.dispatch_len > 0
+            && ext
+                .frame_jit
+                .get(nlocals)
+                .is_some_and(|native| native.enters_at(0));
+        if !fits {
+            ext.keep_wait.store(WAIT, Relaxed);
+            return None;
+        }
+        let cells = f.lean_cells_ref(code)?;
+        let mut none: Vec<Object> = Vec::new();
+        let locals = self.pooled_locals_from_args(&mut none, nlocals);
+        // SAFETY: the handles borrowed from `f` here are written again
+        // before each activation reads them (see `lean_callback`).
+        let frame =
+            unsafe { Self::lean_frame_over(f, code.clone(), locals, cells, self.pooled_stack()) };
+        Some(LeanKeep {
+            frame: Box::new(frame),
+            uses: USES,
+            closed: code.cellvars.is_empty() && code.freevars.is_empty(),
+        })
     }
 
     fn call_python_owned(
@@ -89682,6 +89953,32 @@ struct LeanKwShape {
 #[repr(transparent)]
 struct LeanFrame(std::mem::ManuallyDrop<Frame>);
 
+/// What a finished lean activation leaves for the next one of the same
+/// code that a native driver makes (see [`Interpreter::lean_callback`]):
+/// its whole frame, every local unbound again and the operand stack
+/// empty. It holds nothing of the function that ran: the frame's handles
+/// on the function's globals, builtins and cells are stale between
+/// activations (never read, never dropped), and each activation borrows
+/// its own function's anew.
+struct LeanKeep {
+    frame: Box<LeanFrame>,
+    /// Calls left before the code's standing is looked at again.
+    uses: u32,
+    /// Whether the code names no cell or free variable (an activation of
+    /// a function with no closure then runs over the shared empty cells).
+    closed: bool,
+}
+
+impl LeanKeep {
+    /// The kept frame, to retire as any lean frame. (A kept activation
+    /// that is simply dropped releases its frame as a lean frame's drop
+    /// does, the stale handles forgotten.)
+    #[inline]
+    fn into_frame(self) -> LeanFrame {
+        *self.frame
+    }
+}
+
 impl std::ops::Deref for LeanFrame {
     type Target = Frame;
     #[inline]
@@ -98933,6 +99230,12 @@ struct CodeConstObjects {
     /// tier 2 measured them when it compiled the code, plus one (`0` not
     /// measured; saturating). See [`short_loops`].
     loop_iters: std::sync::atomic::AtomicU8,
+    /// Whether tier 2's compiled form of this loop-free code calls Python
+    /// functions (see [`calls_out`]).
+    calls_out: std::sync::atomic::AtomicBool,
+    /// Calls left before this code, refused a kept activation, is looked
+    /// at again (see `Interpreter::lean_keep_for`).
+    keep_wait: std::sync::atomic::AtomicU8,
     /// Per `co_names` entry, its position among the shared names of the
     /// instances last checked for shadowing it (see [`inst_may_shadow`]).
     name_memos: std::sync::OnceLock<Box<[crate::inst_dict::NameMemo]>>,
@@ -100360,6 +100663,34 @@ pub(crate) fn note_loop_iters(code: &CodeObject, iters: u32) {
         ext.loop_iters
             .store(v, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Record that tier 2's compiled form of the loop-free `code` calls
+/// Python functions it has no native entry for (see [`calls_out`]).
+#[cfg(feature = "jit")]
+pub(crate) fn note_calls_out(code: &CodeObject) {
+    if let Some(ext) = code_vm_ext_existing(code) {
+        ext.calls_out
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `code` is loop-free code whose tier-2 form constructs an
+/// instance or calls Python functions that tier 2 doesn't enter natively
+/// (a callback like `lambda a, b: a + f(b)` where `f` has a short loop,
+/// which is the frame JIT's, or `lambda x: Point(x, x)`): each of those
+/// calls costs tier 2 some 700 instructions of its own framing on top of
+/// its frameless entry's, where the frame JIT's body, entered from a lean
+/// frame, calls the function's native body or stores the instance's
+/// fields directly. (Code that calls itself, or only functions tier 2 has
+/// native entries for, is not marked: those calls are native calls in
+/// tier 2, and the `fib` fixture ran 7.7 times the instructions without
+/// them.)
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn calls_out(code: &CodeObject) -> bool {
+    code_vm_ext_existing(code)
+        .is_some_and(|ext| ext.calls_out.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether `code` has loops, and they ran at most [`SHORT_LOOP_ITERS`]
@@ -104624,6 +104955,8 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 store_init: std::sync::OnceLock::new(),
                 calls: std::sync::atomic::AtomicU8::new(0),
                 loop_iters: std::sync::atomic::AtomicU8::new(0),
+                calls_out: std::sync::atomic::AtomicBool::new(false),
+                keep_wait: std::sync::atomic::AtomicU8::new(0),
                 name_memos: std::sync::OnceLock::new(),
                 gen_names: std::sync::OnceLock::new(),
                 ident_strs: std::sync::OnceLock::new(),

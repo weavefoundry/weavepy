@@ -151,7 +151,7 @@ impl Interpreter {
     /// that says something comes back as an error, for the adapter's
     /// consumer (see [`Interpreter::iter_step`]).
     #[inline]
-    fn seq_step_source(
+    pub(crate) fn seq_step_source(
         &mut self,
         it: &Object,
         globals: &Rc<RefCell<DictData>>,
@@ -184,8 +184,19 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
         // (A Python function that can't run as a pure callback, one whose
-        // body calls something say, goes straight to its call.)
-        if pure_callback_maybe(func) {
+        // body calls something say, goes straight to its call; one with a
+        // kept activation is such a function.)
+        #[cfg(feature = "jit")]
+        let kept = match func {
+            Object::Function(f) => self.lean_kept(f),
+            Object::BoundMethod(bm) => {
+                matches!(&bm.function, Object::Function(f) if self.lean_kept(f))
+            }
+            _ => false,
+        };
+        #[cfg(not(feature = "jit"))]
+        let kept = false;
+        if !kept && pure_callback_maybe(func) {
             if let Some(r) = self.pure_callback(func, std::slice::from_ref(&v), true) {
                 self.release(v);
                 return Ok(r);
@@ -195,12 +206,26 @@ impl Interpreter {
         // bound call returns it to.)
         match func {
             Object::Function(f) => {
+                // (A compiled body, in the activation its last call left.)
+                #[cfg(feature = "jit")]
+                let v = match self.lean_callback(f, [v]) {
+                    Ok(r) => return r,
+                    Err([v]) => v,
+                };
                 let mut args = self.pooled_scratch();
                 args.push(v);
                 return self.call_python_owned(f, args, Vec::new());
             }
             Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
                 if let Object::Function(f) = &bm.function {
+                    #[cfg(feature = "jit")]
+                    let v = match self.lean_callback(f, [bm.receiver.clone(), v]) {
+                        Ok(r) => return r,
+                        Err([recv, v]) => {
+                            drop(recv);
+                            v
+                        }
+                    };
                     let mut args = self.pooled_scratch();
                     args.push(bm.receiver.clone());
                     args.push(v);

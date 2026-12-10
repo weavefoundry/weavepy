@@ -18410,6 +18410,22 @@ unsafe extern "C" fn h_subscr_dunder(
         if let Object::Instance(inst) = &*st.stack.add(slot) {
             if matches!(inst.native.get(), Some(Object::Dict(_))) {
                 let at = st.stack.add(slot);
+                // A `defaultdict`'s miss whose factory builds no value
+                // natively (`defaultdict(lambda: [])`, of a class, of a
+                // function): its native `__missing__` run here over the
+                // operands, as a call of it would run, the factory's call
+                // nested in it, where the read left compiled code at
+                // every miss. (Nothing reads the callee's slot: the
+                // method runs by its address with the receiver in place.)
+                if let Some(f) =
+                    crate::stdlib::collections_native::dd_missing_callable(inst, &*at.add(1))
+                {
+                    // The operands move up a slot under the method's.
+                    at.add(2).write(at.add(1).read());
+                    at.add(1).write(at.read());
+                    at.write(Object::None);
+                    return native_body_here(st, pc, slot, slot + 3, f, false);
+                }
                 if subscr_fast(at, at, at.add(1), 3) == 0 {
                     return 0;
                 }

@@ -1270,7 +1270,11 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
     // subclass instance so its `__del__` can't fire while a view or view
     // iterator is live (test_dict test_free_after_iterating). Only dict
     // carries these names in the `install_named_methods` tables.
-    let keep_instance = matches!(inner.name, "keys" | "values" | "items");
+    // `dict.__getitem__` likewise: a miss asks the instance's class for
+    // `__missing__` (`dict.__getitem__(d, key)`, `super().__getitem__(key)`
+    // of a `defaultdict` subclass).
+    let keep_instance = matches!(inner.name, "keys" | "values" | "items")
+        || (inner.name == "__getitem__" && &*owner.name == "dict");
     // The owner's exact value kind, found once: the per-call test is then
     // one compare of the receiver's variant.
     // (By name: the shims are built while the builtin-type registry is

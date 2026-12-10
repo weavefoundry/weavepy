@@ -2350,6 +2350,25 @@ impl JitState {
             };
             (a.clone(), a.code.clone())
         };
+        // (Loop-free code that constructs an instance, or calls Python
+        // functions tier 2 itself leaves to the frame JIT, is the frame
+        // JIT's from here on: see `crate::calls_out`. Code that calls
+        // itself, or only functions tier 2 enters natively, keeps tier
+        // 2's body: a recursive function's calls of itself are native
+        // calls there.)
+        if code.jit_hint.loop_free(&code)
+            && !keeps_short_loops()
+            && !art.callees.iter().any(|(_, c)| Rc::ptr_eq(c, &code))
+            && art.callees.iter().any(|(f, c)| {
+                matches!(f, Object::Type(_)) || c.jit_hint.is_not_jitable() || leaves_short_loops(c)
+            })
+        {
+            crate::note_calls_out(&code);
+            if let Some(ce) = self.cache.get_mut(&key) {
+                ce.direct = Some((gen, None));
+            }
+            return None;
+        }
         let argc = code.arg_count as usize;
         let bound = argc + code.kwonly_count as usize;
         let method_shape = if native_callable(&art.cf, &code) {
@@ -15682,7 +15701,7 @@ pub(crate) fn leaves_calls(code: &CodeObject) -> bool {
 /// (see [`crate::short_loops`]).
 #[inline]
 pub(crate) fn leaves_short_loops(code: &CodeObject) -> bool {
-    crate::short_loops(code) && !keeps_short_loops()
+    (crate::short_loops(code) || crate::calls_out(code)) && !keeps_short_loops()
 }
 
 /// Attempt native entry after the ordinary argument binder has finished.

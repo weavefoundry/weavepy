@@ -15969,12 +15969,22 @@ fn dict_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__getitem__ expected 1 argument"))?;
     ensure_dict_key(key)?;
-    let found = dict_lookup(&d, key)?;
+    if let Some(v) = dict_lookup(&d, key)? {
+        return Ok(v);
+    }
+    // A `dict` subclass's `__missing__` serves the miss, however the
+    // method was reached (`d[key]` has its own dispatch; this is
+    // `dict.__getitem__(d, key)`, `super().__getitem__(key)` and a bound
+    // `d.__getitem__`), as CPython's `dict_subscript` looks it up.
+    if matches!(&args[0], Object::Instance(_)) {
+        if let Some(miss) = crate::instance_method(&args[0], "__missing__") {
+            return reentrant_interp()?.call_object(miss, std::slice::from_ref(key), &[]);
+        }
+    }
     // CPython's `KeyError` carries the missing key *object* as `args[0]`
     // (`e.args[0] is key`), not its repr string; `str(e)` still renders
-    // `repr(key)`. A `dict` subclass's `__missing__` also receives this
-    // exact object when the bound-method path re-raises.
-    found.ok_or_else(|| key_error_object(key.clone()))
+    // `repr(key)`.
+    Err(key_error_object(key.clone()))
 }
 
 /// The dict a `dict.__getitem__`/`__setitem__` leaf half serves: an exact
