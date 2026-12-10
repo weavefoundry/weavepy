@@ -605,6 +605,7 @@ impl JitEngine {
             &mut |_| None,
             &mut |_, _, _| None,
             &mut |_| SiteLayout::default(),
+            &mut |_| false,
         )
     }
 
@@ -620,7 +621,9 @@ impl JitEngine {
     /// site's receiver keeps the attribute in a laid-out member slot (see
     /// [`AttrSiteMeta::slot_member`]), and whether the site has a position
     /// compiled code reads or writes in line (see
-    /// [`AttrSiteMeta::in_line`]).
+    /// [`AttrSiteMeta::in_line`]). `getter_site(pc)` says whether the
+    /// attribute read at `pc` has been running a `property`'s getter (see
+    /// [`getter_bound`]).
     #[allow(clippy::too_many_arguments)]
     pub fn compile_frame_direct(
         &mut self,
@@ -631,8 +634,9 @@ impl JitEngine {
         direct_method: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         inline_method: &mut dyn FnMut(u32, &[JitType], u32) -> Option<InlineMethod>,
         slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+        getter_site: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CompiledFrame, JitVerdict> {
-        let tfunc = analyze_admitted(code, resolve, probes, slot_member)?;
+        let tfunc = analyze_admitted(code, resolve, probes, slot_member, getter_site)?;
         self.compile_tfunc_methods(&tfunc, direct, direct_method, inline_method)
     }
 
@@ -651,8 +655,9 @@ impl JitEngine {
         direct_method: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         inline_method: &mut dyn FnMut(u32, &[JitType], u32) -> Option<InlineMethod>,
         slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+        getter_site: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CompiledFrame, JitVerdict> {
-        let tfunc = analyze_admitted(code, resolve, probes, slot_member)?;
+        let tfunc = analyze_admitted(code, resolve, probes, slot_member, getter_site)?;
         if engine.is_none() {
             *engine = JitEngine::new();
         }
@@ -1123,6 +1128,7 @@ fn analyze_admitted(
     resolve: &mut dyn FnMut(&str) -> ResolvedGlobal,
     probes: &mut Probes<'_>,
     slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+    getter_site: &mut dyn FnMut(u32) -> bool,
 ) -> Result<TFunc, JitVerdict> {
     let mut tfunc = crate::analyze::analyze_frame(code, resolve, probes)?;
     for site in &mut tfunc.attr_sites {
@@ -1147,6 +1153,9 @@ fn analyze_admitted(
     }
     if call_bound(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("call-bound loop"));
+    }
+    if getter_bound(&tfunc, getter_site) {
+        return Err(JitVerdict::UnsupportedOpcode("property-bound loop"));
     }
     if method_bound(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("method-bound loop"));
@@ -1508,6 +1517,47 @@ fn call_bound(tfunc: &TFunc) -> bool {
         }
     }
     calls * weight > typed
+}
+
+/// Whether `tfunc`'s loops read properties more than tier 2 repays: a
+/// `property` read is a call of its getter, which tier 2's generic
+/// attribute helper evaluates as a leaf plan or declines to the
+/// interpreter, where the frame JIT runs the getter's body in line or
+/// enters its compiled code directly (`t += o.size` over a getter that
+/// returns `len(self.items)`: 1,229 host instructions an iteration in
+/// tier 2 against 448; one that calls a function, 1,287 against 343; a
+/// plain field's, 656 against 209). So a loop with fewer than
+/// [`call_weight`] typed operations for each such read (a guarded call
+/// counting as that many, as for [`call_bound`]) runs faster in the
+/// frame JIT. `getter_site(pc)` says whether the read at `pc` has been
+/// running a getter.
+fn getter_bound(tfunc: &TFunc, getter_site: &mut dyn FnMut(u32) -> bool) -> bool {
+    use crate::ir::TOp;
+    let weight = call_weight();
+    if weight == 0
+        || GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || ATTR_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || !has_loop(tfunc)
+    {
+        return false;
+    }
+    let (mut reads, mut typed) = (0usize, 0usize);
+    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
+        match st.op {
+            TOp::DynAttrGet { .. } => reads += usize::from(getter_site(st.pc)),
+            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => typed += weight,
+            TOp::IntArith(_)
+            | TOp::FloatArith(_)
+            | TOp::IntTrueDiv
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::IntNeg
+            | TOp::FloatNeg
+            | TOp::IntInvert => typed += 1,
+            _ => {}
+        }
+    }
+    reads * weight > typed
 }
 
 /// Whether `tfunc`'s loops call methods through the generic load and call

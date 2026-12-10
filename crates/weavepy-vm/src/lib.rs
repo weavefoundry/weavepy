@@ -11788,6 +11788,40 @@ impl Interpreter {
         inst: &PyInstance,
         name_idx: u32,
     ) -> Option<(Rc<PyInstance>, Rc<PyFunction>)> {
+        Self::descr_getter_kind(code, inst, name_idx).map(|(descr, get, _)| (descr, get))
+    }
+
+    /// What of [`Self::descr_getter`]'s answer the versions of the
+    /// receiver's class and the descriptor's don't cover, for a site that
+    /// remembers the answer by them (`get` with the code it had, `data`
+    /// whether the descriptor wins over the instance's own attributes):
+    /// the instance doesn't shadow a non-data descriptor, the function
+    /// still has that code, and a lean activation still runs it.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn descr_getter_holds(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name_idx: u32,
+        get: &PyFunction,
+        gcode: *const CodeObject,
+        data: bool,
+    ) -> bool {
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let now: &Rc<CodeObject> = unsafe { &*get.code.as_ptr() };
+        std::ptr::eq(Rc::as_ptr(now), gcode)
+            && Self::lean_code_ok(now)
+            && !crate::object::exotic_str_keys_possible()
+            && (data || !inst_may_shadow(inst, code, name_idx))
+    }
+
+    /// [`Self::descr_getter`] with whether the descriptor is a data
+    /// descriptor.
+    pub(crate) fn descr_getter_kind(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name_idx: u32,
+    ) -> Option<(Rc<PyInstance>, Rc<PyFunction>, bool)> {
         let cls = inst.cls_raw();
         // (An `AttributeError` from `__get__` falls back to `__getattr__`
         // on the full path.)
@@ -11817,7 +11851,7 @@ impl Interpreter {
             return None;
         }
         get.lean_cells_ref(gcode)?;
-        Some((descr, get))
+        Some((descr, get, data))
     }
 
     /// `LOAD_ATTR` at `pc` of `frame` (no method flag) on an instance whose
@@ -20422,6 +20456,18 @@ impl Interpreter {
         let Some(mut act) = act else {
             return false;
         };
+        if descr {
+            // (Compiled code calls a site's `__get__` itself once the
+            // site has run one.)
+            // SAFETY: see `CoreSwitch`: the caller's activation, whose
+            // `LOAD_ATTR` this was.
+            let (frame, at) = unsafe { (&*sw.cur, pc) };
+            if let Some(ext) = code_vm_ext(&frame.code) {
+                if !descr_site(ext, at) {
+                    descr_site_note(ext, frame.code.instructions.len(), at);
+                }
+            }
+        }
         if !descr {
             // SAFETY: the caller's activation, synced past the subscript.
             note(unsafe { &*sw.cur }, pc);
@@ -35042,6 +35088,30 @@ impl Interpreter {
                 };
                 (!declined.get()).then_some(found)
             }
+            // A tuple holding such instances (`(state, event) in table`):
+            // hashed over its items' hashes ([`Self::pure_tuple_hash`]),
+            // and equal to a stored tuple item by item, an instance only
+            // as itself; a stored key of its hash that isn't settled so
+            // declines.
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
+                if matches!(item, Object::Tuple(_)) && !hash_native() =>
+            {
+                let Object::Tuple(t) = item else {
+                    return None;
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+                let probe = crate::object::LeafProbe::with_hash(item, interp.pure_tuple_hash(t)?);
+                // SAFETY: (each) a read between two instructions; the probe
+                // runs no code.
+                let found = match container {
+                    Object::Dict(d) => unsafe { d.peek() }?.get_index_of(&probe).is_some(),
+                    Object::Set(st) => unsafe { st.peek() }?.get_index_of(&probe).is_some(),
+                    Object::FrozenSet(fs) => fs.get_index_of(&probe).is_some(),
+                    _ => return None,
+                };
+                (found || probe.miss_is_exact()).then_some(found)
+            }
             Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) if hash_native() => {
                 // A `str`, `int`, or identity-hashed key settles natively
                 // (see `LeafProbe`).
@@ -36593,6 +36663,24 @@ impl Interpreter {
             Object::Bool(b) => Some(i64::from(b)),
             _ => None,
         }
+    }
+
+    /// `hash(t)` of a tuple of machine ints, strings, `bytes`, `None` and
+    /// instances [`Self::leaf_instance_hash`] hashes (a state machine's
+    /// `(state, event)` over enum members), as `tuple` hashes it over its
+    /// items' hashes, no frame run. `None` for any other item.
+    pub(crate) fn pure_tuple_hash(&self, t: &[Object]) -> Option<i64> {
+        let mut h = crate::object::TupleHasher::new();
+        for x in t {
+            h.push(match x {
+                Object::Instance(_) => self.leaf_instance_hash(x)?,
+                Object::Int(_) | Object::Str(_) | Object::Bytes(_) | Object::None => {
+                    crate::object::py_hash_value(x)?
+                }
+                _ => return None,
+            });
+        }
+        Some(h.finish(t.len()))
     }
 
     /// A `find_by_hash` test of the stored keys of `item`'s hash (an
@@ -52016,6 +52104,16 @@ impl Interpreter {
     /// hash computed once, and its position in a split layout remembered
     /// (see [`crate::inst_dict::PosMemo`]).
     fn enum_member_field(inst: &crate::types::PyInstance, field: usize) -> Option<Object> {
+        Self::enum_member_field_with(inst, field, Object::clone)
+    }
+
+    /// [`Self::enum_member_field`]'s entry lent to `f`, nothing cloned.
+    #[inline]
+    fn enum_member_field_with<R>(
+        inst: &crate::types::PyInstance,
+        field: usize,
+        f: impl FnOnce(&Object) -> R,
+    ) -> Option<R> {
         struct FieldName {
             hash: i64,
             memo: crate::inst_dict::PosMemo,
@@ -52036,15 +52134,32 @@ impl Interpreter {
                     s: name,
                     hash: n.hash,
                 })
-                .cloned(),
+                .map(f),
             None => inst
                 .dict
                 .split_cell()
                 .try_borrow()
                 .ok()?
                 .get_memo(name, n.hash, &n.memo)
-                .cloned(),
+                .map(f),
         }
+    }
+
+    /// Whether `descr`, an `enum.property`, still holds the function at
+    /// `fget` as its getter.
+    #[cfg(feature = "jit")]
+    pub(crate) fn enum_fget_is(descr: &PyInstance, fget: *const PyFunction) -> bool {
+        Self::enum_member_field_with(
+            descr,
+            ENUM_FGET,
+            |v| matches!(v, Object::Function(f) if std::ptr::eq(Rc::as_ptr(f), fget)),
+        ) == Some(true)
+    }
+
+    /// [`Self::enum_property_field`]'s field of `inst`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn enum_field_at(inst: &PyInstance, field: usize) -> Option<Object> {
+        Self::enum_member_field(inst, field)
     }
 
     /// `member.name` or `member.value` through `descr`, an `enum.property`
@@ -52055,6 +52170,17 @@ impl Interpreter {
     /// field. `None` for anything else, or while a tracer or profiler
     /// would see the calls.
     pub(crate) fn enum_property_value(descr: &PyInstance, inst: &PyInstance) -> Option<Object> {
+        let (field, _) = Self::enum_property_field(descr, inst)?;
+        Self::enum_member_field(inst, field)
+    }
+
+    /// Which field [`Self::enum_property_value`] reads of `inst` through
+    /// `descr` (an index of [`ENUM_FIELDS`]), and the getter of `descr`
+    /// that says so (alive while `descr` holds it).
+    pub(crate) fn enum_property_field(
+        descr: &PyInstance,
+        inst: &PyInstance,
+    ) -> Option<(usize, *const PyFunction)> {
         if crate::trace::any_observers_active() {
             return None;
         }
@@ -52101,7 +52227,7 @@ impl Interpreter {
                 field
             }
         }?;
-        Self::enum_member_field(inst, field)
+        Some((field, Rc::as_ptr(&fget)))
     }
 
     /// `format(inst, spec)` with no code run: the payload's own
@@ -98240,6 +98366,12 @@ struct CodeConstObjects {
     /// allocated on the first recorded one.
     instance_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
     heap_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
+    /// The `LOAD_ATTR`s that have read through a descriptor written in
+    /// Python, its `__get__` run as an activation (see
+    /// `Interpreter::try_inline_descr_get`): compiled code calls such a
+    /// site's `__get__` itself, which needs the whole stack on the
+    /// frame's (see [`descr_site`]).
+    descr_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
     /// The `BINARY_OP` sites' Python operator methods (see
     /// [`DunderSeen`]), allocated on the first recorded one.
     dunders: std::sync::OnceLock<Box<DunderTable>>,
@@ -100330,6 +100462,29 @@ pub(crate) fn heap_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) 
     if let Some(site) = sites.get(pc) {
         site.store(true, Ordering::Relaxed);
     }
+}
+
+/// Record that the `LOAD_ATTR` at `pc` read through a Python descriptor's
+/// `__get__` (see [`CodeConstObjects::descr_sites`]).
+#[cold]
+pub(crate) fn descr_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sites = ext
+        .descr_sites
+        .get_or_init(|| (0..ninstrs).map(|_| AtomicBool::new(false)).collect());
+    if let Some(site) = sites.get(pc) {
+        site.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the `LOAD_ATTR` at `pc` has read through a Python descriptor's
+/// `__get__` (see [`CodeConstObjects::descr_sites`]).
+#[cfg(feature = "jit")]
+pub(crate) fn descr_site(ext: &CodeConstObjects, pc: usize) -> bool {
+    ext.descr_sites
+        .get()
+        .and_then(|s| s.get(pc))
+        .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(crate) fn heap_site(ext: &CodeConstObjects, pc: usize) -> bool {
@@ -103880,6 +104035,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 native_sites: std::sync::OnceLock::new(),
                 instance_sites: std::sync::OnceLock::new(),
                 heap_sites: std::sync::OnceLock::new(),
+                descr_sites: std::sync::OnceLock::new(),
                 leaf_sites: SiteSlots::new(),
                 leaf_plan: std::sync::OnceLock::new(),
                 part_shape: std::sync::OnceLock::new(),
@@ -107295,24 +107451,41 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
     {
         return None;
     }
-    // A plain instance whose class's method for `op` is a Python function
-    // (`self == 3` of a class defining `__eq__`): its method decides, so
-    // none of the probes below would answer.
-    if matches!(a, Object::Instance(i) if i.native.get().is_none())
-        && Interpreter::cmp_function(a, op).is_some()
-    {
-        return None;
-    }
-    let r = match plain_compare(a, b, op) {
-        Some(r) => r,
-        // An `int` or `float` subclass that keeps its base's comparison
-        // (`IntEnum.A < 2`): the payloads'.
-        None if matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)) => {
-            let x = Interpreter::compare_number_payload(a, op)?;
-            let y = Interpreter::compare_number_payload(b, op)?;
-            plain_compare(&x, &y, op)?
+    // Two plain instances whose classes keep `object`'s `__eq__` and
+    // `__ne__` (`state == State.RUN` of enum members, a `match` over
+    // them): identity, settled ahead of the probes below, which came to
+    // the same answer through some 400 instructions of them.
+    let identical = match (a, b, op) {
+        (Object::Instance(x), Object::Instance(y), CompareKind::Eq | CompareKind::NotEq)
+            if matches!(eq_class(a), Some(EqClass::Identity))
+                && matches!(eq_class(b), Some(EqClass::Identity)) =>
+        {
+            Some(Rc::ptr_eq(x, y) == matches!(op, CompareKind::Eq))
         }
-        None => return None,
+        _ => None,
+    };
+    let r = if let Some(r) = identical {
+        r
+    } else {
+        // A plain instance whose class's method for `op` is a Python
+        // function (`self == 3` of a class defining `__eq__`): its method
+        // decides, so none of the probes below would answer.
+        if matches!(a, Object::Instance(i) if i.native.get().is_none())
+            && Interpreter::cmp_function(a, op).is_some()
+        {
+            return None;
+        }
+        match plain_compare(a, b, op) {
+            Some(r) => r,
+            // An `int` or `float` subclass that keeps its base's comparison
+            // (`IntEnum.A < 2`): the payloads'.
+            None if matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)) => {
+                let x = Interpreter::compare_number_payload(a, op)?;
+                let y = Interpreter::compare_number_payload(b, op)?;
+                plain_compare(&x, &y, op)?
+            }
+            None => return None,
+        }
     };
     // SAFETY: the operands leave their slots, each releasing a plain count.
     unsafe {

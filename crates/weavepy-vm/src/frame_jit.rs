@@ -6914,15 +6914,28 @@ unsafe extern "C" fn h_list_append_ref(
 /// Python `__hash__` evaluates as a pure leaf (an `Enum` member, a frozen
 /// dataclass; see `Interpreter::leaf_instance_hash`), a probe carrying that
 /// hash: a stored key it meets is equal by identity alone, and any other of
-/// the same hash makes the probe foreign (its miss inexact).
+/// the same hash makes the probe foreign (its miss inexact). A tuple of
+/// such instances, machine ints, strings, `bytes` and `None` (a state
+/// machine's `(state, event)` over enum members) likewise, hashed as
+/// `tuple` hashes it over its items' hashes: a stored tuple equals it
+/// item by item, an instance only as itself.
+#[inline]
 fn leaf_or_pure_probe(key: &Object) -> Option<crate::object::LeafProbe<'_>> {
-    crate::object::LeafProbe::new(key).or_else(|| {
-        let p = crate::vm_singletons::current_interpreter_ptr()?;
-        // SAFETY: the interpreter running on this thread, dormant while the
-        // helper runs; a pure-leaf evaluation runs no other code.
-        let h = unsafe { &*p }.leaf_instance_hash(key)?;
-        Some(crate::object::LeafProbe::with_hash(key, h))
-    })
+    crate::object::LeafProbe::new(key).or_else(|| pure_probe(key))
+}
+
+/// [`leaf_or_pure_probe`] past the keys that hash natively.
+#[inline(never)]
+fn pure_probe(key: &Object) -> Option<crate::object::LeafProbe<'_>> {
+    let p = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: the interpreter running on this thread, dormant while the
+    // helper runs; a pure-leaf evaluation runs no other code.
+    let interp = unsafe { &*p };
+    let h = match key {
+        Object::Tuple(t) => interp.pure_tuple_hash(t)?,
+        _ => interp.leaf_instance_hash(key)?,
+    };
+    Some(crate::object::LeafProbe::with_hash(key, h))
 }
 
 unsafe extern "C" fn h_map_add(
@@ -7333,7 +7346,10 @@ unsafe extern "C" fn k_dict_get(
         let (Object::Dict(d), k) = (&*recv, &*a) else {
             return 1;
         };
-        let Some(probe) = crate::object::LeafProbe::new(k) else {
+        // (An enum member, or a tuple holding one, among the keys: hashed
+        // frameless, see `leaf_or_pure_probe`. Through the full call such
+        // a `get` cost 2,700 instructions against CPython's 1,100.)
+        let Some(probe) = leaf_or_pure_probe(k) else {
             return 1;
         };
         let Some(m) = d.peek() else {
@@ -8377,6 +8393,21 @@ unsafe fn subscr_fast(
                         match crate::object::leaf_hashed_instance_get(d, k) {
                             Some(Some(v)) => v,
                             _ => return 1,
+                        }
+                    }
+                    // A tuple holding such instances (`table[state,
+                    // event]`), found item by item, an instance as itself;
+                    // one the helper owns only while its release below
+                    // runs nothing.
+                    Object::Tuple(_) if owned & 2 == 0 || droppable(k) => {
+                        let found = pure_probe(k).and_then(|probe| {
+                            d.peek()
+                                .and_then(|m| m.get_hot(&probe))
+                                .map(crate::clone_hot)
+                        });
+                        match found {
+                            Some(v) => v,
+                            None => return 1,
                         }
                     }
                     _ => return 1,
@@ -12767,6 +12798,23 @@ pub(crate) struct AttrSite {
     /// The tags of the classes [`Self::prop_leaf`]'s entries are for (see
     /// `crate::class_tag`; `0`, none).
     prop_tag: [Cell<u32>; PROP_LEAVES],
+    /// An enum member's `name` or `value` the site read through
+    /// `enum.property` (see [`enum_field_known`]): the member's class's
+    /// version, the descriptor's class's, the descriptor (which the
+    /// member's class holds while its version stands), the descriptor's
+    /// getter and the field's index. A zero version for none, and a null
+    /// descriptor for a class version whose read is something else.
+    enum_memo: Cell<EnumMemo>,
+    /// The Python descriptor the site's read last went through, when it
+    /// wasn't such a member's ([`descr_known`]): the receiver's class's
+    /// version, the descriptor's class's, the descriptor, its `__get__`,
+    /// the code that function had, and whether it is a data descriptor.
+    /// A zero version for none.
+    descr_memo: Cell<DescrMemo>,
+    /// Whether either of the two memos above has been made: the fast
+    /// helpers then try them ahead of the slow helpers' chain (see
+    /// [`attr_local_descr`]).
+    descr_live: Cell<bool>,
     /// Where an instance with a published dict (one `copy`, `pickle` or
     /// `vars()` made) last had the site's name: its class's version and
     /// the dict position (see [`pub_hit`]).
@@ -13499,6 +13547,23 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             site.miss_dict.set(dict_miss);
             return r;
         }
+        // An enum member's `name` or `value`, which no call serves: its
+        // first read here for the class's version (a site with operands
+        // still virtual below it has no direct-call cache, and left for
+        // the interpreter's read every time).
+        if let Object::Instance(inst) = &*at {
+            if local || Rc::strong_count(inst) > 1 {
+                if let Some(v) = enum_field_first(site, inst) {
+                    if local {
+                        (*st).stack.add(site.slot as usize).write(v);
+                        return 0;
+                    }
+                    if receiver_leaves(at, v) {
+                        return read_done(st, site, site.slot as usize);
+                    }
+                }
+            }
+        }
         if site.direct.is_null() {
             return CALL_DECLINED;
         }
@@ -13670,24 +13735,47 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         }
         let code = &*site.code;
         let (pc, slot) = (site.pc as usize, site.slot as usize);
-        let Some((descr, get)) = Interpreter::descr_getter(code, inst, code.instructions[pc].arg)
-        else {
-            site.no_descr.set(inst.cls_raw().attr_version.stamp());
-            return CALL_DECLINED;
-        };
-        // `member.name` / `member.value` through `enum.property`: the
-        // member's field, read in place (a stack receiver another owner
-        // holds released).
-        if local || Rc::strong_count(inst) > 1 {
-            if let Some(v) = Interpreter::enum_property_value(&descr, inst) {
-                let base = st.stack.add(slot);
-                if !local {
-                    crate::drop_hot_at(base);
+        let name_idx = code.instructions[pc].arg;
+        // The descriptor and `__get__` the site resolved for the class
+        // at its version (the two lookups and the function's checks came
+        // to 330 instructions a read), or resolved now.
+        let (descr, get) = match descr_known(site, inst, code, name_idx) {
+            Some(known) => known,
+            None => {
+                let Some((descr, get, data)) = Interpreter::descr_getter_kind(code, inst, name_idx)
+                else {
+                    site.no_descr.set(inst.cls_raw().attr_version.stamp());
+                    return CALL_DECLINED;
+                };
+                // `member.name` / `member.value` through `enum.property`:
+                // the member's field, read in place (a stack receiver
+                // another owner holds released).
+                if local || Rc::strong_count(inst) > 1 {
+                    if let Some(v) = Interpreter::enum_property_value(&descr, inst) {
+                        let base = st.stack.add(slot);
+                        if !local {
+                            crate::drop_hot_at(base);
+                        }
+                        base.write(v);
+                        return 0;
+                    }
                 }
-                base.write(v);
-                return 0;
+                // (Not such a read: remembered, the versions marked seen
+                // since the memo holds what they answer for.)
+                if local || Rc::strong_count(inst) > 1 {
+                    site.descr_memo.set((
+                        inst.cls_raw().attr_version.stamp(),
+                        descr.cls_raw().attr_version.stamp(),
+                        Rc::as_ptr(&descr),
+                        Rc::as_ptr(&get),
+                        Rc::as_ptr(&*get.code.as_ptr()),
+                        data,
+                    ));
+                    site.descr_live.set(true);
+                }
+                (descr, get)
             }
-        }
+        };
         let owner = Object::Type(inst.cls());
         // The call's operands from the site's slot: the descriptor, the
         // receiver (a local's copied, the stack's moved up) and its class.
@@ -13715,6 +13803,143 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         }
         r
     }
+}
+
+/// [`AttrSite::descr_memo`]'s entry.
+type DescrMemo = (
+    u64,
+    u64,
+    *const crate::types::PyInstance,
+    *const crate::object::PyFunction,
+    *const CodeObject,
+    bool,
+);
+
+/// The descriptor and `__get__` [`AttrSite::descr_memo`] remembers for
+/// `inst`'s class, when both classes stand at the versions it was made
+/// under and what they don't cover still holds
+/// (`Interpreter::descr_getter_holds`).
+///
+/// # Safety
+///
+/// The site's code is `code`, live.
+#[inline]
+unsafe fn descr_known(
+    site: &AttrSite,
+    inst: &crate::types::PyInstance,
+    code: &CodeObject,
+    name_idx: u32,
+) -> Option<(Rc<crate::types::PyInstance>, Rc<crate::object::PyFunction>)> {
+    let (ver, dver, descr, get, gcode, data) = site.descr_memo.get();
+    if ver == 0 || ver != inst.cls_raw().attr_version.peek() {
+        return None;
+    }
+    // SAFETY: the receiver's class holds the descriptor while its
+    // version stands, and the descriptor's class its `__get__` while its
+    // own does (checked before the function is read).
+    unsafe {
+        if dver != (*descr).cls_raw().attr_version.peek()
+            || !Interpreter::descr_getter_holds(code, inst, name_idx, &*get, gcode, data)
+        {
+            return None;
+        }
+        Rc::increment_strong_count(descr);
+        Rc::increment_strong_count(get);
+        Some((Rc::from_raw(descr), Rc::from_raw(get)))
+    }
+}
+
+/// [`AttrSite::enum_memo`]'s entry.
+type EnumMemo = (
+    u64,
+    u64,
+    *const crate::types::PyInstance,
+    *const crate::object::PyFunction,
+    u8,
+);
+
+/// `member.name` or `member.value` at a site that read one through
+/// `enum.property` for the member's class at its version
+/// ([`AttrSite::enum_memo`]): the member's field, read off its dict with
+/// nothing looked up on the class. The descriptor's own class and getter
+/// are checked as they stand (neither moves the member's class's
+/// version); a tracer or profiler, which would see the two calls, sends
+/// the read on. Before, each read resolved the descriptor on the class,
+/// its `__get__`, and the getter's name again: 1,000 instructions a read
+/// against CPython's 1,300 for its two calls. `None` touched nothing.
+///
+/// # Safety
+///
+/// The site's code and extension are live.
+#[inline]
+unsafe fn enum_field_known(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
+    let (ver, dver, descr, fget, field) = site.enum_memo.get();
+    if ver == 0 || descr.is_null() || ver != inst.cls_raw().attr_version.peek() {
+        return None;
+    }
+    // SAFETY: the member's class holds the descriptor while its version
+    // stands.
+    unsafe { enum_field_read(dver, &*descr, fget, field, inst) }
+}
+
+/// [`enum_field_known`] past the member's class's version.
+#[inline(never)]
+fn enum_field_read(
+    dver: u64,
+    descr: &crate::types::PyInstance,
+    fget: *const crate::object::PyFunction,
+    field: u8,
+    inst: &crate::types::PyInstance,
+) -> Option<Object> {
+    if crate::trace::any_observers_active()
+        || dver != descr.cls_raw().attr_version.peek()
+        || !Interpreter::enum_fget_is(descr, fget)
+    {
+        return None;
+    }
+    Interpreter::enum_field_at(inst, field as usize)
+}
+
+/// The first read of `member.name` or `member.value` at `site` for the
+/// member's class at its version: resolved in full (see
+/// `Interpreter::enum_property_value`) and remembered for
+/// [`enum_field_known`], or the version remembered as reading something
+/// else. `None` touched nothing.
+///
+/// # Safety
+///
+/// The site's code and extension are live.
+#[inline(never)]
+unsafe fn enum_field_first(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
+    let cls = inst.cls_raw();
+    let ver = cls.attr_version.stamp();
+    if ver == 0 || site.enum_memo.get().0 == ver || site.no_descr.get() == ver {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let code = unsafe { &*site.code };
+    let Some((descr, _)) =
+        Interpreter::descr_getter(code, inst, code.instructions[site.pc as usize].arg)
+    else {
+        site.no_descr.set(ver);
+        return None;
+    };
+    let found = Interpreter::enum_property_field(&descr, inst)
+        .and_then(|(field, fget)| Some((field, fget, Interpreter::enum_field_at(inst, field)?)));
+    let Some((field, fget, v)) = found else {
+        site.enum_memo
+            .set((ver, 0, std::ptr::null(), std::ptr::null(), 0));
+        return None;
+    };
+    site.enum_memo.set((
+        ver,
+        descr.cls_raw().attr_version.stamp(),
+        Rc::as_ptr(&descr),
+        fget,
+        field as u8,
+    ));
+    site.descr_live.set(true);
+    Some(v)
 }
 
 /// [`descr_get`] ahead of the slow helpers' other lanes, at a site that
@@ -14251,6 +14476,9 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
                 // A site with more classes than entries: its shared lane
                 // ahead of the entries that mostly miss.
                 None if mega_live(s) => return attr_local_mega(st, site),
+                // A site that reads through a Python descriptor or an
+                // enum member's property: its memo ahead of the chain.
+                None if s.descr_live.get() => return attr_local_descr(st, site),
                 None => class_poly_hit(s, inst, &*at),
             },
             Object::Module(_) => attr_hit(s, &*at).map(crate::clone_hot),
@@ -14261,6 +14489,80 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
             return 0;
         }
         attr_local_slow(st, site)
+    }
+}
+
+/// [`h_attr_local`] of an instance at a site that has read through a
+/// Python descriptor or an enum member's property
+/// ([`AttrSite::descr_live`]): the member's field or the descriptor's
+/// `__get__` by the site's memos, each exact for the class at the version
+/// it was made under, ahead of the site's class entries and the rest of
+/// the chain (300 instructions of lanes that can't answer such a read).
+///
+/// # Safety
+///
+/// As [`h_attr_local`]'s.
+#[inline(never)]
+unsafe fn attr_local_descr(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &*site;
+        let at = (*st).locals.add(s.local as usize);
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = enum_field_known(s, inst) {
+                (*st).stack.add(s.slot as usize).write(v);
+                return 0;
+            }
+            if let Some(r) = descr_first(st, s, at, true, inst) {
+                return r;
+            }
+            if let Some(v) = class_poly_hit(s, inst, &*at) {
+                (*st).stack.add(s.slot as usize).write(v);
+                return 0;
+            }
+        }
+        attr_local_slow_in(st, site, false)
+    }
+}
+
+/// [`h_attr_stack`] at such a site, as [`attr_local_descr`] (a member
+/// another owner holds: its class).
+///
+/// # Safety
+///
+/// As [`h_attr_stack`]'s.
+#[inline(never)]
+unsafe fn attr_stack_descr(st: *mut State, site: *const AttrSite) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &*site;
+        let slot = s.slot as usize;
+        let at = (*st).stack.add(slot);
+        if let Object::Instance(inst) = &*at {
+            if Rc::strong_count(inst) > 1 {
+                if let Some(v) = enum_field_known(s, inst) {
+                    if receiver_leaves(at, v) {
+                        return read_done(st, s, slot);
+                    }
+                }
+            }
+        }
+        if let Object::Instance(inst) = &*at {
+            if let Some(r) = descr_first(st, s, at, false, inst) {
+                return r;
+            }
+            let v = slot_field_hit(s, inst)
+                .map(crate::clone_hot)
+                .or_else(|| class_poly_hit(s, inst, &*at));
+            if let Some(v) = v {
+                if plain_release(&*at) {
+                    at.write(v);
+                    return 0;
+                }
+                drop(v);
+            }
+        }
+        attr_stack_slow_in(st, site, false)
     }
 }
 
@@ -14455,6 +14757,12 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // A name this class missed under its version the last time.
                 if let Some(r) = miss_known(st, site, at, true, inst) {
                     return r;
+                }
+                // An enum member's `name` or `value`, as the site last
+                // read one of the class's.
+                if let Some(v) = enum_field_known(site, inst) {
+                    (*st).stack.add(slot).write(v);
+                    return 0;
                 }
                 // A site with more classes than entries.
                 if !mega_tried && site.mega.get() != MEGA_OFF && mega_read(st, site, at, true) {
@@ -14653,6 +14961,9 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
                 // (A site with more classes than entries, as
                 // `h_attr_local`.)
                 None if mega_live(s) => return attr_stack_mega(st, site),
+                // (A site that reads through a descriptor, as
+                // `h_attr_local`.)
+                None if s.descr_live.get() => return attr_stack_descr(st, site),
                 None => slot_field_hit(s, inst)
                     .map(crate::clone_hot)
                     .or_else(|| class_poly_hit(s, inst, &*at)),
@@ -15802,6 +16113,15 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 // A name this class missed under its version the last time.
                 if let Some(r) = miss_known(st, site, at, false, inst) {
                     return r;
+                }
+                // An enum member's `name` or `value`, as `attr_local_slow`
+                // reads it (another owner holds a member: its class).
+                if Rc::strong_count(inst) > 1 {
+                    if let Some(v) = enum_field_known(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
                 }
                 // A site with more classes than entries, as `attr_local_slow`
                 // reads it.
@@ -33788,6 +34108,16 @@ impl<'a> Lower<'a> {
             builtin_attr: std::cell::RefCell::new(None),
             prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
             prop_tag: [const { Cell::new(0) }; PROP_LEAVES],
+            enum_memo: Cell::new((0, 0, std::ptr::null(), std::ptr::null(), 0)),
+            descr_memo: Cell::new((
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                false,
+            )),
+            descr_live: Cell::new(false),
             pub_hint: Cell::new((0, 0)),
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),
@@ -33959,9 +34289,10 @@ impl<'a> Lower<'a> {
 
     /// [`Self::load_attr`] without a body in line.
     pub(crate) fn load_attr_plain(&mut self, pc: usize, _arg: u32) -> bool {
-        // A property's getter may run here (see `h_property`), which needs
-        // the whole stack on the frame's.
-        if crate::property_site(self.ext, pc) {
+        // A property's getter may run here (see `h_property`), or a
+        // Python descriptor's `__get__` (see `descr_get`), which needs the
+        // whole stack on the frame's.
+        if crate::property_site(self.ext, pc) || crate::descr_site(self.ext, pc) {
             self.flush();
         }
         let item = self.pop();

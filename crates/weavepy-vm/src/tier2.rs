@@ -1926,6 +1926,11 @@ impl JitState {
                 &mut direct_method,
                 &mut inline_method,
                 &mut slot_member,
+                // (A read whose site the interpreter left a getter at.)
+                &mut |pc| {
+                    super::code_vm_ext(code)
+                        .is_some_and(|ext| super::property_site(ext, pc as usize))
+                },
             );
             if let Some(t0) = t0 {
                 eprintln!("jit compile-time {:?} {:?}", code.name, t0.elapsed());
@@ -14248,7 +14253,20 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
             crate::object::leaf_hashed_instance_get(d, key)?
         }
         (Object::Dict(d), _) => {
-            let probe = crate::object::LeafProbe::new(key)?;
+            let probe = match crate::object::LeafProbe::new(key) {
+                Some(probe) => probe,
+                // A tuple holding such instances (`table[state, event]`),
+                // hashed over its items' hashes.
+                None => {
+                    let Object::Tuple(t) = key else {
+                        return None;
+                    };
+                    // SAFETY: the running thread's interpreter, under the
+                    // GIL; a pure-leaf evaluation runs no other code.
+                    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+                    crate::object::LeafProbe::with_hash(key, interp.pure_tuple_hash(t)?)
+                }
+            };
             // SAFETY: as above.
             unsafe { d.peek() }?.get(&probe).map(super::clone_hot)
         }
@@ -14268,7 +14286,17 @@ fn dyn_leaf_contains(container: &Object, item: &Object) -> Option<bool> {
         Object::List(l) => return crate::seq_contains_scalar(unsafe { l.peek() }?, item),
         _ => {}
     }
-    let probe = crate::object::LeafProbe::new(item)?;
+    let Some(probe) = crate::object::LeafProbe::new(item) else {
+        // A key whose Python `__hash__` is a pure leaf (an enum member),
+        // or a tuple holding one: hashed and found frameless, as the
+        // frame JIT's helper finds it.
+        return match container {
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) => {
+                super::Interpreter::leaf_contains(container, item)
+            }
+            _ => None,
+        };
+    };
     let found = match container {
         // SAFETY: nothing runs code while the table is viewed.
         Object::Dict(d) => unsafe { d.peek() }?.contains_key(&probe),

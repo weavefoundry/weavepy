@@ -7329,6 +7329,68 @@ branch and pull request.
     shows meanwhile (its loop name, frame locals, `gi_running`,
     re-entry), ends, raises, `close`, `throw` and `send` through the
     levels, tracing and profiling, and the refused first send.
+  - A read through a descriptor cost five times as much inside an
+    expression as it did alone. The frame JIT gives an attribute site
+    its direct-call cache only when nothing on the value stack is
+    still virtual, and flushed the virtual stack ahead of a read only
+    at sites the interpreter had seen run a `property`. At
+    `t += s.value` of an enum member, `(i, s.value)` or
+    `xs[s.value]`, the pending operand left the site without the
+    cache, every descriptor lane declined, and compiled code handed
+    that one instruction to the interpreter on every pass. The
+    interpreter now notes the sites where it runs a Python
+    descriptor's `__get__`, and the compiler flushes for those too.
+    With the exit gone, three more steps cut the read itself. An
+    enum member's `name` or `value` is remembered by the site as the
+    member's class's version, the descriptor's class's, the
+    descriptor, its getter and the field, and read off the member's
+    dict with nothing looked up (a tracer or profiler, which would
+    see the two calls, sends the read the long way). Any other
+    Python descriptor is remembered with its `__get__` and that
+    function's code, so the two class lookups and the checks of the
+    function aren't repeated; what the versions don't cover (an
+    instance that shadows a non-data descriptor, a replaced
+    `__code__`) is tested each read. And a site with either memo
+    tries it straight from the fast helper, ahead of some 300
+    instructions of lanes that can't answer such a read. Tier 2 had
+    its own version of the problem: it kept `t += o.prop` loops,
+    whose generic attribute helper evaluates the getter as a leaf
+    plan, three times slower than the frame JIT's in-line or direct
+    call. An admission rule (`property-bound loop`) now leaves a
+    loop with fewer than 24 typed operations for each such read to
+    the frame JIT. The same sweep found enum members slow as keys:
+    `table.get((state, event))`, `table[state, event]` and
+    `(state, event) in table` took the full call and the generic
+    hash and compare, since the probe that hashes without a frame
+    refused a tuple holding an instance. It now hashes a tuple of
+    ints, strings, `bytes`, `None` and instances whose `__hash__`
+    evaluates as a leaf (an instance equals only itself there; a
+    stored key that would need `__eq__` sends the lookup the long
+    way), in `dict.get`, subscripts and membership tests in both
+    JITs. `==` and `!=` of two instances whose classes keep
+    `object`'s comparison settle by identity ahead of the other
+    probes, which serves enum compares and `match` over members. In
+    the container, instructions an iteration with the loop's own
+    cost included (CPython 3.14 in parentheses): `t += s.value`
+    5,802 to 573 (1,474); `(i, s.value)` 5,989 to 883 (1,498);
+    `xs[s.value]` 5,974 to 618 (1,522); `x = s.value` 1,068 to 545
+    (1,301); `t += o.d` of a Python descriptor 7,231 to 1,032
+    (1,175), `x = o.d` 1,341 to 996 (1,002); `t += o.prop` of a
+    field getter 656 to 209 (612), of a getter that calls 1,287 to
+    343 (967), of one that returns a `len` 1,229 to 448 (744);
+    `table.get((s, e))` 3,886 to 1,536 (2,009), `table[s, e]` 5,131
+    to 1,500 (1,904), `(s, e) in table` 2,732 to 1,613 (1,879),
+    `by.get(s)` 2,768 to 868 (1,507), `(s, 1) in seen` of a set
+    1,396 to 918 (1,363); `s == S.RUN` 850 to 632 (739), a
+    three-case `match` 1,604 to 1,170 (1,159). A state machine over
+    enum members with a transition table went from 2.24 times
+    CPython to 0.80. `test_descriptor_reads_in_expressions` covers
+    each read context, sites that see several classes, the
+    descriptor, its `__get__`, that function's code, the member's
+    value and the instance's own attributes changing mid-loop,
+    `__get__` raising with and without a `__getattr__` hook, and
+    the key lookups against int-like members, members with their
+    own `__eq__`, and foreign keys of the same hash.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
