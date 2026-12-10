@@ -287,6 +287,17 @@ fn store_mt(inst: &Rc<PyInstance>, mt: &Mt) -> Rc<RefCell<Vec<u8>>> {
 
 /// Run `f` against the instance's state, in place.
 fn with_mt<R>(inst: &Rc<PyInstance>, f: impl FnOnce(&mut MtBytes<'_>) -> R) -> R {
+    // The state where it lies, with no owner of the buffer taken for the
+    // call (`f` runs the generator only, never code).
+    {
+        let slots = inst.slots.borrow();
+        if let Some(Object::ByteArray(b)) = slots.get_hinted(0, STATE_KEY) {
+            let mut bytes = b.borrow_mut();
+            if bytes.len() == STATE_LEN {
+                return f(&mut MtBytes(&mut bytes));
+            }
+        }
+    }
     let buf = state_buffer(inst);
     let mut bytes = buf.borrow_mut();
     f(&mut MtBytes(&mut bytes))
@@ -394,8 +405,10 @@ fn random_from(inst: &Rc<PyInstance>) -> f64 {
 }
 
 fn random_random(args: &[Object]) -> Result<Object, RuntimeError> {
-    let inst = self_instance(args, "random()")?;
-    Ok(Object::Float(random_from(&inst)))
+    let Some(Object::Instance(inst)) = args.first() else {
+        return Err(type_error("random() requires a _random.Random self"));
+    };
+    Ok(Object::Float(random_from(inst)))
 }
 
 /// `getrandbits(k)`: k random bits as a non-negative int, assembled

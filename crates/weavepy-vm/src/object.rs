@@ -16404,6 +16404,10 @@ pub(crate) fn py_hash_long_i64(n: i64) -> i64 {
 /// larger ones take num-bigint's conversion.
 pub(crate) fn bigint_decimal(b: &BigInt) -> String {
     const BASE: u64 = 1_000_000_000;
+    let mut small = [0u8; SMALL_DECIMAL];
+    if let Some(text) = small_bigint_decimal(b, &mut small) {
+        return text.to_owned();
+    }
     let mag = b.magnitude();
     if mag.bits() > 8192 {
         return b.to_string();
@@ -17527,6 +17531,75 @@ impl<const N: usize> fmt::Write for StackText<N> {
     }
 }
 
+/// Room for [`small_bigint_decimal`]'s text: a sign and five base-`10**9`
+/// digits.
+pub(crate) const SMALL_DECIMAL: usize = 48;
+
+/// [`bigint_decimal`] of a value of at most 128 bits (a product or sum of
+/// machine ints, a nanosecond count, a 128-bit identifier), written into
+/// `buf` with no allocation: the same fold, over arrays. `None` for a
+/// wider value.
+pub(crate) fn small_bigint_decimal<'a>(
+    b: &BigInt,
+    buf: &'a mut [u8; SMALL_DECIMAL],
+) -> Option<&'a str> {
+    const BASE: u64 = 1_000_000_000;
+    let mag = b.magnitude();
+    let digits = mag.iter_u32_digits();
+    if digits.len() > 4 {
+        return None;
+    }
+    let mut limbs = [0u32; 4];
+    let mut n = 0;
+    for d in digits {
+        limbs[n] = d;
+        n += 1;
+    }
+    // (`2**128` is under `10**45`: five digits at most.)
+    let mut out = [0u32; 5];
+    let mut m = 0;
+    for &d in limbs[..n].iter().rev() {
+        let mut carry = u64::from(d);
+        for o in &mut out[..m] {
+            let z = (u64::from(*o) << 32) + carry;
+            *o = (z % BASE) as u32;
+            carry = z / BASE;
+        }
+        while carry != 0 {
+            out[m] = (carry % BASE) as u32;
+            m += 1;
+            carry /= BASE;
+        }
+    }
+    let mut at = buf.len();
+    for (k, &d) in out[..m].iter().enumerate() {
+        let mut v = d;
+        if k + 1 == m {
+            while v != 0 {
+                at -= 1;
+                buf[at] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        } else {
+            for _ in 0..9 {
+                at -= 1;
+                buf[at] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+    }
+    if m == 0 {
+        at -= 1;
+        buf[at] = b'0';
+    }
+    if b.sign() == num_bigint::Sign::Minus {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    // SAFETY: ASCII digits and a sign.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[at..]) })
+}
+
 /// Exact native scalars have the same `str` and `repr`. Build their Python
 /// string directly, avoiding an intermediate heap-allocated Rust String.
 /// Subclasses and large integers retain their protocol and digit-limit paths.
@@ -17547,6 +17620,11 @@ pub(crate) fn native_scalar_repr(value: &Object) -> Option<Object> {
         Object::Bool(true) => Object::from_static("True"),
         Object::Bool(false) => Object::from_static("False"),
         Object::None => Object::from_static("None"),
+        // (At most 39 digits: under any digit limit that can be set.)
+        Object::Long(b) => {
+            let mut buf = [0u8; SMALL_DECIMAL];
+            Object::Str(SharedStr::from(small_bigint_decimal(b, &mut buf)?))
+        }
         _ => return None,
     })
 }

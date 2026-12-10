@@ -1185,33 +1185,77 @@ fn analyze_admitted(
 /// in the frame JIT. The frame JIT runs such code instead, unless the
 /// loops do enough typed arithmetic for each read or make a typed Python
 /// call (as for [`steps_objects`]).
+///
+/// A store into, or a membership test of, a container of no known type
+/// counts as a read does: the helper runs the general protocol, where
+/// the frame JIT's site remembers the container's kind and calls a
+/// class's Python `__setitem__` or `__contains__` directly (`m[j] = j`
+/// of an instance whose class defines `__setitem__`: 2,255 instructions
+/// in tier 2 against 1,161; `j in m` of one with `__contains__`, 1,354
+/// against 857; of a dict subclass's instance, 822 against 337; of a
+/// dict or a set held in a local of unknown type, 264 against 217).
 fn indexes_objects(tfunc: &TFunc) -> bool {
     use crate::ir::TOp;
     if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
         return false;
     }
-    let (mut reads, mut typed) = (0usize, 0usize);
-    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
-        match st.op {
-            TOp::DynGetItem => reads += 1,
-            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
-                if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
-                    && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
-            {
-                typed += call_weight();
+    let weigh = |blocks: &[crate::ir::TBlock]| {
+        let (mut reads, mut typed) = (0usize, 0usize);
+        for st in blocks.iter().flat_map(|b| &b.stmts) {
+            match st.op {
+                TOp::DynGetItem | TOp::DynSetItem | TOp::ContainsDyn { .. } => reads += 1,
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
+                {
+                    typed += call_weight();
+                }
+                TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert => typed += 1,
+                _ => {}
             }
-            TOp::IntArith(_)
-            | TOp::FloatArith(_)
-            | TOp::IntTrueDiv
-            | TOp::IntCmp(_)
-            | TOp::FloatCmp(_)
-            | TOp::IntNeg
-            | TOp::FloatNeg
-            | TOp::IntInvert => typed += 1,
-            _ => {}
+        }
+        reads > 0 && typed < reads * PAIR_LOOP_TYPED_WORK
+    };
+    // Each loop by its own blocks: an inner loop of such reads isn't
+    // repaid by the typed work of the loop around it, which runs once for
+    // all its passes (`for i in range(n): m = Table(); for j in keys: m[j]
+    // = j`, whose constructor is a typed call).
+    loop_spans(tfunc)
+        .into_iter()
+        .any(|(top, end)| weigh(&tfunc.blocks[top..=end]))
+}
+
+/// The block ranges `(top, end)` of `tfunc`'s loops, one for each back
+/// edge (blocks are in instruction order).
+fn loop_spans(tfunc: &TFunc) -> Vec<(usize, usize)> {
+    use crate::ir::TTerm;
+    let mut spans = Vec::new();
+    for (i, b) in tfunc.blocks.iter().enumerate() {
+        let back = |t: usize| (t <= i).then_some(t);
+        let top = match b.term {
+            TTerm::Jump(t) => back(t),
+            TTerm::BranchFalse {
+                target,
+                fallthrough,
+            }
+            | TTerm::BranchTrue {
+                target,
+                fallthrough,
+            } => back(target).into_iter().chain(back(fallthrough)).min(),
+            _ => None,
+        };
+        if let Some(top) = top {
+            spans.push((top, i));
         }
     }
-    reads > 0 && typed < reads * PAIR_LOOP_TYPED_WORK
+    spans
 }
 
 /// Whether `tfunc`'s loops walk a linked structure (`n = n.next`, `node =

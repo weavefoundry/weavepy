@@ -5899,6 +5899,17 @@ impl PyInstance {
         crate::gc_trace::track_cleared_instance(self);
     }
 
+    /// Whether the instance's `__dict__` is its own dict payload (a dict
+    /// subclass after `self.__dict__ = self`): one dict, which the
+    /// instance holds twice.
+    #[inline]
+    pub(crate) fn dict_is_own_payload(&self) -> bool {
+        matches!(
+            (self.native.get(), self.dict.published()),
+            (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(Rc::as_ptr(p), d)
+        )
+    }
+
     /// Make `dict` itself the instance's `__dict__` (`obj.__dict__ = d`),
     /// for an instance the collector already tracks: the dictionary it
     /// replaces is kept until the instance dies ([`retire_instance_dict`]),

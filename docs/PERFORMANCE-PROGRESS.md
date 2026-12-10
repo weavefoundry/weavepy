@@ -7813,6 +7813,64 @@ branch and pull request.
     protocol runs `typing`'s Python (2.2 times), and a property that
     calls another property (`UUID.hex`, `PurePath.parts`) pays about
     300 instructions in the out-of-line direct call each time.
+  - Batch 51 (2026-12-10) came from three more sweeps (regex, numbers,
+    I/O and typing, 75 cases; dataclasses, ABCs, enums, `functools` and
+    `contextlib`, 90 cases; reads of function, class, module and code
+    attributes, 36 cases). The largest finds were in tier 2's admission
+    rules and in attribute reads no lane served. A loop that stores
+    into, or tests membership of, a container whose type the analysis
+    doesn't know ran in tier 2 through the generic helpers, which make
+    a general call of a class's Python `__setitem__` or `__contains__`
+    where the frame JIT's site calls it directly: such stores and tests
+    now count as untyped reads do, and the rule weighs each loop by its
+    own blocks, so a typed call in an outer loop (a constructor) no
+    longer admits an inner loop of them. A method call site compiled
+    for the fused leaf attempt kept setting the evaluation up after the
+    leaf's plan had given up (`Mapping.get`, whose `self[key]` runs a
+    Python `__getitem__`): the site now skips a plan that gave up, and
+    the dead second try of a native method behind it is gone. A read of
+    a function's attribute (`f.__name__`, `f.__doc__`, `f.__dict__`,
+    `f.__wrapped__`, `f.__code__`, an attribute a decorator set) is
+    answered at the head of the frame JIT's attribute helpers, where it
+    went down the instance lanes' whole miss chain first, and so is
+    `module.__dict__`; `hasattr(f, name)` that misses hashes the name
+    once, from the string's cached hash. `dict[str, int]` and the other
+    builtin containers' aliases are built in place from a four-name
+    dict copied whole, where the subscript left compiled code at every
+    pass. `==` of two instances of one class asks the class's identity
+    verdict once. A `Level.MID + 1` of an `IntEnum` computes on the
+    machine payloads without re-entering the general helper. Big ints
+    of up to 128 bits add, subtract and multiply through `i128`, and
+    their decimal text is produced on the stack for up to four limbs.
+    `frozenset.__contains__` held as a bound method (`keyword.iskeyword`)
+    has a leaf half, and `__contains__` called with a wrong number of
+    arguments raises instead of ignoring the rest. `random.random()`
+    reads its state where it lies instead of looking the slot up by
+    name; a match with many groups fills its spans in one pass;
+    `writelines` appends each line through the in-memory fast paths and
+    walks a list or tuple by index; and `d.__dict__` of a dict subclass
+    after `self.__dict__ = self` is `d` itself. Instructions in the
+    container, before, after and CPython 3.14's: `m[j] = j` of an
+    instance with a Python `__setitem__` in a nested loop 2,255, 1,162
+    (1,059); `j in m` of one with `__contains__` 1,354, 857 (776); of a
+    dict subclass's instance 822, 337 (431); of a dict held in a local
+    264, 217 (263); `m.get(j)` of a `Mapping` subclass 1,384, 985
+    (954); `f.__name__` 778, 441 (319); `f.__dict__` 756, 426 (347);
+    `f.__code__` 710, 377 (386); `f.__globals__` 699, 365 (175);
+    `wrapped.__wrapped__` 859, 528 (414); `functools.__dict__` 2,113,
+    377 (346); `hasattr(f, "__wrapped__")` that misses 1,238, 989
+    (559); `dict[str, int]` 5,318, 1,973 (1,239); `c == Color.GREEN`
+    702, 624 (471); a `match` over enum members 1,114, 979 (794);
+    `Level.MID + j` 725, 697 (439); `str(10**20 + i)` 2,712, 1,726
+    (1,089); `b + b` of such ints 885, 759 (400); `b * 3` 778, 716
+    (518); `keyword.iskeyword(w)` 894, 603 (578); `rng.random()` 720,
+    642 (532); `StringIO.writelines(lines)` 1,215, 564 a line (570); a
+    match with nine groups 6,683, 6,346 (5,109). What the sweeps left:
+    an iterator class's Python `__next__` (1,560 against 1,081, the
+    effect leaf's pending stores), weak reference creation and calls
+    (2.2 times), `IntEnum` comparisons (1.58 times), `Sequence`'s mixin
+    `__contains__` and `__reversed__` (1.5 times), `f.__defaults__`
+    (a new tuple each read) and bound-method attribute reads.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

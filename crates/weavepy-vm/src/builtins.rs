@@ -1767,15 +1767,35 @@ fn obj_contains(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .ok_or_else(|| type_error("__contains__() missing self"))?;
-    let item = args
-        .get(1)
-        .ok_or_else(|| type_error("__contains__() takes exactly one argument (0 given)"))?;
+    if args.len() != 2 {
+        // (CPython's two wordings: a `METH_O` method's and a slot wrapper's.)
+        let given = args.len() - 1;
+        return Err(type_error(match recv {
+            Object::Set(_) | Object::FrozenSet(_) | Object::Dict(_) => format!(
+                "{}.__contains__() takes exactly one argument ({given} given)",
+                recv.type_name()
+            ),
+            _ => format!("expected 1 argument, got {given}"),
+        }));
+    }
+    let item = &args[1];
     // (A bound method's call, `frozenset(words).__contains__(w)`: the probe
     // `x in s` takes when it runs no code, first.)
     if let Some(found) = crate::Interpreter::leaf_contains_table(recv, item) {
         return Ok(Object::Bool(found));
     }
     Ok(Object::Bool(recv.contains(item)?))
+}
+
+/// `c.__contains__(x)`'s leaf half, for a bound method kept and called
+/// (`iskeyword = frozenset(kwlist).__contains__`, a `seen.__contains__`
+/// handed to `filter`): the probe `x in c` takes when it runs no code.
+/// Anything else declines to the full call.
+pub(crate) fn contains_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, item] = args else {
+        return None;
+    };
+    crate::Interpreter::leaf_contains_table(recv, item).map(|found| Ok(Object::Bool(found)))
 }
 
 /// `slice.indices(length)` → the `(start, stop, step)` triple a sequence

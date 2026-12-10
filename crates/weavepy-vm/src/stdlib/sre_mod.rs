@@ -2762,6 +2762,21 @@ impl Found<'_> {
         }
     }
 
+    /// Every group's span, flat (`span(g)` at `2 * g`), into `flat`: its
+    /// `2 * (groups + 1)` entries, which the caller filled with `-1`.
+    #[inline]
+    pub(crate) fn spans_into(&self, flat: &mut [i64]) {
+        let (whole, rest) = flat.split_at_mut(2);
+        whole[0] = self.start as i64;
+        whole[1] = self.end as i64;
+        let (outs, pairs) = (rest.as_chunks_mut::<2>().0, self.marks.as_chunks::<2>().0);
+        for (g, (out, pair)) in outs.iter_mut().zip(pairs).enumerate() {
+            if (2 * g + 1) as isize <= self.lastmark && pair[0] >= 0 && pair[1] >= 0 {
+                *out = [pair[0] as i64, pair[1] as i64];
+            }
+        }
+    }
+
     /// Entry `i` of the flat list of spans (`span(i / 2)`'s start or end).
     #[inline]
     pub(crate) fn mark(&self, i: usize) -> i64 {

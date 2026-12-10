@@ -13929,10 +13929,16 @@ impl Interpreter {
                             // version matched).
                             .is_some_and(|fp| {
                                 let f = unsafe { &*fp };
-                                fn_is_pure_leaf(f)
-                                    || (fn_is_leaf(f)
-                                        && (CALLING_EFFECTS
-                                            || !code_recurses(unsafe { &*f.code.as_ptr() })))
+                                // (A leaf whose compiled plan gave up is an
+                                // ordinary call: the caller's direct one,
+                                // without the evaluation's set-up first.)
+                                !leaf_plan_gave_up(unsafe { &*f.code.as_ptr() })
+                                    && (fn_is_pure_leaf(f)
+                                        || (fn_is_leaf(f)
+                                            && (CALLING_EFFECTS
+                                                || !code_recurses(unsafe {
+                                                    &*f.code.as_ptr()
+                                                }))))
                             }),
                         _ => false,
                     };
@@ -13950,16 +13956,10 @@ impl Interpreter {
                     )?;
                     return Some((Ok(v), call_pc));
                 }
-                self.core_native_method(
-                    code,
-                    other,
-                    pc + 1,
-                    next.arg,
-                    mslots,
-                    lbase,
-                    nlocals,
-                    consts,
-                )
+                // (A native method the site cached was called above: what
+                // is left is a Python method the evaluation doesn't take,
+                // the caller's ordinary call.)
+                None
             }
             // A container's site-cached leaf method.
             Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Str(_) => {
@@ -37938,6 +37938,22 @@ impl Interpreter {
                     }
                 }
             }
+            // `c.__contains__` of a set, frozenset or dict, bound and
+            // called as a function: the code-free probe in place.
+            for probe in [
+                Object::new_set(),
+                Object::new_frozenset_from(std::iter::empty()),
+                Object::new_dict(),
+            ] {
+                if let Some(Object::Builtin(f)) =
+                    crate::builtins::lookup_method(&probe, "__contains__")
+                {
+                    calls.insert(
+                        Rc::as_ptr(&f) as usize,
+                        LeafKind::Fast(crate::builtins::contains_leaf),
+                    );
+                }
+            }
             // `int.from_bytes`'s native body, for the exact class over plain
             // arguments.
             if let Some(Object::ClassMethod(cm)) = builtin_types()
@@ -39331,13 +39347,18 @@ impl Interpreter {
                     return Some(v);
                 }
                 // (Nothing stored, as the miss below also requires.)
-                if function_stores_none(f, name) {
+                let hash = Some(SharedStr::hash_cached(name_obj));
+                let none = function_stores_none(f, name, hash);
+                if none {
                     if let Some(v) = function_unstored_field(f, name) {
                         return Some(if probe { Object::Bool(true) } else { v });
                     }
                 }
                 let d = default?;
-                let c = function_miss_class(recv, name)?;
+                if !none {
+                    return None;
+                }
+                let c = crate::builtins::class_of(recv);
                 return (c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name)
                     == Some(true))
                 .then(|| d.clone());
@@ -50939,6 +50960,10 @@ impl Interpreter {
                         inst.cls().name
                     )));
                 }
+                // (A dict subclass after `self.__dict__ = self`: itself.)
+                if inst.dict_is_own_payload() {
+                    return Ok(instance_obj.clone());
+                }
                 return Ok(Object::Dict(inst.dict_shared()));
             }
             "__class__" => {
@@ -51695,6 +51720,10 @@ impl Interpreter {
                                 "'{}' object has no attribute '__dict__'",
                                 inst.cls().name
                             )));
+                        }
+                        // (A dict subclass after `self.__dict__ = self`.)
+                        if inst.dict_is_own_payload() {
+                            return Ok(instance.clone());
                         }
                         return Ok(Object::Dict(inst.dict_shared()));
                     }
@@ -57373,7 +57402,7 @@ impl Interpreter {
             }
         }
         let value_class =
-            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name));
+            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name, None));
         if let Some(c) = &value_class {
             if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) == Some(true) {
                 return Ok(args[2].clone());
@@ -57435,7 +57464,7 @@ impl Interpreter {
             }
         }
         let value_class =
-            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name));
+            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name, None));
         if let Some(c) = &value_class {
             if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) == Some(true) {
                 return Ok(Object::Bool(false));
@@ -69803,10 +69832,7 @@ impl Interpreter {
             // shared-state class's, a dict subclass's own payload) keeps
             // its entries, as CPython only drops the instance's
             // reference: the instance takes a fresh one.
-            let own_payload = matches!(
-                (inst.native.get(), inst.dict.published()),
-                (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(Rc::as_ptr(p), d)
-            );
+            let own_payload = inst.dict_is_own_payload();
             if inst.dict.strong_count() > 1 + usize::from(own_payload) || own_payload {
                 inst.ensure_gc_tracked();
                 if inst.c_body.get() == 0
@@ -82153,18 +82179,22 @@ impl Interpreter {
         if !file.writable() {
             return Err(crate::stdlib::io::unsupported_op("write"));
         }
-        let it = self.make_iter(iterable, globals)?;
-        while let Some(line) = self.iter_next(&it, globals)? {
+        let write_line = |line: Object| -> Result<(), RuntimeError> {
             match line {
                 // Only a *text* stream encodes str lines; a binary stream
                 // rejects them like `write()` — `f.writelines("abc")` on a
                 // binary file iterates the string and each 1-char str is a
                 // TypeError (test_fileio `testWritelinesError`).
                 Object::Str(s) if !file.binary => {
-                    file.write_bytes(&file.encode_text(&s)?)?;
+                    // (An append to a buffer, as `write` takes it, first.)
+                    if !(file.write_str_pure(&s) || file.mem_text_append(&s)) {
+                        file.write_bytes(&file.encode_text(&s)?)?;
+                    }
                 }
                 Object::Bytes(b) => {
-                    file.write_bytes(&b)?;
+                    if !(file.write_bytes_pure(&b) || file.mem_bytes_append(&b)) {
+                        file.write_bytes(&b)?;
+                    }
                 }
                 // A binary stream accepts any buffer-protocol item
                 // (`array.array`, `memoryview`, a PEP 688 `__buffer__`
@@ -82179,6 +82209,28 @@ impl Interpreter {
                     )))
                 }
             }
+            Ok(())
+        };
+        // An exact list's or tuple's lines by index (the list read again at
+        // each step, as its iterator reads it), with no iterator made.
+        if let Object::List(_) | Object::Tuple(_) = iterable {
+            let mut at = 0;
+            loop {
+                let line = match iterable {
+                    Object::List(l) => l.borrow().get(at).cloned(),
+                    Object::Tuple(t) => t.get(at).cloned(),
+                    _ => None,
+                };
+                let Some(line) = line else {
+                    return Ok(Object::None);
+                };
+                at += 1;
+                write_line(line)?;
+            }
+        }
+        let it = self.make_iter(iterable, globals)?;
+        while let Some(line) = self.iter_next(&it, globals)? {
+            write_line(line)?;
         }
         Ok(Object::None)
     }
@@ -83651,6 +83703,13 @@ impl Interpreter {
     /// namespace of a module whose `(__spec__, __loader__)` pair was left
     /// unbuilt, build the pair now, so that the dict holds both keys as
     /// CPython's does. Anything else costs one flag's read.
+    /// Whether `dict` is the namespace of a module whose `(__spec__,
+    /// __loader__)` pair [`Self::fill_deferred_spec`] would build.
+    pub(crate) fn spec_is_deferred(dict: &Rc<RefCell<DictData>>) -> bool {
+        SPEC_DEFERRED_ANY.load(std::sync::atomic::Ordering::Relaxed)
+            && spec_deferred().contains_key(&(Rc::as_ptr(dict) as usize))
+    }
+
     pub(crate) fn fill_deferred_spec(&mut self, dict: &Rc<RefCell<DictData>>) {
         use std::sync::atomic::Ordering;
         if !SPEC_DEFERRED_ANY.load(Ordering::Relaxed) {
@@ -104729,6 +104788,26 @@ pub(crate) fn leaf_gave_up(code: &CodeObject) -> bool {
     bails >= LEAF_BAIL_LIMIT && bails > done
 }
 
+/// [`leaf_gave_up`] for a leaf whose evaluations go through its compiled
+/// plan's lane (`Interpreter::leaf_native_lane`), which declines every
+/// call of one that gave up and never retries: a fused call site that
+/// would only set the evaluation up to have it declined (`m.get(k)` of a
+/// `Mapping` subclass, whose `get` reads `self[key]` through a Python
+/// `__getitem__`: 600 instructions a call ahead of the direct call that
+/// then ran it) skips it.
+#[inline]
+fn leaf_plan_gave_up(code: &CodeObject) -> bool {
+    let Some(ext) = code_vm_ext_existing(code) else {
+        return false;
+    };
+    if ext.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) >= 3 {
+        return false;
+    }
+    let tries = ext.leaf_tries.load(std::sync::atomic::Ordering::Relaxed);
+    let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+    bails >= LEAF_BAIL_LIMIT && bails > done
+}
+
 /// Whether `code` is an effect leaf (a body that stores attributes) the
 /// frame JIT has compiled: its frameless evaluation, which holds the
 /// stores back until the body ends, costs some 1,400 instructions more
@@ -105734,15 +105813,18 @@ fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<
 
 /// Whether function `f` stores nothing under `name` (in its slots or its
 /// `__dict__`), when that can be told without waiting on a borrow.
-fn function_stores_none(f: &crate::object::PyFunction, name: &str) -> bool {
+fn function_stores_none(f: &crate::object::PyFunction, name: &str, hash: Option<i64>) -> bool {
     if matches!(name, "__class__" | "__new__") {
         return false;
     }
+    // (The name's hash where the caller holds it: `hasattr(f, name)` of a
+    // constant name asks twice on a miss, and hashed the name each time.)
+    let key = crate::object::StrKeyHashed {
+        s: name,
+        hash: hash.unwrap_or_else(|| crate::object::py_str_hash(name)),
+    };
     if crate::object::is_function_slot(name) {
-        return f
-            .slots()
-            .try_borrow()
-            .is_ok_and(|d| d.get(&crate::object::StrKey(name)).is_none());
+        return f.slots().try_borrow().is_ok_and(|d| d.get(&key).is_none());
     }
     if crate::object::is_function_field(name) {
         return true;
@@ -105750,18 +105832,17 @@ fn function_stores_none(f: &crate::object::PyFunction, name: &str) -> bool {
     let Ok(attrs) = f.attrs.try_borrow() else {
         return false;
     };
-    attrs.as_ref().is_none_or(|d| {
-        d.try_borrow()
-            .is_ok_and(|d| d.get(&crate::object::StrKey(name)).is_none())
-    })
+    attrs
+        .as_ref()
+        .is_none_or(|d| d.try_borrow().is_ok_and(|d| d.get(&key).is_none()))
 }
 
 /// The function type, when `obj` is a function storing nothing under
 /// `name`: the full read's miss for it then depends on the type alone, and
 /// is remembered on the type (see `Verdict::ValueAttrMissing`).
-fn function_miss_class(obj: &Object, name: &str) -> Option<Rc<TypeObject>> {
+fn function_miss_class(obj: &Object, name: &str, hash: Option<i64>) -> Option<Rc<TypeObject>> {
     match obj {
-        Object::Function(f) if function_stores_none(f, name) => {
+        Object::Function(f) if function_stores_none(f, name, hash) => {
             Some(crate::builtins::class_of(obj))
         }
         _ => None,
@@ -107375,8 +107456,22 @@ fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
     if !matches!(op, B::Add | B::Sub | B::Mult | B::FloorDiv | B::Mod) {
         return None;
     }
+    // (A big value's one or two 64-bit digits read where they lie.)
     let wide = |o: &Object| match o {
-        Object::Long(x) => x.to_i128(),
+        Object::Long(x) => {
+            let mut digits = x.iter_u64_digits();
+            if digits.len() > 2 {
+                return None;
+            }
+            let low = digits.next().unwrap_or(0);
+            let high = digits.next().unwrap_or(0);
+            let mag = u128::from(high) << 64 | u128::from(low);
+            if x.is_negative() {
+                (mag <= 1 << 127).then(|| (mag as i128).wrapping_neg())
+            } else {
+                i128::try_from(mag).ok()
+            }
+        }
         _ => o.as_i64().map(i128::from),
     };
     let (x, y) = (wide(a)?, wide(b)?);
@@ -107403,7 +107498,7 @@ fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
     };
     Some(match i64::try_from(r) {
         Ok(v) => Object::Int(v),
-        Err(_) => Object::int_from_bigint(num_bigint::BigInt::from(r)),
+        Err(_) => Object::Long(Rc::new(num_bigint::BigInt::from(r))),
     })
 }
 
@@ -107420,9 +107515,11 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
     use BinOpKind as B;
 
     // Fast path: both sides fit in i64 *and* no operation overflows.
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        if let Some(out) = i64_op(x, y, op)? {
-            return Ok(out);
+    if let Some(x) = a.as_i64() {
+        if let Some(y) = b.as_i64() {
+            if let Some(out) = i64_op(x, y, op)? {
+                return Ok(out);
+            }
         }
     }
 
@@ -107721,8 +107818,19 @@ pub fn make_generic_alias_public(origin: Object, params: Object) -> Object {
     make_generic_alias(origin, params)
 }
 
+/// `list[int]`, `dict[str, int]`, `tuple[int, ...]`: the alias of one of
+/// the five builtin containers whose `__class_getitem__` is the plain
+/// alias factory, for compiled code's subscript (which left for the
+/// interpreter at each). Builds it as the factory does; runs no code.
+pub(crate) fn builtin_generic_alias(ty: &Rc<TypeObject>, params: &Object) -> Option<Object> {
+    let bt = builtin_types();
+    [&bt.list_, &bt.dict_, &bt.tuple_, &bt.set_, &bt.frozenset_]
+        .into_iter()
+        .any(|t| Rc::ptr_eq(t, ty))
+        .then(|| make_generic_alias(Object::Type(ty.clone()), params.clone()))
+}
+
 fn make_generic_alias(origin: Object, params: Object) -> Object {
-    let mut d = DictData::default();
     let args_tuple = match &params {
         Object::Tuple(_) => params.clone(),
         other => Object::new_tuple_array([other.clone()]),
@@ -107743,16 +107851,33 @@ fn make_generic_alias(origin: Object, params: Object) -> Object {
         }
         _ => Object::new_tuple(Vec::new()),
     };
-    d.insert(DictKey(Object::from_static("__origin__")), origin);
-    d.insert(DictKey(Object::from_static("__args__")), args_tuple);
-    d.insert(DictKey(Object::from_static("__parameters__")), params_tuple);
+    // The four names every alias carries, in a dict each alias copies
+    // whole and fills by position, where four keyed inserts built it.
     // CPython's `types.GenericAlias` exposes `__unpacked__` (True only
     // for `*list[int]`-style unpacked aliases); typing's `_eval_type`
     // reads it unconditionally on every GenericAlias.
-    d.insert(
-        DictKey(Object::from_static("__unpacked__")),
-        Object::Bool(false),
-    );
+    fn shape() -> DictData {
+        let mut d = DictData::default();
+        for name in ["__origin__", "__args__", "__parameters__", "__unpacked__"] {
+            d.insert(DictKey(Object::from_static(name)), Object::Bool(false));
+        }
+        d
+    }
+    std::thread_local! {
+        static SHAPE: crate::gil::ReleaseUnderGil<DictData> =
+            crate::gil::ReleaseUnderGil::new(shape());
+    }
+    let mut d = SHAPE
+        .try_with(|s| DictData::clone(s))
+        .unwrap_or_else(|_| shape());
+    {
+        let map = &mut *d;
+        for (at, value) in [origin, args_tuple, params_tuple].into_iter().enumerate() {
+            if let Some((_, slot)) = map.get_index_mut(at) {
+                *slot = value;
+            }
+        }
+    }
     Object::SimpleNamespace(Rc::new(RefCell::new(d)))
 }
 
@@ -108533,7 +108658,9 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
     let identical = |a: &Object, b: &Object| match (a, b, op) {
         (Object::Instance(x), Object::Instance(y), CompareKind::Eq | CompareKind::NotEq)
             if matches!(eq_class(a), Some(EqClass::Identity))
-                && matches!(eq_class(b), Some(EqClass::Identity)) =>
+                // (Two of one class answer as one: the class's verdict.)
+                && ((std::ptr::eq(x.cls_raw(), y.cls_raw()) && y.native.get().is_none())
+                    || matches!(eq_class(b), Some(EqClass::Identity))) =>
         {
             Some(Rc::ptr_eq(x, y) == matches!(op, CompareKind::Eq))
         }

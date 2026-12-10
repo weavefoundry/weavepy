@@ -3854,10 +3854,7 @@ pub fn clear_object_fields(obj: &Object) -> bool {
             }
             // (A dict subclass whose `__dict__` is its own payload holds
             // that dict twice itself.)
-            let own_payload = matches!(
-                (i.native.get(), i.dict.published()),
-                (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(crate::sync::Rc::as_ptr(p), d)
-            );
+            let own_payload = i.dict_is_own_payload();
             if i.dict.strong_count() > 1 + usize::from(own_payload) {
                 // Shared `__dict__`: leave its contents to the other
                 // holder (see the doc comment).

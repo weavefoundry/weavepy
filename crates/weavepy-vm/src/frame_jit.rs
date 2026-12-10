@@ -8328,6 +8328,18 @@ unsafe extern "C" fn h_container(
         if ins.op != OpCode::BinarySubscr || len < 2 {
             return u64::MAX;
         }
+        // A builtin container class subscripted (`dict[str, int]`, the
+        // `list[int]` handed to `cast`): its alias, built here. (The alias
+        // holds the class and the parameters, so releasing the operands
+        // frees nothing.)
+        if let Object::Type(ty) = &*st.stack.add(len - 2) {
+            if let Some(alias) = crate::builtin_generic_alias(ty, &*st.stack.add(len - 1)) {
+                crate::drop_hot_at(st.stack.add(len - 1));
+                crate::drop_hot_at(st.stack.add(len - 2));
+                st.stack.add(len - 2).write(alias);
+                return (len - 1) as u64;
+            }
+        }
         let ops = std::slice::from_raw_parts(st.stack.add(len - 2), 2);
         let Some(fast) = (*st.interp).core_native_subscript(&*code, pc as usize, ops) else {
             return u64::MAX;
@@ -9689,6 +9701,23 @@ fn number_payload_binop(a: &Object, b: &Object, op: BinOpKind, inplace: bool) ->
     use std::mem::ManuallyDrop;
     let x = Interpreter::binop_number_payload(a, op)?;
     let y = Interpreter::binop_number_payload(b, op)?;
+    // Two machine numbers (`Level.MID + 1`): their arithmetic at once,
+    // where the general helper below tested its other shapes again.
+    {
+        use crate::leaf_plan::V;
+        let num = |o: &Object| match *o {
+            Object::Int(i) => Some(V::I(i)),
+            Object::Float(x) => Some(V::F(x)),
+            _ => None,
+        };
+        if let (Some(p), Some(q)) = (num(&x), num(&y)) {
+            match crate::leaf_plan::binary(p, q, op as u8) {
+                Some(V::I(i)) => return Some(Object::Int(i)),
+                Some(V::F(f)) => return Some(Object::Float(f)),
+                _ => {}
+            }
+        }
+    }
     let mut kind = op as u32;
     if inplace {
         kind |= weavepy_compiler::BINARY_OP_INPLACE_FLAG;
@@ -13187,6 +13216,57 @@ unsafe fn field_hit_slow<'a>(
     }
 }
 
+/// `f.name` of a Python function at `site`, a plain `LOAD_ATTR`: a getset
+/// slot's value (`__name__`, `__qualname__`, `__doc__`, `__module__`,
+/// `__defaults__`), one of the type's own fields (`__code__`,
+/// `__globals__`, `__dict__`) or the function's `__dict__` entry
+/// (`__wrapped__`, an attribute a decorator set), as the core loop's
+/// function load reads them (`Interpreter::leaf_function_read`), where
+/// the read went down the instance lanes' whole miss chain to it (some
+/// 350 instructions). `None` for anything the full read computes or
+/// raises.
+#[inline(never)]
+fn function_site_read(site: &AttrSite, f: &crate::object::PyFunction) -> Option<Object> {
+    // SAFETY: the site's code is live (the caller's code runs it).
+    let code = unsafe { &*site.code };
+    let ins = code.instructions.get(site.pc as usize)?;
+    if ins.op != OpCode::LoadAttr {
+        return None;
+    }
+    Interpreter::leaf_function_read(code, f, ins.arg)
+}
+
+/// `m.__dict__` of a module at `site`, a plain `LOAD_ATTR`
+/// (`sys.modules[name].__dict__`, `module.__dict__.get(...)`): its
+/// namespace, when no module has a class of its own, the namespace holds
+/// no entry of that name (which the full read answers with) and the
+/// module has no `__spec__` still to build (the full read builds it
+/// before the dict reaches Python). `None` for anything else.
+///
+/// # Safety
+///
+/// A read between two instructions, running no code.
+#[inline(never)]
+unsafe fn module_dict_read(site: &AttrSite, m: &crate::object::PyModule) -> Option<Object> {
+    // SAFETY: the site's code is live; the caller's contract.
+    unsafe {
+        let code = &*site.code;
+        let ins = code.instructions.get(site.pc as usize)?;
+        let name = code.names.get(ins.arg as usize)?;
+        if ins.op != OpCode::LoadAttr
+            || &**name != "__dict__"
+            || crate::object::module_classes_possible()
+            || crate::object::exotic_str_keys_possible()
+            || Interpreter::spec_is_deferred(&m.dict)
+        {
+            return None;
+        }
+        let key = crate::code_name_key(code, ins.arg)?;
+        let held = (*m.dict.as_ptr()).get(&key).is_some();
+        (!held).then(|| Object::Dict(m.dict.clone()))
+    }
+}
+
 /// The reads [`attr_miss`] tries before the core loop's: a class's
 /// attribute its site's stamp holds (`Cls.CONST`, which only a global
 /// read fuses), as `type_attr` reads it; a named tuple's field from the
@@ -14607,7 +14687,12 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
                 None if s.descr_live.get() => return attr_local_descr(st, site),
                 None => class_poly_hit(s, inst, &*at),
             },
-            Object::Module(_) => attr_hit(s, &*at).map(crate::clone_hot),
+            Object::Module(m) => attr_hit(s, &*at)
+                .map(crate::clone_hot)
+                .or_else(|| module_dict_read(s, m)),
+            // A function's stored attribute (`func.__name__` in a
+            // decorator's wrapper).
+            Object::Function(f) => function_site_read(s, f),
             _ => None,
         };
         if let Some(v) = v {
@@ -15122,7 +15207,11 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
             }
             Object::Type(cls) => type_attr_memo(s, cls),
             // A module's value the site noted (`os.path`).
-            Object::Module(_) => attr_hit(s, &*at).map(crate::clone_hot),
+            Object::Module(m) => attr_hit(s, &*at)
+                .map(crate::clone_hot)
+                .or_else(|| module_dict_read(s, m)),
+            // A function's stored attribute (`wrapped.__wrapped__`).
+            Object::Function(f) => function_site_read(s, f),
             _ => None,
         };
         if let Some(v) = v {

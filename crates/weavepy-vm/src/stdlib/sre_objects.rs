@@ -506,13 +506,22 @@ fn merge_kwargs(args: &[Object], kw: &[(String, Object)], names: &[&str]) -> Opt
 /// fixed-size allocation for the common group counts.
 fn marks_tuple(found: &Found<'_>) -> Object {
     use crate::tuple_storage::TupleStorage;
-    let n = 2 * (found.groups() + 1);
+    let groups = found.groups() + 1;
+    let n = 2 * groups;
+    // Each group's span read once, into a flat run the tuple copies.
+    let mut flat = [-1i64; 32];
+    if n <= flat.len() {
+        found.spans_into(&mut flat[..n]);
+    }
     macro_rules! sized {
         ($($k:literal),*) => {
             match n {
                 $($k => TupleStorage::from_array::<$k>(std::array::from_fn(|i| {
-                    Object::Int(found.mark(i))
+                    Object::Int(flat[i])
                 })),)*
+                _ if n <= flat.len() => {
+                    TupleStorage::from_exact_iter(flat[..n].iter().map(|&v| Object::Int(v)))
+                }
                 _ => TupleStorage::from_exact_iter((0..n).map(|i| Object::Int(found.mark(i)))),
             }
         };
