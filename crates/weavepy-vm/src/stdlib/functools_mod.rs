@@ -178,6 +178,23 @@ pub(crate) fn partial_inline(inst: &crate::types::PyInstance) -> Option<(Object,
     .flatten()
 }
 
+/// The call a placeholder-free `partial` instance that stores keywords
+/// alone stands for (`partial(obj.method, scale=2)`): its function and
+/// its keywords' dict, counted copies. `None` for one with stored
+/// positional arguments or fields laid out any other way.
+pub(crate) fn partial_keyword_call(inst: &crate::types::PyInstance) -> Option<(Object, Object)> {
+    with_partial_fields(inst, |[func, args, kw, phcount]| {
+        let (Object::Int(0), Object::Tuple(args), Object::Dict(_)) = (phcount, args, kw) else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        Some((func.clone(), kw.clone()))
+    })
+    .flatten()
+}
+
 /// Whether `b` is a `partial` class's native `__call__`.
 #[inline]
 pub(crate) fn is_partial_call(b: &BuiltinFn) -> bool {

@@ -18790,7 +18790,31 @@ impl Interpreter {
         let mut bound: Option<Vec<Object>> = None;
         let step = crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
             match func {
-                Object::Function(f) => {
+                // (A bound method's function takes its receiver ahead of
+                // the stored positionals: `partial(obj.method, k=v)`, a
+                // callback with an argument filled in, which took the
+                // native `__call__` and the general call under it, 6,000
+                // instructions against CPython's 2,700.)
+                Object::Function(_) | Object::BoundMethod(_) => {
+                    let merged: Vec<Object>;
+                    let (f, stored): (&Rc<crate::object::PyFunction>, &[Object]) = match func {
+                        Object::Function(f) => (f, stored),
+                        Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
+                            let Object::Function(f) = &bm.function else {
+                                return None;
+                            };
+                            if stored.is_empty() {
+                                (f, std::slice::from_ref(&bm.receiver))
+                            } else {
+                                merged = std::iter::once(&bm.receiver)
+                                    .chain(stored)
+                                    .cloned()
+                                    .collect();
+                                (f, &merged[..])
+                            }
+                        }
+                        _ => return None,
+                    };
                     // SAFETY: GIL-serialized raw read of the function's
                     // code cell; the partial holds the function.
                     let code = unsafe { &*f.code.as_ptr() };
@@ -18924,7 +18948,9 @@ impl Interpreter {
             }
         };
         let code = f.code();
-        // A frameless leaf evaluates in place.
+        // A frameless leaf evaluates in place (not an effect leaf with a
+        // compiled body, which its activation below runs for less: see
+        // `effect_leaf_has_body`).
         let depth = crate::recursion::current_depth();
         let arity = leaf_arity(&code);
         if fn_is_leaf(&f)
@@ -18933,6 +18959,7 @@ impl Interpreter {
             && pure_leaf_warm(&code)
             && Self::leaf_code_ok(&code)
             && depth < crate::recursion::recursion_limit()
+            && !effect_leaf_has_body(&code)
         {
             let mut ptrs = [std::ptr::null::<Object>(); 8];
             for (p, v) in ptrs.iter_mut().zip(&bound) {
@@ -21670,7 +21697,7 @@ impl Interpreter {
         // caller holds the function across the call.
         let code: &CodeObject = unsafe { &*f.code.as_ptr() };
         let given = head.len() + items.len();
-        if given != code.arg_count as usize || code.has_varargs || code.has_varkeywords {
+        if given > code.arg_count as usize || code.has_varargs || code.has_varkeywords {
             return None;
         }
         let pure = code_is_pure_leaf(code);
@@ -21689,7 +21716,19 @@ impl Interpreter {
         for (p, a) in ptrs.iter_mut().zip(head.iter().chain(items.iter())) {
             *p = a;
         }
-        if code.kwonly_count != 0 && leaf_kwonly_defaults(f, code, &mut ptrs, 0).is_none() {
+        if given < code.arg_count as usize {
+            // Fewer items (`fn(*args)` of a callback with an optional
+            // parameter): the trailing ones from the function's
+            // positional defaults, as `try_leaf_call_ex` fills them.
+            if code.kwonly_count != 0 {
+                return None;
+            }
+            let missing = Self::missing_defaults(f, code, given)?;
+            let defaults = &f.defaults[f.defaults.len() - missing..];
+            for (p, d) in ptrs[given..given + missing].iter_mut().zip(defaults) {
+                *p = d;
+            }
+        } else if code.kwonly_count != 0 && leaf_kwonly_defaults(f, code, &mut ptrs, 0).is_none() {
             return None;
         }
         self.pure_leaf_call(code, f, &ptrs[..arity], !pure, depth)
@@ -23521,7 +23560,11 @@ impl Interpreter {
         let slots = code_vm_ext(code)
             .filter(|e| e.field_slots.is_allocated())
             .map(|e| e.field_slots.view())?;
-        let ver = ty.attr_version.get();
+        // (Compared with the positions the stores' sites recorded, no
+        // plain value of the class remembered by it: a marking read here
+        // made every `Cls.count += 1` in a method move the version, and
+        // with it every memo of the class, once a construction.)
+        let ver = ty.attr_version.peek();
         if argc + 1 + missing != code.arg_count as usize
             || ty.flags.is_builtin
             || ty.native_kind.get() != 0
@@ -41649,7 +41692,15 @@ impl Interpreter {
         {
             return None;
         }
-        if !Self::plain_metaclass(cls) {
+        // (A class already found to read its own name.)
+        let own = name.len() == 8 && name == "__name__";
+        if own {
+            if let Some(v) = cls.own_name_quick() {
+                return Some(v);
+            }
+        }
+        let plain_meta = Self::plain_metaclass(cls);
+        if !plain_meta {
             // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
             let meta = unsafe { (*cls.metaclass.as_ptr()).as_ref() }?;
             // (`__class__` is `object`'s getset.)
@@ -41710,15 +41761,20 @@ impl Interpreter {
             }
             _ => {}
         }
-        if let Some(v @ Object::Str(_)) = cls
+        let absent = match cls
             .dict
             .try_borrow()
             .ok()?
             .get(&code_name_key(code, name_idx)?)
         {
-            return Some(v.clone());
+            Some(v @ Object::Str(_)) => return Some(v.clone()),
+            entry => entry.is_none(),
+        };
+        let v = cls.interned_names(name == "__qualname__");
+        if own && plain_meta && absent {
+            cls.note_own_name();
         }
-        Some(cls.interned_names(name == "__qualname__"))
+        Some(v)
     }
 
     /// `cls.__annotations__` as `type`'s getset answers it once the class
@@ -103686,6 +103742,37 @@ const LEAF_BAIL_LIMIT: u64 = 64;
 /// How often a code object whose frameless evaluations gave up tries one
 /// again (see [`LEAF_BAIL_LIMIT`]): once in this many calls.
 const LEAF_RETRY_EVERY: u64 = 1024;
+
+/// Whether `code` is an effect leaf (a body that stores attributes) the
+/// frame JIT has compiled: its frameless evaluation, which holds the
+/// stores back until the body ends, costs some 1,400 instructions more
+/// than running the compiled body on an activation, so a caller with
+/// both to choose from takes the activation. One without a body is
+/// counted toward getting one, as a compiled caller's switched call
+/// counts it.
+#[inline]
+fn effect_leaf_has_body(code: &CodeObject) -> bool {
+    #[cfg(feature = "jit")]
+    {
+        if code_is_pure_leaf(code) || !code.jit_hint.effect_leaf() {
+            return false;
+        }
+        let Some(ext) = code_vm_ext(code) else {
+            return false;
+        };
+        let nlocals = code.varnames.len();
+        if ext.frame_jit.get(nlocals).is_some() {
+            return true;
+        }
+        ext.frame_jit.warm_switched(code, ext, nlocals);
+        false
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = code;
+        false
+    }
+}
 
 /// Whether `f`'s code is a pure or an effect leaf (the core loop's
 /// frameless call candidates).

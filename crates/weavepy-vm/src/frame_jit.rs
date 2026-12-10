@@ -12831,6 +12831,9 @@ pub(crate) struct AttrSite {
     /// Whether the site reads `__name__` or `__qualname__` (a class's name
     /// read off `type(x)`, see [`attr_stack_slow`]).
     type_name: bool,
+    /// Whether the site reads `__name__` (a class's own name by its stamp,
+    /// see `TypeObject::own_name_quick`).
+    own_name: bool,
     /// The site's standing as one that reads more classes than its entries
     /// hold (see [`mega_read`]): [`MEGA_OFF`], a score from [`MEGA_ON`] up
     /// that misses raise and hits lower, or [`MEGA_RETIRED`].
@@ -14968,7 +14971,12 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
                     .map(crate::clone_hot)
                     .or_else(|| class_poly_hit(s, inst, &*at)),
             },
-            // A class's constant the site memoized (`Direction.FORWARD`).
+            // A class's own name (`type(x).__name__` over any number of
+            // classes), or a constant the site memoized for the class
+            // (`Direction.FORWARD`).
+            Object::Type(cls) if s.own_name => {
+                cls.own_name_quick().or_else(|| type_attr_memo(s, cls))
+            }
             Object::Type(cls) => type_attr_memo(s, cls),
             // A module's value the site noted (`os.path`).
             Object::Module(_) => attr_hit(s, &*at).map(crate::clone_hot),
@@ -16074,8 +16082,11 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 let arg = code.instructions[site.pc as usize].arg;
                 if let Some(v) = Interpreter::leaf_type_name(code, cls, arg) {
                     // (Memoized as the full read does, so a site that sees
-                    // one class answers in `h_attr_stack` from then on.)
-                    type_name_note(site, cls, &v);
+                    // one class answers in `h_attr_stack` from then on;
+                    // not a name the class's own stamp answers there.)
+                    if !(site.own_name && cls.own_name_stands()) {
+                        type_name_note(site, cls, &v);
+                    }
                     if receiver_leaves(at, v) {
                         return read_done(st, site, slot);
                     }
@@ -19803,7 +19814,10 @@ unsafe fn type_of_call(st: &mut State, start: usize) -> bool {
         if !Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_) || !droppable(x) {
             return false;
         }
-        let cls = Object::Type(crate::builtins::class_of(x));
+        let cls = Object::Type(match x {
+            Object::Instance(inst) => inst.cls_shared(),
+            x => crate::builtins::class_of(x),
+        });
         crate::release_operands(&*st.interp, base.add(start), 3);
         base.add(start).write(cls);
         st.len = start + 1;
@@ -19893,8 +19907,12 @@ unsafe fn ctor_store_init(
         );
         if done {
             st.len = start + 1;
-            // (Compiled code's class dispatch builds the next one.)
-            ty.store_ctor.set(ty.attr_version.get());
+            // (Compiled code's class dispatch builds the next one. The
+            // stamp remembers no plain value of the class, so it leaves
+            // the version unseen: a marking read here made a class that
+            // counts in its methods move its version at every
+            // construction.)
+            ty.store_ctor.set(ty.attr_version.stamp());
         }
         done
     }
@@ -23938,10 +23956,15 @@ unsafe fn ex_kw_direct(
             }
             _ => return None,
         };
-        // (A frameless leaf runs in place on the frame; replaced defaults
-        // are the general binder's.)
+        // (A frameless leaf runs in place on the frame, but for an effect
+        // leaf with a body, which no frameless call with keywords
+        // evaluates: see `effect_leaf_body`. Replaced defaults are the
+        // general binder's.)
         if f.defaults_maybe_overridden()
-            || (!callee.has_varargs && !callee.has_varkeywords && crate::fn_is_leaf(f))
+            || (!callee.has_varargs
+                && !callee.has_varkeywords
+                && crate::fn_is_leaf(f)
+                && !effect_leaf_body(f, callee.varnames.len()))
         {
             return None;
         }
@@ -24336,8 +24359,16 @@ unsafe fn spread_direct(
         if let (Object::BoundMethod(bm), Object::Unbound) =
             (&*base.add(start), &*base.add(start + 1))
         {
+            // (A frameless leaf's call stays the core loop's, but for an
+            // effect leaf with a body: see `effect_leaf_body`.)
+            let n = match &*base.add(start + 2) {
+                Object::Tuple(t) => t.len(),
+                Object::List(l) => l.peek().map_or(0, |l| l.len()),
+                _ => 0,
+            };
             if bm.redispatch_descriptor
-                || !matches!(&bm.function, Object::Function(f) if !crate::fn_is_leaf(f))
+                || !matches!(&bm.function, Object::Function(f)
+                    if !crate::fn_is_leaf(f) || effect_leaf_body(f, n + 1))
             {
                 return None;
             }
@@ -24452,8 +24483,22 @@ unsafe fn spread_function(
     unsafe {
         let base = st.stack;
         // (A frameless leaf's call stays the core loop's, evaluated in
-        // place.)
-        if !matches!(&*base.add(start), Object::Function(f) if !crate::fn_is_leaf(f)) {
+        // place, but for an effect leaf with a body: see
+        // `effect_leaf_body`.)
+        let takes = match &*base.add(start) {
+            Object::Function(f) if !crate::fn_is_leaf(f) => true,
+            Object::Function(f) => {
+                let n = match &*base.add(start + 2) {
+                    Object::Tuple(t) => Some(t.len()),
+                    Object::List(l) => l.peek().map(|l| l.len()),
+                    _ => None,
+                };
+                let has_self = !matches!(&*base.add(start + 1), Object::Unbound);
+                n.is_some_and(|n| effect_leaf_body(f, n + usize::from(has_self)))
+            }
+            _ => false,
+        };
+        if !takes {
             return None;
         }
         // A site whose callee had no native body rechecks after `retry`
@@ -24804,6 +24849,10 @@ unsafe extern "C" fn h_call_ex(
         if let Some(r) = spread_direct(st, pc, start, &mut *site) {
             return r;
         }
+        // A `functools.partial` that fills keywords in: its function's.
+        if let Some(r) = spread_partial(st, pc, start) {
+            return r;
+        }
         // Over a tuple and a dict: a direct call bound by name.
         if matches!(
             (&*st.stack.add(start + 2), &*st.stack.add(start + 3)),
@@ -24873,6 +24922,9 @@ unsafe fn spread_leaf(st: &mut State, start: usize) -> Option<u32> {
             },
             _ => return None,
         };
+        if effect_leaf_body(f, head.len() + items.len()) {
+            return None;
+        }
         let r = (*st.interp).leaf_call_spread(f, head, items)?;
         let shared = crate::shared_value::ThinArc::strong_count(items) > 1;
         // A tuple another owner keeps (`f(*args)` of a local) frees nothing
@@ -24893,6 +24945,94 @@ unsafe fn spread_leaf(st: &mut State, start: usize) -> Option<u32> {
         }
         Some(0)
     }
+}
+
+/// [`h_call_ex`]'s call of a `functools.partial` instance that stores
+/// keywords alone over a compiled plain function or a method bound to one
+/// (`partial(counter.seen, scale=2)` among an event's callbacks, called as
+/// `fn(*args, **kwargs)`), over an exact tuple with no keywords of the
+/// call's own: the function's call with the partial's keywords bound by
+/// name ([`ex_kw_direct`], which borrows them), as `partial.__call__`
+/// makes it. Before, the native `__call__` ran the general call under it:
+/// 8,800 instructions against CPython's 2,700. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with the four operands from `start`.
+#[inline(never)]
+unsafe fn spread_partial(st: &mut State, pc: usize, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let (Object::Instance(inst), Object::Unbound, Object::Tuple(_)) = (
+            &*base.add(start),
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+        ) else {
+            return None;
+        };
+        match &*base.add(start + 3) {
+            Object::Unbound => {}
+            Object::Dict(d) if d.peek().is_some_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        if st.sw.is_null() || !Interpreter::instance_calls_partial(inst) {
+            return None;
+        }
+        let (func, mut kw) = crate::stdlib::functools_mod::partial_keyword_call(inst)?;
+        if !matches!(&func, Object::Function(_) | Object::BoundMethod(_)) {
+            return None;
+        }
+        // The function stands in the partial's place for the call; the
+        // partial and the call's own empty mapping are held meanwhile and
+        // released after it, as the full call releases its operands.
+        let partial = base.add(start).replace(func);
+        let own = base.add(start + 3).replace(Object::Unbound);
+        match ex_kw_direct(st, pc, start, start + 2, &raw mut kw, false) {
+            Some(r) => {
+                let interp = &mut *st.interp.cast_mut();
+                interp.release_hot(own);
+                interp.release_hot(partial);
+                Some(r)
+            }
+            None => {
+                drop(base.add(start).replace(partial));
+                base.add(start + 3).write(own);
+                None
+            }
+        }
+    }
+}
+
+/// Whether `f`, called with `nargs` positional arguments, is an effect
+/// leaf with a compiled body for a direct call to run
+/// ([`spread_function`], which checks that the call binds): a body that
+/// stores attributes costs some
+/// 1,400 instructions more evaluated frameless, its stores held back
+/// until it ends, than run as native code (`fn(*args)` of a bound
+/// `def seen(self, x): self.n += 1; self.total += x`: 1,918 against
+/// 570 for `fn(x)`). One without a body is counted toward getting one,
+/// as a compiled caller's `CALL` counts it.
+///
+/// # Safety
+///
+/// `f` is live; GIL-serialized.
+#[inline]
+unsafe fn effect_leaf_body(f: &crate::object::PyFunction, nargs: usize) -> bool {
+    // SAFETY: GIL-serialized raw read of the function's code cell.
+    let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
+    if crate::code_is_pure_leaf(code) || !code.jit_hint.effect_leaf() {
+        return false;
+    }
+    let Some(ext) = crate::code_vm_ext(code) else {
+        return false;
+    };
+    if ext.frame_jit.native.get().is_some() {
+        return true;
+    }
+    ext.frame_jit
+        .warm_switched(code, ext, code.varnames.len().max(nargs));
+    false
 }
 
 /// [`spread_leaf`] over a list (`f(*parts)`): its items as the tuple
@@ -24934,6 +25074,9 @@ unsafe fn spread_leaf_list(st: &mut State, start: usize) -> Option<u32> {
             }
             l.len()
         };
+        if effect_leaf_body(f, head.len() + n) {
+            return None;
+        }
         let r = (*st.interp).leaf_call_spread(f, head, &copied[..n])?;
         // The copies go first, last first, as the tuple would; the list
         // then lets its items go as it leaves with the other operands, last
@@ -25036,6 +25179,9 @@ unsafe extern "C" fn h_call_forward(
                 return r;
             }
             if let Some(r) = spread_direct(st, pc + 3, start, &mut *site) {
+                return r;
+            }
+            if let Some(r) = spread_partial(st, pc + 3, start) {
                 return r;
             }
             if let Some(r) = spread_native(st, pc + 3, start) {
@@ -34128,6 +34274,11 @@ impl<'a> Lower<'a> {
                 .names
                 .get(self.code.instructions[pc].arg as usize)
                 .is_some_and(|n| matches!(n.as_str(), "__name__" | "__qualname__")),
+            own_name: self
+                .code
+                .names
+                .get(self.code.instructions[pc].arg as usize)
+                .is_some_and(|n| n.as_str() == "__name__"),
         });
         let c = self
             .b

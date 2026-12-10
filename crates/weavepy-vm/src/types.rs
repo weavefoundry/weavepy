@@ -1683,6 +1683,12 @@ pub struct TypeObject {
     /// an instance store-only (see `frame_jit::records::ctor_enter`); `0`
     /// (no version) until then.
     pub store_ctor: Cell<u64>,
+    /// The class version at which `cls.__name__` was found to read the
+    /// class's own name ([`Self::interned_names`]): its metaclass plain
+    /// `type` and no string under the name in its dictionary (see
+    /// [`Self::own_name_quick`]); `0` (no version) until then. (A rename
+    /// adds that entry, which moves the version whoever has seen it.)
+    pub plain_name: Cell<u64>,
     /// For an exact builtin type whose call, for some arguments, runs no
     /// Python code and has no effect beyond building the object
     /// (`io.BytesIO()`, `threading.Lock()`, `object()`): that call, or
@@ -2208,6 +2214,7 @@ impl TypeObject {
             lazy_ctor: Cell::new(0),
             framed_ctor: Cell::new(0),
             store_ctor: Cell::new(0),
+            plain_name: Cell::new(0),
             pure_new: Cell::new(None),
             pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
@@ -2717,6 +2724,36 @@ impl TypeObject {
     /// makes, remembered on the class: reading a class's name doesn't take
     /// the intern table's lock each time. (A class dict entry for the name,
     /// which a read finds first, is the caller's.)
+    #[inline]
+    pub(crate) fn own_name_stands(&self) -> bool {
+        let stamp = self.plain_name.get();
+        stamp != 0 && stamp == self.attr_version.peek() && !crate::capi_watchers::types_active()
+    }
+
+    /// `cls.__name__` of a class found to read its own name at its
+    /// current version ([`Self::plain_name`]): the interned string, with
+    /// no lookup. A site that reads the names of several classes
+    /// (`type(node).__name__` in a visitor's dispatch, a logger's or a
+    /// repr's) has no one class to memoize.
+    #[inline]
+    pub(crate) fn own_name_quick(&self) -> Option<Object> {
+        if !self.own_name_stands() {
+            return None;
+        }
+        match &self.name_objs.try_borrow().ok()?.0 {
+            Some(Object::Str(s)) => Some(Object::Str(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// Note that `cls.__name__` reads the class's own name at its current
+    /// version (the caller found its metaclass plain and no entry for the
+    /// name in its dictionary).
+    #[inline]
+    pub(crate) fn note_own_name(&self) {
+        self.plain_name.set(self.attr_version.stamp());
+    }
+
     pub(crate) fn interned_names(&self, qualified: bool) -> Object {
         // (The name itself never changes: its memo, once made, stands.)
         if !qualified {
@@ -5869,6 +5906,15 @@ impl PyInstance {
     #[inline]
     pub fn cls(&self) -> Rc<TypeObject> {
         self.class.borrow().clone()
+    }
+
+    /// [`Self::cls`] without the cell's borrow bookkeeping, under
+    /// [`Self::cls_raw`]'s conditions.
+    #[inline]
+    pub(crate) fn cls_shared(&self) -> Rc<TypeObject> {
+        debug_assert!(!crate::gil::free_threading_enabled());
+        // SAFETY: as `cls_raw`: no writer can run during the read.
+        unsafe { (*self.class.as_ptr()).clone() }
     }
 
     /// The class, read without the cell's borrow bookkeeping: for the

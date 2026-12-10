@@ -7391,6 +7391,63 @@ branch and pull request.
     `__get__` raising with and without a `__getattr__` hook, and
     the key lookups against int-like members, members with their
     own `__eq__`, and foreign keys of the same hash.
+  - Callbacks kept for later (an event bus's subscribers, a visitor's
+    handlers, a context manager's hooks) ran two to three times
+    slower than CPython runs them, from four separate causes. First,
+    a `functools.partial` took its fast call only over a plain
+    function, so `partial(counter.seen, scale=2)`, the usual way to
+    register a method with an argument filled in, ran the general
+    call under the native `__call__`. It now binds the method's
+    receiver ahead of the stored arguments and takes the same lane,
+    and `fn(*args, **kwargs)` of a partial that stores keywords alone
+    calls the function directly with the partial's keywords bound by
+    name. Second, a method that only stores attributes (an "effect
+    leaf": `self.n += 1; self.total += x`) can be evaluated with no
+    frame, its stores held back until the body ends, and that
+    evaluation costs some 1,400 instructions more than running the
+    method's compiled body. A plain call site already chose the
+    body; the star-call lanes and the partial's call didn't, and now
+    do (a star call also fills trailing parameters from the
+    function's defaults instead of declining). Third, two readers on
+    the constructor's path marked the class's version as seen at
+    every construction, although neither remembers a plain value of
+    the class by it. Since batch 40 a store of a plain value in a
+    class (`Span.depth += 1` in `__enter__`, an instance count in
+    `__init__`) leaves an unseen version standing, so those marks
+    made each such store move the version, and with it every method,
+    field and constructor memo of the class, once for each instance
+    made. Both readers now compare without marking. Fourth, a site
+    that reads `type(x).__name__` over several classes, which is
+    what a visitor's `getattr(self, "visit_" + type(node).__name__)`
+    and most logging and `repr` code do, kept replacing a one-class
+    memo. A class now carries a stamp of the version at which its
+    name was found to be its own (plain `type` for a metaclass, no
+    renamed entry in its dict), and the read answers from the stamp
+    with no lookup, for any number of classes at one site. In the
+    container, instructions an iteration with the loop's own cost
+    included (CPython 3.14 in parentheses): `p(x)` of a keyword
+    partial over a bound method 5,956 to 2,857 (2,664); `fn(*args)`
+    of that partial 8,799 to 2,086 (2,743); an event bus's
+    `emit(ev, *args, **kw)` to such a partial 12,353 to 3,774
+    (4,370), to a bound method 5,956 to 3,787 (4,500), with
+    positional arguments only 4,062 to 3,038 (3,299); `fn(*args,
+    **kw)` of a bound method 2,670 to 1,690 (2,371), `fn(*args)`
+    2,388 to 1,331 (1,426), of a plain function 1,146 to 707 (874);
+    `with Span(log, "a") as a:` over a class that counts in its hooks
+    15,283 to 4,558 (7,026); `node.__class__.__name__` 676 to 427
+    (630); `"visit_" + type(node).__name__` 1,179 to 886 (1,010); a
+    visitor's dispatch 2,684 to 2,386 (2,704). Of the mini programs,
+    the event bus went from 1.90 times CPython to 0.88, nested
+    context managers with a depth counter from 2.21 to 0.78, and the
+    expression visitor from 1.23 to 1.05.
+    `test_callback_partials_and_class_counters` covers partials over
+    bound methods, functions, builtins, classes and other partials,
+    their keywords changed between calls, argument errors that keep
+    raising, star calls with defaults, keyword-only parameters and
+    heap arguments, counters per subclass, a class constant, an
+    `__init__` and a setter replaced after warm-up, and class names
+    over many classes, after renames and through a visitor whose
+    methods come and go.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
