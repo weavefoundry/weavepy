@@ -26967,10 +26967,23 @@ unsafe extern "C" fn h_extend_to_tuple(at: *mut Object) -> u32 {
         let Some(head) = l.peek_mut() else {
             return 1;
         };
+        let owned;
         let tail: &[Object] = match &*at.add(1) {
             Object::Tuple(t) => t,
             Object::List(src) if !Rc::ptr_eq(src, l) => match src.peek() {
                 Some(xs) => xs,
+                None => return 1,
+            },
+            // (`(*d,)`, `(*s,)`, `(*d.items(),)`: an exact dict's, view's
+            // or set's contents.)
+            src @ (Object::Dict(_)
+            | Object::DictView(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)) => match crate::seqiter::plain_contents(src) {
+                Some(xs) => {
+                    owned = xs;
+                    &owned
+                }
                 None => return 1,
             },
             _ => return 1,

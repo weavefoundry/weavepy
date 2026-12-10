@@ -639,68 +639,6 @@ fn dotted_parts(name: &Object, path: &str) -> Option<std::rc::Rc<[Object]>> {
     Some(parts)
 }
 
-/// The one dotless name an `attrgetter(name)` holds, when `f` is an
-/// instance whose class's `__call__` is the native getter's (a sort's key,
-/// read once for every item).
-pub(crate) fn attrgetter_single_name(f: &Object) -> Option<Object> {
-    let Object::Instance(inst) = f else {
-        return None;
-    };
-    match inst.cls_raw().lookup("__call__")? {
-        Object::Builtin(b) if b.name == ".attrgetter.__call__" => {}
-        _ => return None,
-    }
-    // SAFETY: a read that runs no code.
-    let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?.get_hinted(0, "_attrs")? else {
-        return None;
-    };
-    match &attrs[..] {
-        [name @ Object::Str(s)] if !s.as_bytes().contains(&b'.') => Some(name.clone()),
-        _ => None,
-    }
-}
-
-/// The one int index an `itemgetter(i)` holds, when `f` is an instance
-/// whose class's `__call__` is the native getter's (a sort's key, read once
-/// for every item).
-pub(crate) fn itemgetter_single_index(f: &Object) -> Option<i64> {
-    let Object::Instance(inst) = f else {
-        return None;
-    };
-    match inst.cls_raw().lookup("__call__")? {
-        Object::Builtin(b) if b.name == ".itemgetter.__call__" => {}
-        _ => return None,
-    }
-    // SAFETY: a read that runs no code.
-    let Object::Tuple(items) = unsafe { inst.slots.peek() }?.get_hinted(0, "_items")? else {
-        return None;
-    };
-    match &items[..] {
-        [Object::Int(i)] => Some(*i),
-        _ => None,
-    }
-}
-
-/// The one `str` key an `itemgetter(key)` holds, as
-/// [`itemgetter_single_index`] finds its one index.
-pub(crate) fn itemgetter_single_key(f: &Object) -> Option<Object> {
-    let Object::Instance(inst) = f else {
-        return None;
-    };
-    match inst.cls_raw().lookup("__call__")? {
-        Object::Builtin(b) if b.name == ".itemgetter.__call__" => {}
-        _ => return None,
-    }
-    // SAFETY: a read that runs no code.
-    let Object::Tuple(items) = unsafe { inst.slots.peek() }?.get_hinted(0, "_items")? else {
-        return None;
-    };
-    match &items[..] {
-        [key @ Object::Str(_)] => Some(key.clone()),
-        _ => None,
-    }
-}
-
 /// [`itemgetter_call`]'s pure fast half (the dispatch loop's leaf call):
 /// a list or tuple indexed by an int in range, or a dict holding a `str`
 /// or `int` key. Anything else, including every miss, declines to the full

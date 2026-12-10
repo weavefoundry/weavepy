@@ -12766,6 +12766,19 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
         let joined = match &args[1] {
             Object::List(items) => join_exact_strings(&items.borrow(), sep),
             Object::Tuple(items) => join_exact_strings(items, sep),
+            // (`", ".join(d)`, `"".join(d.values())`, `",".join(names)` of
+            // a set: an exact dict's, view's or set's contents, read where
+            // they lie.)
+            src @ (Object::Dict(_)
+            | Object::DictView(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)) => crate::seqiter::plain_contents(src).and_then(|parts| {
+                if parts.is_empty() {
+                    Some(Object::from_static(""))
+                } else {
+                    join_exact_strings(&parts, sep)
+                }
+            }),
             _ => None,
         };
         if let Some(joined) = joined {

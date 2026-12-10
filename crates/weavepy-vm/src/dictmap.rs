@@ -1014,6 +1014,13 @@ impl<V> Table<V> {
         &self.entries
     }
 
+    /// The entries in order, of a table with no removed entry waiting in
+    /// its list: `None` for one with any.
+    #[inline]
+    pub(crate) fn dense_entries(&self) -> Option<&[Bucket<V>]> {
+        (self.dead == 0).then_some(&self.entries[..])
+    }
+
     /// Each key with its stored Python hash, in order.
     #[inline]
     pub fn hashed_keys(&self) -> impl Iterator<Item = (i64, &DictKey)> {
@@ -2709,6 +2716,12 @@ impl SetMap {
         }
         let hash = key.probe_hash();
         self.insert_hashed(hash, key)
+    }
+
+    /// The keys' entries in order (see [`Table::dense_entries`]).
+    #[inline]
+    pub(crate) fn dense_entries(&self) -> Option<&[Bucket<()>]> {
+        self.0.dense_entries()
     }
 
     /// [`Self::insert_full`] with the key's Python hash precomputed.

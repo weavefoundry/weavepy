@@ -481,6 +481,16 @@ impl Interpreter {
         out: &mut Vec<Object>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        // A `map` or `filter` over one source, the commonest drains, read
+        // once: the other kinds' bulk paths below, each behind a look at
+        // the state of its own, are skipped for it (they cost a short
+        // drain more than its items did).
+        // SAFETY: a read that runs no code, ending with the match.
+        let one_source = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map { iters, .. }) => iters.len() == 1,
+            Some(LazyIterKind::Filter { .. }) => true,
+            _ => false,
+        };
         // `map(f, xs)` of a leaf builtin over a list's, tuple's or range's
         // own cursor (`list(map(len, words))`), the commonest drain: taken
         // ahead of the other kinds' checks, and ended at the cursor's end
@@ -510,7 +520,8 @@ impl Interpreter {
         // item with the builtin and the cursors read once. Either leaves
         // the adapter where its own steps would, and the general drain
         // below takes the end, or the item a half declined.
-        if let Some((fast, a, b)) = self.lazy_pair_leaf_hoist(l) {
+        if one_source {
+        } else if let Some((fast, a, b)) = self.lazy_pair_leaf_hoist(l) {
             while let Some(x) = pair_leaf_step(fast, &a, &b) {
                 out.push(x);
             }
@@ -549,420 +560,424 @@ impl Interpreter {
                 }
             }
         }
-        // `enumerate` over a generator (`list(enumerate(gen))`): the
-        // generator's items taken as `list(gen)` takes them (its yields
-        // folded straight into a vector rather than a resume each), then
-        // numbered. The count moves past every item taken, a raise
-        // included, as stepping it item by item moves it.
-        // SAFETY: a read that runs no code, ending with the match.
-        let gen_source = match unsafe { l.state.peek() } {
-            Some(LazyIterKind::Enumerate {
-                source: Object::Generator(g),
-                count,
-                count_big: None,
-            }) if *count <= i64::MAX >> 1 => Some((g.clone(), *count)),
-            _ => None,
-        };
-        if let Some((g, start)) = gen_source {
-            let mut items = Vec::new();
-            let r = match self.gen_fast_collect(&g, &mut items) {
-                Some(v) => {
-                    drop(v);
-                    Ok(())
-                }
-                None => loop {
-                    let sink = crate::FoldSink::Collect(std::ptr::from_mut(&mut items));
-                    match self.gen_drain_next(&g, Some(sink), false) {
-                        Ok(Some(x)) => items.push(x),
-                        Ok(None) => break Ok(()),
-                        Err(e) => break Err(e),
-                    }
-                },
+        if !one_source {
+            // `enumerate` over a generator (`list(enumerate(gen))`): the
+            // generator's items taken as `list(gen)` takes them (its yields
+            // folded straight into a vector rather than a resume each), then
+            // numbered. The count moves past every item taken, a raise
+            // included, as stepping it item by item moves it.
+            // SAFETY: a read that runs no code, ending with the match.
+            let gen_source = match unsafe { l.state.peek() } {
+                Some(LazyIterKind::Enumerate {
+                    source: Object::Generator(g),
+                    count,
+                    count_big: None,
+                }) if *count <= i64::MAX >> 1 => Some((g.clone(), *count)),
+                _ => None,
             };
-            // (A vector's length is below `i64::MAX >> 1`, so the count
-            // stays a machine int.)
-            let end = start + items.len() as i64;
-            // SAFETY: as above; nothing runs code while the count moves.
-            if let Some(LazyIterKind::Enumerate { count, .. }) = unsafe { l.state.peek_mut() } {
-                *count = end;
+            if let Some((g, start)) = gen_source {
+                let mut items = Vec::new();
+                let r = match self.gen_fast_collect(&g, &mut items) {
+                    Some(v) => {
+                        drop(v);
+                        Ok(())
+                    }
+                    None => loop {
+                        let sink = crate::FoldSink::Collect(std::ptr::from_mut(&mut items));
+                        match self.gen_drain_next(&g, Some(sink), false) {
+                            Ok(Some(x)) => items.push(x),
+                            Ok(None) => break Ok(()),
+                            Err(e) => break Err(e),
+                        }
+                    },
+                };
+                // (A vector's length is below `i64::MAX >> 1`, so the count
+                // stays a machine int.)
+                let end = start + items.len() as i64;
+                // SAFETY: as above; nothing runs code while the count moves.
+                if let Some(LazyIterKind::Enumerate { count, .. }) = unsafe { l.state.peek_mut() } {
+                    *count = end;
+                }
+                out.reserve(items.len());
+                for (i, x) in (start..).zip(items) {
+                    out.push(Object::new_tuple_array([Object::Int(i), x]));
+                }
+                return r.map(|()| true);
             }
-            out.reserve(items.len());
-            for (i, x) in (start..).zip(items) {
-                out.push(Object::new_tuple_array([Object::Int(i), x]));
+            // (The adapter's kind read once, each bulk path tried only for its
+            // own.)
+            // SAFETY: a read that runs no code, ending with the match.
+            let (chain, accumulate, zip, grouper) = match unsafe { l.state.peek() } {
+                Some(LazyIterKind::Chain { .. }) => (true, false, false, false),
+                Some(LazyIterKind::Accumulate { .. }) => (false, true, false, false),
+                Some(LazyIterKind::Zip { .. }) => (false, false, true, false),
+                Some(LazyIterKind::Grouper { .. }) => (false, false, false, true),
+                _ => (false, false, false, false),
+            };
+            // SAFETY: as above.
+            let islice = matches!(
+                unsafe { l.state.peek() },
+                Some(LazyIterKind::Islice {
+                    stop: Some(_),
+                    done: false,
+                    ..
+                })
+            );
+            if grouper {
+                if grouper_drain(l, out) {
+                    return Ok(true);
+                }
+                // A group under a pure key function (`groupby(xs, key=len)`):
+                // its values a whole step at a time, the rest (a step these
+                // can't take) left to the general drain below.
+                loop {
+                    match self.grouper_peek(l) {
+                        Some(Some(v)) => {
+                            grouper_take(l);
+                            out.push(v);
+                        }
+                        Some(None) => return Ok(true),
+                        None => break,
+                    }
+                }
             }
-            return r.map(|()| true);
-        }
-        // (The adapter's kind read once, each bulk path tried only for its
-        // own.)
-        // SAFETY: a read that runs no code, ending with the match.
-        let (chain, accumulate, zip, grouper) = match unsafe { l.state.peek() } {
-            Some(LazyIterKind::Chain { .. }) => (true, false, false, false),
-            Some(LazyIterKind::Accumulate { .. }) => (false, true, false, false),
-            Some(LazyIterKind::Zip { .. }) => (false, false, true, false),
-            Some(LazyIterKind::Grouper { .. }) => (false, false, false, true),
-            _ => (false, false, false, false),
-        };
-        // SAFETY: as above.
-        let islice = matches!(
-            unsafe { l.state.peek() },
-            Some(LazyIterKind::Islice {
-                stop: Some(_),
-                done: false,
-                ..
-            })
-        );
-        if grouper {
-            if grouper_drain(l, out) {
+            if islice && islice_drain(l, out) {
                 return Ok(true);
             }
-            // A group under a pure key function (`groupby(xs, key=len)`):
-            // its values a whole step at a time, the rest (a step these
-            // can't take) left to the general drain below.
-            loop {
-                match self.grouper_peek(l) {
-                    Some(Some(v)) => {
-                        grouper_take(l);
-                        out.push(v);
+            // `zip` over generators (`list(zip(gen_a, gen_b))`): each row's
+            // items stepped from the sources in order, as the general step
+            // takes them, until the first source's end (the row's earlier items
+            // dropped, as CPython drops them). The adapter's own state stays as
+            // the general steps leave it: nothing is held between rows.
+            // SAFETY: a read that runs no code, ending with the match.
+            let zip_gens = match unsafe { l.state.peek() } {
+                Some(LazyIterKind::Zip {
+                    iters,
+                    strict: false,
+                    held,
+                    ..
+                }) if held.is_empty()
+                    && (2..=8).contains(&iters.len())
+                    && iters.iter().any(|s| matches!(s, Object::Generator(_))) =>
+                {
+                    Some(iters.clone())
+                }
+                _ => None,
+            };
+            if let Some(srcs) = zip_gens {
+                // (A list's or tuple's cursor with an item left is read in
+                // place; its end, and every other source, by the general
+                // step.)
+                let mut step = |src: &Object| match src {
+                    Object::Iter(c) => {
+                        match cursor_peek(c).and_then(|v| cursor_advance(c).map(|()| v)) {
+                            Some(v) => Ok(Some(v)),
+                            None => self.iter_step(src, globals),
+                        }
                     }
-                    Some(None) => return Ok(true),
-                    None => break,
+                    _ => self.iter_step(src, globals),
+                };
+                loop {
+                    let mut row = Vec::with_capacity(srcs.len());
+                    for src in &srcs {
+                        match step(src) {
+                            Ok(Some(v)) => row.push(v),
+                            Ok(None) => return Ok(true),
+                            Err(e) if is_stop_iteration(&e) => return Ok(true),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    out.push(Object::Tuple(crate::object::TupleStorage::from_vec(row)));
                 }
             }
-        }
-        if islice && islice_drain(l, out) {
-            return Ok(true);
-        }
-        // `zip` over generators (`list(zip(gen_a, gen_b))`): each row's
-        // items stepped from the sources in order, as the general step
-        // takes them, until the first source's end (the row's earlier items
-        // dropped, as CPython drops them). The adapter's own state stays as
-        // the general steps leave it: nothing is held between rows.
-        // SAFETY: a read that runs no code, ending with the match.
-        let zip_gens = match unsafe { l.state.peek() } {
-            Some(LazyIterKind::Zip {
-                iters,
-                strict: false,
-                held,
-                ..
-            }) if held.is_empty()
-                && (2..=8).contains(&iters.len())
-                && iters.iter().any(|s| matches!(s, Object::Generator(_))) =>
-            {
-                Some(iters.clone())
-            }
-            _ => None,
-        };
-        if let Some(srcs) = zip_gens {
-            // (A list's or tuple's cursor with an item left is read in
-            // place; its end, and every other source, by the general
-            // step.)
-            let mut step = |src: &Object| match src {
-                Object::Iter(c) => match cursor_peek(c).and_then(|v| cursor_advance(c).map(|()| v))
-                {
-                    Some(v) => Ok(Some(v)),
-                    None => self.iter_step(src, globals),
-                },
-                _ => self.iter_step(src, globals),
+            // `islice(gen, ...)`: the generator stepped item after item as the
+            // general step takes them (the skipped items first, then the stop
+            // bound, then the item), with the adapter's state read once and
+            // written back once (released source and all) at the end or a raise.
+            // SAFETY: a read that runs no code, ending with the match.
+            let islice_gen = match unsafe { l.state.peek() } {
+                Some(LazyIterKind::Islice {
+                    source: Object::Generator(g),
+                    next_idx,
+                    pos,
+                    stop,
+                    step,
+                    done: false,
+                }) => Some((g.clone(), *next_idx, *pos, *stop, *step)),
+                _ => None,
             };
-            loop {
-                let mut row = Vec::with_capacity(srcs.len());
-                for src in &srcs {
-                    match step(src) {
-                        Ok(Some(v)) => row.push(v),
-                        Ok(None) => return Ok(true),
+            if let Some((g, mut next_idx, mut pos, stop, step)) = islice_gen {
+                // (The loop ends only once the slice is done.)
+                let mut err = None;
+                'items: loop {
+                    while pos < next_idx {
+                        match self.gen_step(&g) {
+                            Ok(Some(skipped)) => {
+                                drop(skipped);
+                                pos += 1;
+                            }
+                            Ok(None) => break 'items,
+                            Err(e) => {
+                                err = Some(e);
+                                break 'items;
+                            }
+                        }
+                    }
+                    if stop.is_some_and(|s| pos >= s) {
+                        break;
+                    }
+                    match self.gen_step(&g) {
+                        Ok(Some(item)) => {
+                            out.push(item);
+                            pos += 1;
+                            next_idx = next_idx.saturating_add(step);
+                            if let Some(s) = stop {
+                                next_idx = next_idx.min(s);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let released = if let LazyIterKind::Islice {
+                    next_idx: ni,
+                    pos: p,
+                    done: d,
+                    source,
+                    ..
+                } = &mut *l.state.borrow_mut()
+                {
+                    (*ni, *p, *d) = (next_idx, pos, true);
+                    // (A finished slice releases its source, as CPython clears
+                    // `lz->it`.)
+                    Some(std::mem::replace(source, Object::None))
+                } else {
+                    None
+                };
+                drop(released);
+                return match err {
+                    Some(e) if !is_stop_iteration(&e) => Err(e),
+                    _ => Ok(true),
+                };
+            }
+            if chain {
+                // `chain(gen, ...)`: a generator source drained whole, its
+                // yields folded straight into `out` as `list(gen)` drains one,
+                // then the chain moved on as a source's end moves it; plain
+                // sources in bulk; anything else one general step at a time
+                // while a generator follows. A raise leaves the generator
+                // active, as stepping it would.
+                loop {
+                    // SAFETY: a read that runs no code, ending with the match.
+                    let g = match unsafe { l.state.peek() } {
+                        Some(LazyIterKind::Chain {
+                            active: Some(Object::Generator(g)),
+                            ..
+                        }) => g.clone(),
+                        // `chain(map(f, xs), ...)`: a `map` or `filter` source
+                        // drained whole, as `list(map(f, xs))` drains one, then
+                        // the chain moved on as a source's end moves it. (Only
+                        // those two kinds: their own sources are stepped, never
+                        // drained in turn, so no chain is entered twice.)
+                        Some(LazyIterKind::Chain {
+                            active: Some(Object::LazyIter(inner)),
+                            ..
+                        }) if matches!(
+                            // SAFETY: a read that runs no code.
+                            unsafe { inner.state.peek() },
+                            Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
+                        ) =>
+                        {
+                            let inner = inner.clone();
+                            if !self.seq_drain(&inner, out, globals)? {
+                                return Ok(false);
+                            }
+                            // SAFETY: a step that runs no code; the view ends
+                            // with it.
+                            if let Some(LazyIterKind::Chain { active, .. }) =
+                                unsafe { l.state.peek_mut() }
+                            {
+                                if matches!(active, Some(Object::LazyIter(a)) if Rc::ptr_eq(a, &inner))
+                                {
+                                    let old = active.take();
+                                    drop(old);
+                                    continue;
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        _ => {
+                            if chain_drain(l, out) {
+                                return Ok(true);
+                            }
+                            // The next source made active by one step.
+                            match self.lazy_iter_step(l, globals)? {
+                                Some(v) => out.push(v),
+                                None => return Ok(true),
+                            }
+                            // SAFETY: as above.
+                            match unsafe { l.state.peek() } {
+                                Some(LazyIterKind::Chain {
+                                    active: Some(Object::Generator(_)),
+                                    ..
+                                }) => continue,
+                                // (A `map` or `filter` made active: the lane
+                                // above drains it.)
+                                Some(LazyIterKind::Chain {
+                                    active: Some(Object::LazyIter(inner)),
+                                    ..
+                                }) if matches!(
+                                    // SAFETY: a read that runs no code.
+                                    unsafe { inner.state.peek() },
+                                    Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
+                                ) =>
+                                {
+                                    continue
+                                }
+                                _ => return Ok(false),
+                            }
+                        }
+                    };
+                    match self.gen_fast_collect(&g, out) {
+                        Some(v) => drop(v),
+                        None => loop {
+                            let sink = crate::FoldSink::Collect(std::ptr::from_mut(out));
+                            match self.gen_drain_next(&g, Some(sink), false)? {
+                                Some(x) => out.push(x),
+                                None => break,
+                            }
+                        },
+                    }
+                    // SAFETY: a step that runs no code; the view ends with it.
+                    if let Some(LazyIterKind::Chain { active, .. }) = unsafe { l.state.peek_mut() }
+                    {
+                        if matches!(active, Some(Object::Generator(a)) if Rc::ptr_eq(a, &g)) {
+                            let old = active.take();
+                            drop(old);
+                            continue;
+                        }
+                    }
+                    return Ok(false);
+                }
+            }
+            if accumulate {
+                if let Some(items) = accumulate_collect(l) {
+                    out.extend(items);
+                    return Ok(true);
+                }
+            }
+            if zip && zip_seq_bulk(l, out) {
+                return Ok(true);
+            }
+            // `map(f, xs, ys)` of a leaf builtin over two plain cursors
+            // (`map(max, a, b)`): its kind resolved once, each pair through its
+            // body in place while both cursors hold an item. The end (which
+            // may consume the first source's item), and a pair the body
+            // declines or raises on, go on through the general loop.
+            let pair_leaf = match &*l.state.borrow() {
+                LazyIterKind::Map {
+                    func: Object::Builtin(b),
+                    iters,
+                    strict,
+                    ..
+                } => match iters.as_slice() {
+                    [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => self
+                        .leaf_call_kind(b)
+                        .map(|k| (b.clone(), k, x.clone(), y.clone(), first.clone(), *strict)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((b, kind, x, y, first, strict)) = pair_leaf {
+                loop {
+                    let args = match cursor_pair_next(&x, &y) {
+                        Some((a, c)) => [a, c],
+                        // (A `str`'s or `bytes`' cursor, peeked then stepped.)
+                        None => match (cursor_peek(&x), cursor_peek(&y)) {
+                            (Some(a), Some(c))
+                                if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
+                            {
+                                [a, c]
+                            }
+                            _ => break,
+                        },
+                    };
+                    let r = match self.leaf_builtin_call(kind, &b, &args) {
+                        Some(Ok(r)) => {
+                            let [a, c] = args;
+                            self.release_item(a);
+                            self.release_item(c);
+                            Ok(r)
+                        }
+                        // (Both items are taken: the full call answers them.)
+                        _ => self.call(&Object::Builtin(b.clone()), &args, &[], globals),
+                    };
+                    match r {
+                        Ok(r) => out.push(r),
                         Err(e) if is_stop_iteration(&e) => return Ok(true),
                         Err(e) => return Err(e),
                     }
                 }
-                out.push(Object::Tuple(crate::object::TupleStorage::from_vec(row)));
+                // (The first source's end, a plain cursor's, ends a map that
+                // isn't strict, as `zip`'s does: see `lazy_stops_quietly`.)
+                return Ok(!strict && cursor_at_end(&first));
             }
-        }
-        // `islice(gen, ...)`: the generator stepped item after item as the
-        // general step takes them (the skipped items first, then the stop
-        // bound, then the item), with the adapter's state read once and
-        // written back once (released source and all) at the end or a raise.
-        // SAFETY: a read that runs no code, ending with the match.
-        let islice_gen = match unsafe { l.state.peek() } {
-            Some(LazyIterKind::Islice {
-                source: Object::Generator(g),
-                next_idx,
-                pos,
-                stop,
-                step,
-                done: false,
-            }) => Some((g.clone(), *next_idx, *pos, *stop, *step)),
-            _ => None,
-        };
-        if let Some((g, mut next_idx, mut pos, stop, step)) = islice_gen {
-            // (The loop ends only once the slice is done.)
-            let mut err = None;
-            'items: loop {
-                while pos < next_idx {
-                    match self.gen_step(&g) {
-                        Ok(Some(skipped)) => {
-                            drop(skipped);
-                            pos += 1;
-                        }
-                        Ok(None) => break 'items,
-                        Err(e) => {
-                            err = Some(e);
-                            break 'items;
-                        }
+            // `map(f, xs, ys)` of a Python leaf function over two plain cursors
+            // (`map(lambda a, b: a * b, xs, ys)`), as the builtin's lane above
+            // runs: each pair through the leaf in place (its native code, once
+            // warm), a pair it declines through the full call.
+            let pair_fn = match &*l.state.borrow() {
+                LazyIterKind::Map {
+                    func: func @ Object::Function(_),
+                    iters,
+                    strict,
+                    ..
+                } if pure_callback_maybe(func) => match iters.as_slice() {
+                    [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => {
+                        Some((func.clone(), x.clone(), y.clone(), first.clone(), *strict))
                     }
-                }
-                if stop.is_some_and(|s| pos >= s) {
-                    break;
-                }
-                match self.gen_step(&g) {
-                    Ok(Some(item)) => {
-                        out.push(item);
-                        pos += 1;
-                        next_idx = next_idx.saturating_add(step);
-                        if let Some(s) = stop {
-                            next_idx = next_idx.min(s);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            let released = if let LazyIterKind::Islice {
-                next_idx: ni,
-                pos: p,
-                done: d,
-                source,
-                ..
-            } = &mut *l.state.borrow_mut()
-            {
-                (*ni, *p, *d) = (next_idx, pos, true);
-                // (A finished slice releases its source, as CPython clears
-                // `lz->it`.)
-                Some(std::mem::replace(source, Object::None))
-            } else {
-                None
-            };
-            drop(released);
-            return match err {
-                Some(e) if !is_stop_iteration(&e) => Err(e),
-                _ => Ok(true),
-            };
-        }
-        if chain {
-            // `chain(gen, ...)`: a generator source drained whole, its
-            // yields folded straight into `out` as `list(gen)` drains one,
-            // then the chain moved on as a source's end moves it; plain
-            // sources in bulk; anything else one general step at a time
-            // while a generator follows. A raise leaves the generator
-            // active, as stepping it would.
-            loop {
-                // SAFETY: a read that runs no code, ending with the match.
-                let g = match unsafe { l.state.peek() } {
-                    Some(LazyIterKind::Chain {
-                        active: Some(Object::Generator(g)),
-                        ..
-                    }) => g.clone(),
-                    // `chain(map(f, xs), ...)`: a `map` or `filter` source
-                    // drained whole, as `list(map(f, xs))` drains one, then
-                    // the chain moved on as a source's end moves it. (Only
-                    // those two kinds: their own sources are stepped, never
-                    // drained in turn, so no chain is entered twice.)
-                    Some(LazyIterKind::Chain {
-                        active: Some(Object::LazyIter(inner)),
-                        ..
-                    }) if matches!(
-                        // SAFETY: a read that runs no code.
-                        unsafe { inner.state.peek() },
-                        Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
-                    ) =>
-                    {
-                        let inner = inner.clone();
-                        if !self.seq_drain(&inner, out, globals)? {
-                            return Ok(false);
-                        }
-                        // SAFETY: a step that runs no code; the view ends
-                        // with it.
-                        if let Some(LazyIterKind::Chain { active, .. }) =
-                            unsafe { l.state.peek_mut() }
-                        {
-                            if matches!(active, Some(Object::LazyIter(a)) if Rc::ptr_eq(a, &inner))
-                            {
-                                let old = active.take();
-                                drop(old);
-                                continue;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                    _ => {
-                        if chain_drain(l, out) {
-                            return Ok(true);
-                        }
-                        // The next source made active by one step.
-                        match self.lazy_iter_step(l, globals)? {
-                            Some(v) => out.push(v),
-                            None => return Ok(true),
-                        }
-                        // SAFETY: as above.
-                        match unsafe { l.state.peek() } {
-                            Some(LazyIterKind::Chain {
-                                active: Some(Object::Generator(_)),
-                                ..
-                            }) => continue,
-                            // (A `map` or `filter` made active: the lane
-                            // above drains it.)
-                            Some(LazyIterKind::Chain {
-                                active: Some(Object::LazyIter(inner)),
-                                ..
-                            }) if matches!(
-                                // SAFETY: a read that runs no code.
-                                unsafe { inner.state.peek() },
-                                Some(LazyIterKind::Map { .. } | LazyIterKind::Filter { .. })
-                            ) =>
-                            {
-                                continue
-                            }
-                            _ => return Ok(false),
-                        }
-                    }
-                };
-                match self.gen_fast_collect(&g, out) {
-                    Some(v) => drop(v),
-                    None => loop {
-                        let sink = crate::FoldSink::Collect(std::ptr::from_mut(out));
-                        match self.gen_drain_next(&g, Some(sink), false)? {
-                            Some(x) => out.push(x),
-                            None => break,
-                        }
-                    },
-                }
-                // SAFETY: a step that runs no code; the view ends with it.
-                if let Some(LazyIterKind::Chain { active, .. }) = unsafe { l.state.peek_mut() } {
-                    if matches!(active, Some(Object::Generator(a)) if Rc::ptr_eq(a, &g)) {
-                        let old = active.take();
-                        drop(old);
-                        continue;
-                    }
-                }
-                return Ok(false);
-            }
-        }
-        if accumulate {
-            if let Some(items) = accumulate_collect(l) {
-                out.extend(items);
-                return Ok(true);
-            }
-        }
-        if zip && zip_seq_bulk(l, out) {
-            return Ok(true);
-        }
-        // `map(f, xs, ys)` of a leaf builtin over two plain cursors
-        // (`map(max, a, b)`): its kind resolved once, each pair through its
-        // body in place while both cursors hold an item. The end (which
-        // may consume the first source's item), and a pair the body
-        // declines or raises on, go on through the general loop.
-        let pair_leaf = match &*l.state.borrow() {
-            LazyIterKind::Map {
-                func: Object::Builtin(b),
-                iters,
-                strict,
-                ..
-            } => match iters.as_slice() {
-                [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => self
-                    .leaf_call_kind(b)
-                    .map(|k| (b.clone(), k, x.clone(), y.clone(), first.clone(), *strict)),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        if let Some((b, kind, x, y, first, strict)) = pair_leaf {
-            loop {
-                let args = match cursor_pair_next(&x, &y) {
-                    Some((a, c)) => [a, c],
-                    // (A `str`'s or `bytes`' cursor, peeked then stepped.)
-                    None => match (cursor_peek(&x), cursor_peek(&y)) {
-                        (Some(a), Some(c))
-                            if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
-                        {
-                            [a, c]
+            };
+            if let Some((func, x, y, first, strict)) = pair_fn {
+                if let Some(n) = x.try_borrow().ok().and_then(|c| c.remaining()) {
+                    out.reserve(n);
+                }
+                loop {
+                    let args = match cursor_pair_next(&x, &y) {
+                        Some((a, c)) => [a, c],
+                        // (A `str`'s or `bytes`' cursor, peeked then stepped.)
+                        None => match (cursor_peek(&x), cursor_peek(&y)) {
+                            (Some(a), Some(c))
+                                if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
+                            {
+                                [a, c]
+                            }
+                            _ => break,
+                        },
+                    };
+                    let r = match self.pure_callback_fn(&func, &args, true) {
+                        Some(r) => {
+                            let [a, c] = args;
+                            self.release_item(a);
+                            self.release_item(c);
+                            Ok(r)
                         }
-                        _ => break,
-                    },
-                };
-                let r = match self.leaf_builtin_call(kind, &b, &args) {
-                    Some(Ok(r)) => {
-                        let [a, c] = args;
-                        self.release_item(a);
-                        self.release_item(c);
-                        Ok(r)
+                        // (Both items are taken: the full call answers them.)
+                        None => self.call(&func, &args, &[], globals),
+                    };
+                    match r {
+                        Ok(r) => out.push(r),
+                        Err(e) if is_stop_iteration(&e) => return Ok(true),
+                        Err(e) => return Err(e),
                     }
-                    // (Both items are taken: the full call answers them.)
-                    _ => self.call(&Object::Builtin(b.clone()), &args, &[], globals),
-                };
-                match r {
-                    Ok(r) => out.push(r),
-                    Err(e) if is_stop_iteration(&e) => return Ok(true),
-                    Err(e) => return Err(e),
                 }
+                return Ok(!strict && cursor_at_end(&first));
             }
-            // (The first source's end, a plain cursor's, ends a map that
-            // isn't strict, as `zip`'s does: see `lazy_stops_quietly`.)
-            return Ok(!strict && cursor_at_end(&first));
-        }
-        // `map(f, xs, ys)` of a Python leaf function over two plain cursors
-        // (`map(lambda a, b: a * b, xs, ys)`), as the builtin's lane above
-        // runs: each pair through the leaf in place (its native code, once
-        // warm), a pair it declines through the full call.
-        let pair_fn = match &*l.state.borrow() {
-            LazyIterKind::Map {
-                func: func @ Object::Function(_),
-                iters,
-                strict,
-                ..
-            } if pure_callback_maybe(func) => match iters.as_slice() {
-                [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => {
-                    Some((func.clone(), x.clone(), y.clone(), first.clone(), *strict))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((func, x, y, first, strict)) = pair_fn {
-            if let Some(n) = x.try_borrow().ok().and_then(|c| c.remaining()) {
-                out.reserve(n);
-            }
-            loop {
-                let args = match cursor_pair_next(&x, &y) {
-                    Some((a, c)) => [a, c],
-                    // (A `str`'s or `bytes`' cursor, peeked then stepped.)
-                    None => match (cursor_peek(&x), cursor_peek(&y)) {
-                        (Some(a), Some(c))
-                            if cursor_advance(&x).is_some() && cursor_advance(&y).is_some() =>
-                        {
-                            [a, c]
-                        }
-                        _ => break,
-                    },
-                };
-                let r = match self.pure_callback_fn(&func, &args, true) {
-                    Some(r) => {
-                        let [a, c] = args;
-                        self.release_item(a);
-                        self.release_item(c);
-                        Ok(r)
-                    }
-                    // (Both items are taken: the full call answers them.)
-                    None => self.call(&func, &args, &[], globals),
-                };
-                match r {
-                    Ok(r) => out.push(r),
-                    Err(e) if is_stop_iteration(&e) => return Ok(true),
-                    Err(e) => return Err(e),
-                }
-            }
-            return Ok(!strict && cursor_at_end(&first));
         }
         let (func, source, filter) = match &*l.state.borrow() {
             LazyIterKind::Map { func, iters, .. } if iters.len() == 1 => {
@@ -2445,6 +2460,16 @@ fn srcs_distinct(iters: &[Object]) -> bool {
             a.is_none() || iters[..i].iter().all(|b| addr(b) != a)
         });
     }
+    // (An iterator nothing else holds is one source only: a transpose's
+    // cursors, made by the `zip` itself.)
+    if iters.iter().all(|it| match it {
+        Object::Iter(c) => Rc::strong_count(c) == 1,
+        Object::LazyIter(l) => Rc::strong_count(l) == 1,
+        Object::Instance(i) => Rc::strong_count(i) == 1,
+        _ => true,
+    }) {
+        return true;
+    }
     let mut addrs: Vec<usize> = iters.iter().filter_map(addr).collect();
     addrs.sort_unstable();
     addrs.windows(2).all(|w| w[0] != w[1])
@@ -2521,6 +2546,40 @@ pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
                 return Some(Some(Object::Tuple(result.clone()?)));
             }
             let t = crate::object::TupleStorage::from_vec(items[..n].to_vec());
+            return Some(Some(fresh_result(result, spare, t)));
+        }
+    }
+    // More plain sequence cursors than that (`zip(*rows)`, a transpose):
+    // their items in a pass, once the sources are known distinct.
+    if n > CURSORS_MAX && *distinct.get_or_insert_with(|| srcs_distinct(iters)) {
+        // (The runs of all but the widest stay off the heap.)
+        const STACK_RUNS: usize = 48;
+        let mut stack = [(std::ptr::null::<Object>(), std::ptr::null_mut::<usize>()); STACK_RUNS];
+        let mut heap;
+        let runs: &mut [(*const Object, *mut usize)] = if n <= STACK_RUNS {
+            &mut stack[..n]
+        } else {
+            heap = vec![(std::ptr::null::<Object>(), std::ptr::null_mut::<usize>()); n];
+            &mut heap
+        };
+        if seq_cursor_runs(iters, runs) {
+            let runs = &*runs;
+            // SAFETY: each run names a live item of its sequence and its
+            // cursor's position (see `seq_cursor_runs`); cloning an item
+            // runs no code, and a released one only queues work for the
+            // next safe point.
+            let take = |&(item, at): &(*const Object, *mut usize)| unsafe {
+                *at += 1;
+                crate::clone_hot(&*item)
+            };
+            if let Some(slots) = reusable_result(result, spare, n) {
+                for (slot, run) in slots.iter_mut().zip(runs) {
+                    let old = std::mem::replace(slot, take(run));
+                    drop(old);
+                }
+                return Some(Some(Object::Tuple(result.clone()?)));
+            }
+            let t = crate::object::TupleStorage::from_exact_iter(runs.iter().map(take));
             return Some(Some(fresh_result(result, spare, t)));
         }
     }
@@ -2949,6 +3008,30 @@ fn seq_cursors_fill(iters: &[Object], out: &mut [Object]) -> bool {
     true
 }
 
+/// Where the next item of each of any number of plain sequence cursors
+/// lies, with the cursor's position to step, written to `runs` (a slot a
+/// cursor) and `true` when every one has an item left: `false` otherwise,
+/// no cursor touched. The caller knows the cursors distinct, and uses the
+/// runs before anything else touches them.
+fn seq_cursor_runs(iters: &[Object], runs: &mut [(*const Object, *mut usize)]) -> bool {
+    for (run, it) in runs.iter_mut().zip(iters) {
+        let Object::Iter(c) = it else {
+            return false;
+        };
+        // SAFETY: distinct cells, each viewed once; nothing runs code
+        // while the runs are in use.
+        let Some((xs, i)) = (unsafe { c.peek_mut() }).and_then(seq_cursor) else {
+            return false;
+        };
+        if *i >= xs.len() {
+            return false;
+        }
+        // SAFETY: within the sequence (checked just above).
+        *run = (unsafe { xs.as_ptr().add(*i) }, std::ptr::from_mut(i));
+    }
+    true
+}
+
 /// [`cursor_pair`] for up to [`CURSORS_MAX`] distinct plain sequence
 /// cursors: every one's next item, all taken, in the first `iters.len()`
 /// slots of the result; `None` (none taken) unless each has one.
@@ -3018,7 +3101,13 @@ fn zip_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     let LazyIterKind::Zip { iters, .. } = (unsafe { l.state.peek() })? else {
         return None;
     };
-    if !iters.iter().all(quiet_source) {
+    // (A cursor over a dict or set that lives on elsewhere lets go of
+    // nothing at its end.)
+    let table = |o: &Object| {
+        // SAFETY: a read that runs no code, ending with the test.
+        matches!(o, Object::Iter(rc) if unsafe { rc.peek() }.is_some_and(table_ends_quietly))
+    };
+    if !iters.iter().all(|o| quiet_source(o) || table(o)) {
         return None;
     }
     let mut out = Vec::new();
@@ -3150,6 +3239,22 @@ pub(crate) fn window_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     Some(out)
 }
 
+/// Whether `cur` is a plain dict's, dict view's or set's cursor whose end
+/// lets go of nothing that could run code: its dict or set lives on
+/// elsewhere.
+fn table_ends_quietly(cur: &PyIterator) -> bool {
+    match cur {
+        PyIterator::DictKeys {
+            dict: Some(d),
+            owner: None,
+            odict: None,
+            ..
+        } => Rc::strong_count(d) > 1,
+        PyIterator::Set { set, .. } => Rc::strong_count(set) > 1,
+        _ => false,
+    }
+}
+
 /// `accumulate(xs)` with no function over a plain list or tuple cursor:
 /// every remaining running total (the initial value first, when one is
 /// still to come), the adapter left as its last step leaves it: its total
@@ -3170,8 +3275,21 @@ pub(crate) fn accumulate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         return None;
     };
     // SAFETY: the source's own cell, viewed alone.
-    let (xs, idx) = unsafe { c.peek_mut() }.and_then(seq_cursor)?;
-    let rest = xs.get(*idx..)?;
+    let cur = unsafe { c.peek_mut() }?;
+    // (A dict's, view's or set's cursor over a table that lives on
+    // elsewhere, `accumulate(d.values())`: what it has left, copied out.)
+    let owned = if table_ends_quietly(cur) {
+        cur.table_rest()
+    } else {
+        None
+    };
+    let rest: &[Object] = match &owned {
+        Some(v) => v,
+        None => {
+            let (xs, idx) = seq_cursor(cur)?;
+            xs.get(*idx..)?
+        }
+    };
     let mut out = Vec::with_capacity(rest.len() + 1);
     let mut t = total.clone();
     if let Some(init) = initial.as_ref() {
@@ -3189,8 +3307,20 @@ pub(crate) fn accumulate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         t = Some(next);
     }
     // (Committed: the general steps would have left exactly this.)
+    let n = rest.len();
     *initial = None;
-    *idx = xs.len();
+    // SAFETY: as above; the view of the items has ended.
+    match unsafe { c.peek_mut() } {
+        Some(PyIterator::List { index, .. } | PyIterator::Tuple { index, .. }) => *index += n,
+        // (A table's cursor takes its end step too, which detaches it.)
+        Some(other) => {
+            other.table_rest_skip(n);
+            if !dict_cursor_end(other) {
+                drop(other.next_value());
+            }
+        }
+        None => {}
+    }
     let old = std::mem::replace(total, t);
     drop(old);
     Some(out)
@@ -3218,9 +3348,23 @@ pub(crate) fn islice_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         return None;
     }
     // SAFETY: the source's own cell, viewed alone.
-    let (xs, idx) = unsafe { c.peek_mut() }.and_then(seq_cursor)?;
+    let cur = unsafe { c.peek_mut() }?;
+    // (A dict's, view's or set's cursor, `islice(d.items(), n)`: the items
+    // the slice can reach, copied out. Nothing else holds the cursor, so
+    // where it stops goes unseen.)
+    let reach = stop.map_or(usize::MAX, |s| {
+        usize::try_from(s.saturating_sub(*pos)).unwrap_or(usize::MAX)
+    });
+    let owned = cur.table_rest_upto(reach);
+    let (xs, start): (&[Object], usize) = match &owned {
+        Some(v) => (v, 0),
+        None => {
+            let (xs, idx) = seq_cursor(cur)?;
+            (xs, *idx)
+        }
+    };
     let len = xs.len();
-    let mut i = *idx;
+    let mut i = start;
     let mut out = Vec::new();
     loop {
         if *pos < *next_idx {
@@ -3244,7 +3388,12 @@ pub(crate) fn islice_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
             *next_idx = (*next_idx).min(s);
         }
     }
-    *idx = i;
+    if owned.is_none() {
+        // SAFETY: as above; the view of the items has ended.
+        if let Some((_, idx)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
+            *idx = i;
+        }
+    }
     *done = true;
     // (CPython clears `lz->it`: the source and what only it holds go.)
     let released = std::mem::replace(source, Object::None);
@@ -4680,14 +4829,16 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
     }
 }
 
-/// `zip`'s items over sources that are all list or tuple iterators (not
-/// `strict`, nothing held back), drained in one pass: as many tuples as
-/// the shortest has items left, then the end step CPython's takes, one
+/// `zip`'s items over sources that are all list or tuple iterators, or
+/// iterators of dicts, dict views and sets unchanged since they were made
+/// (not `strict`, nothing held back), drained in one pass: as many tuples
+/// as the shortest has items left, then the end step CPython's takes, one
 /// more item from each source before the first exhausted one (dropped,
 /// as it drops them) and that one stepped to its end. Cloning items runs
 /// no code. `false`, touching nothing, for any other `zip`.
 fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
-    use crate::object::PyIterator;
+    // The widest `zip` whose bookkeeping stays off the heap (a transpose,
+    // `zip(*rows)`, has a source a row).
     const WIDTH: usize = 8;
     // SAFETY: nothing runs code until the end step, which steps clones of
     // the cells after every view below has ended.
@@ -4701,39 +4852,202 @@ fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
         return false;
     };
     let width = iters.len();
-    if !held.is_empty() || !(2..=WIDTH).contains(&width) {
+    if !held.is_empty() || width < 2 {
         return false;
     }
-    let mut cells: [Option<Rc<RefCell<PyIterator>>>; WIDTH] = Default::default();
-    // Every source's items and position, read in place.
-    let mut views: [(&[Object], usize); WIDTH] = [(&[], 0); WIDTH];
+    if width <= WIDTH {
+        let mut cells: [Option<Rc<RefCell<PyIterator>>>; WIDTH] = Default::default();
+        let mut left = [0usize; WIDTH];
+        let mut bases = [std::ptr::null::<Object>(); WIDTH];
+        zip_rows_bulk(
+            iters,
+            &mut cells[..width],
+            &mut left[..width],
+            &mut bases[..width],
+            out,
+        )
+    } else {
+        let mut cells: Vec<Option<Rc<RefCell<PyIterator>>>> = vec![None; width];
+        let mut left = vec![0usize; width];
+        let mut bases = vec![std::ptr::null::<Object>(); width];
+        zip_rows_bulk(iters, &mut cells, &mut left, &mut bases, out)
+    }
+}
+
+/// What one of a `zip`'s sources has left, read in place (see
+/// [`zip_rows_bulk`]).
+#[derive(Clone, Copy)]
+enum ZipSrc<'a> {
+    Seq(&'a [Object]),
+    Table(crate::object::TableView<'a>),
+}
+
+/// [`zip_seq_bulk`] over its sources `iters`, with a slot a source in
+/// each of the other slices for its bookkeeping.
+fn zip_rows_bulk(
+    iters: &[Object],
+    cells: &mut [Option<Rc<RefCell<PyIterator>>>],
+    left: &mut [usize],
+    bases: &mut [*const Object],
+    out: &mut Vec<Object>,
+) -> bool {
+    let width = iters.len();
+    // How many items each source has left, the rows that makes, and where
+    // a list's or tuple's next item lies.
     let mut n = usize::MAX;
+    let mut tables = false;
+    // (A cursor something else holds may be another source too.)
+    let mut shared = false;
     for (k, src) in iters.iter().enumerate() {
         let Object::Iter(c) = src else {
             return false;
         };
-        // (A source given twice steps twice a row: the general steps'.)
-        if cells[..k].iter().flatten().any(|d| Rc::ptr_eq(c, d)) {
-            return false;
-        }
-        // SAFETY: as above.
-        let (items, index): (&[Object], usize) = match unsafe { c.peek() } {
+        shared |= Rc::strong_count(c) != 1;
+        // SAFETY: a read that runs no code (see `zip_seq_bulk`).
+        left[k] = match unsafe { c.peek() } {
             Some(PyIterator::List { items, index, .. }) => match unsafe { items.peek() } {
-                Some(v) => (v.as_slice(), *index),
+                Some(v) => {
+                    let at = (*index).min(v.len());
+                    // SAFETY: within the list, or one past its end.
+                    bases[k] = unsafe { v.as_ptr().add(at) };
+                    v.len() - at
+                }
                 None => return false,
             },
-            Some(PyIterator::Tuple { items, index }) => (&items[..], *index),
-            _ => return false,
+            Some(PyIterator::Tuple { items, index }) => {
+                let at = (*index).min(items.len());
+                // SAFETY: as above.
+                bases[k] = unsafe { items.as_ptr().add(at) };
+                items.len() - at
+            }
+            // (A dict's, view's or set's cursor over an unchanged table:
+            // `zip(d, e)`, `zip(d.values(), d)`.)
+            Some(other) => match other.table_left() {
+                Some(m) => {
+                    tables = true;
+                    m
+                }
+                None => return false,
+            },
+            None => return false,
         };
-        let index = index.min(items.len());
-        views[k] = (items, index);
-        n = n.min(items.len() - index);
-        cells[k] = Some(c.clone());
+        n = n.min(left[k]);
     }
-    let cells = &cells[..width];
+    // (A source given twice steps twice a row: the general steps'.)
+    if shared
+        && !(if width <= 8 {
+            iters.iter().enumerate().all(|(k, a)| {
+                !iters[..k].iter().any(
+                    |b| matches!((a, b), (Object::Iter(a), Object::Iter(b)) if Rc::ptr_eq(a, b)),
+                )
+            })
+        } else {
+            srcs_distinct(iters)
+        })
+    {
+        return false;
+    }
+    for (cell, src) in cells.iter_mut().zip(iters) {
+        if let Object::Iter(c) = src {
+            *cell = Some(c.clone());
+        }
+    }
     out.reserve(n);
+    if tables {
+        zip_table_rows(iters, n, out);
+    } else {
+        let bases = &*bases;
+        for row in 0..n {
+            // SAFETY: `row` is below every source's count of items left,
+            // and nothing has run since they were read.
+            let item = |k: usize| crate::clone_hot(unsafe { &*bases[k].add(row) });
+            out.push(match width {
+                2 => Object::new_tuple_array([item(0), item(1)]),
+                3 => Object::new_tuple_array([item(0), item(1), item(2)]),
+                // (Straight into the tuple's own allocation.)
+                _ => Object::Tuple(crate::object::TupleStorage::from_exact_iter(
+                    (0..width).map(item),
+                )),
+            });
+        }
+    }
+    // The end step: each source before the first exhausted one gives one
+    // more item, which the step drops.
+    for c in cells.iter().flatten() {
+        // SAFETY: the views above have ended; this runs no code.
+        match unsafe { c.peek_mut() } {
+            Some(PyIterator::List { index, .. } | PyIterator::Tuple { index, .. }) => *index += n,
+            Some(other) => other.table_rest_skip(n),
+            None => unreachable!("checked above"),
+        }
+    }
+    let mut dropped = Vec::new();
+    for (k, c) in cells.iter().flatten().enumerate() {
+        let ends = left[k] <= n;
+        let mut cur = c.borrow_mut();
+        // (A dict cursor's end where it lets go of nothing that runs code:
+        // found without the watch its checked step would make.)
+        let last = if ends && dict_cursor_end(&mut cur) {
+            None
+        } else {
+            cur.next_value()
+        };
+        drop(cur);
+        if ends {
+            debug_assert!(last.is_none());
+            break;
+        }
+        dropped.extend(last);
+    }
+    drop(dropped);
+    true
+}
+
+/// [`zip_rows_bulk`]'s `n` rows where a source is a table's cursor: each
+/// source's items from its position read in place, a table cursor's from
+/// the table's own entries, or (a reversed one, a table with removed
+/// entries in its list) the rows' worth copied out first. Reading either
+/// runs no code; the caller has checked every source.
+fn zip_table_rows(iters: &[Object], n: usize, out: &mut Vec<Object>) {
+    let width = iters.len();
+    fn cursor(src: &Object) -> Option<&PyIterator> {
+        match src {
+            // SAFETY: a read that runs no code (see `zip_seq_bulk`).
+            Object::Iter(c) => unsafe { c.peek() },
+            _ => None,
+        }
+    }
+    let owned: Vec<Option<Vec<Object>>> = iters
+        .iter()
+        .map(|src| match cursor(src) {
+            Some(PyIterator::List { .. } | PyIterator::Tuple { .. }) => None,
+            Some(other) if other.table_view().is_some() => None,
+            Some(other) => other.table_rest_upto(n),
+            None => None,
+        })
+        .collect();
+    let views: Vec<ZipSrc<'_>> = iters
+        .iter()
+        .zip(&owned)
+        .map(|(src, owned)| match (owned, cursor(src)) {
+            (Some(rest), _) => ZipSrc::Seq(rest),
+            (None, Some(PyIterator::List { items, index, .. })) => {
+                // SAFETY: as above.
+                let v = unsafe { items.peek() }.map_or(&[][..], |v| v.as_slice());
+                ZipSrc::Seq(&v[(*index).min(v.len())..])
+            }
+            (None, Some(PyIterator::Tuple { items, index })) => {
+                ZipSrc::Seq(&items[(*index).min(items.len())..])
+            }
+            (None, Some(other)) => other.table_view().map_or(ZipSrc::Seq(&[]), ZipSrc::Table),
+            (None, None) => ZipSrc::Seq(&[]),
+        })
+        .collect();
     for row in 0..n {
-        let item = |k: usize| views[k].0[views[k].1 + row].clone();
+        let item = |k: usize| match &views[k] {
+            ZipSrc::Seq(xs) => xs[row].clone(),
+            ZipSrc::Table(view) => view.get(row),
+        };
         out.push(match width {
             2 => Object::new_tuple_array([item(0), item(1)]),
             3 => Object::new_tuple_array([item(0), item(1), item(2)]),
@@ -4743,30 +5057,6 @@ fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             )),
         });
     }
-    // The end step: each source before the first exhausted one gives one
-    // more item, which the step drops.
-    let ends: [bool; WIDTH] =
-        std::array::from_fn(|k| k < width && views[k].1 + n >= views[k].0.len());
-    for c in cells.iter().flatten() {
-        // SAFETY: the views above have ended; this runs no code.
-        match unsafe { c.peek_mut() } {
-            Some(PyIterator::List { index, .. } | PyIterator::Tuple { index, .. }) => *index += n,
-            _ => unreachable!("checked above"),
-        }
-    }
-    let mut dropped = Vec::new();
-    for (k, c) in cells.iter().flatten().enumerate() {
-        let mut cur = c.borrow_mut();
-        let last = cur.next_value();
-        drop(cur);
-        if ends[k] {
-            debug_assert!(last.is_none());
-            break;
-        }
-        dropped.extend(last);
-    }
-    drop(dropped);
-    true
 }
 
 /// One step of an `itertools` adapter that runs no code and releases
@@ -4799,6 +5089,13 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
                     i64::try_from(r.step).ok()?,
                 );
                 range_ints(start, stop, step, out)?;
+            }
+            // A dict's keys, a set's items or a view's (`chain(d, e)`,
+            // `chain(d.values(), other)`), from the start.
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_)
+                if from == 0 =>
+            {
+                out.extend(plain_contents(v)?);
             }
             _ => return None,
         }
@@ -5431,6 +5728,142 @@ fn int_subclass_value(
     }
 }
 
+/// `set(src)`, or `frozenset(src)` when `frozen`, of a source it builds
+/// from with no code run: an exact set or frozenset (its table copied,
+/// hashes and all; an exact frozenset's `frozenset(f)` is `f` itself, as
+/// CPython's), a dict's keys when they compare natively (distinct already,
+/// placed by the hashes the dict holds), or a short list, tuple, `str`,
+/// range or dict view of plain hashable values (no element's hash or
+/// comparison runs any code). `None` for anything else.
+pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
+    if frozen && matches!(src, Object::FrozenSet(_)) {
+        return Some(src.clone());
+    }
+    if !matches!(
+        src,
+        Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::List(_)
+            | Object::Tuple(_)
+            | Object::Str(_)
+            | Object::Dict(_)
+            | Object::DictView(_)
+            | Object::Range(_)
+    ) || crate::stdlib::tracemalloc_real::is_tracking()
+        || crate::gc_trace::auto_collect_due()
+    {
+        return None;
+    }
+    let simple = |x: &Object| {
+        matches!(
+            x,
+            Object::Int(_) | Object::Str(_) | Object::Bool(_) | Object::None
+        ) || plain_hashable(x, 0)
+    };
+    let keys_of = match src {
+        Object::Dict(d) => Some(d),
+        Object::DictView(v) if matches!(v.kind, crate::object::DictViewKind::Keys) => Some(&v.dict),
+        _ => None,
+    };
+    let data = if let Some(d) = keys_of {
+        // SAFETY: a read between two instructions (the clones run no
+        // code).
+        let d = unsafe { d.peek() }?;
+        // (Keys that compare natively: CPython's build compares keys of
+        // one hash, which another key's `__eq__` would see.)
+        if !d.keys().all(|k| simple(&k.0)) {
+            return None;
+        }
+        let mut data = crate::object::SetData::with_capacity(d.len());
+        for (hash, k) in d.hashed_keys() {
+            data.insert_unique_hashed(hash, k.clone());
+        }
+        data
+    } else if matches!(src, Object::Set(_) | Object::FrozenSet(_)) {
+        crate::setalg::with_set(src, crate::object::SetData::clone)?
+    } else {
+        let borrowed;
+        let owned: Vec<Object>;
+        let items: &[Object] = match src {
+            Object::Tuple(t) => t,
+            Object::List(l) => {
+                borrowed = l.try_borrow().ok()?;
+                &borrowed
+            }
+            // (A short `str`'s characters: `set(word)`.)
+            Object::Str(t) if t.len() <= 64 => {
+                owned = t.chars().map(Object::from_char).collect();
+                &owned
+            }
+            // (A short range's ints: `set(range(n))`.)
+            Object::Range(r) => {
+                owned = crate::object::range_int_list(r, 64)?;
+                &owned
+            }
+            // (A small view's values or pairs: `set(d.values())`.)
+            Object::DictView(v) => {
+                // SAFETY: a length read with no code run.
+                if unsafe { v.dict.peek() }?.len() > 64 {
+                    return None;
+                }
+                owned = plain_contents(src)?;
+                &owned
+            }
+            _ => return None,
+        };
+        // (What this saves is the general call around the build, which a
+        // long input doesn't notice: that one keeps the general
+        // constructor's own bulk path.)
+        if items.len() > 64 || !items.iter().all(simple) {
+            return None;
+        }
+        // (Sized once, as the general constructor's simple-key path sizes
+        // it: a set grown an item at a time rehashes as it goes.)
+        let mut data = crate::object::SetData::with_capacity(items.len());
+        for v in items {
+            data.insert(crate::object::DictKey(v.clone()));
+        }
+        data
+    };
+    let obj = if !frozen {
+        Object::Set(Rc::new(crate::sync::RefCell::new(data)))
+    } else if data.is_empty() {
+        // (The shared empty frozenset.)
+        Object::new_frozenset_from(std::iter::empty())
+    } else {
+        Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(data)))
+    };
+    crate::gc_trace::track(&obj);
+    Some(obj)
+}
+
+/// What iterating an exact dict, set or dict view yields (`list(d)`,
+/// `tuple(d.values())`, `list(d.items())`, `list(s)`), cloned out with no
+/// code run and no iterator made, as [`Interpreter::collect_iterable`]
+/// reads them. `None` for anything else, or a container being written.
+pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
+    // SAFETY (the views below): reads between two instructions; cloning
+    // the entries and building the pairs runs no code.
+    Some(match x {
+        Object::Dict(d) => unsafe { d.peek() }?.keys().map(|k| k.0.clone()).collect(),
+        Object::Set(s) => unsafe { s.peek() }?.iter().map(|k| k.0.clone()).collect(),
+        Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
+        Object::DictView(view) => {
+            use crate::object::DictViewKind as K;
+            let d = unsafe { view.dict.peek() }?;
+            match view.kind {
+                K::Keys => d.keys().map(|k| k.0.clone()).collect(),
+                K::Values => d.values().cloned().collect(),
+                K::Items => d
+                    .iter()
+                    .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
+                    .collect(),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// The one-argument constructor of the builtin type `cls` for the plain
 /// arguments its call builds from with no code run, as
 /// [`Interpreter::leaf_type_call`] and [`builtin_ctor_arms`] answer them
@@ -5486,12 +5919,29 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             // SAFETY: a read between two instructions (cloning runs no
             // code).
             Object::List(l) => Some(Object::tuple_from_slice(unsafe { l.peek() }?)),
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_)
+                if !crate::stdlib::tracemalloc_real::is_tracking() =>
+            {
+                Some(Object::new_tuple(plain_contents(x)?))
+            }
+            // (`tuple(range(n))`: a range of machine ints.)
+            Object::Range(r) if !crate::stdlib::tracemalloc_real::is_tracking() => Some(
+                Object::new_tuple(crate::object::range_int_list(r, 1 << 20)?),
+            ),
             _ => None,
         }
     }
     fn quick_list(x: &Object) -> Option<Object> {
-        if !matches!(x, Object::List(_) | Object::Tuple(_))
-            || crate::stdlib::tracemalloc_real::is_tracking()
+        if !matches!(
+            x,
+            Object::List(_)
+                | Object::Tuple(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)
+                | Object::DictView(_)
+                | Object::Range(_)
+        ) || crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
             || crate::gc_trace::auto_collect_due()
         {
@@ -5501,7 +5951,9 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             Object::Tuple(t) => crate::object::cloned_vec(t),
             // SAFETY: as above.
             Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
-            _ => return None,
+            // (`list(range(n))`: a range of machine ints.)
+            Object::Range(r) => crate::object::range_int_list(r, 1 << 20)?,
+            _ => plain_contents(x)?,
         };
         let obj = Object::new_list(items);
         crate::gc_trace::track_built(&obj);
@@ -5519,9 +5971,19 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             },
         ))))
     }
+    fn quick_set(x: &Object) -> Option<Object> {
+        plain_set_ctor(x, false)
+    }
+    fn quick_frozenset(x: &Object) -> Option<Object> {
+        plain_set_ctor(x, true)
+    }
     let bt = builtin_types();
     let is = |t: &Rc<TypeObject>| Rc::ptr_eq(cls, t);
-    Some(if is(&bt.bool_) {
+    Some(if is(&bt.set_) {
+        quick_set
+    } else if is(&bt.frozenset_) {
+        quick_frozenset
+    } else if is(&bt.bool_) {
         quick_bool
     } else if is(&bt.int_) {
         quick_int
@@ -5854,6 +6316,30 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
     }
     // `tuple(xs)` and `list(xs)` of an exact list or tuple: a copy of its
     // items (an exact tuple is its own tuple), with nothing to iterate.
+    // (`tuple(d)`, `tuple(d.values())`, `tuple(s)`: an exact dict's,
+    // view's or set's contents, read where they lie.)
+    if let [src @ (Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_))] =
+        args
+    {
+        if Rc::ptr_eq(cls, &bt.tuple_) {
+            if crate::stdlib::tracemalloc_real::is_tracking() {
+                return None;
+            }
+            return Some(Object::new_tuple(plain_contents(src)?));
+        }
+    }
+    // (`tuple(range(n))`: a range of machine ints.)
+    if let [Object::Range(r)] = args {
+        if Rc::ptr_eq(cls, &bt.tuple_) {
+            if crate::stdlib::tracemalloc_real::is_tracking() {
+                return None;
+            }
+            return Some(Object::new_tuple(crate::object::range_int_list(
+                r,
+                1 << 20,
+            )?));
+        }
+    }
     if let [src @ (Object::List(_) | Object::Tuple(_))] = args {
         if Rc::ptr_eq(cls, &bt.tuple_) {
             return match src {
@@ -5942,83 +6428,12 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             step,
         })));
     }
-    // `set(s)` and `frozenset(s)` of an exact set or frozenset: its table
-    // copied, hashes and all (no key is hashed or compared); an exact
-    // frozenset's `frozenset(f)` is `f` itself, as CPython's.
-    if let [src @ (Object::Set(_) | Object::FrozenSet(_))] = args {
+    // `set(xs)` and `frozenset(xs)` of an exact set, list, tuple, dict or
+    // view (see `plain_set_ctor`).
+    if let [src] = args {
         let frozen = Rc::ptr_eq(cls, &bt.frozenset_);
         if frozen || Rc::ptr_eq(cls, &bt.set_) {
-            if frozen && matches!(src, Object::FrozenSet(_)) {
-                return Some(src.clone());
-            }
-            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
-            {
-                return None;
-            }
-            let data = crate::setalg::with_set(src, crate::object::SetData::clone)?;
-            let obj = if !frozen {
-                Object::Set(Rc::new(crate::sync::RefCell::new(data)))
-            } else if data.is_empty() {
-                Object::new_frozenset_from(std::iter::empty())
-            } else {
-                Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(data)))
-            };
-            crate::gc_trace::track(&obj);
-            return Some(obj);
-        }
-    }
-    // `set(xs)` and `frozenset(xs)` of an exact list or tuple of plain
-    // hashable values: no element's hash or comparison runs any code.
-    if let [src @ (Object::List(_) | Object::Tuple(_) | Object::Str(_))] = args {
-        let frozen = Rc::ptr_eq(cls, &bt.frozenset_);
-        if frozen || Rc::ptr_eq(cls, &bt.set_) {
-            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
-            {
-                return None;
-            }
-            let borrowed;
-            let chars: Vec<Object>;
-            let items: &[Object] = match src {
-                Object::Tuple(t) => t,
-                Object::List(l) => {
-                    borrowed = l.try_borrow().ok()?;
-                    &borrowed
-                }
-                // (A short `str`'s characters: `set(word)`.)
-                Object::Str(t) if t.len() <= 64 => {
-                    chars = t.chars().map(Object::from_char).collect();
-                    &chars
-                }
-                _ => return None,
-            };
-            // (What this saves is the general call around the build, which
-            // a long input doesn't notice: that one keeps the general
-            // constructor's own bulk path.)
-            let simple = |x: &Object| {
-                matches!(
-                    x,
-                    Object::Int(_) | Object::Str(_) | Object::Bool(_) | Object::None
-                ) || plain_hashable(x, 0)
-            };
-            if items.len() > 64 || !items.iter().all(simple) {
-                return None;
-            }
-            // (Sized once, as the general constructor's simple-key path
-            // sizes it: a set grown an item at a time rehashes as it goes.)
-            let mut data = crate::object::SetData::with_capacity(items.len());
-            for v in items {
-                data.insert(crate::object::DictKey(v.clone()));
-            }
-            let obj = if !frozen {
-                Object::Set(Rc::new(crate::sync::RefCell::new(data)))
-            } else if data.is_empty() {
-                // (The shared empty frozenset.)
-                Object::new_frozenset_from(std::iter::empty())
-            } else {
-                Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(data)))
-            };
-            crate::gc_trace::track(&obj);
-            return Some(obj);
+            return plain_set_ctor(src, frozen);
         }
     }
     // `int(x)` of an exact int, bool, or a finite float whose truncation
@@ -6523,16 +6938,10 @@ fn sort_maybe_keyed(
 /// What a sort key reads from each item: the native getters' part, or a
 /// lambda's (see [`crate::lambda_part`]).
 fn part_key(key: &Object) -> Option<crate::PartShape> {
-    if let Some(i) = crate::stdlib::operator_accel::itemgetter_single_index(key) {
-        return Some(crate::PartShape::Index(i));
-    }
-    if let Some(k) = crate::stdlib::operator_accel::itemgetter_single_key(key) {
-        return Some(crate::PartShape::Key(k));
-    }
-    if let Some(n) = crate::stdlib::operator_accel::attrgetter_single_name(key) {
-        return Some(crate::PartShape::Attr(n));
-    }
     match key {
+        // (The class's native `__call__` by its per-version memo: three
+        // walks of the class for it cost more than a short drain.)
+        Object::Instance(inst) => Interpreter::getter_part(inst),
         Object::Function(f) => crate::lambda_part(f),
         _ => None,
     }
@@ -7352,11 +7761,34 @@ fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, Runtim
         }
         Some(!want_any)
     };
+    // (An exact dict's keys, a view's keys or values, a set's items:
+    // `all(d.values())`, `any(flags)`, read where they lie. A view's pairs
+    // are all true.)
+    let walk = |items: &mut dyn Iterator<Item = &Object>| -> Option<bool> {
+        for x in items {
+            if scalar_truth(x)? == want_any {
+                return Some(want_any);
+            }
+        }
+        Some(!want_any)
+    };
     let r = match args {
         [Object::Tuple(t)] => scan(t)?,
-        // SAFETY: plain truths, read with no code run; the view ends
-        // with the scan.
+        // SAFETY (here and below): plain truths, read with no code run;
+        // the view ends with the scan.
         [Object::List(l)] => scan(unsafe { l.peek() }?)?,
+        [Object::Dict(d)] => walk(&mut unsafe { d.peek() }?.keys().map(|k| &k.0))?,
+        [Object::Set(s)] => walk(&mut unsafe { s.peek() }?.iter().map(|k| &k.0))?,
+        [Object::FrozenSet(s)] => walk(&mut s.iter().map(|k| &k.0))?,
+        [Object::DictView(view)] => {
+            use crate::object::DictViewKind as K;
+            let d = unsafe { view.dict.peek() }?;
+            match view.kind {
+                K::Keys => walk(&mut d.keys().map(|k| &k.0))?,
+                K::Values => walk(&mut d.values())?,
+                K::Items => !want_any || !d.is_empty(),
+            }
+        }
         _ => return None,
     };
     Some(Ok(Object::Bool(r)))
@@ -7413,16 +7845,24 @@ pub(crate) fn enumerate_seq_take(it: &Object) -> Option<(i64, Vec<Object>)> {
             .unwrap_or(&[])
             .to_vec(),
         PyIterator::Tuple { items, index } => items.get(*index..).unwrap_or(&[]).to_vec(),
-        _ => return None,
+        // (A dict's, view's or set's cursor over an unchanged table:
+        // `enumerate(d)`.)
+        other => other.table_rest()?,
     };
     let start = *count;
     *count = count.checked_add(i64::try_from(rest.len()).ok()?)?;
     match &mut *src {
         PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } => *index += rest.len(),
-        _ => unreachable!("checked above"),
+        other => other.table_rest_skip(rest.len()),
     }
-    // (The step past the end detaches the source, as the last one does.)
-    let detached = src.next_value();
+    // (The step past the end detaches the source, as the last one does; a
+    // dict cursor's end that frees nothing is found without the watch its
+    // checked step would make.)
+    let detached = if dict_cursor_end(&mut src) {
+        None
+    } else {
+        src.next_value()
+    };
     drop(src);
     drop(e);
     drop(detached);

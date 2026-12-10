@@ -1206,6 +1206,96 @@ fn match_group(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     })
 }
 
+/// A parsed template's literals and the match's groups (one that didn't
+/// match is empty), joined: `expand`'s result for a `str` or `bytes`
+/// subject. `None` for another subject, or a literal of the other kind
+/// (the Python body raises for those).
+fn expand_pieces(v: &[Object], marks: &[Object], t: &[Piece]) -> Option<Object> {
+    let subject = &v[M_STRING];
+    let group = |g: usize| -> Option<Option<Object>> {
+        if 2 * g + 1 >= marks.len() {
+            return None;
+        }
+        let (a, b) = span_of(marks, g)?;
+        if a < 0 || b < 0 {
+            return Some(None);
+        }
+        subject_slice(subject, a as usize, b as usize).map(Some)
+    };
+    match subject {
+        Object::Str(_) => {
+            let mut out = String::new();
+            for piece in t {
+                match piece {
+                    Piece::Lit(Object::Str(s)) => out.push_str(s),
+                    Piece::Lit(_) => return None,
+                    Piece::Group(g) => match group(*g)? {
+                        Some(Object::Str(s)) => out.push_str(&s),
+                        Some(_) => return None,
+                        None => {}
+                    },
+                }
+            }
+            Some(Object::from_str(out))
+        }
+        Object::Bytes(_) => {
+            let mut out: Vec<u8> = Vec::new();
+            for piece in t {
+                match piece {
+                    Piece::Lit(Object::Bytes(b)) => out.extend_from_slice(b),
+                    Piece::Lit(_) => return None,
+                    Piece::Group(g) => match group(*g)? {
+                        Some(Object::Bytes(b)) => out.extend_from_slice(&b),
+                        Some(_) => return None,
+                        None => {}
+                    },
+                }
+            }
+            Some(Object::new_bytes(out))
+        }
+        _ => None,
+    }
+}
+
+/// The match's pattern and its handle.
+fn match_pattern(st: &State, v: &[Object]) -> Option<(Object, i64)> {
+    let Object::Instance(p) = &v[M_RE] else {
+        return None;
+    };
+    let (_, handle) = pattern_code(st, p)?;
+    Some((v[M_RE].clone(), handle))
+}
+
+/// `m.expand(template)` of the template its pattern parsed last (no code
+/// run: the fast half).
+fn match_expand(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, template @ (Object::Str(_) | Object::Bytes(_))] = args else {
+        return None;
+    };
+    with_match(recv, |st, v, marks| {
+        let (_, handle) = match_pattern(st, v)?;
+        let t = cached_template(st, handle, template)?;
+        Some(Ok(expand_pieces(v, marks, &t)?))
+    })
+}
+
+/// `m.expand(template)` of a template to parse first (through
+/// `re._engine._compile_template`, which raises for a malformed one).
+fn match_expand_full(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(inst), template @ (Object::Str(_) | Object::Bytes(_))] = args
+    else {
+        return None;
+    };
+    // (No view of the match's slots is held while the parser runs.)
+    let (pattern, handle) = with_match(recv, |st, v, _| match_pattern(st, v))?;
+    let t = match with_state(inst, |st| parse_template(st, &pattern, handle, template))? {
+        Ok(Some(t)) => t,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    with_match(recv, |_, v, marks| Some(Ok(expand_pieces(v, marks, &t)?)))
+}
+
 fn match_getitem(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
         [_, _] => match_group(args),
@@ -1546,6 +1636,14 @@ const SPECS: &[Spec] = &[
         fast: match_span,
         full: None,
         params: &["group"],
+    },
+    Spec {
+        cls: 1,
+        name: "expand",
+        key: "Match.expand",
+        fast: match_expand,
+        full: Some(match_expand_full),
+        params: &["template"],
     },
 ];
 

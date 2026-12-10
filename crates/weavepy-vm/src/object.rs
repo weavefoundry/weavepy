@@ -3251,6 +3251,33 @@ impl Range {
     }
 }
 
+/// The ints of a range whose bounds and step are machine ints, at most
+/// `cap` of them, in a list sized once: `None` for any other range.
+pub(crate) fn range_int_list(r: &Range, cap: usize) -> Option<Vec<Object>> {
+    if r.big.is_some() {
+        return None;
+    }
+    let start = i64::try_from(r.start).ok()?;
+    let stop = i64::try_from(r.stop).ok()?;
+    let step = i64::try_from(r.step).ok()?;
+    // (The span of two machine ints fits a `u64`.)
+    let n: u64 = if step > 0 && start < stop {
+        (stop.wrapping_sub(start) as u64 - 1) / step as u64 + 1
+    } else if step < 0 && start > stop {
+        (start.wrapping_sub(stop) as u64 - 1) / step.unsigned_abs() + 1
+    } else {
+        0
+    };
+    if n > cap as u64 {
+        return None;
+    }
+    let n = n as usize;
+    let mut items = Vec::with_capacity(n);
+    // (Every item lies between the bounds, so none overflows.)
+    items.extend((0..n).map(|k| Object::Int(start.wrapping_add((k as i64).wrapping_mul(step)))));
+    Some(items)
+}
+
 /// Collect an exact range whose bounds fit the inline integer lane.
 /// Wider bounds and iterator objects keep their existing collection paths.
 pub(crate) fn collect_small_int_range(value: &Object) -> Option<Result<Vec<Object>, RuntimeError>> {
@@ -5279,6 +5306,33 @@ impl DictWatches {
 
     fn len(&self) -> usize {
         self.small.len() + self.big.len()
+    }
+}
+
+/// What a dict's, dict view's or set's forward iterator has left, as the
+/// table's own entries (see [`PyIterator::table_view`]).
+#[derive(Clone, Copy)]
+pub(crate) enum TableView<'a> {
+    Keys(&'a [crate::dictmap::Bucket<Object>]),
+    Values(&'a [crate::dictmap::Bucket<Object>]),
+    Items(&'a [crate::dictmap::Bucket<Object>]),
+    Set(&'a [crate::dictmap::Bucket<()>]),
+}
+
+impl TableView<'_> {
+    /// The item `i` steps ahead (within what is left), as the iterator
+    /// would yield it.
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Object {
+        match self {
+            TableView::Keys(e) => crate::clone_hot(&e[i].key.0),
+            TableView::Values(e) => crate::clone_hot(&e[i].value),
+            TableView::Items(e) => Object::new_tuple_array([
+                crate::clone_hot(&e[i].key.0),
+                crate::clone_hot(&e[i].value),
+            ]),
+            TableView::Set(e) => crate::clone_hot(&e[i].key.0),
+        }
     }
 }
 
@@ -12503,7 +12557,57 @@ impl PyIterator {
     /// The item [`Self::pure_ready`] promises, without taking it: the
     /// plain sequence cursors and a checked dict iterator over an
     /// unchanged dict only (`None` for any other iterator).
+    #[inline]
     pub fn pure_peek(&self) -> Option<Object> {
+        // (A dict's cursor by itself: the many-armed match below costs
+        // twice its read.)
+        if matches!(self, PyIterator::DictKeys { .. }) {
+            self.dict_peek()
+        } else {
+            self.pure_peek_general()
+        }
+    }
+
+    /// [`Self::pure_peek`] of a plain dict's forward iterator past its
+    /// first (checked) step, its dict unchanged (as `pure_ready` takes
+    /// it): the item `next_value` would take.
+    #[inline(never)]
+    fn dict_peek(&self) -> Option<Object> {
+        let PyIterator::DictKeys {
+            kind,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(w),
+            reverse: false,
+            odict: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if w.changed() {
+            return None;
+        }
+        // SAFETY: a read that runs no code.
+        let data = unsafe { d.peek() }?;
+        if data.len() != *len {
+            return None;
+        }
+        let (k, v) = match data.get_index_dense(*index) {
+            Some(entry) => entry,
+            None => data.get_index(*index)?,
+        };
+        Some(match kind {
+            DictViewKind::Keys => crate::clone_hot(&k.0),
+            DictViewKind::Values => crate::clone_hot(v),
+            DictViewKind::Items => {
+                Object::new_tuple_array([crate::clone_hot(&k.0), crate::clone_hot(v)])
+            }
+        })
+    }
+
+    fn pure_peek_general(&self) -> Option<Object> {
         match self {
             PyIterator::List {
                 items,
@@ -12542,34 +12646,6 @@ impl PyIterator {
                 // SAFETY: as above.
                 unsafe { items.peek() }?.get(*index as usize).cloned()
             }
-            // A plain dict's forward iterator past its first (checked)
-            // step, its dict unchanged (as `pure_ready` takes it): the
-            // item `next_value` would take.
-            PyIterator::DictKeys {
-                kind,
-                index,
-                dict: Some(d),
-                len,
-                watch: Some(w),
-                reverse: false,
-                odict: None,
-                ..
-            } => {
-                if w.changed() {
-                    return None;
-                }
-                // SAFETY: as above.
-                let data = unsafe { d.peek() }?;
-                if data.len() != *len {
-                    return None;
-                }
-                let (k, v) = data.get_index(*index)?;
-                Some(match kind {
-                    DictViewKind::Keys => k.0.clone(),
-                    DictViewKind::Values => v.clone(),
-                    DictViewKind::Items => Object::new_tuple_array([k.0.clone(), v.clone()]),
-                })
-            }
             // A set's, as `pure_ready` takes it.
             PyIterator::Set { set, index, len } => {
                 // SAFETY: as above.
@@ -12580,6 +12656,143 @@ impl PyIterator {
                 s.get_index(*index).map(|k| k.0.clone())
             }
             _ => None,
+        }
+    }
+
+    /// How many items a plain dict's, dict view's or set's iterator has
+    /// left (forward or reversed), where taking them runs no code: `None`
+    /// for any other iterator, an `OrderedDict`'s or a subclass instance's,
+    /// and one whose dict or set changed since it was made (its checked
+    /// step raises).
+    pub(crate) fn table_left(&self) -> Option<usize> {
+        match self {
+            PyIterator::DictKeys {
+                index,
+                dict: Some(d),
+                len,
+                watch,
+                reverse,
+                owner: None,
+                odict: None,
+                ..
+            } => {
+                if watch.as_ref().is_some_and(DictWatch::changed) {
+                    return None;
+                }
+                // SAFETY: a read that runs no code.
+                let data = unsafe { d.peek() }?;
+                if data.len() != *len {
+                    return None;
+                }
+                Some(if *reverse {
+                    (*index).min(*len)
+                } else {
+                    len.saturating_sub(*index)
+                })
+            }
+            PyIterator::Set { set, index, len } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                if s.len() != *len {
+                    return None;
+                }
+                Some(len.saturating_sub(*index))
+            }
+            _ => None,
+        }
+    }
+
+    /// The entries a forward cursor [`Self::table_left`] counts has left,
+    /// read where they lie: `None` for a reversed one, for a table with
+    /// removed entries in its list (see [`Self::table_rest_upto`]), and
+    /// wherever `table_left` is.
+    pub(crate) fn table_view(&self) -> Option<TableView<'_>> {
+        self.table_left()?;
+        match self {
+            PyIterator::DictKeys {
+                kind,
+                index,
+                dict: Some(d),
+                reverse: false,
+                ..
+            } => {
+                // SAFETY: a read that runs no code.
+                let rest = unsafe { d.peek() }?.dense_entries()?.get(*index..)?;
+                Some(match kind {
+                    DictViewKind::Keys => TableView::Keys(rest),
+                    DictViewKind::Values => TableView::Values(rest),
+                    DictViewKind::Items => TableView::Items(rest),
+                })
+            }
+            PyIterator::Set { set, index, .. } => {
+                // SAFETY: as above.
+                let rest = unsafe { set.peek() }?.dense_entries()?.get(*index..)?;
+                Some(TableView::Set(rest))
+            }
+            _ => None,
+        }
+    }
+
+    /// Every item [`Self::table_left`] counts, as the iterator's steps
+    /// would yield them, the iterator untouched (see
+    /// [`Self::table_rest_skip`]).
+    pub(crate) fn table_rest(&self) -> Option<Vec<Object>> {
+        self.table_rest_upto(usize::MAX)
+    }
+
+    /// The first `limit` of the items [`Self::table_rest`] returns.
+    pub(crate) fn table_rest_upto(&self, limit: usize) -> Option<Vec<Object>> {
+        let left = self.table_left()?.min(limit);
+        match self {
+            PyIterator::DictKeys {
+                kind,
+                index,
+                dict: Some(d),
+                reverse,
+                ..
+            } => {
+                // SAFETY: a read that runs no code (the clones run none).
+                let data = unsafe { d.peek() }?;
+                let item = |(k, v): (&DictKey, &Object)| match kind {
+                    DictViewKind::Keys => k.0.clone(),
+                    DictViewKind::Values => v.clone(),
+                    DictViewKind::Items => Object::new_tuple_array([k.0.clone(), v.clone()]),
+                };
+                // (Sized once: the adapters below don't report a length.)
+                let mut out = Vec::with_capacity(left);
+                if *reverse {
+                    // (Down from the entry below its position.)
+                    let top = (*index).min(data.len());
+                    out.extend(data.iter().take(top).skip(top - left).map(item));
+                    out.reverse();
+                } else {
+                    out.extend(data.iter().skip(*index).take(left).map(item));
+                }
+                Some(out)
+            }
+            PyIterator::Set { set, index, .. } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                let mut out = Vec::with_capacity(left);
+                out.extend(s.iter().skip(*index).take(left).map(|k| k.0.clone()));
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Step past the first `n` of the items [`Self::table_rest`] returned.
+    pub(crate) fn table_rest_skip(&mut self, n: usize) {
+        match self {
+            PyIterator::DictKeys {
+                index,
+                reverse: true,
+                ..
+            } => *index = index.saturating_sub(n),
+            PyIterator::DictKeys { index, .. } | PyIterator::Set { index, .. } => {
+                *index = index.saturating_add(n);
+            }
+            _ => {}
         }
     }
 

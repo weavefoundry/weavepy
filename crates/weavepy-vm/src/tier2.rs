@@ -6609,7 +6609,11 @@ unsafe fn try_native_call(
     // the tests of these calls keep them native.) Not a body working on
     // floats in their lanes, which the frame JIT would box (see
     // `float_work`).
-    if !pure_leaf && !nc.float_work && nc.code.jit_hint.loop_free(&nc.code) && call_dense_retires()
+    // (Not a body whose loops measured short, though the frame JIT takes
+    // those from its own callers: a kernel that builds a list and tests
+    // it before a loop that seldom runs reads as short too, and costs a
+    // third less called from here than as the frame JIT's body.)
+    if !pure_leaf && !nc.float_work && call_dense_retires() && nc.code.jit_hint.loop_free(&nc.code)
     {
         ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
     }
@@ -15656,6 +15660,31 @@ unsafe extern "C" fn wpjit_str_slice(frame: *mut JitFrame, pin: i64, start: i64,
     idx
 }
 
+/// Whether [`try_call_native_direct`] leaves every call of `code` alone,
+/// whatever its arguments: one relaxed load gates every never-compilable
+/// callee, another every callee tier 2 hasn't compiled (yet) with an entry
+/// to take. So does code whose loops run a few iterations a call (a
+/// callback with a loop over a short tuple, a `while` that settles in a
+/// step or two): the entry here costs more than the whole call does in
+/// the frame JIT's body, which the lean call warms and enters (see
+/// `crate::SHORT_LOOP_ITERS`, and `try_enter`, which leaves the
+/// interpreter's calls of such code alone the same way).
+#[inline]
+pub(crate) fn leaves_calls(code: &CodeObject) -> bool {
+    code.jit_hint.is_not_jitable()
+        || !code.jit_hint.tier2_entry()
+        || jit_off_for_process()
+        || leaves_short_loops(code)
+}
+
+/// Whether tier 2's entries from the interpreter and from native drivers
+/// leave `code` to the frame JIT's body because its loops measured short
+/// (see [`crate::short_loops`]).
+#[inline]
+pub(crate) fn leaves_short_loops(code: &CodeObject) -> bool {
+    crate::short_loops(code) && !keeps_short_loops()
+}
+
 /// Attempt native entry after the ordinary argument binder has finished.
 /// Keep this eligibility check out of the caller so argument counts and layout
 /// flags don't stay live across its inlined keyword/default binding code.
@@ -15711,7 +15740,7 @@ pub(crate) fn try_call_native_direct(
 ) -> Option<Result<Object, RuntimeError>> {
     // One relaxed load gates every never-compilable callee, another
     // every callee tier 2 hasn't compiled (yet) with an entry to take.
-    if code.jit_hint.is_not_jitable() || !code.jit_hint.tier2_entry() || jit_off_for_process() {
+    if leaves_calls(code) {
         return None;
     }
     // Pending interpreter work and active observers (which need the

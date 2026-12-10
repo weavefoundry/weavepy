@@ -12953,11 +12953,11 @@ impl Interpreter {
         if code.wire.as_ref().is_some_and(|w| w.exec_error.is_some()) {
             return false;
         }
+        // (Not code whose loops measured short, which tier 2's entries
+        // from the interpreter and from native drivers leave to the frame
+        // JIT's body: see `tier2::leaves_short_loops`.)
         #[cfg(feature = "jit")]
-        if !(crate::tier2::jit_off_for_process()
-            || code.jit_hint.is_not_jitable()
-            || !code.jit_hint.is_compiled())
-        {
+        if code.jit_hint.is_compiled() && !crate::tier2::leaves_short_loops(code) {
             return false;
         }
         true
@@ -25842,6 +25842,16 @@ impl Interpreter {
                         let items = unsafe { l.peek() }?;
                         crate::object::extend_cloned(unsafe { lst.peek_mut() }?, items);
                     }
+                    // (`[*d]`, `[*d.values()]`, `[*s]`: an exact dict's,
+                    // view's or set's contents, read where they lie.)
+                    Object::Dict(_)
+                    | Object::DictView(_)
+                    | Object::Set(_)
+                    | Object::FrozenSet(_) => {
+                        let items = crate::seqiter::plain_contents(src)?;
+                        // SAFETY: as above.
+                        unsafe { lst.peek_mut() }?.extend(items);
+                    }
                     _ => return None,
                 }
                 // SAFETY: the source leaves the stack (droppable).
@@ -25871,10 +25881,17 @@ impl Interpreter {
                 // out. (An item past the check that the probe can't settle
                 // stops the update part-way, which the full handler then
                 // finishes: inserting an item again changes nothing.)
+                let owned;
                 let unpacked: Option<&[Object]> = match src {
                     Object::Tuple(t) => Some(t),
                     // SAFETY: a read between two instructions.
                     Object::List(l) => Some(unsafe { l.peek() }?),
+                    // (`{*d}`, `{*d.values()}`: a dict's keys, a view's
+                    // contents.)
+                    Object::Dict(_) | Object::DictView(_) => {
+                        owned = crate::seqiter::plain_contents(src)?;
+                        Some(&owned)
+                    }
                     _ => None,
                 };
                 if let Some(items) = unpacked {
@@ -38170,43 +38187,16 @@ impl Interpreter {
             }
             let items: Vec<Object> = match args {
                 [] => Vec::new(),
-                [Object::Range(r)] if r.big.is_none() => {
-                    let (start, stop, step) = (r.start, r.stop, r.step);
-                    // Saturating, and counted in `u128`: the span of a
-                    // range whose bounds sit at opposite ends of `i128`
-                    // overflows the subtraction (and `-step` overflows
-                    // for `i128::MIN`). Such a range is far past the
-                    // element cap below, so saturating to it and
-                    // declining is exact — where wrapping would have
-                    // produced a bogus length in a release build.
-                    let n: u128 = if step > 0 && start < stop {
-                        let span = stop.saturating_sub(start).saturating_sub(1) as u128;
-                        span / step as u128 + 1
-                    } else if step < 0 && start > stop {
-                        let span = start.saturating_sub(stop).saturating_sub(1) as u128;
-                        span / step.unsigned_abs() + 1
-                    } else {
-                        0
-                    };
-                    if n > 1 << 20 {
-                        return None;
-                    }
-                    let n = n as usize;
-                    let mut v = Vec::with_capacity(n);
-                    let mut cur = start;
-                    for _ in 0..n {
-                        let Ok(i) = i64::try_from(cur) else {
-                            return None;
-                        };
-                        v.push(Object::Int(i));
-                        cur += step;
-                    }
-                    v
-                }
+                // (`list(range(n))`: a range of machine ints, at most a
+                // million of them.)
+                [Object::Range(r)] => crate::object::range_int_list(r, 1 << 20)?,
                 [Object::List(l)] => crate::object::cloned_vec(&l.try_borrow().ok()?),
                 [Object::Tuple(t)] => crate::object::cloned_vec(t),
                 // An exact dict's keys, in order (`list(dict.fromkeys(xs))`).
                 [Object::Dict(d)] => d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect(),
+                // A set's items, a dict view's keys, values or pairs
+                // (`list(d.values())`, `list(d.items())`, `list(s)`).
+                [x] => crate::seqiter::plain_contents(x)?,
                 _ => return None,
             };
             let obj = Object::new_list(items);
@@ -55409,10 +55399,20 @@ impl Interpreter {
                             _ => None,
                         }
                     }
-                    _ => None,
+                    // A dict's, view's or set's iterator over an unchanged
+                    // table (`list(reversed(d))`, `sorted(iter(d))`).
+                    other => other
+                        .table_rest()
+                        .inspect(|r| other.table_rest_skip(r.len())),
                 };
                 if let Some(rest) = rest {
-                    let end = cursor.next_value();
+                    // (A dict cursor's end that frees nothing: found
+                    // without the watch its checked step would make.)
+                    let end = if crate::seqiter::dict_cursor_end(&mut cursor) {
+                        None
+                    } else {
+                        cursor.next_value()
+                    };
                     drop(cursor);
                     debug_assert!(end.is_none());
                     drop(end);
@@ -77995,6 +77995,31 @@ impl Interpreter {
         Some(result)
     }
 
+    /// [`Self::try_call_lean`] of `f` over exactly its positional
+    /// parameters `args`, taken first when its code holds a compiled body
+    /// and tier 2 leaves its calls alone (so [`Self::call_python_bound`]
+    /// would come to the same activation after its other attempts
+    /// declined). `None` touches nothing.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn call_lean_compiled(
+        &mut self,
+        f: &Rc<PyFunction>,
+        code: &Rc<CodeObject>,
+        args: &mut Vec<Object>,
+    ) -> Option<Result<Object, RuntimeError>> {
+        if code.is_generator
+            || code.is_coroutine
+            || code.is_async_generator
+            || !crate::tier2::leaves_calls(code)
+        {
+            return None;
+        }
+        // (No compiled body yet: the bound call warms one.)
+        code_vm_ext(code)?.frame_jit.get(code.varnames.len())?;
+        self.try_call_lean(f, code, args)
+    }
+
     fn call_python_owned(
         &mut self,
         f: &Rc<PyFunction>,
@@ -78034,6 +78059,15 @@ impl Interpreter {
             && kwonly_count == 0
         {
             let mut positional = args;
+            // A compiled body that tier 2 has no entry for (a callback
+            // `map`, a sort or `re.sub` calls per item): its lean
+            // activation straight from the arguments, with none of the
+            // bound call's other attempts ahead of it.
+            #[cfg(feature = "jit")]
+            if let Some(result) = self.call_lean_compiled(f, &code, &mut positional) {
+                self.recycle_scratch(positional);
+                return result;
+            }
             positional.resize(code.varnames.len(), Object::Unbound);
             positional
         } else if let Some(positional) = self.lean_bind_owned(f, &code, &args, kwargs.is_empty()) {

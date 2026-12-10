@@ -7575,6 +7575,83 @@ branch and pull request.
     clause whose body calls (a memoizing wrapper's `v = cache[a] =
     fn(*a)`) still builds its exception: 5,640 against CPython's
     3,250.
+  - Callbacks with short loops, copies and drains of dicts, sets and
+    views, wide `zip`s and `Match.expand`, found by sweeps of callbacks
+    under native drivers, of dict and set consumers and of matrix
+    transposes. A function whose loops run 16 iterations or fewer a call
+    is the frame JIT's: tier 2's loop code costs more to enter than such
+    a loop repays. A direct call honored that, but tier 2's entry from a
+    native driver (`map`, `filter`, a `key=`) and the frameless entry's
+    admission test didn't, so such a callback ran tier 2's body at every
+    call, or the framed call around it. Both now read the same measure,
+    and a positional call from a native driver goes straight to the lean
+    frame when the callee has frame-JIT code. (A call from other tier-2
+    code keeps tier 2's body: charging it as well cost the `fannkuch`
+    fixture's kernel, whose loop seldom runs, 46% in instructions.)
+    `list(d.values())`, `list(d.items())`, `tuple(d)`, `tuple(s)`,
+    `list(s)`, `set(d)`, `frozenset(d)`, `[*d]`, `(*d,)`, `{*d}`,
+    `xs.extend(d)`, `s.update(d)` and `sep.join(d)` of an exact dict,
+    set, frozenset or view stepped the source through an iterator with
+    its guard; they now copy its entries in one pass (a set from a
+    dict's keys reuses the hashes the dict holds, and compares nothing),
+    and `any` and `all` of one read its truths where they lie. The
+    drains that took a list's or tuple's cursor in one pass take a
+    dict's, a view's or a set's as well, when its table is unchanged
+    since the cursor was made: `list(zip(d, e))`, `list(enumerate(d))`,
+    `dict(enumerate(d))`, `list(reversed(d))`, `list(iter(d))`,
+    `sorted(iter(s))`, `chain(d, e)`, `islice(d, n)` and `accumulate`
+    over one read the table's entries where they lie, bounded by the
+    rows wanted, with the cursor's end step taken as the per-item steps
+    take it (a source after the first exhausted one keeps its last
+    step, and still reports a later change of size). `zip` of more than
+    eight sources (`zip(*rows)`, a transpose) missed both the one-pass
+    drain and the per-step fill, which were built for eight; both now
+    take any width, a step gathering every cursor's next item in one
+    pass over cursors nothing else holds. `list(range(n))` in the frame
+    JIT built its ints through wide arithmetic and a type-site lookup;
+    it, `tuple(range(n))` and `set(range(n))` of a short range fill
+    machine ints directly. A drain of `map` over one source or of
+    `filter` skips the probes that serve pairs, and a callback
+    instance's kind (`itemgetter`, `attrgetter`, `methodcaller`) comes
+    from a per-class memo instead of three method lookups.
+    `Match.expand(template)` ran the template parser's Python at every
+    call; the parsed template is now cached with the pattern and
+    expanded natively, the Python body kept for a template that doesn't
+    parse. In the container, instructions a call or an iteration
+    (CPython 3.14 in parentheses): `list(map(f, xs))` of a function
+    with a short loop, an item, 3,142 to 2,325 (1,597); with a `while`
+    2,039 to 1,780 (1,348); `filter` 2,118 to 1,868 (1,361);
+    `max(xs, key=f)` 3,112 to 2,437 (1,597); `m.expand(template)`
+    55,343 to 2,173 (3,105); `list(d.values())` 2,475 to 1,645 (1,661);
+    `list(d.items())` 2,944 to 2,116 (2,166); `tuple(d)` 2,251 to
+    1,023 (1,365); `tuple(s)` 2,245 to 1,023 (1,394); `list(s)` 2,156
+    to 1,281 (1,478); `set(d)` 2,229 to 1,588 (1,525); `frozenset(d)`
+    2,039 to 1,411 (1,529); `set(d.keys())` 2,586 to 1,947 (2,167);
+    `all(d.values())` 3,590 to 959 (1,548); `any(d.values())` 2,374 to
+    923 (1,312); `[*d]`, `(*d,)` and `{*d}` together 9,642 to 4,724
+    (3,317); `",".join(d)` 3,774 to 2,818 (2,367); over ten-entry
+    tables, `list(zip(d, e))` 14,744 to 6,710 (6,298); of two dicts and
+    a set 25,189 to 8,028 (7,426); of a dict and a list 13,976 to 6,470
+    (5,878); `list(zip(s, s))` 11,720 to 6,579 (6,441);
+    `list(enumerate(d))` 10,684 to 5,210 (4,787); `dict(enumerate(d))`
+    13,366 to 5,624 (6,472); `list(reversed(d))` 7,262 to 3,999
+    (3,086); `list(iter(d))` 7,134 to 3,595 (2,669); `sorted(iter(s))`
+    6,204 to 3,748 (5,210); `list(chain(d, e))` 17,426 to 5,409
+    (5,146); `list(islice(d, 4))` 7,529 to 3,955 (2,969);
+    `list(accumulate(d.values()))` 12,141 to 6,882 (4,660);
+    `list(zip(*rows))` of twelve rows of six 34,098 to 12,426 (8,432);
+    of forty of eight 90,742 to 33,096 (26,987); of a hundred of ten
+    324,361 to 82,592 (76,612); `for col in zip(*rows)` over the twelve
+    28,966 to 14,584 (8,324); `[sum(col) for col in zip(*rows)]` 31,751
+    to 17,323 (15,093); `tuple(range(7))` 2,550 to 1,634 (1,774);
+    `set(range(7))` 4,691 to 3,016 (2,696); `list(range(0, 40, 3))`
+    2,183 to 1,572 (2,565). Still behind: a callback with a loop under
+    a native driver pays some 700 instructions of frame set-up and
+    release a call around its body, and `reduce` of one gained nothing;
+    a `for` loop over `zip` of two dicts (14,904 to CPython's 7,143),
+    `pairwise`, `filter` and `map` over a dict's cursor and anything
+    over an `OrderedDict`'s still step through the guarded path, and a
+    `for` loop over a transpose is at 1.75 times CPython.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
