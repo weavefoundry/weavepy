@@ -13250,6 +13250,24 @@ fn str_replace_exact(recv: &SharedStr, from: &str, to: &str, limit: usize) -> Op
                 }
             }
         }
+    } else if n.len() <= 16 && h.len() >= n.len() {
+        // A short needle that starts past ASCII (`s.replace("\u{e9}",
+        // "e")`): the places of its first character's last byte, found in
+        // one vector scan as `substr_count` finds them (the two-way
+        // searcher set up and stepped for it cost 13 instructions a
+        // character of the text).
+        let k = wide_lead_last(n);
+        let last_start = h.len() - n.len();
+        let mut next = 0;
+        for p in memchr::memchr_iter(n[k], &h[k..]) {
+            if p > last_start || hits.len >= limit {
+                break;
+            }
+            if p >= next && short_bytes_eq(&h[p..p + n.len()], n) {
+                hits.push(p);
+                next = p + n.len();
+            }
+        }
     } else {
         for (at, _) in recv.match_indices(from).take(limit) {
             hits.push(at);
@@ -13444,30 +13462,23 @@ pub(crate) fn substr_find(hay: &str, needle: &str) -> Option<usize> {
         }
         return None;
     }
-    // `str::find(char)` is memchr-backed, so the candidate scan runs at
-    // vector width; the manual byte loop it replaced did not.
-    let first = needle.chars().next()?;
-    let step = first.len_utf8();
-    let mut i = 0;
-    let mut budget = h.len() / n.len() + 32;
-    while i <= last_start {
-        // `i` is always a char boundary — it starts at 0 and advances by
-        // whole characters — but `last_start` is a byte count and need
-        // not be one, so the scan runs to the end and rejects a
-        // candidate with no room for the needle after it.
-        let off = hay[i..].find(first)?;
-        let at = i + off;
-        if at > last_start {
+    // A needle that starts past ASCII: the places of its first
+    // character's last byte, as `substr_count` scans them, each a
+    // boundary where the needle's bytes match. (A byte that keeps turning
+    // up without the rest hands over to the substring searcher.)
+    let k = wide_lead_last(n);
+    let mut budget = 16;
+    for p in memchr::memchr_iter(n[k], &h[k..]) {
+        if p > last_start {
             return None;
         }
-        if h[at..at + n.len()] == *n {
-            return Some(at);
+        if short_bytes_eq(&h[p..p + n.len()], n) {
+            return Some(p);
         }
         budget -= 1;
         if budget == 0 {
-            return hay[at + step..].find(needle).map(|k| k + at + step);
+            return memchr::memmem::find(&h[p + 1..], n).map(|at| at + p + 1);
         }
-        i = at + step;
     }
     None
 }
@@ -13617,28 +13628,33 @@ pub(crate) fn substr_count(hay: &str, needle: &str) -> usize {
         }
         return count;
     }
-    let Some(first) = needle.chars().next() else {
-        return 0;
-    };
-    let step = first.len_utf8();
+    // A needle that starts past ASCII: its first character's last byte
+    // tells it from its neighbours (accented Latin letters share a lead
+    // byte), so the candidates are that byte's places, found in one
+    // vector scan of the text (the character searcher restarted at every
+    // hit, 85 instructions each), and a match of the needle's bytes
+    // there starts on a boundary, as the needle does.
+    let k = wide_lead_last(n);
     let mut count = 0;
-    let mut i = 0;
-    while i <= last_start {
-        let Some(off) = hay[i..].find(first) else {
-            break;
-        };
-        let at = i + off;
-        if at > last_start {
+    let mut next = 0;
+    for p in memchr::memchr_iter(n[k], &h[k..]) {
+        // (`p` is the candidate's start: the byte is `k` past it.)
+        if p > last_start {
             break;
         }
-        if h[at..at + n.len()] == *n {
+        if p >= next && short_bytes_eq(&h[p..p + n.len()], n) {
             count += 1;
-            i = at + n.len();
-        } else {
-            i = at + step;
+            next = p + n.len();
         }
     }
     count
+}
+
+/// The offset of the last byte of the first character of `n` (UTF-8 that
+/// starts with a character past ASCII).
+#[inline]
+fn wide_lead_last(n: &[u8]) -> usize {
+    usize::from(n[0] >= 0xC0) + usize::from(n[0] >= 0xE0) + usize::from(n[0] >= 0xF0)
 }
 
 /// CPython's argument error for a search method `name` of `str` whose
@@ -13678,10 +13694,7 @@ fn str_find_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     let hay = &s[start_byte..end_byte];
     match substr_find(hay, &sub) {
@@ -13690,7 +13703,7 @@ fn str_find_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
             Ok(Object::Int(if ascii {
                 abs_byte as i64
             } else {
-                byte_offset_to_char(s, abs_byte) as i64
+                recv_byte_to_char(args, s, abs_byte) as i64
             }))
         }
         None => Ok(Object::Int(-1)),
@@ -13729,6 +13742,44 @@ pub(crate) fn str_is_ascii_cached(s: &str) -> bool {
         c.set((key.0, key.1, v));
         v
     })
+}
+
+/// The byte offsets of a search window's ends (code points `start` and
+/// `end` of the receiver's `total`, see [`str_search_window`]) in text
+/// past ASCII: an exact `str` receiver's through its lookup entry (see
+/// `object::str_byte_offset`), where each end was walked to from the
+/// start of the text, the default end (the whole text) included.
+fn recv_window_bytes(
+    args: &[Object],
+    s: &str,
+    start: usize,
+    end: usize,
+    total: usize,
+) -> (usize, usize) {
+    let at = |n: usize| -> usize {
+        if n == 0 {
+            0
+        } else if n >= total {
+            s.len()
+        } else {
+            match args.first() {
+                Some(Object::Str(recv)) => {
+                    crate::object::str_byte_offset(recv, n).unwrap_or(s.len())
+                }
+                _ => char_offset_to_byte(s, n),
+            }
+        }
+    };
+    (at(start), at(end))
+}
+
+/// The code point that starts at byte offset `byte` of the receiver's
+/// text `s` (a match's place, reported as an index).
+fn recv_byte_to_char(args: &[Object], s: &str, byte: usize) -> usize {
+    match args.first() {
+        Some(Object::Str(recv)) => crate::object::str_char_index(recv, byte),
+        _ => byte_offset_to_char(s, byte),
+    }
 }
 
 fn char_offset_to_byte(s: &str, n: usize) -> usize {
@@ -14049,10 +14100,7 @@ fn str_rfind_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     let hay = &s[start_byte..end_byte];
     match substr_rfind(hay, &sub) {
@@ -14061,7 +14109,7 @@ fn str_rfind_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
             Ok(Object::Int(if ascii {
                 abs_byte as i64
             } else {
-                byte_offset_to_char(s, abs_byte) as i64
+                recv_byte_to_char(args, s, abs_byte) as i64
             }))
         }
         None => Ok(Object::Int(-1)),
@@ -14106,10 +14154,7 @@ fn str_count(args: &[Object]) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     // An empty needle matches at every code-point boundary (CPython counts
     // `len+1`); Rust's `matches("")` already yields that, but on the bridged
@@ -16173,10 +16218,7 @@ pub(crate) fn str_encode_leaf(args: &[Object]) -> Option<Result<Object, RuntimeE
         PlainCodec::Ascii | PlainCodec::Latin1 if ascii => {
             return Some(Ok(bytes_from_slice(s.as_bytes())))
         }
-        PlainCodec::Latin1 => s
-            .chars()
-            .map(|c| u8::try_from(u32::from(c)).ok())
-            .collect::<Option<Vec<u8>>>()?,
+        PlainCodec::Latin1 => crate::object::latin1_bytes(s)?,
         PlainCodec::Ascii => return None,
     };
     Some(Ok(Object::new_bytes(bytes)))
@@ -17618,6 +17660,19 @@ fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     let mut b = s.try_borrow_mut().ok()?;
+    // (An empty set filled from a sequence, `s = set(); s.update(xs)`:
+    // room for a short one at once, where the table grew four times on
+    // the way to a dozen keys. Capped: a long run of equal items needs
+    // none of it.)
+    if b.is_empty() {
+        let n = match rest.first() {
+            Some(Object::Tuple(t)) => t.len(),
+            // SAFETY: as above.
+            Some(Object::List(l)) => unsafe { l.peek() }.map_or(0, |l| l.len()),
+            _ => 0,
+        };
+        b.reserve(n.min(128));
+    }
     for o in rest {
         // SAFETY: as above.
         unsafe {

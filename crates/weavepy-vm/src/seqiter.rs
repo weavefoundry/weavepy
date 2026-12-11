@@ -5880,6 +5880,29 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
             }
         }
         data
+    } else if let Some(units) = match src {
+        // (Text within Latin-1, `set("cr\u{e8}me")`: the same, its code
+        // points' shared strings told by a bit each of four words.)
+        Object::Str(t) if t.len() <= 128 => crate::object::latin1_bytes(t),
+        _ => None,
+    } {
+        let mut seen = [0u64; 4];
+        for &b in &units {
+            seen[usize::from(b >> 6)] |= 1 << (b & 63);
+        }
+        let n = seen.iter().map(|w| w.count_ones() as usize).sum();
+        let mut data = crate::object::SetData::with_capacity(n);
+        let table = crate::shared_value::small_table();
+        for &b in &units {
+            let (w, bit) = (usize::from(b >> 6), 1u64 << (b & 63));
+            if seen[w] & bit != 0 {
+                seen[w] &= !bit;
+                let ch = table[usize::from(b)].clone();
+                let hash = crate::shared_value::SharedStr::hash_cached(&ch);
+                data.insert_unique_hashed(hash, crate::object::DictKey(Object::Str(ch)));
+            }
+        }
+        data
     } else {
         let borrowed;
         let owned: Vec<Object>;
@@ -8122,6 +8145,14 @@ pub(crate) fn enumerate_pure_pair(it: &Object) -> Option<(Object, Object)> {
         let i = std::mem::replace(count, next);
         return Some((Object::Int(i), v));
     }
+    // A string's next character (`enumerate(s)`): its end goes through
+    // `next_value`, which detaches the source.
+    if let PyIterator::Str { s, index } = src {
+        if let Some(v) = crate::object::str_cursor_step(s, index) {
+            let i = std::mem::replace(count, next);
+            return Some((Object::Int(i), v));
+        }
+    }
     // A dict's iterator over an unchanged dict (`enumerate(d)`).
     if matches!(src, PyIterator::DictKeys { .. }) {
         let v = crate::Interpreter::core_dict_next_item(src)?;
@@ -8260,14 +8291,11 @@ fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
     if let Some(v) = seq_cursor(cur).and_then(|(xs, i)| xs.get(*i)) {
         return Some(crate::clone_hot(v));
     }
-    // (A string's cursor at an ASCII character: the table's string, past
-    // the general peek's many arms.)
+    // (A string's cursor: the character's string, past the general
+    // peek's many arms.)
     if let PyIterator::Str { s, index } = cur {
-        if let Some(&b) = s.as_bytes().get(*index) {
-            if b < 0x80 {
-                return Some(Object::Str(crate::shared_value::SharedStr::ascii_char(b)));
-            }
-        }
+        let lead = *s.as_bytes().get(*index)?;
+        return Object::char_at_lead(s, *index, lead).map(|(ch, _)| ch);
     }
     cur.pure_peek()
 }
@@ -8306,10 +8334,8 @@ fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     }
     // (A string's cursor, as `cursor_peek` reads it.)
     if let PyIterator::Str { s, index } = cur {
-        if s.as_bytes().get(*index).is_some_and(|&b| b < 0x80) {
-            *index += 1;
-            return Some(());
-        }
+        *index += crate::object::utf8_width(*s.as_bytes().get(*index)?);
+        return Some(());
     }
     cur.pure_skip().then_some(())
 }
@@ -9986,6 +10012,29 @@ impl Interpreter {
         h: &(MapCall, Rc<RefCell<PyIterator>>),
     ) -> Option<Object> {
         let (how, c) = h;
+        // (`map(ord, s)`: the code point read off the cursor, with no
+        // character made to be measured and dropped.)
+        if let MapCall::Leaf(LeafKind::Fast(fast), _) = how {
+            type Fast = fn(&[Object]) -> Option<Result<Object, RuntimeError>>;
+            if std::ptr::fn_addr_eq(*fast, ord_fast as Fast) {
+                // SAFETY: a read that runs no code; the view ends here.
+                if let Some(PyIterator::Str { s, index }) = unsafe { c.peek_mut() } {
+                    let bytes = s.as_bytes();
+                    let lead = *bytes.get(*index)?;
+                    let width = crate::object::utf8_width(lead);
+                    let cp = if width == 1 {
+                        u32::from(lead)
+                    } else {
+                        s.get(*index..*index + width)?
+                            .chars()
+                            .next()
+                            .map(u32::from)?
+                    };
+                    *index += width;
+                    return Some(Object::Int(i64::from(cp)));
+                }
+            }
+        }
         let v = cursor_peek(c)?;
         // (A builtin's fast half, `ord` or `len`, called where it stands,
         // past the settled call's dispatch and the leaf table's.)

@@ -1212,20 +1212,22 @@ mod tests {
 
     #[test]
     fn indexing_cursor_does_not_block_in_place_appends() {
-        let mut text = SharedStr::from("mañana mañana");
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        // (Ten words, so character 37 is past the short walk from either
+        // end and takes the thread's cursor entry.)
+        let mut text = SharedStr::from("mañana ".repeat(10).as_str());
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         assert_eq!(SharedStr::weak_count(&text), 1);
         assert!(SharedStr::try_append(&mut text, "ñ"));
-        assert_eq!(&*text, "mañana mañanañ");
-        assert_eq!(crate::object::str_char_at(&text, 13), Some('ñ'));
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        assert_eq!(&*text, format!("{}ñ", "mañana ".repeat(10)));
+        assert_eq!(crate::object::str_char_at(&text, 70), Some('ñ'));
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         // Another strong owner still keeps the text in place.
         let other = text.clone();
         assert!(!SharedStr::try_append(&mut text, "x"));
         assert!(SharedStr::ptr_eq(&text, &other));
         drop(other);
         assert!(SharedStr::try_append(&mut text, "x"));
-        assert_eq!(crate::object::str_char_at(&text, 14), Some('x'));
+        assert_eq!(crate::object::str_char_at(&text, 71), Some('x'));
     }
 
     #[test]

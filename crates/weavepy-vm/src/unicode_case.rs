@@ -60,20 +60,41 @@ fn lower_at(cps: &[char], i: usize) -> ucd::CaseMap {
     }
 }
 
+/// The code points of `s`, for [`lower_at`]'s reading of a capital
+/// sigma's neighbours: gathered only when the text holds one (every
+/// other lowering reads its own code point alone, and the vector cost
+/// more than the mapping for mostly-ASCII text).
+fn sigma_context(s: &str) -> Option<Vec<char>> {
+    s.contains('\u{3A3}').then(|| {
+        let mut cps = Vec::with_capacity(s.len());
+        cps.extend(s.chars());
+        cps
+    })
+}
+
+/// Code point `i` of the text (`c`) lowered into `out`: an ASCII one by
+/// its ASCII case, any other by the full mapping, with the sigma rule
+/// where the text has a capital sigma (`ctx`, see [`sigma_context`]).
+#[inline]
+fn push_lower(out: &mut String, ctx: Option<&[char]>, i: usize, c: char) {
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+        return;
+    }
+    match ctx {
+        Some(cps) => push_cps(out, lower_at(cps, i)),
+        None => push_cps(out, ucd::to_lower_full(c as u32)),
+    }
+}
+
 pub fn lower(s: &str) -> String {
     if s.is_ascii() {
         return ascii_case_map(s, AsciiCase::Lower);
     }
-    let cps: Vec<char> = s.chars().collect();
+    let ctx = sigma_context(s);
     let mut out = String::with_capacity(s.len());
-    for i in 0..cps.len() {
-        // (An ASCII letter's mapping is its ASCII case: the common case in
-        // mostly-ASCII text.)
-        if cps[i].is_ascii() {
-            out.push(cps[i].to_ascii_lowercase());
-            continue;
-        }
-        push_cps(&mut out, lower_at(&cps, i));
+    for (i, c) in s.chars().enumerate() {
+        push_lower(&mut out, ctx.as_deref(), i, c);
     }
     out
 }
@@ -113,16 +134,27 @@ pub fn title(s: &str) -> String {
     if s.is_ascii() {
         return ascii_case_map(s, AsciiCase::Title);
     }
-    let cps: Vec<char> = s.chars().collect();
+    let ctx = sigma_context(s);
     let mut out = String::with_capacity(s.len());
     let mut previous_is_cased = false;
-    for i in 0..cps.len() {
-        if previous_is_cased {
-            push_cps(&mut out, lower_at(&cps, i));
-        } else {
-            push_cps(&mut out, ucd::to_title_full(cps[i] as u32));
+    for (i, c) in s.chars().enumerate() {
+        // (An ASCII character's mappings are its ASCII cases, and it is
+        // cased when it is a letter.)
+        if c.is_ascii() {
+            out.push(if previous_is_cased {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            });
+            previous_is_cased = c.is_ascii_alphabetic();
+            continue;
         }
-        previous_is_cased = ucd::is_cased(cps[i] as u32);
+        if previous_is_cased {
+            push_lower(&mut out, ctx.as_deref(), i, c);
+        } else {
+            push_cps(&mut out, ucd::to_title_full(c as u32));
+        }
+        previous_is_cased = ucd::is_cased(c as u32);
     }
     out
 }
@@ -133,13 +165,16 @@ pub fn capitalize(s: &str) -> String {
     if s.is_ascii() {
         return ascii_case_map(s, AsciiCase::Capitalize);
     }
-    let cps: Vec<char> = s.chars().collect();
+    let ctx = sigma_context(s);
     let mut out = String::with_capacity(s.len());
-    if let Some(&first) = cps.first() {
-        push_cps(&mut out, ucd::to_title_full(first as u32));
-    }
-    for i in 1..cps.len() {
-        push_cps(&mut out, lower_at(&cps, i));
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 {
+            push_lower(&mut out, ctx.as_deref(), i, c);
+        } else if c.is_ascii() {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            push_cps(&mut out, ucd::to_title_full(c as u32));
+        }
     }
     out
 }
@@ -148,17 +183,24 @@ pub fn swapcase(s: &str) -> String {
     if s.is_ascii() {
         return ascii_case_map(s, AsciiCase::Swap);
     }
-    let cps: Vec<char> = s.chars().collect();
+    let ctx = sigma_context(s);
     let mut out = String::with_capacity(s.len());
-    for i in 0..cps.len() {
-        let c = cps[i] as u32;
-        let flags = ucd::case_flags(c);
+    for (i, c) in s.chars().enumerate() {
+        if c.is_ascii() {
+            out.push(if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            });
+            continue;
+        }
+        let flags = ucd::case_flags(c as u32);
         if flags & ucd::FLAG_UPPER != 0 {
-            push_cps(&mut out, lower_at(&cps, i));
+            push_lower(&mut out, ctx.as_deref(), i, c);
         } else if flags & ucd::FLAG_LOWER != 0 {
-            push_cps(&mut out, ucd::to_upper_full(c));
+            push_cps(&mut out, ucd::to_upper_full(c as u32));
         } else {
-            out.push(cps[i]);
+            out.push(c);
         }
     }
     out

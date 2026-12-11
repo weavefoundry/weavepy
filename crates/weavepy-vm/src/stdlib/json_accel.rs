@@ -1329,7 +1329,8 @@ impl JsonWriter {
             HEX[((c >> 4) & 15) as usize],
             HEX[(c & 15) as usize],
         ];
-        self.push_str(std::str::from_utf8(&bytes).expect("ASCII escape"));
+        // SAFETY: ASCII bytes.
+        self.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
     }
 
     fn escape(&mut self, c: u32) {
@@ -1351,6 +1352,10 @@ impl JsonWriter {
     }
 
     fn quoted_utf8(&mut self, s: &str, ascii: bool) {
+        if self.wide.is_none() {
+            self.quoted_text(s, ascii);
+            return;
+        }
         self.push_str("\"");
         let mut start = 0;
         if ascii {
@@ -1373,6 +1378,43 @@ impl JsonWriter {
         }
         self.push_str(&s[start..]);
         self.push_str("\"");
+    }
+
+    /// [`Self::quoted_utf8`] into the UTF-8 buffer: room made once for
+    /// the text and its quotes, then a run of bytes that need no escape at
+    /// a time (with `ascii`, each code point past ASCII escaped as it is
+    /// met). A character at a time, each escape checked as UTF-8 again,
+    /// cost 30 instructions a character of accented text.
+    fn quoted_text(&mut self, s: &str, ascii: bool) {
+        let bytes = s.as_bytes();
+        // (The bytes that end a run: quotes, backslashes, controls, and
+        // with `ascii` everything past ASCII.)
+        let stop = |b: u8| b == b'"' || b == b'\\' || b < 0x20 || (ascii && b >= 0x7f);
+        self.text.reserve(bytes.len() + 2);
+        self.text.push('"');
+        let mut at = 0;
+        while at < bytes.len() {
+            let run = bytes[at..]
+                .iter()
+                .position(|&b| stop(b))
+                .unwrap_or(bytes.len() - at);
+            self.text.push_str(&s[at..at + run]);
+            at += run;
+            let Some(&b) = bytes.get(at) else {
+                break;
+            };
+            if b < 0x80 {
+                self.escape(u32::from(b));
+                at += 1;
+                continue;
+            }
+            let Some(c) = s[at..].chars().next() else {
+                break;
+            };
+            self.escape(u32::from(c));
+            at += c.len_utf8();
+        }
+        self.text.push('"');
     }
 
     fn quoted_wide(&mut self, cps: &[u32], ascii: bool) {

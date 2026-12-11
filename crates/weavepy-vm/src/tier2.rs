@@ -9867,7 +9867,9 @@ unsafe extern "C" fn wpjit_str_len(frame: *mut JitFrame, pin: i64) -> i64 {
     let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(pin as usize) else {
         return -1;
     };
-    s.chars().count() as i64
+    // (The count the string keeps: text past ASCII was counted again at
+    // every call, a scan of the whole string for each `len(s)`.)
+    crate::shared_value::SharedStr::char_count(s) as i64
 }
 
 /// The `wpjit_bytes_len` helper (RFC 0071 WS6): `len` of a pinned

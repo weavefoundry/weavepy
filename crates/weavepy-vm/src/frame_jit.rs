@@ -4051,7 +4051,7 @@ unsafe extern "C" fn h_for_iter_dict(
                 dict: Some(d),
                 len,
                 watch,
-                reverse: false,
+                reverse,
                 odict: None,
                 owner,
             }) = rc.peek_mut()
@@ -4062,12 +4062,17 @@ unsafe extern "C" fn h_for_iter_dict(
                 {
                     if let Some(data) = d.peek() {
                         if data.len() == *len {
-                            if let Some((k, v)) = data.get_index_dense(*index) {
+                            // (`reversed(d)` walks down from the end: the
+                            // entry below its position, as the general
+                            // step reads it; below the first one the
+                            // wrapped position names no entry.)
+                            let at = index.wrapping_sub(usize::from(*reverse));
+                            if let Some((k, v)) = data.get_index_dense(at) {
                                 // (The first step sets the watch.)
                                 if watch.is_none() {
                                     return h_for_iter_dict_first(st, it, out, pc);
                                 }
-                                *index += 1;
+                                *index = at + usize::from(!*reverse);
                                 let v = if matches!(kind, DictViewKind::Keys) {
                                     &k.0
                                 } else {
@@ -4084,8 +4089,11 @@ unsafe extern "C" fn h_for_iter_dict(
                             // dict that lives on: it leaves the stack here
                             // (as the general step ends it, without that
                             // step's dispatch).
-                            if *index >= *len
-                                && owner.is_none()
+                            if (if *reverse {
+                                *index == 0
+                            } else {
+                                *index >= *len
+                            }) && owner.is_none()
                                 && Rc::strong_count(rc) == 1
                                 && Rc::strong_count(d) > 1
                             {
@@ -6580,6 +6588,11 @@ unsafe extern "C" fn h_for_iter_pair(
                                     (None, crate::shared_value::ThinArc::strong_count(items) > 1)
                                 }
                             },
+                            // (A string's next character; its end goes the
+                            // general way.)
+                            PyIterator::Str { s, index } => {
+                                (crate::object::str_cursor_step(s, index), false)
+                            }
                             _ => (None, false),
                         };
                         if let Some(v) = item {
@@ -7839,14 +7852,20 @@ unsafe extern "C" fn k_str_endswith(
     }
 }
 
-/// An `isdigit`-style predicate of an ASCII string: true when non-empty
-/// and every byte passes `test`. A non-ASCII string declines (unless an
-/// earlier ASCII byte already failed).
+/// An `isdigit`-style predicate of a string: true when non-empty and
+/// every byte passes `test`, the code points from the first one past
+/// ASCII on passing `wide` (the method's own test of any code point;
+/// text past ASCII declined here, and the call went the general way).
 ///
 /// # Safety
 ///
 /// As [`Kernel`]'s.
-unsafe fn ascii_all(out: *mut Object, recv: *const Object, test: fn(u8) -> bool) -> u32 {
+unsafe fn ascii_all(
+    out: *mut Object,
+    recv: *const Object,
+    test: fn(u8) -> bool,
+    wide: fn(char) -> bool,
+) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
         let Object::Str(s) = &*recv else {
@@ -7854,9 +7873,11 @@ unsafe fn ascii_all(out: *mut Object, recv: *const Object, test: fn(u8) -> bool)
         };
         let bytes = s.as_bytes();
         let mut all = !bytes.is_empty();
-        for &c in bytes {
+        for (at, &c) in bytes.iter().enumerate() {
             if c >= 0x80 {
-                return 1;
+                // (A boundary: every byte before it is ASCII.)
+                all = s[at..].chars().all(wide);
+                break;
             }
             if !test(c) {
                 all = false;
@@ -7876,7 +7897,14 @@ unsafe extern "C" fn k_str_isdigit(
     _: *const crate::object::BuiltinFn,
 ) -> u32 {
     // SAFETY: as `Kernel`'s.
-    unsafe { ascii_all(out, recv, |c| c.is_ascii_digit()) }
+    unsafe {
+        ascii_all(
+            out,
+            recv,
+            |c| c.is_ascii_digit(),
+            crate::unicode_numeric::is_digit_char,
+        )
+    }
 }
 
 unsafe extern "C" fn k_str_isalpha(
@@ -7887,7 +7915,14 @@ unsafe extern "C" fn k_str_isalpha(
     _: *const crate::object::BuiltinFn,
 ) -> u32 {
     // SAFETY: as `Kernel`'s.
-    unsafe { ascii_all(out, recv, |c| c.is_ascii_alphabetic()) }
+    unsafe {
+        ascii_all(
+            out,
+            recv,
+            |c| c.is_ascii_alphabetic(),
+            crate::unicode_case::is_alpha,
+        )
+    }
 }
 
 unsafe extern "C" fn k_str_isspace(
@@ -7898,7 +7933,14 @@ unsafe extern "C" fn k_str_isspace(
     _: *const crate::object::BuiltinFn,
 ) -> u32 {
     // SAFETY: as `Kernel`'s.
-    unsafe { ascii_all(out, recv, |c| crate::unicode_case::is_space(char::from(c))) }
+    unsafe {
+        ascii_all(
+            out,
+            recv,
+            |c| crate::unicode_case::is_space(char::from(c)),
+            crate::unicode_case::is_space,
+        )
+    }
 }
 
 unsafe extern "C" fn k_str_find(
@@ -7913,9 +7955,31 @@ unsafe extern "C" fn k_str_find(
         let Some((s, p)) = two_strs(recv, a) else {
             return 1;
         };
-        // (An ASCII receiver's byte offsets are its indices.)
-        if crate::shared_value::SharedStr::char_count(s) != s.len() {
-            return 1;
+        // (An ASCII receiver's byte offsets are its indices; text past
+        // ASCII finds its start's offset and the match's index through
+        // the string's lookup entry, see `object::str_byte_offset`.)
+        let n = crate::shared_value::SharedStr::char_count(s);
+        if n != s.len() {
+            let from = if b.is_null() {
+                0
+            } else {
+                let Object::Int(i) = &*b else {
+                    return 1;
+                };
+                let i = if *i < 0 { (*i + n as i64).max(0) } else { *i };
+                if i > n as i64 {
+                    out.write(Object::Int(-1));
+                    return 0;
+                }
+                match crate::object::str_byte_offset(s, i as usize) {
+                    Some(at) => at,
+                    None => return 1,
+                }
+            };
+            let at = crate::builtins::substr_find(&s[from..], p)
+                .map(|k| crate::object::str_char_index(s, k + from) as i64);
+            out.write(Object::Int(at.unwrap_or(-1)));
+            return 0;
         }
         let Some(from) = ascii_from(s, b) else {
             return 1;
@@ -8599,13 +8663,21 @@ unsafe fn subscr_fast(
             }
             Object::Str(s) => {
                 let bytes = s.as_bytes();
-                if crate::shared_value::SharedStr::char_count(s) != bytes.len() {
-                    return 1;
-                }
-                let Some(i) = index(bytes.len()) else {
+                let n = crate::shared_value::SharedStr::char_count(s);
+                let Some(i) = index(n) else {
                     return 1;
                 };
-                Object::from_char(char::from(bytes[i]))
+                if n == bytes.len() {
+                    Object::from_char(char::from(bytes[i]))
+                } else {
+                    // (Text past ASCII: the code point found from this
+                    // thread's cursor in the string, where the helper
+                    // declined to the general subscript.)
+                    match crate::object::str_char_at(s, i) {
+                        Some(ch) => Object::from_char(ch),
+                        None => return 1,
+                    }
+                }
             }
             _ => return 1,
         };
@@ -35203,7 +35275,17 @@ impl<'a> Lower<'a> {
         if let (true, Some(((sd, s_at, i_at), sl, table))) = (str_only, str_lane) {
             let other = self.b.ins().icmp_imm(IntCC::NotEqual, disc, i64::from(sd));
             self.branch_out(other, helper_b);
-            self.for_iter_str(obj, (s_at, i_at), sl, table, out, pushed_b, store, helper_b);
+            self.for_iter_str(
+                obj,
+                (s_at, i_at),
+                sl,
+                table,
+                true,
+                out,
+                pushed_b,
+                store,
+                helper_b,
+            );
             self.b.set_cold_block(helper_b);
             self.b.switch_to_block(helper_b);
             return;
@@ -35258,7 +35340,17 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(check);
             let other = self.b.ins().icmp_imm(IntCC::NotEqual, disc, i64::from(sd));
             self.branch_out(other, helper_b);
-            self.for_iter_str(obj, (s_at, i_at), sl, table, out, pushed_b, store, helper_b);
+            self.for_iter_str(
+                obj,
+                (s_at, i_at),
+                sl,
+                table,
+                false,
+                out,
+                pushed_b,
+                store,
+                helper_b,
+            );
         }
         // A range: its next `int`, below its stop by a positive step.
         self.b.switch_to_block(range_b);
@@ -35337,11 +35429,12 @@ impl<'a> Lower<'a> {
 
     /// A string cursor's step in line (`for ch in s`), `obj` the cursor
     /// (its word and index at `at`): the next character, when it is an
-    /// ASCII one, as the single characters' table's string (`table`), its
-    /// count bumped by a plain add, to `out` (on to `pushed_b`) or, with
-    /// `store`, straight into the loop's local. Anything else (the end,
-    /// a character past ASCII, counts shared or a release gate set)
-    /// leaves for `helper_b`, nothing taken.
+    /// ASCII one (or, with `latin1`, at a site settled on strings, any
+    /// Latin-1 one, two bytes led by `0xC2` or `0xC3`), as the single
+    /// characters' table's string (`table`), its count bumped by a plain
+    /// add, to `out` (on to `pushed_b`) or, with `store`, straight into
+    /// the loop's local. Anything else (the end, a wider character, counts
+    /// shared or a release gate set) leaves for `helper_b`, nothing taken.
     #[allow(clippy::too_many_arguments)]
     fn for_iter_str(
         &mut self,
@@ -35349,6 +35442,7 @@ impl<'a> Lower<'a> {
         at: (i32, i32),
         sl: StrLayout,
         table: usize,
+        latin1: bool,
         out: Value,
         pushed_b: Block,
         store: Option<(u32, Block)>,
@@ -35376,15 +35470,45 @@ impl<'a> Lower<'a> {
             .b
             .ins()
             .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, byte, 0x80);
-        self.branch_out(wide, helper_b);
-        let off = self.b.ins().ishl_imm(byte, 3);
+        // (The code point and the bytes it took, on to `take`.)
+        let take = self.b.create_block();
+        let cp = self.b.append_block_param(take, types::I64);
+        let width = self.b.append_block_param(take, types::I64);
+        if latin1 {
+            // A Latin-1 character past ASCII: its lead `0xC2` or `0xC3`
+            // and one continuation byte, which valid UTF-8 holds next.
+            let narrow = self.b.create_block();
+            let latin = self.b.create_block();
+            self.b.ins().brif(wide, latin, &[], narrow, &[]);
+            self.b.switch_to_block(latin);
+            let lead = self.b.ins().band_imm(byte, 0xFE);
+            let other = self.b.ins().icmp_imm(IntCC::NotEqual, lead, 0xC2);
+            self.branch_out(other, helper_b);
+            let cont = self
+                .b
+                .ins()
+                .uload8(types::I64, FLAGS, at_byte, sl.bytes + 1);
+            let hi = self.b.ins().band_imm(byte, 3);
+            let hi = self.b.ins().ishl_imm(hi, 6);
+            let lo = self.b.ins().band_imm(cont, 0x3F);
+            let code = self.b.ins().bor(hi, lo);
+            let two = self.b.ins().iconst(types::I64, 2);
+            self.b.ins().jump(take, &[code.into(), two.into()]);
+            self.b.switch_to_block(narrow);
+        } else {
+            self.branch_out(wide, helper_b);
+        }
+        let one = self.b.ins().iconst(types::I64, 1);
+        self.b.ins().jump(take, &[byte.into(), one.into()]);
+        self.b.switch_to_block(take);
+        let off = self.b.ins().ishl_imm(cp, 3);
         let base = self.b.ins().iconst(self.ptr, table as i64);
         let entry = self.b.ins().iadd(base, off);
         let ch = self.b.ins().load(self.ptr, FLAGS, entry, 0);
         let n = self.b.ins().load(types::I64, FLAGS, ch, 0);
         let n = self.b.ins().iadd_imm(n, 1);
         self.b.ins().store(FLAGS, n, ch, 0);
-        let next = self.b.ins().iadd_imm(i, 1);
+        let next = self.b.ins().iadd(i, width);
         self.b.ins().store(FLAGS, next, obj, at.1);
         if let Some((li, join)) = store {
             let (local, unfused) = self.for_iter_release(li);

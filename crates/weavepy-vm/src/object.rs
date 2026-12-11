@@ -80,13 +80,18 @@ pub(crate) fn str_char_at(s: &SharedStr, index: usize) -> Option<char> {
 
 /// The byte offset of code point `index` of `s` (`s.len()` for the
 /// index just past the end), `None` beyond that. A pure-ASCII string's
-/// offsets are its indices; any other walks its UTF-8 from a per-thread
-/// cursor, the code point and byte offset of this thread's last lookup
-/// in the same string, so a scanner stepping through non-ASCII text
-/// (`src[pos]`, `src[start:pos]`, `pos += 1`) pays O(1) per step rather
-/// than O(pos). The cursor holds a weak reference to its string, which
-/// keeps the allocation (and so its address) from being reused while the
-/// cursor names it.
+/// offsets are its indices; any other walks its UTF-8 from the nearest
+/// place this thread knows in the string: its start, its end, the code
+/// point of the last lookup (so a scanner stepping through non-ASCII
+/// text, `src[pos]`, `src[start:pos]`, `pos += 1`, pays O(1) per step
+/// rather than O(pos)), or, once a lookup has had to walk far, one of
+/// the string's marks, the offset of every 64th code point, built then
+/// (so an index anywhere in a long text is a walk of under 64 code
+/// points, where `text[len(text) // 2]` and `text[-20:]` walked from the
+/// start at every use). The walks step eight bytes at a time. The entry
+/// holds a weak reference to its string, which keeps the allocation (and
+/// so its address) from being reused while the entry names it; this
+/// thread keeps the last two strings' entries.
 pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let count = SharedStr::char_count(s);
@@ -96,73 +101,414 @@ pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     if index >= count {
         return (index == count).then_some(bytes.len());
     }
+    // (Next to either end: the walk costs less than finding the entry.)
+    if index <= STR_NEAR {
+        return Some(str_walk(bytes, 0, 0, index));
+    }
+    if count - index <= STR_NEAR {
+        return Some(str_walk(bytes, count, bytes.len(), index));
+    }
     STR_CURSOR.with(|cell| {
-        let mut cursor = cell.borrow_mut();
-        let known = cursor
-            .as_ref()
-            .filter(|(w, ..)| w.addr() == SharedStr::addr(s))
-            .map(|&(_, ci, bo)| (ci, bo));
-        let (mut ci, mut bo) = match known {
-            Some((ci, bo)) if index >= ci || index >= ci / 2 => (ci, bo),
-            _ => (0, 0),
-        };
-        // Walk back from the cursor over continuation bytes, or forward.
-        while ci > index {
-            bo -= 1;
-            while bytes[bo] & 0xC0 == 0x80 {
-                bo -= 1;
+        let mut slots = cell.borrow_mut();
+        let cur = str_cursor_entry(&mut slots, s);
+        // The nearest known place: the start, the end, the last lookup's.
+        let (mut ci, mut bo, mut dist) = (0, 0, index);
+        if count - index < dist {
+            (ci, bo, dist) = (count, bytes.len(), count - index);
+        }
+        if cur.ci.abs_diff(index) < dist {
+            (ci, bo, dist) = (cur.ci, cur.bo, cur.ci.abs_diff(index));
+        }
+        if dist > STR_FAR_WALK && cur.marks.is_none() && u32::try_from(bytes.len()).is_ok() {
+            cur.marks = Some(str_marks(bytes, count));
+        }
+        if let Some(marks) = &cur.marks {
+            let k = index / STR_MARK_EVERY;
+            if index - k * STR_MARK_EVERY < dist {
+                (ci, bo) = (k * STR_MARK_EVERY, marks[k] as usize);
             }
-            ci -= 1;
         }
-        while ci < index {
-            bo += utf8_width(bytes[bo]);
-            ci += 1;
-        }
-        match cursor.as_mut() {
-            Some((w, c0, b0)) if w.addr() == SharedStr::addr(s) => {
-                *c0 = ci;
-                *b0 = bo;
-            }
-            _ => *cursor = Some((SharedStr::downgrade(s), ci, bo)),
-        }
+        let bo = str_walk(bytes, ci, bo, index);
+        cur.ci = index;
+        cur.bo = bo;
         Some(bo)
     })
 }
 
-thread_local! {
-    /// [`str_byte_offset`]'s cursor: its string, code point, and byte
-    /// offset.
-    static STR_CURSOR: std::cell::RefCell<Option<(crate::shared_value::WeakStr, usize, usize)>> =
-        const { std::cell::RefCell::new(None) };
+/// The code point that starts at byte offset `byte` of `s` (a character
+/// boundary; the count for the end): [`str_byte_offset`]'s inverse, from
+/// the same known places, the bytes between counted a word at a time (a
+/// match's index in text past ASCII counted the whole prefix).
+pub(crate) fn str_char_index(s: &SharedStr, byte: usize) -> usize {
+    let bytes = s.as_bytes();
+    let count = SharedStr::char_count(s);
+    if count == bytes.len() || byte == 0 {
+        return byte.min(bytes.len());
+    }
+    if byte >= bytes.len() {
+        return count;
+    }
+    // (The code points starting in a run that begins and ends on
+    // boundaries.)
+    let starts = |from: usize, to: usize| -> usize {
+        bytes[from..to]
+            .iter()
+            .filter(|&&b| b & 0xC0 != 0x80)
+            .count()
+    };
+    STR_CURSOR.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let cur = str_cursor_entry(&mut slots, s);
+        let (mut ci, mut bo, mut dist) = (0, 0, byte);
+        if bytes.len() - byte < dist {
+            (ci, bo, dist) = (count, bytes.len(), bytes.len() - byte);
+        }
+        if cur.bo.abs_diff(byte) < dist {
+            (ci, bo, dist) = (cur.ci, cur.bo, cur.bo.abs_diff(byte));
+        }
+        if dist > 4 * STR_FAR_WALK && cur.marks.is_none() && u32::try_from(bytes.len()).is_ok() {
+            cur.marks = Some(str_marks(bytes, count));
+        }
+        if let Some(marks) = &cur.marks {
+            // (The last mark at or before `byte`; the first is 0.)
+            let k = marks.partition_point(|&m| m as usize <= byte) - 1;
+            if byte - marks[k] as usize <= dist {
+                (ci, bo) = (k * STR_MARK_EVERY, marks[k] as usize);
+            }
+        }
+        let ci = if bo <= byte {
+            ci + starts(bo, byte)
+        } else {
+            ci - starts(byte, bo)
+        };
+        cur.ci = ci;
+        cur.bo = byte;
+        ci
+    })
 }
 
-/// Forget this thread's [`str_byte_offset`] cursor if it names `s`, so a
+/// `s`'s entry in the thread's two, moved to the front (a new one, at
+/// the string's start, in place of the older when neither names it).
+fn str_cursor_entry<'a>(slots: &'a mut [Option<StrCursor>; 2], s: &SharedStr) -> &'a mut StrCursor {
+    let addr = SharedStr::addr(s);
+    if !matches!(&slots[0], Some(c) if c.s.addr() == addr) {
+        if matches!(&slots[1], Some(c) if c.s.addr() == addr) {
+            slots.swap(0, 1);
+        } else {
+            slots[1] = slots[0].take();
+            slots[0] = None;
+        }
+    }
+    slots[0].get_or_insert_with(|| StrCursor {
+        s: SharedStr::downgrade(s),
+        ci: 0,
+        bo: 0,
+        marks: None,
+    })
+}
+
+/// The byte offsets of code points `start` and `stop` of `s` (`start <=
+/// stop <= ` its count): a slice's ends. A short run's end is walked to
+/// from its start, with one lookup of the entry for both.
+pub(crate) fn str_byte_range(s: &SharedStr, start: usize, stop: usize) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let count = SharedStr::char_count(s);
+    let from = str_byte_offset(s, start).unwrap_or(bytes.len());
+    if stop <= start {
+        return (from, from);
+    }
+    if stop >= count {
+        return (from, bytes.len());
+    }
+    if count == bytes.len() {
+        return (from, stop);
+    }
+    if stop - start <= 32 {
+        return (from, str_walk(bytes, start, from, stop));
+    }
+    (from, str_byte_offset(s, stop).unwrap_or(bytes.len()))
+}
+
+/// `s[::-1]` of text past ASCII: its bytes copied last to first into the
+/// new string's own allocation, then each code point's bytes, which that
+/// left trail first, turned back round (the decoding iterator re-encoded
+/// each character, 20 instructions apiece).
+pub(crate) fn str_reversed(s: &SharedStr) -> SharedStr {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    // SAFETY: the fill writes all `len` bytes, the string's code points
+    // each whole and once: valid UTF-8 of the same count.
+    unsafe {
+        SharedStr::build_unchecked(len, Some(SharedStr::char_count(s)), |out| {
+            out.push_with(len, |buf| {
+                const HIGH: u64 = 0x8080_8080_8080_8080;
+                let src = bytes.as_ptr();
+                let dst = buf.as_mut_ptr().cast::<u8>();
+                // (Eight bytes a step, each word's order turned round.)
+                let mut to = 0;
+                while to + 8 <= len {
+                    let w = std::ptr::read_unaligned(src.add(len - to - 8).cast::<u64>());
+                    std::ptr::write_unaligned(dst.add(to).cast::<u64>(), w.swap_bytes());
+                    to += 8;
+                }
+                while to < len {
+                    *dst.add(to) = bytes[len - 1 - to];
+                    to += 1;
+                }
+                // (Every byte is written: the buffer as bytes.) Each code
+                // point past ASCII now stands with its lead last: turned
+                // back round eight bytes a step where the window holds
+                // only ASCII and two-byte characters (a continuation byte
+                // then its lead, swapped by masks), a byte at a time where
+                // it holds a wider one. A window always starts at a code
+                // point's first byte in this order.
+                let buf = std::slice::from_raw_parts_mut(dst, len);
+                let mut at = 0;
+                while at < len {
+                    if at + 8 <= len {
+                        let w = std::ptr::read_unaligned(buf.as_ptr().add(at).cast::<u64>());
+                        let top = w & HIGH;
+                        // (Byte marks: continuation bytes, `10xxxxxx`, and
+                        // two-byte leads, `110xxxxx`; a pair is a
+                        // continuation byte with such a lead next.)
+                        let cont = top & !(w << 1);
+                        let lead2 = top & (w << 1) & !(w << 2);
+                        let pairs = cont & (lead2 >> 8);
+                        let rest = cont & !pairs;
+                        // (Only a continuation byte last may stand
+                        // unpaired: its lead is in the next window, where
+                        // it starts. Any other belongs to a wider
+                        // character.)
+                        if rest & !(1 << 63) == 0 {
+                            let step = if rest == 0 { 8 } else { 7 };
+                            let m = (pairs >> 7) * 0xFF;
+                            let swapped = (w & !(m | (m << 8))) | ((w & m) << 8) | ((w >> 8) & m);
+                            std::ptr::write_unaligned(
+                                buf.as_mut_ptr().add(at).cast::<u64>(),
+                                swapped,
+                            );
+                            at += step;
+                            continue;
+                        }
+                    }
+                    // (Up to the end of this window a byte at a time; a
+                    // sequence may run past it.)
+                    let stop = (at + 8).min(len);
+                    while at < stop {
+                        if buf[at] < 0x80 {
+                            at += 1;
+                            continue;
+                        }
+                        let mut lead = at;
+                        while buf[lead] & 0xC0 == 0x80 {
+                            lead += 1;
+                        }
+                        buf[at..=lead].reverse();
+                        at = lead + 1;
+                    }
+                }
+            });
+        })
+    }
+}
+
+/// `len` code points of `s` (text past ASCII), every `step`th from the
+/// one at byte offset `from` (which the text holds): `s[a:b:step]` going
+/// forward, its bytes copied a code point at a time.
+pub(crate) fn str_stepped(s: &SharedStr, from: usize, step: usize, len: usize) -> SharedStr {
+    let bytes = s.as_bytes();
+    let mut out = vec![0u8; (bytes.len() - from).min(4 * len)];
+    let mut to = 0;
+    if step <= 8 {
+        // One pass over the bytes: each start counts down to the next
+        // code point taken, whose bytes are copied as they pass.
+        let mut left = len;
+        let mut until = 0;
+        let mut taking = false;
+        for &b in &bytes[from..] {
+            if b & 0xC0 != 0x80 {
+                taking = until == 0;
+                if taking {
+                    if left == 0 {
+                        break;
+                    }
+                    left -= 1;
+                    until = step;
+                }
+                until -= 1;
+            }
+            if taking {
+                out[to] = b;
+                to += 1;
+            }
+        }
+    } else {
+        let mut at = from;
+        for k in 0..len {
+            if k > 0 {
+                // (Past the `step - 1` between: `at` starts the first.)
+                at = str_walk(bytes, 0, at, step - 1);
+            }
+            let width = utf8_width(bytes[at]);
+            out[to..to + width].copy_from_slice(&bytes[at..at + width]);
+            to += width;
+            at += width;
+        }
+    }
+    // SAFETY: whole code points of valid UTF-8, `len` of them.
+    SharedStr::with_count(unsafe { std::str::from_utf8_unchecked(&out[..to]) }, len)
+}
+
+/// One string's entry in [`STR_CURSOR`]: the code point and byte offset
+/// of this thread's last lookup in it, and its marks once built (see
+/// [`str_byte_offset`]).
+struct StrCursor {
+    s: crate::shared_value::WeakStr,
+    ci: usize,
+    bo: usize,
+    marks: Option<Box<[u32]>>,
+}
+
+/// An index within this many code points of an end is walked to from it.
+const STR_NEAR: usize = 24;
+
+/// A mark for every this many code points.
+const STR_MARK_EVERY: usize = 64;
+
+/// A walk of more code points than this builds the string's marks.
+const STR_FAR_WALK: usize = 256;
+
+/// The byte offset of every [`STR_MARK_EVERY`]th code point of `bytes`
+/// (UTF-8 of `count` code points, under 4 GiB), the first included.
+fn str_marks(bytes: &[u8], count: usize) -> Box<[u32]> {
+    let mut marks = Vec::with_capacity(count.div_ceil(STR_MARK_EVERY));
+    let mut ci = 0usize;
+    for (bo, &b) in bytes.iter().enumerate() {
+        if b & 0xC0 != 0x80 {
+            if ci.is_multiple_of(STR_MARK_EVERY) {
+                marks.push(bo as u32);
+            }
+            ci += 1;
+        }
+    }
+    marks.into_boxed_slice()
+}
+
+/// A string cursor's step (`for c in s`): the character at byte `index`
+/// of `s`, `index` moved past it, or `None` at the end.
+#[inline(always)]
+pub(crate) fn str_cursor_step(s: &SharedStr, index: &mut usize) -> Option<Object> {
+    let lead = *s.as_bytes().get(*index)?;
+    let (ch, width) = Object::char_at_lead(s, *index, lead)?;
+    *index += width;
+    Some(ch)
+}
+
+/// The byte offset of code point `index` of `bytes` (valid UTF-8 holding
+/// more than `index` code points, or exactly `index` when `bo` starts at
+/// the end), walked from code point `ci` at byte offset `bo` (or the end:
+/// the count and the length), eight bytes a step: a word's code points
+/// are its bytes that aren't continuation bytes, and the one wanted is
+/// picked out of the word that holds it by clearing the marks of those
+/// before it (a byte at a time decoded each lead, 16 instructions a code
+/// point). The last bytes short of a word go one at a time.
+fn str_walk(bytes: &[u8], mut ci: usize, mut bo: usize, index: usize) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // (A mark, its top bit, for each byte of the eight at `at` that starts
+    // a code point: any but `10xxxxxx`.)
+    let starts = |at: usize| -> u64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[at..at + 8]);
+        let w = u64::from_le_bytes(word);
+        (!w | (w << 1)) & HIGH
+    };
+    // (How many marks: their bits summed into the top byte, where the
+    // general count, with no instruction for it in the baseline, took
+    // fifteen.)
+    let count = |marks: u64| ((marks >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+    // (The byte of a word's `k`th mark, counted from 0.)
+    let pick = |mut marks: u64, k: usize| -> usize {
+        for _ in 0..k {
+            marks &= marks - 1;
+        }
+        (marks.trailing_zeros() / 8) as usize
+    };
+    // Throughout, `ci` code points start before `bo`.
+    if ci <= index {
+        while bo + 8 <= bytes.len() {
+            let marks = starts(bo);
+            let n = count(marks);
+            if ci + n > index {
+                return bo + pick(marks, index - ci);
+            }
+            ci += n;
+            bo += 8;
+        }
+        while bo < bytes.len() {
+            if bytes[bo] & 0xC0 != 0x80 {
+                if ci == index {
+                    return bo;
+                }
+                ci += 1;
+            }
+            bo += 1;
+        }
+        bo
+    } else {
+        while bo >= 8 {
+            let marks = starts(bo - 8);
+            let n = count(marks);
+            if ci - n <= index {
+                return bo - 8 + pick(marks, index - (ci - n));
+            }
+            ci -= n;
+            bo -= 8;
+        }
+        while bo > 0 {
+            bo -= 1;
+            if bytes[bo] & 0xC0 != 0x80 {
+                ci -= 1;
+                if ci == index {
+                    return bo;
+                }
+            }
+        }
+        0
+    }
+}
+
+thread_local! {
+    /// [`str_byte_offset`]'s entries: this thread's last two strings.
+    static STR_CURSOR: std::cell::RefCell<[Option<StrCursor>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+/// Forget this thread's [`str_byte_offset`] entry if one names `s`, so a
 /// sole owner can grow `s` in place (see `SharedStr::try_append`).
 /// Returns whether it did.
 pub(crate) fn release_str_cursor(s: &SharedStr) -> bool {
     STR_CURSOR
         .try_with(|cell| {
-            let Ok(mut cursor) = cell.try_borrow_mut() else {
+            let Ok(mut slots) = cell.try_borrow_mut() else {
                 return false;
             };
-            if !matches!(&*cursor, Some((w, ..)) if w.addr() == SharedStr::addr(s)) {
-                return false;
+            let mut found = false;
+            for slot in slots.iter_mut() {
+                if matches!(slot, Some(c) if c.s.addr() == SharedStr::addr(s)) {
+                    *slot = None;
+                    found = true;
+                }
             }
-            *cursor = None;
-            true
+            found
         })
         .unwrap_or(false)
 }
 
 /// The byte length of the UTF-8 sequence that `lead` starts.
 #[inline]
-fn utf8_width(lead: u8) -> usize {
-    match lead {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    }
+pub(crate) fn utf8_width(lead: u8) -> usize {
+    // (Three compares and no branch: a walk's every step runs this.)
+    1 + usize::from(lead >= 0xC0) + usize::from(lead >= 0xE0) + usize::from(lead >= 0xF0)
 }
 
 /// A Python value as seen by the interpreter.
@@ -12315,24 +12661,7 @@ impl PyIterator {
                 *index += 1;
                 Some(v)
             }
-            PyIterator::Str { s, index } => {
-                let bytes = s.as_bytes();
-                if *index >= bytes.len() {
-                    return None;
-                }
-                // (An ASCII byte is a whole character.)
-                let b = bytes[*index];
-                if b < 0x80 {
-                    *index += 1;
-                    return Some(Object::Str(SharedStr::ascii_char(b)));
-                }
-                // Advance by one UTF-8 code point.
-                let rest = &s[*index..];
-                let ch = rest.chars().next()?;
-                let len = ch.len_utf8();
-                *index += len;
-                Some(Object::from_char(ch))
-            }
+            PyIterator::Str { s, index } => str_cursor_step(s, index),
             PyIterator::Range {
                 current,
                 stop,
@@ -12703,14 +13032,10 @@ impl PyIterator {
                 .then_some(Object::Int(*current)),
             // (An ASCII byte is a whole character wherever it stands: the
             // table's string for it, with no slice checked or decoded.)
-            PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
-                Some(&b) if b < 0x80 => Some(Object::Str(SharedStr::ascii_char(b))),
-                Some(_) => s
-                    .get(*index..)
-                    .and_then(|rest| rest.chars().next())
-                    .map(Object::from_char),
-                None => None,
-            },
+            PyIterator::Str { s, index } => {
+                let lead = *s.as_bytes().get(*index)?;
+                Object::char_at_lead(s, *index, lead).map(|(ch, _)| ch)
+            }
             // (A `bytes` object's items are small ints.)
             PyIterator::Bytes { data, index } => {
                 data.get(*index).map(|&b| Object::Int(i64::from(b)))
@@ -12978,11 +13303,8 @@ impl PyIterator {
             | PyIterator::ByteArray { index, .. } => *index += 1,
             PyIterator::Range { current, step, .. } => *current = current.wrapping_add(*step),
             PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
-                Some(&b) if b < 0x80 => *index += 1,
-                _ => match s.get(*index..).and_then(|r| r.chars().next()) {
-                    Some(ch) => *index += ch.len_utf8(),
-                    None => return false,
-                },
+                Some(&b) => *index += utf8_width(b),
+                None => return false,
             },
             PyIterator::Reversed {
                 index, owner: None, ..
@@ -15089,49 +15411,81 @@ impl Object {
                 // `unicode_repr`): use '\'' unless the string contains a
                 // single quote and no double quote, in which case use '"'
                 // so the single quotes need not be escaped.
-                let has_single = s.contains('\'');
-                let has_double = s.contains('"');
-                let quote = if has_single && !has_double { '"' } else { '\'' };
-                let mut out = String::with_capacity(s.len() + 2);
+                // (The quotes found by vector scans, and the text copied
+                // a run of plain bytes at a time: printable ASCII other
+                // than the backslash and the quote. A byte at a time,
+                // each tested on its own, cost 30 instructions a byte;
+                // a character at a time, decoded and encoded again, 65.)
+                let bytes = s.as_bytes();
+                let has_single = memchr::memchr(b'\'', bytes).is_some();
+                let has_double = has_single && memchr::memchr(b'"', bytes).is_some();
+                let quote = if has_single && !has_double {
+                    b'"'
+                } else {
+                    b'\''
+                };
+                let mut out = Vec::with_capacity(bytes.len() + 2);
                 out.push(quote);
-                // Printable ASCII other than the backslash and the quote,
-                // the usual string, is copied whole.
-                if s.bytes()
-                    .all(|b| (0x20..0x7f).contains(&b) && b != b'\\' && b != quote as u8)
-                {
-                    out.push_str(s);
-                    out.push(quote);
-                    return out;
-                }
-                for c in s.chars() {
+                let mut at = 0;
+                while at < bytes.len() {
+                    let run = bytes[at..]
+                        .iter()
+                        .position(|&b| REPR_ATTENTION[usize::from(b)] || b == quote)
+                        .unwrap_or(bytes.len() - at);
+                    out.extend_from_slice(&bytes[at..at + run]);
+                    at += run;
+                    let Some(&b) = bytes.get(at) else {
+                        break;
+                    };
+                    // (U+00C0 to U+00FF, the accented Latin-1 letters and
+                    // the two signs among them, are all printable.)
+                    if b == 0xC3 {
+                        out.extend_from_slice(&bytes[at..at + 2]);
+                        at += 2;
+                        continue;
+                    }
+                    let Some(c) = s[at..].chars().next() else {
+                        break;
+                    };
+                    let width = c.len_utf8();
                     match c {
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if c == quote => {
-                            out.push('\\');
+                        '\\' => out.extend_from_slice(b"\\\\"),
+                        '\n' => out.extend_from_slice(b"\\n"),
+                        '\r' => out.extend_from_slice(b"\\r"),
+                        '\t' => out.extend_from_slice(b"\\t"),
+                        c if c as u32 == u32::from(quote) => {
+                            out.push(b'\\');
                             out.push(quote);
                         }
-                        c if char_is_printable(c) => out.push(c),
+                        c if char_is_printable(c) => {
+                            out.extend_from_slice(&bytes[at..at + width]);
+                        }
                         // Non-printable code points are escaped the way
                         // CPython's `unicode_repr` does: \xNN, \uNNNN or
                         // \UNNNNNNNN depending on the code-point width.
                         c => {
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
                             let n = c as u32;
-                            if n <= 0xff {
-                                out.push_str("\\x");
-                                push_hex_byte(&mut out, n as u8);
+                            let (tag, digits) = if n <= 0xff {
+                                (b'x', 2)
                             } else if n <= 0xffff {
-                                out.push_str(&format!("\\u{n:04x}"));
+                                (b'u', 4)
                             } else {
-                                out.push_str(&format!("\\U{n:08x}"));
+                                (b'U', 8)
+                            };
+                            out.push(b'\\');
+                            out.push(tag);
+                            for k in (0..digits).rev() {
+                                out.push(HEX[((n >> (4 * k)) & 0xF) as usize]);
                             }
                         }
                     }
+                    at += width;
                 }
                 out.push(quote);
-                out
+                // SAFETY: the quotes and the escapes are ASCII, and every
+                // other byte is a whole character of `s` copied in order.
+                unsafe { String::from_utf8_unchecked(out) }
             }
             Object::WStr(cps) => {
                 // Same algorithm as the `Str` arm, but over raw code points so
@@ -16870,6 +17224,13 @@ pub fn py_str_hash(s: &str) -> i64 {
     if s.is_ascii() || matches!(hash_algo(), HashAlgo::Fx { .. }) {
         return py_hash_bytes_slice(s.as_bytes());
     }
+    // (Text within Latin-1, CPython's one-byte kind: its code points
+    // taken off the UTF-8 into a buffer sized once, where the general
+    // path below scanned for the widest and grew an unsized collection,
+    // 16 instructions a character.)
+    if let Some(units) = latin1_bytes(s) {
+        return py_hash_bytes_slice(&units);
+    }
     // Pinned seed: CPython hashes the *compact-unicode payload* — one byte
     // per char through U+00FF, two through U+FFFF, four beyond, in native
     // endianness (test_hash pins the UCS2 values per endianness) — so the
@@ -16885,6 +17246,29 @@ pub fn py_str_hash(s: &str) -> i64 {
         s.chars().flat_map(|c| (c as u32).to_ne_bytes()).collect()
     };
     py_hash_bytes_slice(&buf)
+}
+
+/// The code points of `s` as one byte each, when every one is within
+/// Latin-1 (the `latin-1` codec's output, and CPython's one-byte kind):
+/// UTF-8 holds those as ASCII bytes and the two-byte sequences that
+/// `0xC2` and `0xC3` lead. `None` for any wider code point.
+pub(crate) fn latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b < 0x80 {
+            out.push(b);
+            at += 1;
+        } else if b == 0xC2 || b == 0xC3 {
+            out.push(((b & 0x03) << 6) | (bytes[at + 1] & 0x3F));
+            at += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Interpreter-independent hash of a `bytes` value — the exact value
@@ -17721,6 +18105,19 @@ fn bytes_membership(haystack: &[u8], item: &Object) -> Result<bool, RuntimeError
 /// `Py_UNICODE_ISPRINTABLE`, from the generated UCD 16.0.0 tables (the
 /// `unicode_properties` crate tracks a newer UCD and drifts on newly
 /// assigned code points).
+/// The bytes a `str` repr can't copy as they stand: ASCII control
+/// characters, DEL, the backslash and every byte past ASCII (the quote is
+/// tested on its own).
+static REPR_ATTENTION: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = b < 0x20 || b >= 0x7f || b == b'\\' as usize;
+        b += 1;
+    }
+    t
+};
+
 pub(crate) fn char_is_printable(c: char) -> bool {
     crate::unicode_case::is_printable(c)
 }
@@ -17854,6 +18251,36 @@ impl Object {
         Object::Str(SharedStr::from(s.as_ref()))
     }
 
+    /// The one-character `str` of the code point that starts at byte
+    /// `at` of `s` and the bytes it takes, its lead `lead` (see
+    /// [`str_cursor_step`]).
+    #[inline(always)]
+    pub(crate) fn char_at_lead(s: &str, at: usize, lead: u8) -> Option<(Self, usize)> {
+        if lead < 0x80 {
+            return Some((Object::Str(SharedStr::ascii_char(lead)), 1));
+        }
+        Self::char_at_wide_lead(s, at, lead)
+    }
+
+    /// [`Self::char_at_lead`] past ASCII, out of line.
+    #[inline(never)]
+    fn char_at_wide_lead(s: &str, at: usize, lead: u8) -> Option<(Self, usize)> {
+        let bytes = s.as_bytes();
+        // (A Latin-1 character, `0xC2` or `0xC3` and one continuation
+        // byte: the shared table's string by its code point.)
+        if lead & 0xFE == 0xC2 {
+            let cp = usize::from(((lead & 3) << 6) | (*bytes.get(at + 1)? & 0x3F));
+            return Some((
+                Object::Str(crate::shared_value::small_table()[cp].clone()),
+                2,
+            ));
+        }
+        // (A wider one: its own bytes, one code point.)
+        let width = utf8_width(lead);
+        let text = s.get(at..at + width)?;
+        Some((Object::Str(SharedStr::with_count(text, 1)), width))
+    }
+
     /// A one-character `str`. Latin-1 characters come from a shared table
     /// (CPython caches the same 256), so iterating or indexing a string
     /// allocates nothing for them.
@@ -17864,7 +18291,10 @@ impl Object {
         if ch.is_ascii() {
             return Object::Str(SharedStr::ascii_char(ch as u8));
         }
-        Object::Str(SharedStr::from(&*ch.encode_utf8(&mut [0; 4])))
+        if (ch as u32) < 0x100 {
+            return Object::Str(crate::shared_value::small_table()[ch as usize].clone());
+        }
+        Object::Str(SharedStr::with_count(&*ch.encode_utf8(&mut [0; 4]), 1))
     }
 
     /// The characters of `s`, each a one-character `str` (what iterating

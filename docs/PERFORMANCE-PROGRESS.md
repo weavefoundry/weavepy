@@ -8028,6 +8028,63 @@ branch and pull request.
     memoryview slices (1.4 times: the view's clone copies five cells),
     `string.Template.substitute` (1.4 times) and reading a bound
     builtin method off an instance (1.3 times).
+  - Batch 55 (2026-12-11) took the slowest rows of a sweep of 115
+    operations on text past ASCII (accented Latin, CJK and astral
+    characters), whose geometric mean against CPython went from 0.92 to
+    0.72. Finding a code point's byte offset walked the text a character
+    at a time from the start: `s[i]`, `s[a:b]` and the searches' start
+    offsets now walk eight bytes a step (a word's code points are its
+    bytes other than continuation bytes, counted with one multiply and
+    picked by clearing marks), from the nearer end, and a long string
+    keeps a cursor and a mark every 64 code points in a two-entry table
+    per thread, so `ulong[-20:]` no longer counts all its characters.
+    Tier 2's `len(s)` reads the count the string keeps. `find`, `index`,
+    `rfind` and `count` translate offsets the same way and look for a
+    needle past ASCII by its own bytes with a vector scan. `s[::-1]`
+    reverses the bytes a word at a time and turns each two-byte
+    character back round with masks; stepped slices copy in one pass;
+    `repr` copies runs of plain bytes found through a byte-class table.
+    (Byte-level copies that called a writer once a character were
+    slower than the decoding iterators they replaced.) `capitalize`,
+    `title`, `swapcase` and `lower` step through the characters once
+    with ASCII shortcuts, building a code-point vector only for text
+    with a capital sigma, and compiled code answers the `is*`
+    predicates of such text with each method's own code-point test.
+    Latin-1 text, whose characters past ASCII are two bytes led by
+    `0xC2` or `0xC3`, has its own shortcuts: `set(s)`, `hash(s)` and
+    `s.encode("latin-1")` read the code points off the UTF-8, and a
+    one-character string comes from the shared table. A string's
+    cursor steps once per character for `for c in s` (in line in the
+    frame JIT for Latin-1 text at a site the core loop marks as a
+    string loop at its first step), `enumerate(s)` and `map(ord, s)`,
+    which reads the code point without making the character.
+    `ascii(s)` writes its escapes' hex digits directly. `json.dumps(s)`
+    left compiled code at every call, `json`'s string encoders not
+    being on the list of natives that run in place, and its writer now
+    copies runs of bytes that need no escape. The core loop marks a
+    `bytes` loop's site at its cursor's first step rather than at its
+    end, so a long loop compiled during its first pass steps in line too
+    (179 to 83 instructions a byte). `reversed(d)` over a dict steps in
+    the frame JIT's dict helper; `list(reversed(t))` reverses a
+    sole-owned copy in place. Instructions per operation in the Linux
+    container, before and after, CPython 3.14 in parentheses:
+    `ulong[-20:]` of 1,000 characters 16,961, 832 (770);
+    `ulong.find("zz")` 13,267, 363 (4,058); `ulong.index("br", 500)`
+    19,343, 1,029 (840); `ulong.count("\u00e9")` 33,254, 5,375
+    (3,826); `len(ulong)` in tier 2 795, 41 (399); `u1.find("cr")`
+    1,364, 393 (607); `u1.isalpha()` 972, 241 (473); `u1.title()`
+    4,645, 2,063 (2,889); `u1.swapcase()` 4,223, 1,931 (2,949);
+    `ulong[::-1]` 35,497, 8,614 (10,593); `u1[::-1]` 2,849, 1,250
+    (1,097); `repr(u1)` 2,537, 1,240 (1,327); `ascii(u1)` 5,609,
+    2,141 (3,006); `json.dumps(u1)` 11,364, 5,010 (4,255);
+    `set(u1)` 6,283, 3,559 (3,902); `for _ in u1` 3,510, 2,038
+    (2,844); `enumerate(u1)` 8,325, 5,306 (6,002);
+    `sum(map(ord, u1))` 8,572, 5,498 (6,520). What the sweep left:
+    `u1[7]` and `u1[::2]` (1.6 times: the walk and the helpers around
+    it), `unicodedata.category` (1.4), `count` over long text (1.4),
+    loops over CJK text (1.3: each character is a new string, as in
+    CPython, but built through the general helper) and `re.search`
+    over such text (1.3).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

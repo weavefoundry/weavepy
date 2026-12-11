@@ -16125,24 +16125,29 @@ impl Interpreter {
                             crate::object::PyIterator::Bytes { data, index } => {
                                 match data.get(*index) {
                                     Some(&b) => {
-                                        *index += 1;
-                                        int_hot(i64::from(b))
-                                    }
-                                    // (Immutable: an exhausted iterator stays so.)
-                                    None => {
                                         // (The site's cache settles on the
-                                        // kind, as a dict's does below:
-                                        // compiled code then steps a byte
-                                        // string's cursor in line.)
-                                        if matches!(
-                                            code.caches.get(pc as u32),
-                                            weavepy_compiler::InlineCache::Empty
-                                        ) {
+                                        // kind at a cursor's first step,
+                                        // as a dict's does at its end
+                                        // below: compiled code then steps
+                                        // a byte string's cursor in line,
+                                        // the loop of a long one's first
+                                        // pass included.)
+                                        if *index == 0
+                                            && matches!(
+                                                code.caches.get(pc as u32),
+                                                weavepy_compiler::InlineCache::Empty
+                                            )
+                                        {
                                             code.caches.set(
                                                 pc as u32,
                                                 weavepy_compiler::InlineCache::ForIterBytes,
                                             );
                                         }
+                                        *index += 1;
+                                        int_hot(i64::from(b))
+                                    }
+                                    // (Immutable: an exhausted iterator stays so.)
+                                    None => {
                                         retire = true;
                                         Object::None
                                     }
@@ -16159,10 +16164,27 @@ impl Interpreter {
                                 int_hot(i64::from(b))
                             }
                             crate::object::PyIterator::Str { s, index } => {
-                                match s.get(*index..).and_then(|rest| rest.chars().next()) {
+                                let at = *index;
+                                match crate::object::str_cursor_step(s, index) {
                                     Some(ch) => {
-                                        *index += ch.len_utf8();
-                                        Object::from_char(ch)
+                                        // (The site's cache settles on the
+                                        // kind at a cursor's first step, as
+                                        // a byte string's does: compiled
+                                        // code then steps the cursor in
+                                        // line alone, Latin-1 characters
+                                        // past ASCII included.)
+                                        if at == 0
+                                            && matches!(
+                                                code.caches.get(pc as u32),
+                                                weavepy_compiler::InlineCache::Empty
+                                            )
+                                        {
+                                            code.caches.set(
+                                                pc as u32,
+                                                weavepy_compiler::InlineCache::ForIterStr,
+                                            );
+                                        }
+                                        ch
                                     }
                                     // (Immutable: an exhausted iterator
                                     // stays so.)
@@ -55875,7 +55897,20 @@ impl Interpreter {
                     owner,
                 } = &mut *cursor
                 {
-                    let out: Vec<Object> = {
+                    // (A store only this iterator holds, not yet stepped,
+                    // `list(reversed(tup))`, whose copy of the tuple it
+                    // is: the copy itself, turned round.)
+                    let whole = if owner.is_none() && Rc::strong_count(items) == 1 {
+                        items.try_borrow_mut().ok().and_then(|mut v| {
+                            (v.len() as i64 == *index + 1).then(|| std::mem::take(&mut *v))
+                        })
+                    } else {
+                        None
+                    };
+                    let out: Vec<Object> = if let Some(mut xs) = whole {
+                        xs.reverse();
+                        xs
+                    } else {
                         let v = items.borrow();
                         match usize::try_from(*index) {
                             Ok(i) if i < v.len() => v[..=i].iter().rev().cloned().collect(),
@@ -88402,21 +88437,20 @@ pub(crate) fn str_subscript_slice(s: &SharedStr, slc: &PySlice) -> Result<Object
             // ASCII (code-point count == byte count): byte offset == code
             // point index, so locate both ends in O(1) instead of walking.
             let ascii = SharedStr::is_ascii(s);
+            let mut chars = 0;
             let (bstart, bstop) = if ascii {
                 (start.min(blen), stop.unwrap_or(blen).min(blen))
             } else {
                 // Through the per-thread cursor (see `str_byte_offset`).
                 let count = crate::object::str_char_len(s);
                 let (start, stop) = (start.min(count), stop.unwrap_or(count).min(count));
-                let bstart = crate::object::str_byte_offset(s, start).unwrap_or(blen);
-                if stop <= start {
-                    (bstart, bstart)
-                } else {
-                    (
-                        bstart,
-                        crate::object::str_byte_offset(s, stop).unwrap_or(blen),
-                    )
+                // (`s[:]` and `s[0:n]` of all of it: the string itself, no
+                // offsets found.)
+                if start == 0 && stop == count {
+                    return Ok(Object::Str(s.clone()));
                 }
+                chars = stop.saturating_sub(start);
+                crate::object::str_byte_range(s, start, stop.max(start))
             };
             if bstart >= bstop {
                 return Ok(Object::from_static(""));
@@ -88430,7 +88464,8 @@ pub(crate) fn str_subscript_slice(s: &SharedStr, slc: &PySlice) -> Result<Object
             return Ok(Object::Str(if ascii {
                 SharedStr::from_ascii(piece)
             } else {
-                SharedStr::from(piece)
+                // (Its count is the run's: no scan of the piece.)
+                SharedStr::with_count(piece, chars)
             }));
         }
     }
@@ -88467,8 +88502,50 @@ pub(crate) fn str_subscript_slice(s: &SharedStr, slc: &PySlice) -> Result<Object
             SharedStr::from_ascii(text)
         }));
     }
-    // General path: negative bounds or non-unit step, over the code points.
-    let chars: Vec<char> = s.chars().collect();
+    // Text past ASCII. A run with a negative bound (`s[:-1]`, `s[-20:]`):
+    // its ends found as the run above finds them, and the piece copied
+    // with its count known (the whole text was spread into code points
+    // and gathered again, 16 instructions a character of the text).
+    let count = crate::object::str_char_len(s);
+    if step == 1 {
+        let (start, stop, _, _) = adjust_slice(count as i64, slc)?;
+        let (start, stop) = (start as usize, (stop as usize).max(start as usize));
+        if start == stop {
+            return Ok(Object::from_static(""));
+        }
+        if stop - start == count {
+            return Ok(Object::Str(s.clone()));
+        }
+        let (bstart, bstop) = crate::object::str_byte_range(s, start, stop);
+        return Ok(Object::Str(SharedStr::with_count(
+            &s[bstart..bstop],
+            stop - start,
+        )));
+    }
+    // The whole text reversed (`s[::-1]`): its code points from the end,
+    // into a string sized once.
+    if step == -1 && matches!((&slc.start, &slc.stop), (Object::None, Object::None)) {
+        return Ok(Object::Str(crate::object::str_reversed(s)));
+    }
+    // Every `step`th code point going forward (`s[::2]`), taken off the
+    // text from the first one's place.
+    if step > 1 {
+        let (start, _, _, len) = adjust_slice(count as i64, slc)?;
+        if len == 0 {
+            return Ok(Object::from_static(""));
+        }
+        let (start, len) = (start as usize, len as usize);
+        let from = crate::object::str_byte_offset(s, start).unwrap_or(s.len());
+        return Ok(Object::Str(crate::object::str_stepped(
+            s,
+            from,
+            step as usize,
+            len,
+        )));
+    }
+    // General path: a negative step, over the code points.
+    let mut chars: Vec<char> = Vec::with_capacity(count);
+    chars.extend(s.chars());
     Ok(Object::from_str(
         slice_seq(&chars, slc)?.into_iter().collect::<String>(),
     ))
@@ -96797,22 +96874,40 @@ fn ascii_repr(value: &Object) -> String {
 /// BMP and `\UXXXXXXXX` above it. ASCII (incl. the escapes `repr`
 /// already produced) passes through untouched.
 fn ascii_escape(r: &str) -> String {
-    let mut out = String::with_capacity(r.len());
-    for c in r.chars() {
-        if c.is_ascii() {
-            out.push(c);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = r.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 2);
+    let mut at = 0;
+    while at < bytes.len() {
+        // (ASCII bytes as they stand; each code point past ASCII as its
+        // escape's hex digits, where `format!` cost 120 instructions an
+        // escape.)
+        let b = bytes[at];
+        if b < 0x80 {
+            out.push(b);
+            at += 1;
+            continue;
+        }
+        let Some(c) = r[at..].chars().next() else {
+            break;
+        };
+        at += c.len_utf8();
+        let n = c as u32;
+        let (tag, digits) = if n <= 0xFF {
+            (b'x', 2)
+        } else if n <= 0xFFFF {
+            (b'u', 4)
         } else {
-            let n = c as u32;
-            if n <= 0xFF {
-                out.push_str(&format!("\\x{n:02x}"));
-            } else if n <= 0xFFFF {
-                out.push_str(&format!("\\u{n:04x}"));
-            } else {
-                out.push_str(&format!("\\U{n:08x}"));
-            }
+            (b'U', 8)
+        };
+        out.push(b'\\');
+        out.push(tag);
+        for k in (0..digits).rev() {
+            out.push(HEX[((n >> (4 * k)) & 0xF) as usize]);
         }
     }
-    out
+    // SAFETY: only ASCII bytes were written.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Render a "missing required argument(s)" `TypeError` message in
@@ -99696,10 +99791,12 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "fsdecode" | "fsencode" | "dir"
             // hashing and compression, `sys.audit` (whose hooks run through
             // the call), `weakref`'s dead-entry callback, `json`'s encoder
-            // constructor, and the import system's module locks
+            // constructor and string encoders (`json.dumps(s)`'s
+            // `JSONEncoder.encode` left compiled code at every call), and
+            // the import system's module locks
             | "sha256" | "sha1" | "md5" | "crc32" | "adler32" | "compress" | "decompress"
-            | "audit" | "_remove_dead_weakref" | "make_encoder" | "_acquire_lock"
-            | "_release_lock"
+            | "audit" | "_remove_dead_weakref" | "make_encoder" | "encode_basestring"
+            | "encode_basestring_ascii" | "_acquire_lock" | "_release_lock"
             // `warnings`' filter-version bump, `sys.getsizeof` (a Python
             // `__sizeof__` runs through the call), `abc`'s checks (whose
             // hooks run through reentrant calls), `time.mktime`,
