@@ -60713,135 +60713,138 @@ impl Interpreter {
             },
         }
         // (The copy clones handles and runs no code: an unguarded view
-        // where there is one.)
-        let guard;
-        // SAFETY: the view ends with the copy, before anything runs.
-        let st: &LazyIterKind = match unsafe { l.state.peek() } {
-            Some(st) => st,
-            None => {
-                guard = l.state.borrow();
-                &guard
+        // where there is one, else a guard that ends with the copy, since
+        // the arms below borrow the state again to write it back.)
+        let snap = {
+            let guard;
+            // SAFETY: the view ends with the copy, before anything runs.
+            let st: &LazyIterKind = match unsafe { l.state.peek() } {
+                Some(st) => st,
+                None => {
+                    guard = l.state.borrow();
+                    &guard
+                }
+            };
+            match st {
+                LazyIterKind::Islice {
+                    source,
+                    next_idx,
+                    pos,
+                    stop,
+                    step,
+                    done,
+                } => Snap::Islice {
+                    source: source.clone(),
+                    next_idx: *next_idx,
+                    pos: *pos,
+                    stop: *stop,
+                    step: *step,
+                    done: *done,
+                },
+                LazyIterKind::TeeBranch {
+                    shared,
+                    data,
+                    index,
+                } => Snap::Tee {
+                    shared: shared.clone(),
+                    data: data.clone(),
+                    index: *index,
+                },
+                LazyIterKind::Count { current, step } => Snap::Count {
+                    current: current.clone(),
+                    step: step.clone(),
+                },
+                LazyIterKind::Cycle {
+                    source,
+                    saved,
+                    index,
+                    firstpass,
+                } => Snap::Cycle {
+                    source: source.clone(),
+                    saved: saved.clone(),
+                    index: *index,
+                    firstpass: *firstpass,
+                },
+                LazyIterKind::Chain { source, active } => Snap::Chain {
+                    source: source.clone(),
+                    active: active.clone(),
+                },
+                LazyIterKind::Ahead { item, rest } => Snap::Ahead {
+                    waiting: item.is_some(),
+                    rest: rest.clone(),
+                },
+                LazyIterKind::Compress { data, selectors } => Snap::Compress {
+                    data: data.clone(),
+                    selectors: selectors.clone(),
+                },
+                LazyIterKind::DropWhile {
+                    func,
+                    source,
+                    started,
+                } => Snap::DropWhile {
+                    func: func.clone(),
+                    source: source.clone(),
+                    started: *started,
+                },
+                LazyIterKind::TakeWhile {
+                    func,
+                    source,
+                    stopped,
+                } => Snap::TakeWhile {
+                    func: func.clone(),
+                    source: source.clone(),
+                    stopped: *stopped,
+                },
+                LazyIterKind::FilterFalse { func, source } => Snap::FilterFalse {
+                    func: func.clone(),
+                    source: source.clone(),
+                },
+                LazyIterKind::StarMap { func, source } => Snap::StarMap {
+                    func: func.clone(),
+                    source: source.clone(),
+                },
+                LazyIterKind::Pairwise { source, old } => Snap::Pairwise {
+                    source: source.clone(),
+                    old: old.clone(),
+                },
+                LazyIterKind::ZipLongest {
+                    iters,
+                    fillvalue,
+                    numactive,
+                } => Snap::ZipLongest {
+                    iters: iters.clone(),
+                    fillvalue: fillvalue.clone(),
+                    numactive: *numactive,
+                },
+                LazyIterKind::Accumulate {
+                    source,
+                    func,
+                    total,
+                    initial,
+                } => Snap::Accumulate {
+                    source: source.clone(),
+                    func: func.clone(),
+                    total: total.clone(),
+                    initial: initial.clone(),
+                },
+                LazyIterKind::Batched { source, n, strict } => Snap::Batched {
+                    source: source.clone(),
+                    n: *n,
+                    strict: *strict,
+                },
+                LazyIterKind::Repeat { .. }
+                | LazyIterKind::Product { .. }
+                | LazyIterKind::Permutations { .. }
+                | LazyIterKind::Combinations { .. }
+                | LazyIterKind::Cwr { .. }
+                | LazyIterKind::Map { .. }
+                | LazyIterKind::Filter { .. }
+                | LazyIterKind::Zip { .. }
+                | LazyIterKind::Enumerate { .. }
+                | LazyIterKind::GroupBy { .. }
+                | LazyIterKind::Grouper { .. }
+                | LazyIterKind::CallIter { .. } => unreachable!("handled above"),
             }
-        };
-        let snap = match st {
-            LazyIterKind::Islice {
-                source,
-                next_idx,
-                pos,
-                stop,
-                step,
-                done,
-            } => Snap::Islice {
-                source: source.clone(),
-                next_idx: *next_idx,
-                pos: *pos,
-                stop: *stop,
-                step: *step,
-                done: *done,
-            },
-            LazyIterKind::TeeBranch {
-                shared,
-                data,
-                index,
-            } => Snap::Tee {
-                shared: shared.clone(),
-                data: data.clone(),
-                index: *index,
-            },
-            LazyIterKind::Count { current, step } => Snap::Count {
-                current: current.clone(),
-                step: step.clone(),
-            },
-            LazyIterKind::Cycle {
-                source,
-                saved,
-                index,
-                firstpass,
-            } => Snap::Cycle {
-                source: source.clone(),
-                saved: saved.clone(),
-                index: *index,
-                firstpass: *firstpass,
-            },
-            LazyIterKind::Chain { source, active } => Snap::Chain {
-                source: source.clone(),
-                active: active.clone(),
-            },
-            LazyIterKind::Ahead { item, rest } => Snap::Ahead {
-                waiting: item.is_some(),
-                rest: rest.clone(),
-            },
-            LazyIterKind::Compress { data, selectors } => Snap::Compress {
-                data: data.clone(),
-                selectors: selectors.clone(),
-            },
-            LazyIterKind::DropWhile {
-                func,
-                source,
-                started,
-            } => Snap::DropWhile {
-                func: func.clone(),
-                source: source.clone(),
-                started: *started,
-            },
-            LazyIterKind::TakeWhile {
-                func,
-                source,
-                stopped,
-            } => Snap::TakeWhile {
-                func: func.clone(),
-                source: source.clone(),
-                stopped: *stopped,
-            },
-            LazyIterKind::FilterFalse { func, source } => Snap::FilterFalse {
-                func: func.clone(),
-                source: source.clone(),
-            },
-            LazyIterKind::StarMap { func, source } => Snap::StarMap {
-                func: func.clone(),
-                source: source.clone(),
-            },
-            LazyIterKind::Pairwise { source, old } => Snap::Pairwise {
-                source: source.clone(),
-                old: old.clone(),
-            },
-            LazyIterKind::ZipLongest {
-                iters,
-                fillvalue,
-                numactive,
-            } => Snap::ZipLongest {
-                iters: iters.clone(),
-                fillvalue: fillvalue.clone(),
-                numactive: *numactive,
-            },
-            LazyIterKind::Accumulate {
-                source,
-                func,
-                total,
-                initial,
-            } => Snap::Accumulate {
-                source: source.clone(),
-                func: func.clone(),
-                total: total.clone(),
-                initial: initial.clone(),
-            },
-            LazyIterKind::Batched { source, n, strict } => Snap::Batched {
-                source: source.clone(),
-                n: *n,
-                strict: *strict,
-            },
-            LazyIterKind::Repeat { .. }
-            | LazyIterKind::Product { .. }
-            | LazyIterKind::Permutations { .. }
-            | LazyIterKind::Combinations { .. }
-            | LazyIterKind::Cwr { .. }
-            | LazyIterKind::Map { .. }
-            | LazyIterKind::Filter { .. }
-            | LazyIterKind::Zip { .. }
-            | LazyIterKind::Enumerate { .. }
-            | LazyIterKind::GroupBy { .. }
-            | LazyIterKind::Grouper { .. }
-            | LazyIterKind::CallIter { .. } => unreachable!("handled above"),
         };
         match snap {
             Snap::Count { current, step } => {
