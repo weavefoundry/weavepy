@@ -10942,8 +10942,181 @@ unsafe extern "C" fn h_load_global(
                     };
                     c.value = std::ptr::from_ref(v) as u64;
                     c.len_of = ins[pc + 2].arg + 1;
+                    c.fuse = 0;
                     c.cls_attr = false;
                     return fused(st, Object::Int(n), pc + 3);
+                }
+            }
+            // `type(local)`, `type(local) is C` and `isinstance(local, C)`:
+            // the answer straight off the local, with nothing pushed,
+            // called or released (see `type_test`). The loads, the call's
+            // set-up and the operands' releases cost `isinstance(v, str)`
+            // 490 instructions against CPython's 290, and `type(v) is int`
+            // 450 against 260.
+            Object::Type(_) | Object::Builtin(_)
+                if fusing
+                    && op_at(pc + 1) == Some(OpCode::PushNull)
+                    && op_at(pc + 2) == Some(OpCode::LoadFast)
+                    && (ins[pc + 2].arg as usize) < nlocals as usize
+                    && match v {
+                        Object::Type(t) => {
+                            Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_)
+                                || crate::seqiter::type_site_quick(t).is_some()
+                        }
+                        Object::Builtin(f) => {
+                            Rc::as_ptr(f) as usize == interp.leaf_fns().isinstance_ptr
+                        }
+                        _ => false,
+                    } =>
+            {
+                let is_type = matches!(v, Object::Type(t)
+                    if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_));
+                // A spec the shape reads: a local, or a global whose value
+                // this site's own guards keep in place (found as this
+                // site's value was, under the same stamps; a builtin only
+                // where this site checks the builtins' stamp too).
+                let spec_at = |k: usize| -> Option<u64> {
+                    let arg = ins.get(k)?.arg;
+                    match ins[k].op {
+                        OpCode::LoadFast if (arg as usize) < nlocals as usize => {
+                            Some(u64::from(arg) << 1 | 1)
+                        }
+                        OpCode::LoadGlobal => {
+                            let slot = ext.stamp_slot(k)?;
+                            let found = match code.caches.get(k as u32) {
+                                IC::LoadGlobalModule {
+                                    globals_id,
+                                    key_idx,
+                                } if globals_id == gid && slot.get() == [gid, g_stamp, 0] => {
+                                    (*gdict).get_index(key_idx as usize)
+                                }
+                                IC::LoadGlobalBuiltin {
+                                    builtins_id,
+                                    key_idx,
+                                } if builtin
+                                    && builtins_id == crate::specialize::rc_id(&frame.builtins)
+                                    && slot.get() == [gid, g_stamp, b_stamp] =>
+                                {
+                                    (*bdict).get_index(key_idx as usize)
+                                }
+                                _ => None,
+                            };
+                            found.map(|(_, v)| std::ptr::from_ref(v) as u64)
+                        }
+                        _ => None,
+                    }
+                };
+                let call_at =
+                    |k: usize, argc: u32| op_at(k) == Some(OpCode::Call) && ins[k].arg == argc;
+                // (kind, comparison or class count, span, specs), the
+                // widest shape first.
+                let mut shapes: [Option<(u8, u8, u8, [u64; FUSE_SPECS])>; 2] = [None, None];
+                if let (false, Object::Type(t)) = (is_type, v) {
+                    // `T(local)` of a builtin type with a quick constructor.
+                    if let (true, Some(quick)) =
+                        (call_at(pc + 3, 1), crate::seqiter::type_site_quick(t))
+                    {
+                        let is_bool = Rc::ptr_eq(t, &crate::builtin_types::builtin_types().bool_);
+                        shapes[0] = Some((
+                            FUSE_QUICK,
+                            u8::from(is_bool),
+                            3,
+                            [quick as usize as u64, 0, 0, 0],
+                        ));
+                    }
+                } else if matches!(v, Object::Type(_)) {
+                    if call_at(pc + 3, 1) {
+                        let cmp = match (op_at(pc + 5), ins.get(pc + 5).map(|i| i.arg)) {
+                            (Some(OpCode::IsOp), Some(0)) => FUSE_IS,
+                            (Some(OpCode::IsOp), Some(1)) => FUSE_IS_NOT,
+                            (Some(OpCode::CompareOp), Some(a)) => {
+                                match (a & !COMPARE_OP_TO_BOOL_FLAG) as u8 {
+                                    k if k == CompareKind::Eq as u8 => FUSE_EQ,
+                                    k if k == CompareKind::NotEq as u8 => FUSE_NE,
+                                    _ => 0,
+                                }
+                            }
+                            _ => 0,
+                        };
+                        if cmp != 0 {
+                            if let Some(spec) = spec_at(pc + 4) {
+                                shapes[0] = Some((FUSE_TYPE, cmp, 5, [spec, 0, 0, 0]));
+                            }
+                        }
+                        // `type(x) in (A, B)`: a tuple display of specs
+                        // under the membership test.
+                        let mut specs = [0u64; FUSE_SPECS];
+                        let mut k = 0;
+                        while k < FUSE_SPECS {
+                            match spec_at(pc + 4 + k) {
+                                Some(spec) => specs[k] = spec,
+                                None => break,
+                            }
+                            k += 1;
+                        }
+                        if k > 1
+                            && op_at(pc + 4 + k) == Some(OpCode::BuildTuple)
+                            && ins[pc + 4 + k].arg as usize == k
+                            && op_at(pc + 5 + k) == Some(OpCode::ContainsOp)
+                        {
+                            let kind = if ins[pc + 5 + k].arg == 1 {
+                                FUSE_NOT_IN
+                            } else {
+                                FUSE_IN
+                            };
+                            shapes[0] = Some((FUSE_TYPE, kind + k as u8, 5 + k as u8, specs));
+                        }
+                        shapes[1] = Some((FUSE_TYPE, 0, 3, [0; FUSE_SPECS]));
+                    }
+                } else {
+                    // One spec, or a tuple display of up to four.
+                    let mut specs = [0u64; FUSE_SPECS];
+                    let mut n = 0;
+                    while n < FUSE_SPECS {
+                        match spec_at(pc + 3 + n) {
+                            Some(spec) => specs[n] = spec,
+                            None => break,
+                        }
+                        n += 1;
+                    }
+                    if n == 1 && call_at(pc + 4, 2) {
+                        shapes[0] = Some((FUSE_ISINSTANCE, 1, 4, specs));
+                    } else if n > 1
+                        && op_at(pc + 3 + n) == Some(OpCode::BuildTuple)
+                        && ins[pc + 3 + n].arg as usize == n
+                        && call_at(pc + 4 + n, 2)
+                    {
+                        shapes[0] = Some((FUSE_ISINSTANCE, n as u8, 4 + n as u8, specs));
+                    }
+                }
+                // The widest shape the site hasn't given up (see
+                // `GlobalCache::fuse_skip`): installed whether or not it
+                // answers this pass, which runs unfused if it doesn't.
+                let skip = (*cache).fuse_skip as usize;
+                if let Some((kind, arg, span, specs)) = shapes.into_iter().flatten().nth(skip) {
+                    let c = &mut *cache;
+                    c.globals = std::ptr::addr_of!((*st.frame).globals).cast::<u64>().read();
+                    c.gstamp = g_stamp;
+                    c.gdata = gdict as u64;
+                    (c.builtins, c.bstamp, c.bdata) = if builtin {
+                        let b = std::ptr::addr_of!((*st.frame).builtins)
+                            .cast::<u64>()
+                            .read();
+                        (b, b_stamp, bdict as u64)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    c.value = std::ptr::from_ref(v) as u64;
+                    c.len_of = ins[pc + 2].arg + 1;
+                    c.cls_attr = false;
+                    (c.fuse, c.fuse_arg, c.fuse_span, c.specs) = (kind, arg, span, specs);
+                    c.fuse_miss = 0;
+                    if let Some(r) = type_test::<true>(st, c) {
+                        return fused(st, r, pc + span as usize);
+                    }
+                    c.fuse_miss = FUSE_DECLINE;
+                    dst.write(crate::clone_hot(v));
+                    return PUSHED;
                 }
             }
             // (`f(...)` of a pure leaf global function: the value, which the
@@ -11085,13 +11258,26 @@ unsafe fn global_len_of(st: *mut State, c: *mut GlobalCache) -> u32 {
     // SAFETY: as `h_global`'s; `len_of` names one of the code's locals.
     unsafe {
         let site = &*c;
+        match site.fuse {
+            0 => {}
+            FUSE_QUICK => return global_quick_call(st, c),
+            _ => return global_type_test(st, c),
+        }
         let st_ref = &mut *st;
         if !st_ref.depth_cell.is_null() {
             let n = match &*st_ref.locals.add(site.len_of as usize - 1) {
-                Object::List(l) => l.try_borrow().ok().map(|l| l.len()),
+                // (An unguarded view where there is one: the length is
+                // read and the view ends.)
+                Object::List(l) => match l.peek() {
+                    Some(l) => Some(l.len()),
+                    None => l.try_borrow().ok().map(|l| l.len()),
+                },
                 Object::Tuple(t) => Some(t.len()),
                 Object::Str(s) => Some(crate::object::str_char_len(s)),
-                Object::Dict(d) => d.try_borrow().ok().map(|d| d.len()),
+                Object::Dict(d) => match d.peek() {
+                    Some(d) => Some(d.len()),
+                    None => d.try_borrow().ok().map(|d| d.len()),
+                },
                 v @ Object::Instance(_) => match (*st_ref.interp).leaf_instance_len(v) {
                     Some(Object::Int(n)) => usize::try_from(n).ok(),
                     _ => None,
@@ -11299,6 +11485,302 @@ pub(crate) struct GlobalCache {
     /// fuses (see `inline::h_inline_global_attr`), as an address; `0`
     /// elsewhere.
     attr_slot: u64,
+    /// A type test over the local `len_of` names that the site fuses (see
+    /// [`type_test`]): [`FUSE_TYPE`] or [`FUSE_ISINSTANCE`], `0` for
+    /// `len(local)`. Read only while `len_of` is set.
+    fuse: u8,
+    /// A fused `type(local)`'s comparison ([`FUSE_IS`] and its like), `0`
+    /// none; a fused `isinstance`'s class count.
+    fuse_arg: u8,
+    /// How far past the `LOAD_GLOBAL` the fused shape's last instruction
+    /// is.
+    fuse_span: u8,
+    /// The fused shape's other operands: a local (its index doubled, plus
+    /// one) or a global's value as an address (even), which stays where it
+    /// is while the site's stamps hold.
+    specs: [u64; FUSE_SPECS],
+    /// How the fused shape has fared: raised by [`FUSE_DECLINE`] at each
+    /// pass it declined (which ran the instructions unfused), lowered by
+    /// one at each it answered. At [`FUSE_GIVE_UP`] the site drops the
+    /// shape (see [`global_type_test`]).
+    fuse_miss: u8,
+    /// How many of the site's shapes, widest first, were dropped that
+    /// way: the next fill starts after them.
+    fuse_skip: u8,
+}
+
+/// [`GlobalCache::fuse`]: `type(local)`, with [`GlobalCache::fuse_arg`]
+/// naming a comparison against the one spec.
+const FUSE_TYPE: u8 = 1;
+/// [`GlobalCache::fuse`]: `isinstance(local, spec)`, or of a tuple
+/// display of specs.
+const FUSE_ISINSTANCE: u8 = 2;
+/// [`GlobalCache::fuse`]: `T(local)` of a builtin type with a one-argument
+/// constructor that runs no code for plain arguments (`bool(x)`,
+/// `int(x)`, `str(x)`; `crate::seqiter::type_site_quick`'s, as an address
+/// in the first spec). A [`GlobalCache::fuse_arg`] of one is `bool`, which
+/// also answers what a truth test answers in place.
+const FUSE_QUICK: u8 = 3;
+/// What a declined pass adds to [`GlobalCache::fuse_miss`], and where the
+/// site gives the shape up: one that declines more than a pass in nine
+/// costs more in attempts than it saves.
+const FUSE_DECLINE: u8 = 8;
+const FUSE_GIVE_UP: u8 = 96;
+/// [`GlobalCache::fuse_arg`] of a fused `type(local)`: `is`, `is not`,
+/// `==`, `!=` against the spec.
+const FUSE_IS: u8 = 1;
+const FUSE_IS_NOT: u8 = 2;
+const FUSE_EQ: u8 = 3;
+const FUSE_NE: u8 = 4;
+/// `type(local) in (A, B)` and `not in`, over a tuple display of two to
+/// four specs: the count is added to these.
+const FUSE_IN: u8 = 8;
+const FUSE_NOT_IN: u8 = 16;
+/// The most operands a fused type test names.
+const FUSE_SPECS: usize = 4;
+
+/// The answer of the type test the site fuses over its local (see
+/// `h_load_global`): `type(x)`, `type(x) is C` (or `is not`, `==`, `!=`,
+/// the last two for classes whose metaclass is `type`, which compare by
+/// identity), `isinstance(x, C)` and `isinstance(x, (C, D))` as
+/// [`Interpreter::core_isinstance_pair`] answers them. Nothing is pushed
+/// or released: the operands are read where they lie. `None` declined (an
+/// unbound local, a spec that isn't a class, a check that would run code).
+///
+/// # Safety
+///
+/// As [`h_global`]'s, the site's guards holding (its specs' addresses are
+/// entries of the namespaces the stamps prove unmoved).
+#[inline(always)]
+unsafe fn type_test<const QUICK: bool>(st: &State, site: &GlobalCache) -> Option<Object> {
+    // SAFETY: the caller's contract; a local's index was checked against
+    // the code's count when the shape was found.
+    unsafe {
+        let operand = |spec: u64| -> &Object {
+            if spec & 1 == 1 {
+                &*st.locals.add((spec >> 1) as usize)
+            } else {
+                &*(spec as *const Object)
+            }
+        };
+        let x = &*st.locals.add(site.len_of as usize - 1);
+        if matches!(x, Object::Unbound) {
+            return None;
+        }
+        if QUICK && site.fuse == FUSE_QUICK {
+            return quick_call(st, site, x);
+        }
+        if site.fuse == FUSE_TYPE {
+            if site.fuse_arg == 0 {
+                return Some(Object::Type(match x {
+                    Object::Instance(inst) => inst.cls_shared(),
+                    x => crate::builtins::class_of(x),
+                }));
+            }
+            // `type(x) in (A, B)`: an identical class answers at once, as
+            // the membership test's identity check does; with none, the
+            // answer is no where every comparison is by identity.
+            if site.fuse_arg >= FUSE_IN {
+                let negate = site.fuse_arg >= FUSE_NOT_IN;
+                let n = (site.fuse_arg & (FUSE_IN - 1)) as usize;
+                let held;
+                let cls: &crate::types::TypeObject = match x {
+                    Object::Instance(inst) => inst.cls_raw(),
+                    x => {
+                        held = crate::builtins::class_of(x);
+                        &held
+                    }
+                };
+                // (Whether every comparison so far was by identity alone:
+                // one that isn't runs a metaclass's `__eq__`.)
+                let cls_plain = crate::class_eq_is_identity(cls);
+                let mut plain = true;
+                for &spec in &site.specs[..n] {
+                    let Object::Type(want) = operand(spec) else {
+                        return None;
+                    };
+                    if std::ptr::eq(cls, Rc::as_ptr(want)) {
+                        return plain.then_some(Object::Bool(!negate));
+                    }
+                    plain &= cls_plain && crate::class_eq_is_identity(want);
+                }
+                return plain.then_some(Object::Bool(negate));
+            }
+            let Object::Type(want) = operand(site.specs[0]) else {
+                return None;
+            };
+            let by_identity = site.fuse_arg <= FUSE_IS_NOT;
+            let (same, plain) = match x {
+                Object::Instance(inst) => {
+                    let cls = inst.cls_raw();
+                    (
+                        std::ptr::eq(cls, Rc::as_ptr(want)),
+                        by_identity || crate::class_eq_is_identity(cls),
+                    )
+                }
+                x => {
+                    let cls = crate::builtins::class_of(x);
+                    (
+                        Rc::ptr_eq(&cls, want),
+                        by_identity || crate::class_eq_is_identity(&cls),
+                    )
+                }
+            };
+            // (`==` of two classes is identity only while their metaclasses
+            // keep `type`'s own: one may define its own.)
+            if !plain || !(by_identity || crate::class_eq_is_identity(want)) {
+                return None;
+            }
+            let negate = matches!(site.fuse_arg, FUSE_IS_NOT | FUSE_NE);
+            return Some(Object::Bool(same != negate));
+        }
+        // In order, as `isinstance` asks a tuple: the first match answers,
+        // and a class before it that can't answer here is the full call's.
+        for &spec in &site.specs[..site.fuse_arg as usize] {
+            let spec = operand(spec);
+            let Object::Type(cls) = spec else {
+                return None;
+            };
+            // (An instance of exactly the class, as `isinstance` asks
+            // before anything else.)
+            if matches!(x, Object::Instance(inst) if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(cls)))
+            {
+                return Some(Object::Bool(true));
+            }
+            match Interpreter::core_isinstance_pair(x, spec)? {
+                Ok(Object::Bool(true)) => return Some(Object::Bool(true)),
+                Ok(Object::Bool(false)) => {}
+                _ => return None,
+            }
+        }
+        Some(Object::Bool(false))
+    }
+}
+
+/// [`h_global`] at a site whose cache holds a fused type test (see
+/// [`GlobalCache::fuse`]), the namespaces matching: the answer pushed,
+/// past the shape; anything else through the miss, which runs it unfused.
+#[inline(never)]
+unsafe fn global_type_test(st: *mut State, c: *mut GlobalCache) -> u32 {
+    // SAFETY: as `h_global`'s.
+    unsafe {
+        let site = &mut *c;
+        let st_ref = &mut *st;
+        if !st_ref.depth_cell.is_null() {
+            // (A type test runs nothing and releases nothing.)
+            if let Some(v) = type_test::<false>(st_ref, site) {
+                if site.fuse_miss != 0 {
+                    site.fuse_miss -= 1;
+                }
+                let len = site.len as usize;
+                st_ref.stack.add(len).write(v);
+                st_ref.len = len + 1;
+                st_ref.last = site.pc as usize + site.fuse_span as usize;
+                st_ref.pc = st_ref.last + 1;
+                return LEFT_DISPATCH;
+            }
+            return fuse_declined(st_ref, site, true);
+        }
+        fuse_declined(st_ref, site, false)
+    }
+}
+
+/// [`global_type_test`] at a site that fuses a builtin type's call (see
+/// [`FUSE_QUICK`]).
+#[inline(never)]
+unsafe fn global_quick_call(st: *mut State, c: *mut GlobalCache) -> u32 {
+    // SAFETY: as `h_global`'s; `len_of` names one of the code's locals.
+    unsafe {
+        let site = &mut *c;
+        let st_ref = &mut *st;
+        if !st_ref.depth_cell.is_null() {
+            let x = &*st_ref.locals.add(site.len_of as usize - 1);
+            let r = if matches!(x, Object::Unbound) {
+                None
+            } else {
+                quick_call(st_ref, site, x)
+            };
+            if let Some(v) = r {
+                if site.fuse_miss != 0 {
+                    site.fuse_miss -= 1;
+                }
+                let len = site.len as usize;
+                st_ref.stack.add(len).write(v);
+                st_ref.len = len + 1;
+                st_ref.last = site.pc as usize + site.fuse_span as usize;
+                st_ref.pc = st_ref.last + 1;
+                // (A leaf the truth test ran may have released something
+                // with a finalizer.)
+                return if (*st_ref.maybe_dead).get() {
+                    LEFT_MARKED
+                } else {
+                    LEFT_DISPATCH
+                };
+            }
+            return fuse_declined(st_ref, site, true);
+        }
+        fuse_declined(st_ref, site, false)
+    }
+}
+
+/// A fused shape's pass that didn't answer: the global pushed, for the
+/// shape's instructions to run as they stand. A shape that keeps
+/// declining (`counted` passes) is dropped, and the next load fills the
+/// cache again past it.
+///
+/// # Safety
+///
+/// As [`h_global`]'s, the site's guards holding.
+#[inline(never)]
+unsafe fn fuse_declined(st: &mut State, site: &mut GlobalCache, counted: bool) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if counted {
+            site.fuse_miss = site.fuse_miss.saturating_add(FUSE_DECLINE);
+            if site.fuse_miss >= FUSE_GIVE_UP {
+                site.fuse_skip = site.fuse_skip.saturating_add(1);
+                site.fuse_miss = 0;
+                site.globals = 0;
+            }
+        }
+        st.stack
+            .add(site.len as usize)
+            .write(crate::clone_hot(&*(site.value as *const Object)));
+        PUSHED
+    }
+}
+
+/// [`type_test`] of a site that fuses a builtin type's call over its
+/// local `x` (see [`FUSE_QUICK`]): the call's result, or `None` for an
+/// argument it doesn't build from in place (the full call's).
+///
+/// # Safety
+///
+/// As [`type_test`]'s.
+#[inline(never)]
+unsafe fn quick_call(st: &State, site: &GlobalCache, x: &Object) -> Option<Object> {
+    // SAFETY: the caller's contract; the constructor's address was stored
+    // from the function itself.
+    unsafe {
+        let quick: fn(&Object) -> Option<Object> =
+            std::mem::transmute(site.specs[0] as usize as *const ());
+        quick(x).or_else(|| {
+            if site.fuse_arg != 1 {
+                return None;
+            }
+            Some(Object::Bool(match x {
+                Object::Instance(_) => (*st.interp).leaf_instance_truth(x)?,
+                Object::ByteArray(b) => !b.peek()?.is_empty(),
+                Object::FrozenSet(set) => !set.is_empty(),
+                Object::Long(b) => b.sign() != num_bigint::Sign::NoSign,
+                Object::Function(_)
+                | Object::Builtin(_)
+                | Object::BoundMethod(_)
+                | Object::Module(_) => true,
+                x => native_truth_rest(x)?,
+            }))
+        })
+    }
 }
 
 /// Where the frame's namespaces, the interpreter's missing-globals flag
@@ -12951,9 +13433,14 @@ pub(crate) struct AttrSite {
     /// Which pseudo-slot the site's name is: [`EXC_SLOT_ARGS`], an
     /// [`crate::types::ExcTail`] plus one, or [`EXC_SLOT_OTHER`].
     exc_which: Cell<u8>,
-    /// Whether the site reads `__name__` or `__qualname__` (a class's name
-    /// read off `type(x)`, see [`attr_stack_slow`]).
+    /// Whether the site reads `__name__`, `__qualname__`, `__module__` or
+    /// `__mro__` (a class's name or links read off `type(x)`, see
+    /// [`attr_stack_slow`]).
     type_name: bool,
+    /// Which of the names a class answers by its own memo the site reads
+    /// (a `crate::types::quick_name_kind`, see
+    /// `TypeObject::name_quick`); `0` for any other.
+    quick_name: u8,
     /// Whether the site reads `__name__` (a class's own name by its stamp,
     /// see `TypeObject::own_name_quick`).
     own_name: bool,
@@ -14939,7 +15426,13 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
         let slot = site.slot as usize;
         match &*at {
             Object::Type(cls) => {
-                if let Some(v) = type_attr_memo(site, cls) {
+                // (A name the class answers by its own memo, at a site
+                // that reads it off several classes.)
+                let quick = match site.quick_name {
+                    0 => None,
+                    kind => cls.name_quick(kind),
+                };
+                if let Some(v) = quick.or_else(|| type_attr_memo(site, cls)) {
                     (*st).stack.add(slot).write(v);
                     return 0;
                 }
@@ -15205,6 +15698,10 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
             Object::Type(cls) if s.own_name => {
                 cls.own_name_quick().or_else(|| type_attr_memo(s, cls))
             }
+            // (Or its qualified name, module or MRO, by the class's memo.)
+            Object::Type(cls) if s.quick_name != 0 => cls
+                .name_quick(s.quick_name)
+                .or_else(|| type_attr_memo(s, cls)),
             Object::Type(cls) => type_attr_memo(s, cls),
             // A module's value the site noted (`os.path`).
             Object::Module(m) => attr_hit(s, &*at)
@@ -16316,7 +16813,9 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                     // (Memoized as the full read does, so a site that sees
                     // one class answers in `h_attr_stack` from then on;
                     // not a name the class's own stamp answers there.)
-                    if !(site.own_name && cls.own_name_stands()) {
+                    if !(site.own_name && cls.own_name_stands()
+                        || site.quick_name != 0 && cls.name_quick(site.quick_name).is_some())
+                    {
                         type_name_note(site, cls, &v);
                     }
                     if receiver_leaves(at, v) {
@@ -28532,6 +29031,54 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         {
             starts[pc + 4] = true;
         }
+        // A global's fused `type(local) is C` (or `==`) continues after
+        // its comparison (see `h_load_global`).
+        if ins.op == OpCode::LoadGlobal
+            && pc + 6 < n
+            && code
+                .names
+                .get(ins.arg as usize)
+                .is_some_and(|s| &**s == "type")
+            && code.instructions[next].op == OpCode::PushNull
+            && code.instructions[pc + 2].op == OpCode::LoadFast
+            && code.instructions[pc + 3].op == OpCode::Call
+            && matches!(
+                code.instructions[pc + 4].op,
+                OpCode::LoadGlobal | OpCode::LoadFast
+            )
+            && matches!(
+                code.instructions[pc + 5].op,
+                OpCode::IsOp | OpCode::CompareOp
+            )
+        {
+            starts[pc + 6] = true;
+        }
+        // Or its fused `type(local) in (A, B)`, after the membership
+        // test.
+        if ins.op == OpCode::LoadGlobal
+            && code
+                .names
+                .get(ins.arg as usize)
+                .is_some_and(|s| &**s == "type")
+            && code.instructions[next].op == OpCode::PushNull
+            && code.instructions.get(pc + 2).map(|i| i.op) == Some(OpCode::LoadFast)
+            && code.instructions.get(pc + 3).map(|i| i.op) == Some(OpCode::Call)
+        {
+            let spec = |k: usize| {
+                matches!(
+                    code.instructions.get(k).map(|i| i.op),
+                    Some(OpCode::LoadGlobal | OpCode::LoadFast)
+                )
+            };
+            let k = (0..4).take_while(|&k| spec(pc + 4 + k)).count();
+            if k > 1
+                && code.instructions.get(pc + 4 + k).map(|i| i.op) == Some(OpCode::BuildTuple)
+                && code.instructions.get(pc + 5 + k).map(|i| i.op) == Some(OpCode::ContainsOp)
+                && pc + 6 + k < n
+            {
+                starts[pc + 6 + k] = true;
+            }
+        }
         // A global's fused class-constant read continues after its
         // `LOAD_ATTR`.
         if ins.op == OpCode::LoadGlobal
@@ -34604,7 +35151,17 @@ impl<'a> Lower<'a> {
                 .code
                 .names
                 .get(self.code.instructions[pc].arg as usize)
-                .is_some_and(|n| matches!(n.as_str(), "__name__" | "__qualname__")),
+                .is_some_and(|n| {
+                    matches!(
+                        n.as_str(),
+                        "__name__" | "__qualname__" | "__module__" | "__mro__"
+                    )
+                }),
+            quick_name: self
+                .code
+                .names
+                .get(self.code.instructions[pc].arg as usize)
+                .map_or(0, |n| crate::types::quick_name_kind(n)),
             own_name: self
                 .code
                 .names

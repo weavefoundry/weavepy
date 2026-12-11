@@ -7871,6 +7871,55 @@ branch and pull request.
     (2.2 times), `IntEnum` comparisons (1.58 times), `Sequence`'s mixin
     `__contains__` and `__reversed__` (1.5 times), `f.__defaults__`
     (a new tuple each read) and bound-method attribute reads.
+  - Batch 52 (2026-12-10) came from a sweep of the type-check idioms
+    (54 cases: `type(x) is C`, `isinstance`, `hasattr`, `getattr` with
+    a default, `callable`, `bool`, reads of a class's names). The
+    frame JIT's load of the global `type` or `isinstance` whose
+    argument is a local now answers the whole test from the load's own
+    cache, past the call and the comparison: `type(x)`, `type(x) is C`
+    and `is not`, `== C` and `!= C` where both classes compare by
+    identity, `type(x) in (A, B)` of up to four, `isinstance(x, C)` and
+    `isinstance(x, (A, B))` of up to four, the classes read through the
+    constants and the namespace entries the load's stamps prove unmoved.
+    Each had pushed the builtin, made a call through the leaf table and
+    then compared. A builtin type called on a local (`bool(x)`,
+    `int(x)`, `float(x)`, `str(x)`, `tuple(x)`, `list(x)`) is fused the
+    same way where the type has a constructor that runs no code. A pass
+    the shape can't answer pushes the global and runs the instructions
+    as they stand; a shape that keeps declining is dropped for the next
+    narrower one. The truth of an instance asks its class's own
+    always-true verdict first, where instances of several classes in
+    turn changed the one answer the interpreter kept at every test. A
+    `hasattr` or a `getattr` with a default that misses a dunder is
+    answered from a verdict kept on the class: for a builtin value
+    (`hasattr([], "__wrapped__")`), for a Python class's instance the
+    class's own verdict leaves open (one with a builtin base), for a
+    builtin exception's instance, for a Python function's bound method
+    and for a builtin function. Each of these had raised and caught an
+    `AttributeError`. `hasattr(f, "__call__")` of a function, a
+    builtin, a method or a plain class is answered at once, and so is
+    `getattr(x, "__class__")`. `type(x).__qualname__`, `.__module__`
+    and `.__mro__` at a site that sees many classes are kept per class,
+    valid while the class and its metaclass stand unchanged, where each
+    class in turn replaced the site's one memo. Instructions an item in
+    the container, before, after and CPython 3.14's: `type(v) is int`
+    448, 309 (256); `type(v) == str` 780, 389 (362); `type(v) in (int,
+    float)` 1,170, 439 (709); `isinstance(v, str)` 489, 384 (287);
+    `isinstance(v, (int, str))` 1,016, 635 (932); `isinstance(v, (C,
+    D))` 1,038, 553 (875); `isinstance(v, type)` 695, 335 (294);
+    `isinstance(v, B)` 500, 396 (382); `bool(v)` 739, 305 (301); `not
+    v` 289, 185 (184); `getattr(v, "__class__")` 2,069, 518 (460);
+    `getattr(v, "missing", None)` 1,014, 673 (470); `type(v).__mro__`
+    1,682, 583 (344); `type(v).__module__` 1,510, 436 (431);
+    `type(v).__qualname__` 1,182, 450 (539); `hasattr(v, "__iter__")`
+    over mixed values 2,063, 632 (527); of a list 4,151, 493 (677); of
+    an exception 4,750, 711 (379); of a builtin function 3,280, 610
+    (373); `hasattr(v, "__len__")` 1,333, 640 (527); `hasattr(v,
+    "__call__")` 1,077, 634 (452). What the sweep left: `callable(v)`
+    (378 against 236), `hash` of an instance (623 against 414),
+    `hasattr` of a builtin's bound method (it still raises), and the
+    floor of the fused tests themselves, where the loop and the
+    helper's entry are most of what remains.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

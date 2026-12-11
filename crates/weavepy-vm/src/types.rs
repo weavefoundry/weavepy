@@ -298,9 +298,43 @@ pub(crate) enum Verdict {
     /// `__length_hint__` (see `stdlib::itertools_mod::drains_as_core`);
     /// `name` unused.
     CoreDrains = 34,
+    /// An instance of the class that itself holds nothing under the
+    /// dunder `name` answered it with `AttributeError`, under the default
+    /// attribute access and with no class attribute of that name: nothing
+    /// a builtin base supplies stands in for it either (an exception
+    /// class, whose bases answer some dunders natively, asked
+    /// `hasattr(e, "__iter__")`). Recorded like
+    /// [`Self::TypeAttrMissing`]; see `probed_miss_class`.
+    ProbedMissing = 35,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
+
+/// [`TypeObject::name_quick`]'s memo: the class's and its metaclass's
+/// stamps, the strings `__qualname__` and `__module__` read as, and
+/// whether `__mro__` reads the class's links.
+#[derive(Default)]
+struct QuickNames {
+    ver: u64,
+    meta: u64,
+    qualname: Option<Object>,
+    module: Option<Object>,
+    mro: bool,
+}
+
+pub(crate) const QUICK_QUALNAME: u8 = 1;
+pub(crate) const QUICK_MODULE: u8 = 2;
+pub(crate) const QUICK_MRO: u8 = 3;
+
+/// Which of [`TypeObject::name_quick`]'s names `name` is (`0`: none).
+pub(crate) fn quick_name_kind(name: &str) -> u8 {
+    match name {
+        "__qualname__" => QUICK_QUALNAME,
+        "__module__" => QUICK_MODULE,
+        "__mro__" => QUICK_MRO,
+        _ => 0,
+    }
+}
 
 /// A class's attribute version ([`TypeObject::attr_version`]): an
 /// [`AttrVersion`] that also knows whether anything may have remembered
@@ -1694,6 +1728,10 @@ pub struct TypeObject {
     /// [`Self::own_name_quick`]); `0` (no version) until then. (A rename
     /// adds that entry, which moves the version whoever has seen it.)
     pub plain_name: Cell<u64>,
+    /// What `cls.__qualname__`, `cls.__module__` and `cls.__mro__` were
+    /// found to read through `type`'s own access (see
+    /// [`Self::name_quick`]).
+    quick_names: RefCell<QuickNames>,
     /// For an exact builtin type whose call, for some arguments, runs no
     /// Python code and has no effect beyond building the object
     /// (`io.BytesIO()`, `threading.Lock()`, `object()`): that call, or
@@ -2220,6 +2258,7 @@ impl TypeObject {
             framed_ctor: Cell::new(0),
             store_ctor: Cell::new(0),
             plain_name: Cell::new(0),
+            quick_names: RefCell::new(QuickNames::default()),
             pure_new: Cell::new(None),
             pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
@@ -2760,6 +2799,67 @@ impl TypeObject {
         self.plain_name.set(self.attr_version.stamp());
     }
 
+    /// The stamp of the class's metaclass (`0` without one): what a read
+    /// of the class's own attribute asks first.
+    #[inline]
+    fn meta_stamp(&self) -> u64 {
+        // SAFETY: GIL-serialized raw read; the reference ends with the
+        // read.
+        unsafe { (*self.metaclass.as_ptr()).as_ref() }.map_or(0, |m| m.attr_version.stamp())
+    }
+
+    /// `cls.__qualname__`, `cls.__module__` or `cls.__mro__` (a
+    /// [`quick_name_kind`]) of a class found to read it through `type`'s
+    /// own access at its and its metaclass's current versions, with no
+    /// lookup: a site that reads it off many classes (`type(x).__module__`
+    /// in a serializer's or a logger's dispatch) has no one class to
+    /// memoize. (Any store of a dunder name moves the class's version,
+    /// seen or not, and the links tuple is checked against the links at
+    /// each read.)
+    #[inline]
+    pub(crate) fn name_quick(&self, kind: u8) -> Option<Object> {
+        let q = self.quick_names.try_borrow().ok()?;
+        if q.ver == 0
+            || q.ver != self.attr_version.stamp()
+            || q.meta != self.meta_stamp()
+            || crate::capi_watchers::types_active()
+        {
+            return None;
+        }
+        match kind {
+            QUICK_QUALNAME => q.qualname.clone(),
+            QUICK_MODULE => q.module.clone(),
+            QUICK_MRO if q.mro => self.links_tuple(false),
+            _ => None,
+        }
+    }
+
+    /// Note what the read [`Self::name_quick`] answers gave at the class's
+    /// current version (the caller found the metaclass to leave the name
+    /// to `type`).
+    pub(crate) fn note_name_quick(&self, kind: u8, value: &Object) {
+        let (ver, meta) = (self.attr_version.stamp(), self.meta_stamp());
+        if ver == 0 {
+            return;
+        }
+        let Ok(mut q) = self.quick_names.try_borrow_mut() else {
+            return;
+        };
+        if q.ver != ver || q.meta != meta {
+            *q = QuickNames {
+                ver,
+                meta,
+                ..QuickNames::default()
+            };
+        }
+        match (kind, value) {
+            (QUICK_QUALNAME, Object::Str(_)) => q.qualname = Some(value.clone()),
+            (QUICK_MODULE, Object::Str(_)) => q.module = Some(value.clone()),
+            (QUICK_MRO, Object::Tuple(_)) => q.mro = true,
+            _ => {}
+        }
+    }
+
     pub(crate) fn interned_names(&self, qualified: bool) -> Object {
         // (The name itself never changes: its memo, once made, stands.)
         if !qualified {
@@ -3156,12 +3256,10 @@ impl TypeObject {
 
     /// Whether [`Self::metaclass_or_type`] is `type` itself, without
     /// cloning the metaclass handle.
+    #[inline]
     pub fn metaclass_is_type(&self) -> bool {
-        let ext = self.c_ext_ptr.get();
-        if ext != 0 {
-            if let Some(h) = METACLASS_DRIFT_HOOK.get() {
-                h(ext, self);
-            }
+        if self.c_ext_ptr.get() != 0 {
+            self.metaclass_drift();
         }
         // (A read between instructions settles without a borrow guard.)
         // SAFETY: the view ends before anything else runs.
@@ -3170,6 +3268,25 @@ impl TypeObject {
                 .as_ref()
                 .is_none_or(|m| Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_));
         }
+        self.metaclass_is_type_guarded()
+    }
+
+    /// [`Self::metaclass_is_type`]'s re-check of a readied C type's live
+    /// metaclass (see [`Self::metaclass_or_type`]), out of line: the
+    /// common class has no C struct, and the test then saves no register.
+    #[cold]
+    #[inline(never)]
+    fn metaclass_drift(&self) {
+        if let Some(h) = METACLASS_DRIFT_HOOK.get() {
+            h(self.c_ext_ptr.get(), self);
+        }
+    }
+
+    /// [`Self::metaclass_is_type`] while something holds the metaclass
+    /// cell: through a guard.
+    #[cold]
+    #[inline(never)]
+    fn metaclass_is_type_guarded(&self) -> bool {
         let ty = &crate::builtin_types::builtin_types().type_;
         match self.metaclass.borrow().as_ref() {
             Some(m) => Rc::ptr_eq(m, ty),

@@ -26834,11 +26834,27 @@ impl Interpreter {
 
     /// The core loop's `isinstance(obj, cls)` (the leaf kind's settled
     /// shapes, see `leaf_builtin_call`); `None` declines untouched.
-    #[inline(never)]
+    #[inline]
     fn core_isinstance(ops: &[Object]) -> Option<Result<Object, RuntimeError>> {
         let [obj, spec] = ops else {
             return None;
         };
+        Self::core_isinstance_pair(obj, spec)
+    }
+
+    /// [`Self::core_isinstance`] of the two operands wherever they lie.
+    #[inline(never)]
+    pub(crate) fn core_isinstance_pair(
+        obj: &Object,
+        spec: &Object,
+    ) -> Option<Result<Object, RuntimeError>> {
+        // A class against `type` itself: every class is an instance of a
+        // metaclass, and every metaclass derives from `type`.
+        if let (Object::Type(_), Object::Type(cls)) = (obj, spec) {
+            if Rc::ptr_eq(cls, &builtin_types().type_) {
+                return Some(Ok(Object::Bool(true)));
+            }
+        }
         // An instance of one class: its exact class (as `isinstance` asks
         // first, before any `__instancecheck__`), its class's MRO, or an
         // ABC's cached verdict. A miss is left to the full check, which
@@ -36917,6 +36933,12 @@ impl Interpreter {
         if matches!(&*self.core_truth.borrow(), Some((v, NativeTruth::AlwaysTrue)) if *v == ver) {
             return Some(true);
         }
+        // (Instances of several such classes in turn, each by its class's
+        // own verdict, where the one answer kept here changed hands at
+        // every test.)
+        if instance_always_true(inst) {
+            return Some(true);
+        }
         if crate::object::exotic_str_keys_possible() {
             return None;
         }
@@ -39337,8 +39359,55 @@ impl Interpreter {
         if crate::object::exotic_str_keys_possible() {
             return None;
         }
+        // `getattr(x, "__class__")`: the class of a value that isn't an
+        // instance or a class (as the full read answers first), and of an
+        // instance `object`'s descriptor answers for.
+        if name == "__class__" {
+            let cls = match recv {
+                Object::Instance(inst) => (inst.c_body.get() == 0
+                    && inst.cls_raw().class_read_is_plain())
+                .then(|| inst.cls()),
+                Object::Type(_) => None,
+                recv => Some(crate::builtins::class_of(recv)),
+            };
+            if let Some(cls) = cls {
+                return Some(if probe {
+                    Object::Bool(true)
+                } else {
+                    Object::Type(cls)
+                });
+            }
+        }
+        // `hasattr(f, "__call__")` of a function, a builtin, a bound
+        // method or a class under `type`: every one is callable through
+        // its type's own `__call__`.
+        if probe
+            && name == "__call__"
+            && match recv {
+                Object::Function(_) | Object::Builtin(_) | Object::BoundMethod(_) => true,
+                Object::Type(t) => t.c_ext_ptr.get() == 0 && t.metaclass_is_type(),
+                _ => false,
+            }
+        {
+            return Some(Object::Bool(true));
+        }
         let inst = match recv {
             Object::Instance(inst) => inst,
+            // A Python function's bound method, the function storing
+            // nothing under the name: the default for a name the full
+            // read found its types to lack (`hasattr(callback,
+            // "__wrapped__")`).
+            //
+            // A builtin function likewise, for a name none answers of
+            // itself (`hasattr(len, "__wrapped__")`, `hasattr(f,
+            // "__code__")` of one).
+            Object::BoundMethod(_) | Object::Builtin(_) => {
+                let d = default?;
+                let c = method_miss_class(recv, name, Some(SharedStr::hash_cached(name_obj)))?;
+                return (c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name)
+                    == Some(true))
+                .then(|| d.clone());
+            }
             // A function's stored attribute (`__doc__` once read,
             // `__wrapped__`), or with a default one the full read found
             // missing (`inspect`'s `getattr(func, "__signature__", None)`).
@@ -39469,13 +39538,15 @@ impl Interpreter {
                 };
             }
             // A built-in value's class the full path found has no such
-            // attribute (`enum`'s `hasattr(1, "__get__")`).
+            // attribute (`enum`'s `hasattr(1, "__get__")`), or, for
+            // `hasattr`, found to have it (`hasattr(xs, "__iter__")`).
             _ => {
-                let d = default?;
                 let c = builtin_value_class(recv)?;
-                return (c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name)
-                    == Some(true))
-                .then(|| d.clone());
+                return match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) {
+                    Some(true) => default.cloned(),
+                    Some(false) if probe => Some(Object::Bool(true)),
+                    _ => None,
+                };
             }
         };
         // A dunder nothing supplies (`copy`'s `__deepcopy__` probe): the
@@ -39483,6 +39554,20 @@ impl Interpreter {
         if name.starts_with("__") {
             if let Some(d) = default.filter(|_| attr_certainly_missing(recv, name)) {
                 return Some(d.clone());
+            }
+            // `hasattr(obj, "__iter__")` of an instance whose class
+            // defines the method in Python: there to bind under the
+            // default attribute access, whatever the instance holds.
+            if probe {
+                let cls = inst.cls_raw();
+                if cls.native_kind.get() == 0
+                    && inst.c_body.get() == 0
+                    && Self::default_getattribute(cls)
+                    && !cls.is_super_proxy_type()
+                    && matches!(cls.lookup(name), Some(Object::Function(_)))
+                {
+                    return Some(Object::Bool(true));
+                }
             }
             if let Some(v) = Self::leaf_plain_class_dunder(inst, name) {
                 return Some(v);
@@ -41790,6 +41875,13 @@ impl Interpreter {
                 return Some(v);
             }
         }
+        // (Or one found to read through `type`'s own access.)
+        let quick = crate::types::quick_name_kind(name);
+        if quick != 0 {
+            if let Some(v) = cls.name_quick(quick) {
+                return Some(v);
+            }
+        }
         let plain_meta = Self::plain_metaclass(cls);
         if !plain_meta {
             // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
@@ -41812,7 +41904,11 @@ impl Interpreter {
             "__class__" => return Some(Object::Type(cls.metaclass_or_type())),
             // (`type_mro_get`: a class still being made has none, which the
             // full path answers.)
-            "__mro__" => return cls.links_tuple(false),
+            "__mro__" => {
+                let v = cls.links_tuple(false)?;
+                cls.note_name_quick(quick, &v);
+                return Some(v);
+            }
             // (A class made with a tuple subclass of bases keeps that object;
             // its dict says so.)
             "__bases__" => {
@@ -41840,15 +41936,17 @@ impl Interpreter {
             "__annotations__" => return Self::type_own_annotations(cls),
             // The class's own entry, when it's a string.
             "__module__" => {
-                return match cls
+                let v = match cls
                     .dict
                     .try_borrow()
                     .ok()?
                     .get(&code_name_key(code, name_idx)?)
                 {
-                    Some(v @ Object::Str(_)) => Some(v.clone()),
-                    _ => None,
+                    Some(v @ Object::Str(_)) => v.clone(),
+                    _ => return None,
                 };
+                cls.note_name_quick(quick, &v);
+                return Some(v);
             }
             _ => {}
         }
@@ -41858,12 +41956,21 @@ impl Interpreter {
             .ok()?
             .get(&code_name_key(code, name_idx)?)
         {
-            Some(v @ Object::Str(_)) => return Some(v.clone()),
+            Some(v @ Object::Str(_)) => {
+                let v = v.clone();
+                cls.note_name_quick(quick, &v);
+                return Some(v);
+            }
             entry => entry.is_none(),
         };
         let v = cls.interned_names(name == "__qualname__");
         if own && plain_meta && absent {
             cls.note_own_name();
+        }
+        // (An entry that isn't a string is a descriptor's or the full
+        // path's to answer at each read.)
+        if absent {
+            cls.note_name_quick(quick, &v);
         }
         Some(v)
     }
@@ -57401,8 +57508,9 @@ impl Interpreter {
                 return Ok(args[2].clone());
             }
         }
-        let value_class =
-            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name, None));
+        let value_class = builtin_value_class(&args[0])
+            .or_else(|| function_miss_class(&args[0], &name, None))
+            .or_else(|| method_miss_class(&args[0], &name, None));
         if let Some(c) = &value_class {
             if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) == Some(true) {
                 return Ok(args[2].clone());
@@ -57417,6 +57525,7 @@ impl Interpreter {
                 if let Some(c) = value_class {
                     c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, true);
                 }
+                record_probed_miss(&args[0], &name);
                 Ok(args[2].clone())
             }
             Err(e) => Err(e),
@@ -57463,15 +57572,27 @@ impl Interpreter {
                 return Ok(Object::Bool(false));
             }
         }
-        let value_class =
-            builtin_value_class(&args[0]).or_else(|| function_miss_class(&args[0], &name, None));
+        // (A builtin value's attributes are its class's: one found there
+        // is remembered too, as present, for `hasattr` alone.)
+        let present_class = builtin_value_class(&args[0]);
+        let value_class = present_class
+            .clone()
+            .or_else(|| function_miss_class(&args[0], &name, None))
+            .or_else(|| method_miss_class(&args[0], &name, None));
         if let Some(c) = &value_class {
-            if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) == Some(true) {
-                return Ok(Object::Bool(false));
+            match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) {
+                Some(true) => return Ok(Object::Bool(false)),
+                Some(false) if present_class.is_some() => return Ok(Object::Bool(true)),
+                _ => {}
             }
         }
         match self.load_attr(&args[0], &name) {
-            Ok(_) => Ok(Object::Bool(true)),
+            Ok(_) => {
+                if let Some(c) = present_class {
+                    c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, false);
+                }
+                Ok(Object::Bool(true))
+            }
             Err(e) if self.is_attribute_error(&e) => {
                 if let Some(t) = builtin_type {
                     t.verdict_record(crate::types::Verdict::TypeAttrMissing, &name, true);
@@ -57479,6 +57600,7 @@ impl Interpreter {
                 if let Some(c) = value_class {
                     c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, true);
                 }
+                record_probed_miss(&args[0], &name);
                 Ok(Object::Bool(false))
             }
             Err(e) => Err(e),
@@ -92211,8 +92333,98 @@ fn builtin_value_class(obj: &Object) -> Option<Rc<TypeObject>> {
             | Object::Dict(_)
             | Object::Set(_)
             | Object::FrozenSet(_)
+            | Object::Long(_)
+            | Object::Complex(_)
+            | Object::Range(_)
+            | Object::ByteArray(_)
     )
     .then(|| crate::builtins::class_of(obj))
+}
+
+/// The class a full read's miss of the dunder `name` on `obj` may be
+/// remembered on (see `Verdict::ProbedMissing`): a Python class's
+/// instance, with no C body and no payload but a builtin value (whose
+/// attributes are its class's), under the default attribute access with
+/// no `__getattr__`. What such an instance answers then depends on its
+/// class and its own dictionary alone, so a miss the full read found, the
+/// class holding no attribute of the name, stands for every instance
+/// whose dictionary doesn't hold the name either.
+fn probed_miss_class<'a>(obj: &'a Object, name: &str) -> Option<&'a TypeObject> {
+    use crate::types::Dunder;
+    let Object::Instance(inst) = obj else {
+        return None;
+    };
+    if !name.starts_with("__")
+        || inst.c_body.get() != 0
+        || inst
+            .native
+            .get()
+            .is_some_and(|p| builtin_value_class(p).is_none())
+    {
+        return None;
+    }
+    let cls = inst.cls_raw();
+    // (A builtin exception class answers nothing of its own under a
+    // dunder but the fields every exception has, which never miss.)
+    if cls.native_kind.get() != 0
+        || (cls.flags.is_builtin && !cls.flags.is_exception)
+        || cls.c_ext_ptr.get() != 0
+        || cls.is_super_proxy_type()
+        || !Interpreter::default_getattribute(cls)
+        || cls.dunder(Dunder::GetAttr).present()
+    {
+        return None;
+    }
+    Some(cls)
+}
+
+/// Record the miss a full read of `obj.name` just ended in on `obj`'s
+/// class, if it stands for the class (see [`probed_miss_class`]).
+fn record_probed_miss(obj: &Object, name: &str) {
+    let (Some(cls), Object::Instance(inst)) = (probed_miss_class(obj, name), obj) else {
+        return;
+    };
+    if cls.lookup(name).is_none() && inst_dict_misses(inst, name) {
+        cls.verdict_record(crate::types::Verdict::ProbedMissing, name, true);
+    }
+}
+
+/// The method type, when `obj` is a Python function's bound method and
+/// the function stores nothing under `name`: the full read's miss then
+/// depends on the method's and the function's types alone, and is
+/// remembered on the method type (see `Verdict::ValueAttrMissing`).
+fn method_miss_class(obj: &Object, name: &str, hash: Option<i64>) -> Option<Rc<TypeObject>> {
+    match obj {
+        Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+            Object::Function(f) if function_stores_none(f, name, hash) => {
+                Some(crate::builtins::class_of(obj))
+            }
+            _ => None,
+        },
+        // A builtin function holds no attributes of its own: outside the
+        // names its read answers from the function's registration (which
+        // one function has and another of its type lacks), a miss is its
+        // type's.
+        Object::Builtin(_)
+            if !matches!(
+                name,
+                "__qualname__"
+                    | "__objclass__"
+                    | "__doc__"
+                    | "__name__"
+                    | "__module__"
+                    | "__self__"
+                    | "__text_signature__"
+                    | "__get__"
+                    | "__class__"
+                    | "__new__"
+                    | "__call__"
+            ) =>
+        {
+            Some(crate::builtins::class_of(obj))
+        }
+        _ => None,
+    }
 }
 
 /// Whether a built-in subclass instance's payload is known to lack the
@@ -92390,6 +92602,16 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
     if inst.c_body.get() != 0 {
         return false;
     }
+    // A dunder an earlier full read found the class's instances to lack
+    // (an exception's `__iter__`, which the test below leaves open for
+    // any class with a builtin base): missing unless this instance holds
+    // it itself. (Asked where the class's own verdict leaves the answer
+    // open, which a plain class's never does.)
+    let probed = || {
+        probed_miss_class(obj, name).is_some_and(|cls| {
+            cls.verdict_cached(crate::types::Verdict::ProbedMissing, name) == Some(true)
+        }) && inst_dict_misses(inst, name)
+    };
     // A built-in subclass's instance (`class TokenList(list)`) also reads
     // its payload's attributes (`load_attr_instance_default`'s step 3c),
     // which depend on the payload's class and the name alone: a name the
@@ -92397,13 +92619,21 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
     // misses for good. Dunders, which the payload supplies in other ways,
     // never qualify.
     if let Some(payload) = inst.native.get() {
-        if dunder || !payload_class_misses(payload, name) {
+        if dunder {
+            return probed();
+        }
+        if !payload_class_misses(payload, name) {
             return false;
         }
     }
     let cls = inst.cls();
     if cls.native_kind.get() != 0 {
         return false;
+    }
+    // (A builtin exception class's own verdict below is never "missing"
+    // for a dunder, and isn't kept: the earlier read's answer alone.)
+    if dunder && cls.flags.is_builtin && cls.flags.is_exception {
+        return probed();
     }
     // (A builtin class's hook, a weak proxy's among them, may stand in for
     // special cases of the default lookup.)
@@ -92440,7 +92670,10 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
         true
     });
     if !class_missing {
-        return !dunder && slot_member_unset(&cls, inst, name);
+        if dunder {
+            return probed();
+        }
+        return slot_member_unset(&cls, inst, name);
     }
     inst_dict_misses(inst, name)
 }
@@ -108742,20 +108975,31 @@ fn eq_class(o: &Object) -> Option<EqClass> {
             EqClass::Identity
         }
         Object::Type(t) => {
-            if t.c_ext_ptr.get() != 0 {
+            if !class_eq_is_identity(t) {
                 return None;
-            }
-            if !t.metaclass_is_type() {
-                let meta = t.metaclass_or_type();
-                let default = |d: crate::types::DunderInfo| d.object_owner() || d.type_owner();
-                if !default(meta.dunder(Dunder::Eq)) || !default(meta.dunder(Dunder::Ne)) {
-                    return None;
-                }
             }
             EqClass::Identity
         }
         _ => return None,
     })
+}
+
+/// Whether `==` and `!=` of the class `t` are `type`'s own, which compare
+/// by identity: no C struct behind it, and a metaclass that keeps both.
+#[inline]
+pub(crate) fn class_eq_is_identity(t: &TypeObject) -> bool {
+    use crate::types::Dunder;
+    if t.c_ext_ptr.get() != 0 {
+        return false;
+    }
+    if !t.metaclass_is_type() {
+        let meta = t.metaclass_or_type();
+        let default = |d: crate::types::DunderInfo| d.object_owner() || d.type_owner();
+        if !default(meta.dunder(Dunder::Eq)) || !default(meta.dunder(Dunder::Ne)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The value of an instance of a subclass of `int`, `float` or `str` whose
