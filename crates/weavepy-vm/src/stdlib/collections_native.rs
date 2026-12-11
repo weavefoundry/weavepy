@@ -2123,9 +2123,7 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
             }
             all
         }
-        Some(Object::Str(s)) if matches!(maxlen, Object::None) => {
-            s.chars().map(Object::from_char).collect()
-        }
+        Some(Object::Str(s)) if matches!(maxlen, Object::None) => Object::str_chars(s),
         _ => return None,
     };
     let layout = cls.own_slot_layout()?;

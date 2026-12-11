@@ -12320,6 +12320,12 @@ impl PyIterator {
                 if *index >= bytes.len() {
                     return None;
                 }
+                // (An ASCII byte is a whole character.)
+                let b = bytes[*index];
+                if b < 0x80 {
+                    *index += 1;
+                    return Some(Object::Str(SharedStr::ascii_char(b)));
+                }
                 // Advance by one UTF-8 code point.
                 let rest = &s[*index..];
                 let ch = rest.chars().next()?;
@@ -12695,10 +12701,16 @@ impl PyIterator {
                 step,
             } => ((*step > 0 && current < stop) || (*step < 0 && current > stop))
                 .then_some(Object::Int(*current)),
-            PyIterator::Str { s, index } => s
-                .get(*index..)
-                .and_then(|rest| rest.chars().next())
-                .map(Object::from_char),
+            // (An ASCII byte is a whole character wherever it stands: the
+            // table's string for it, with no slice checked or decoded.)
+            PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
+                Some(&b) if b < 0x80 => Some(Object::Str(SharedStr::ascii_char(b))),
+                Some(_) => s
+                    .get(*index..)
+                    .and_then(|rest| rest.chars().next())
+                    .map(Object::from_char),
+                None => None,
+            },
             // (A `bytes` object's items are small ints.)
             PyIterator::Bytes { data, index } => {
                 data.get(*index).map(|&b| Object::Int(i64::from(b)))
@@ -12965,9 +12977,12 @@ impl PyIterator {
             | PyIterator::Bytes { index, .. }
             | PyIterator::ByteArray { index, .. } => *index += 1,
             PyIterator::Range { current, step, .. } => *current = current.wrapping_add(*step),
-            PyIterator::Str { s, index } => match s.get(*index..).and_then(|r| r.chars().next()) {
-                Some(ch) => *index += ch.len_utf8(),
-                None => return false,
+            PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
+                Some(&b) if b < 0x80 => *index += 1,
+                _ => match s.get(*index..).and_then(|r| r.chars().next()) {
+                    Some(ch) => *index += ch.len_utf8(),
+                    None => return false,
+                },
             },
             PyIterator::Reversed {
                 index, owner: None, ..
@@ -13476,7 +13491,7 @@ impl PyIterator {
             }
             PyIterator::Str { s, index } => {
                 let start = (*index).min(s.len());
-                s[start..].chars().map(Object::from_char).collect()
+                Object::str_chars(&s[start..])
             }
             PyIterator::DictKeys {
                 kind,
@@ -17564,55 +17579,21 @@ pub(crate) fn small_bigint_decimal<'a>(
     b: &BigInt,
     buf: &'a mut [u8; SMALL_DECIMAL],
 ) -> Option<&'a str> {
-    const BASE: u64 = 1_000_000_000;
-    let mag = b.magnitude();
-    let digits = mag.iter_u32_digits();
+    let digits = b.magnitude().iter_u32_digits();
     if digits.len() > 4 {
         return None;
     }
-    let mut limbs = [0u32; 4];
-    let mut n = 0;
-    for d in digits {
-        limbs[n] = d;
-        n += 1;
+    // (The magnitude as one 128-bit word, written by the integer
+    // formatter two digits a step; the fold over nine-digit limbs cost
+    // twenty instructions a digit.)
+    let mut v = 0u128;
+    for (k, d) in digits.enumerate() {
+        v |= u128::from(d) << (32 * k);
     }
-    // (`2**128` is under `10**45`: five digits at most.)
-    let mut out = [0u32; 5];
-    let mut m = 0;
-    for &d in limbs[..n].iter().rev() {
-        let mut carry = u64::from(d);
-        for o in &mut out[..m] {
-            let z = (u64::from(*o) << 32) + carry;
-            *o = (z % BASE) as u32;
-            carry = z / BASE;
-        }
-        while carry != 0 {
-            out[m] = (carry % BASE) as u32;
-            m += 1;
-            carry /= BASE;
-        }
-    }
-    let mut at = buf.len();
-    for (k, &d) in out[..m].iter().enumerate() {
-        let mut v = d;
-        if k + 1 == m {
-            while v != 0 {
-                at -= 1;
-                buf[at] = b'0' + (v % 10) as u8;
-                v /= 10;
-            }
-        } else {
-            for _ in 0..9 {
-                at -= 1;
-                buf[at] = b'0' + (v % 10) as u8;
-                v /= 10;
-            }
-        }
-    }
-    if m == 0 {
-        at -= 1;
-        buf[at] = b'0';
-    }
+    let mut text = itoa::Buffer::new();
+    let text = text.format(v).as_bytes();
+    let mut at = buf.len() - text.len();
+    buf[at..].copy_from_slice(text);
     if b.sign() == num_bigint::Sign::Minus {
         at -= 1;
         buf[at] = b'-';
@@ -17884,6 +17865,28 @@ impl Object {
             return Object::Str(SharedStr::ascii_char(ch as u8));
         }
         Object::Str(SharedStr::from(&*ch.encode_utf8(&mut [0; 4])))
+    }
+
+    /// The characters of `s`, each a one-character `str` (what iterating
+    /// the string yields), sized once: the ASCII ones are the shared
+    /// table's entries taken a byte at a time, where collecting the
+    /// decoder's output grew the vector three times for a dozen
+    /// characters and decoded each (`list("hello world")` spent 900 of its
+    /// 2,500 instructions there).
+    pub fn str_chars(s: &str) -> Vec<Object> {
+        let bytes = s.as_bytes();
+        if bytes.is_ascii() {
+            // (The table found once; the slice's known length sizes the
+            // vector and spares each push its room check.)
+            let table = crate::shared_value::small_table();
+            return bytes
+                .iter()
+                .map(|&b| Object::Str(table[usize::from(b)].clone()))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(s.chars().count());
+        out.extend(s.chars().map(Object::from_char));
+        out
     }
 
     /// Build a `str` from a sequence of code points, each a Unicode scalar

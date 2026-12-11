@@ -1107,6 +1107,9 @@ pub enum InlineCache {
     ForIterRange,
     /// `for c in s:` over a `str` iterator (RFC 0058 WS3).
     ForIterStr,
+    /// `for b in data:` over a `bytes` iterator: the step is the general
+    /// one, and the frame JIT reads the kind to step the cursor in line.
+    ForIterBytes,
     /// `for k in d:` / dict-view loops — one shape for keys, values
     /// and items cursors; the step runs the same checked `__next__`
     /// (size/keys-changed guards) as the generic path.
@@ -1344,6 +1347,7 @@ impl InlineCache {
             Self::FuseLoadFastLoadAttr => 53,
             Self::FuseCompareIntPopJump => 54,
             Self::FuseBlocked => 55,
+            Self::ForIterBytes => 56,
         }
     }
 
@@ -1459,6 +1463,7 @@ impl InlineCache {
             53 => Self::FuseLoadFastLoadAttr,
             54 => Self::FuseCompareIntPopJump,
             55 => Self::FuseBlocked,
+            56 => Self::ForIterBytes,
             _ => Self::Empty,
         }
     }
@@ -1954,6 +1959,8 @@ mod atomic_slot_tests {
             InlineCache::ForIterRange,
             InlineCache::ForIterStr,
             InlineCache::ForIterStr,
+            InlineCache::ForIterBytes,
+            InlineCache::ForIterBytes,
             InlineCache::ForIterDict,
             InlineCache::ForIterDict,
             InlineCache::UnpackSequenceTuple,

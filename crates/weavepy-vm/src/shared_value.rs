@@ -1011,7 +1011,7 @@ pub(crate) fn small_table_addr() -> Option<usize> {
 
 /// [`SharedStr::small`]'s strings: the 256 Latin-1 characters by code
 /// point, then the empty string.
-fn small_table() -> &'static [SharedStr; 257] {
+pub(crate) fn small_table() -> &'static [SharedStr; 257] {
     SMALL_TABLE.get_or_init(|| {
         std::array::from_fn(|i| {
             let mut buf = [0; 4];

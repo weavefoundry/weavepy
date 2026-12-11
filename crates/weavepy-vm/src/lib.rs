@@ -16130,6 +16130,19 @@ impl Interpreter {
                                     }
                                     // (Immutable: an exhausted iterator stays so.)
                                     None => {
+                                        // (The site's cache settles on the
+                                        // kind, as a dict's does below:
+                                        // compiled code then steps a byte
+                                        // string's cursor in line.)
+                                        if matches!(
+                                            code.caches.get(pc as u32),
+                                            weavepy_compiler::InlineCache::Empty
+                                        ) {
+                                            code.caches.set(
+                                                pc as u32,
+                                                weavepy_compiler::InlineCache::ForIterBytes,
+                                            );
+                                        }
                                         retire = true;
                                         Object::None
                                     }
@@ -37488,6 +37501,7 @@ impl Interpreter {
                     ("pow", LeafKind::Fast(crate::seqiter::pow_fast)),
                     ("round", LeafKind::Fast(crate::seqiter::round_fast)),
                     ("repr", LeafKind::Fast(crate::seqiter::repr_fast)),
+                    ("ascii", LeafKind::Fast(crate::seqiter::ascii_fast)),
                     ("next", LeafKind::Fast(crate::seqiter::next_fast)),
                     ("hex", LeafKind::Fast(crate::builtins::hex_fast)),
                     ("oct", LeafKind::Fast(crate::builtins::oct_fast)),
@@ -55705,7 +55719,7 @@ impl Interpreter {
         // A `str`'s characters (`list("abc")`, `set(word)`), each made as
         // its iterator makes it, with no iterator stepped.
         if let Object::Str(s) = v {
-            return Ok(s.chars().map(Object::from_char).collect());
+            return Ok(Object::str_chars(s));
         }
         if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
             return Ok(items);
@@ -56727,6 +56741,29 @@ impl Interpreter {
             return Err(type_error(format!(
                 "Cannot specify a default for {name}() with multiple positional arguments"
             )));
+        }
+        // A `str`'s greatest or least character (`max(word)`), with no
+        // key: the extreme byte of ASCII text or code point of any other,
+        // as its one-character string (the characters were collected as
+        // objects and compared through the general comparison, 370
+        // instructions a character).
+        if let ([Object::Str(s)], None) = (args, &key_fn) {
+            let bytes = s.as_bytes();
+            let ch = if bytes.is_ascii() {
+                let b = if want_max {
+                    bytes.iter().copied().max()
+                } else {
+                    bytes.iter().copied().min()
+                };
+                b.map(char::from)
+            } else if want_max {
+                s.chars().max()
+            } else {
+                s.chars().min()
+            };
+            if let Some(ch) = ch {
+                return Ok(Object::from_char(ch));
+            }
         }
         let items: Vec<Object> = if args.len() == 1 {
             self.collect_iterable(&args[0], globals)?
@@ -67883,11 +67920,12 @@ impl Interpreter {
                 self.deopt_for_iter(frame, cache_pc);
                 Ok(false)
             }
-            IC::ForIterStr | IC::ForIterDict => {
+            IC::ForIterStr | IC::ForIterBytes | IC::ForIterDict => {
                 let mut it = it_handle.borrow_mut();
                 let guard_ok = matches!(
                     (cache, &*it),
                     (IC::ForIterStr, crate::object::PyIterator::Str { .. })
+                        | (IC::ForIterBytes, crate::object::PyIterator::Bytes { .. })
                         | (IC::ForIterDict, crate::object::PyIterator::DictKeys { .. })
                 );
                 if !guard_ok {

@@ -5156,7 +5156,7 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             }
             Object::Tuple(items) => out.extend_from_slice(items.get(from..).unwrap_or(&[])),
             // A `str`'s characters (`chain(xs, "ab")`), from the start.
-            Object::Str(t) if from == 0 => out.extend(t.chars().map(Object::from_char)),
+            Object::Str(t) if from == 0 => out.append(&mut Object::str_chars(t)),
             // A `range` of machine ints (`chain(range(a), range(b))`).
             Object::Range(r) if from == 0 && r.big.is_none() => {
                 let (start, stop, step) = (
@@ -5857,6 +5857,29 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
         data
     } else if matches!(src, Object::Set(_) | Object::FrozenSet(_)) {
         crate::setalg::with_set(src, crate::object::SetData::clone)?
+    } else if let Some(bytes) = match src {
+        Object::Str(t) if t.len() <= 64 && t.is_ascii() => Some(t.as_bytes()),
+        _ => None,
+    } {
+        // Short ASCII text (`set(word)`): its distinct characters, told by
+        // a bit each, are the single characters' shared strings placed by
+        // the hashes they keep, in the order they first stand, with no
+        // probe for an equal key (every character was collected, checked
+        // and inserted, a repeated one too: 300 instructions each).
+        let mut seen = 0u128;
+        for &b in bytes {
+            seen |= 1 << b;
+        }
+        let mut data = crate::object::SetData::with_capacity(seen.count_ones() as usize);
+        for &b in bytes {
+            if seen & (1 << b) != 0 {
+                seen &= !(1 << b);
+                let ch = crate::shared_value::SharedStr::ascii_char(b);
+                let hash = crate::shared_value::SharedStr::hash_cached(&ch);
+                data.insert_unique_hashed(hash, crate::object::DictKey(Object::Str(ch)));
+            }
+        }
+        data
     } else {
         let borrowed;
         let owned: Vec<Object>;
@@ -5868,7 +5891,7 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
             }
             // (A short `str`'s characters: `set(word)`.)
             Object::Str(t) if t.len() <= 64 => {
-                owned = t.chars().map(Object::from_char).collect();
+                owned = Object::str_chars(t);
                 &owned
             }
             // (A short range's ints: `set(range(n))`.)
@@ -6942,6 +6965,19 @@ pub(crate) fn repr_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
     }
 }
 
+/// `ascii(x)` of such a value: its repr, the characters past ASCII of a
+/// `str` escaped.
+pub(crate) fn ascii_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [x @ (Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None)] => {
+            Some(Ok(Object::from_str(x.repr())))
+        }
+        [x @ Object::Str(s)] if s.is_ascii() => Some(Ok(Object::from_str(x.repr()))),
+        [x @ Object::Str(_)] => Some(Ok(Object::from_str(crate::ascii_value(x)))),
+        _ => None,
+    }
+}
+
 /// `list.sort()` with no arguments of a list whose comparisons run no
 /// code (see [`sort_plain`]): sorted in place.
 pub(crate) fn list_sort_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -7683,6 +7719,10 @@ pub(crate) fn ord_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
     let [Object::Str(s)] = args else {
         return None;
     };
+    // (One ASCII character, the commonest.)
+    if let [b @ 0..0x80] = *s.as_bytes() {
+        return Some(Ok(Object::Int(i64::from(b))));
+    }
     let mut chars = s.chars();
     let c = chars.next()?;
     if chars.next().is_some() {
@@ -8220,6 +8260,15 @@ fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
     if let Some(v) = seq_cursor(cur).and_then(|(xs, i)| xs.get(*i)) {
         return Some(crate::clone_hot(v));
     }
+    // (A string's cursor at an ASCII character: the table's string, past
+    // the general peek's many arms.)
+    if let PyIterator::Str { s, index } = cur {
+        if let Some(&b) = s.as_bytes().get(*index) {
+            if b < 0x80 {
+                return Some(Object::Str(crate::shared_value::SharedStr::ascii_char(b)));
+            }
+        }
+    }
     cur.pure_peek()
 }
 
@@ -8252,6 +8301,13 @@ fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     if let Some((xs, i)) = seq_cursor(cur) {
         if *i < xs.len() {
             *i += 1;
+            return Some(());
+        }
+    }
+    // (A string's cursor, as `cursor_peek` reads it.)
+    if let PyIterator::Str { s, index } = cur {
+        if s.as_bytes().get(*index).is_some_and(|&b| b < 0x80) {
+            *index += 1;
             return Some(());
         }
     }
@@ -9931,7 +9987,12 @@ impl Interpreter {
     ) -> Option<Object> {
         let (how, c) = h;
         let v = cursor_peek(c)?;
-        let r = self.map_call_apply(how, &v)?;
+        // (A builtin's fast half, `ord` or `len`, called where it stands,
+        // past the settled call's dispatch and the leaf table's.)
+        let r = match how {
+            MapCall::Leaf(LeafKind::Fast(fast), _) => fast(std::slice::from_ref(&v))?.ok()?,
+            how => self.map_call_apply(how, &v)?,
+        };
         cursor_advance(c)?;
         Some(r)
     }

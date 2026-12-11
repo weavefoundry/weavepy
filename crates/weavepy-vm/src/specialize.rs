@@ -367,6 +367,7 @@ pub fn attempt_specialize_for_iter(it: &Object) -> InlineCache {
             PyIterator::Tuple { .. } => InlineCache::ForIterTuple,
             PyIterator::Range { .. } => InlineCache::ForIterRange,
             PyIterator::Str { .. } => InlineCache::ForIterStr,
+            PyIterator::Bytes { .. } => InlineCache::ForIterBytes,
             PyIterator::DictKeys { .. } => InlineCache::ForIterDict,
             _ => InlineCache::Cooldown(COOLDOWN),
         }

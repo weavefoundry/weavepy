@@ -7979,6 +7979,55 @@ branch and pull request.
     the cost in each generator's creation and retirement), a coroutine
     run to completion (1.7 times), `setattr` with a constant name (870
     against 545), and closures made in a loop (1.4 times).
+  - Batch 54 (2026-12-10) took the worst rows of a second sweep, 300
+    single operations over strings, bytes, numbers and the standard
+    library's small types. A string handed to a native consumer was
+    decoded a character at a time into a vector that grew as it went:
+    `list(s)`, `tuple(s)`, `sorted(s)` and the others now size the
+    vector once and take ASCII characters from the shared
+    single-character table (`Object::str_chars`); `set(s)` and
+    `frozenset(s)` of short ASCII text place each distinct character
+    once, by the hash its string keeps, with no probe for an equal key;
+    `max(s)` and `min(s)` with no key scan the bytes or code points
+    where they collected character objects and compared them through
+    the general comparison; a string's cursor under `map`, `zip` and
+    `filter` steps over an ASCII character without the general peek;
+    and `ord` of one ASCII character reads its byte. `for b in data`
+    over a `bytes` object steps in line in the frame JIT, as lists,
+    tuples, ranges and strings do (a new cache kind, `ForIterBytes`,
+    tells the site's kind, and the core loop sets it at a site whose
+    loop over a byte string it ran to the end; an unsettled site
+    doesn't try the lane, whose 30 IR instructions a site grew the
+    bodies around other loops enough to cost `deltablue` 11%).
+    `str.rfind`, `rindex`, `rpartition` and the bytes
+    methods try the needle's first byte's last eight occurrences from
+    the end before the windowed forward search, which built a searcher
+    and found every match to report the last. `ascii(x)` of a scalar
+    or `str` has a leaf half. The decimal text of an int of up to 128
+    bits goes through the integer formatter, two digits a step.
+    `math.factorial` of up to 20 is a machine product and gathers a
+    word of factors per wide multiply past that.
+    `timedelta.total_seconds()` is native for spans under 2**53
+    microseconds. One conformance fix came with the sweep: `abs`,
+    `ascii`, `bin`, `callable`, `chr`, `hash`, `hex`, `id`, `oct`,
+    `ord` and `repr` took their first argument and ignored any others
+    (`ord("a", 1)` answered 97), and `float(1, 2)` did likewise; each
+    now raises `TypeError` as CPython does. Instructions per operation
+    in the Linux container, before and after, CPython 3.14 in
+    parentheses: `list("hello world")` 2,543, 1,734 (1,553);
+    `set(s)` 4,108, 2,083 (2,473); `max(s)` 4,253, 954 (2,305);
+    `sorted(s)` 3,760, 2,954 (3,805); `sum(map(ord, s))` 6,242, 5,066
+    (3,741); `text.rfind("fox")` of 176 characters 1,078, 385 (593);
+    `ascii(s)` 1,748, 930 (914); a loop over ten bytes 2,424, 1,580
+    (1,710); `str(10**30)` 1,856, 1,573 (1,392); `math.factorial(10)`
+    1,566, 486 (512), of 25 2,694, 1,303 (2,496), of 100 10,097, 2,951
+    (9,149); `td.total_seconds()` 7,050, 300 (1,924). What the sweep
+    left: `date - date` and timedelta arithmetic (1.4 to 2.2 times
+    CPython, spread over a dozen small functions of the pooled
+    constructors), `statistics.mean` (1.6 times, a flat profile),
+    memoryview slices (1.4 times: the view's clone copies five cells),
+    `string.Template.substitute` (1.4 times) and reading a bound
+    builtin method off an instance (1.3 times).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

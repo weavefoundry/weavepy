@@ -3131,6 +3131,19 @@ fn one<'a>(args: &'a [Object], name: &str) -> Result<&'a Object, RuntimeError> {
         .ok_or_else(|| type_error(format!("{name}() takes 1 argument (0 given)")))
 }
 
+/// The one argument of a builtin that takes exactly one (`abs`, `repr`,
+/// `ord`): any other count raises, as CPython's does ([`one`] took the
+/// first and ignored the rest, so `ord("a", 1)` answered 97).
+fn only<'a>(args: &'a [Object], name: &str) -> Result<&'a Object, RuntimeError> {
+    match args {
+        [v] => Ok(v),
+        _ => Err(type_error(format!(
+            "{name}() takes exactly one argument ({} given)",
+            args.len()
+        ))),
+    }
+}
+
 fn b_len(args: &[Object]) -> Result<Object, RuntimeError> {
     let v = one(args, "len")?;
     Ok(Object::Int(v.len()? as i64))
@@ -3609,7 +3622,7 @@ fn b_str_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
 }
 
 fn b_repr(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "repr")?;
+    let v = only(args, "repr")?;
     if let Some(text) = crate::object::native_scalar_repr(v) {
         return Ok(text);
     }
@@ -3650,7 +3663,7 @@ fn b_format(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_ascii(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "ascii")?;
+    let v = only(args, "ascii")?;
     Ok(Object::from_str(crate::ascii_value(v)))
 }
 
@@ -4491,7 +4504,7 @@ pub(crate) fn object_is_callable(v: &Object) -> bool {
 }
 
 fn b_callable(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "callable")?;
+    let v = only(args, "callable")?;
     Ok(Object::Bool(object_is_callable(v)))
 }
 
@@ -7459,6 +7472,12 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.is_empty() {
         return Ok(Object::Float(0.0));
     }
+    if args.len() > 1 {
+        return Err(type_error(format!(
+            "float expected at most 1 argument, got {}",
+            args.len()
+        )));
+    }
     match &args[0] {
         Object::Int(i) => Ok(Object::Float(*i as f64)),
         Object::Long(b) => {
@@ -8272,9 +8291,7 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
             })
         }
         // A short `str`'s characters (`set(word)`).
-        Object::Str(s) if s.len() <= 256 => {
-            build(&s.chars().map(Object::from_char).collect::<Vec<_>>())
-        }
+        Object::Str(s) if s.len() <= 256 => build(&Object::str_chars(s)),
         // A set's or frozenset's own table, hashes and all; a dict's keys
         // with their stored hashes (each differs from the rest, so none is
         // hashed or compared).
@@ -9160,7 +9177,7 @@ pub(crate) fn b_open(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 pub(crate) fn b_abs(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "abs")? {
+    match only(args, "abs")? {
         Object::Int(i) => match i.checked_abs() {
             Some(v) => Ok(Object::Int(v)),
             // i64::MIN.abs() overflows; promote.
@@ -9656,7 +9673,7 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
                 .map(|&c| Object::Str(crate::shared_value::SharedStr::ascii_char(c)))
                 .collect()
         } else {
-            text.chars().map(Object::from_char).collect()
+            Object::str_chars(text)
         }
     } else {
         let mut it = iterable.make_iter()?;
@@ -10426,7 +10443,7 @@ pub fn matches_classinfo(obj: &Object, info: &Object) -> Result<bool, RuntimeErr
 }
 
 fn b_id(args: &[Object]) -> Result<Object, RuntimeError> {
-    let obj = one(args, "id")?;
+    let obj = only(args, "id")?;
     Ok(Object::Int(object_identity(obj)))
 }
 
@@ -10742,7 +10759,7 @@ pub fn hash_object(obj: &Object) -> Result<Object, RuntimeError> {
 }
 
 fn b_hash(args: &[Object]) -> Result<Object, RuntimeError> {
-    hash_object(one(args, "hash")?)
+    hash_object(only(args, "hash")?)
 }
 
 /// The `co_*` surface of a code object (`code_synthetic_attr`), for
@@ -11172,7 +11189,7 @@ pub(crate) fn bin_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
 }
 
 fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "hex")? {
+    match only(args, "hex")? {
         Object::Int(i) => Ok(radix_str(*i, b'x', 4)),
         Object::Long(b) => {
             let inner = (**b).clone();
@@ -11190,7 +11207,7 @@ fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "oct")? {
+    match only(args, "oct")? {
         Object::Int(i) => Ok(radix_str(*i, b'o', 3)),
         Object::Long(b) => {
             let inner = (**b).clone();
@@ -11207,7 +11224,7 @@ fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_bin(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "bin")? {
+    match only(args, "bin")? {
         Object::Int(i) => Ok(radix_str(*i, b'b', 1)),
         Object::Long(b) => {
             let inner = (**b).clone();
@@ -11224,7 +11241,7 @@ fn b_bin(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_chr(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "chr")? {
+    match only(args, "chr")? {
         Object::Int(i) => {
             let n = *i;
             if !(0..=0x10_FFFF).contains(&n) {
@@ -11256,7 +11273,7 @@ fn b_chr(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_ord(args: &[Object]) -> Result<Object, RuntimeError> {
-    let arg = one(args, "ord")?;
+    let arg = only(args, "ord")?;
     let native = arg.native_value();
     match native.as_ref().unwrap_or(arg) {
         Object::Str(s) => {
@@ -13499,10 +13516,33 @@ pub(crate) fn substr_rfind(hay: &str, needle: &str) -> Option<usize> {
         [] => Some(h.len()),
         // (One byte: an ASCII byte, never inside a multibyte character.)
         [b] => memchr::memrchr(*b, h),
-        // A short haystack costs less to scan than a searcher to build.
-        _ if h.len() <= 64 => hay.rfind(needle),
-        _ => bytes_rfind_windows(h, n),
+        _ => bytes_rfind_near_end(h, n),
     }
+}
+
+/// The rightmost start of `n` (two bytes or more) in `h`: the needle's
+/// first byte's last few occurrences are tried where they stand, so a
+/// match near the end (a path's last separator, a line's last field) costs
+/// a backward byte scan and a comparison with no searcher built; text in
+/// which that byte keeps turning up without a match goes to the windowed
+/// forward search for what is left ([`bytes_rfind_windows`], which built
+/// a searcher and found every match of a 176-byte text to report the
+/// last: 1,080 instructions against CPython's 590).
+fn bytes_rfind_near_end(h: &[u8], n: &[u8]) -> Option<usize> {
+    if h.len() < n.len() {
+        return None;
+    }
+    let (first, rest) = (n[0], &n[1..]);
+    // (One past the last place a match can start.)
+    let mut hi = h.len() - n.len() + 1;
+    for _ in 0..8 {
+        let at = memchr::memrchr(first, &h[..hi])?;
+        if h[at + 1..].starts_with(rest) {
+            return Some(at);
+        }
+        hi = at;
+    }
+    bytes_rfind_windows(&h[..hi + n.len() - 1], n)
 }
 
 /// The rightmost start of `n` (two bytes or more) in `h`, by the forward
@@ -18696,8 +18736,7 @@ fn bytes_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
         let hay = &data[start..end];
         let last = match sub.as_slice() {
             [b] => memchr::memrchr(*b, hay),
-            _ if hay.len() <= 64 => memchr::memmem::rfind(hay, &sub),
-            _ => bytes_rfind_windows(hay, &sub),
+            _ => bytes_rfind_near_end(hay, &sub),
         }
         .map_or(-1, |i| (start + i) as i64);
         Ok(Object::Int(last))

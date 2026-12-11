@@ -1835,6 +1835,21 @@ fn td_neg(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     new_td(st, -i128::from(p.0), -i128::from(p.1), -i128::from(p.2))
 }
 
+/// `td.total_seconds()`: the microseconds over a million, where both are
+/// exact as floats (under 2**53 microseconds, 285 years: one correctly
+/// rounded division, as the method's int division gives); a longer span
+/// is the method's own.
+fn td_total_seconds(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let p = td_fields(inst(x, KIND_TIMEDELTA)?, st)?;
+    let total = i128::from(p.0) * US_PER_DAY + i128::from(p.1) * 1_000_000 + i128::from(p.2);
+    if total.unsigned_abs() >= 1 << 53 {
+        return None;
+    }
+    Some(Ok(Object::Float(total as f64 / 1e6)))
+}
+
 fn td_mul(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [x, k] = a else { return None };
     let k = i128::from(as_int(k)?);
@@ -3879,6 +3894,12 @@ const SPECS: &[Spec] = &[
         kind: KIND_TIMEDELTA,
         name: "__neg__",
         fast: td_neg,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "total_seconds",
+        fast: td_total_seconds,
         classmethod: false,
     },
     Spec {

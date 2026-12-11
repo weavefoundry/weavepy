@@ -1223,6 +1223,11 @@ fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `index_bigint`). Shared by `factorial` and the one-argument `perm`.
 fn factorial_impl(o: &Object) -> Result<Object, RuntimeError> {
     use num_traits::{Signed, ToPrimitive};
+    // (`20!` is the last a machine int holds: a plain product, where each
+    // step multiplied a heap integer.)
+    if let Object::Int(n @ 0..=20) = *o {
+        return Ok(Object::Int((2..=n).product()));
+    }
     let n = index_bigint(o)?;
     let n64 = match n.to_i64() {
         Some(v) if !n.is_negative() => v,
@@ -1235,10 +1240,20 @@ fn factorial_impl(o: &Object) -> Result<Object, RuntimeError> {
             return Err(value_error("factorial() not defined for negative values"));
         }
     };
+    // (Factors gathered a machine word at a time: one wide multiply for
+    // every few of them.)
     let mut acc = num_bigint::BigInt::from(1);
-    for i in 2..=n64 {
-        acc *= i;
+    let mut word = 1u64;
+    for i in 2..=n64 as u64 {
+        match word.checked_mul(i) {
+            Some(w) => word = w,
+            None => {
+                acc *= word;
+                word = i;
+            }
+        }
     }
+    acc *= word;
     Ok(Object::int_from_bigint(acc))
 }
 

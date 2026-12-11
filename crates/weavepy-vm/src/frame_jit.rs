@@ -2341,6 +2341,20 @@ struct IterLayout {
     /// A string's cursor: its discriminant, and where its string's word
     /// and its byte index sit (`None` if the sample didn't show them).
     str_lane: Option<(u8, i32, i32)>,
+    /// A byte string's cursor (`None` likewise).
+    bytes_lane: Option<BytesLane>,
+}
+
+/// A byte string's cursor, for the in-line loop step: its discriminant,
+/// where its buffer's word and its index sit in the cursor, and where the
+/// buffer's length and first byte are from that word.
+#[derive(Clone, Copy)]
+struct BytesLane {
+    disc: u8,
+    data: i32,
+    index: i32,
+    len: i32,
+    bytes: i32,
 }
 
 /// Where a dict value's table is, from its payload word (its `Rc`'s
@@ -2513,6 +2527,40 @@ fn iter_layout() -> Option<IterLayout> {
                 .flatten()
         })
         .flatten();
+    let bytes_lane = (std::mem::size_of::<crate::shared_value::SharedSlice<u8>>() == 8)
+        .then(|| {
+            // (A length no header word holds by chance.)
+            const LEN: usize = 37;
+            let sample = crate::shared_value::SharedSlice::<u8>::from(&[7u8; LEN][..]);
+            // SAFETY: a slice handle is one word (checked just above),
+            // its allocation's address.
+            let word = unsafe { std::mem::transmute_copy::<_, usize>(&sample) };
+            let view: &[u8] = &sample;
+            let bytes = (view.as_ptr() as usize).checked_sub(word)?;
+            let len = (0..bytes / 8).find(|&k| {
+                // SAFETY: a header word of the live sample, below its
+                // first byte.
+                unsafe { *((word + 8 * k) as *const usize) == LEN }
+            })?;
+            let cursor = iter(PyIterator::Bytes {
+                data: sample,
+                index: MARK + 6,
+            });
+            let disc = disc_of(&cursor);
+            let distinct = disc != ld
+                && disc != rd
+                && disc != td
+                && str_lane.is_none_or(|(sd, ..)| sd != disc);
+            (distinct && bytes < 64).then_some(())?;
+            Some(BytesLane {
+                disc,
+                data: at(&cursor, word)?,
+                index: at(&cursor, MARK + 6)?,
+                len: i32::try_from(8 * len).ok()?,
+                bytes: i32::try_from(bytes).ok()?,
+            })
+        })
+        .flatten();
     Some(IterLayout {
         tag: tag_of(&list),
         borrow: i32::try_from(start + borrow).ok()?,
@@ -2528,6 +2576,7 @@ fn iter_layout() -> Option<IterLayout> {
         range_stop: at(&range, MARK + 2)?,
         range_step: at(&range, MARK + 3)?,
         str_lane,
+        bytes_lane,
     })
 }
 
@@ -35100,7 +35149,20 @@ impl<'a> Lower<'a> {
             _ if str_only => return,
             _ => None,
         };
+        // A byte string's cursor likewise (see `Self::for_iter_bytes`), at
+        // a site that settled on one alone (the core loop marks a site
+        // whose loop over one it ran to the end): a fifth kind's check and
+        // step at every unsettled site grew the bodies around the loops
+        // of code that never steps one (`deltablue` ran 11% more
+        // instructions for the 30 a site).
+        let bytes_only = matches!(cache, IC::ForIterBytes);
+        let bytes_lane = match l.bytes_lane {
+            Some(lane) if bytes_only => Some(lane),
+            _ if bytes_only => return,
+            _ => None,
+        };
         if !str_only
+            && !bytes_only
             && !matches!(
                 cache,
                 IC::Empty | IC::ForIterList | IC::ForIterRange | IC::ForIterTuple
@@ -35142,6 +35204,17 @@ impl<'a> Lower<'a> {
             let other = self.b.ins().icmp_imm(IntCC::NotEqual, disc, i64::from(sd));
             self.branch_out(other, helper_b);
             self.for_iter_str(obj, (s_at, i_at), sl, table, out, pushed_b, store, helper_b);
+            self.b.set_cold_block(helper_b);
+            self.b.switch_to_block(helper_b);
+            return;
+        }
+        if let (true, Some(lane)) = (bytes_only, bytes_lane) {
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, disc, i64::from(lane.disc));
+            self.branch_out(other, helper_b);
+            self.for_iter_bytes(obj, lane, int_b, store, helper_b);
             self.b.set_cold_block(helper_b);
             self.b.switch_to_block(helper_b);
             return;
@@ -35235,6 +35308,31 @@ impl<'a> Lower<'a> {
         self.for_iter_item(src, out, int_b, pushed_b, store);
         self.b.set_cold_block(helper_b);
         self.b.switch_to_block(helper_b);
+    }
+
+    /// A byte string cursor's step in line (`for b in data`), `obj` the
+    /// cursor: the next byte, an `int`, on to `int_b` or, with `store`,
+    /// straight into the loop's local (a buffer never changes, so there
+    /// is nothing to borrow). The end leaves for `helper_b`, which
+    /// retires the cursor.
+    fn for_iter_bytes(
+        &mut self,
+        obj: Value,
+        lane: BytesLane,
+        int_b: Block,
+        store: Option<(u32, Block)>,
+        helper_b: Block,
+    ) {
+        let data = self.b.ins().load(self.ptr, FLAGS, obj, lane.data);
+        let i = self.b.ins().load(types::I64, FLAGS, obj, lane.index);
+        let len = self.b.ins().load(types::I64, FLAGS, data, lane.len);
+        let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+        self.branch_out(end, helper_b);
+        let at_byte = self.b.ins().iadd(data, i);
+        let byte = self.b.ins().uload8(types::I64, FLAGS, at_byte, lane.bytes);
+        let next = self.b.ins().iadd_imm(i, 1);
+        self.b.ins().store(FLAGS, next, obj, lane.index);
+        self.for_iter_int(byte, int_b, store);
     }
 
     /// A string cursor's step in line (`for ch in s`), `obj` the cursor
