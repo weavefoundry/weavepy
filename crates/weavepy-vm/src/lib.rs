@@ -35130,6 +35130,11 @@ impl Interpreter {
                 // SAFETY: a read between two instructions (the member test
                 // runs no code).
                 let items = unsafe { l.peek() }?;
+                // (A `str` or `int` needle against scalar items, as for a
+                // tuple below.)
+                if let Some(found) = seq_contains_scalar(items, item) {
+                    return Some(found);
+                }
                 for x in items.iter() {
                     if member(x, item)? {
                         return Some(true);
@@ -37450,6 +37455,8 @@ impl Interpreter {
             let mut hash_ptr = 0usize;
             let mut isinstance_ptr = 0usize;
             let mut next_ptr = 0usize;
+            let mut attr_ptrs = [0usize; 2];
+            let mut quick1 = Vec::new();
             {
                 let b = self.builtins.borrow();
                 if let Some(Object::Builtin(f)) = b.get(&crate::object::StrKey("next")) {
@@ -37496,6 +37503,15 @@ impl Interpreter {
                         }
                         if name == "isinstance" {
                             isinstance_ptr = Rc::as_ptr(f) as usize;
+                        }
+                        if let Some(quick) = crate::seqiter::builtin_site_quick(name) {
+                            quick1.push((Rc::as_ptr(f) as usize, quick));
+                        }
+                        if name == "hasattr" {
+                            attr_ptrs[0] = Rc::as_ptr(f) as usize;
+                        }
+                        if name == "getattr" {
+                            attr_ptrs[1] = Rc::as_ptr(f) as usize;
                         }
                     }
                 }
@@ -38052,6 +38068,8 @@ impl Interpreter {
                 isinstance_ptr,
                 dict_get_ptr,
                 next_ptr,
+                attr_ptrs,
+                quick1,
                 methods,
                 method_names,
                 range_ty: bt.range_.clone(),
@@ -38071,6 +38089,230 @@ impl Interpreter {
     #[inline]
     pub(crate) fn is_builtin_len_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
         b as usize == self.leaf_fns().len_ptr
+    }
+
+    /// Whether `b` is the builtin `hasattr` (`1`) or `getattr` (`2`);
+    /// `0` for any other function.
+    pub(crate) fn builtin_attr_fn(&self, b: *const crate::object::BuiltinFn) -> u8 {
+        let [has, get] = self.leaf_fns().attr_ptrs;
+        match b as usize {
+            0 => 0,
+            at if at == has => 1,
+            at if at == get => 2,
+            _ => 0,
+        }
+    }
+
+    /// `hasattr(x, name)` (`probe`) or `getattr(x, name[, default])` at a
+    /// compiled site that fused the call with the function's load, `name`
+    /// a string constant: what [`Self::leaf_getattr_parts`] answers (a
+    /// property's pure leaf getter after it), with the site's own `memo`
+    /// tried first. The memo holds, for one class version, how the read
+    /// went for a plain instance of the class (see the `SITE_*` kinds):
+    /// the next instance's answer comes from its own values at a place
+    /// the memo names, or from the count of its values proving it lacks
+    /// the name, with no name hashed or compared. `None` leaves the call
+    /// as it stands.
+    pub(crate) fn site_getattr(
+        &self,
+        x: &Object,
+        name_obj: &Object,
+        default: Option<&Object>,
+        probe: bool,
+        memo: &mut [u64; 2],
+    ) -> Option<Object> {
+        let Object::Str(name) = name_obj else {
+            return None;
+        };
+        let plain = match x {
+            Object::Instance(inst) if inst.native.get().is_none() => {
+                let ver = inst.cls_raw().attr_version.peek();
+                (ver != 0).then_some((inst, ver))
+            }
+            _ => None,
+        };
+        if let Some((inst, ver)) = plain {
+            if ver == memo[0] {
+                let how = memo[1];
+                let low = how & SITE_LOW;
+                // SAFETY: reads that run no code, the values cloned out
+                // before anything else runs; a pointer the memo holds is
+                // to an object the class's dictionaries hold for as long
+                // as the class reads this version.
+                unsafe {
+                    match how >> SITE_SHIFT {
+                        SITE_PLACE => {
+                            let place = (low & SITE_INDEX) as usize;
+                            if let Some(v) = inst.split_field(place) {
+                                return Some(if probe { Object::Bool(true) } else { v.clone() });
+                            }
+                            // (Fewer values than the place: not this
+                            // instance's, and nothing else supplies it.)
+                            if low & SITE_ELSE_MISSING != 0
+                                && inst.split_len().is_some_and(|n| n <= place)
+                            {
+                                return if probe {
+                                    Some(Object::Bool(false))
+                                } else {
+                                    default.cloned()
+                                };
+                            }
+                        }
+                        SITE_SLOT => match inst.laid_out_slot_any((low & SITE_INDEX) as usize) {
+                            Some(Object::Unbound) if low & SITE_ELSE_MISSING != 0 => {
+                                return if probe {
+                                    Some(Object::Bool(false))
+                                } else {
+                                    default.cloned()
+                                };
+                            }
+                            Some(Object::Unbound) | None => {}
+                            Some(v) => {
+                                return Some(if probe { Object::Bool(true) } else { v.clone() });
+                            }
+                        },
+                        SITE_CLASS_VALUE => {
+                            if inst.split_len().is_some_and(|n| n as u64 <= low) {
+                                if let Some(
+                                    v @ (Object::Int(_)
+                                    | Object::Float(_)
+                                    | Object::Bool(_)
+                                    | Object::None
+                                    | Object::Str(_)
+                                    | Object::Bytes(_)
+                                    | Object::Tuple(_)),
+                                ) = inst.cls_raw().lookup(name)
+                                {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                        SITE_MISS => {
+                            if inst.split_len().is_some_and(|n| n as u64 <= low) {
+                                return if probe {
+                                    Some(Object::Bool(false))
+                                } else {
+                                    default.cloned()
+                                };
+                            }
+                        }
+                        SITE_ON_CLASS => return Some(Object::Bool(true)),
+                        SITE_METHOD => {
+                            let before = low >> SITE_PTR_BITS;
+                            if inst.split_len().is_some_and(|n| n as u64 <= before) {
+                                let f = (low & SITE_PTR) as *const PyFunction;
+                                Rc::increment_strong_count(f);
+                                return Some(Object::BoundMethod(Rc::new(BoundMethod::new(
+                                    x.clone(),
+                                    Object::Function(Rc::from_raw(f)),
+                                ))));
+                            }
+                        }
+                        SITE_PROPERTY => {
+                            let p = &*((low & SITE_PTR) as *const crate::object::PyProperty);
+                            if let Some(Object::Function(fget)) = p.fget_peek() {
+                                let fget = fget.clone();
+                                if let Some(v) = self.call_pure_leaf_with(&fget, Some(x), &[]) {
+                                    return Some(if probe { Object::Bool(true) } else { v });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // (`Unbound` stands for the default, so that a miss shows.)
+        let sentinel = Object::Unbound;
+        let found = Self::leaf_getattr_parts(
+            x,
+            name_obj,
+            (probe || default.is_some()).then_some(&sentinel),
+            probe,
+        );
+        let Some(found) = found else {
+            // A property whose getter evaluates as a pure leaf: its
+            // result (a getter that raises is the full call's).
+            let (inst, ver) = plain?;
+            let p = self.leaf_property_of(inst, name)?;
+            let Object::Function(fget) = p.fget() else {
+                return None;
+            };
+            let v = self.call_pure_leaf_with(&fget, Some(x), &[])?;
+            if !crate::gil::free_threading_enabled() && !crate::capi_watchers::types_active() {
+                *memo = [
+                    ver.quiet(),
+                    SITE_PROPERTY << SITE_SHIFT | Rc::as_ptr(&p) as u64 & SITE_PTR,
+                ];
+            }
+            return Some(if probe { Object::Bool(true) } else { v });
+        };
+        let missed = matches!(found, Object::Unbound);
+        // How the read went for the class, for the next instance. (A
+        // class the memo has nothing for is asked a few times over, for
+        // a first instance laid out unlike the rest, and then left.)
+        if let Some((inst, ver)) = plain {
+            let tries = if ver == memo[0] && memo[1] >> SITE_SHIFT == SITE_NONE {
+                memo[1] & SITE_LOW
+            } else {
+                0
+            };
+            if tries < SITE_TRIES
+                && !crate::gil::free_threading_enabled()
+                && !crate::capi_watchers::types_active()
+                && !crate::object::exotic_str_keys_possible()
+            {
+                let how = match site_getattr_how(inst, name, probe, missed) {
+                    0 => SITE_NONE << SITE_SHIFT | (tries + 1),
+                    how => how,
+                };
+                *memo = [ver.quiet(), how];
+            }
+        }
+        Some(match found {
+            Object::Unbound if probe => Object::Bool(false),
+            Object::Unbound => default?.clone(),
+            _ if probe => Object::Bool(true),
+            v => v,
+        })
+    }
+
+    /// The property a plain instance's class finds first under `name`,
+    /// with the default attribute access (a data descriptor no instance
+    /// entry shadows).
+    fn leaf_property_of(
+        &self,
+        inst: &PyInstance,
+        name: &str,
+    ) -> Option<Rc<crate::object::PyProperty>> {
+        if crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0
+            || inst.native.get().is_some()
+            || inst.c_body.get() != 0
+            || !Self::default_getattribute(cls)
+        {
+            return None;
+        }
+        match cls.lookup(name) {
+            Some(Object::Property(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The body a compiled site fuses a one-argument call of the builtin
+    /// function `b` with (see [`crate::seqiter::builtin_site_quick`]).
+    pub(crate) fn builtin_quick_fn(
+        &self,
+        b: *const crate::object::BuiltinFn,
+    ) -> Option<fn(&Object) -> Option<Object>> {
+        self.leaf_fns()
+            .quick1
+            .iter()
+            .find(|(at, _)| *at == b as usize)
+            .map(|(_, quick)| *quick)
     }
 
     /// Whether `b` is the builtin `isinstance`.
@@ -39321,20 +39563,10 @@ impl Interpreter {
         else {
             return None;
         };
-        if args.len() > 3 || crate::object::exotic_str_keys_possible() {
+        if args.len() > 3 {
             return None;
         }
-        let cls = inst.cls_raw();
-        if cls.native_kind.get() != 0
-            || inst.native.get().is_some()
-            || inst.c_body.get() != 0
-            || !Self::default_getattribute(cls)
-        {
-            return None;
-        }
-        let Some(Object::Property(p)) = cls.lookup(name) else {
-            return None;
-        };
+        let p = self.leaf_property_of(inst, name)?;
         let Object::Function(fget) = p.fget() else {
             return None;
         };
@@ -89131,6 +89363,13 @@ struct LeafFns {
     dict_get_ptr: usize,
     /// The builtin `next`'s address (an inline generator resume), or 0.
     next_ptr: usize,
+    /// The builtins `hasattr` and `getattr`'s addresses (a compiled
+    /// site's fused read by name, see [`Interpreter::site_getattr`]), or 0.
+    attr_ptrs: [usize; 2],
+    /// The one-argument builtins a compiled site fuses with their load
+    /// (`callable`, `id`, `hash`, `abs`, `ord`, `chr`): each function's
+    /// address and its body.
+    quick1: Vec<(usize, fn(&Object) -> Option<Object>)>,
     /// The builtin `range` and `list` types, whose calls with leaf
     /// argument shapes construct directly.
     range_ty: Rc<TypeObject>,
@@ -92727,6 +92966,124 @@ pub(crate) fn certain_miss_error_memo(
             })
         }
         _ => crate::error::attribute_error_named_memo(obj, name, name_obj, memo),
+    }
+}
+
+/// The kinds of a fused `hasattr`/`getattr` site's memo (see
+/// `Interpreter::site_getattr`), in its second word's top byte; the
+/// rest of the word is the kind's own.
+///
+/// The instance's value at this place among the class's shared names.
+const SITE_PLACE: u64 = 1;
+/// The instance's `__slots__` member at this place of the class's layout.
+const SITE_SLOT: u64 = 2;
+/// The class supplies nothing and has no `__getattr__`: an instance
+/// whose values are split over the class's shared names and number no
+/// more than this lacks the name too (the name isn't among that many
+/// leading names, which never change).
+const SITE_MISS: u64 = 3;
+/// A probe: the class holds a plain value or a function under the name,
+/// there whatever the instance holds.
+const SITE_ON_CLASS: u64 = 4;
+/// The class's function (its address in the low bits), bound for an
+/// instance that lacks the name as [`SITE_MISS`] proves it (the count
+/// above the address).
+const SITE_METHOD: u64 = 5;
+/// The class's property (its address), whose getter evaluates as a pure
+/// leaf.
+const SITE_PROPERTY: u64 = 6;
+/// The class's plain value, read off the class for an instance that
+/// lacks the name as [`SITE_MISS`] proves it.
+const SITE_CLASS_VALUE: u64 = 7;
+/// Nothing to remember for this class version, after this many reads
+/// asked (see [`SITE_TRIES`]).
+const SITE_NONE: u64 = 8;
+const SITE_TRIES: u64 = 8;
+/// [`SITE_PLACE`] and [`SITE_SLOT`]: the place.
+const SITE_INDEX: u64 = 0xffff_ffff;
+/// [`SITE_PLACE`] and [`SITE_SLOT`]: an instance without a value there
+/// (fewer split values than the place, or the member unset) has no such
+/// attribute, the class supplying nothing else and having no
+/// `__getattr__`.
+const SITE_ELSE_MISSING: u64 = 1 << 32;
+const SITE_SHIFT: u32 = 56;
+const SITE_LOW: u64 = (1 << SITE_SHIFT) - 1;
+const SITE_PTR_BITS: u32 = 48;
+const SITE_PTR: u64 = (1 << SITE_PTR_BITS) - 1;
+
+/// What a fused `hasattr`/`getattr` site remembers of a read of `name` on
+/// the plain instance `inst` that the leaf answered (`missed`: with the
+/// default), or 0 for nothing.
+#[inline(never)]
+fn site_getattr_how(inst: &PyInstance, name_obj: &SharedStr, probe: bool, missed: bool) -> u64 {
+    let name: &str = name_obj;
+    let cls = inst.cls_raw();
+    if cls.native_kind.get() != 0 || inst.c_body.get() != 0 || cls.flags.is_exception {
+        return 0;
+    }
+    // How many of the class's leading shared names aren't the name: an
+    // instance split over them holding no more lacks it.
+    let before = || -> Option<u64> {
+        let n = cls.shared_keys.get().map_or(0, |keys| {
+            keys.names_before(name, SharedStr::hash_cached(name_obj))
+        });
+        // SAFETY: a read that runs no code.
+        unsafe { inst.split_len() }
+            .is_some_and(|len| len <= n)
+            .then_some(n as u64)
+    };
+    let hooked = || cls.dunder(crate::types::Dunder::GetAttr).present();
+    if name.starts_with("__") {
+        // A dunder nothing supplies: the class's half holds for its
+        // version, and no member of its layout is under the name.
+        if missed
+            && !slot_member_class(cls, name)
+            && !hooked()
+            && cls.slot_layout.get().is_none_or(Option::is_none)
+        {
+            if let Some(n) = before() {
+                return SITE_MISS << SITE_SHIFT | n;
+            }
+        }
+        return 0;
+    }
+    match instance_getattr_entry(cls, name) {
+        Some((kind @ (InstGetattrClass::Nothing | InstGetattrClass::Shadowed), place))
+            if !missed
+                && place != 0
+                && place != PLACE_NONE
+                // SAFETY: a read that runs no code.
+                && unsafe { inst.split_field(place as usize - 1) }.is_some() =>
+        {
+            let else_missing = matches!(kind, InstGetattrClass::Nothing) && !hooked();
+            SITE_PLACE << SITE_SHIFT
+                | u64::from(place - 1)
+                | if else_missing { SITE_ELSE_MISSING } else { 0 }
+        }
+        Some((InstGetattrClass::Slot, _)) => match inst.laid_out_position(name) {
+            Some((i, _)) if slot_member_class(cls, name) => {
+                SITE_SLOT << SITE_SHIFT
+                    | u64::from(i)
+                    | if hooked() { 0 } else { SITE_ELSE_MISSING }
+            }
+            _ => 0,
+        },
+        Some((InstGetattrClass::Shadowed, _)) if !missed && probe => SITE_ON_CLASS << SITE_SHIFT,
+        Some((InstGetattrClass::Shadowed, _)) if !missed => match (cls.lookup(name), before()) {
+            (Some(Object::Function(f)), Some(n)) => {
+                let at = Rc::as_ptr(&f) as u64;
+                if at > SITE_PTR || n > 0xff {
+                    return 0;
+                }
+                SITE_METHOD << SITE_SHIFT | n << SITE_PTR_BITS | at
+            }
+            (Some(_), Some(n)) => SITE_CLASS_VALUE << SITE_SHIFT | n,
+            _ => 0,
+        },
+        Some((InstGetattrClass::Nothing, _)) if missed && !hooked() => {
+            before().map_or(0, |n| SITE_MISS << SITE_SHIFT | n)
+        }
+        _ => 0,
     }
 }
 

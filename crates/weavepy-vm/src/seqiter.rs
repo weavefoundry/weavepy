@@ -1938,6 +1938,43 @@ impl Interpreter {
                 }
             }
         }
+        // A warm pure leaf's predicate (`lambda v: v & 1`) over a plain
+        // cursor: each item stepped in place and the predicate's native
+        // code entered from here, its plain result's truth read at once,
+        // where every item went through the general step, the callback's
+        // three layers and a release of the argument's copy. An item the
+        // leaf declines takes the general call; the end is the general
+        // step's to find.
+        #[cfg(feature = "jit")]
+        if let (Object::Function(f), Object::Iter(it)) = (func, source) {
+            loop {
+                let item = {
+                    // SAFETY: the view ends with this block, ahead of
+                    // anything that could run code.
+                    let Some(cursor) = (unsafe { it.peek_mut() }) else {
+                        break;
+                    };
+                    let Some(item) = cursor.pure_peek() else {
+                        break;
+                    };
+                    cursor.pure_skip();
+                    item
+                };
+                let keep = match self.leaf_fast_call(f, None, std::slice::from_ref(&item), true) {
+                    Some(Some(r)) => match scalar_truth(&r) {
+                        Some(keep) => keep,
+                        None => self.obj_truthy(&r, globals)?,
+                    },
+                    _ => {
+                        let r = self.seq_call1(func, item.clone(), globals)?;
+                        self.obj_truthy(&r, globals)?
+                    }
+                };
+                if keep {
+                    return Ok(Some(item));
+                }
+            }
+        }
         loop {
             let Some(item) = self.seq_step_source(source, globals)? else {
                 return Ok(None);
@@ -6059,6 +6096,42 @@ fn seq_cursor_of(x: &Object) -> Option<crate::object::PyIterator> {
     }
 }
 
+/// [`type_site_quick`] for the builtin function `name` called with one
+/// argument (`callable(x)`, `id(x)`, `hash(x)`, `abs(x)`, `ord(c)`,
+/// `chr(i)`): its body where that runs no code and raises nothing, for a
+/// compiled site that fuses the call with the function's load. The
+/// function answers `None` for an argument it leaves to the full call (an
+/// error among them: the full call raises it).
+pub(crate) fn builtin_site_quick(name: &str) -> Option<fn(&Object) -> Option<Object>> {
+    fn quick_callable(x: &Object) -> Option<Object> {
+        Some(Object::Bool(crate::builtins::object_is_callable(x)))
+    }
+    fn quick_id(x: &Object) -> Option<Object> {
+        Some(Object::Int(crate::builtins::object_identity(x)))
+    }
+    fn quick_hash(x: &Object) -> Option<Object> {
+        hash_fast(std::slice::from_ref(x))?.ok()
+    }
+    fn quick_abs(x: &Object) -> Option<Object> {
+        abs_fast(std::slice::from_ref(x))?.ok()
+    }
+    fn quick_ord(x: &Object) -> Option<Object> {
+        ord_fast(std::slice::from_ref(x))?.ok()
+    }
+    fn quick_chr(x: &Object) -> Option<Object> {
+        chr_fast(std::slice::from_ref(x))?.ok()
+    }
+    Some(match name {
+        "callable" => quick_callable,
+        "id" => quick_id,
+        "hash" => quick_hash,
+        "abs" => quick_abs,
+        "ord" => quick_ord,
+        "chr" => quick_chr,
+        _ => return None,
+    })
+}
+
 /// [`type_site_quick`] for a type called with two arguments: `zip(xs,
 /// ys)` of two lists or tuples, built as [`Interpreter::seq_new_pure`]
 /// builds it, with no walk through the general constructor's sources.
@@ -7505,6 +7578,18 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         // evaluation runs no Python and takes no frame.
         let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
         return interp.leaf_instance_hash(x).map(|h| Ok(Object::Int(h)));
+    }
+    // A function, a builtin, or a class whose metaclass is `type`: the
+    // identity hash the full call ends in, with no method to dispatch. A
+    // big int: its value's hash.
+    match x {
+        Object::Function(_) | Object::Builtin(_) | Object::Long(_) => {
+            return Some(crate::builtins::hash_object(x));
+        }
+        Object::Type(t) if t.c_ext_ptr.get() == 0 && t.metaclass_is_type() => {
+            return Some(crate::builtins::hash_object(x));
+        }
+        _ => {}
     }
     if !plain_hashable(x, 0) {
         return None;

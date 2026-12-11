@@ -2338,6 +2338,9 @@ struct IterLayout {
     range_current: i32,
     range_stop: i32,
     range_step: i32,
+    /// A string's cursor: its discriminant, and where its string's word
+    /// and its byte index sit (`None` if the sample didn't show them).
+    str_lane: Option<(u8, i32, i32)>,
 }
 
 /// Where a dict value's table is, from its payload word (its `Rc`'s
@@ -2494,6 +2497,22 @@ fn iter_layout() -> Option<IterLayout> {
     let (ld, rd, td) = (disc_of(&list), disc_of(&range), disc_of(&tuple));
     (ld != rd && ld != td && rd != td && idle == 0 && held != 0 && tag_of(&list) < 64)
         .then_some(())?;
+    let str_lane = (std::mem::size_of::<crate::shared_value::SharedStr>() == 8)
+        .then(|| {
+            let sample = crate::shared_value::SharedStr::from("a string cursor's sample");
+            // SAFETY: a string handle is one word (checked just above),
+            // its allocation's address.
+            let word = unsafe { std::mem::transmute_copy::<_, usize>(&sample) };
+            let cursor = iter(PyIterator::Str {
+                s: sample,
+                index: MARK + 5,
+            });
+            let sd = disc_of(&cursor);
+            (sd != ld && sd != rd && sd != td)
+                .then(|| Some((sd, at(&cursor, word)?, at(&cursor, MARK + 5)?)))
+                .flatten()
+        })
+        .flatten();
     Some(IterLayout {
         tag: tag_of(&list),
         borrow: i32::try_from(start + borrow).ok()?,
@@ -2508,6 +2527,7 @@ fn iter_layout() -> Option<IterLayout> {
         range_current: at(&range, MARK + 1)?,
         range_stop: at(&range, MARK + 2)?,
         range_step: at(&range, MARK + 3)?,
+        str_lane,
     })
 }
 
@@ -10965,6 +10985,8 @@ unsafe extern "C" fn h_load_global(
                         }
                         Object::Builtin(f) => {
                             Rc::as_ptr(f) as usize == interp.leaf_fns().isinstance_ptr
+                                || interp.builtin_quick_fn(Rc::as_ptr(f)).is_some()
+                                || interp.builtin_attr_fn(Rc::as_ptr(f)) != 0
                         }
                         _ => false,
                     } =>
@@ -11068,6 +11090,43 @@ unsafe extern "C" fn h_load_global(
                         }
                         shapes[1] = Some((FUSE_TYPE, 0, 3, [0; FUSE_SPECS]));
                     }
+                } else if let Some(quick) = match v {
+                    Object::Builtin(f) => interp.builtin_quick_fn(Rc::as_ptr(f)),
+                    _ => None,
+                } {
+                    // `f(local)` of a builtin function with a quick body
+                    // (`callable(x)`, `id(x)`, `hash(x)`).
+                    if call_at(pc + 3, 1) {
+                        shapes[0] = Some((FUSE_QUICK, 0, 3, [quick as usize as u64, 0, 0, 0]));
+                    }
+                } else if let Some(which @ 1..) = match v {
+                    Object::Builtin(f) => Some(interp.builtin_attr_fn(Rc::as_ptr(f))),
+                    _ => None,
+                } {
+                    // `hasattr(local, "name")`, `getattr(local, "name")`
+                    // and `getattr(local, "name", constant)`: the name
+                    // and the default as the code's constants.
+                    let const_at = |k: usize| -> Option<&Object> {
+                        (op_at(k) == Some(OpCode::LoadConst))
+                            .then(|| ext.objects.get(ins[k].arg as usize))
+                            .flatten()
+                    };
+                    if let Some(name @ Object::Str(_)) = const_at(pc + 3) {
+                        let name = std::ptr::from_ref(name) as u64;
+                        if call_at(pc + 4, 2) {
+                            let arg = if which == 1 {
+                                FUSE_HASATTR
+                            } else {
+                                FUSE_GETATTR
+                            };
+                            shapes[0] = Some((FUSE_ATTR, arg, 4, [name, 0, 0, 0]));
+                        } else if let (2, Some(d), true) =
+                            (which, const_at(pc + 4), call_at(pc + 5, 3))
+                        {
+                            let d = std::ptr::from_ref(d) as u64;
+                            shapes[0] = Some((FUSE_ATTR, FUSE_GETATTR, 5, [name, d, 0, 0]));
+                        }
+                    }
                 } else {
                     // One spec, or a tuple display of up to four.
                     let mut specs = [0u64; FUSE_SPECS];
@@ -11111,7 +11170,13 @@ unsafe extern "C" fn h_load_global(
                     c.cls_attr = false;
                     (c.fuse, c.fuse_arg, c.fuse_span, c.specs) = (kind, arg, span, specs);
                     c.fuse_miss = 0;
-                    if let Some(r) = type_test::<true>(st, c) {
+                    let r = if kind == FUSE_ATTR {
+                        let x = &*st.locals.add(c.len_of as usize - 1);
+                        attr_call(st, c, x)
+                    } else {
+                        type_test::<true>(st, c)
+                    };
+                    if let Some(r) = r {
                         return fused(st, r, pc + span as usize);
                     }
                     c.fuse_miss = FUSE_DECLINE;
@@ -11260,7 +11325,7 @@ unsafe fn global_len_of(st: *mut State, c: *mut GlobalCache) -> u32 {
         let site = &*c;
         match site.fuse {
             0 => {}
-            FUSE_QUICK => return global_quick_call(st, c),
+            FUSE_QUICK | FUSE_ATTR => return global_quick_call(st, c),
             _ => return global_type_test(st, c),
         }
         let st_ref = &mut *st;
@@ -11518,9 +11583,20 @@ const FUSE_ISINSTANCE: u8 = 2;
 /// [`GlobalCache::fuse`]: `T(local)` of a builtin type with a one-argument
 /// constructor that runs no code for plain arguments (`bool(x)`,
 /// `int(x)`, `str(x)`; `crate::seqiter::type_site_quick`'s, as an address
-/// in the first spec). A [`GlobalCache::fuse_arg`] of one is `bool`, which
-/// also answers what a truth test answers in place.
+/// in the first spec), or `f(local)` of a builtin function with such a
+/// body (`callable(x)`, `id(x)`, `hash(x)`;
+/// `crate::seqiter::builtin_site_quick`'s). A [`GlobalCache::fuse_arg`]
+/// of one is `bool`, which also answers what a truth test answers in
+/// place.
 const FUSE_QUICK: u8 = 3;
+/// [`GlobalCache::fuse`]: `hasattr(local, "name")` or `getattr(local,
+/// "name"[, constant])` ([`GlobalCache::fuse_arg`] says which): the name
+/// constant's address in the first spec, the default's (or 0) in the
+/// second, and the site's memo of what the read found for a class version
+/// in the last two (see `Interpreter::site_getattr`).
+const FUSE_ATTR: u8 = 4;
+const FUSE_HASATTR: u8 = 1;
+const FUSE_GETATTR: u8 = 2;
 /// What a declined pass adds to [`GlobalCache::fuse_miss`], and where the
 /// site gives the shape up: one that declines more than a pass in nine
 /// costs more in attempts than it saves.
@@ -11697,6 +11773,8 @@ unsafe fn global_quick_call(st: *mut State, c: *mut GlobalCache) -> u32 {
             let x = &*st_ref.locals.add(site.len_of as usize - 1);
             let r = if matches!(x, Object::Unbound) {
                 None
+            } else if site.fuse == FUSE_ATTR {
+                attr_call(st_ref, site, x)
             } else {
                 quick_call(st_ref, site, x)
             };
@@ -11709,8 +11787,8 @@ unsafe fn global_quick_call(st: *mut State, c: *mut GlobalCache) -> u32 {
                 st_ref.len = len + 1;
                 st_ref.last = site.pc as usize + site.fuse_span as usize;
                 st_ref.pc = st_ref.last + 1;
-                // (A leaf the truth test ran may have released something
-                // with a finalizer.)
+                // (A leaf the truth test or a getter ran may have
+                // released something with a finalizer.)
                 return if (*st_ref.maybe_dead).get() {
                     LEFT_MARKED
                 } else {
@@ -11780,6 +11858,31 @@ unsafe fn quick_call(st: &State, site: &GlobalCache, x: &Object) -> Option<Objec
                 x => native_truth_rest(x)?,
             }))
         })
+    }
+}
+
+/// [`type_test`] of a site that fuses `hasattr(x, "name")` or
+/// `getattr(x, "name"[, constant])` over its local `x` (see
+/// [`FUSE_ATTR`]): the call's result, or `None` for a read the leaf
+/// doesn't answer in place (the full call's). The site's memo sits in its
+/// last two specs.
+///
+/// # Safety
+///
+/// As [`type_test`]'s; the specs are the code's constants.
+#[inline(never)]
+unsafe fn attr_call(st: &State, site: &mut GlobalCache, x: &Object) -> Option<Object> {
+    // SAFETY: the caller's contract; the constants live as long as the
+    // code, whose cache this is.
+    unsafe {
+        if matches!(x, Object::Unbound) {
+            return None;
+        }
+        let name = &*(site.specs[0] as *const Object);
+        let default = (site.specs[1] != 0).then(|| &*(site.specs[1] as *const Object));
+        let probe = site.fuse_arg == FUSE_HASATTR;
+        let [_, _, memo @ ..] = &mut site.specs;
+        (*st.interp).site_getattr(x, name, default, probe, memo)
     }
 }
 
@@ -20797,6 +20900,10 @@ unsafe extern "C" fn h_call_site(
             return h_call_ctor(st, code, ext, pc_argc, len);
         } else if crate::stdlib::functools_mod::is_lru_wrapper(callee) {
             return h_call_instance(st, code, ext, pc_argc, len, site);
+        } else if crate::stdlib::functools_mod::is_partial_exact(callee) {
+            if let Some(r) = partial_here(st, len as usize - argc - 2, argc) {
+                return r;
+            }
         } else if let (Object::Builtin(b), 1) = (callee, argc) {
             if crate::is_object_new(b) {
                 if let Some(r) = object_new_here(st, len as usize - 3) {
@@ -20805,6 +20912,35 @@ unsafe extern "C" fn h_call_site(
             }
         }
         h_call(st, code, ext, pc_argc & u64::from(u32::MAX), len)
+    }
+}
+
+/// `p(args)` of a placeholder-free `functools.partial` (the callee at
+/// `start`, its self slot empty) whose function is a warm pure leaf: its
+/// evaluation over the stored arguments and the call's, where they stand,
+/// the result in the callee's slot (see `Interpreter::call_partial_leaf`).
+/// The call otherwise went through the general helper's lanes, the
+/// instance's unwrapping and the core loop's call before reaching the
+/// same evaluation (1,400 instructions against CPython's 860 for
+/// `partial(f, 1, 2)(3)`). `None` touched nothing.
+#[inline(never)]
+unsafe fn partial_here(st: *mut State, start: usize, argc: usize) -> Option<u32> {
+    // SAFETY: the caller's contract: `argc + 2` operand slots from `start`.
+    unsafe {
+        let s = &mut *st;
+        let base = s.stack;
+        let ops = std::slice::from_raw_parts(base.add(start), argc + 2);
+        let (Object::Instance(inst), Object::Unbound) = (&ops[0], &ops[1]) else {
+            return None;
+        };
+        if !Interpreter::instance_calls_partial(inst) || !Interpreter::core_all_droppable(ops) {
+            return None;
+        }
+        let r = (*s.interp).call_partial_leaf(inst, &ops[2..])?;
+        crate::release_run(base.add(start), argc + 2);
+        base.add(start).write(r);
+        s.len = start + 1;
+        Some(0)
     }
 }
 
@@ -30871,7 +31007,6 @@ impl<'a> Lower<'a> {
                 // which the exits below hand the instruction to).
                 let countdown = self.b.ins().load(self.ptr, FLAGS, self.st, S_COUNTDOWN);
                 let c = self.b.ins().load(types::I32, FLAGS, countdown, 0);
-                let low = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, c, 1);
                 let gen_addr = self
                     .b
                     .ins()
@@ -30887,6 +31022,8 @@ impl<'a> Lower<'a> {
                 let go = self.b.create_block();
                 self.b.append_block_param(go, types::I32);
                 self.b.set_cold_block(refill);
+                // (Compared where it branches: one compare and jump.)
+                let low = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, c, 1);
                 self.b.ins().brif(low, refill, &[], go, &[c.into()]);
                 self.b.switch_to_block(refill);
                 let n = self
@@ -34946,12 +35083,44 @@ impl<'a> Lower<'a> {
         ) else {
             return;
         };
-        if !matches!(
-            self.code.caches.get(pc as u32),
-            IC::Empty | IC::ForIterList | IC::ForIterRange | IC::ForIterTuple
+        // A string's cursor steps in line too (see `Self::for_iter_str`):
+        // alone at a site that settled on one, after the other kinds at
+        // one that settled on nothing (compiled before the interpreter's
+        // specializer had seen the loop).
+        let cache = self.code.caches.get(pc as u32);
+        let str_only = matches!(cache, IC::ForIterStr);
+        let str_lane = match (
+            l.str_lane,
+            self.tags.str_layout,
+            crate::shared_value::small_table_addr(),
         ) {
+            (Some(lane), Some(sl), Some(table)) if str_only || matches!(cache, IC::Empty) => {
+                Some((lane, sl, table))
+            }
+            _ if str_only => return,
+            _ => None,
+        };
+        if !str_only
+            && !matches!(
+                cache,
+                IC::Empty | IC::ForIterList | IC::ForIterRange | IC::ForIterTuple
+            )
+        {
             return;
         }
+        // A loop that stores its item into a local of its own (`for x in
+        // xs`): the item straight into the local, past the `STORE_FAST`
+        // (see `Self::for_iter_item`), joining the store's own path as the
+        // refilled pair's does.
+        let store = fused_store_at(self.code, pc).and_then(|i| match self.store_join {
+            Some((at, join)) if at == pc + 1 => Some((i, join)),
+            Some(_) => None,
+            None => {
+                let join = self.b.create_block();
+                self.store_join = Some((pc + 1, join));
+                Some((i, join))
+            }
+        });
         let helper_b = self.b.create_block();
         let tag = self.tag_at(it);
         let other = self
@@ -34969,13 +35138,55 @@ impl<'a> Lower<'a> {
         let borrow = self.b.ins().load(types::I32, FLAGS, obj, l.borrow);
         self.branch_out(borrow, helper_b);
         let disc = self.b.ins().uload8(types::I64, FLAGS, obj, l.disc);
+        if let (true, Some(((sd, s_at, i_at), sl, table))) = (str_only, str_lane) {
+            let other = self.b.ins().icmp_imm(IntCC::NotEqual, disc, i64::from(sd));
+            self.branch_out(other, helper_b);
+            self.for_iter_str(obj, (s_at, i_at), sl, table, out, pushed_b, store, helper_b);
+            self.b.set_cold_block(helper_b);
+            self.b.switch_to_block(helper_b);
+            return;
+        }
+        // (After the three kinds below, at an unsettled site.)
+        let after = match str_lane {
+            Some(((sd, ..), ..)) => {
+                let check = self.b.create_block();
+                Some((check, sd))
+            }
+            None => None,
+        };
         let range_b = self.b.create_block();
-        let maybe_list = self.b.create_block();
-        let is_range = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, disc, i64::from(l.range_disc));
-        self.b.ins().brif(is_range, range_b, &[], maybe_list, &[]);
+        let list_b = self.b.create_block();
+        let tuple_b = self.b.create_block();
+        // (The kind the site's cache settled on is tested first.)
+        let kinds = [
+            (l.range_disc, range_b),
+            (l.list_disc, list_b),
+            (l.tuple_disc, tuple_b),
+        ];
+        let order = match self.code.caches.get(pc as u32) {
+            IC::ForIterList => [1, 0, 2],
+            IC::ForIterTuple => [2, 1, 0],
+            _ => [0, 1, 2],
+        };
+        self.b.set_cold_block(helper_b);
+        for (n, k) in order.into_iter().enumerate() {
+            let (d, blk) = kinds[k];
+            let is = self.b.ins().icmp_imm(IntCC::Equal, disc, i64::from(d));
+            if n == 2 {
+                let miss = after.map_or(helper_b, |(check, _)| check);
+                self.b.ins().brif(is, blk, &[], miss, &[]);
+            } else {
+                let next = self.b.create_block();
+                self.b.ins().brif(is, blk, &[], next, &[]);
+                self.b.switch_to_block(next);
+            }
+        }
+        if let (Some((check, sd)), Some(((_, s_at, i_at), sl, table))) = (after, str_lane) {
+            self.b.switch_to_block(check);
+            let other = self.b.ins().icmp_imm(IntCC::NotEqual, disc, i64::from(sd));
+            self.branch_out(other, helper_b);
+            self.for_iter_str(obj, (s_at, i_at), sl, table, out, pushed_b, store, helper_b);
+        }
         // A range: its next `int`, below its stop by a positive step.
         self.b.switch_to_block(range_b);
         let cur = self.b.ins().load(types::I64, FLAGS, obj, l.range_current);
@@ -34990,23 +35201,9 @@ impl<'a> Lower<'a> {
         self.branch_out(done, helper_b);
         let next = self.b.ins().iadd(cur, step);
         self.b.ins().store(FLAGS, next, obj, l.range_current);
-        self.b.ins().store(FLAGS, cur, self.st, S_OUT);
-        self.b.ins().jump(int_b, &[]);
-        self.b.switch_to_block(maybe_list);
-        let list_b = self.b.create_block();
-        let maybe_tuple = self.b.create_block();
-        let is_list = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, disc, i64::from(l.list_disc));
-        self.b.ins().brif(is_list, list_b, &[], maybe_tuple, &[]);
+        self.for_iter_int(cur, int_b, store);
         // A tuple: its next item (nothing to borrow: it never changes).
-        self.b.switch_to_block(maybe_tuple);
-        let not_tuple = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::NotEqual, disc, i64::from(l.tuple_disc));
-        self.branch_out(not_tuple, helper_b);
+        self.b.switch_to_block(tuple_b);
         {
             let items = self.b.ins().load(self.ptr, FLAGS, obj, l.tuple_items);
             let i = self.b.ins().load(types::I64, FLAGS, obj, l.tuple_index);
@@ -35018,21 +35215,7 @@ impl<'a> Lower<'a> {
             let src = self.b.ins().iadd(first, byte);
             let next = self.b.ins().iadd_imm(i, 1);
             self.b.ins().store(FLAGS, next, obj, l.tuple_index);
-            let itag = self.tag_at(src);
-            let is_int = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, itag, i64::from(self.tags.int));
-            let int_item = self.b.create_block();
-            let boxed = self.b.create_block();
-            self.b.ins().brif(is_int, int_item, &[], boxed, &[]);
-            self.b.switch_to_block(int_item);
-            let v = self.b.ins().load(types::I64, FLAGS, src, 8);
-            self.b.ins().store(FLAGS, v, self.st, S_OUT);
-            self.b.ins().jump(int_b, &[]);
-            self.b.switch_to_block(boxed);
-            self.copy_value(out, src);
-            self.b.ins().jump(pushed_b, &[]);
+            self.for_iter_item(src, out, int_b, pushed_b, store);
         }
         // A list: its next item.
         self.b.switch_to_block(list_b);
@@ -35049,6 +35232,86 @@ impl<'a> Lower<'a> {
         let src = self.b.ins().iadd(buf, byte);
         let next = self.b.ins().iadd_imm(i, 1);
         self.b.ins().store(FLAGS, next, obj, l.list_index);
+        self.for_iter_item(src, out, int_b, pushed_b, store);
+        self.b.set_cold_block(helper_b);
+        self.b.switch_to_block(helper_b);
+    }
+
+    /// A string cursor's step in line (`for ch in s`), `obj` the cursor
+    /// (its word and index at `at`): the next character, when it is an
+    /// ASCII one, as the single characters' table's string (`table`), its
+    /// count bumped by a plain add, to `out` (on to `pushed_b`) or, with
+    /// `store`, straight into the loop's local. Anything else (the end,
+    /// a character past ASCII, counts shared or a release gate set)
+    /// leaves for `helper_b`, nothing taken.
+    #[allow(clippy::too_many_arguments)]
+    fn for_iter_str(
+        &mut self,
+        obj: Value,
+        at: (i32, i32),
+        sl: StrLayout,
+        table: usize,
+        out: Value,
+        pushed_b: Block,
+        store: Option<(u32, Block)>,
+        helper_b: Block,
+    ) {
+        let s = self.b.ins().load(self.ptr, FLAGS, obj, at.0);
+        let i = self.b.ins().load(types::I64, FLAGS, obj, at.1);
+        // (The cursor's index counts bytes: an ASCII byte is a whole
+        // character wherever it stands, as the helper's step reads it;
+        // the string's count of code points may not be known yet.)
+        let len = self.b.ins().load(types::I64, FLAGS, s, sl.len);
+        let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+        self.branch_out(end, helper_b);
+        // (One read covers the counts being unshared and the local's
+        // release below.)
+        let gates = self
+            .b
+            .ins()
+            .iconst(self.ptr, crate::sync::release_gates_ptr() as i64);
+        let gates = self.b.ins().uload32(FLAGS, gates, 0);
+        self.branch_out(gates, helper_b);
+        let at_byte = self.b.ins().iadd(s, i);
+        let byte = self.b.ins().uload8(types::I64, FLAGS, at_byte, sl.bytes);
+        let wide = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, byte, 0x80);
+        self.branch_out(wide, helper_b);
+        let off = self.b.ins().ishl_imm(byte, 3);
+        let base = self.b.ins().iconst(self.ptr, table as i64);
+        let entry = self.b.ins().iadd(base, off);
+        let ch = self.b.ins().load(self.ptr, FLAGS, entry, 0);
+        let n = self.b.ins().load(types::I64, FLAGS, ch, 0);
+        let n = self.b.ins().iadd_imm(n, 1);
+        self.b.ins().store(FLAGS, n, ch, 0);
+        let next = self.b.ins().iadd_imm(i, 1);
+        self.b.ins().store(FLAGS, next, obj, at.1);
+        if let Some((li, join)) = store {
+            let (local, unfused) = self.for_iter_release(li);
+            self.write_tag(local, self.tags.str);
+            self.b.ins().store(FLAGS, ch, local, 8);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(unfused);
+        }
+        self.write_tag(out, self.tags.str);
+        self.b.ins().store(FLAGS, ch, out, 8);
+        self.b.ins().jump(pushed_b, &[]);
+    }
+
+    /// The item at `src` an in-line `FOR_ITER` step took (see
+    /// [`Self::for_iter_in_line`]): an `int` unboxed, anything else
+    /// copied to `out` (on to `int_b` and `pushed_b`), or, with `store`,
+    /// straight into the loop's local.
+    fn for_iter_item(
+        &mut self,
+        src: Value,
+        out: Value,
+        int_b: Block,
+        pushed_b: Block,
+        store: Option<(u32, Block)>,
+    ) {
         let itag = self.tag_at(src);
         let is_int = self
             .b
@@ -35059,13 +35322,93 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(is_int, int_item, &[], boxed, &[]);
         self.b.switch_to_block(int_item);
         let v = self.b.ins().load(types::I64, FLAGS, src, 8);
-        self.b.ins().store(FLAGS, v, self.st, S_OUT);
-        self.b.ins().jump(int_b, &[]);
+        self.for_iter_int(v, int_b, store);
         self.b.switch_to_block(boxed);
+        if let Some((i, join)) = store {
+            // One read of the release gates covers both counts: the
+            // local's old value given up by a plain decrement (another
+            // owner keeping it, as the list keeps its previous item) and
+            // the item's count bumped in place. Anything else (a gate
+            // set, a local holding its value's last reference, whose
+            // release may run code) takes the unfused step, untouched.
+            let unfused = self.b.create_block();
+            let gates = self
+                .b
+                .ins()
+                .iconst(self.ptr, crate::sync::release_gates_ptr() as i64);
+            let gates = self.b.ins().uload32(FLAGS, gates, 0);
+            self.branch_out(gates, unfused);
+            let local = self.local_addr(i);
+            let old = self.tag_at(local);
+            let plain_old = self.is_scalar(old);
+            let put = self.b.create_block();
+            let counted = self.b.create_block();
+            self.b.ins().brif(plain_old, put, &[], counted, &[]);
+            self.b.switch_to_block(counted);
+            let word = self.b.ins().load(self.ptr, FLAGS, local, 8);
+            let n = self.b.ins().load(types::I64, FLAGS, word, 0);
+            let last = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, n, 1);
+            self.branch_out(last, unfused);
+            let n = self.b.ins().iadd_imm(n, -1);
+            self.b.ins().store(FLAGS, n, word, 0);
+            self.b.ins().jump(put, &[]);
+            self.b.switch_to_block(put);
+            let scalar = self.is_scalar(itag);
+            let bump = self.b.create_block();
+            let copy = self.b.create_block();
+            self.b.ins().brif(scalar, copy, &[], bump, &[]);
+            self.b.switch_to_block(bump);
+            let word = self.b.ins().load(self.ptr, FLAGS, src, 8);
+            let n = self.b.ins().load(types::I64, FLAGS, word, 0);
+            let n = self.b.ins().iadd_imm(n, 1);
+            self.b.ins().store(FLAGS, n, word, 0);
+            self.b.ins().jump(copy, &[]);
+            self.b.switch_to_block(copy);
+            self.copy16(local, src);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(unfused);
+        }
         self.copy_value(out, src);
         self.b.ins().jump(pushed_b, &[]);
-        self.b.set_cold_block(helper_b);
-        self.b.switch_to_block(helper_b);
+    }
+
+    /// The `int` `v` an in-line `FOR_ITER` step took: to the state's
+    /// `out` (on to `int_b`), or, with `store`, straight into the loop's
+    /// local.
+    fn for_iter_int(&mut self, v: Value, int_b: Block, store: Option<(u32, Block)>) {
+        if let Some((i, join)) = store {
+            let (local, unfused) = self.for_iter_release(i);
+            let tag = self.b.ins().iconst(types::I8, i64::from(self.tags.int));
+            let zero = self.b.ins().iconst(types::I8, 0);
+            self.b.ins().store(FLAGS, tag, local, 0);
+            self.b.ins().store(FLAGS, zero, local, 1);
+            self.b.ins().store(FLAGS, v, local, 8);
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(unfused);
+        }
+        self.b.ins().store(FLAGS, v, self.st, S_OUT);
+        self.b.ins().jump(int_b, &[]);
+    }
+
+    /// Give up what the loop's local `i` holds ahead of a fused
+    /// `FOR_ITER` store: nothing for a scalar, a plain decrement for a
+    /// value another owner keeps (the list's previous item). The local's
+    /// address, in the block that stores, and the block a local holding
+    /// its value's last reference (whose release may run code) leaves
+    /// for, untouched: the caller lowers the unfused step there.
+    fn for_iter_release(&mut self, i: u32) -> (Value, Block) {
+        let local = self.local_addr(i);
+        let old = self.tag_at(local);
+        let plain_old = self.is_scalar(old);
+        let put = self.b.create_block();
+        let counted = self.b.create_block();
+        let unfused = self.b.create_block();
+        self.b.ins().brif(plain_old, put, &[], counted, &[]);
+        self.b.switch_to_block(counted);
+        self.plain_release_in_line(local, put, unfused);
+        self.b.set_cold_block(unfused);
+        self.b.switch_to_block(put);
+        (local, unfused)
     }
 
     /// Whether the `LOAD_ATTR` at `pc`, whose field slot names class

@@ -514,6 +514,18 @@ impl SplitValues {
         }
     }
 
+    /// How many values there are, when they are laid out over `keys`
+    /// (none at all is laid out over any).
+    #[inline(always)]
+    pub fn len_over(&self, keys: *const SharedKeys) -> Option<usize> {
+        let Some(h) = self.block else {
+            return Some(0);
+        };
+        let h = h.as_ptr();
+        // SAFETY: the block is live while owned.
+        unsafe { std::ptr::eq((*h).keys, keys).then(|| (*h).len as usize) }
+    }
+
     /// [`Self::get_over`], writable in place.
     #[inline(always)]
     pub fn get_over_mut(&mut self, keys: *const SharedKeys, i: usize) -> Option<&mut Object> {
@@ -1344,6 +1356,25 @@ impl crate::types::PyInstance {
         let keys: *const SharedKeys = self.cls_raw().shared_keys.get()?;
         // SAFETY: forwarded contract.
         unsafe { self.dict.split_peek() }?.get_over(keys, i)
+    }
+
+    /// How many attributes the instance holds, while its values are
+    /// split over its own class's shared names: they are the first that
+    /// many of those names (none at all, for an instance that holds
+    /// none).
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek`].
+    #[inline(always)]
+    pub unsafe fn split_len(&self) -> Option<usize> {
+        // SAFETY: forwarded contract.
+        let split = unsafe { self.dict.split_peek() }?;
+        match self.cls_raw().shared_keys.get() {
+            Some(keys) => split.len_over(keys),
+            // (A class none of whose instances has stored a name.)
+            None => split.is_empty().then_some(0),
+        }
     }
 
     /// Set the attribute at position `i` of the class's shared names by

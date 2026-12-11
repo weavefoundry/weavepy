@@ -7920,6 +7920,65 @@ branch and pull request.
     `hasattr` of a builtin's bound method (it still raises), and the
     floor of the fused tests themselves, where the loop and the
     helper's entry are most of what remains.
+  - Batch 53 (2026-12-10) took the rows the batch 52 sweep left and the
+    worst rows of a 153-case sweep of single operations. `hasattr(x,
+    "name")`, `getattr(x, "name")` and `getattr(x, "name", constant)`
+    of a local are fused into the frame JIT's load of the builtin, as
+    the type tests are, and each site keeps a memo of how its class
+    answers the name: the place of an instance's value, a `__slots__`
+    member, a miss (proved by the instance holding none of the names
+    past those the class had when the memo was made), a plain value or
+    a function on the class, or a property whose getter is a pure leaf.
+    The memo is stamped with the class's version and is never kept for
+    exception classes, instances with a native body, a free-threaded
+    build or a watched class. `callable`, `id`, `hash`, `abs`, `ord`
+    and `chr` of a local are fused too. A `for` loop over a list, a
+    tuple or a range stores each item straight into the loop variable
+    from the in-line step, and a loop over a string's characters steps
+    in line as well, taking each ASCII character from the table of
+    single-character strings. Tier 2 leaves a function whose loop
+    steps an opaque iterator (a tuple's, a dict's, a view's) to the
+    frame JIT unless the loop's own blocks, or the rest of the
+    function, do at least three typed operations: its generic step
+    costs about 70 instructions an item more than the frame JIT's
+    in-line read. (The verdict is the whole function's: a first version
+    that looked at the loop alone cost the `deque_ops` fixture 4%,
+    whose counted loops lost tier 2 to one short loop at the end.) `x in a_list` of an int, a float or a
+    string scans the items without the general comparison, and the
+    general equality answers two ints, strings or floats first. A call
+    of a `functools.partial` object whose function is a small pure
+    function runs the function over the stored and the given arguments
+    from the call site, where it went through the general call
+    helper's lanes, the instance's unwrapping and the core loop's call.
+    A callback whose body returns an argument or a constant (`lambda v:
+    v`) is answered at the head of the callback's fast call: it had no
+    compiled plan to enter, was declined twice and answered three
+    layers down, so an identity callback cost more than one that
+    computes. A compiled callback runs `&`, `|`, `^`, `>>` by less than
+    the word, and `%` and `//` of a number that isn't negative by a
+    positive one in line, and `filter` with such a predicate steps a
+    plain sequence and enters the predicate's code directly. Fixed on
+    the way: `p.__call__(x)` of a partial object and a subclass's
+    `super().__call__(...)` passed the wrong first argument (the native
+    `__call__` wasn't a method). Instructions an item in the container,
+    before, after and CPython 3.14's: `hasattr(v, "missing")` 634, 320
+    (457); `hasattr(v, "y")` 568, 330 (458); of a method 817, 298
+    (614); of a class value 792, 298 (468); of a property 3,254, 738
+    (835); of a dunder that misses 839, 323 (457); of a slot 748, 347
+    (442); `getattr(v, "y")` 585, 338 (468); `getattr(v, "y", None)`
+    592, 338 (501); `getattr(v, "missing", None)` 661, 328 (506);
+    `getattr(v, "meth")` 1,115, 619 (623); `callable(v)` 376, 264
+    (236); `id(v)` 363, 265 (388); `hash(v)` 622, 460 (392); `abs(v)`
+    338, 288 (274); `ord(c)` 363, 270 (256); `chr(n)` 362, 310 (267);
+    a bare loop over a tuple 143, 95 (99); `for k in d: t += k` 287,
+    211 (369); a loop over a string 183, 120 (135); `99 in lst` of 100
+    ints 13,714, 1,401 (9,001); `partial(f, 1, 2)(3)` 1,405, 833 (862);
+    `map(lambda v: v, xs)` 1,041, 573 (653); `filter(lambda v: v & 1,
+    xs)` 1,138, 810 (773). What the sweep left: generators (`list` of a
+    generator that delegates with `yield from` is 2.2 times CPython,
+    the cost in each generator's creation and retirement), a coroutine
+    run to completion (1.7 times), `setattr` with a constant name (870
+    against 545), and closures made in a loop (1.4 times).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

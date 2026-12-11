@@ -3017,6 +3017,19 @@ impl PyProperty {
         self.fget.borrow().clone()
     }
 
+    /// The getter, viewed in place.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek`]: the view ends before anything
+    /// that could replace the getter runs (the caller keeps what it
+    /// calls alive itself).
+    #[inline]
+    pub(crate) unsafe fn fget_peek(&self) -> Option<&Object> {
+        // SAFETY: forwarded contract.
+        unsafe { self.fget.peek() }
+    }
+
     /// Current setter.
     pub fn fset(&self) -> Object {
         self.fset.borrow().clone()
@@ -14075,6 +14088,14 @@ impl Object {
 
     /// `==` operator semantics — recursive value equality.
     pub fn eq_value(&self, other: &Self) -> bool {
+        // The commonest pairs, ahead of the instance and set checks (the
+        // arms below repeat them for a wrapped value).
+        match (self, other) {
+            (Object::Int(a), Object::Int(b)) => return a == b,
+            (Object::Str(a), Object::Str(b)) => return a == b,
+            (Object::Float(a), Object::Float(b)) => return a == b,
+            _ => {}
+        }
         // Subclasses of immutable built-ins (`class C(int)`,
         // `enum.IntEnum`, `_NamedIntConstant`, …) compare by the value
         // they wrap, so `C(5) == 5` and two distinct instances with the

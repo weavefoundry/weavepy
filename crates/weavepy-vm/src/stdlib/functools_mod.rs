@@ -31,7 +31,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("_partial_call")),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: PARTIAL_CALL_NAME,
-                binds_instance: false,
+                // (A method: `p.__call__` and a subclass's
+                // `super().__call__` read it bound to the instance.)
+                binds_instance: true,
                 call: Box::new(|args| partial_call(args, &[])),
                 call_kw: Some(Box::new(partial_call)),
             })),
@@ -119,6 +121,11 @@ fn partial_new_for(args: &[Object]) -> Result<Object, RuntimeError> {
             "_partial_new_for expected (partial, Placeholder, __new__)",
         ));
     };
+    // (The latest `functools` module's class: see `is_partial_exact`.)
+    PARTIAL_TYPE_ADDR.store(
+        Rc::as_ptr(cls) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let reg = Rc::new(PartialReg {
         cls: Rc::downgrade(cls),
         placeholder: placeholder.clone(),
@@ -193,6 +200,21 @@ pub(crate) fn partial_keyword_call(inst: &crate::types::PyInstance) -> Option<(O
         Some((func.clone(), kw.clone()))
     })
     .flatten()
+}
+
+/// The address of the `partial` class the latest `functools` module
+/// registered (0 before any has).
+static PARTIAL_TYPE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `obj` may be an instance of the `partial` class itself, by its
+/// class's address alone: a cheap filter for a call site, which confirms
+/// it by the class's native `__call__` (an address can come to name
+/// another class once a re-imported module's first class has died).
+#[inline(always)]
+pub(crate) fn is_partial_exact(obj: &Object) -> bool {
+    matches!(obj, Object::Instance(inst)
+        if std::ptr::from_ref(inst.cls_raw()) as usize
+            == PARTIAL_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether `b` is a `partial` class's native `__call__`.

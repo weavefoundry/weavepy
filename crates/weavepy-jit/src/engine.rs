@@ -1312,7 +1312,8 @@ fn chases_pointers(tfunc: &TFunc) -> bool {
 }
 
 /// Whether `tfunc` runs a loop over a list of objects (instances, strings,
-/// tuples) natively with too little typed work to repay its step. Each
+/// tuples) natively, or steps an opaque iterator, with too little typed
+/// work to repay its step. Each
 /// element pins (a table entry the activation holds until it leaves), so
 /// a step costs several times the frame JIT's, which counts references
 /// instead: `for p in points: pass` stepped at 290 instructions an element
@@ -1365,9 +1366,32 @@ fn steps_objects(tfunc: &TFunc) -> bool {
             let end = if exit > h { exit } else { tfunc.blocks.len() };
             typed_work(&tfunc.blocks[h..end]) < PAIR_LOOP_TYPED_WORK
         }
+        // An opaque iterator's step (a tuple's, a dict's, a view's) is a
+        // helper call through the iterator object, half again the frame
+        // JIT's step, which reads the item where the loop stands and
+        // stores it straight into the loop variable: `for x in tup: pass`
+        // stepped at 143 instructions an item against the frame JIT's 95,
+        // `for x in tup: t += x` at 145 against 132 and `for k in d: t +=
+        // k` at 286 against 215, where three typed operations an item
+        // (`t += x * x + x`) put tier 2 ahead, 151 against 169.
+        // The verdict is the whole function's, so one that does typed
+        // work outside the loop keeps tier 2 for it: a fixture whose three
+        // counted loops over a deque's methods end in a `for x in stack:
+        // total += x` lost 4% when that last loop sent all of it to the
+        // frame JIT.
+        TTerm::ForIter { exit, .. } => {
+            let end = if exit > h { exit } else { tfunc.blocks.len() };
+            typed_work(&tfunc.blocks[h..end]) < OPAQUE_LOOP_TYPED_WORK
+                && typed_work(&tfunc.blocks[..h]) + typed_work(&tfunc.blocks[end..])
+                    < OPAQUE_LOOP_TYPED_WORK
+        }
         _ => false,
     })
 }
+
+/// The typed work a loop over an opaque iterator needs in its own blocks
+/// before tier 2 takes it (see [`steps_objects`]).
+const OPAQUE_LOOP_TYPED_WORK: usize = 3;
 
 /// Whether `tfunc` runs a tuple-target loop (`for a, b in pairs`) natively.
 /// Its step goes through a helper that pins each unpacked object, three

@@ -2879,6 +2879,55 @@ impl Lower<'_> {
                     let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
                     let tf = self.b.ins().iconst(types::I64, T_F as i64);
                     self.b.ins().jump(merge, &[tf.into(), bits.into()]);
+                } else if let Some(k) = [
+                    BinOpKind::BitAnd,
+                    BinOpKind::BitOr,
+                    BinOpKind::BitXor,
+                    BinOpKind::RShift,
+                    BinOpKind::Mod,
+                    BinOpKind::FloorDiv,
+                ]
+                .into_iter()
+                .find(|k| *k as u8 == kind)
+                {
+                    // Two ints' bit operations in line, a right shift by
+                    // less than the word, and `%` and `//` of a number
+                    // that isn't negative by a positive one (where the
+                    // machine's division is Python's): a predicate's
+                    // `v & 1` or `v % 2` called the helper at every item.
+                    let ia = self.b.ins().icmp_imm(IntCC::Equal, ta, T_I as i64);
+                    let ib = self.b.ins().icmp_imm(IntCC::Equal, tb, T_I as i64);
+                    let both = self.b.ins().band(ia, ib);
+                    let fast = self.b.create_block();
+                    self.b.ins().brif(both, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let r = match k {
+                        BinOpKind::BitAnd => self.b.ins().band(pa, pb),
+                        BinOpKind::BitOr => self.b.ins().bor(pa, pb),
+                        BinOpKind::BitXor => self.b.ins().bxor(pa, pb),
+                        BinOpKind::RShift => {
+                            let small = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, pb, 64);
+                            let shift = self.b.create_block();
+                            self.b.ins().brif(small, shift, &[], slow, &[]);
+                            self.b.switch_to_block(shift);
+                            self.b.ins().sshr(pa, pb)
+                        }
+                        _ => {
+                            let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, pa, 0);
+                            let by = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, pb, 0);
+                            let off = self.b.ins().bor(neg, by);
+                            let plain = self.b.create_block();
+                            self.b.ins().brif(off, slow, &[], plain, &[]);
+                            self.b.switch_to_block(plain);
+                            if k == BinOpKind::Mod {
+                                self.b.ins().urem(pa, pb)
+                            } else {
+                                self.b.ins().udiv(pa, pb)
+                            }
+                        }
+                    };
+                    let ti = self.b.ins().iconst(types::I64, T_I as i64);
+                    self.b.ins().jump(merge, &[ti.into(), r.into()]);
                 } else {
                     self.b.ins().jump(slow, &[]);
                 }

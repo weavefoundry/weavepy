@@ -1947,8 +1947,37 @@ impl Interpreter {
             return None;
         }
         let ext = crate::code_vm_ext_existing(code)?;
-        if ext.pure_leaf.load(Relaxed) != 2 || (part && !matches!(ext.part_shape.get(), Some(None)))
-        {
+        let shape = ext.pure_leaf.load(Relaxed);
+        // A body that returns one of its arguments or a constant (`lambda
+        // v: v`, a default `key`, a stub) is answered here: it has no
+        // plan to enter, and the general path reached the same answer
+        // three layers down (an identity callback cost more than one
+        // that computes).
+        if (3..=5).contains(&shape) {
+            if n != crate::leaf_arity(code)
+                || crate::trace::any_observers_active()
+                || crate::trace::eval_frame_record_active()
+                || !self.inline_calls_ok()
+            {
+                return None;
+            }
+            let instrs = &code.instructions;
+            let start = usize::from(instrs.first()?.op == weavepy_compiler::OpCode::Resume);
+            let load = instrs.get(start)?;
+            return Some(Some(match shape {
+                3 => {
+                    let k = load.arg as usize;
+                    match (recv, k) {
+                        (Some(r), 0) => crate::clone_hot(r),
+                        (Some(_), k) => crate::clone_hot(args.get(k - 1)?),
+                        (None, k) => crate::clone_hot(args.get(k)?),
+                    }
+                }
+                4 => crate::clone_hot(ext.objects.get(load.arg as usize)?),
+                _ => Object::Int(i64::from(load.arg)),
+            }));
+        }
+        if shape != 2 || (part && !matches!(ext.part_shape.get(), Some(None))) {
             return None;
         }
         let plan = ext.leaf_plan.get()?.as_deref()?;
