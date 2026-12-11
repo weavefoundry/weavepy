@@ -3322,6 +3322,14 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
                 (*st).stack.add(slot).write(crate::clone_hot(v));
                 return 0;
             }
+            // A native method of the class bound to the instance
+            // (`random = self.random` in `Random.gauss`), as the site last
+            // resolved it, ahead of the miss chain, as `h_attr_local`
+            // answers it.
+            if let Some(v) = super::inst_builtin_bound(s, inst, &*at) {
+                (*st).stack.add(slot).write(v);
+                return 0;
+            }
         }
         let r = attr_miss(st, s, at, true);
         if r != CALL_DECLINED {

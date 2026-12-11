@@ -122,6 +122,49 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg!("truth", op_truth);
         reg!("is_", op_is);
         reg!("is_not", op_is_not);
+        // (CPython's C module serves these too: the Python bodies of the
+        // frozen `operator` cost a frame each, `operator.index(5)` twice
+        // CPython's time.)
+        reg!("is_none", |a| Ok(Object::Bool(matches!(
+            one_arg(a, "is_none")?,
+            Object::None
+        ))));
+        reg!("is_not_none", |a| Ok(Object::Bool(!matches!(
+            one_arg(a, "is_not_none")?,
+            Object::None
+        ))));
+        reg!("abs", |a| crate::builtins::b_abs(std::slice::from_ref(
+            one_arg(a, "abs")?
+        )));
+        reg!("index", op_index);
+        reg!("getitem", |a| {
+            let (obj, key) = two_args(a, "getitem")?;
+            with_interp(|interp| interp.subscr_get_public(obj, key))
+        });
+        reg!("setitem", |a| {
+            let (obj, key, value) = match a {
+                [obj, key, value] => (obj, key, value),
+                _ => {
+                    return Err(type_error(format!(
+                        "setitem expected 3 arguments, got {}",
+                        a.len()
+                    )))
+                }
+            };
+            with_interp(|interp| interp.subscr_set_public(obj, key, value.clone()))?;
+            Ok(Object::None)
+        });
+        reg!("delitem", |a| {
+            let (obj, key) = two_args(a, "delitem")?;
+            with_interp(|interp| interp.subscr_del_public(obj, key))?;
+            Ok(Object::None)
+        });
+        reg!("contains", |a| {
+            let (container, item) = two_args(a, "contains")?;
+            Ok(Object::Bool(with_interp(|interp| {
+                interp.py_contains(container, item)
+            })?))
+        });
 
         d.insert(
             DictKey(Object::from_static("__all__")),
@@ -132,7 +175,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         // have no dunders, so the native arithmetic is the whole call (a
         // core-loop or compiled caller, and a `partial` over one, run it in
         // place). Anything else declines to the full body.
-        for (name, fast) in BINARY_FAST.iter().chain(OTHER_FAST) {
+        for (name, fast) in BINARY_FAST.iter().chain(OTHER_FAST).chain(HELD_FAST) {
             if let Some(Object::Builtin(b)) = d.get(&crate::object::StrKey(name)) {
                 crate::leaf_builtins::register_fast(b, *fast);
             }
@@ -367,6 +410,131 @@ const OTHER_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
     ("gt", |a| compare_fast(a, CompareKind::Gt)),
     ("ge", |a| compare_fast(a, CompareKind::GtE)),
 ];
+
+/// Leaf halves whose result may be a value the arguments hold (an item, the
+/// argument itself), so not among [`fast_halves`]' fresh results.
+const HELD_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
+    ("index", index_fast),
+    ("getitem", getitem_fast),
+    ("contains", contains_fast),
+    ("is_none", |a| match a {
+        [x] => Some(Ok(Object::Bool(matches!(x, Object::None)))),
+        _ => None,
+    }),
+    ("is_not_none", |a| match a {
+        [x] => Some(Ok(Object::Bool(!matches!(x, Object::None)))),
+        _ => None,
+    }),
+];
+
+/// `operator.index` of an int (the argument itself) or a bool (its exact
+/// int), as `PyNumber_Index` returns them.
+fn index_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [x @ (Object::Int(_) | Object::Long(_))] => Some(Ok(x.clone())),
+        [Object::Bool(b)] => Some(Ok(Object::Int(i64::from(*b)))),
+        _ => None,
+    }
+}
+
+/// `operator.getitem` of a list or tuple by a plain int in range, or of a
+/// dict by a key whose hash and equality run no code that it holds; any
+/// other shape (a miss included) declines to the full body.
+fn getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [obj, item] = args else {
+        return None;
+    };
+    let index = |len: usize| -> Option<usize> {
+        let Object::Int(i) = item else {
+            return None;
+        };
+        let len = len as i64;
+        let k = if *i < 0 { i + len } else { *i };
+        (0..len).contains(&k).then_some(k as usize)
+    };
+    Some(Ok(match obj {
+        Object::Tuple(t) => t.get(index(t.len())?).cloned()?,
+        Object::List(l) => {
+            // SAFETY: a view that ends with the clone, running no code.
+            let v = unsafe { l.peek() }?;
+            v.get(index(v.len())?).cloned()?
+        }
+        Object::Dict(d) if !matches!(item, Object::Instance(_)) => {
+            let probe = crate::object::LeafProbe::new(item)?;
+            // SAFETY: as above.
+            unsafe { d.peek() }?.get(&probe).cloned()?
+        }
+        _ => return None,
+    }))
+}
+
+/// `operator.contains` of a dict, set or frozenset by a key whose hash and
+/// equality run no code.
+fn contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [container, item] = args else {
+        return None;
+    };
+    crate::Interpreter::contains_hot(container, item).map(|b| Ok(Object::Bool(b)))
+}
+
+/// `operator.index(a)`, as `PyNumber_Index`: an exact int is its own
+/// index and any other int (a bool, a subclass's instance) its exact
+/// value; anything else is its type's `__index__` called, whose result
+/// must be an int (a strict subclass's warned of and unwrapped).
+fn op_index(args: &[Object]) -> Result<Object, RuntimeError> {
+    let a = one_arg(args, "index")?;
+    match a {
+        Object::Int(_) | Object::Long(_) => return Ok(a.clone()),
+        Object::Bool(b) => return Ok(Object::Int(i64::from(*b))),
+        Object::Instance(inst) => match inst.native.get() {
+            Some(v @ (Object::Int(_) | Object::Long(_))) => return Ok(v.clone()),
+            Some(Object::Bool(b)) => return Ok(Object::Int(i64::from(*b))),
+            _ => {}
+        },
+        _ => {}
+    }
+    with_interp(|interp| {
+        let cls = Object::Type(crate::builtins::class_of(a));
+        let Ok(m) = interp.load_attr_public(&cls, "__index__") else {
+            return Err(type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                a.type_name_owned()
+            )));
+        };
+        let globals = interp.builtins_dict();
+        let r = interp.call_object_with_globals(&m, std::slice::from_ref(a), &[], &globals)?;
+        let strict_sub = match &r {
+            Object::Int(_) | Object::Long(_) => return Ok(r),
+            Object::Bool(_) => true,
+            Object::Instance(inst) => matches!(
+                inst.native.get(),
+                Some(Object::Int(_) | Object::Long(_) | Object::Bool(_))
+            ),
+            _ => false,
+        };
+        if !strict_sub {
+            return Err(type_error(format!(
+                "__index__ returned non-int (type {})",
+                r.type_name_owned()
+            )));
+        }
+        interp.warn_deprecation_from_builtin(format!(
+            "__index__ returned non-int (type {}).  The ability to return an \
+             instance of a strict subclass of int is deprecated, and may be \
+             removed in a future version of Python.",
+            r.type_name_owned()
+        ))?;
+        Ok(match &r {
+            Object::Bool(b) => Object::Int(i64::from(*b)),
+            Object::Instance(inst) => match inst.native.get() {
+                Some(Object::Bool(b)) => Object::Int(i64::from(*b)),
+                Some(v) => v.clone(),
+                None => r.clone(),
+            },
+            _ => r.clone(),
+        })
+    })
+}
 
 fn unary_fast(args: &[Object], op: UnaryKind) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(match (args, op) {

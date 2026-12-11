@@ -26,6 +26,13 @@ typecodes = 'bBuwhHiIlLqQfd'
 # 3.3, warning since 3.13); ``'w'`` is the Py_UCS4 array added in 3.13.
 _UNICODE_TYPECODES = ('u', 'w')
 
+# The codec reading a unicode array's buffer, by item size, in this
+# machine's byte order.
+_UNIT_CODECS = {
+    2: 'utf-16-le' if _sys.byteorder == 'little' else 'utf-16-be',
+    4: 'utf-32-le' if _sys.byteorder == 'little' else 'utf-32-be',
+}
+
 # ``'u'`` stores C ``wchar_t``: 2 bytes on Windows, 4 everywhere else.
 _WCHAR_SIZE = 2 if _sys.platform == 'win32' else 4
 
@@ -593,6 +600,20 @@ class array:
         if self._typecode not in _UNICODE_TYPECODES:
             raise ValueError("tounicode() may only be called on "
                              "unicode type arrays")
+        # One decode of the whole buffer: strict UTF-32 for 'w', as
+        # CPython's (a surrogate or a code point past U+10FFFF raises
+        # UnicodeDecodeError); 'u' keeps surrogates, and a code point out
+        # of range takes the per-item path, which raises ValueError.
+        codec = _UNIT_CODECS[self._itemsize]
+        if self._typecode == 'w':
+            return self._buf.decode(codec)
+        try:
+            return self._buf.decode(codec, "surrogatepass")
+        except UnicodeDecodeError:
+            return self._tounicode_items()
+
+    def _tounicode_items(self):
+        # (Apart, so tounicode() itself keeps no cell for the generator.)
         return ''.join(self._unpack(i) for i in range(len(self)))
 
     # -- PEP 688 buffer protocol ----------------------------------------

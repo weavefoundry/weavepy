@@ -294,7 +294,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 /// computed without the body's argument conversion and result checks. A
 /// domain or range error, or a NaN (which the body re-tags), declines to
 /// the full body.
-const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 15] = [
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 21] = [
     ("prod", prod_fast),
     ("dist", dist_fast),
     ("fsum", fsum_fast),
@@ -310,6 +310,12 @@ const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 15] = [
     ("hypot", hypot_fast),
     ("isfinite", isfinite_fast),
     ("isnan", isnan_fast),
+    ("trunc", trunc_fast),
+    ("isinf", isinf_fast),
+    ("log2", log2_fast),
+    ("log10", log10_fast),
+    ("tan", tan_fast),
+    ("atan", atan_fast),
 ];
 
 /// The module's fast halves, which read their arguments and build a fresh
@@ -420,6 +426,26 @@ fn ceil_fast(args: &[Object]) -> FastResult {
     round_fast(args, f64::ceil)
 }
 
+fn trunc_fast(args: &[Object]) -> FastResult {
+    round_fast(args, f64::trunc)
+}
+
+fn log2_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| x > 0.0 && x.is_finite(), f64::log2)
+}
+
+fn log10_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| x > 0.0 && x.is_finite(), f64::log10)
+}
+
+fn tan_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, f64::is_finite, f64::tan)
+}
+
+fn atan_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| !x.is_nan(), f64::atan)
+}
+
 fn sqrt_fast(args: &[Object]) -> FastResult {
     unary_fast(args, |x| x >= 0.0, f64::sqrt)
 }
@@ -502,6 +528,13 @@ fn isfinite_fast(args: &[Object]) -> FastResult {
         return None;
     };
     Some(Ok(Object::Bool(plain_f64(x)?.is_finite())))
+}
+
+fn isinf_fast(args: &[Object]) -> FastResult {
+    let [x] = args else {
+        return None;
+    };
+    Some(Ok(Object::Bool(plain_f64(x)?.is_infinite())))
 }
 
 fn isnan_fast(args: &[Object]) -> FastResult {

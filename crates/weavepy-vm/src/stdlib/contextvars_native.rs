@@ -862,6 +862,82 @@ fn ctx_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(new_context(st(&ext), Object::Dict(data)))
 }
 
+/// A `Context`'s value for `var` (the second argument) after the
+/// receiver and key checks of its mapping methods: `Ok(None)` when it
+/// holds none. (A `ContextVar` hashes and compares by identity, so the
+/// lookup runs no code.)
+fn ctx_lookup(args: &[Object], method: &str) -> Result<Option<Object>, RuntimeError> {
+    let (ctx, ext) = ctx_receiver(args, method)?;
+    let Some(var) = args.get(1) else {
+        return Err(type_error(format!(
+            "{method} expected at least 1 argument, got 0"
+        )));
+    };
+    if !is_exact(var, &st(&ext).var_cls) {
+        return Err(type_error(format!(
+            "a ContextVar key was expected, got {}",
+            repr(var)
+        )));
+    }
+    let key = DictKey(var.clone());
+    Ok(data_of(ctx).and_then(|d| d.borrow().get(&key).cloned()))
+}
+
+/// The native `Context.__contains__` last built (see [`ctx_contains_fast`]).
+static CTX_CONTAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The `attr_version` of the `Context` class last found to keep it.
+static CTX_CONTAINS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `var in ctx` for an exact `Context` whose class keeps the native
+/// `__contains__` and an exact `ContextVar`, answered with no call (the
+/// core loop's `in` asks the class for a Python `__contains__` first and
+/// found none). `None` for anything else, the error cases included.
+pub(crate) fn ctx_contains_fast(inst: &PyInstance, var: &Object) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
+    let cls = inst.cls_raw();
+    let ext = cls.native_ext.get()?;
+    let st = ext.downcast_ref::<State>()?;
+    if !std::ptr::eq(cls, Rc::as_ptr(&st.context_cls)) || !is_exact(var, &st.var_cls) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver != CTX_CONTAINS_VER.load(Relaxed) {
+        let want = CTX_CONTAINS.load(Relaxed);
+        match cls.lookup("__contains__") {
+            Some(Object::Builtin(b)) if want != 0 && Rc::as_ptr(&b) as usize == want => {}
+            _ => return None,
+        }
+        CTX_CONTAINS_VER.store(ver, Relaxed);
+    }
+    let d = data_of(inst)?;
+    let found = d.try_borrow().ok()?.get(&DictKey(var.clone())).is_some();
+    Some(found)
+}
+
+/// `Context.__contains__(var)`.
+fn ctx_contains(args: &[Object]) -> Result<Object, RuntimeError> {
+    Ok(Object::Bool(ctx_lookup(args, "__contains__")?.is_some()))
+}
+
+/// `Context.__getitem__(var)`.
+fn ctx_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
+    ctx_lookup(args, "__getitem__")?.ok_or_else(|| crate::error::key_error_object(args[1].clone()))
+}
+
+/// `Context.get(var, default=None)`.
+fn ctx_get(args: &[Object]) -> Result<Object, RuntimeError> {
+    if args.len() > 3 {
+        return Err(type_error(format!(
+            "get expected at most 2 arguments, got {}",
+            args.len() - 1
+        )));
+    }
+    Ok(ctx_lookup(args, "get")?.unwrap_or_else(|| args.get(2).cloned().unwrap_or(Object::None)))
+}
+
 /// `Context()`: the `_data` slot of a context built by `__init__`.
 fn new_mapping(_args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(new_dict())
@@ -1040,6 +1116,13 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg("set", true, var_set);
         reg("reset", true, var_reset);
         reg("copy", true, ctx_copy);
+        let contains = reg("__contains__", true, ctx_contains);
+        CTX_CONTAINS.store(
+            Rc::as_ptr(&contains) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        reg("__getitem__", true, ctx_getitem);
+        reg("ctx_get", true, ctx_get);
         reg("_new_mapping", false, new_mapping);
         reg("copy_context", false, copy_context);
         reg("_enter_context", false, enter_context);

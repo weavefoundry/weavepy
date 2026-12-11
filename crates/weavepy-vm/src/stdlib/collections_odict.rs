@@ -678,6 +678,91 @@ fn od_setdefault(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(default.clone())
 }
 
+/// `od_method(fallback, op)`: an `OrderedDict` method served natively for
+/// the exact class and the Python function `fallback` called with the same
+/// arguments otherwise: `setdefault` (op 0), whose subclass form goes
+/// through the subclass's own item methods, and `__eq__` (1) and `__ne__`
+/// (2) against a dict or another `OrderedDict`. Each took a Python method's
+/// frame around the native step (`od == od2` 4.7 times CPython's
+/// instructions).
+fn od_method(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback, Object::Int(op)] = args else {
+        return Err(type_error("od_method() takes a fallback and an operation"));
+    };
+    let (fallback, op) = (fallback.clone(), *op);
+    let name = match op {
+        0 => "setdefault",
+        1 => "__eq__",
+        _ => "__ne__",
+    };
+    let kw_fallback = fallback.clone();
+    Ok(Object::Builtin(Rc::new(crate::object::BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let Some(r) = od_method_exact(op, a) {
+                return r;
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        // (Keywords, `od.setdefault(k, default=v)`, go to the Python
+        // method, which binds them.)
+        call_kw: Some(Box::new(move |a: &[Object], kw: &[(String, Object)]| {
+            if kw.is_empty() {
+                if let Some(r) = od_method_exact(op, a) {
+                    return r;
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&kw_fallback, a, kw, &globals)
+        })),
+    })))
+}
+
+/// [`od_method`]'s native step: `None` for anything the Python method
+/// takes (a subclass's receiver, a missing argument, any other operand).
+fn od_method_exact(op: i64, a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (Object::Instance(inst), rest) = a.split_first()? else {
+        return None;
+    };
+    if inst.cls_raw().collections_kind.get() != KIND_ODICT {
+        return None;
+    }
+    let Some(Object::Dict(main)) = inst.native.get() else {
+        return None;
+    };
+    match (op, rest) {
+        (0, [_]) => Some(od_setdefault(&[a[0].clone(), a[1].clone(), Object::None])),
+        (0, [_, _]) => Some(od_setdefault(a)),
+        (1 | 2, [other]) => {
+            // (`dict.__eq__` of the payloads, then the order for two
+            // ordered dicts, as the Python method.)
+            let (theirs, ordered) = match other {
+                Object::Dict(d) => (d.clone(), false),
+                Object::Instance(o) if is_odict_class(o.cls_raw()) => match o.native.get() {
+                    Some(Object::Dict(d)) => (d.clone(), true),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let eq = (|| {
+                let interp = crate::builtins::reentrant_interp()?;
+                let mut eq = interp
+                    .reentrant_py_eq_bool(&Object::Dict(main.clone()), &Object::Dict(theirs))?;
+                if eq && ordered {
+                    eq = od_keys_equal(&[a[0].clone(), other.clone()])?.is_truthy();
+                }
+                Ok(eq)
+            })();
+            Some(eq.map(|eq| Object::Bool(eq == (op == 1))))
+        }
+        _ => None,
+    }
+}
+
 /// `keys_equal(a, b)`: CPython's `_odict_keys_equal` for two
 /// `OrderedDict`s whose dict comparison already succeeded: the orders
 /// hold equal keys in the same sequence. A key comparison that changes
@@ -1362,6 +1447,7 @@ pub(crate) fn exports() -> Vec<(&'static str, &'static str, Body, Option<Kw>)> {
         ("od_clear", "clear", od_clear, None),
         ("od_setdefault", "setdefault", od_setdefault, None),
         ("od_keys_equal", "keys_equal", od_keys_equal, None),
+        ("od_method", "od_method", od_method, None),
         ("od_update_fast", "update_fast", od_update_fast, None),
         ("od_store_pair", "store_pair", od_store_pair, None),
         ("install_odict", "install_odict", install_odict, None),

@@ -3842,7 +3842,7 @@ unsafe extern "C" fn h_for_iter(st: *mut State, it: *mut Object, out: *mut Objec
             return h_for_iter_gen(st, it, out, pc);
         }
         if matches!(&*it, Object::LazyIter(_)) {
-            return h_for_iter_lazy(st, it, out, pc);
+            return for_iter_chain(st, it, out, pc);
         }
         // (Its steps run no code, so a generator stepped with no switch,
         // `any(x for x in dq)`, takes them too.)
@@ -3964,6 +3964,54 @@ unsafe extern "C" fn h_for_iter_inst(
 #[inline]
 fn shared_adapter_end(l: &Rc<crate::object::PyLazyIter>) -> bool {
     Rc::strong_count(l) > 1 && crate::sync::release_gates() == 0
+}
+
+/// [`h_for_iter`] of an adapter: `chain`'s next item off its current
+/// source's list or tuple cursor, in a small frame of its own (`for x in
+/// chain(xs, ys)` went through [`h_for_iter_lazy`]'s checks for the
+/// adapters over generators and `map` first, 184 instructions an item to
+/// CPython's 103); every other step is [`h_for_iter_lazy`]'s.
+///
+/// # Safety
+///
+/// As [`h_for_iter`]'s.
+#[inline(never)]
+unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: u64) -> u32 {
+    // SAFETY: the caller's contract; the views end with the step, which
+    // runs no code.
+    unsafe {
+        if let Object::LazyIter(l) = &*it {
+            if let Some(crate::object::LazyIterKind::Chain {
+                active: Some(Object::Iter(c)),
+                ..
+            }) = l.state.peek_mut()
+            {
+                let v = match c.peek_mut() {
+                    Some(PyIterator::List {
+                        items,
+                        index,
+                        owner: None,
+                    }) => items
+                        .peek()
+                        .and_then(|xs| xs.get(*index))
+                        .inspect(|_| *index += 1),
+                    Some(PyIterator::Tuple { items, index }) => {
+                        items.get(*index).inspect(|_| *index += 1)
+                    }
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    if let Object::Int(i) = *v {
+                        (*st).out = i as u64;
+                        return 0;
+                    }
+                    out.write(crate::clone_hot(v));
+                    return 1;
+                }
+            }
+        }
+        h_for_iter_lazy(st, it, out, pc)
+    }
 }
 
 /// [`h_for_iter`] of a native adapter: `islice`'s, `chain`'s, `count`'s
@@ -8673,8 +8721,8 @@ unsafe fn subscr_fast(
                     // (Text past ASCII: the code point found from this
                     // thread's cursor in the string, where the helper
                     // declined to the general subscript.)
-                    match crate::object::str_char_at(s, i) {
-                        Some(ch) => Object::from_char(ch),
+                    match crate::object::str_item_at(s, i) {
+                        Some(ch) => ch,
                         None => return 1,
                     }
                 }
@@ -12780,6 +12828,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             | Object::ByteArray(_)
             | Object::FrozenSet(_)
             | Object::Range(_)
+            | Object::MemoryView(_)
             | Object::Iter(_) => crate::builtins::method_memo_tag(&*top),
             _ => None,
         };

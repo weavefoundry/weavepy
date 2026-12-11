@@ -721,6 +721,122 @@ fn deque_contains_method(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Builtin(method))
 }
 
+/// The operations [`deque_plain_method`] serves.
+const PM_INDEX: i64 = 0;
+const PM_REMOVE: i64 = 1;
+const PM_INSERT: i64 = 2;
+const PM_REVERSE: i64 = 3;
+const PM_CLEAR: i64 = 4;
+
+/// `_plain_method(fallback, op)`: a deque's `index(x)`, `remove(x)`,
+/// `insert(i, x)`, `reverse()` or `clear()` (by `op`, one of the `PM_`
+/// codes) run in place when every comparison it makes is settled natively
+/// ([`plain_eq`]) and nothing else can run, and the Python function
+/// `fallback` called with the same arguments for anything else (a bounded
+/// deque's insert, `index` with bounds, an item with its own `__eq__`).
+/// Each took a Python method's frame (`d.index(x)` three times CPython's
+/// instructions).
+fn deque_plain_method(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback, Object::Int(op)] = args else {
+        return Err(type_error(
+            "_plain_method() takes a fallback and an operation",
+        ));
+    };
+    let (fallback, op) = (fallback.clone(), *op);
+    let name = match op {
+        PM_INDEX => "index",
+        PM_REMOVE => "remove",
+        PM_INSERT => "insert",
+        PM_REVERSE => "reverse",
+        _ => "clear",
+    };
+    Ok(Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            let mut released = Vec::new();
+            let r = deque_plain_step(op, a, &mut released);
+            // (Items the step let go of die past its views.)
+            drop(released);
+            if let Some(r) = r {
+                return r;
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    })))
+}
+
+/// [`deque_plain_method`]'s in-place step: `None`, nothing changed, for
+/// anything it leaves to the Python method. Items it removes go to
+/// `released`, for the caller to drop once the deque's cells are let go.
+fn deque_plain_step(
+    op: i64,
+    a: &[Object],
+    released: &mut Vec<Object>,
+) -> Option<Result<Object, RuntimeError>> {
+    let (recv @ Object::Instance(_), rest) = a.split_first()? else {
+        return None;
+    };
+    let mut st = receiver(std::slice::from_ref(recv), "deque").ok()?;
+    let data = st.data.clone();
+    let mut d = data.try_borrow_mut().ok()?;
+    let h = st.head().min(d.len());
+    let find = |d: &[Object], x: &Object| -> Option<Option<usize>> {
+        for (i, item) in d[h..].iter().enumerate() {
+            if plain_eq(item, x)? {
+                return Some(Some(i));
+            }
+        }
+        Some(None)
+    };
+    Some(match (op, rest) {
+        (PM_INDEX, [x]) => match find(&d, x)? {
+            Some(i) => Ok(Object::Int(i as i64)),
+            None => Err(crate::error::value_error("deque.index(x): x not in deque")),
+        },
+        (PM_REMOVE, [x]) => match find(&d, x)? {
+            Some(i) => {
+                st.bump_state();
+                released.push(d.remove(h + i));
+                Ok(Object::None)
+            }
+            None => Err(crate::error::value_error("deque.remove(x): x not in deque")),
+        },
+        (PM_INSERT, [Object::Int(i), x]) => {
+            if st.maxlen().is_some() {
+                return None;
+            }
+            st.bump_state();
+            if h > 0 {
+                released.extend(d.drain(..h));
+                st.set_head(0);
+            }
+            // (`list.insert`'s placement: from the end when negative,
+            // clamped to the ends.)
+            let n = d.len() as i64;
+            let at = if *i < 0 { (i + n).max(0) } else { (*i).min(n) };
+            d.insert(at as usize, x.clone());
+            Ok(Object::None)
+        }
+        // (No mutation to a live iterator, as CPython's `deque_reverse`
+        // leaves its state.)
+        (PM_REVERSE, []) => {
+            d[h..].reverse();
+            Ok(Object::None)
+        }
+        (PM_CLEAR, []) => {
+            st.bump_state();
+            released.append(&mut d);
+            st.set_head(0);
+            Ok(Object::None)
+        }
+        _ => return None,
+    })
+}
+
 /// `_extend_method(fallback, left)`: a deque's `extend` (or
 /// `extendleft`), which takes a list or tuple in at once (see
 /// [`deque_extend_items`]) and calls the Python function `fallback` with
@@ -3066,6 +3182,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             deque_contains_method,
         );
         reg("_plain_find", "_plain_find", deque_plain_find);
+        reg("_plain_method", "_plain_method", deque_plain_method);
         reg("_plain_count", "_plain_count", deque_plain_count);
         reg("__iter__", "__iter__", deque_iter);
         reg("__reversed__", "__reversed__", deque_reversed);

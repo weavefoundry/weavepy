@@ -12743,9 +12743,11 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
         let mut out = Vec::new();
         let mut start = 0;
         // (A short line by byte: `memchr`'s vector setup costs more there.
-        // Room for a few fields at once, past the vector's growth steps.)
+        // Its fields counted first, so the vector is sized once: room for
+        // four regrew for `"a,b,c,d,e,f,g,h".split(",")`.)
         if s.len() <= 32 {
-            out.reserve_exact(4);
+            let seps = s.as_bytes().iter().filter(|&&b| b == byte).count();
+            out.reserve_exact(seps.min(limit) + 1);
             for (at, &b) in s.as_bytes().iter().enumerate() {
                 if b == byte {
                     if out.len() == limit {

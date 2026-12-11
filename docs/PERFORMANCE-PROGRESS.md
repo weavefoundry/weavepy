@@ -8085,6 +8085,63 @@ branch and pull request.
     loops over CJK text (1.3: each character is a new string, as in
     CPython, but built through the general helper) and `re.search`
     over such text (1.3).
+  - Batch 56 (2026-12-11) took a sweep of standard library callables
+    that CPython serves from C and WeavePy ran as Python functions (322
+    of them, listed by a script comparing the two interpreters'
+    callables) and the widest gaps among 48 of their common calls. Most
+    fixes keep the Python method as the fallback and put a native step in
+    front of it for the exact class: `deque.index`, `remove`, `insert`
+    and `clear`; `OrderedDict.setdefault`, `__eq__` and `__ne__`; the
+    reprs of `date`, `datetime` and `timedelta` and `str(td)`;
+    `timezone` equality and hashing, which also join the native
+    comparison and hashing lanes `datetime` already had;
+    `date.isocalendar()`, which builds its `IsoCalendarDate` directly;
+    and `Context.get`, `__getitem__` and `__contains__`, whose `in` is
+    answered where the core loop tries native containers. `_operator`
+    gained native `index`, `getitem`, `setitem`, `delitem`, `contains`,
+    `abs`, `is_none` and `is_not_none`, with fast halves for the
+    held-value ones; `math` gained fast halves for `trunc`, `isinf`,
+    `log2`, `log10`, `tan` and `atan`; and `unicodedata` reads a
+    one-character string's code point directly. `stat.filemode` looks
+    each permission triplet up in a table of eight strings (one per
+    special bit too) where it walked a table of tuples, `Struct()` keeps
+    its half-initialized defaults on the class where a `*args, **kwargs`
+    `__new__` stored them, and an `array('u')` or `array('w')` decodes
+    its buffer in one step where it joined a generator's characters. An
+    instance read of a bound native method (`random = self.random`) is
+    answered by the frame JIT's in-line attribute read, a compiled
+    getter that returns one of the instance's fields is answered without
+    evaluating its body, `int(x)` calls a plain class's `__int__`
+    directly, a tuple or list compared with itself stops at the identity
+    test, and a memoryview slice of a plain buffer is a subview with no
+    cell copies. `chain` over lists and tuples steps its current
+    source's cursor in a small frame of the frame JIT's own. Fixes:
+    `deque.reverse()` no longer bumps the mutation counter (an
+    iterator taken before it raised `RuntimeError`, where CPython's
+    carries on), `IsoCalendarDate`'s repr carries the C type's
+    `datetime.` prefix, and a half-initialized `Struct` raises CPython's
+    message. Instructions per call in the Linux container, before and
+    after, CPython 3.14 in parentheses: `d.isocalendar()` 9,011, 1,271
+    (1,124); `var in ctx` 3,373, 707 (331); `ctx.get(var)` 2,205, 1,143
+    (453); `tz == utc` 4,196, 921 (392); `hash(tz)` 2,157, 900 (529);
+    `repr(d)` 12,085, 2,547 (3,285); `repr(dt)` 10,830, 2,838 (4,739);
+    `str(td)` 9,389, 3,228 (3,996); `repr(td)` 7,706, 2,583 (4,447);
+    `stat.filemode(m)` 12,795, 2,215 (733); `struct.Struct("<i")`
+    6,689, 2,375 (1,495); `uarr.tounicode()` 35,192, 3,653 (713);
+    `dq.index(x)` 2,766, 1,165 (873);
+    `dq.insert(5, 1); dq.remove(1)` 4,410, 2,618 (1,695);
+    `od.setdefault(3, 0)` 1,599, 929 (573); `od == od2` 8,470, 5,947
+    (1,816); `operator.index(5)` 777, 358 (370); `math.trunc(x)` 540,
+    440 (418); `unicodedata.category(c)` 842, 562 (633);
+    `random = self.random` 2,311, 937 (921); `rng.gauss()` 3,569,
+    2,459 (2,922); `mv[5:20].tobytes()` 2,066, 1,932 (1,275);
+    `s.split(",")` 1,591, 1,499 (1,315); a `chain` over two lists of
+    500 items 184 to 143 instructions an item (103). What the sweep
+    left: `od == od2` (3.3 times: an `OrderedDict` instance compares
+    through the general instance path), small `chain`s (2.0: building
+    the adapter and its end), a loop over an `array` (2.3: its iterator
+    is a Python class whose step is a native lane), `ctx.run` (2.0) and
+    `int(fraction)` (3.5: `__int__` runs as an interpreted callback).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

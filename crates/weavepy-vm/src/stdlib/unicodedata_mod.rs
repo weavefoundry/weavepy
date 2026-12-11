@@ -150,6 +150,14 @@ fn first_codepoint(args: &[Object], fn_name: &str) -> Result<u32, RuntimeError> 
     } else {
         "argument"
     };
+    // (An exact string's one character, read off its text, where the
+    // general path collected every code point into a vector.)
+    if let Some(Object::Str(s)) = args.first() {
+        let mut it = s.chars();
+        if let (Some(c), None) = (it.next(), it.next()) {
+            return Ok(u32::from(c));
+        }
+    }
     match args.first() {
         Some(obj) if obj.is_str() => {
             let cps = obj.str_codepoints().unwrap_or_default();

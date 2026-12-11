@@ -3322,6 +3322,12 @@ impl Interpreter {
         {
             return None;
         }
+        // A getter returning one of the instance's fields (`return
+        // a._numerator` of `Fraction.numerator`): the field at the
+        // getter's cached place, past a nested evaluation of its body.
+        if let Some(v) = Self::field_getter_value(fcode, inst) {
+            return Some(v);
+        }
         self.leaf_eval_nested(fcode, f, &[std::ptr::from_ref(recv)], nest + 1)?
             .into_object()
     }

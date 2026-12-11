@@ -78,6 +78,17 @@ pub(crate) fn str_char_at(s: &SharedStr, index: usize) -> Option<char> {
     s.get(str_byte_offset(s, index)?..)?.chars().next()
 }
 
+/// `s[index]` (a code-point index in range) as its one-character `str`,
+/// found and made in one pass (see [`str_byte_offset`] and
+/// [`Object::char_at_lead`]): the decoded character, built again into a
+/// string, took three calls.
+#[inline]
+pub(crate) fn str_item_at(s: &SharedStr, index: usize) -> Option<Object> {
+    let at = str_byte_offset(s, index)?;
+    let lead = *s.as_bytes().get(at)?;
+    Object::char_at_lead(s, at, lead).map(|(ch, _)| ch)
+}
+
 /// The byte offset of code point `index` of `s` (`s.len()` for the
 /// index just past the end), `None` beyond that. A pure-ASCII string's
 /// offsets are its indices; any other walks its UTF-8 from the nearest
@@ -92,6 +103,7 @@ pub(crate) fn str_char_at(s: &SharedStr, index: usize) -> Option<char> {
 /// holds a weak reference to its string, which keeps the allocation (and
 /// so its address) from being reused while the entry names it; this
 /// thread keeps the last two strings' entries.
+#[inline]
 pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let count = SharedStr::char_count(s);
@@ -108,6 +120,14 @@ pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     if count - index <= STR_NEAR {
         return Some(str_walk(bytes, count, bytes.len(), index));
     }
+    str_byte_offset_far(s, index, count)
+}
+
+/// [`str_byte_offset`] away from both ends, through this thread's cursor
+/// entry for `s` (`count` its code points), out of line.
+#[inline(never)]
+fn str_byte_offset_far(s: &SharedStr, index: usize, count: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
     STR_CURSOR.with(|cell| {
         let mut slots = cell.borrow_mut();
         let cur = str_cursor_entry(&mut slots, s);
@@ -2719,6 +2739,52 @@ impl PyMemoryView {
             zero_dim: Cell::new(self.zero_dim.get()),
             // A fresh object: the hash cache and re-entrancy guard are
             // per-view state, not shared with the source.
+            hash: Cell::new(-1),
+            exports: Cell::new(0),
+            release_inner: RefCell::new(None),
+            restricted: Cell::new(false),
+        }
+    }
+
+    /// A live view of `len` bytes from `start` of this one's buffer, for a
+    /// view in the derived one-dimensional layout (no stored shape,
+    /// strides or suboffsets): `mv[i:j]`. As [`Self::shallow_clone`], with
+    /// the empty layout vectors made new rather than copied.
+    pub(crate) fn plain_subview(&self, start: usize, len: usize) -> Self {
+        let buffer = match &self.buffer {
+            MemoryViewBuffer::Bytes(b) => MemoryViewBuffer::Bytes(b.clone()),
+            MemoryViewBuffer::ByteArray(b) => {
+                bytearray_export_acquire(b);
+                MemoryViewBuffer::ByteArray(b.clone())
+            }
+            MemoryViewBuffer::Shared(s) => MemoryViewBuffer::Shared(s.clone()),
+        };
+        // SAFETY: the views end with the clones, which run no code.
+        let (format, exporter) = unsafe {
+            (
+                match self.format.peek() {
+                    Some(f) => f.clone(),
+                    None => self.format.borrow().clone(),
+                },
+                match self.exporter.peek() {
+                    Some(e) => e.clone(),
+                    None => self.exporter.borrow().clone(),
+                },
+            )
+        };
+        Self {
+            buffer,
+            start: Cell::new(start),
+            len: Cell::new(len),
+            readonly: Cell::new(self.readonly.get()),
+            released: Cell::new(false),
+            format: RefCell::new(format),
+            itemsize: Cell::new(self.itemsize.get()),
+            shape: RefCell::new(Vec::new()),
+            strides: RefCell::new(Vec::new()),
+            suboffsets: RefCell::new(Vec::new()),
+            exporter: RefCell::new(exporter),
+            zero_dim: Cell::new(false),
             hash: Cell::new(-1),
             exports: Cell::new(0),
             release_inner: RefCell::new(None),
@@ -18407,8 +18473,13 @@ impl Object {
             static STATICS: crate::gil::ReleaseUnderGil<std::cell::RefCell<Statics>> =
                 const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Statics(None))) };
         }
+        // (One character is the shared table's; two ASCII ones, as
+        // `unicodedata.category` answers, go through the table below,
+        // where each allocated a fresh string.)
         if s.len() <= 2 {
-            return Object::Str(SharedStr::from(s));
+            if let Some(small) = SharedStr::small(s) {
+                return Object::Str(small);
+            }
         }
         let key = (s.as_ptr() as usize, s.len());
         let ix = ((key.0 >> 3) ^ (key.0 >> 13) ^ key.1) & (SLOTS - 1);

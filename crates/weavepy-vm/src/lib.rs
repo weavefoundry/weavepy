@@ -25219,8 +25219,7 @@ impl Interpreter {
                         } else {
                             *i
                         };
-                        let c = crate::object::str_char_at(s, usize::try_from(i).ok()?)?;
-                        Object::from_char(c)
+                        crate::object::str_item_at(s, usize::try_from(i).ok()?)?
                     }
                     (Object::Dict(d), Object::Instance(_)) if Self::core_droppable(k) => {
                         match crate::object::LeafProbe::new(k) {
@@ -35377,10 +35376,13 @@ impl Interpreter {
                     crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS),
                     "__contains__",
                 ) else {
-                    // A deque of plain items, a `ChainMap` over exact
-                    // dicts, or a number in an `array` (their native
-                    // `__contains__`).
-                    return crate::stdlib::collections_native::deque_contains_fast(inst, item)
+                    // A `ContextVar` in a `Context`, a deque of plain
+                    // items, a `ChainMap` over exact dicts, or a number in
+                    // an `array` (their native `__contains__`).
+                    return crate::stdlib::contextvars_native::ctx_contains_fast(inst, item)
+                        .or_else(|| {
+                            crate::stdlib::collections_native::deque_contains_fast(inst, item)
+                        })
                         .or_else(|| {
                             crate::stdlib::collections_native::chainmap_contains_fast(inst, item)
                         })
@@ -54891,6 +54893,27 @@ impl Interpreter {
                     if let Some(r) = instance_native_dunder(other, "__int__", None) {
                         return self.check_int_result(other, "__int__", r?);
                     }
+                    // A plain instance's class's Python `__int__` through the
+                    // class's cache, called with the instance (in place when
+                    // a pure leaf), where binding it made a method and a
+                    // general call (`int(fraction)`).
+                    if let Object::Instance(inst) = other {
+                        if inst.native.get().is_none() {
+                            if let Some(f) = Self::instance_dunder_function(
+                                inst,
+                                crate::types::AttrKey::vm(crate::types::vm_key::INT_FN),
+                                "__int__",
+                            ) {
+                                let r = match self.call_pure_leaf_with(&f, Some(other), &[]) {
+                                    Some(r) => r,
+                                    None => {
+                                        self.call_dunder_function(f, std::slice::from_ref(other))?
+                                    }
+                                };
+                                return self.check_int_result(other, "__int__", r);
+                            }
+                        }
+                    }
                     if let Some(method) = instance_method(other, "__int__") {
                         let r = self.call(&method, &[], &[], globals)?;
                         return self.check_int_result(other, "__int__", r);
@@ -70568,16 +70591,13 @@ impl Interpreter {
                 // `str_char_at`); only negative indices need the (cached)
                 // length.
                 let ch = if *i >= 0 {
-                    crate::object::str_char_at(s, *i as usize)
+                    crate::object::str_item_at(s, *i as usize)
                 } else {
                     let clen = crate::object::str_char_len(s);
                     let idx = normalize_index_msg(*i, clen, "string index out of range")?;
-                    crate::object::str_char_at(s, idx)
+                    crate::object::str_item_at(s, idx)
                 };
-                match ch {
-                    Some(c) => Ok(Object::from_char(c)),
-                    None => Err(index_error("string index out of range")),
-                }
+                ch.ok_or_else(|| index_error("string index out of range"))
             }
             (Object::WStr(cps), Object::Int(i)) => {
                 let idx = normalize_index_msg(*i, cps.len(), "string index out of range")?;
@@ -87929,11 +87949,26 @@ fn mv_slice_subview(
         let (start_i, _stop, step, slicelen) = adjust_slice(n, slc)?;
         if step == 1 {
             let count = slicelen.max(0) as usize;
+            let start = if count > 0 {
+                mv.start.get() + start_i as usize * itemsize
+            } else {
+                mv.start.get()
+            };
+            // (No suboffsets either: the sub-view built whole, its empty
+            // layout new, where the general clone copied each field and
+            // the slice then set three of them again.)
+            if unsafe { mv.suboffsets.peek() }.is_some_and(Vec::is_empty) {
+                // (A released view's buffer outlives it; the sub-view takes
+                // its own export, as the clone below does for a live one.)
+                if !mv.released.get() {
+                    return Ok(mv_tracked_subview(
+                        mv.plain_subview(start, count * itemsize),
+                    ));
+                }
+            }
             let sub = mv.shallow_clone();
             sub.released.set(false);
-            if count > 0 {
-                sub.start.set(mv.start.get() + start_i as usize * itemsize);
-            }
+            sub.start.set(start);
             sub.len.set(count * itemsize);
             return Ok(mv_tracked_subview(sub));
         }
@@ -103162,16 +103197,23 @@ pub(crate) fn inst_class_attr_quick(
         let name_idx = code.instructions.get(pc)?.arg;
         return (!inst_may_shadow(inst, code, name_idx)).then_some(v);
     }
-    let f = ext
-        .method_slot(pc)?
-        .get_held(cls.attr_version.peek().key())?;
+    let slot = ext.method_slot(pc)?;
+    let key = cls.attr_version.peek().key();
+    // (A plain function, or a native method of the class, as
+    // `leaf_attr_resolve_site`'s `BuiltinMethod` arm remembers it:
+    // `random = self.random` of a `random.Random` took the full
+    // resolution, 2,300 instructions to CPython's 920.)
+    let f = match slot.get_held(key) {
+        Some(f) => Object::Function(f),
+        None => Object::Builtin(slot.get_inst_builtin(key)?),
+    };
     let name_idx = code.instructions.get(pc)?.arg;
     if inst_may_shadow(inst, code, name_idx) {
         return None;
     }
     Some(Object::BoundMethod(Rc::new(BoundMethod::new(
         recv.clone(),
-        Object::Function(f),
+        f,
     ))))
 }
 
@@ -109849,6 +109891,15 @@ fn native_seq_compare(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Op
         (Object::List(x), Object::List(y)) => unsafe { (x.peek()?, y.peek()?) },
         _ => return None,
     };
+    // (A sequence against itself: every item is its own counterpart, which
+    // CPython's item test takes as equal by identity, so the lengths
+    // decide, equal.)
+    if std::ptr::eq(xs, ys) {
+        return Some(matches!(
+            op,
+            CompareKind::Eq | CompareKind::LtE | CompareKind::GtE
+        ));
+    }
     // (Sequences of different lengths are unequal whatever they hold, as
     // CPython's comparison answers before it looks at an item.)
     if xs.len() != ys.len() && matches!(op, CompareKind::Eq | CompareKind::NotEq) {

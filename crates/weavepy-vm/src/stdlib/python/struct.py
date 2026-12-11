@@ -332,15 +332,13 @@ def _clearcache():
 class Struct:
     """Pre-compiled binary format. Mirrors `struct.Struct`."""
 
-    def __new__(cls, *args, **kwargs):
-        self = super().__new__(cls)
-        # A `Struct` created via `__new__` alone (no `__init__`) is
-        # "half-initialized": CPython's C type leaves `s_format == NULL`
-        # and `s_size == -1`, and every operation raises `RuntimeError`
-        # until `__init__` runs.
-        self._fmt = None
-        self.size = -1
-        return self
+    # A `Struct` created via `__new__` alone (no `__init__`) is
+    # "half-initialized": CPython's C type leaves `s_format == NULL` and
+    # `s_size == -1`, and every operation raises `RuntimeError` until
+    # `__init__` runs. (Class-level defaults, which `__init__` shadows,
+    # rather than a `__new__` storing them in each instance.)
+    _fmt = None
+    size = -1
 
     def __init__(self, fmt):
         # CPython encodes the format to a C string, so a non-ASCII format
@@ -348,7 +346,9 @@ class Struct:
         # but ASCII format raises struct.error. Both must be detected
         # *before* we mutate `self`, so a failed re-`__init__` leaves the
         # previously-compiled format intact (test_Struct_reinitialization).
-        if isinstance(fmt, str):
+        if type(fmt) is str and fmt.isascii():
+            pass
+        elif isinstance(fmt, str):
             fmt.encode("ascii")  # validates encodability; may raise UnicodeEncodeError
         elif isinstance(fmt, (bytes, bytearray)):
             fmt = bytes(fmt).decode("ascii")
@@ -358,7 +358,7 @@ class Struct:
 
     def _ensure_initialized(self):
         if self._fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
 
     @property
     def format(self):
@@ -368,7 +368,7 @@ class Struct:
     def pack(self, *values):
         fmt = self._fmt
         if fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
         try:
             packed = _impl._pack_plain(fmt, *values)
         except ValueError as e:
@@ -380,7 +380,7 @@ class Struct:
     def unpack(self, buffer):
         fmt = self._fmt
         if fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
         if type(buffer) is bytes:
             try:
                 return _impl.unpack(fmt, buffer)

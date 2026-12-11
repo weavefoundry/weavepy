@@ -45,6 +45,7 @@ from _weave_collections import _extend_method as _deque_extend_method
 from _weave_collections import _contains_method as _deque_contains_method
 from _weave_collections import _plain_find as _deque_plain_find
 from _weave_collections import _plain_count as _deque_plain_count
+from _weave_collections import _plain_method as _deque_plain_method
 from _weave_collections import (
     install_tuplegetter as _install_tuplegetter,
     tuplegetter_get as _tuplegetter_get,
@@ -84,6 +85,7 @@ from _weave_collections import (
     od_popitem as _od_popitem,
     od_reversed as _od_reversed,
     od_setdefault as _od_setdefault,
+    od_method as _od_method,
     od_items as _od_items,
     od_keys as _od_keys,
     od_setitem as _od_setitem,
@@ -329,6 +331,8 @@ class deque:
         del self._data[:]
         self._head = 0
 
+    clear = _deque_plain_method(clear, 4)
+
     def copy(self):
         return type(self)(self._flat(), self._maxlen)
 
@@ -406,8 +410,14 @@ class deque:
         raise ValueError("deque.remove(x): x not in deque")
 
     def reverse(self):
-        self._state += 1
+        # (CPython's `deque_reverse` leaves the mutation counter alone.)
         self._flat().reverse()
+
+    # (Native when every comparison is plain, and for an unbounded
+    # deque's insert; the methods above otherwise.)
+    index = _deque_plain_method(index, 0)
+    remove = _deque_plain_method(remove, 1)
+    insert = _deque_plain_method(insert, 2)
 
     def __contains__(self, x):
         # CPython `deque_contains`: mutation during a comparison raises.
@@ -771,6 +781,9 @@ class OrderedDict(dict):
         self[key] = default
         return default
 
+    # (Native for the exact class; the method above for a subclass.)
+    setdefault = _od_method(setdefault, 0)
+
     def __repr__(self):
         'od.__repr__() <==> repr(od)'
         # reprlib.recursive_repr by hand: `od['x'] = od` renders as
@@ -868,6 +881,11 @@ class OrderedDict(dict):
         if eq is NotImplemented:
             return NotImplemented
         return not eq
+
+    # (Native for the exact class against a dict or an OrderedDict; the
+    # methods above otherwise.)
+    __eq__ = _od_method(__eq__, 1)
+    __ne__ = _od_method(__ne__, 2)
 
     def __sizeof__(self):
         # dict payload + one order entry per key: mirrors the C

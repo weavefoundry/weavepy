@@ -1494,8 +1494,12 @@ class IsoCalendarDate(tuple):
         return (tuple, (tuple(self),))
 
     def __repr__(self):
-        return (f'{self.__class__.__name__}'
-                f'(year={self[0]}, week={self[1]}, weekday={self[2]})')
+        # (The C type's `tp_name`, "datetime.IsoCalendarDate"; a
+        # subclass's bare name.)
+        cls = self.__class__
+        name = ('datetime.IsoCalendarDate' if cls is _IsoCalendarDate
+                else cls.__name__)
+        return f'{name}(year={self[0]}, week={self[1]}, weekday={self[2]})'
 
 
 _IsoCalendarDate = IsoCalendarDate
@@ -2689,7 +2693,8 @@ try:
 except ImportError:
     pass
 else:
-    _install_native(timedelta, date, time, datetime, timezone)
+    _install_native(timedelta, date, time, datetime, timezone,
+                    _IsoCalendarDate)
     del _install_native
 
 # CPython ships these as C static types whose `tp_name` carries the dotted

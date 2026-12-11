@@ -634,6 +634,8 @@ struct State {
     /// `tzinfo`, the base of `timezone`.
     tzinfo: Weak<TypeObject>,
     utc: Weak<PyInstance>,
+    /// The tuple class `isocalendar()` returns.
+    iso_calendar_date: Weak<TypeObject>,
     names: Names,
     /// The slot layouts natively built instances share (see
     /// `SlotStorage::from_layout`), in the order `new_td` / `new_date` /
@@ -1990,7 +1992,8 @@ fn time_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
 }
 
 /// `hash(x)` of a natively served `timedelta`, `date`, `time`,
-/// `datetime` or `Decimal` whose class keeps the native `__hash__`, for
+/// `datetime`, `timezone` or `Decimal` whose class keeps the native
+/// `__hash__`, for
 /// the leaf hashing paths (`hash()`, a dict or set probe).
 pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
     let Object::Instance(i) = x else {
@@ -2001,7 +2004,10 @@ pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
     if kind == KIND_DECIMAL {
         return super::decimal_native::leaf_hash(i);
     }
-    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
+    if !matches!(
+        kind,
+        KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME | KIND_TIMEZONE
+    ) {
         return None;
     }
     let st = state_of_cls(cls)?;
@@ -2014,6 +2020,7 @@ pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
         KIND_TIMEDELTA => td_hash(&args[..]),
         KIND_DATE => date_hash(&args[..]),
         KIND_TIME => time_hash(&args[..]),
+        KIND_TIMEZONE => tz_hash(&args[..]),
         _ => dt_hash(&args[..]),
     }?;
     match r {
@@ -2168,6 +2175,49 @@ fn date_isoweekday(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     })))
 }
 
+/// `d.isocalendar()` of a `date` or `datetime` (a subclass's too): the
+/// ISO year, week and weekday as an `IsoCalendarDate`, as the Python
+/// method computes them.
+fn date_isocalendar(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let Ok(Object::Int(today)) = date_toordinal(a)? else {
+        return None;
+    };
+    let st = state_of(&a[0])?;
+    let cls = st.iso_calendar_date.upgrade()?;
+    let mut year = date_fields(inst_any_date(&a[0])?, st)?.0;
+    let week1monday = |y: i64| {
+        let first = ymd2ord(y, 1, 1);
+        let wd = (first + 6) % 7;
+        first - wd + if wd > 3 { 7 } else { 0 }
+    };
+    let mut mon = week1monday(year);
+    let (mut week, mut day) = ((today - mon).div_euclid(7), (today - mon).rem_euclid(7));
+    if week < 0 {
+        year -= 1;
+        mon = week1monday(year);
+        (week, day) = ((today - mon).div_euclid(7), (today - mon).rem_euclid(7));
+    } else if week >= 52 && today >= week1monday(year + 1) {
+        year += 1;
+        week = 0;
+    }
+    let t = Object::new_tuple_array([
+        Object::Int(year),
+        Object::Int(week + 1),
+        Object::Int(day + 1),
+    ]);
+    Some(Ok(Object::Instance(Rc::new(PyInstance::with_native(
+        cls, t,
+    )))))
+}
+
+/// A `date` or `datetime` instance (a subclass's too).
+fn inst_any_date(x: &Object) -> Option<&PyInstance> {
+    match (kind_of(x), x) {
+        (KIND_DATE | KIND_DATETIME, Object::Instance(i)) => Some(i),
+        _ => None,
+    }
+}
+
 /// `date + timedelta` / `date - timedelta` (only whole days count).
 fn date_shift(a: &[Object], sign: i64) -> Option<Result<Object, RuntimeError>> {
     let [x, y] = a else { return None };
@@ -2232,6 +2282,155 @@ fn date_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let mut out = Vec::with_capacity(10);
     push_ymd(&mut out, y, m, d);
     Some(Ok(text_object(&out)))
+}
+
+/// `repr(d)` of an exact `date`: `datetime.date(2024, 5, 17)`. A
+/// subclass's (its own module and name) is the Python method's.
+fn date_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_DATE)?;
+    if !std::ptr::eq(i.cls_raw(), st.date.as_ptr()) {
+        return None;
+    }
+    let (y, m, d) = date_fields(i, st)?;
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(b"datetime.date(");
+    for (k, v) in [y, m, d].into_iter().enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b", ");
+        }
+        push_num(&mut out, v, 1);
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// `repr(dt)` of an exact naive `datetime`: its fields, the microseconds
+/// and then the seconds left out while zero, and `fold=1` when set. An
+/// aware one (its `tzinfo`'s repr) or a subclass's is the Python
+/// method's.
+fn dt_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_DATETIME)?;
+    if !std::ptr::eq(i.cls_raw(), st.datetime.as_ptr()) {
+        return None;
+    }
+    let f = dt_fields(i, st)?;
+    if !matches!(f.tz, Object::None) {
+        return None;
+    }
+    let mut parts = [f.y, f.m, f.d, f.hh, f.mm, f.ss, f.us];
+    let mut n = parts.len();
+    if parts[n - 1] == 0 {
+        n -= 1;
+        if parts[n - 1] == 0 {
+            n -= 1;
+        }
+    }
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(b"datetime.datetime(");
+    for (k, v) in parts.iter_mut().take(n).enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b", ");
+        }
+        push_num(&mut out, *v, 1);
+    }
+    if f.fold != 0 {
+        out.extend_from_slice(b", fold=1");
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// `str(td)`: `[D day[s], ]H:MM:SS[.UUUUUU]`.
+fn td_str(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let (d, s, us) = td_fields(inst(x, KIND_TIMEDELTA)?, st)?;
+    if !(0..86_400).contains(&s) || !(0..1_000_000).contains(&us) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32);
+    if d != 0 {
+        push_num(&mut out, d, 1);
+        out.extend_from_slice(if d.unsigned_abs() != 1 {
+            b" days, "
+        } else {
+            b" day, "
+        });
+    }
+    push_num(&mut out, s / 3600, 1);
+    out.push(b':');
+    push_num(&mut out, s / 60 % 60, 2);
+    out.push(b':');
+    push_num(&mut out, s % 60, 2);
+    if us != 0 {
+        out.push(b'.');
+        push_num(&mut out, us, 6);
+    }
+    Some(Ok(text_object(&out)))
+}
+
+/// `repr(td)` of an exact `timedelta`: `datetime.timedelta(days=1,
+/// seconds=3723)`, its zero fields left out (`datetime.timedelta(0)` for
+/// none). A subclass's is the Python method's.
+fn td_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_TIMEDELTA)?;
+    if !std::ptr::eq(i.cls_raw(), st.timedelta.as_ptr()) {
+        return None;
+    }
+    let (d, s, us) = td_fields(i, st)?;
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(b"datetime.timedelta(");
+    let mut first = true;
+    for (name, v) in [(&b"days="[..], d), (b"seconds=", s), (b"microseconds=", us)] {
+        if v == 0 {
+            continue;
+        }
+        if !first {
+            out.extend_from_slice(b", ");
+        }
+        first = false;
+        out.extend_from_slice(name);
+        push_num(&mut out, v, 1);
+    }
+    if first {
+        out.push(b'0');
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// A `timezone`'s offset as its `timedelta`'s fields.
+fn tz_offset_fields(o: &Object, st: &State) -> Option<(i64, i64, i64)> {
+    let i = inst(o, KIND_TIMEZONE)?;
+    let off = {
+        let s = i.slots.try_borrow().ok()?;
+        s.get_hinted(TZ_OFFSET, &st.names.offset)?.clone()
+    };
+    td_fields(inst(&off, KIND_TIMEDELTA)?, st)
+}
+
+/// `tz == other` of two `timezone`s: their offsets equal (the names don't
+/// count). Anything else is the Python method's `NotImplemented`.
+fn tz_eq(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let p = tz_offset_fields(x, st)?;
+    let q = tz_offset_fields(y, st)?;
+    Some(Ok(Object::Bool(p == q)))
+}
+
+/// `hash(tz)`: its offset's hash.
+fn tz_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let (d, s, us) = tz_offset_fields(x, st)?;
+    Some(Ok(Object::Int(td_tuple_hash(d, s, us)?)))
 }
 
 /// Append `v` in decimal, zero-padded to `width` digits:
@@ -3515,6 +3714,18 @@ pub(crate) fn leaf_compare(
         KIND_DATE => date_cmp(&args[..]).map(|o| (o, true)),
         KIND_TIME => time_cmp(&args[..]).map(|o| (o, true)),
         KIND_DATETIME => dt_cmp_raw(&args[..], matches!(op, C::Eq | C::NotEq)),
+        // (Two `timezone`s are equal by their offsets, and don't order.)
+        KIND_TIMEZONE if matches!(op, C::Eq | C::NotEq) => {
+            let same = tz_offset_fields(a, st)? == tz_offset_fields(b, st)?;
+            Some((
+                if same {
+                    std::cmp::Ordering::Equal
+                } else {
+                    std::cmp::Ordering::Less
+                },
+                true,
+            ))
+        }
         _ => None,
     }?;
     let (o, comparable) = r;
@@ -3789,6 +4000,42 @@ struct Spec {
 
 const SPECS: &[Spec] = &[
     Spec {
+        kind: KIND_DATE,
+        name: "__repr__",
+        fast: date_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "__repr__",
+        fast: dt_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "__str__",
+        fast: td_str,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "__repr__",
+        fast: td_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEZONE,
+        name: "__eq__",
+        fast: tz_eq,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEZONE,
+        name: "__hash__",
+        fast: tz_hash,
+        classmethod: false,
+    },
+    Spec {
         kind: KIND_TIME,
         name: "__hash__",
         fast: time_hash,
@@ -4006,6 +4253,12 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         kind: KIND_DATE,
+        name: "isocalendar",
+        fast: date_isocalendar,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATE,
         name: "__add__",
         fast: date_add,
         classmethod: false,
@@ -4190,10 +4443,17 @@ const SPECS: &[Spec] = &[
 /// methods on the exact classes (see the module docs). Idempotent per
 /// class set; returns `None`.
 pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(td), Object::Type(date), Object::Type(time), Object::Type(dt), Object::Type(tz)] =
-        args
+    // (The sixth, `IsoCalendarDate`, optional.)
+    let (
+        [Object::Type(td), Object::Type(date), Object::Type(time), Object::Type(dt), Object::Type(tz)],
+        rest,
+    ) = args.split_at(args.len().min(5))
     else {
         return Err(type_error("install() expects the five datetime classes"));
+    };
+    let iso_calendar_date = match rest {
+        [Object::Type(c)] => Rc::downgrade(c),
+        _ => Weak::new(),
     };
     if dt.native_ext.get().is_some() {
         return Ok(Object::None);
@@ -4280,6 +4540,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         timezone: Rc::downgrade(tz),
         tzinfo,
         utc,
+        iso_calendar_date,
         names,
         td_layout,
         date_layout,
