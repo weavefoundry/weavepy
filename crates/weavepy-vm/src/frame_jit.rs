@@ -15498,6 +15498,10 @@ unsafe fn attr_local_descr(st: *mut State, site: *const AttrSite) -> u32 {
         let s = &*site;
         let at = (*st).locals.add(s.local as usize);
         if let Object::Instance(inst) = &*at {
+            // (A property's pure leaf getter: see `attr_stack_slow_in`.)
+            if prop_leaf_held(s, inst) && site_property_leaf(&mut *st, s, at, true) {
+                return 0;
+            }
             if let Some(v) = enum_field_known(s, inst) {
                 (*st).stack.add(s.slot as usize).write(v);
                 return 0;
@@ -15528,6 +15532,10 @@ unsafe fn attr_stack_descr(st: *mut State, site: *const AttrSite) -> u32 {
         let slot = s.slot as usize;
         let at = (*st).stack.add(slot);
         if let Object::Instance(inst) = &*at {
+            // (A property's pure leaf getter: see `attr_stack_slow_in`.)
+            if prop_leaf_held(s, inst) && site_property_leaf(&mut *st, s, at, false) {
+                return read_done(st, s, slot);
+            }
             if Rc::strong_count(inst) > 1 {
                 if let Some(v) = enum_field_known(s, inst) {
                     if receiver_leaves(at, v) {
@@ -17132,6 +17140,14 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property whose pure leaf getter the site ran for this
+                // class version (`sum(o.v for o in objs)` in a generator's
+                // native step, where no activation can run): a data
+                // descriptor, so nothing the lanes below find wins, and
+                // they cost more than the getter.
+                if prop_leaf_held(site, inst) && site_property_leaf(&mut *st, site, at, false) {
+                    return read_done(st, site, slot);
+                }
                 // A natively served value's public field (`(a - b).days`),
                 // first, as `attr_local_slow` reads it.
                 let native = inst.cls_raw().native_kind.get() != 0;
@@ -19590,14 +19606,33 @@ unsafe extern "C" fn h_delitem_dunder(
     // them, and nothing virtual below), and the site's cache.
     unsafe {
         let st = &mut *st;
-        if st.sw.is_null() {
-            return CALL_DECLINED;
-        }
         let (pc, slot) = (pc as usize, slot as usize);
         let at = st.stack.add(slot);
         let Object::Instance(inst) = &*at else {
             return CALL_DECLINED;
         };
+        // A built-in base's own `__delitem__` with a leaf half (an
+        // `OrderedDict`'s): the deletion in place, which runs no code but
+        // the released entry's finalizer (after it).
+        if let Some(fast) = Interpreter::instance_delitem_leaf(inst) {
+            let args = std::mem::ManuallyDrop::new([at.read(), at.add(1).read()]);
+            if let Some(Ok(res)) = fast(&args[..]) {
+                drop(res);
+                for k in [1, 0] {
+                    let v = at.add(k).read();
+                    if !plain_release(&v) {
+                        (*st.interp.cast_mut()).release(v);
+                    } else {
+                        std::mem::forget(v);
+                    }
+                }
+                st.len = slot;
+                return 0;
+            }
+        }
+        if st.sw.is_null() {
+            return CALL_DECLINED;
+        }
         let Some(f) = Interpreter::binary_dunder_function(
             inst,
             crate::types::vm_key::DELITEM_FN,
@@ -20584,6 +20619,14 @@ unsafe fn site_property_leaf(
     }
 }
 
+/// Whether `site` keeps a pure leaf getter for `inst`'s class version (a
+/// cheap test ahead of [`site_property_leaf`]).
+#[inline]
+fn prop_leaf_held(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
+    let ver = inst.cls_raw().attr_version.peek();
+    ver != 0 && (site.prop_leaf[0].get().0 == ver || site.prop_leaf[1].get().0 == ver)
+}
+
 /// Remember at `site` the pure leaf getter its slot holds for the class
 /// version `ver`, which [`property_leaf_here`] just ran (see
 /// [`site_property_leaf`]).
@@ -20593,6 +20636,9 @@ fn site_property_note(site: &AttrSite, ver: u64, tag: u32) {
     if let Some((f, cell)) = crate::property_site_getter_at(ext, site.pc as usize, ver) {
         let code = Rc::as_ptr(&f.code()) as usize;
         let new = (ver, Rc::as_ptr(&f) as usize, code, cell as usize);
+        // (The fast helpers then go straight to the getter's lane, past
+        // the field memos that can't answer a property.)
+        site.descr_live.set(true);
         // (A site reading two classes in turn keeps both; an older
         // version of the class, which is dead, yields its own place.)
         if site.prop_tag[1].get() == tag && site.prop_tag[0].get() != tag {

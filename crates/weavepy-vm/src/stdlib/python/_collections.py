@@ -79,6 +79,7 @@ from _weave_collections import (
 from _weave_collections import (
     install_odict as _install_odict,
     od_clear as _od_clear,
+    od_copy_for as _od_copy_for,
     od_delitem as _od_delitem,
     od_iter as _od_iter,
     od_keys_equal as _od_keys_equal,
@@ -682,8 +683,14 @@ class OrderedDict(dict):
 
     def __init__(self, other=_NO_ITEMS, /, **kwds):
         # (Nothing to add: the order dict starts on first use.)
-        if other is _NO_ITEMS and not kwds:
-            return
+        if other is _NO_ITEMS:
+            if not kwds:
+                return
+            # (Keywords alone, `OrderedDict(a=1)`, stored natively in
+            # order when the class keeps the native `__setitem__`.)
+            if type(self).__setitem__ is _od_setitem:
+                _od_update_fast(self, kwds)
+                return
         self.__update(other, kwds)
 
     def __update(self, other, kwds):
@@ -823,6 +830,9 @@ class OrderedDict(dict):
         for key in _od_iter(self):
             new[key] = self[key]
         return new
+
+    # (The exact class's copy with plain keys, natively.)
+    copy = _od_copy_for(copy)
 
     @classmethod
     def fromkeys(cls, iterable, value=None):

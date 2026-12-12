@@ -16368,10 +16368,13 @@ pub(crate) fn int_to_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             }
         }
     }
+    // (A wide int, `uuid.UUID.bytes`'s `self.int.to_bytes(16)`, the same.)
     match args {
-        [Object::Int(_)]
-        | [Object::Int(_), Object::Int(_)]
-        | [Object::Int(_), Object::Int(_), Object::Str(_)] => Some(int_to_bytes(args, &[])),
+        [Object::Int(_) | Object::Long(_)]
+        | [Object::Int(_) | Object::Long(_), Object::Int(_)]
+        | [Object::Int(_) | Object::Long(_), Object::Int(_), Object::Str(_)] => {
+            Some(int_to_bytes(args, &[]))
+        }
         _ => None,
     }
 }
@@ -16534,7 +16537,8 @@ pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runt
 /// `i.bit_length()` of a machine int.
 pub(crate) fn int_bit_length_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Int(v)] = args else {
-        return None;
+        // (A wide int's, by the full body, which reads it and runs no code.)
+        return matches!(args, [Object::Long(_)]).then(|| int_bit_length(args));
     };
     Some(Ok(Object::Int(i64::from(
         64 - v.unsigned_abs().leading_zeros(),

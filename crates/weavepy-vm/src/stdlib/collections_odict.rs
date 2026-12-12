@@ -312,9 +312,91 @@ fn od_setitem_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::None))
 }
 
+/// `del od[key]`'s leaf half (see `leaf_builtins::Fast`): a `str` or
+/// `int` key the payload holds, settled by exact native equality, its
+/// node and entry removed together. Anything else (a miss, which raises)
+/// is left to the full method.
+fn od_delitem_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst), key] = args else {
+        return None;
+    };
+    if crate::capi_watchers::dicts_active() {
+        return None;
+    }
+    let Some(Object::Dict(main)) = inst.native.get() else {
+        return None;
+    };
+    let probe = crate::object::LeafProbe::new(key)?;
+    let order = peek_order(inst);
+    let mut m = main.try_borrow_mut().ok()?;
+    let mut o = match &order {
+        Some(order) => Some(order.try_borrow_mut().ok()?),
+        None => None,
+    };
+    // (Both probed before either changes: a miss touches nothing.)
+    m.get(&probe)?;
+    let node = match o.as_mut() {
+        Some(o) => o.lazy_remove_entry(&probe),
+        None => None,
+    };
+    let entry = m.lazy_remove_entry(&probe);
+    drop((m, o));
+    crate::object::dict_watch_bump(main);
+    crate::object::dict_mutation_event(main);
+    if let (Some(order), Some(_)) = (&order, &node) {
+        crate::object::dict_watch_bump(order);
+        crate::object::dict_mutation_event(order);
+    }
+    drop((node, entry));
+    Some(Ok(Object::None))
+}
+
+/// `_od_copy_for(fallback)`: `OrderedDict.copy`, natively for an instance
+/// of the exact class whose keys copy natively (both tables cloned whole,
+/// as `odict_copy` fills a new one in order); anything else runs
+/// `fallback` (the Python method).
+fn od_copy_for(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_od_copy_for() takes a fallback"));
+    };
+    let fallback = fallback.clone();
+    Ok(Object::Builtin(Rc::new(crate::object::BuiltinFn {
+        name: "copy",
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let [src @ Object::Instance(inst)] = a {
+                let cls = inst.cls();
+                if cls.collections_kind.get() == KIND_ODICT {
+                    // (Both tables cloned whole, else the entries in order.)
+                    if let Some(Object::Dict(main)) = inst.native.get() {
+                        let new = Object::Instance(Rc::new(PyInstance::with_native(
+                            cls.clone(),
+                            Object::new_dict(),
+                        )));
+                        if od_clone_into(&new, inst, main) {
+                            crate::gc_trace::track(&new);
+                            return Ok(new);
+                        }
+                    }
+                    if let Some(v) = od_pure_new(&cls, std::slice::from_ref(src)) {
+                        return Ok(v);
+                    }
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    })))
+}
+
 /// `OrderedDict.__delitem__(self, key)`: the node goes first, then the
 /// payload entry (a `KeyError` if the payload lacks the key).
 fn od_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(done) = od_delitem_leaf(args) {
+        return done;
+    }
     let (inst, main) = receiver(args, "__delitem__")?;
     let [_, key] = args else {
         return Err(type_error(format!(
@@ -351,11 +433,27 @@ pub(crate) fn note_iter_builtin(i: usize, b: &Rc<crate::object::BuiltinFn>) {
 /// recorded at `i`, with no `__length_hint__` to call (a `len` presize of
 /// these is the dict's own, native).
 fn native_iter(cls: &TypeObject, i: usize) -> bool {
-    let ours = ITER_BUILTINS[i].load(std::sync::atomic::Ordering::Relaxed);
-    matches!(cls.lookup("__iter__"), Some(Object::Builtin(b))
+    use std::sync::atomic::Ordering::Relaxed;
+    // (Remembered for the class version last found to keep it: `list(v)`
+    // of a view asks at every call.)
+    let ver = cls.attr_version.get();
+    if ver != 0 && NATIVE_ITER_VER[i].load(Relaxed) == ver {
+        return true;
+    }
+    let ours = ITER_BUILTINS[i].load(Relaxed);
+    let ok = matches!(cls.lookup("__iter__"), Some(Object::Builtin(b))
         if Rc::as_ptr(&b) as usize == ours && ours != 0)
-        && cls.lookup("__length_hint__").is_none()
+        && cls.lookup("__length_hint__").is_none();
+    if ok && ver != 0 {
+        NATIVE_ITER_VER[i].store(ver, Relaxed);
+    }
+    ok
 }
+
+/// The version tokens of the classes [`native_iter`] last found to keep
+/// each native `__iter__` of [`ITER_BUILTINS`] with no `__length_hint__`.
+static NATIVE_ITER_VER: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The version tokens of the classes last found to keep each native
 /// `__iter__` of [`ITER_BUILTINS`] (and, for the dict's, to be an
@@ -1449,6 +1547,7 @@ pub(crate) fn exports() -> Vec<(&'static str, &'static str, Body, Option<Kw>)> {
         ("od_keys_equal", "keys_equal", od_keys_equal, None),
         ("od_method", "od_method", od_method, None),
         ("od_update_fast", "update_fast", od_update_fast, None),
+        ("od_copy_for", "_od_copy_for", od_copy_for, None),
         ("od_store_pair", "store_pair", od_store_pair, None),
         ("install_odict", "install_odict", install_odict, None),
     ]
@@ -1482,9 +1581,10 @@ pub(crate) fn leaf_kw_names() -> [(&'static str, crate::leaf_builtins::KwNames);
 }
 
 /// The exports with leaf halves.
-pub(crate) fn leaf_halves() -> [(&'static str, crate::leaf_builtins::Fast); 4] {
+pub(crate) fn leaf_halves() -> [(&'static str, crate::leaf_builtins::Fast); 5] {
     [
         ("od_setitem", od_setitem_leaf),
+        ("od_delitem", od_delitem_leaf),
         ("od_move_to_end", od_move_to_end_leaf),
         ("od_popitem", od_popitem_leaf),
         ("od_pop", od_pop_leaf),

@@ -1210,6 +1210,9 @@ pub(crate) mod vm_key {
     /// `timedelta`'s), in that order from here, for the operators and
     /// builtins that call them.
     pub(crate) const NATIVE_NUM_LEAF: u32 = 202;
+    /// The leaf half of a class's built-in `__delitem__` (an
+    /// `OrderedDict`'s), as [`SETITEM_LEAF`] caches `__setitem__`'s.
+    pub(crate) const DELITEM_LEAF: u32 = 208;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

@@ -25528,6 +25528,20 @@ impl Interpreter {
                         crate::object::dict_mutation_event(cell);
                         (v, key.0)
                     }
+                    // A built-in base's own `__delitem__` with a leaf half
+                    // (an `OrderedDict`'s), by a key it probes natively.
+                    (Object::Instance(inst), Object::Str(_) | Object::Int(_)) => {
+                        let fast = Self::instance_delitem_leaf(inst)?;
+                        // SAFETY: bitwise views of the two live operands,
+                        // never dropped.
+                        let args = std::mem::ManuallyDrop::new(unsafe {
+                            [base.add(len - 2).read(), base.add(len - 1).read()]
+                        });
+                        let Some(Ok(_)) = fast(&args[..]) else {
+                            return None;
+                        };
+                        (Object::None, Object::None)
+                    }
                     _ => return None,
                 };
                 // SAFETY: both operand slots are initialized; each release
@@ -36610,6 +36624,21 @@ impl Interpreter {
         }
     }
 
+    /// The leaf half of `inst`'s `__delitem__`, as
+    /// [`Self::instance_setitem_leaf`] finds `__setitem__`'s.
+    #[inline]
+    pub(crate) fn instance_delitem_leaf(inst: &PyInstance) -> Option<leaf_builtins::Fast> {
+        use crate::types::LeafAttrKind as K;
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::DELITEM_LEAF);
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::LeafFast(f)) => Some(*f),
+            Some(_) => None,
+            None => Self::instance_dunder_leaf_slow(cls, key, ver, "__delitem__"),
+        }
+    }
+
     /// The leaf half of `inst`'s `__getitem__` when its plain Python class
     /// (no native payload or kind) resolves it to a native method with one
     /// (the `array` class's), cached on the class as
@@ -38636,7 +38665,8 @@ impl Interpreter {
             Object::Dict(_) => LeafRecv::Dict,
             Object::Set(_) => LeafRecv::Set,
             Object::Str(_) => LeafRecv::Str,
-            Object::Int(_) => LeafRecv::Int,
+            // (A wide int's methods are `int`'s, whose bodies take either.)
+            Object::Int(_) | Object::Long(_) => LeafRecv::Int,
             Object::Float(_) => LeafRecv::Float,
             Object::Bytes(_) => LeafRecv::Bytes,
             Object::ByteArray(_) => LeafRecv::ByteArray,
@@ -39436,7 +39466,9 @@ impl Interpreter {
                 (LeafKind::Opaque, Some(Object::Str(_)))
                     | (
                         LeafKind::Opaque | LeafKind::Fast(_),
-                        Some(Object::Bytes(_) | Object::Int(_) | Object::Float(_))
+                        Some(
+                            Object::Bytes(_) | Object::Int(_) | Object::Long(_) | Object::Float(_)
+                        )
                     )
             );
         if !kind.is_pure_read() && !str_method {
@@ -89581,6 +89613,7 @@ fn leaf_recv_tag(recv: &Object) -> Option<u64> {
         | Object::Set(_)
         | Object::Str(_)
         | Object::Int(_)
+        | Object::Long(_)
         | Object::Float(_)
         | Object::Bytes(_)
         | Object::ByteArray(_) => builtin_recv_tag(recv),

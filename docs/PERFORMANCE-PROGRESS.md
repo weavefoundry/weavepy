@@ -8186,6 +8186,44 @@ branch and pull request.
     registry are built as instances). WeavePy still keeps 3.13's
     deprecated copying and pickling of `itertools` objects, which
     CPython 3.14 removed.
+  - Batch 58 (2026-12-11) came from two more sweeps: 46 generator and
+    standard library calls at steady state, and 60 class and library
+    idioms (enums, dataclasses, `total_ordering`, `super()` chains,
+    `logging`, `copy`, `json`, `random`, `itertools`, `datetime` and
+    `OrderedDict`), which read 0.85 times CPython's instructions at the
+    geometric mean with no exits from compiled code (an eleven-case
+    `OrderedDict` follow-up found one, below). A property
+    read in a generator expression that native code steps (`sum(o.v for
+    o in objs)`) tries the site's pure leaf getter first, where it walked
+    the slot, polymorphic and bound-method lanes that can't answer a
+    property, and a site that has run such a getter goes to it from the
+    fast helpers. A wide int's methods (`self.int.to_bytes(16)`,
+    `.bit_length()`) join the leaf plans' builtin method calls, so
+    property getters that call them (all of `uuid.UUID`'s) are pure
+    leaves rather than compiled calls. `del od[key]` of an `OrderedDict`
+    has a leaf half that compiled code and the core loop call, where
+    every deletion left compiled code; `OrderedDict.copy()` of the exact
+    class clones both of its tables natively; `OrderedDict(a=1, b=2)`
+    stores its keywords without a second Python frame; and an
+    `OrderedDict` view's native iterator is remembered for the class
+    version, where `list(od.items())` looked it up twice a call.
+    Instructions per call in the Linux container, before and after,
+    CPython 3.14 in parentheses: `sum(o.v for o in objs)` of 20 slotted
+    instances 22,409, 14,509 (12,743); `dict((o.v, o) for o in objs)`
+    32,655, 24,809 (22,995); `u.hex` of a `uuid.UUID` 3,697, 1,718
+    (1,955); a getter returning `self.int.bit_length()` of a 128-bit
+    int 1,615, 550 (598); `od['c'] = 3; del od['c']` 3,917, 2,008
+    (1,394); `od.copy()` 4,887, 3,404 (1,851); `OrderedDict(a=1, b=2)`
+    7,574, 6,163 (4,073); `list(od.items())` 4,946, 4,576 (2,521).
+    `str(u)` of a `UUID` moves from 7,181 to 7,354 (5,617): its
+    `__str__` now runs as a leaf whose slices cost a little more than
+    the compiled body's. What the sweeps left: a `for` loop over a
+    generator expression (about 2 times: each item resumes the
+    generator through `gen_native_next`, about 280 instructions),
+    `itertools.starmap`, `groupby` and `permutations` over a few items
+    (1.4 to 1.9: building the adapter and its list), `OrderedDict()`
+    (1.9: an instance with a payload and a separate order table), and
+    `wr()` of a weakref (1.5).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
