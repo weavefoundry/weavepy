@@ -8267,6 +8267,43 @@ branch and pull request.
     creation (1.6 to 1.7, a flat profile of first reads at sites whose
     caches a new class misses), and `for` loops over generators (1.2 to
     1.7).
+  - Batch 60 (2026-12-12) took comparisons of instances in native
+    algorithms and exception idioms from two more sweeps. `heapq`'s and
+    `bisect`'s comparisons, `list.index`, `count`, `in` and `remove`, and
+    a sort's tuple items try a plain instance's pure-leaf `__lt__` or
+    `__eq__` directly (`leaf_compare_dunder`), ahead of the comparison's
+    layers that test for natives. Two exact tuples that native code can't
+    compare go item by item as CPython's `tuplerichcompare` does, where
+    they took the general protocol, which copied both tuples. Three
+    divergences from CPython went with it: two tuples of different
+    lengths answered `==` without calling the first items' `__eq__`
+    (only lists answer before looking at an item); `(x,) < (y,)`
+    answered a `bool` where it returns what `x.__lt__(y)` returned; and
+    the protocol's tuple path compared identical items with `__eq__`,
+    which `PyObject_RichCompareBool` takes as equal. A read of an
+    exception's pseudo-slot (`ValueError(...).args`, `e.args` of a caught
+    one) tries the slot the site found for the class's version first, in
+    the stack and local slow paths, where a dozen lanes for other
+    instances came before it. Instructions in the container, before,
+    after (CPython 3.14): `heapq.nsmallest(3, ps)` of 20 slotted instances
+    91,935, 77,433 (42,735); `heapq.heapify` 33,835, 32,215 (21,080);
+    `min(pairs)` of 20 `(instance, int)` pairs 70,006, 47,651 (26,708);
+    `max` of 20 `(instance, str)` pairs 68,521, 45,670 (33,691); `pair in
+    pairs` 14,263, 8,820 (4,380); `pairs.index(pair)` 24,469, 14,671
+    (7,726); `sorted(pairs)` 109,569, 97,700 (80,195); `objs.count(o)`
+    24,016, 23,196 (18,106); `bisect` and `insort` over instances 1.53
+    and 1.47 times CPython to 1.45 and 1.41; `ValueError("abc", 1).args`
+    1,951, 1,623 (1,050); `raise E(n)` in a callee caught `as e` with
+    `e.args` read 6,124, 5,900 (3,202). What the sweeps left: raising and
+    catching (1.5 to 2.3 times: a raise through a frame is about 1,100
+    instructions a level, spread over unwinding, traceback entries and
+    their release), creating an exception (about 450 instructions to
+    build one and as many to release it, against CPython's 600 for
+    both), a compiled `a == b` of two tuples holding instances (3.4:
+    failing native probes before the item comparison), generator
+    resumption (`gen_native_next` about 277 instructions a resume, its
+    state set up field by field), and `try: d.attr except AttributeError`
+    on a builtin (1.5: the miss tries every lane and formats its message).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

@@ -172,7 +172,15 @@ fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, 
         let h = heap.borrow();
         (h[i].clone(), h[j].clone())
     };
-    interp()?.op_compare(&a, &b, CompareKind::Lt)
+    let interp = interp()?;
+    // (Two plain instances: a pure-leaf `__lt__`, evaluated in place
+    // ahead of the comparison's other layers, which test for natives.)
+    if let (Object::Instance(_), Object::Instance(_)) = (&a, &b) {
+        if let Some(lt) = interp.leaf_compare_dunder(&a, &b, CompareKind::Lt) {
+            return Ok(lt);
+        }
+    }
+    interp.op_compare(&a, &b, CompareKind::Lt)
 }
 
 /// `heap[i] < heap[j]` for a pair [`native_item_lt`] settles, and when it

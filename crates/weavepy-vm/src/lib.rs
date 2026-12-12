@@ -57869,6 +57869,14 @@ impl Interpreter {
         a: &Object,
         b: &Object,
     ) -> Result<bool, RuntimeError> {
+        // (Two plain instances, as `list.index`, `in` and `count` meet
+        // them: a pure-leaf `__eq__`, evaluated in place ahead of the
+        // comparison's other layers, which test for natives.)
+        if let (Object::Instance(_), Object::Instance(_)) = (a, b) {
+            if let Some(eq) = self.leaf_compare_dunder(a, b, CompareKind::Eq) {
+                return Ok(eq);
+            }
+        }
         let globals = self.builtins.clone();
         self.dispatch_compare_op(a, b, CompareKind::Eq, &globals)
     }
@@ -65500,6 +65508,15 @@ impl Interpreter {
             if let Some(r) = native_seq_compare(a, b, op, 0) {
                 return Ok(r);
             }
+            // Two exact tuples with an item only its own comparison
+            // settles (a heap's or a sort's `(obj, n)` entries): CPython's
+            // `tuplerichcompare`, item by item, ahead of the protocol's
+            // layers (which copy both tuples to compare them).
+            if let (Object::Tuple(_), Object::Tuple(_)) = (a, b) {
+                return self
+                    .tuple_compare_items::<false>(a.clone(), b.clone(), op, globals)
+                    .map(|r| matches!(r, Object::Bool(true)));
+            }
         }
         // (The two lanes below need an instance that carries a payload: a
         // pair of plain instances, a heap's or a sort's items, skips them.)
@@ -65541,6 +65558,54 @@ impl Interpreter {
         // reports every foreign result truthy-by-default.
         let r = self.rich_compare_obj(a, b, op, globals)?;
         self.obj_truthy(&r, globals)
+    }
+
+    /// `a <op> b` of two exact tuples (`a` and `b`, owned here so that no
+    /// item comparison can free them), as CPython's `tuplerichcompare`
+    /// runs it: the first pair of items that isn't equal (identity, then
+    /// `==`, whatever the lengths) decides, `==` and `!=` without comparing
+    /// it again; with none, the lengths. `RAW`: the deciding pair's own
+    /// result object, as `a < b` returns it; else a `bool`.
+    fn tuple_compare_items<const RAW: bool>(
+        &mut self,
+        a: Object,
+        b: Object,
+        op: CompareKind,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Object, RuntimeError> {
+        let (Object::Tuple(xs), Object::Tuple(ys)) = (&a, &b) else {
+            unreachable!("two tuples");
+        };
+        let _rg = match crate::recursion::enter() {
+            crate::recursion::Enter::Ok(g) => g,
+            crate::recursion::Enter::Overflow => {
+                return Err(recursion_error(
+                    "maximum recursion depth exceeded in comparison",
+                ));
+            }
+        };
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            if x.is_same(y) || self.dispatch_compare_op(x, y, CompareKind::Eq, globals)? {
+                continue;
+            }
+            return match op {
+                CompareKind::Eq => Ok(Object::Bool(false)),
+                CompareKind::NotEq => Ok(Object::Bool(true)),
+                _ if RAW => self.rich_compare_obj(x, y, op, globals),
+                _ => self
+                    .dispatch_compare_op(x, y, op, globals)
+                    .map(Object::Bool),
+            };
+        }
+        let (m, n) = (xs.len(), ys.len());
+        Ok(Object::Bool(match op {
+            CompareKind::Lt => m < n,
+            CompareKind::LtE => m <= n,
+            CompareKind::Eq => m == n,
+            CompareKind::NotEq => m != n,
+            CompareKind::Gt => m > n,
+            CompareKind::GtE => m >= n,
+        }))
     }
 
     /// Rich comparison returning the *raw* object a dunder produced, as
@@ -65629,6 +65694,13 @@ impl Interpreter {
         if a.is_same(b) {
             return Ok(true);
         }
+        // (Two plain instances, a sort's tuple items: a pure-leaf `__eq__`,
+        // evaluated in place ahead of the call layers.)
+        if let (Object::Instance(_), Object::Instance(_)) = (a, b) {
+            if let Some(eq) = self.leaf_compare_dunder(a, b, CompareKind::Eq) {
+                return Ok(eq);
+            }
+        }
         let r = self.rich_compare_obj(a, b, CompareKind::Eq, globals)?;
         Ok(r.is_truthy())
     }
@@ -65715,6 +65787,12 @@ impl Interpreter {
         }
         if let Some(r) = plain_compare(a, b, op) {
             return Ok(Object::Bool(r));
+        }
+        // Two exact tuples with an item only its own comparison settles:
+        // CPython's `tuplerichcompare`, item by item (the deciding pair's
+        // own result), ahead of the layers below.
+        if let (Object::Tuple(_), Object::Tuple(_)) = (a, b) {
+            return self.tuple_compare_items::<true>(a.clone(), b.clone(), op, globals);
         }
         // A named tuple (or another list or tuple subclass that keeps its
         // base's comparisons) against one, or a plain list or tuple: the
@@ -65914,7 +65992,12 @@ impl Interpreter {
     /// a class with `__lt__`), or `__eq__` inverted for a `!=` that
     /// `object.__ne__` answers. `None` (nothing run that matters: a leaf
     /// has no effects) for anything else, which the full protocol decides.
-    fn leaf_compare_dunder(&self, a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+    pub(crate) fn leaf_compare_dunder(
+        &self,
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<bool> {
         let (f, swap, invert) = Self::compare_dunder_target(a, b, op)?;
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code = unsafe { &*f.code.as_ptr() };
@@ -110085,9 +110168,14 @@ fn native_seq_compare(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Op
             CompareKind::Eq | CompareKind::LtE | CompareKind::GtE
         ));
     }
-    // (Sequences of different lengths are unequal whatever they hold, as
-    // CPython's comparison answers before it looks at an item.)
-    if xs.len() != ys.len() && matches!(op, CompareKind::Eq | CompareKind::NotEq) {
+    // (Lists of different lengths are unequal whatever they hold, as
+    // CPython's `list_richcompare` answers before it looks at an item.
+    // Its `tuplerichcompare` tests items first, whose `__eq__` may run:
+    // the loop below declines at such an item.)
+    if xs.len() != ys.len()
+        && matches!(op, CompareKind::Eq | CompareKind::NotEq)
+        && matches!(a, Object::List(_))
+    {
         return Some(op == CompareKind::NotEq);
     }
     for (x, y) in xs.iter().zip(ys) {

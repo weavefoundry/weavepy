@@ -15776,6 +15776,17 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                         return 0;
                     }
                 }
+                // An exception's pseudo-slot the site found for the class's
+                // version (`e.args` of a caught one): a native data
+                // descriptor, which no lane below answers otherwise.
+                if inst.cls_raw().flags.is_exception
+                    && Interpreter::default_getattribute(inst.cls_raw())
+                {
+                    if let Some(v) = exc_slot_known(site, inst) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
+                }
                 // A `__slots__` member either of the site's entries names
                 // for the class at its version (a site compiled before it
                 // first ran, a method only frameless calls had run: its
@@ -17163,6 +17174,19 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // An exception's pseudo-slot the site found for the class's
+                // version (`ValueError(...).args`, `e.__traceback__` of a
+                // caught one): a data descriptor of a native kind, so no
+                // lane below answers it otherwise, and they cost more.
+                if inst.cls_raw().flags.is_exception
+                    && Interpreter::default_getattribute(inst.cls_raw())
+                {
+                    if let Some(v) = exc_slot_known(site, inst) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
+                }
                 // A property whose pure leaf getter the site ran for this
                 // class version (`sum(o.v for o in objs)` in a generator's
                 // native step, where no activation can run): a data

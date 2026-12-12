@@ -207,6 +207,13 @@ fn less(interp: &mut crate::Interpreter, a: &Object, b: &Object) -> Result<bool,
                     return Ok(lt);
                 }
             }
+            // (Two plain instances: a pure-leaf `__lt__`, evaluated in
+            // place ahead of the comparison's other layers.)
+            if let (Object::Instance(_), Object::Instance(_)) = (a, b) {
+                if let Some(lt) = interp.leaf_compare_dunder(a, b, CompareKind::Lt) {
+                    return Ok(lt);
+                }
+            }
             interp.op_compare(a, b, CompareKind::Lt)
         }
     }
