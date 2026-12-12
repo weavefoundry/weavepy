@@ -1044,7 +1044,12 @@ fn native_lru_tuple_key(key: &Object, depth: usize, remaining: &mut usize) -> bo
         // An argument that hashes and compares by identity (`typing`'s
         // `_tp_cache` keys an alias and a class): nothing runs for either,
         // and an evicted key is released with the cache consistent.
-        Object::Instance(i) => crate::object::identity_instance(i),
+        // (Or a plain weak reference hashed before, which equals only
+        // itself natively: see `weakref_real::plain_ref_key_hash`.)
+        Object::Instance(i) => {
+            crate::object::identity_instance(i)
+                || crate::stdlib::weakref_real::plain_ref_key_hash(i).is_some()
+        }
         _ => false,
     }
 }
@@ -1064,6 +1069,8 @@ fn item_hash(item: &Object, depth: u32) -> Option<i64> {
         Object::Instance(_) | Object::Type(_) if identity_item(item) => {
             crate::object::identity_hash(item)
         }
+        // A plain weak reference's remembered hash.
+        Object::Instance(i) => crate::stdlib::weakref_real::plain_ref_key_hash(i)?,
         // (`Dict[str, Any]`'s parameters.)
         Object::Tuple(items) if depth > 0 => {
             let mut hash = crate::object::TupleHasher::new();

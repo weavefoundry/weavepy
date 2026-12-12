@@ -1078,18 +1078,48 @@ pub(crate) fn is_ref_type(cls: &Rc<TypeObject>) -> bool {
     REF_TYPE_ADDR.with(|a| a.get() == Rc::as_ptr(cls) as usize)
 }
 
+/// The hash of `inst`, a plain `weakref.ref` (not a subclass's instance),
+/// once its first `hash()` remembered it (see [`ref_type_hash`]): `None`
+/// before that, or for anything else.
+#[inline]
+pub(crate) fn ref_cached_hash(inst: &PyInstance) -> Option<i64> {
+    if REF_TYPE_ADDR.with(std::cell::Cell::get) != std::ptr::from_ref(inst.cls_raw()) as usize {
+        return None;
+    }
+    inst.hash_cache.get()
+}
+
+/// [`ref_cached_hash`] of a plain `weakref.ref` without a callback, which
+/// owns nothing a release could finalize: a key item the native caches
+/// and probes take (`inspect._shadowed_dict`'s `lru_cache` key), equal
+/// there only to itself (two distinct references to one referent are the
+/// full comparison's to settle).
+#[inline]
+pub(crate) fn plain_ref_key_hash(inst: &PyInstance) -> Option<i64> {
+    let h = ref_cached_hash(inst)?;
+    let lacks = reg::fixed_wrapper_lacks_callback(inst).unwrap_or_else(|| {
+        matches!(
+            reg::wrapper_value(inst, WrapperKey::Callback),
+            None | Some(Object::None)
+        )
+    });
+    lacks.then_some(h)
+}
+
 /// `weakref.ref(target)` with no callback, for a type call that runs no
 /// code (see `seqiter::builtin_ctor_pure`): `None` for a target that
 /// can't be weakly referenced (the full call raises).
 pub(crate) fn ref_pure(target: &Object, callback: Option<&Object>) -> Option<Object> {
-    if !supports_weakref(target) {
-        return None;
-    }
     let callback = extract_callback(callback);
+    // (A target with a plain ref already supports one: that ref, ahead of
+    // the class's check.)
     if callback.is_none() {
         if let Some(cached) = find_cached_wrapper(id_of(target), kind::REF) {
             return Some(cached);
         }
+    }
+    if !supports_weakref(target) {
+        return None;
     }
     Some(make_ref_object(target.clone(), callback, kind::REF))
 }
@@ -1603,17 +1633,19 @@ pub(crate) fn construct_ref(
 /// (test_ref_reuse / test_proxy_reuse). Only exact native-type wrappers
 /// are shared; subclass instances never are.
 fn find_cached_wrapper(target_id: ObjectId, kind_tag: u8) -> Option<Object> {
-    let base = || match kind_tag {
-        kind::PROXY => proxy_type(),
-        kind::CALLABLE_PROXY => callable_proxy_type(),
-        _ => ref_type(),
+    // (The kind's class by its address, read once: a plain ref's from
+    // `REF_TYPE_ADDR`, which a wrapper's existence implies is set.)
+    let base = match kind_tag {
+        kind::PROXY => Rc::as_ptr(&proxy_type()) as usize,
+        kind::CALLABLE_PROXY => Rc::as_ptr(&callable_proxy_type()) as usize,
+        _ => REF_TYPE_ADDR.with(std::cell::Cell::get),
     };
     reg::find_for(target_id, |slot| {
         if slot.kind != kind_tag || slot.is_dead() || slot.has_callback {
             return None;
         }
         let inst = slot.py_ref.borrow().as_ref().and_then(|w| w.upgrade())?;
-        Rc::ptr_eq(&inst.cls(), &base()).then_some(Object::Instance(inst))
+        (std::ptr::from_ref(inst.cls_raw()) as usize == base).then_some(Object::Instance(inst))
     })
 }
 

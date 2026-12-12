@@ -1216,6 +1216,9 @@ pub(crate) mod vm_key {
     /// The leaf half of a class's built-in `__delitem__` (an
     /// `OrderedDict`'s), as [`SETITEM_LEAF`] caches `__setitem__`'s.
     pub(crate) const DELITEM_LEAF: u32 = 208;
+    /// Whether nothing on the MRO supplies `__next__` (`iter(obj)`'s
+    /// result check).
+    pub(crate) const NEXT_ABSENT: u32 = 209;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

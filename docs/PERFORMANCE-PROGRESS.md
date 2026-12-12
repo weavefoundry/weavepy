@@ -8421,6 +8421,49 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 67 (2026-12-12) came from `csv`, `enum`, `weakref`,
+    `functools` and `inspect` sweeps. `csv.reader(f, "excel")` and
+    `csv.DictReader` read a registered dialect's settings from a cache
+    kept for the dialect instance, where each reader rebuilt them from
+    its attributes. A class's lack of `__next__`, `__len__` and
+    `__length_hint__` is remembered for its version, so `list(obj)` and
+    `iter()`'s result check skip the lookups. Two members of an
+    `IntEnum`, or one and an `int`, compare as their payloads when the
+    class inherits `int`'s comparisons. A `mappingproxy`'s methods keep
+    a memo tag, so compiled code reuses its method lookups. A weak
+    reference keeps its hash where `hash(wr)`, dict and tuple keys, and
+    `lru_cache` keys read it in place, and `weakref.ref(obj)` finds a
+    cached reference before checking the class's weak-reference
+    support. An `lru_cache` call spread from a tuple or list
+    (`f(*args)`, as `typing` calls its caches) takes the cache's hit
+    path in compiled code. A class attribute holding a class whose
+    metaclass is `type` (`_member_type_ = int`) is stamped at its site
+    as a value no access binds, and compiled code reads such values,
+    and strings and other objects of that kind, in line through a local
+    or a stack receiver. A site whose class-entry stamp an earlier class
+    took gives it up after seven refused fills, where `Flag._get_value`'s
+    site, claimed by an enum built at import, missed for every later
+    class. Fix: `list(obj)` of an object whose `__len__` returns a
+    negative number now raises `ValueError`, and a bad
+    `__length_hint__` result raises as CPython's does. Instructions in
+    the container, before, after (CPython 3.14): `csv.DictReader(f)`
+    10,145, 6,646; `list(csv.DictReader(io.StringIO(t)))` of three lines
+    42,760, 38,227; `list(It())` of a three-item iterator class 10,200,
+    9,137; `E.A == E.B` of an `IntEnum` 485, 244 (379);
+    `kind < VAR_POSITIONAL` of `inspect._ParameterKind` members 723, 307
+    (358); `sig.bind(1)` 31,858, 29,270 (17,225); `hash(wr)` 1,695, 379
+    (444); an `lru_cache` call with two weak-reference arguments 4,750,
+    1,303 (1,081); `f(*args)` of an `lru_cache` function 6,155, 969
+    (994); `inspect.getattr_static(cls, "x")` 21,610, 11,534 (7,863);
+    `IP.R | 2` of an `IntFlag` 18,347, 10,359 (9,690); `self.kind` with
+    `kind = int` on the class 2,255, 392 (503); `o.kind` of a class's
+    string in a loop 283, 135 (224), through a global 391, 186 (255).
+    What's left: `od.values()` of an `OrderedDict` at 2.3 (the view is
+    a Python-level instance); `weakref.ref(obj)` creation at 2, which
+    allocates several objects; `ipaddress`'s `a in net` at 1.66; and
+    `datetime.date` subtraction at 1.51. A class attribute holding a
+    class whose metaclass defines `__get__` still isn't bound when read
+    (a gap every release has had).
   - Batch 66 (2026-12-12) came from object-protocol and stdlib sweeps.
     A method-style load of `__class__` (`self.__class__(value)`, as
     `enum.Flag`'s operators and many `__add__` methods build their

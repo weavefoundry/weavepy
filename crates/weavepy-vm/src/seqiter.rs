@@ -7841,10 +7841,14 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         return None;
     };
     // A plain instance whose class keeps `object`'s `__hash__`: its identity
-    // hash, as the dict probes hash it (`LeafProbe`).
+    // hash, as the dict probes hash it (`LeafProbe`). A plain weak
+    // reference's remembered hash.
     if let Object::Instance(i) = x {
         if i.native.get().is_none() && i.class_dunder(crate::types::Dunder::Hash).object_owner() {
             return Some(Ok(Object::Int(crate::object::identity_hash(x))));
+        }
+        if let Some(h) = crate::stdlib::weakref_real::ref_cached_hash(i) {
+            return Some(Ok(Object::Int(h)));
         }
     }
     // A tuple subclass that keeps `tuple`'s `__hash__` (a named tuple) over

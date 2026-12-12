@@ -12086,10 +12086,14 @@ impl Interpreter {
             return None;
         }
         let iter = Self::iter_dunder(v)?;
-        if cls.lookup("__length_hint__").is_some() {
+        if !Self::class_lacks(
+            cls,
+            AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
+            "__length_hint__",
+        ) {
             return None;
         }
-        if cls.lookup("__len__").is_some() {
+        if !Self::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__") {
             let len = Self::instance_dunder_function(inst, AttrKey::vm(vm_key::LEN_FN), "__len__")?;
             match self.call_pure_leaf_with(&len, Some(v), &[])? {
                 Object::Int(n) if n >= 0 => {}
@@ -56920,6 +56924,24 @@ impl Interpreter {
                 ) {
                     if let Some(len_m) = instance_method(v, "__len__") {
                         match self.call(&len_m, &[], &[], globals) {
+                            // (A negative or oversized length raises, as
+                            // `PyObject_Length`'s check does; a result that
+                            // isn't an integer is its TypeError, which the
+                            // probe passes over.)
+                            Ok(Object::Int(n)) if n < 0 => {
+                                return Err(crate::error::value_error(
+                                    "__len__() should return >= 0",
+                                ));
+                            }
+                            Ok(Object::Long(n)) => {
+                                return Err(if n.sign() == num_bigint::Sign::Minus {
+                                    crate::error::value_error("__len__() should return >= 0")
+                                } else {
+                                    crate::error::overflow_error(
+                                        "cannot fit 'int' into an index-sized integer",
+                                    )
+                                });
+                            }
                             Ok(_) => need_hint = false,
                             Err(e) => {
                                 if !err_is_type_error(self, &e) {
@@ -56932,6 +56954,20 @@ impl Interpreter {
                 if need_hint {
                     if let Some(hint) = instance_method(v, "__length_hint__") {
                         match self.call(&hint, &[], &[], globals) {
+                            Ok(Object::Int(n)) if n < 0 => {
+                                return Err(crate::error::value_error(
+                                    "__length_hint__() should return >= 0",
+                                ));
+                            }
+                            Ok(Object::Int(_) | Object::Bool(_)) => {}
+                            Ok(other @ (Object::Str(_) | Object::None | Object::Float(_)))
+                                if !crate::vm_singletons::is_not_implemented(&other) =>
+                            {
+                                return Err(type_error(format!(
+                                    "__length_hint__ must be an integer, not {}",
+                                    other.type_name()
+                                )));
+                            }
                             Ok(_) => {}
                             Err(e) => {
                                 if !err_is_type_error(self, &e) {
@@ -58055,6 +58091,13 @@ impl Interpreter {
         obj: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // A plain weak reference hashed before (an item of an `lru_cache`
+        // key of weak references): its remembered hash.
+        if let Object::Instance(inst) = obj {
+            if let Some(h) = crate::stdlib::weakref_real::ref_cached_hash(inst) {
+                return Ok(Object::Int(h));
+            }
+        }
         // A `mappingproxy` hashes as the wrapped mapping (CPython
         // `mappingproxy_hash` delegates; a plain-dict-backed proxy is
         // therefore unhashable — test_types.MappingProxyTests.test_hash).
@@ -60915,15 +60958,9 @@ impl Interpreter {
                         crate::types::AttrKey::vm(crate::types::vm_key::ITER_FN),
                         "__iter__",
                     ) {
+                        // (`iter_result` raises for a result without
+                        // `__next__`.)
                         let result = self.call_dunder_function(f, std::slice::from_ref(v))?;
-                        if let Object::Instance(_) = &result {
-                            if instance_method(&result, "__next__").is_none() {
-                                return Err(type_error(format!(
-                                    "iter() returned non-iterator of type '{}'",
-                                    result.type_name_owned()
-                                )));
-                            }
-                        }
                         return iter_result(result);
                     }
                 }
@@ -60943,16 +60980,9 @@ impl Interpreter {
                     let result = self.call(&method, &[], &[], globals)?;
                     // CPython requires `__iter__` to return an actual
                     // iterator: a result lacking `__next__` is a TypeError
-                    // ("iter() returned non-iterator of type 'X'"), surfaced
-                    // here rather than deferred to the first `next()`.
-                    if let Object::Instance(_) = &result {
-                        if instance_method(&result, "__next__").is_none() {
-                            return Err(type_error(format!(
-                                "iter() returned non-iterator of type '{}'",
-                                result.type_name_owned()
-                            )));
-                        }
-                    }
+                    // ("iter() returned non-iterator of type 'X'"), which
+                    // `iter_result` raises here rather than at the first
+                    // `next()`.
                     return iter_result(result);
                 }
                 // An `xml.etree` element (no `__iter__`; a native
@@ -90540,7 +90570,20 @@ pub(crate) fn iter_result(v: Object) -> Result<Object, RuntimeError> {
 /// [`iter_result`]'s test, on a borrowed result.
 pub(crate) fn iter_result_check(v: &Object) -> Result<(), RuntimeError> {
     let not_iterator = match v {
-        Object::Instance(inst) => inst.cls().lookup("__next__").is_none(),
+        // (The class's cached answer, unless names other than `str`s can
+        // be about.)
+        Object::Instance(inst) => {
+            let cls = inst.cls_raw();
+            if crate::object::exotic_str_keys_possible() {
+                cls.lookup("__next__").is_none()
+            } else {
+                Interpreter::class_lacks(
+                    cls,
+                    crate::types::AttrKey::vm(crate::types::vm_key::NEXT_ABSENT),
+                    "__next__",
+                )
+            }
+        }
         // The builtin containers and scalars have no `__next__`.
         Object::List(_)
         | Object::Tuple(_)
@@ -104055,12 +104098,16 @@ pub(crate) fn inst_class_attr_quick(
     pc: usize,
 ) -> Option<Object> {
     let cls = inst.cls_raw();
-    if let Some(v) = ext
-        .stamp_slot(pc)
-        .and_then(|s| class_attr_hit_via(s, cls, CLASS_ATTR_VIA_INSTANCE))
-    {
-        let name_idx = code.instructions.get(pc)?.arg;
-        return (!inst_may_shadow(inst, code, name_idx)).then_some(v);
+    if let Some(stamp) = ext.stamp_slot(pc) {
+        // A scalar the stamp holds, or an object value at the class entry
+        // it locates (`self._member_type_` of an enum member, whose
+        // published dict lacks the name).
+        if let Some(v) = class_attr_hit_via(stamp, cls, CLASS_ATTR_VIA_INSTANCE)
+            .or_else(|| class_entry_hit(stamp, cls, CLASS_ATTR_VIA_INSTANCE, code, pc))
+        {
+            let name_idx = code.instructions.get(pc)?.arg;
+            return (!inst_may_shadow(inst, code, name_idx)).then_some(v);
+        }
     }
     let slot = ext.method_slot(pc)?;
     let key = cls.attr_version.peek().key();
@@ -104309,16 +104356,22 @@ pub(crate) fn attr_poly_outgrown(ext: &CodeConstObjects, pc: usize, ver: u64, ta
     ext.attr_poly_slot(pc).is_some_and(|p| !p.takes(ver, tag))
 }
 
-/// Whether the `LOAD_ATTR` at `pc` has read a scalar class attribute
-/// through an instance (see [`class_attr_fill_via`]): the frame JIT reads
-/// such a site's value in line.
+/// Whether the `LOAD_ATTR` at `pc` has read a class attribute no access
+/// binds through an instance, a scalar or an entry (`self.sep` of a
+/// string, `self._member_type_` of a class; see [`class_attr_fill_via`]):
+/// the frame JIT reads such a site's value in line, from its first class
+/// entry (which a function's never passes: see `class_poly_put`).
 pub(crate) fn class_attr_via_instance_site(ext: &CodeConstObjects, pc: usize) -> bool {
     ext.stamp_slot(pc).is_some_and(|s| {
         let [ver, tag, _] = s.get();
         ver != 0
             && matches!(
                 tag ^ CLASS_ATTR_VIA_INSTANCE,
-                CLASS_ATTR_INT | CLASS_ATTR_FLOAT | CLASS_ATTR_BOOL | CLASS_ATTR_NONE
+                CLASS_ATTR_INT
+                    | CLASS_ATTR_FLOAT
+                    | CLASS_ATTR_BOOL
+                    | CLASS_ATTR_NONE
+                    | CLASS_ATTR_ENTRY
             )
     })
 }
@@ -104383,6 +104436,12 @@ fn class_attr_fill_via(
         Object::Builtin(b) if !b.binds_instance && via == CLASS_ATTR_VIA_INSTANCE => {
             return class_entry_fill(code, cls, pc, v, via);
         }
+        // A class whose metaclass is `type` (`_member_type_ = int` in
+        // `Flag._get_value`): `type` has no `__get__`, and such a class's
+        // metaclass can't be reassigned, so the read binds nothing.
+        Object::Type(t) if via == CLASS_ATTR_VIA_INSTANCE && t.metaclass_is_type() => {
+            return class_entry_fill(code, cls, pc, v, via);
+        }
         _ => return,
     };
     // A class whose plain values keep being replaced: the entry's place,
@@ -104411,8 +104470,16 @@ fn class_entry_fill(
         return;
     };
     let owner = std::ptr::from_ref(cls) as u64;
-    if slot.get()[1] == CLASS_ATTR_ENTRY ^ via && slot.value() != owner {
-        return;
+    let held = slot.value();
+    if slot.get()[1] == CLASS_ATTR_ENTRY ^ via && held & !7 != owner {
+        // Another class's entry, kept against seven refused fills (its low
+        // bits count them; a class is aligned past them), then given up: a
+        // site an early class took (`Flag._get_value`'s, by an enum built
+        // at import) would otherwise miss for its hot class for good.
+        if held & 7 != 7 {
+            slot.1.set(held + 1);
+            return;
+        }
     }
     if let Some(bits) = class_entry_of(code, cls, pc, v) {
         // (The entry's place, read again at each hit: no value.)
@@ -110318,6 +110385,19 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
     {
         return None;
     }
+    // Two `int`-valued instances whose classes keep `int`'s comparison
+    // (`param.kind == _VAR_POSITIONAL` of two `IntEnum` members in
+    // `Signature.bind`), or one against an int: their values, ahead of the
+    // probes below.
+    if let Some(r) = int_payload_compare(a, b, op) {
+        // SAFETY: the operands leave their slots, each releasing a plain
+        // count.
+        unsafe {
+            drop_hot_at(at.add(1));
+            drop_hot_at(at);
+        }
+        return Some(r);
+    }
     // Two plain instances whose classes keep `object`'s `__eq__` and
     // `__ne__` (`state == State.RUN` of enum members, a `match` over
     // them): identity, settled ahead of the probes below, which came to
@@ -110366,6 +110446,67 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
         drop_hot_at(at);
     }
     Some(r)
+}
+
+/// `a <op> b` of two `int`-valued instances, or one and an int, whose
+/// classes keep `int`'s method for `op` and its reflection (see
+/// [`Interpreter::compare_number_payload`], whose verdict is remembered
+/// per class version): the values compared; `None` for anything else.
+#[inline(always)]
+pub(crate) fn int_payload_compare(a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+    // (The remembered verdict read in place, the payload not cloned.)
+    #[inline(always)]
+    fn kept(o: &Object, i: &crate::types::PyInstance, op: CompareKind) -> bool {
+        let cls = i.cls_raw();
+        if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return false;
+        }
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::NUM_CMP + op as u32);
+        match cls.leaf_attrs.get(key, cls.attr_version.get()) {
+            Some(crate::types::LeafAttrKind::InstanceOnly) => true,
+            Some(_) => false,
+            None => Interpreter::compare_number_payload(o, op).is_some(),
+        }
+    }
+    let (x, y) = match (a, b) {
+        (Object::Instance(i), Object::Instance(j)) => {
+            let (Some(Object::Int(x)), Some(Object::Int(y))) = (i.native.get(), j.native.get())
+            else {
+                return None;
+            };
+            if !kept(a, i, op) || !(std::ptr::eq(i.cls_raw(), j.cls_raw()) || kept(b, j, op)) {
+                return None;
+            }
+            (*x, *y)
+        }
+        (Object::Instance(i), Object::Int(y)) => {
+            let Some(Object::Int(x)) = i.native.get() else {
+                return None;
+            };
+            if !kept(a, i, op) {
+                return None;
+            }
+            (*x, *y)
+        }
+        (Object::Int(x), Object::Instance(j)) => {
+            let Some(Object::Int(y)) = j.native.get() else {
+                return None;
+            };
+            if !kept(b, j, op) {
+                return None;
+            }
+            (*x, *y)
+        }
+        _ => return None,
+    };
+    Some(match op {
+        CompareKind::Eq => x == y,
+        CompareKind::NotEq => x != y,
+        CompareKind::Lt => x < y,
+        CompareKind::LtE => x <= y,
+        CompareKind::Gt => x > y,
+        CompareKind::GtE => x >= y,
+    })
 }
 
 /// How an operand of `==` or `!=` compares (see [`plain_compare`]).

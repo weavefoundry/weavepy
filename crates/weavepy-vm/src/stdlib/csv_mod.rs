@@ -1092,6 +1092,8 @@ fn csv_reader(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         // built once with its packed view.)
         let (dialect, cfg) = if dialect_pos.is_none() && kwargs.is_empty() {
             default_dialect(interp)?
+        } else if let (Some(Object::Str(name)), true) = (&dialect_pos, kwargs.is_empty()) {
+            named_dialect(interp, name)?
         } else {
             let dialect = call_dialect(interp, dialect_pos, kwargs)?;
             let cfg = pack_reader_cfg(&read_cfg(&dialect)?);
@@ -1144,6 +1146,45 @@ fn default_dialect(interp: &mut Interpreter) -> Result<(Object, Object), Runtime
     let cfg = pack_reader_cfg(&read_cfg(&dialect)?);
     DEFAULT_DIALECT.with(|d| *d.borrow_mut() = Some((dialect.clone(), cfg.clone())));
     Ok((dialect, cfg))
+}
+
+thread_local! {
+    /// The registered dialect a reader named last (`DictReader`'s
+    /// `"excel"`) and its packed reader view (see [`named_dialect`]).
+    static NAMED_DIALECT: crate::gil::ReleaseUnderGil<RefCell<Option<(Object, Object)>>> =
+        const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+}
+
+/// The dialect `reader(f, name)` reads by, with no format parameters, and
+/// its packed view: the registered dialect itself, as `Dialect(name)`
+/// returns it, its view remembered for that dialect (which never changes
+/// once built). Anything the registry doesn't hold as a dialect takes
+/// the full `Dialect(name)` call, which raises for an unknown name.
+fn named_dialect(
+    interp: &mut Interpreter,
+    name: &crate::shared_value::SharedStr,
+) -> Result<(Object, Object), RuntimeError> {
+    let found = dialects()
+        .borrow()
+        .get(&DictKey(Object::Str(name.clone())))
+        .cloned();
+    let Some(d) = found.filter(is_dialect_instance) else {
+        let dialect = call_dialect(interp, Some(Object::Str(name.clone())), &[])?;
+        let cfg = pack_reader_cfg(&read_cfg(&dialect)?);
+        return Ok((dialect, cfg));
+    };
+    let held = NAMED_DIALECT.with(|c| match &*c.borrow() {
+        Some((Object::Instance(k), cfg)) if matches!(&d, Object::Instance(i) if Rc::ptr_eq(i, k)) => {
+            Some(cfg.clone())
+        }
+        _ => None,
+    });
+    if let Some(cfg) = held {
+        return Ok((d, cfg));
+    }
+    let cfg = pack_reader_cfg(&read_cfg(&d)?);
+    NAMED_DIALECT.with(|c| *c.borrow_mut() = Some((d.clone(), cfg.clone())));
+    Ok((d, cfg))
 }
 
 fn reader_iter_self(args: &[Object]) -> Result<Object, RuntimeError> {

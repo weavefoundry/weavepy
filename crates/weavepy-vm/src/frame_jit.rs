@@ -10192,6 +10192,22 @@ unsafe extern "C" fn h_compare_bool(at: *mut Object, arg: u32) -> u32 {
                 }
             }
             (Object::Str(x), Object::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+            // (Two `IntEnum` members, or one and an int: see
+            // `crate::int_payload_compare`.)
+            (Object::Instance(_), Object::Instance(_) | Object::Int(_))
+            | (Object::Int(_), Object::Instance(_))
+                if droppable(a) && droppable(b) =>
+            {
+                if let Some(r) = crate::int_payload_compare(a, b, kind) {
+                    crate::drop_hot_at(at.add(1));
+                    crate::drop_hot_at(at);
+                    return u32::from(r);
+                }
+                return match crate::core_plain_compare(at, kind) {
+                    Some(r) => u32::from(r),
+                    None => 2,
+                };
+            }
             _ => {
                 return match crate::core_plain_compare(at, kind) {
                     Some(r) => u32::from(r),
@@ -14069,7 +14085,13 @@ unsafe fn attr_hit<'a>(site: &'a AttrSite, recv: &'a Object) -> Option<&'a Objec
                 }
                 let c = &site.cache;
                 if c.cver.get() == ver && ver != 0 {
-                    let (keys, n) = inst.dict.split_peek()?.keys_and_len();
+                    let Some(split) = inst.dict.split_peek() else {
+                        // (A published dict without the name, an enum
+                        // member's: the class's value too.)
+                        return published_lacks_name(site, inst)
+                            .then(|| &*c.cobj.as_ptr().cast::<Object>());
+                    };
+                    let (keys, n) = split.keys_and_len();
                     if n == 0 || (keys as u64 == c.ckeys.get() && n <= c.cbefore.get() as usize) {
                         return Some(&*c.cobj.as_ptr().cast::<Object>());
                     }
@@ -14085,6 +14107,35 @@ unsafe fn attr_hit<'a>(site: &'a AttrSite, recv: &'a Object) -> Option<&'a Objec
             _ => None,
         }
     }
+}
+
+/// Whether `inst`'s published instance dictionary (an enum member's,
+/// `vars(obj)`'s) lacks the site's name, by a probe that runs no code: the
+/// read then takes [`attr_hit`]'s class value, as a split dictionary
+/// without the name does. (An instance dictionary is probed directly,
+/// whatever its class, as CPython's generic read probes it.)
+///
+/// # Safety
+///
+/// As [`attr_hit`].
+#[inline(never)]
+unsafe fn published_lacks_name(site: &AttrSite, inst: &crate::types::PyInstance) -> bool {
+    if crate::object::exotic_str_keys_possible() {
+        return false;
+    }
+    let Some(d) = inst.dict.published() else {
+        return false;
+    };
+    // SAFETY: the caller's contract; the site's code is live.
+    let (code, ext) = unsafe { (&*site.code, &*site.ext) };
+    let Some(arg) = code.instructions.get(site.pc as usize) else {
+        return false;
+    };
+    let Some(Object::Str(name)) = ext.name_objs.get(arg.arg as usize) else {
+        return false;
+    };
+    d.try_borrow()
+        .is_ok_and(|d| d.get(&crate::object::StrKey(name)).is_none())
 }
 
 /// An instance's field `attr_hit` doesn't find, read through the site's
@@ -14277,8 +14328,16 @@ unsafe fn attr_miss_quick(
                     recv,
                     site.pc as usize,
                 );
-                if v.is_some() {
+                if let Some(v) = &v {
                     site.class_attr.set(true);
+                    // (The site's in-line class cache, as the core loop's
+                    // read fills it, so `attr_hit` answers the next read.)
+                    let pc = site.pc as usize;
+                    if crate::class_attr_site(&*site.ext, pc).is_some() {
+                        let code: &CodeObject = &*site.code;
+                        let arg = code.instructions[pc].arg;
+                        class_attr_note(&*site.ext, inst, pc, arg, &site.cache, v);
+                    }
                 }
                 v
             }
@@ -24155,6 +24214,10 @@ unsafe fn len_call(
         }
         // (`hash()`'s native answers first, as `do_hash_call` takes them.)
         if which == OneArgDunder::Hash {
+            // (A plain weak reference's remembered hash.)
+            if let Some(h) = crate::stdlib::weakref_real::ref_cached_hash(inst) {
+                return Some(text_in_place(s, pc, start, Object::Int(h)));
+            }
             if crate::stdlib::decimal_native::is_decimal_instance(inst) {
                 return None;
             }
@@ -26216,6 +26279,14 @@ unsafe extern "C" fn h_call_ex(
             return CALL_DECLINED;
         }
         let start = len - 4;
+        // A `functools.lru_cache` wrapper's cache hit over a tuple or list
+        // and no keywords (`_shadowed_dict_from_weakref_mro_tuple(*refs)`
+        // in `inspect`), in place; a miss leaves it to the paths below.
+        if crate::stdlib::functools_mod::is_lru_wrapper(&*st.stack.add(start)) {
+            if let Some(r) = lru_spread_hit(st, start) {
+                return r;
+            }
+        }
         // A warm leaf function's call over a tuple that fills its
         // parameters (`fn(*args)` in a decorator's forwarder): evaluated in
         // place.
@@ -26272,6 +26343,43 @@ unsafe extern "C" fn h_call_ex(
             return r;
         }
         call_ex_general(st, pc, start)
+    }
+}
+
+/// [`h_call_ex`]'s call of a `functools.lru_cache` wrapper (at `start`,
+/// its self slot empty) over an exact tuple or list and no keywords, when
+/// the cache holds the result: `0` the result in the wrapper's slot, the
+/// operands released; `None` (a miss uncounted) touched nothing.
+///
+/// # Safety
+///
+/// The four operands at `start` are initialized.
+#[inline(never)]
+unsafe fn lru_spread_hit(st: &mut State, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = st.stack.add(start);
+        let ops = std::slice::from_raw_parts(at, 4);
+        let (Object::Instance(inst), Object::Unbound, Object::Unbound) =
+            (&ops[0], &ops[1], &ops[3])
+        else {
+            return None;
+        };
+        if !Interpreter::core_all_droppable(ops) {
+            return None;
+        }
+        // (The hit alone: a miss, which this lane can't run in place,
+        // touches nothing, so the full call counts it once.)
+        let r = match &ops[2] {
+            Object::Tuple(t) => crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, t),
+            // (A view that ends before anything runs.)
+            Object::List(l) => crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, l.peek()?),
+            _ => return None,
+        }?;
+        crate::release_run(at, 4);
+        at.write(r);
+        st.len = start + 1;
+        Some(0)
     }
 }
 
@@ -36210,6 +36318,42 @@ impl<'a> Lower<'a> {
                 let v = self.class_attr_guards(&l, at, c, helper_block);
                 let dst = self.slot_addr(slot);
                 self.copy_value(dst, v);
+                self.b.ins().jump(done, &[]);
+                self.b.set_cold_block(helper_block);
+                self.b.switch_to_block(helper_block);
+                Some(done)
+            }
+            // The same read of an instance on the stack (`obj.kind` of a
+            // global): the value takes its slot, the receiver's reference
+            // going by a plain decrement (another owner holds it), as the
+            // stack field read's does.
+            (Item::Mem(s), _, Some(l))
+                if s == slot
+                    && !in_line
+                    && !cfg!(debug_assertions)
+                    && !crate::property_site(self.ext, pc)
+                    && crate::class_attr_via_instance_site(self.ext, pc) =>
+            {
+                let l = *l;
+                let helper_block = self.b.create_block();
+                let done = self.b.create_block();
+                let at = self.slot_addr(slot);
+                let v = self.class_attr_guards(&l, at, c, helper_block);
+                let inst = self.b.ins().load(self.ptr, FLAGS, at, 8);
+                let n = self.b.ins().load(types::I64, FLAGS, inst, 0);
+                let last = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, n, 1);
+                let gates = self
+                    .b
+                    .ins()
+                    .iconst(self.ptr, crate::sync::release_gates_ptr() as i64);
+                let gates = self.b.ins().uload32(FLAGS, gates, 0);
+                let held = self.b.ins().bor(last, gates);
+                self.branch_out(held, helper_block);
+                self.copy_value(at, v);
+                // (The value's clone ran no code: the count is as read.)
+                let n = self.b.ins().load(types::I64, FLAGS, inst, 0);
+                let n = self.b.ins().iadd_imm(n, -1);
+                self.b.ins().store(FLAGS, n, inst, 0);
                 self.b.ins().jump(done, &[]);
                 self.b.set_cold_block(helper_block);
                 self.b.switch_to_block(helper_block);

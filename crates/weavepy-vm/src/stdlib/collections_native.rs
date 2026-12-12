@@ -1445,6 +1445,14 @@ fn deque_iter_at_end(it: &crate::types::PyInstance) -> bool {
 /// nothing changed, for anything else.
 pub(crate) fn deque_iter_rest(iterator: &crate::types::PyInstance) -> Option<Vec<Object>> {
     use std::sync::atomic::Ordering;
+    // SAFETY: as in `deque_next_fast`: no guard is live on the cells, no
+    // Python runs before the last use, and the two objects are distinct.
+    // (The layout first: any other iterator's fails it at once, ahead of
+    // the class lookup.)
+    let its = unsafe { iterator.slots.peek_mut() }?;
+    let n = names();
+    let [deque, index, it_state] =
+        its.leading_memo_mut(&ITER_LAYOUT, [&n.deq, &n.index, &n.deq_state])?;
     let reverse = match iterator.cls_raw().lookup("__next__") {
         Some(Object::Builtin(b)) => {
             let p = Rc::as_ptr(&b) as usize;
@@ -1458,12 +1466,6 @@ pub(crate) fn deque_iter_rest(iterator: &crate::types::PyInstance) -> Option<Vec
         }
         _ => return None,
     };
-    // SAFETY: as in `deque_next_fast`: no guard is live on the cells, no
-    // Python runs before the last use, and the two objects are distinct.
-    let its = unsafe { iterator.slots.peek_mut() }?;
-    let n = names();
-    let [deque, index, it_state] =
-        its.leading_memo_mut(&ITER_LAYOUT, [&n.deq, &n.index, &n.deq_state])?;
     let Object::Instance(deque) = deque else {
         return None;
     };

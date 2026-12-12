@@ -4653,6 +4653,7 @@ fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
             int_like_value(i).is_some()
                 || identity_instance(i)
                 || crate::stdlib::sre_objects::native_hash(i).is_some()
+                || crate::stdlib::weakref_real::plain_ref_key_hash(i).is_some()
         }
         Object::Type(t) => type_hash_is_identity(t),
         Object::Tuple(t) => depth < 3 && t.iter().all(|x| leaf_tuple_item(x, depth + 1)),
@@ -17916,6 +17917,12 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
                 && inst.class_dunder(crate::types::Dunder::Hash).object_owner()
             {
                 return Some(identity_hash(obj));
+            }
+            // A plain weak reference hashed before (an `lru_cache` key of
+            // weak references, as `inspect._shadowed_dict` passes): its
+            // referent's hash, remembered.
+            if let Some(h) = crate::stdlib::weakref_real::ref_cached_hash(inst) {
+                return Some(h);
             }
             // An immutable value's subclass instance (a named tuple, a
             // `str` or `int` subclass) hashed before: the same hash (its

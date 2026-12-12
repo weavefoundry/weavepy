@@ -691,9 +691,12 @@ pub(crate) fn method_memo_tag(obj: &Object) -> Option<u8> {
         }
         // A class's `__dict__` view (`cls.__dict__.get(name)`, as enum and
         // `inspect` read it). A view over another mapping
-        // (`MappingProxyObj`) calls that mapping's own methods instead.
+        // (`MappingProxyObj`, `Signature.parameters`) has the same methods,
+        // which call that mapping's own (see `mappingproxy_delegate`), so
+        // one method object serves every call site's cache.
         Object::MappingProxy(_) => 120,
         Object::MemoryView(_) => 121,
+        Object::MappingProxyObj(_) => 122,
         _ => return None,
     };
     Some(tag)

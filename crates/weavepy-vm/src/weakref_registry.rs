@@ -160,6 +160,24 @@ pub(crate) fn wrapper_value(inst: &crate::types::PyInstance, key: WrapperKey) ->
         .cloned()
 }
 
+/// Whether the exact native wrapper `inst` (its slots laid out as
+/// [`fixed_wrapper_storage`] lays them) has no callback, read in place
+/// with no reference taken: `None` for a wrapper that keeps its state some
+/// other way, which [`wrapper_value`] reads.
+#[inline]
+pub(crate) fn fixed_wrapper_lacks_callback(inst: &crate::types::PyInstance) -> Option<bool> {
+    if inst.inline_values.get() {
+        return None;
+    }
+    let layout = WRAPPER_LAYOUT.get()?;
+    // SAFETY: a read of the wrapper's own slots that runs nothing.
+    let slots = unsafe { inst.slots.peek() }?;
+    Some(matches!(
+        slots.values_for_layout(layout)?.get(1),
+        None | Some(Object::None)
+    ))
+}
+
 /// The referent of weakref wrapper `inst` (or `None` once it died), by a
 /// call of its deref closure read in place from the wrapper's laid-out
 /// slots (no reference taken): `None` for a wrapper that keeps them some
