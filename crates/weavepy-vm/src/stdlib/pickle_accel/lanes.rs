@@ -15,6 +15,24 @@ use crate::sync::{Cell, Rc, Weak};
 use crate::types::{PyInstance, TypeObject};
 use crate::Interpreter;
 
+/// Attribute `$name` of the instance `$inst`, read from its dict by the
+/// position this site last found it at, past a search of the names (the
+/// lanes read a dozen of a pickler's or unpickler's on every call; an
+/// absent one is ruled out by its hash).
+macro_rules! memo_attr {
+    ($inst:expr, $name:literal) => {{
+        static NAME: std::sync::OnceLock<(i64, crate::inst_dict::PosMemo)> =
+            std::sync::OnceLock::new();
+        let (hash, memo) = NAME.get_or_init(|| {
+            (
+                crate::object::py_str_hash($name),
+                crate::inst_dict::PosMemo::new(),
+            )
+        });
+        $inst.attr_get_memo($name, *hash, memo)
+    }};
+}
+
 /// The largest pickle the C pickler writes with one `write` (a frame's
 /// target size): anything longer goes out frame by frame, which
 /// `_pickle._write_encoded` does.
@@ -136,10 +154,10 @@ impl Lane {
             return Ok(Object::None);
         }
         let state = (
-            inst.attr_get_str("memo"),
-            inst.attr_get_str("fast"),
-            inst.attr_get_str("_buffer_callback"),
-            inst.attr_get_str("proto"),
+            memo_attr!(inst, "memo"),
+            memo_attr!(inst, "fast"),
+            memo_attr!(inst, "_buffer_callback"),
+            memo_attr!(inst, "proto"),
         );
         let (Some(Object::Dict(memo)), Some(fast), Some(Object::None), Some(proto)) = state else {
             return Ok(Object::None);
@@ -148,19 +166,19 @@ impl Lane {
         if !empty
             || !matches!(fast, Object::Int(0) | Object::Bool(false))
             || !matches!(proto, Object::Int(_))
-            || inst.attr_get_str("_file_write").is_none()
-            || inst.attr_get_str("persistent_id").is_some()
-            || inst.attr_get_str("reducer_override").is_some()
+            || memo_attr!(inst, "_file_write").is_none()
+            || memo_attr!(inst, "persistent_id").is_some()
+            || memo_attr!(inst, "reducer_override").is_some()
         {
             return Ok(Object::None);
         }
-        let table = match inst.attr_get_str("dispatch_table") {
+        let table = match memo_attr!(inst, "dispatch_table") {
             None => Object::None,
             Some(table @ Object::Dict(_)) => table,
             Some(_) => return Ok(Object::None),
         };
         // (`fix_imports and protocol < 3`, as the constructor stored it.)
-        let Some(fix @ Object::Bool(_)) = inst.attr_get_str("fix_imports") else {
+        let Some(fix @ Object::Bool(_)) = memo_attr!(inst, "fix_imports") else {
             return Ok(Object::None);
         };
         (self.native.call)(&[
@@ -187,17 +205,17 @@ impl Lane {
         if !Rc::ptr_eq(&inst.cls(), &cls) {
             return Ok(Object::None);
         }
-        let empty = match inst.attr_get_str("_weavepy_memo") {
+        let empty = match memo_attr!(inst, "_weavepy_memo") {
             Some(Object::Dict(d)) => d.try_borrow().is_ok_and(|d| d.is_empty()),
             Some(Object::List(l)) => l.try_borrow().is_ok_and(|l| l.is_empty()),
             _ => false,
         };
         let state = (
-            inst.attr_get_str("_file_read"),
-            inst.attr_get_str("_buffers"),
-            inst.attr_get_str("fix_imports"),
-            inst.attr_get_str("encoding"),
-            inst.attr_get_str("errors"),
+            memo_attr!(inst, "_file_read"),
+            memo_attr!(inst, "_buffers"),
+            memo_attr!(inst, "fix_imports"),
+            memo_attr!(inst, "encoding"),
+            memo_attr!(inst, "errors"),
         );
         let (
             Some(read),
@@ -210,13 +228,13 @@ impl Lane {
             return Ok(Object::None);
         };
         if !empty
-            || inst.attr_get_str("persistent_load").is_some()
-            || inst.attr_get_str("find_class").is_some()
+            || memo_attr!(inst, "persistent_load").is_some()
+            || memo_attr!(inst, "find_class").is_some()
         {
             return Ok(Object::None);
         }
-        let file = inst.attr_get_str("_weavepy_file");
-        let readline = inst.attr_get_str("_file_readline");
+        let file = memo_attr!(inst, "_weavepy_file");
+        let readline = memo_attr!(inst, "_file_readline");
         let (prefix, whole) = next_pickle(file.as_ref(), &read, readline.as_ref())?;
         if !whole {
             return Ok(prefix);

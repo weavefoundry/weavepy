@@ -3951,6 +3951,24 @@ unsafe extern "C" fn h_for_iter_inst(
                 }
                 _ => {}
             }
+            // A `tee` branch (an instance that iterates as the native
+            // adapter in its `_core`): the adapter's pure step, as its
+            // native `__next__` takes it.
+            if let Some(core) = crate::vm_singletons::current_interpreter_ptr()
+                .and_then(|p| crate::stdlib::itertools_mod::drains_as_core(&*p, inst))
+            {
+                match crate::seqiter::itertools_pure_next(&core) {
+                    Some(Some(v)) => {
+                        out.write(v);
+                        return 1;
+                    }
+                    Some(None) if droppable(&*it) => {
+                        drop(it.read());
+                        return 2;
+                    }
+                    _ => {}
+                }
+            }
         }
         h_for_iter_rest(st, it, out, pc)
     }
@@ -28169,8 +28187,10 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                     // An `os.scandir` iterator is its own (its native
                     // `__iter__` returns it): left in place.
                     // So is a `csv.reader`.
+                    // So is a `tee` branch (its native `__iter__` returns it).
                     if crate::stdlib::os::is_scandir(inst)
                         || crate::stdlib::csv_mod::is_plain_reader(inst)
+                        || crate::stdlib::itertools_mod::iter_is_self(inst)
                     {
                         return 0;
                     }

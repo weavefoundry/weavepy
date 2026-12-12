@@ -35860,6 +35860,20 @@ impl Interpreter {
             return;
         }
         let Some(b) = Self::instance_call_native(inst) else {
+            // A builtin function that isn't a descriptor (`NewType`'s
+            // `_idfunc`): the call is the builtin's over the arguments
+            // alone, the self slot left empty. The instance leaves by a
+            // plain decrement: something else still holds it.
+            if Rc::strong_count(inst) > 1 {
+                if let Some(b) = Self::instance_call_plain_builtin(inst) {
+                    // SAFETY: the callee slot is rewritten in place; the
+                    // self slot stays empty.
+                    unsafe {
+                        drop(callee.read());
+                        callee.write(Object::Builtin(b));
+                    }
+                }
+            }
             return;
         };
         // A `functools.partial` with no keywords and at most one stored
@@ -35976,6 +35990,11 @@ impl Interpreter {
                     {
                         K::BuiltinMethod(b)
                     }
+                    // (A builtin function that isn't a descriptor: see
+                    // `instance_call_plain_builtin`.)
+                    Some(Object::Builtin(b)) if !b.name.starts_with('.') => {
+                        K::Value(Object::Builtin(b))
+                    }
                     _ => K::Other,
                 };
                 let found = match &kind {
@@ -35985,6 +36004,20 @@ impl Interpreter {
                 cls.leaf_attrs.set(key, ver, kind);
                 found
             }
+        }
+    }
+
+    /// `type(inst).__call__` when it is a builtin function that isn't a
+    /// descriptor, called with the call's arguments alone (CPython's slot
+    /// lookup finds no `__get__` on it), as [`Self::instance_call_native`]
+    /// last cached it for the class's attribute version.
+    fn instance_call_plain_builtin(inst: &PyInstance) -> Option<Rc<crate::object::BuiltinFn>> {
+        use crate::types::LeafAttrKind as K;
+        let cls = inst.cls_raw();
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::CALL_NATIVE);
+        match cls.leaf_attrs.get(key, cls.attr_version.get()) {
+            Some(K::Value(Object::Builtin(b))) if !b.binds_instance => Some(b.clone()),
+            _ => None,
         }
     }
 
@@ -59759,7 +59792,19 @@ impl Interpreter {
         // `__repr__` (`count(5)`), when it defines one.
         if let Object::LazyIter(l) = v {
             if let Some(cls) = &l.cls {
-                if let Some(f @ Object::Function(_)) = cls.lookup("__repr__") {
+                // (A native one of the class's own too, `count`'s.)
+                let own = || {
+                    cls.dict
+                        .borrow()
+                        .get(&DictKey(Object::from_static("__repr__")))
+                        .filter(|f| matches!(f, Object::Builtin(_)))
+                        .cloned()
+                };
+                let found = match cls.lookup("__repr__") {
+                    Some(f @ Object::Function(_)) => Some(f),
+                    _ => own(),
+                };
+                if let Some(f) = found {
                     let r = self.call(&f, std::slice::from_ref(v), &[], globals)?;
                     return Self::require_str_result(r, "__repr__");
                 }
@@ -65532,6 +65577,44 @@ impl Interpreter {
         Ok(r.is_truthy())
     }
 
+    /// `a op b` of two instances of one class (so no reflected method
+    /// comes first) whose method for `op` is a builtin with a pure fast
+    /// half (an `array`'s orderings): the half's answer, past the call
+    /// layers. `None` when it declines or answers `NotImplemented`.
+    #[inline(never)]
+    fn compare_builtin_half(
+        &self,
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let (Object::Instance(ia), Object::Instance(ib)) = (a, b) else {
+            return None;
+        };
+        let cls = ia.cls_raw();
+        if !std::ptr::eq(cls, ib.cls_raw()) || crate::gil::free_threading_enabled() {
+            return None;
+        }
+        let name = match op {
+            CompareKind::Lt => "__lt__",
+            CompareKind::LtE => "__le__",
+            CompareKind::Gt => "__gt__",
+            CompareKind::GtE => "__ge__",
+            CompareKind::Eq => "__eq__",
+            CompareKind::NotEq => "__ne__",
+        };
+        let Some(Object::Builtin(f)) = cls.lookup(name) else {
+            return None;
+        };
+        let Some(LeafKind::Fast(half)) = self.leaf_call_kind(&f) else {
+            return None;
+        };
+        match half(&[a.clone(), b.clone()])? {
+            Ok(r) if r.is_same(&crate::vm_singletons::not_implemented()) => None,
+            r => Some(r),
+        }
+    }
+
     fn rich_compare_obj(
         &mut self,
         a: &Object,
@@ -65568,6 +65651,9 @@ impl Interpreter {
                         return Ok(r);
                     }
                     return self.rich_compare_rest(a, b, op, globals, true);
+                }
+                if let Some(r) = self.compare_builtin_half(a, b, op) {
+                    return r;
                 }
             }
         }
@@ -73161,6 +73247,18 @@ impl Interpreter {
                     // [BuiltinMethodType]/[MethodWrapperType]).
                     if matches!(&bm.function, Object::Instance(_) | Object::BoundMethod(_)) {
                         return self.call(&bm.function, args, kwargs, outer_globals);
+                    }
+                    // A builtin function that isn't a method descriptor
+                    // (`__call__ = len`, `NewType`'s `_idfunc`): CPython's
+                    // slot lookup finds no `__get__` on it and calls it with
+                    // the protocol arguments alone. (The dotted natives the
+                    // `operator` and `functools` classes install take the
+                    // instance first, as the method descriptors they stand
+                    // for.)
+                    if let Object::Builtin(b) = &bm.function {
+                        if !b.binds_instance && !b.name.starts_with('.') {
+                            return self.call(&bm.function, args, kwargs, outer_globals);
+                        }
                     }
                     // A class stored as the slot (`__call__ = dict`) is
                     // not a descriptor either (unless its metaclass
@@ -99882,8 +99980,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // functools (whose callbacks run through reentrant calls)
             | "reduce"
             // `itertools.tee`'s native body (a source's `__iter__` runs
-            // through a reentrant call)
-            | "tee_native"
+            // through a reentrant call), and the adapters' state snapshot
+            // (their reprs, copies and reductions)
+            | "tee_native" | "lazy_state"
             // `operator`'s getters' and `methodcaller`'s calls (a Python
             // `__getitem__`, getter or method runs through a reentrant call)
             | ".itemgetter.__call__" | ".attrgetter.__call__" | ".methodcaller.__call__"

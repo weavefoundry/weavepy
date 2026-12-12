@@ -53,6 +53,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg!("tee_core", tee_core);
         reg!("tee_native", tee_native);
         reg!("lazy_state", lazy_state);
+        d.insert(
+            DictKey(Object::from_static("count_repr")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "__repr__",
+                binds_instance: true,
+                call: Box::new(count_repr),
+                call_kw: None,
+            })),
+        );
         reg!("count_core", count_core);
         reg!("cycle_core", cycle_core);
         reg!("chain_core", chain_core);
@@ -761,8 +770,21 @@ pub(crate) fn drains_as_core(
     interp: &crate::Interpreter,
     inst: &crate::types::PyInstance,
 ) -> Option<Rc<PyLazyIter>> {
-    let cls = inst.cls_raw();
-    if !cls.memo_verdict(crate::types::Verdict::CoreDrains, "", || {
+    if !core_drains(interp, inst.cls_raw()) {
+        return None;
+    }
+    let core = core_attr(inst)?;
+    match core {
+        Object::LazyIter(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// Whether instances of `cls` iterate as the native adapter in their
+/// `_core` (see [`drains_as_core`]): `_iter_self` and `_core_next` the
+/// class's methods, the default attribute access, and no length hint.
+fn core_drains(interp: &crate::Interpreter, cls: &crate::types::TypeObject) -> bool {
+    cls.memo_verdict(crate::types::Verdict::CoreDrains, "", || {
         let native_fast = |name: &str, want: crate::leaf_builtins::Fast| {
             matches!(cls.lookup(name), Some(Object::Builtin(b))
                 if matches!(interp.leaf_call_kind(&b),
@@ -776,24 +798,82 @@ pub(crate) fn drains_as_core(
             && cls.lookup("_core").is_none()
             && cls.lookup("__len__").is_none()
             && cls.lookup("__length_hint__").is_none()
-    }) {
-        return None;
+    })
+}
+
+/// Whether `iter(inst)` is `inst` itself, its class's `__iter__` being
+/// the native `_iter_self` of a class that iterates as its `_core` (a
+/// `tee` branch, an `itertools` class's subclass): a `for` loop keeps
+/// the instance as its iterator.
+pub(crate) fn iter_is_self(inst: &crate::types::PyInstance) -> bool {
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return false;
+    };
+    // SAFETY: published by the enclosing VM frame on this thread.
+    core_drains(unsafe { &*ptr }, inst.cls_raw())
+}
+
+/// An instance's `_core` attribute, read from its dict by the position
+/// the last read found it at (a tee branch's is its second).
+fn core_attr(inst: &crate::types::PyInstance) -> Option<Object> {
+    struct CoreName {
+        hash: i64,
+        memo: crate::inst_dict::PosMemo,
     }
-    let [_, k_core] = tee_branch_keys();
-    let core = match inst.dict.published() {
-        Some(d) => d.try_borrow().ok()?.get(k_core).cloned(),
-        None => inst
-            .dict
-            .split_cell()
-            .try_borrow()
-            .ok()?
-            .get_str("_core")
-            .cloned(),
-    }?;
-    match core {
-        Object::LazyIter(l) => Some(l),
-        _ => None,
-    }
+    static NAME: std::sync::OnceLock<CoreName> = std::sync::OnceLock::new();
+    let n = NAME.get_or_init(|| CoreName {
+        hash: crate::object::py_str_hash("_core"),
+        memo: crate::inst_dict::PosMemo::new(),
+    });
+    inst.attr_get_memo("_core", n.hash, &n.memo)
+}
+
+/// `count.__repr__(self)`, as CPython's `count_repr`: the class's name
+/// over the current value, and the step unless it is the int 1.
+fn count_repr(args: &[Object]) -> Result<Object, RuntimeError> {
+    let (core, name) = match args {
+        [Object::LazyIter(l)] => (
+            l.clone(),
+            l.cls
+                .as_ref()
+                .map_or_else(|| "count".to_owned(), |c| c.name.clone()),
+        ),
+        [Object::Instance(inst)] => match core_attr(inst) {
+            Some(Object::LazyIter(l)) => (l, inst.cls().name.clone()),
+            _ => return Err(type_error("count.__repr__: not a count object")),
+        },
+        _ => return Err(type_error("count.__repr__ expected a count object")),
+    };
+    let (current, step) = match &*core.state.borrow() {
+        LazyIterKind::Count { current, step } => (current.clone(), step.clone()),
+        _ => return Err(type_error("count.__repr__: not a count object")),
+    };
+    let interp = crate::builtins::reentrant_interp()?;
+    let short = rsplit_short(&name);
+    // (An int subclass's 1 too, as `PyLong_Check` takes it.)
+    let unit = match &step {
+        Object::Int(1) | Object::Bool(true) => true,
+        Object::Instance(_) => matches!(
+            step.native_value(),
+            Some(Object::Int(1) | Object::Bool(true))
+        ),
+        _ => false,
+    };
+    let text = if unit {
+        format!("{short}({})", interp.repr_object(&current)?)
+    } else {
+        format!(
+            "{short}({}, {})",
+            interp.repr_object(&current)?,
+            interp.repr_object(&step)?
+        )
+    };
+    Ok(Object::from_str(text))
+}
+
+/// A class name's last dotted part (`_PyType_Name`).
+fn rsplit_short(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
 }
 
 /// `__iter__(self)`: `self`.
@@ -827,17 +907,7 @@ fn core_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }) {
         return None;
     }
-    let [_, k_core] = tee_branch_keys();
-    let core = match inst.dict.published() {
-        Some(d) => d.try_borrow().ok()?.get(k_core).cloned(),
-        None => inst
-            .dict
-            .split_cell()
-            .try_borrow()
-            .ok()?
-            .get_str("_core")
-            .cloned(),
-    }?;
+    let core = core_attr(inst)?;
     let Object::LazyIter(l) = &core else {
         return None;
     };

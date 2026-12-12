@@ -777,9 +777,14 @@ class count:
 
     def __repr__(self):
         cnt, step = _core_state(self._core)
-        if type(step) is int and step == 1:
-            return f"count({cnt!r})"
-        return f"count({cnt!r}, {step!r})"
+        name = type(self).__name__
+        if isinstance(step, int) and step == 1:
+            return f"{name}({cnt!r})"
+        return f"{name}({cnt!r}, {step!r})"
+
+    if _HAVE_NATIVE:
+        # Native (CPython's `count_repr`).
+        __repr__ = _n.count_repr
 
     def __reduce__(self):
         _pickle_deprecated()

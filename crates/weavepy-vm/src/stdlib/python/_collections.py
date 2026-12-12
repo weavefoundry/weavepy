@@ -70,6 +70,8 @@ from _weave_collections import (
     count_elements as _count_elements_native,
     dd_init as _dd_init,
     dd_missing as _dd_missing,
+    dd_repr as _dd_repr,
+    dd_copy as _dd_copy,
     install_defaultdict as _install_defaultdict,
     install_deque as _install_deque,
 )
@@ -99,11 +101,6 @@ from _weave_collections import (
     odv_values_iter as _odv_values_iter,
     odv_values_reversed as _odv_values_reversed,
 )
-
-
-# Per-`repr` recursion guard for `defaultdict.__repr__` (the moral
-# equivalent of CPython's `Py_ReprEnter` on the defaultdict object).
-_dd_repr_running = set()
 
 
 def _count_elements(mapping, iterable):
@@ -175,25 +172,15 @@ class defaultdict(dict):
     # first value (gh-91618 — test_factory_conflict_with_set_value).
     __missing__ = _dd_missing
 
-    def __repr__(self):
-        # CPython's `defdict_repr` wraps the *factory* repr in
-        # `Py_ReprEnter`: a factory whose repr reaches back into this
-        # mapping (a bound method of self, or a factory that reprs the
-        # dict — gh-145492) renders as `...` instead of recursing.
-        key = id(self)
-        if key in _dd_repr_running:
-            factory_repr = "..."
-        else:
-            _dd_repr_running.add(key)
-            try:
-                factory_repr = repr(self.default_factory)
-            finally:
-                _dd_repr_running.discard(key)
-        return f"{type(self).__name__}({factory_repr}, {dict.__repr__(self)})"
+    # Native (CPython's `defdict_repr`): the factory's repr is wrapped in
+    # `Py_ReprEnter`, so a factory whose repr reaches back into this
+    # mapping (a bound method of self, or a factory that reprs the dict,
+    # gh-145492) renders as `...` instead of recursing.
+    __repr__ = _dd_repr
 
-    def copy(self):
-        return type(self)(self.default_factory, self)
-
+    # Native (CPython's `defdict_copy`): `type(self)(self.default_factory,
+    # self)`, the exact class's built in place.
+    copy = _dd_copy
     __copy__ = copy
 
     def __reduce__(self):

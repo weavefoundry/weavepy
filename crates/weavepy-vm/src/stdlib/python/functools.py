@@ -542,6 +542,15 @@ try:
     del _partial_call, _partial_new_for
 except ImportError:
     pass
+try:
+    # The repr natively, as CPython's `partial_repr` (the Python method,
+    # `recursive_repr`'s wrapper, serves any other layout).
+    from _functools import _partial_repr_for
+
+    partial.__repr__ = _partial_repr_for(partial.__repr__)
+    del _partial_repr_for
+except ImportError:
+    pass
 
 # Descriptor version
 class partialmethod:

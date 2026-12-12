@@ -8142,6 +8142,50 @@ branch and pull request.
     the adapter and its end), a loop over an `array` (2.3: its iterator
     is a Python class whose step is a native lane), `ctx.run` (2.0) and
     `int(fraction)` (3.5: `__int__` runs as an interpreted callback).
+  - Batch 57 (2026-12-11) took the widest gaps left by a second sweep
+    of 46 standard library calls. `array`'s orderings and `buffer_info()`
+    are native for numeric arrays, an ordering scanning the buffers a
+    word at a time for the first differing item, and a comparison of two
+    instances of one class whose method is a builtin with a pure fast
+    half calls that half directly. The reprs of `defaultdict`, `partial`
+    and `count` and `defaultdict.copy()` are native, each repr keeping a
+    per-thread guard as CPython's `Py_ReprEnter` does (`...` for a
+    factory or argument that reaches back into the object), and
+    `_core_state`, which the `itertools` classes' reprs, copies and
+    reductions call, runs in place from compiled code. `NewType`'s
+    `__call__` is a native identity, as CPython's `_idfunc` is, and a
+    class whose `__call__` is a builtin function swaps the builtin in
+    at the call site. A `for` loop keeps a `tee` branch as its own
+    iterator and steps its native core where the loop's instance step
+    walked six other lanes first, and the `pickle` lanes read their
+    instances' attributes by remembered position. Fixes: a builtin
+    function stored as a special method (`__call__ = len`,
+    `__getitem__ = len`) is called with the protocol's arguments alone,
+    as CPython calls a builtin that isn't a descriptor, where WeavePy
+    passed the instance first; `dict.__repr__(d)`, `list.__repr__` and
+    `tuple.__repr__` let an item's failing `__repr__` raise, where they
+    wrote `<X object>` in its place (a `defaultdict` holding such an
+    item reprs as CPython's does); and `count`'s repr names a
+    subclass and takes a `True` or int-subclass step of 1 as the
+    default. Instructions per call in the Linux container, before and
+    after, CPython 3.14 in parentheses: `a < a` of 20 ints 6,786, 3,173
+    (563); `a.buffer_info()` 6,763, 717 (637); `repr(dd)` 13,997, 6,032
+    (5,801); `dd.copy()` 4,430, 2,575 (2,493); `UserId(5)` 1,613, 681
+    (722); `repr(partial(max, 1, key=abs))` 20,436, 6,921 (5,302);
+    `repr(itertools.count(5))` 10,196, 4,822 (2,747); `pickle.Unpickler(f)`
+    23,963, 21,234 (9,856); `pickle.Pickler(f)` 27,491, 25,564 (15,166);
+    a loop over a `tee` branch of 20 items 29,373, 20,025 (4,603). A
+    third sweep of 71 calls across `uuid`, `ipaddress`, `pathlib`,
+    `fractions`, `dataclasses`, `enum`, `statistics`, `inspect` and
+    others reads 0.91 times CPython's instructions at the geometric
+    mean. What it left: `inspect.signature` (1.4 times: generator
+    expressions in `Signature.__init__` leave compiled code at each
+    yield), `statistics.mean` (1.7: `groupby` and a mapped Python
+    callback per item), `UUID.hex` (1.9: two property frames), and
+    `tee()` itself (3.8: the branches, their shared buffer and its
+    registry are built as instances). WeavePy still keeps 3.13's
+    deprecated copying and pickling of `itertools` objects, which
+    CPython 3.14 removed.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

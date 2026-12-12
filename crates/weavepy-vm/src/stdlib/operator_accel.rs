@@ -63,6 +63,20 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             }};
         }
 
+        // `_typing._idfunc` (CPython's METH_O identity, `NewType.__call__`):
+        // a builtin, so not a descriptor, called with the argument alone.
+        // `_typing` takes it from `_typing_idfunc()` (a builtin in this
+        // module's namespace would be attributed to `_operator`).
+        d.insert(
+            DictKey(Object::from_static("_typing_idfunc")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_typing_idfunc",
+                binds_instance: false,
+                call: Box::new(|_: &[Object]| Ok(typing_idfunc())),
+                call_kw: None,
+            })),
+        );
+
         // -- binary arithmetic / bitwise --------------------------------
         reg!("add", |a| binary(a, BinOpKind::Add, "add"));
         reg!("sub", |a| binary(a, BinOpKind::Sub, "sub"));
@@ -1248,4 +1262,27 @@ fn compare_type_error(a: &Object, b: &Object) -> RuntimeError {
         a.type_name_owned(),
         b.type_name_owned()
     ))
+}
+
+/// A fresh `_typing._idfunc` (see `_typing_idfunc` in [`build`]).
+fn typing_idfunc() -> Object {
+    let f = Rc::new(BuiltinFn {
+        name: "_idfunc",
+        binds_instance: false,
+        call: Box::new(|a: &[Object]| match a {
+            [x] => Ok(x.clone()),
+            _ => Err(crate::error::type_error(format!(
+                "_idfunc() takes exactly one argument ({} given)",
+                a.len()
+            ))),
+        }),
+        call_kw: None,
+    });
+    crate::leaf_builtins::register_fast(&f, |a| match a {
+        [x] => Some(Ok(x.clone())),
+        _ => None,
+    });
+    let f = Object::Builtin(f);
+    crate::descr_registry::register_module(&f, "_typing");
+    f
 }

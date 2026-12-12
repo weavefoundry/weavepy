@@ -26,6 +26,15 @@ typecodes = 'bBuwhHiIlLqQfd'
 # 3.3, warning since 3.13); ``'w'`` is the Py_UCS4 array added in 3.13.
 _UNICODE_TYPECODES = ('u', 'w')
 
+def _buffer_address(buf):
+    # (The first call imports the native and puts it in this function's
+    # place, so later calls go straight to it.)
+    global _buffer_address
+    import _ctypes_native
+    _buffer_address = _ctypes_native.addressof_buffer
+    return _buffer_address(buf)
+
+
 # The codec reading a unicode array's buffer, by item size, in this
 # machine's byte order.
 _UNIT_CODECS = {
@@ -526,8 +535,7 @@ class array:
     def buffer_info(self):
         # CPython returns the real data pointer — ctypes tests build
         # `c_int.from_address(a.buffer_info()[0])` on it.
-        import _ctypes_native
-        return (_ctypes_native.addressof_buffer(self._buf), len(self))
+        return (_buffer_address(self._buf), len(self))
 
     # -- bytes / file / unicode conversions -----------------------------
 

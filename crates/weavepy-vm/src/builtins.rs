@@ -2660,7 +2660,24 @@ fn slot_repr(args: &[Object]) -> Result<Object, RuntimeError> {
             return Ok(Object::from_str(rendered));
         }
     }
-    Ok(Object::from_str(native.as_ref().unwrap_or(o).repr()))
+    let target = native.as_ref().unwrap_or(o);
+    // A container's items render through the interpreter, so an item's
+    // `__repr__` that raises propagates (`dict.__repr__(d)` of a dict
+    // subclass's instance holding one, as `defaultdict.__repr__` calls
+    // it), where the plain rendering wrote `<X object>` in its place.
+    if matches!(
+        target,
+        Object::Dict(_)
+            | Object::List(_)
+            | Object::Tuple(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+    ) {
+        if let Ok(interp) = reentrant_interp() {
+            return interp.repr_object(target).map(Object::from_str);
+        }
+    }
+    Ok(Object::from_str(target.repr()))
 }
 
 /// `object.__repr__(self)` (CPython `object_repr`): `<module.qualname

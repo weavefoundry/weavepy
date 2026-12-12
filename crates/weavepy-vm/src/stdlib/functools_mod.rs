@@ -39,6 +39,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             })),
         );
         d.insert(
+            DictKey(Object::from_static("_partial_repr_for")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_partial_repr_for",
+                binds_instance: false,
+                call: Box::new(partial_repr_for),
+                call_kw: None,
+            })),
+        );
+        d.insert(
             DictKey(Object::from_static("_partial_new_for")),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_partial_new_for",
@@ -110,6 +119,92 @@ struct PartialReg {
     /// Whether the class lays out exactly [`PARTIAL_SLOTS`], in order (its
     /// instances' slots are then built in one piece).
     laid_out: std::sync::OnceLock<bool>,
+}
+
+thread_local! {
+    /// The partials whose repr this thread is writing, by address
+    /// (`reprlib.recursive_repr`'s guard, CPython's `Py_ReprEnter`).
+    static PARTIAL_REPR_RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `_partial_repr_for(fallback)`: `partial.__repr__`, natively for an
+/// instance laid out as [`partial_new`] lays one out:
+/// `module.qualname(func, *args, k=v, ...)` over a snapshot of the three
+/// fields taken first (GH-144475), `...` for a partial whose repr is
+/// already being written on this thread. Anything else runs `fallback`
+/// (the Python method).
+fn partial_repr_for(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_partial_repr_for() takes a fallback"));
+    };
+    let fallback = fallback.clone();
+    Ok(Object::Builtin(Rc::new(BuiltinFn {
+        name: "__repr__",
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let [Object::Instance(inst)] = a {
+                if let Some(r) = partial_repr_native(inst) {
+                    return r;
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    })))
+}
+
+/// [`partial_repr_for`]'s native half; `None` for an instance laid out
+/// otherwise.
+fn partial_repr_native(
+    inst: &crate::sync::Rc<crate::types::PyInstance>,
+) -> Option<Result<Object, RuntimeError>> {
+    let (func, pargs, kw) =
+        with_partial_fields(inst, |[f, a, k, _]| (f.clone(), a.clone(), k.clone()))?;
+    let (Object::Tuple(pargs), Object::Dict(kw)) = (&pargs, &kw) else {
+        return None;
+    };
+    let key = Rc::as_ptr(inst) as usize;
+    if PARTIAL_REPR_RUNNING.with(|r| r.borrow().contains(&key)) {
+        return Some(Ok(Object::from_static("...")));
+    }
+    let items: Vec<(Object, Object)> = kw
+        .try_borrow()
+        .ok()?
+        .iter()
+        .map(|(k, v)| (k.0.clone(), v.clone()))
+        .collect();
+    PARTIAL_REPR_RUNNING.with(|r| r.borrow_mut().push(key));
+    let r = (|| {
+        let interp = crate::builtins::reentrant_interp()?;
+        let cls = Object::Type(inst.cls());
+        let module = interp.load_attr_public(&cls, "__module__")?;
+        let module = interp.str_object(&module)?;
+        let qualname = interp.load_attr_public(&cls, "__qualname__")?;
+        let qualname = interp.str_object(&qualname)?;
+        let mut out = format!("{module}.{qualname}(");
+        out.push_str(&interp.repr_object(&func)?);
+        for a in pargs.iter() {
+            out.push_str(", ");
+            out.push_str(&interp.repr_object(a)?);
+        }
+        for (k, v) in &items {
+            out.push_str(", ");
+            out.push_str(&interp.str_object(k)?);
+            out.push('=');
+            out.push_str(&interp.repr_object(v)?);
+        }
+        out.push(')');
+        Ok(Object::from_str(out))
+    })();
+    PARTIAL_REPR_RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(at) = r.iter().rposition(|&k| k == key) {
+            r.remove(at);
+        }
+    });
+    Some(r)
 }
 
 /// `_partial_new_for(partial, Placeholder, _partial_new)`: the native

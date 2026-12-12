@@ -2378,6 +2378,135 @@ fn array_ne_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     array_items_equal(a, b).map(|eq| Ok(Object::Bool(!eq)))
 }
 
+/// An item of a numeric array, for [`array_order`]'s comparisons.
+#[derive(Clone, Copy)]
+enum ArrayNum {
+    Int(i128),
+    Float(f64),
+}
+
+/// The item `raw` holds in an array of `typecode` (a numeric one).
+// (A C `long` is 64 bits wide on some targets and 32 on others.)
+#[allow(clippy::useless_conversion)]
+fn array_num(typecode: u8, raw: &[u8]) -> Option<ArrayNum> {
+    use ArrayNum::{Float, Int};
+    Some(match typecode {
+        b'b' => Int(i8::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'B' => Int(u8::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'h' => Int(i16::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'H' => Int(u16::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'i' => Int(i32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'I' => Int(u32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'l' => Int(i64::from(std::ffi::c_long::from_ne_bytes(raw.try_into().ok()?)).into()),
+        b'L' => Int(u64::from(std::ffi::c_ulong::from_ne_bytes(raw.try_into().ok()?)).into()),
+        b'q' => Int(i64::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'Q' => Int(u64::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'f' => Float(f32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'd' => Float(f64::from_ne_bytes(raw.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+/// `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3) of two numeric
+/// arrays of one typecode, as CPython's `array_richcompare` orders them:
+/// by the first items that aren't equal (a NaN is unequal to everything
+/// and orders no way), else by length. `None` for anything else.
+fn array_order(args: &[Object], op: u8) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    let (typecode, x) = array_instance_parts(a)?;
+    let (other_code, y) = array_instance_parts(b)?;
+    if typecode != other_code {
+        return None;
+    }
+    let size = array_item_size(typecode)?;
+    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    let decide = |ord: Option<std::cmp::Ordering>| {
+        use std::cmp::Ordering::{Greater, Less};
+        Some(Ok(Object::Bool(match (op, ord) {
+            (_, None) => false,
+            (0, Some(o)) => o == Less,
+            (1, Some(o)) => o != Greater,
+            (2, Some(o)) => o == Greater,
+            (_, Some(o)) => o != Less,
+        })))
+    };
+    // (Integer items are equal exactly when their bytes are: the first
+    // differing byte finds the deciding pair. A float's bytes can be
+    // equal while it isn't, a NaN, or differ while it is, a zero.)
+    let from = if matches!(typecode, b'f' | b'd') {
+        0
+    } else {
+        let n = x.len().min(y.len());
+        if std::ptr::eq(x.as_ptr(), y.as_ptr()) {
+            n
+        } else {
+            // (Eight bytes a step to the first differing word.)
+            let words = x[..n]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(y[..n].as_chunks::<8>().0);
+            let start = words.take_while(|(p, q)| p == q).count() * 8;
+            match x[start..n]
+                .iter()
+                .zip(&y[start..n])
+                .position(|(p, q)| p != q)
+            {
+                Some(at) => (start + at) / size * size,
+                None => n,
+            }
+        }
+    };
+    for (p, q) in x[from..]
+        .chunks_exact(size)
+        .zip(y[from..].chunks_exact(size))
+    {
+        let ord = match (array_num(typecode, p)?, array_num(typecode, q)?) {
+            (ArrayNum::Int(p), ArrayNum::Int(q)) if p != q => p.partial_cmp(&q),
+            (ArrayNum::Float(p), ArrayNum::Float(q)) if p != q => p.partial_cmp(&q),
+            _ => continue,
+        };
+        return decide(ord);
+    }
+    decide((x.len() / size).partial_cmp(&(y.len() / size)))
+}
+
+/// `a.buffer_info()` of a numeric array: its buffer's address and its
+/// length in items, as the Python method answers through
+/// `_ctypes_native.addressof_buffer`.
+fn array_buffer_info_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (addr, n) = with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        Some((i64::try_from(buf.as_ptr() as usize).ok()?, buf.len() / size))
+    })?;
+    Some(Ok(Object::new_tuple_array([
+        Object::Int(addr),
+        Object::Int(n as i64),
+    ])))
+}
+
+fn array_lt_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 0)
+}
+
+fn array_le_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 1)
+}
+
+fn array_gt_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 2)
+}
+
+fn array_ge_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 3)
+}
+
 /// `a.tolist()` of an array of machine ints or floats: its items read
 /// off the buffer into a list. (A unicode array's characters, and an
 /// item past the machine range, are the Python method's.)
@@ -3113,7 +3242,7 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             "_array_methods() expects the array class and its iterator's",
         ));
     };
-    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 20] = [
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 25] = [
         (cls, "pop", array_pop_fast),
         (cls, "insert", array_insert_fast),
         (cls, "remove", array_remove_fast),
@@ -3126,6 +3255,11 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
         (cls, "__delitem__", array_delitem_fast),
         (cls, "__eq__", array_eq_fast),
         (cls, "__ne__", array_ne_fast),
+        (cls, "__lt__", array_lt_fast),
+        (cls, "buffer_info", array_buffer_info_fast),
+        (cls, "__le__", array_le_fast),
+        (cls, "__gt__", array_gt_fast),
+        (cls, "__ge__", array_ge_fast),
         (cls, "tolist", array_tolist_fast),
         (cls, "__getitem__", array_getitem_fast),
         (cls, "__add__", array_add_fast),

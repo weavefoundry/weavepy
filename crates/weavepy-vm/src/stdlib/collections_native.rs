@@ -2402,6 +2402,85 @@ fn dd_missing(args: &[Object]) -> Result<Object, RuntimeError> {
     crate::builtins::dict_setdefault(&args)
 }
 
+thread_local! {
+    /// The `defaultdict`s whose factory this thread is writing the repr
+    /// of (CPython's `Py_ReprEnter` in `defdict_repr`), by address.
+    static DD_REPR_RUNNING: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `defaultdict.__repr__(self)`, as CPython's `defdict_repr`: the class's
+/// name, the factory's repr (`...` when it reaches back into this
+/// mapping's own repr), and `dict.__repr__(self)`.
+fn dd_repr(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [recv @ Object::Instance(inst)] = args else {
+        return Err(type_error(
+            "descriptor '__repr__' of 'collections.defaultdict' object needs an argument",
+        ));
+    };
+    let interp = crate::builtins::reentrant_interp()?;
+    let key = Rc::as_ptr(inst) as usize;
+    let running = DD_REPR_RUNNING.with(|r| r.borrow().contains(&key));
+    let factory_repr = if running {
+        "...".to_owned()
+    } else {
+        DD_REPR_RUNNING.with(|r| r.borrow_mut().push(key));
+        let factory = dd_factory(inst).unwrap_or(Object::None);
+        let r = interp.repr_object(&factory);
+        DD_REPR_RUNNING.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(at) = r.iter().rposition(|&k| k == key) {
+                r.remove(at);
+            }
+        });
+        r?
+    };
+    let dict_repr = crate::builtin_types::builtin_types()
+        .dict_
+        .dict
+        .borrow()
+        .get(&DictKey(Object::from_static("__repr__")))
+        .cloned()
+        .ok_or_else(|| type_error("dict has no __repr__"))?;
+    let body = interp.call_object(dict_repr, std::slice::from_ref(recv), &[])?;
+    let Object::Str(body) = body else {
+        return Err(type_error("__repr__ returned non-string"));
+    };
+    let cls = inst.cls_raw();
+    Ok(Object::from_str(format!(
+        "{}({factory_repr}, {})",
+        cls.name,
+        body.as_str()
+    )))
+}
+
+/// `defaultdict.copy(self)` (and `__copy__`), as CPython's `defdict_copy`:
+/// `type(self)(self.default_factory, self)`, built in place for the exact
+/// class.
+fn dd_copy(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [recv @ Object::Instance(inst)] = args else {
+        return Err(type_error(
+            "descriptor 'copy' of 'collections.defaultdict' object needs an argument",
+        ));
+    };
+    let factory = dd_factory(inst).unwrap_or(Object::None);
+    let cls = inst.cls();
+    if cls
+        .pure_new
+        .get()
+        .is_some_and(|f| std::ptr::fn_addr_eq(f, dd_pure_new as crate::types::PureNew))
+    {
+        if let Some(v) = dd_pure_new(&cls, &[factory.clone(), recv.clone()]) {
+            return Ok(v);
+        }
+    }
+    crate::builtins::reentrant_interp()?.call_object(
+        Object::Type(cls),
+        &[factory, recv.clone()],
+        &[],
+    )
+}
+
 /// A `defaultdict`'s factory (its first slot, as the constructor lays it
 /// out), `None` unset.
 fn dd_factory(inst: &crate::types::PyInstance) -> Option<Object> {
@@ -3205,6 +3284,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             install_defaultdict,
         );
         reg("dd_missing", "__missing__", dd_missing);
+        reg("dd_repr", "__repr__", dd_repr);
+        reg("dd_copy", "copy", dd_copy);
         reg("install_deque", "install_deque", install_deque);
         reg("count_elements", "count_elements", count_elements);
         reg(
