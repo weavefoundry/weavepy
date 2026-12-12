@@ -26080,7 +26080,14 @@ impl Interpreter {
         let Some(data) = (unsafe { d.peek() }) else {
             return DictStep::Decline;
         };
-        if data.len() != *len
+        // (An `OrderedDict`'s size is its payload's, as the checked step
+        // reads it.)
+        let size = match odict.as_ref() {
+            // SAFETY: as above.
+            Some(p) => unsafe { p.peek() }.map(|p| p.len()),
+            None => Some(data.len()),
+        };
+        if size != Some(*len)
             || watch
                 .as_ref()
                 .is_some_and(crate::object::DictWatch::changed)
@@ -35431,7 +35438,8 @@ impl Interpreter {
                         })
                         .or_else(|| {
                             crate::stdlib::struct_mod::array_contains_leaf(inst, container, item)
-                        });
+                        })
+                        .or_else(|| Self::native_fast_contains(inst, container, item));
                 };
                 // SAFETY: the running thread's interpreter, under the GIL;
                 // a pure leaf runs no other Python and takes no frame.
@@ -37345,7 +37353,9 @@ impl Interpreter {
                 let Object::Builtin(builtin) = cls.lookup("__getitem__")? else {
                     return None;
                 };
-                if !builtin.binds_instance || builtin.call_kw.is_some() {
+                // (A keyword body beside it is no bar: a subscript passes
+                // none, as `fast_method`'s positional body takes it.)
+                if !builtin.binds_instance {
                     return None;
                 }
                 match self.leaf_call_kind(&builtin)? {
@@ -37407,7 +37417,9 @@ impl Interpreter {
         let Object::Builtin(builtin) = cls.lookup("__setitem__")? else {
             return None;
         };
-        if !builtin.binds_instance || builtin.call_kw.is_some() {
+        // (A keyword body beside it is no bar: the store calls only the
+        // registered fast half, with none, as `fast_method`'s do.)
+        if !builtin.binds_instance {
             return None;
         }
         let LeafKind::Fast(fast) = self.leaf_call_kind(&builtin)? else {
@@ -37432,13 +37444,33 @@ impl Interpreter {
         let [Object::Instance(inst), key] = ops else {
             return None;
         };
-        if !matches!(key, Object::Int(_) | Object::Str(_))
+        // (Or a key hashed and compared by identity: `wkd[obj] = v` of a
+        // `WeakKeyDictionary`, whose fast half settles only those.)
+        if !(matches!(key, Object::Int(_) | Object::Str(_))
+            || crate::stdlib::weakref_real::identity_keyed(key))
             || !Self::core_droppable(&ops[0])
             || !Self::core_droppable(key)
         {
             return None;
         }
         self.native_store_fast(inst, code, pc as u32)
+    }
+
+    /// `item in container` of an instance whose class's `__contains__` is
+    /// a weak table's native one (a `WeakKeyDictionary`'s or `WeakSet`'s):
+    /// its fast half's answer, `None` when it declines.
+    #[inline(never)]
+    fn native_fast_contains(inst: &PyInstance, container: &Object, item: &Object) -> Option<bool> {
+        if !Self::default_getattribute(inst.cls_raw()) {
+            return None;
+        }
+        let b = Self::instance_native_dunder(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS_NATIVE),
+            "__contains__",
+            false,
+        )?;
+        crate::stdlib::weakref_real::weak_contains(&b, container, item)
     }
 
     /// A registered leaf builtin method `name` on the instance's class
@@ -40869,6 +40901,11 @@ impl Interpreter {
                         O::List(_) | O::Tuple(_) => true,
                         // (A range of machine ints, filled in one borrow.)
                         O::Range(r) => r.big.is_none(),
+                        // (A tuple's or list's cursor whose end runs no code.)
+                        src @ O::Iter(_) => match &args[0] {
+                            O::List(l) => crate::seqiter::seq_cursor_extend_ok(l, src),
+                            _ => false,
+                        },
                         _ => false,
                     }
             }
@@ -110246,6 +110283,22 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
         return None;
+    }
+    // Two members of one `IntEnum` or `StrEnum` (`param.kind ==
+    // _VAR_POSITIONAL` in `Signature.bind`): their values, the class's
+    // inherited equality checked once.
+    if let (Object::Instance(ia), Object::Instance(ib)) = (a, b) {
+        if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
+            if let (Some(x @ (Object::Int(_) | Object::Str(_))), Some(y)) =
+                (ia.native.get(), ib.native.get())
+            {
+                if std::mem::discriminant(x) == std::mem::discriminant(y)
+                    && inherited_eq_value(a).is_some()
+                {
+                    return native_scalar_compare(x, y, op);
+                }
+            }
+        }
     }
     // Two unions of plain classes (`int | None`): their members as sets.
     if let (Object::SimpleNamespace(_), Object::SimpleNamespace(_)) = (a, b) {

@@ -10680,7 +10680,13 @@ fn seq_scalar_step(cell: &Rc<GilRefCell<PyIterator>>, elem_tag: i64) -> Option<u
             };
             // SAFETY: as above.
             let data = unsafe { d.peek()? };
-            if data.len() != *len || watch.changed() {
+            // (An `OrderedDict`'s size is its payload's.)
+            let size = match odict {
+                // SAFETY: as above.
+                Some(p) => unsafe { p.peek()? }.len(),
+                None => data.len(),
+            };
+            if size != *len || watch.changed() {
                 return None;
             }
             let (k, v) = data.get_index(*index)?;

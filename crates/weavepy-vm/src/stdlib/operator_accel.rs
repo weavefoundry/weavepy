@@ -733,6 +733,11 @@ fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?.get_hinted(0, "_attrs")? else {
         return None;
     };
+    // A named tuple's fields, at the positions remembered for this
+    // getter's names and the class's version.
+    if let Some(v) = field_memo_read(attrs, obj) {
+        return Some(Ok(v));
+    }
     // (Names are short: a plain scan beats `memchr`'s set-up.)
     let dotless = |name: &Object| matches!(name, Object::Str(s) if !s.as_bytes().contains(&b'.'));
     match &attrs[..] {
@@ -756,6 +761,101 @@ fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             .collect::<Option<Vec<Object>>>()
             .map(|values| Ok(Object::new_tuple(values))),
     }
+}
+
+/// A remembered resolution of an `attrgetter`'s names on a named tuple
+/// class: the getter's names (held, so the tuple's address stays its
+/// own), the class's version, and each name's field position.
+struct FieldMemo {
+    attrs: Object,
+    ver: u64,
+    ix: [u16; 4],
+    n: u8,
+}
+
+std::thread_local! {
+    /// [`FieldMemo`]s by the names' address, direct-mapped.
+    static FIELD_MEMO: std::cell::RefCell<[Option<FieldMemo>; 4]> =
+        const { std::cell::RefCell::new([const { None }; 4]) };
+}
+
+/// `attrgetter(*names)(obj)` of an exact named tuple's instance `obj`
+/// (default attribute access, each name a field's `_tuplegetter`): its
+/// fields, from the positions [`FIELD_MEMO`] remembers for `attrs` at the
+/// class's version (resolved and remembered on a miss, as
+/// `Interpreter::leaf_getattr_value` finds each). `None` for anything
+/// else.
+fn field_memo_read(attrs: &crate::tuple_storage::SharedTuple, obj: &Object) -> Option<Object> {
+    let Object::Instance(inst) = obj else {
+        return None;
+    };
+    let Some(Object::Tuple(items)) = inst.native.get() else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    if attrs.is_empty()
+        || attrs.len() > 4
+        || cls.native_kind.get() != 0
+        || crate::object::exotic_str_keys_possible()
+    {
+        return None;
+    }
+    let at = attrs.as_ptr() as usize;
+    let slot = (at >> 4) & 3;
+    let ver = cls.attr_version.peek().key();
+    let pick = |ix: &[u16]| -> Option<Object> {
+        Some(match ix {
+            [i] => crate::clone_hot(items.get(usize::from(*i))?),
+            ix => Object::new_tuple(
+                ix.iter()
+                    .map(|i| items.get(usize::from(*i)).map(crate::clone_hot))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+        })
+    };
+    let hit = FIELD_MEMO
+        .try_with(|m| {
+            let m = m.try_borrow().ok()?;
+            let e = m[slot].as_ref()?;
+            let same = matches!(&e.attrs, Object::Tuple(t) if t.as_ptr() as usize == at);
+            (same && e.ver == ver).then(|| (e.ix, e.n))
+        })
+        .ok()
+        .flatten();
+    if let Some((ix, n)) = hit {
+        return pick(&ix[..usize::from(n)]);
+    }
+    if !crate::Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    let mut ix = [0u16; 4];
+    for (k, name) in attrs.iter().enumerate() {
+        let Object::Str(s) = name else {
+            return None;
+        };
+        if s.starts_with('_') || s.as_bytes().contains(&b'.') {
+            return None;
+        }
+        let Some(Object::Instance(g)) = cls.lookup(s) else {
+            return None;
+        };
+        ix[k] = u16::try_from(crate::stdlib::collections_native::tuplegetter_index(&g)?).ok()?;
+    }
+    let n = attrs.len() as u8;
+    let ver = cls.attr_version.get();
+    let _ = FIELD_MEMO.try_with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            let old = m[slot].replace(FieldMemo {
+                attrs: Object::Tuple(attrs.clone()),
+                ver,
+                ix,
+                n,
+            });
+            drop(m);
+            drop(old);
+        }
+    });
+    pick(&ix[..usize::from(n)])
 }
 
 /// `obj.a.b...` of the dotted `name` as [`attrgetter_fast`] reads it, or

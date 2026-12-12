@@ -1164,6 +1164,9 @@ pub(crate) mod vm_key {
     /// The leaf half of a native `__getitem__` a Python class holds for
     /// instances that carry a payload (a `decimal` signal mapping's).
     pub(crate) const GETITEM_OWN_LEAF: u32 = 124;
+    /// A class's native `__contains__` (a weak table's), for its
+    /// registered fast half in membership tests.
+    pub(crate) const CONTAINS_NATIVE: u32 = 125;
     /// Per binary operator (sixteen), then per comparison (eight):
     /// whether an `int` or `float` subclass takes the operator's methods
     /// (forward and reflected, and no in-place one) from its built-in

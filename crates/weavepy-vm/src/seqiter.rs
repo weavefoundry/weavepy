@@ -4008,18 +4008,23 @@ pub(crate) fn dict_cursor_end(cur: &mut PyIterator) -> bool {
         len,
         watch,
         reverse,
+        odict,
         ..
     } = &*cur
     else {
         return false;
     };
-    // (A reversed one ends at the bottom.)
+    // (A reversed one ends at the bottom; an `OrderedDict`'s size is its
+    // payload's.)
     if watch
         .as_ref()
         .is_some_and(crate::object::DictWatch::changed)
-        // SAFETY: a read that runs no code, ending with the test.
+        // SAFETY: reads that run no code, ending with the test.
+        || odict
+            .as_ref()
+            .is_some_and(|p| unsafe { p.peek() }.is_none_or(|p| p.len() != *len))
         || !unsafe { d.peek() }.is_some_and(|data| {
-            data.len() == *len
+            (odict.is_some() || data.len() == *len)
                 && if *reverse {
                     *index == 0
                 } else {
@@ -4203,6 +4208,52 @@ fn exhaust_cursor(it: &Object) {
             drop(end);
         }
     }
+}
+
+/// Whether `xs.extend(src)` of exact list `dst` may take [`seq_cursor_extend`]:
+/// `src` a tuple's or an unowned list's cursor (not over `dst`, whose
+/// extend never ends), whose drop at the end runs no code.
+pub(crate) fn seq_cursor_extend_ok(dst: &Rc<RefCell<Vec<Object>>>, src: &Object) -> bool {
+    use crate::object::PyIterator;
+    let Object::Iter(c) = src else {
+        return false;
+    };
+    // SAFETY: a read that runs no code, ending with this call.
+    match unsafe { c.peek() } {
+        Some(PyIterator::Tuple { .. }) => {}
+        Some(PyIterator::List {
+            items, owner: None, ..
+        }) if !Rc::ptr_eq(items, dst) => {}
+        _ => return false,
+    }
+    quiet_source(src)
+}
+
+/// `xs.extend(it)` of a cursor [`seq_cursor_extend_ok`] admits: its
+/// remaining items appended in one borrow, the cursor left exhausted as
+/// its own steps leave it. `false` (nothing done) when it doesn't admit.
+pub(crate) fn seq_cursor_extend(dst: &Rc<RefCell<Vec<Object>>>, src: &Object) -> bool {
+    if !seq_cursor_extend_ok(dst, src) {
+        return false;
+    }
+    let Object::Iter(c) = src else {
+        return false;
+    };
+    {
+        // SAFETY: reads and a copy that run no code; both views end here.
+        let (Some(cur), Some(xs)) = (unsafe { c.peek_mut() }, unsafe { dst.peek_mut() }) else {
+            return false;
+        };
+        let Some((items, i)) = seq_cursor(cur) else {
+            return false;
+        };
+        if let Some(rest) = items.get(*i..) {
+            xs.extend(rest.iter().map(crate::clone_hot));
+        }
+        *i = items.len();
+    }
+    exhaust_cursor(src);
+    true
 }
 
 /// A scalar dies quietly.

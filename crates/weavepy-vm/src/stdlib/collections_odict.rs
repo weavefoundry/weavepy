@@ -209,13 +209,15 @@ fn order_iter_untracked(
 ) -> Object {
     let len = order.borrow().len();
     // The order's state is captured now, as CPython's iterator snapshots
-    // `od_state` at creation.
+    // `od_state` at creation; the size checked at each step is the dict's
+    // (`PyODict_SIZE`), which a `dict.__delitem__(od, k)` changes alone.
     let watch = Some(crate::object::DictWatch::new(&order));
+    let size = main.borrow().len();
     Object::Iter(Rc::new(RefCell::new(PyIterator::DictKeys {
         kind,
         index: if reverse { len } else { 0 },
         dict: Some(order),
-        len,
+        len: size,
         watch,
         reverse,
         owner: Some(od.clone()),

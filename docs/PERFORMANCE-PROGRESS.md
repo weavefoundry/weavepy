@@ -8421,6 +8421,53 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 64 (2026-12-12) came from stdlib sweeps (`inspect`,
+    `weakref`, `operator`, `collections`). A `mappingproxy`'s method
+    load (`sig.parameters.values()`) takes its type's native method in
+    compiled code, where every call left it; over an instance mapping
+    whose class answers the name with a native method (an
+    `OrderedDict`'s) and doesn't shadow it, the proxy calls that body
+    with the mapping first, with no bound method built and no general
+    call. `list.extend` of a tuple's or list's iterator
+    (`values.extend(arg_vals)` in `Signature.bind`) copies the cursor's remaining
+    items in one borrow, in compiled code and in pure leaves, where the
+    call left compiled code. Two members of one `IntEnum` or `StrEnum`
+    compare as their values with the class's inherited equality checked
+    once. An `OrderedDict`'s forward key, value and item iterators take
+    the pure step the adapters (`chain`, `zip`, `map`, `enumerate`) use
+    when the next key is a `str` or `int` the dict finds natively. A
+    `WeakKeyDictionary` store and membership test, and a `WeakSet`
+    membership test, call the tables' native fast halves in compiled
+    code: the store lane took only `str` and `int` keys and refused a
+    method with a keyword body beside it, and membership had no lane for
+    a native `__contains__`. `operator.attrgetter(*names)` over a named
+    tuple remembers each name's field position for the class's version,
+    where each call looked every name up. Fix: an `OrderedDict`
+    iterator checked the order's size where CPython checks the dict's,
+    so a `dict.__delitem__(od, k)` after the iterator's creation went
+    unnoticed (CPython raises `RuntimeError`); the iterator now records
+    and checks the dict's size. Instructions in the container, before,
+    after (CPython 3.14): `sig.bind(1, 2, 3, d=4)` 39,765, 31,762
+    (18,263); `mappingproxy(od).values()` 5,763, 3,071 (787);
+    `v.extend(iter(t))` 3,738, 1,700 (1,664); `k == K.B` of an
+    `IntEnum` 774, 690 (530); `for v in chain((), it)` over a partly
+    consumed `OrderedDict` values iterator 14,192, 11,392 (4,157);
+    `wkd[obj] = 1` 4,327, 1,719 (2,230); `obj in wkd` 3,874, 1,793
+    (2,071); `attrgetter("a", "b")(nt)` 1,635, 992 (892);
+    `attrgetter("c")(nt)` 930, 563 (561); `sorted(nts,
+    key=attrgetter("a", "b"))` of ten 19,238, 13,725 (11,616). What's
+    left: `sig.bind` at 1.74, spread over the keyword-call binding of
+    `_bind(args, kwargs)` (about 700 instructions a call in
+    `kw_names_fill_locals` and `direct_call_kw`), the `OrderedDict`
+    view and iterator construction, and `Parameter` reads; the
+    `mappingproxy(od).values()` call itself at 3.9 (the proxy's general
+    method call and the view instance's construction, about 500 of
+    each); `urllib.parse.parse_qs` at 1.31 (seven keyword calls a
+    parse); `contextlib.ExitStack` at 1.45 (its `__exit__` makes a
+    closure each call, as CPython's does, at twice the cost);
+    `statistics.mean` at 1.40 (`Fraction` arithmetic spread over its
+    Python methods); and `io.BytesIO` construction and reads at 1.69,
+    spread over construction, copies and two native reads.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

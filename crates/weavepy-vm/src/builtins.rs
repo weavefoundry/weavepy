@@ -22808,6 +22808,24 @@ fn mappingproxy_delegate(args: &[Object], method: &str) -> Option<Result<Object,
         return None;
     };
     let inner = (**inner).clone();
+    // A wrapped instance whose class answers the name with a native method
+    // (an `OrderedDict`'s `values`, `Signature.parameters.values()`), not
+    // shadowed by the instance and found by the default attribute lookup:
+    // the method's body, called with the mapping first, as the bound
+    // method built for the call would call it.
+    if let Object::Instance(i) = &inner {
+        let cls = i.cls_raw();
+        if crate::Interpreter::default_getattribute(cls) && i.attr_get_str(method).is_none() {
+            if let Some(Object::Builtin(b)) = cls.lookup(method) {
+                if b.binds_instance {
+                    let mut call_args = Vec::with_capacity(args.len());
+                    call_args.push(inner.clone());
+                    call_args.extend_from_slice(&args[1..]);
+                    return Some((b.call)(&call_args));
+                }
+            }
+        }
+    }
     let rest = args[1..].to_vec();
     Some((|| {
         let interp = reentrant_interp()?;

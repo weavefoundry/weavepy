@@ -7506,6 +7506,13 @@ unsafe extern "C" fn k_list_extend(
                     return 1;
                 }
             }
+            // A tuple's or list's cursor (`values.extend(arg_vals)` in
+            // `Signature.bind`): its remaining items.
+            src @ Object::Iter(_) => {
+                if !crate::seqiter::seq_cursor_extend(l, src) {
+                    return 1;
+                }
+            }
             _ => return 1,
         }
         out.write(Object::None);
@@ -12230,6 +12237,24 @@ unsafe extern "C" fn h_load_method(
             Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_)
         ) {
             return u32::from(!crate::core_gen_method(code, name, top));
+        }
+        // A `mappingproxy`'s method (`Signature.parameters.values()`): its
+        // type's native method, bound by the call, the receiver moving up
+        // into the self slot (where every call left compiled code).
+        if matches!(&*top, Object::MappingProxy(_) | Object::MappingProxyObj(_)) {
+            let Some(attr) = code.names.get(name as usize) else {
+                return 1;
+            };
+            let Some(Object::Builtin(b)) = crate::builtins::lookup_method(&*top, attr) else {
+                return 1;
+            };
+            if !b.binds_instance {
+                return 1;
+            }
+            let recv = top.read();
+            top.write(Object::Builtin(b));
+            st.stack.add(len).write(recv);
+            return 0;
         }
         // `module.func(...)`: the attribute with an empty self slot, as the
         // core loop's arm loads it.

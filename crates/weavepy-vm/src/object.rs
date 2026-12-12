@@ -12598,7 +12598,8 @@ pub enum PyIterator {
         /// key the payload lost raises `KeyError`, as in CPython). The
         /// watch is taken at creation, and a structural change of the
         /// order raises `OrderedDict mutated during iteration` in either
-        /// direction.
+        /// direction. `len` is then the payload's size at creation, as
+        /// CPython's `di_size` is `PyODict_SIZE`.
         odict: Option<Rc<RefCell<DictData>>>,
     },
     Bytes {
@@ -13039,8 +13040,71 @@ impl PyIterator {
                     && d.try_borrow()
                         .is_ok_and(|data| data.len() == *len && data.get_index(*index).is_some())
             }
+            // An `OrderedDict`'s forward iterator whose next key the payload
+            // finds natively (see `od_peek`).
+            PyIterator::DictKeys { odict: Some(_), .. } => self.od_peek_with(|_, _| ()).is_some(),
             _ => false,
         }
+    }
+
+    /// An `OrderedDict` forward iterator's next key and, for its values
+    /// and items, the key's value in the payload, handed to `f`: while
+    /// the order is as the iterator saw it at creation and the key a
+    /// `str` or `int` the payload finds by native equality, the entry
+    /// `od_step` would take, read with nothing that runs code. `None`
+    /// otherwise.
+    #[inline]
+    fn od_peek_with<R>(&self, f: impl FnOnce(&Object, Option<&Object>) -> R) -> Option<R> {
+        let PyIterator::DictKeys {
+            kind,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(w),
+            reverse: false,
+            odict: Some(main),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if w.changed() {
+            return None;
+        }
+        // SAFETY: reads that run no code, ending with this call.
+        let order = unsafe { d.peek() }?;
+        // SAFETY: as above.
+        let main = unsafe { main.peek() }?;
+        if main.len() != *len {
+            return None;
+        }
+        let (k, _) = order.get_index(*index)?;
+        if matches!(kind, DictViewKind::Keys) {
+            return Some(f(&k.0, None));
+        }
+        let probe = LeafProbe::new(&k.0)?;
+        let v = main.get_hot(&probe)?;
+        Some(f(&k.0, Some(v)))
+    }
+
+    /// [`Self::pure_peek`] of an `OrderedDict`'s forward iterator (see
+    /// [`Self::od_peek_with`]).
+    #[inline(never)]
+    fn od_peek(&self) -> Option<Object> {
+        let PyIterator::DictKeys { kind, .. } = self else {
+            return None;
+        };
+        let kind = *kind;
+        self.od_peek_with(|k, v| match (kind, v) {
+            (DictViewKind::Values, Some(v)) => Some(crate::clone_hot(v)),
+            (DictViewKind::Items, Some(v)) => Some(Object::new_tuple_array([
+                crate::clone_hot(k),
+                crate::clone_hot(v),
+            ])),
+            (DictViewKind::Keys, _) => Some(crate::clone_hot(k)),
+            _ => None,
+        })
+        .flatten()
     }
 
     /// The item [`Self::pure_ready`] promises, without taking it: the
@@ -13050,8 +13114,10 @@ impl PyIterator {
     pub fn pure_peek(&self) -> Option<Object> {
         // (A dict's cursor by itself: the many-armed match below costs
         // twice its read.)
-        if matches!(self, PyIterator::DictKeys { .. }) {
+        if matches!(self, PyIterator::DictKeys { odict: None, .. }) {
             self.dict_peek()
+        } else if matches!(self, PyIterator::DictKeys { .. }) {
+            self.od_peek()
         } else {
             self.pure_peek_general()
         }
@@ -13419,7 +13485,6 @@ impl PyIterator {
                 dict: Some(_),
                 watch: Some(_),
                 reverse: false,
-                odict: None,
                 ..
             } => *index += 1,
             PyIterator::Set { index, .. } => *index += 1,
@@ -13544,21 +13609,23 @@ impl PyIterator {
             index,
             reverse,
             owner,
-            odict: Some(_),
+            odict: Some(main),
             ..
         } = self
         {
             // An `OrderedDict` order (see `stdlib::collections_odict`): its
             // watch was taken at creation and counts every structural
             // change (CPython's `od_state`), which ends the iterator; a size
-            // change the order didn't see is sticky.
-            let d = dict.as_ref().expect("matched above");
+            // change the order didn't see is sticky. (The size is the
+            // dict's, as `odictiter_nextkey` reads `PyODict_SIZE`: a
+            // `dict.__delitem__(od, k)` changes it and not the order.)
+            debug_assert!(dict.is_some());
             if watch.as_ref().is_some_and(DictWatch::changed) {
                 *dict = None;
                 *owner = None;
                 return Err(runtime_error("OrderedDict mutated during iteration"));
             }
-            if d.borrow().len() != *len {
+            if main.borrow().len() != *len {
                 *len = usize::MAX;
                 *index = if *reverse { 0 } else { usize::MAX };
                 return Err(runtime_error("OrderedDict changed size during iteration"));

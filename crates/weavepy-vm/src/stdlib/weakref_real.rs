@@ -306,7 +306,43 @@ fn install_weak_tables(args: &[Object]) -> Result<Object, RuntimeError> {
             ],
         );
     }
+    for (i, cls) in [wkd, ws].into_iter().enumerate() {
+        if let Some(Object::Builtin(b)) = own(cls, "__contains__") {
+            CONTAINS_BUILTINS[i].store(
+                Rc::as_ptr(&b) as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
     Ok(Object::None)
+}
+
+/// The addresses of the native `__contains__` methods installed on
+/// `WeakKeyDictionary` and `WeakSet` (see [`weak_contains`]).
+static CONTAINS_BUILTINS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// `item in container` when `b`, the container's class's `__contains__`,
+/// is one of the weak tables' native ones: its fast half's answer, `None`
+/// for any other method or a shape the Python method takes.
+pub(crate) fn weak_contains(
+    b: &Rc<crate::object::BuiltinFn>,
+    container: &Object,
+    item: &Object,
+) -> Option<bool> {
+    let p = Rc::as_ptr(b) as usize;
+    let args = [container.clone(), item.clone()];
+    let r = if p == CONTAINS_BUILTINS[0].load(std::sync::atomic::Ordering::Relaxed) {
+        wkd_contains_fast(&args)
+    } else if p == CONTAINS_BUILTINS[1].load(std::sync::atomic::Ordering::Relaxed) {
+        weakset_contains_fast(&args)
+    } else {
+        None
+    };
+    match r? {
+        Ok(Object::Bool(found)) => Some(found),
+        _ => None,
+    }
 }
 
 /// `KeyedRef(ob, callback, key)` while the class keeps `weakref`'s own
@@ -352,7 +388,7 @@ fn keyedref_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
 /// itself: a function, a class whose metaclass keeps `type`'s `__eq__`
 /// and `__hash__`, or a plain instance (weakly referenceable) whose class
 /// keeps `object`'s.
-fn identity_keyed(key: &Object) -> bool {
+pub(crate) fn identity_keyed(key: &Object) -> bool {
     match key {
         Object::Function(_) => true,
         Object::Type(t) => crate::object::type_hash_is_identity(t),
