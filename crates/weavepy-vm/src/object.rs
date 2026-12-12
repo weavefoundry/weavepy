@@ -4529,6 +4529,9 @@ impl<'a> LeafProbe<'a> {
             Object::Instance(i) if tuple_like_value(i).is_some() => {
                 Self::other_hash(i.native.get()?)?
             }
+            // A tuple of machine ints and strings (the usual composite
+            // key), hashed in one pass.
+            Object::Tuple(t) if plain_tuple_hash(t).is_some() => plain_tuple_hash(t)?,
             // A tuple of machine ints, strings and bytes: its (cached)
             // hash, with no item's `__hash__` to run. (A bytes key too.)
             Object::Tuple(t)
@@ -4666,7 +4669,12 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
     for (x, y) in a.iter().zip(b.iter()) {
         equal &= match (x, y) {
             (Object::Int(p), Object::Int(q)) => p == q,
-            (Object::Str(p), Object::Str(q)) => p.as_bytes() == q.as_bytes(),
+            // (The same string, as interned names and constants are,
+            // without reading it.)
+            (Object::Str(p), Object::Str(q)) => {
+                let (p, q) = (p.as_bytes(), q.as_bytes());
+                std::ptr::eq(p.as_ptr(), q.as_ptr()) && p.len() == q.len() || p == q
+            }
             (Object::Bytes(p), Object::Bytes(q)) => p[..] == q[..],
             (Object::None, Object::None) => true,
             (Object::Instance(p), Object::Instance(q)) if Rc::ptr_eq(p, q) => true,
@@ -17717,6 +17725,26 @@ pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     } else {
         v
     }
+}
+
+/// The hash of a tuple of machine ints and strings, cached on it: `None`
+/// for a tuple holding anything else (nothing cached).
+#[inline]
+fn plain_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
+    if let Some(hash) = items.cached_hash() {
+        return Some(hash);
+    }
+    let mut hash = TupleHasher::new();
+    for item in items.iter() {
+        hash.push(match item {
+            Object::Int(i) => py_hash_long_i64(*i),
+            Object::Str(s) => SharedStr::hash_cached(s),
+            _ => return None,
+        });
+    }
+    let hash = hash.finish(items.len());
+    items.store_hash(hash);
+    Some(hash)
 }
 
 pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {

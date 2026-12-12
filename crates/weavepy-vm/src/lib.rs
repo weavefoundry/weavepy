@@ -11464,6 +11464,86 @@ impl Interpreter {
         inst: &PyInstance,
         name_idx: u32,
     ) -> Option<(Rc<crate::object::PyFunction>, StoreCall)> {
+        // What the site found last for the class at its version (and a
+        // descriptor's class at its own, which holds `__set__`).
+        let cls = inst.cls_raw();
+        let code_at = std::ptr::from_ref(code) as usize;
+        let slot = (code_at >> 4).wrapping_add(name_idx as usize) & 7;
+        let cls_at = std::ptr::from_ref::<TypeObject>(cls) as usize;
+        let ver = cls.attr_version.peek().key();
+        let hit = STORE_FN_MEMO
+            .try_with(|m| {
+                let m = m.try_borrow().ok()?;
+                let e = m[slot].as_ref()?;
+                if e.code != code_at
+                    || e.name_idx != name_idx
+                    || e.cls != cls_at
+                    || e.ver != ver
+                    || ver == 0
+                {
+                    return None;
+                }
+                let how = match &e.desc {
+                    None => {
+                        if !e.hook {
+                            return None;
+                        }
+                        StoreCall::Hook
+                    }
+                    Some(d) => {
+                        let di = d.upgrade()?;
+                        if di.cls_raw().attr_version.peek().key() != e.dver {
+                            return None;
+                        }
+                        StoreCall::Descriptor(Object::Instance(di))
+                    }
+                };
+                Some((e.f.upgrade()?, how))
+            })
+            .ok()
+            .flatten();
+        if hit.is_some() && !crate::object::exotic_str_keys_possible() {
+            return hit;
+        }
+        let (f, how) = Self::store_attr_function_found(code, inst, name_idx)?;
+        let ver = cls.attr_version.get();
+        let dver = match &how {
+            StoreCall::Descriptor(Object::Instance(di)) => di.cls_raw().attr_version.get(),
+            _ => 0,
+        };
+        let (hook, desc) = match &how {
+            StoreCall::Hook => (true, None),
+            // (Not a setter: `property.__init__` replaces a property's
+            // setter with no class version moved.)
+            StoreCall::Setter => return Some((f, how)),
+            StoreCall::Descriptor(Object::Instance(di)) => (false, Some(Rc::downgrade(di))),
+            StoreCall::Descriptor(_) => return Some((f, how)),
+        };
+        let _ = STORE_FN_MEMO.try_with(|m| {
+            if let Ok(mut m) = m.try_borrow_mut() {
+                let old = m[slot].replace(StoreFnMemo {
+                    code: code_at,
+                    name_idx,
+                    cls: cls_at,
+                    ver,
+                    dver,
+                    f: Rc::downgrade(&f),
+                    hook,
+                    desc,
+                });
+                drop(m);
+                drop(old);
+            }
+        });
+        Some((f, how))
+    }
+
+    /// [`Self::store_attr_function`]'s lookups.
+    fn store_attr_function_found(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name_idx: u32,
+    ) -> Option<(Rc<crate::object::PyFunction>, StoreCall)> {
         let (f, how) = if !Self::default_setattr(inst.cls_raw()) {
             let f = Self::instance_dunder_function(
                 inst,
@@ -28007,6 +28087,28 @@ impl Interpreter {
         self.pure_leaf_call(code_rc, f, args, effect, depth)
     }
 
+    /// Whether `f`'s compiled leaf evaluation has given up for good (see
+    /// [`Self::leaf_native_lane`]), so that a call of it as a leaf would
+    /// decline.
+    #[inline]
+    fn leaf_native_gave_up(f: &crate::object::PyFunction) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+        if !cfg!(feature = "jit") {
+            return false;
+        }
+        let Some(ext) = code_vm_ext_existing(code) else {
+            return false;
+        };
+        if ext.pure_leaf.load(Relaxed) >= 3 {
+            return false;
+        }
+        let tries = ext.leaf_tries.load(Relaxed);
+        let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+        bails >= LEAF_BAIL_LIMIT && bails > done
+    }
+
     /// [`Self::pure_leaf_call`]'s lane for a warm general leaf whose plan
     /// has native code, entered from here: `None` when the lane doesn't
     /// apply (the caller takes the shared path), otherwise the
@@ -31772,7 +31874,10 @@ impl Interpreter {
         // wrapper until the call finishes.
         pending.hold(std::mem::replace(&mut frame.stack[at], func));
         let ops = &frame.stack[at..];
-        if matches!(&ops[0], Object::Function(f) if fn_is_leaf(f)) && Self::core_all_droppable(ops)
+        // (A leaf whose compiled evaluation has given up, as a recursive
+        // one whose inner calls miss the cache does, runs framed at once.)
+        if matches!(&ops[0], Object::Function(f) if fn_is_leaf(f) && !Self::leaf_native_gave_up(f))
+            && Self::core_all_droppable(ops)
         {
             if let Some(r) = self.core_pure_call(&frame.code, pc, ops, sw.depth_cell) {
                 // SAFETY: every operand was checked to leave by a plain
@@ -55606,6 +55711,13 @@ impl Interpreter {
         // ("keys() needs an argument"), so `dict(el.attrib)` — lxml's
         // `_Attrib.__richcmp__` conversion — collapsed every attrib
         // comparison to NotImplemented (RFC 0075 WS9, lxml lane).
+        // A proxy over another mapping reads its keys and items as that
+        // mapping gives them (where an iterable of pairs would walk the
+        // keys).
+        if let Object::MappingProxyObj(inner) = v {
+            let inner = (**inner).clone();
+            return self.try_dict_from_mapping_untracked(&inner, globals);
+        }
         if let Object::Foreign(_) = v {
             if let Ok(keys_fn) = self.load_attr(v, "keys") {
                 let keys = self.call(&keys_fn, &[], &[], globals)?;
@@ -56615,10 +56727,79 @@ impl Interpreter {
     fn enum_tables(
         cls: &Rc<TypeObject>,
     ) -> Option<(Rc<RefCell<DictData>>, Rc<RefCell<Vec<Object>>>)> {
+        Self::enum_tables_full(cls).map(|(map, names, _)| (map, names))
+    }
+
+    /// `cls.__members__` of an enum class whose metaclass reads it with
+    /// `EnumType`'s own property: the read-only view of its member map
+    /// that the property returns, without its call. `None` for anything
+    /// else.
+    pub(crate) fn enum_members_view(cls: &Rc<TypeObject>) -> Option<Object> {
+        match Self::enum_tables_full(cls)? {
+            (map, _, true) => Some(Object::MappingProxy(map)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::enum_tables`], and whether the metaclass's `__members__` is
+    /// `EnumType`'s own property.
+    #[allow(clippy::type_complexity)]
+    fn enum_tables_full(
+        cls: &Rc<TypeObject>,
+    ) -> Option<(Rc<RefCell<DictData>>, Rc<RefCell<Vec<Object>>>, bool)> {
         if cls.metaclass_is_type() || crate::trace::any_observers_active() {
             return None;
         }
         let meta = cls.metaclass_or_type();
+        // (The tables this found last, for the class and metaclass at
+        // their versions: the class's version moves with any store to it
+        // or a base, and the metaclass's with a new `__iter__`.)
+        let key = (
+            Rc::as_ptr(cls) as usize,
+            cls.attr_version.peek().key(),
+            Rc::as_ptr(&meta) as usize,
+            meta.attr_version.peek().key(),
+        );
+        let hit = ENUM_TABLES_MEMO
+            .try_with(|m| {
+                let m = m.try_borrow().ok()?;
+                let (k, map, names, members) = m.as_ref()?;
+                if *k != key {
+                    return None;
+                }
+                Some((map.upgrade()?, names.upgrade()?, *members))
+            })
+            .ok()
+            .flatten();
+        if hit.is_some() {
+            return hit;
+        }
+        let found = Self::enum_tables_found(cls, &meta)?;
+        let key = (
+            key.0,
+            cls.attr_version.get(),
+            key.2,
+            meta.attr_version.get(),
+        );
+        let _ = ENUM_TABLES_MEMO.try_with(|m| {
+            if let Ok(mut m) = m.try_borrow_mut() {
+                *m = Some((
+                    key,
+                    Rc::downgrade(&found.0),
+                    Rc::downgrade(&found.1),
+                    found.2,
+                ));
+            }
+        });
+        Some(found)
+    }
+
+    /// [`Self::enum_tables_full`]'s lookups.
+    #[allow(clippy::type_complexity)]
+    fn enum_tables_found(
+        cls: &Rc<TypeObject>,
+        meta: &Rc<TypeObject>,
+    ) -> Option<(Rc<RefCell<DictData>>, Rc<RefCell<Vec<Object>>>, bool)> {
         let Some(Object::Function(f)) = meta.lookup("__iter__") else {
             return None;
         };
@@ -56639,7 +56820,18 @@ impl Interpreter {
         else {
             return None;
         };
-        Some((map, names))
+        // (`__members__` read with `EnumType`'s own property, defined in
+        // the same module as its `__iter__`.)
+        let members = matches!(
+            meta.lookup("__members__"),
+            Some(Object::Property(p)) if matches!(
+                &*p.fget.borrow(),
+                Object::Function(g) if crate::rc::Rc::ptr_eq(&g.globals, &f.globals)
+                    // SAFETY: GIL-serialized raw read of the code cell.
+                    && unsafe { &*g.code.as_ptr() }.qualname == "EnumType.__members__"
+            )
+        );
+        Some((map, names, members))
     }
 
     /// CPython's `PyObject_LengthHint` probe of a plain instance before a
@@ -90204,6 +90396,28 @@ pub(crate) fn format_result(r: Object) -> Result<Object, RuntimeError> {
 
 /// How a compiled `STORE_ATTR`'s Python function takes the store (see
 /// `Interpreter::store_attr_function`).
+/// A [`StoreCall`] that `Interpreter::store_attr_function` found for a
+/// site's name on a class at its version (see `STORE_FN_MEMO`).
+struct StoreFnMemo {
+    code: usize,
+    name_idx: u32,
+    cls: usize,
+    ver: u64,
+    /// A descriptor's class's version (`0` for the other kinds).
+    dver: u64,
+    /// (Weak, as `desc`: the memo keeps nothing alive.)
+    f: crate::sync::Weak<crate::object::PyFunction>,
+    /// The class's `__setattr__` (else `desc`'s `__set__`).
+    hook: bool,
+    desc: Option<crate::sync::Weak<PyInstance>>,
+}
+
+std::thread_local! {
+    /// [`StoreFnMemo`]s by site, direct-mapped.
+    static STORE_FN_MEMO: RefCell<[Option<StoreFnMemo>; 8]> =
+        const { RefCell::new([const { None }; 8]) };
+}
+
 pub(crate) enum StoreCall {
     /// The class's `__setattr__`: `f(obj, name, value)`.
     Hook,
@@ -118400,4 +118614,19 @@ print("native pickle coverage: ok")
         );
         assert_eq!(run(src), "small\nsmall\nlarge\n");
     }
+}
+
+std::thread_local! {
+    /// The `_member_map_` and `_member_names_` that
+    /// `Interpreter::enum_tables` found last, under the class's and
+    /// metaclass's addresses and versions.
+    #[allow(clippy::type_complexity)]
+    static ENUM_TABLES_MEMO: RefCell<
+        Option<(
+            (usize, u64, usize, u64),
+            crate::sync::Weak<RefCell<DictData>>,
+            crate::sync::Weak<RefCell<Vec<Object>>>,
+            bool,
+        )>,
+    > = const { RefCell::new(None) };
 }

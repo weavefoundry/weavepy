@@ -16873,7 +16873,7 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             {
                 // (`Unbound`: a read this path declined under that version.)
                 if matches!(*m.val, Object::Unbound) {
-                    return None;
+                    return enum_members_read(site, cls);
                 }
                 if m.from_class == MEMO_ENTRY {
                     return memo_entry(site, cls, &m.val);
@@ -16894,8 +16894,19 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             let ver = cls.attr_version.stamp();
             *memo = Some(TypeMemo::owned(p, ver, Object::Unbound).under(meta));
         }
+        return enum_members_read(site, cls);
     }
     v
+}
+
+/// A declined class attribute read that is an enum class's `__members__`
+/// (see `Interpreter::enum_members_view`).
+#[inline]
+fn enum_members_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option<Object> {
+    if site_name(site) != Some("__members__") {
+        return None;
+    }
+    Interpreter::enum_members_view(cls)
 }
 
 /// A [`MEMO_ENTRY`] memo's read: the value at the place `val` holds, when
@@ -28352,15 +28363,16 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             at.write(Object::Iter(Rc::new(crate::sync::RefCell::new(it))));
             return 0;
         }
-        // A dict's and a set's likewise, with the size its loop must keep.
+        // A dict's and a set's likewise, with the size its loop must keep
+        // (and a dict's read-only view's, which iterates the dict).
         let len = match v {
-            Object::Dict(d) => d.peek().map(|d| d.len()),
+            Object::Dict(d) | Object::MappingProxy(d) => d.peek().map(|d| d.len()),
             Object::Set(s) => s.peek().map(|s| s.len()),
             _ => None,
         };
         if let Some(len) = len {
             let it = match at.read() {
-                Object::Dict(d) => PyIterator::DictKeys {
+                Object::Dict(d) | Object::MappingProxy(d) => PyIterator::DictKeys {
                     kind: crate::object::DictViewKind::Keys,
                     index: 0,
                     dict: Some(d),
@@ -37750,7 +37762,7 @@ impl<'a> Lower<'a> {
     /// a function with a direct entry entered straight from here first,
     /// its keywords bound by [`records::h_direct_enter_kw`] (as
     /// [`Self::direct_native_call`] enters a `CALL`'s).
-    fn call_kw_site(&mut self, pc: usize) -> bool {
+    pub(super) fn call_kw_site(&mut self, pc: usize) -> bool {
         let helper = h_call_kw as *const () as usize;
         let argc = self.code.instructions[pc].arg as usize;
         let after = self.depths.get(pc + 1).copied().unwrap_or(-1);

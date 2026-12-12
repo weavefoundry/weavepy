@@ -307,6 +307,12 @@ impl BuiltinTypes {
             _ => None,
         }));
         let mappingproxy_ = mk("mappingproxy", vec![object_.clone()]);
+        // `MappingProxyType(d)` of an exact dict (an enum's `__members__`):
+        // the view, as `proxy_new` below makes it.
+        mappingproxy_.pure_new.set(Some(|_, args| match args {
+            [Object::Dict(d)] => Some(Object::MappingProxy(d.clone())),
+            _ => None,
+        }));
         // `types.MappingProxyType(mapping)` is a live read-only *view*:
         // wrapping a dict shares the underlying storage (CPython's
         // `mappingproxy_new`; enum's `__members__` builds one per access).

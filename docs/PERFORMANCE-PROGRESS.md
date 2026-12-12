@@ -8421,6 +8421,49 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 65 (2026-12-12) came from keyword-call, class-idiom and
+    small-program sweeps. A keyword call at a site with a body compiled
+    in line (`unquote(s, encoding=e, errors=r)`) fell back to the
+    general keyword call whenever the in-line body's guards declined;
+    it now takes the site's in-line keyword entry first, as a site
+    without such a body does. `types.MappingProxyType(d)` of an exact
+    dict is a pure constructor call, and an enum class's `__members__`,
+    read with `EnumType`'s own property, is the view of its member map
+    built in compiled code with no call. The tables an enum's iteration
+    reads (`_member_map_` and `_member_names_`, and whether
+    `__members__` is the stock property) are remembered for the class's
+    and metaclass's versions, where each `for m in Color` looked them up
+    three times. Compiled `GET_ITER` takes a proxy over a dict as it
+    takes the dict. A compiled store through a Python `__set__`, a
+    property's setter or a class's `__setattr__` remembers the function
+    for the site, the class's version and a descriptor's class's
+    version, held weakly. A set's in-place mutation looks for deferred
+    operations only when some are queued. A `functools.lru_cache` miss
+    of a function whose compiled leaf evaluation has given up (a
+    recursion whose inner calls miss) runs it framed at once, where
+    each miss first ran the leaf checks. A dictionary probe by a tuple
+    of `int`s and `str`s hashes it in one pass, and tuple keys compare
+    the same string object without reading it. Fixes: `dict(proxy)` of
+    a proxy over another mapping or proxy read the proxy as an iterable
+    of pairs (CPython reads its keys and items). Instructions in the
+    container, before, after (CPython 3.14): `unquote("ab",
+    encoding=e, errors=r)` 2,339, 1,743 (1,695); `parse_qs(q)` 36,455,
+    32,991 (27,810); `MappingProxyType(d)` 2,691, 403 (887);
+    `Color.__members__["G"]` 6,603, 950 (1,645); `for k in
+    Color.__members__` 8,254, 1,464 (2,051);
+    `list(Color.__members__.items())` 8,535, 2,885 (3,157); `for c in
+    Color` of three 5,528, 4,727 (4,216); `u.d = 5` through a Python
+    `__set__` 2,927, 2,451 (1,321); two `s.add(H(1))` of a class with
+    `__hash__` and `__eq__` 9,574, 9,188 (5,278); `fibc(15)` of an
+    `lru_cache` function after `cache_clear()` 52,082, 48,274 (31,128);
+    five `trans[(state, event)]` lookups 5,056, 4,520 (3,882). What's
+    left: the `__set__` store at 1.86, spread over the plain store's
+    descriptor check, the direct call and the `setattr` inside;
+    `lru_cache` recursion at 1.55 (a miss's probe, store and framed
+    call); a metaclass `__call__` forwarding `super().__call__(*a,
+    **k)` at 1.79; `itertools.pairwise` loops at 1.57; and
+    `d.setdefault(k, []).append(v)` at 1.47, where each new list's
+    deferred collector entry costs about 74 instructions.
   - Batch 64 (2026-12-12) came from stdlib sweeps (`inspect`,
     `weakref`, `operator`, `collections`). A `mappingproxy`'s method
     load (`sig.parameters.values()`) takes its type's native method in

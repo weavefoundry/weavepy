@@ -17485,8 +17485,10 @@ fn set_apply_inplace(args: &[Object], op: SetInplaceOp) -> Result<Object, Runtim
                 Some(mut b) => {
                     // Ops deferred while another operation held the set came
                     // first.
-                    for op in take_deferred_set_ops(&s) {
-                        apply_set_inplace_op(&mut b, op);
+                    if set_ops_pending() {
+                        for op in take_deferred_set_ops(&s) {
+                            apply_set_inplace_op(&mut b, op);
+                        }
                     }
                     // A colliding `__eq__` that raises during `add`/`discard`
                     // aborts the mutation in CPython (test_badcmp `s.add`/
@@ -17494,7 +17496,7 @@ fn set_apply_inplace(args: &[Object], op: SetInplaceOp) -> Result<Object, Runtim
                     crate::object::key_cmp_scope(|| apply_set_inplace_op(&mut b, op))?;
                     // Replay anything a re-entrant callback deferred while we
                     // held the borrow. Looping handles nested re-entrancy.
-                    loop {
+                    while set_ops_pending() {
                         let replay = take_deferred_set_ops(&s);
                         if replay.is_empty() {
                             break;

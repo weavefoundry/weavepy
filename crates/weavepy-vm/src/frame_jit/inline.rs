@@ -49,7 +49,7 @@
 
 use super::{
     attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place, ctor_store_init,
-    direct_call, droppable, field_hit, h_call_kw, h_for_iter, h_stack_store_attr, kernel_for, left,
+    direct_call, droppable, field_hit, h_for_iter, h_stack_store_attr, kernel_for, left,
     left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats, truth_at,
     tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects,
     CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object,
@@ -1470,7 +1470,10 @@ impl<'a> Lower<'a> {
             if nested {
                 self.exit(INTERP, pc);
             } else {
-                self.call_with(pc, h_call_kw as *const () as usize, false);
+                // (A function with a direct entry is entered straight from
+                // here, its keywords bound in line, as an ordinary site
+                // enters it.)
+                self.call_kw_site(pc);
                 self.b.ins().jump(join, &[]);
             }
         } else {
@@ -1618,7 +1621,7 @@ impl<'a> Lower<'a> {
             if nested {
                 self.exit(INTERP, call_pc);
             } else {
-                self.call_with(call_pc, h_call_kw as *const () as usize, false);
+                self.call_kw_site(call_pc);
                 self.b.ins().jump(join, &[]);
             }
         } else {
