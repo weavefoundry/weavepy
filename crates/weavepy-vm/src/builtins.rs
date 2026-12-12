@@ -12342,6 +12342,19 @@ fn ascii_case_result(args: &[Object], case: crate::unicode_case::AsciiCase) -> O
     if unchanged {
         return Some(args[0].clone());
     }
+    // (A one-character result is the shared string, as CPython's is.)
+    if let [c] = s.as_bytes() {
+        use crate::unicode_case::AsciiCase as C;
+        let mapped = match case {
+            C::Lower => c.to_ascii_lowercase(),
+            C::Upper | C::Title | C::Capitalize => c.to_ascii_uppercase(),
+            C::Swap if c.is_ascii_lowercase() => c.to_ascii_uppercase(),
+            C::Swap => c.to_ascii_lowercase(),
+        };
+        if let Some(one) = SharedStr::ascii_char_built(mapped) {
+            return Some(Object::Str(one));
+        }
+    }
     // SAFETY: an ASCII case mapping of ASCII text is ASCII of the same
     // length, all of it written (see `ascii_case_into`).
     Some(Object::Str(unsafe {

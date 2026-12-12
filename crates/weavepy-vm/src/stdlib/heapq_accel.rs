@@ -136,6 +136,25 @@ fn tuple_item_lt(a: &Object, b: &Object) -> Option<bool> {
     let (Object::Tuple(x), Object::Tuple(y)) = (a, b) else {
         return None;
     };
+    items_lt(x, y)
+}
+
+/// [`tuple_item_lt`] for two exact lists (`heapq.merge`'s `[value, order,
+/// next]` entries), read under shared views: for callers that hold no
+/// exclusive view of the heap, which may be one of them.
+#[inline(never)]
+fn list_item_lt(a: &Object, b: &Object) -> Option<bool> {
+    let (Object::List(x), Object::List(y)) = (a, b) else {
+        return None;
+    };
+    // SAFETY: views that run no code, ending with this call.
+    let (x, y) = unsafe { (x.peek()?, y.peek()?) };
+    items_lt(x, y)
+}
+
+/// The items' comparison [`tuple_item_lt`] and [`list_item_lt`] share.
+#[inline(always)]
+fn items_lt(x: &[Object], y: &[Object]) -> Option<bool> {
     for (p, q) in x.iter().zip(y.iter()) {
         if let (Object::Float(f), Object::Float(g)) = (p, q) {
             if f.is_nan() || g.is_nan() {
@@ -159,11 +178,13 @@ fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, 
         let (x, y) = (h.get(i)?, h.get(j)?);
         // (Then any other pair that settles without code: named tuples,
         // tuples that nest.)
-        native_item_lt(x, y).or_else(|| {
-            crate::plain_order_candidate(x)
-                .then(|| crate::plain_compare(x, y, CompareKind::Lt))
-                .flatten()
-        })
+        native_item_lt(x, y)
+            .or_else(|| list_item_lt(x, y))
+            .or_else(|| {
+                crate::plain_order_candidate(x)
+                    .then(|| crate::plain_compare(x, y, CompareKind::Lt))
+                    .flatten()
+            })
     });
     if let Some(lt) = native {
         return Ok(lt);
@@ -278,7 +299,10 @@ fn siftup(
             // (Two native scalars, or tuples that differ at one: compared
             // in place, nothing swapped.)
             // SAFETY: a view that runs no code, ending with the statement.
-            let native = unsafe { heap.peek() }.and_then(|h| native_item_lt(h.get(x)?, h.get(y)?));
+            let native = unsafe { heap.peek() }.and_then(|h| {
+                let (a, b) = (h.get(x)?, h.get(y)?);
+                native_item_lt(a, b).or_else(|| list_item_lt(a, b))
+            });
             if let Some(cmp) = native {
                 childpos += usize::from(!cmp);
                 // SAFETY: as above; both positions are in the list.

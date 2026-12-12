@@ -1360,6 +1360,18 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                 return 0;
             }
         }
+        // `s.isdigit()` and the other predicates of an ASCII `str`.
+        if n == 1 {
+            if let V::R(o) = reg(first) {
+                // SAFETY: as `norm`: the register names a live object.
+                if let Object::Str(s) = unsafe { &*o } {
+                    if let Some(t) = c.interp.leaf_str_predicate(b, s) {
+                        c.put(V::B(t));
+                        return 0;
+                    }
+                }
+            }
+        }
     }
     if native.is_some() || ctor.is_some() {
         // A read-only builtin, on borrowed copies of the arguments (scalars

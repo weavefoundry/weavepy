@@ -248,7 +248,7 @@ fn plain_bytes(o: &Object) -> bool {
 /// `b2a_base64(data)` of plain bytes.
 fn b2a_base64_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
-        [d] if plain_bytes(d) => Some(b2a_base64_kw(args, &[])),
+        [d] if plain_bytes(d) => d.with_bytes_view(|b| Ok(b2a_base64_bytes(b, true))),
         _ => None,
     }
 }
@@ -256,7 +256,9 @@ fn b2a_base64_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// `a2b_base64(data)` of plain bytes or a `str`.
 fn a2b_base64_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
-        [d] if plain_bytes(d) || matches!(d, Object::Str(_)) => Some(a2b_base64_kw(args, &[])),
+        [Object::Str(s)] if s.is_ascii() => Some(a2b_base64_bytes(s.as_bytes(), false)),
+        [d] if plain_bytes(d) => d.with_bytes_view(|b| a2b_base64_bytes(b, false)),
+        [Object::Str(_)] => Some(a2b_base64_kw(args, &[])),
         _ => None,
     }
 }
@@ -279,6 +281,12 @@ fn with_flag(
 /// `b2a_base64(data, *, newline)`'s keyword half, as [`b2a_base64_fast`].
 fn b2a_base64_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
+        // (`b64encode`'s `newline=False`: the flag read in place, the
+        // bytes encoded where they lie.)
+        [d, nl @ (Object::Bool(_) | Object::Unbound)] if plain_bytes(d) => {
+            let newline = !matches!(nl, Object::Bool(false));
+            d.with_bytes_view(|b| Ok(b2a_base64_bytes(b, newline)))
+        }
         [d, nl] if plain_bytes(d) => Some(with_flag(d, nl, "newline", b2a_base64_kw)),
         _ => None,
     }
@@ -288,6 +296,14 @@ fn b2a_base64_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// [`a2b_base64_fast`].
 fn a2b_base64_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
+        // (`b64decode`'s `strict_mode=validate`: the flag read in place,
+        // the bytes decoded where they lie.)
+        [Object::Str(s), st @ (Object::Bool(_) | Object::Unbound)] if s.is_ascii() => Some(
+            a2b_base64_bytes(s.as_bytes(), matches!(st, Object::Bool(true))),
+        ),
+        [d, st @ (Object::Bool(_) | Object::Unbound)] if plain_bytes(d) => {
+            d.with_bytes_view(|b| a2b_base64_bytes(b, matches!(st, Object::Bool(true))))
+        }
         [d, strict] if plain_bytes(d) || matches!(d, Object::Str(_)) => {
             Some(with_flag(d, strict, "strict_mode", a2b_base64_kw))
         }
@@ -464,7 +480,11 @@ fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     let data = buffer_bytes(args.first())?;
     // CPython: `b2a_base64(data, /, *, newline=True)`.
     let newline = truthy_kw(kwargs, "newline").unwrap_or(true);
+    Ok(b2a_base64_bytes(&data, newline))
+}
 
+/// `data` in base64, with a closing newline when `newline`.
+fn b2a_base64_bytes(data: &[u8], newline: bool) -> Object {
     // Whole groups of three bytes first, each written as one quad in
     // place, then the padded remainder.
     let groups = data.len() / 3;
@@ -498,7 +518,7 @@ fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     if newline {
         *out.last_mut().expect("room for the newline") = b'\n';
     }
-    Ok(Object::new_bytes(out))
+    Object::new_bytes(out)
 }
 
 /// Faithful port of CPython's `binascii_a2b_base64_impl` (Modules/binascii.c):
@@ -507,7 +527,11 @@ fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
 fn a2b_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let data = input_bytes(args.first())?;
     let strict = truthy_kw(kwargs, "strict_mode").unwrap_or(false);
+    a2b_base64_bytes(&data, strict)
+}
 
+/// `data`'s base64 decoded, strictly when `strict`.
+fn a2b_base64_bytes(data: &[u8], strict: bool) -> Result<Object, RuntimeError> {
     let mut out: Vec<u8> = Vec::with_capacity(data.len().div_ceil(4) * 3);
     let mut quad_pos: i32 = 0;
     let mut leftchar: u8 = 0;

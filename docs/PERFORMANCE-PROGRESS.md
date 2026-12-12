@@ -8421,6 +8421,41 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 66 (2026-12-12) came from object-protocol and stdlib sweeps.
+    A method-style load of `__class__` (`self.__class__(value)`, as
+    `enum.Flag`'s operators and many `__add__` methods build their
+    result) missed every compiled method cache and resolved the name
+    through the class's full lookup; where `object`'s descriptor answers
+    it, it's now the instance's class with an empty self slot.
+    Compiled `GET_ITER` builds the sequence iterator for a class the
+    interpreter remembers as iterated through `__getitem__` alone. A
+    one-character ASCII case mapping (`c.upper()`) returns the shared
+    one-character string. A compiled read of a native iterator's
+    `__next__` as a value (`next = it.__next__`, as `heapq.merge` reads
+    it) takes the builtin method lane the containers take. heapq orders
+    two exact lists (`heapq.merge`'s `[value, order, next]` entries) by
+    their native items in place. In a compiled pure leaf, `s.isdigit()`
+    and the other ASCII predicates of an exact `str` (`isalpha`,
+    `isspace`, `isascii`, `isalnum`, `isdecimal`, `isnumeric`,
+    `islower`, `isupper`) are answered over its bytes, past the method
+    slot and kind lookups. `binascii.b2a_base64(data, newline=False)`
+    and `a2b_base64(data, strict_mode=b)` read a `bool` flag in place
+    and encode or decode the bytes where they lie, where each call
+    built a keyword list with a fresh `String` and copied its input.
+    Instructions in the container, before, after (CPython 3.14):
+    `(Perm.R | Perm.W) & Perm.W` of an `enum.Flag` 13,924, 11,370
+    (12,254); `obj.same()` returning `self.__class__(self.x)` 3,011,
+    1,796 (1,474); `for x in seq` over a `__getitem__` class 9,370,
+    7,950 (6,329); `list(map(methodcaller("upper"), chars))` 5,320,
+    4,871 (3,478); `list(heapq.merge(a, b))` of three items each 36,002,
+    32,931 (18,529); `ipaddress.ip_address("192.168.1.1")` 20,417,
+    19,028 (16,617); `base64.b64encode(b"hello world!")` 1,962, 1,711
+    (1,725). What's left: `heapq.merge` at 1.78, spread over its
+    generator's steps and its `heapreplace` loop; the
+    compiled leaf call's plumbing (about 240 instructions a callback
+    call into a plan, 140 a builtin call inside one); and
+    `PurePosixPath / "x"` at 1.14, where the constructor's direct call
+    costs about 670 instructions spread over the frame set-up.
   - Batch 65 (2026-12-12) came from keyword-call, class-idiom and
     small-program sweeps. A keyword call at a site with a body compiled
     in line (`unquote(s, encoding=e, errors=r)`) fell back to the

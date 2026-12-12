@@ -12936,6 +12936,26 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
     unsafe {
         let s = &mut *site;
         let top = (*st).stack.add(s.len as usize - 1);
+        // `self.__class__(...)` (a call, so a method-style load), where
+        // `object`'s descriptor answers: the class and an empty self slot,
+        // the receiver released (see `instance_class_read`).
+        if let Object::Instance(inst) = &*top {
+            let code = &*s.code;
+            if inst.c_body.get() == 0
+                && droppable(&*top)
+                && code
+                    .instructions
+                    .get(s.pc as usize)
+                    .and_then(|i| code.names.get(i.arg as usize))
+                    .is_some_and(|n| n.as_str() == "__class__")
+                && inst.cls_raw().class_read_is_plain()
+            {
+                let ty = Object::Type(inst.cls());
+                crate::drop_hot(std::mem::replace(&mut *top, ty));
+                (*st).stack.add(s.len as usize).write(Object::Unbound);
+                return 0;
+            }
+        }
         // `gen.send(v)` of a generator or coroutine: the kind's one unbound
         // `send` with the receiver as its self, as the core loop loads it
         // (no generator has attributes of its own to shadow it), kept as
@@ -16174,8 +16194,9 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
     }
 }
 
-/// `x.name` of an exact `list`, `dict`, `set` or `str` naming one of its
-/// type's methods, read as a value (`append = y.append`): the method bound
+/// `x.name` of an exact `list`, `dict`, `set` or `str` (or another native
+/// container, or a native iterator) naming one of its type's methods, read
+/// as a value (`append = y.append`): the method bound
 /// to `x`, from the site's memo of the method for that kind of receiver
 /// (the types are immutable), else resolved as the full read resolves it
 /// (`Interpreter::lookup_method`, so the method keeps its identity).
@@ -16198,6 +16219,9 @@ unsafe fn builtin_attr_read(
         Object::ByteArray(_) => 5,
         Object::Bytes(_) => 6,
         Object::Tuple(_) => 7,
+        // (`next = it.__next__`, as `heapq.merge` reads it: every native
+        // iterator's methods are one table's.)
+        Object::Iter(_) => 8,
         _ => return None,
     };
     // (A stack receiver's release follows the read.)
@@ -16231,7 +16255,13 @@ unsafe fn builtin_attr_read(
     if name.starts_with("__")
         && !matches!(
             name,
-            "__getitem__" | "__setitem__" | "__delitem__" | "__contains__" | "__len__" | "__iter__"
+            "__getitem__"
+                | "__setitem__"
+                | "__delitem__"
+                | "__contains__"
+                | "__len__"
+                | "__iter__"
+                | "__next__"
         )
     {
         return None;
@@ -28455,6 +28485,13 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
                         crate::drop_hot(std::mem::replace(&mut *at, it));
                         return 0;
                     }
+                }
+                // A legacy sequence (a Python `__getitem__`, no `__iter__`)
+                // the interpreter remembers: its `_SeqIter`, which holds
+                // the sequence.
+                if let Some(it) = Interpreter::legacy_seq_lane(v) {
+                    crate::drop_hot(std::mem::replace(&mut *at, it));
+                    return 0;
                 }
                 return 1;
             };

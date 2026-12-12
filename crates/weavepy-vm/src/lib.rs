@@ -38327,12 +38327,19 @@ impl Interpreter {
                 .iter()
                 .find(|(recv, name, _)| matches!(recv, LeafRecv::Dict) && *name == "get")
                 .map_or(0, |(_, _, f)| Rc::as_ptr(f) as usize);
+            let str_preds = STR_PREDICATES.map(|want| {
+                methods
+                    .iter()
+                    .find(|(recv, name, _)| matches!(recv, LeafRecv::Str) && *name == want)
+                    .map_or(0, |(_, _, f)| Rc::as_ptr(f) as usize)
+            });
             Rc::new(LeafFns {
                 calls,
                 len_ptr,
                 hash_ptr,
                 isinstance_ptr,
                 dict_get_ptr,
+                str_preds,
                 next_ptr,
                 attr_ptrs,
                 quick1,
@@ -38591,6 +38598,47 @@ impl Interpreter {
     #[inline]
     pub(crate) fn is_dict_get_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
         b as usize == self.leaf_fns().dict_get_ptr
+    }
+
+    /// `s.isdigit()` (or another of [`STR_PREDICATES`], named by its
+    /// method body `b`) of an ASCII `s`, over its bytes: what the method
+    /// answers, past the method slot and kind lookups. `None` for any
+    /// other method, and for a non-ASCII `s` but `isascii`'s.
+    #[inline]
+    pub(crate) fn leaf_str_predicate(
+        &self,
+        b: *const crate::object::BuiltinFn,
+        s: &crate::shared_value::SharedStr,
+    ) -> Option<bool> {
+        let at = b as usize;
+        let k = self.leaf_fns().str_preds.iter().position(|&p| p == at)?;
+        let bytes = s.as_bytes();
+        let ascii = bytes.is_ascii();
+        if k == 3 {
+            return Some(ascii);
+        }
+        if !ascii {
+            return None;
+        }
+        let all = |f: fn(&u8) -> bool| !bytes.is_empty() && bytes.iter().all(f);
+        Some(match k {
+            // `isdigit`, `isdecimal`, `isnumeric`: ASCII's only digits,
+            // decimals and numerics are `0` to `9`.
+            0 | 5 | 6 => all(u8::is_ascii_digit),
+            1 => all(u8::is_ascii_alphabetic),
+            // (Python's ASCII whitespace takes in the four separators
+            // `\x1c` to `\x1f` too.)
+            2 => all(|b| matches!(b, 9..=13 | 28..=32)),
+            4 => all(u8::is_ascii_alphanumeric),
+            7 => {
+                bytes.iter().any(u8::is_ascii_lowercase)
+                    && !bytes.iter().any(u8::is_ascii_uppercase)
+            }
+            _ => {
+                bytes.iter().any(u8::is_ascii_uppercase)
+                    && !bytes.iter().any(u8::is_ascii_lowercase)
+            }
+        })
     }
 
     /// `d.get(key[, default])` of an exact dict (`args` with the receiver
@@ -60699,6 +60747,28 @@ impl Interpreter {
             }
         }
         Ok(false)
+    }
+
+    /// `iter(v)` of an instance of the class this thread's interpreter
+    /// remembers as a legacy sequence (a Python `__getitem__`, no
+    /// `__iter__`), unchanged since: its `_SeqIter`, built with no call,
+    /// as `make_iter` builds it. `None` for anything else.
+    pub(crate) fn legacy_seq_lane(v: &Object) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        if inst.native.get().is_some() {
+            return None;
+        }
+        let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+        // SAFETY: published by an enclosing VM frame on this thread; only
+        // a cell is read.
+        let memo = unsafe { (*ptr).legacy_seq.get() };
+        let cls = inst.cls_raw();
+        if memo.0 != std::ptr::from_ref(cls) as usize || memo.1 != cls.attr_version.peek().key() {
+            return None;
+        }
+        seqiter_new(v)
     }
 
     /// Construct the lazy legacy-`__getitem__` iterator (`_SeqIter`)
@@ -90221,6 +90291,20 @@ fn leaf_recv_tag(recv: &Object) -> Option<u64> {
     }
 }
 
+/// The `str` predicates [`Interpreter::leaf_str_predicate`] answers, in
+/// the order of its `match`.
+const STR_PREDICATES: [&str; 9] = [
+    "isdigit",
+    "isalpha",
+    "isspace",
+    "isascii",
+    "isalnum",
+    "isdecimal",
+    "isnumeric",
+    "islower",
+    "isupper",
+];
+
 /// The resolved leaf builtins (see [`LeafKind`]): the interpreter-wide
 /// `len`/`isinstance` function objects, and the *inner* method bodies
 /// of the builtin types (the same bodies a bound method calls, without
@@ -90242,6 +90326,9 @@ struct LeafFns {
     /// `dict.get`'s address (a leaf plan's direct `d.get(k[, default])`),
     /// or 0.
     dict_get_ptr: usize,
+    /// The addresses of `str`'s predicates in [`STR_PREDICATES`]'s order
+    /// (a leaf plan's direct `s.isdigit()`), each 0 when unresolved.
+    str_preds: [usize; 9],
     /// The builtin `next`'s address (an inline generator resume), or 0.
     next_ptr: usize,
     /// The builtins `hasattr` and `getattr`'s addresses (a compiled
