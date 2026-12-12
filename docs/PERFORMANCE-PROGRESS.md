@@ -8224,6 +8224,49 @@ branch and pull request.
     (1.4 to 1.9: building the adapter and its list), `OrderedDict()`
     (1.9: an instance with a payload and a separate order table), and
     `wr()` of a weakref (1.5).
+  - Batch 59 (2026-12-11) came from sweeps of adapter drains, regular
+    expression results, user-defined comparison dunders and class and
+    function creation. `list(starmap(f, pairs))` over a builtin with a
+    pure fast half calls that half on each pair's tuple in the drain,
+    where every item made a call through the general path, and a
+    `map` drain over a list or tuple sizes its output from the source's
+    remaining items. `collect_iterable` tries a lazy adapter before the
+    instance probes (array, deque and element items), which only an
+    instance can answer. `bool(x)` of a temporary instance, the last
+    reference to it, asks the leaf truth test in compiled code, where
+    it built the call; the instance is released before the next
+    statement, as CPython's is. A subscript of an instance whose site
+    has a cached native subscript (`m[0]` of a regular expression
+    match) is answered in `h_subscr_ref` without the full helper. A
+    leaf plan's `isinstance(o, C)` of an exact instance of `C` is
+    `True` before the call's argument copies (an `__eq__` that tests
+    `isinstance(o, K) and self.v == o.v`, which `list.index` and `in`
+    call for each item). A compiled read of a class attribute whose
+    class has a metaclass (every `Enum`) remembers, for the metaclass's
+    version, that the metaclass reads the site's name as `type` does,
+    where each first read of a new class repeated three lookups of the
+    metaclass's MRO. A function's slot stores (`update_wrapper`'s six
+    per decoration) use interned keys with their hashes kept, and a
+    function's planted slots have room for the three a decorator adds.
+    Instructions in the container, before, after (CPython 3.14):
+    `list(map(abs, l3))` 3,828, 3,646 (2,374); `list(starmap(add,
+    pairs))` 4,972, 4,117 (2,517); `list(reversed(l3))` 2,716, 2,604
+    (2,022); `bool(O())` 2,490, 1,423 (1,025); `bool(P_WORD.match("abc"))`
+    3,606, 2,503 (2,209); `m[2]` of a match 1,053, 883 (619);
+    `objs.index(K(7))` of ten instances 11,338, 10,674 (7,527); `K(4) in
+    objs` 8,810, 8,146 (7,169); defining a three-member `Enum` 596,492,
+    568,350 (334,593); `@functools.wraps(g) def f(*a)` 22,486, 21,067
+    (13,006). The regular expression engine stays ahead of CPython
+    (`search` 0.51 times, `findall` 0.53 to 0.66). What the sweeps
+    left: `heapq` and `bisect` over instances with `__lt__` (1.5 to 2.1:
+    about 1,130 instructions a comparison, CPython 700, through
+    `dispatch_compare_op` and a leaf's field reads), an `lru_cache`
+    decoration (2.6: the Python `_lru_cache_wrapper` builds its
+    closures and lock), a function with annotations (2.4: two functions
+    and the `__annotate__` qualified name), `Enum` and `Protocol` class
+    creation (1.6 to 1.7, a flat profile of first reads at sites whose
+    caches a new class misses), and `for` loops over generators (1.2 to
+    1.7).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

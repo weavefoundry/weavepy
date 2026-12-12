@@ -9530,6 +9530,21 @@ unsafe extern "C" fn h_subscr_ref(
             return len - 1;
         }
         own_operands(at, &[cont, key], owned);
+        // An instance whose class's `__getitem__` is a native fast
+        // subscript the site cached (a regex match's `m[1]`): answered
+        // here, past the container helper's import, exception and
+        // container lanes (a declined or raising half takes them).
+        if let Object::Instance(_) = &*at {
+            let ops = std::slice::from_raw_parts(at, 2);
+            if let Some(fast) = (*(*st).interp).core_native_subscript(&*code, pc as usize, ops) {
+                if let Some(Ok(v)) = fast(ops) {
+                    crate::drop_hot_at(at.add(1));
+                    crate::drop_hot_at(at);
+                    at.write(v);
+                    return len - 1;
+                }
+            }
+        }
         // A dict's missing key, and a sequence's index out of range, raise
         // without the generic subscript.
         if flags >> 8 != 0
@@ -13678,6 +13693,10 @@ pub(crate) struct AttrSite {
     /// A class receiver's attribute the site read last (see
     /// [`type_attr_read`]).
     type_attr: std::cell::RefCell<Option<TypeMemo>>,
+    /// The metaclass version under which [`type_attr_resolve`] last found
+    /// the metaclass reading the site's name as `type` does (`0`, none):
+    /// a class first read under it skips the metaclass's lookups.
+    meta_ok: Cell<u64>,
     /// Class attributes the site read through instances of several classes
     /// (see [`class_poly_hit`]), and the entry the next one replaces.
     class_poly: [Cell<ClassPolyEntry>; CLASS_POLY],
@@ -16778,7 +16797,10 @@ fn type_attr_resolve(
     // The metaclass reads attributes as `type` does and defines the name,
     // if at all, as an atom (`ABCMeta`'s own docstring, which shadows
     // `type`'s `__doc__` descriptor): the class's own value is the answer.
-    if !cls.metaclass_is_type() {
+    // (Checked once per metaclass version: every class an `EnumType`
+    // makes reads through the same metaclass, each first read a miss
+    // here, which three lookups of the metaclass's MRO cost before.)
+    if !cls.metaclass_is_type() && (meta_ver == 0 || site.meta_ok.get() != meta_ver) {
         let meta = cls.metaclass_or_type();
         let ty = &crate::builtin_types::builtin_types().type_;
         let same_getattr = match (
@@ -16796,6 +16818,7 @@ fn type_attr_resolve(
         if !same_getattr || !meta_ok {
             return None;
         }
+        site.meta_ok.set(meta_ver);
     }
     let v = if name == "__doc__" {
         cls.dict
@@ -20846,7 +20869,7 @@ unsafe extern "C" fn h_call_ctor(
                 if let Some(v) = (!gen_arg)
                     .then(|| {
                         interp
-                            .leaf_type_call(t, args)
+                            .leaf_type_call_released(t, args)
                             .or_else(|| crate::seqiter::builtin_ctor_pure(t, args))
                     })
                     .flatten()
@@ -20855,6 +20878,11 @@ unsafe extern "C" fn h_call_ctor(
                     crate::release_operands(interp, s.stack.add(start), len as usize - start);
                     s.stack.add(start).write(v);
                     s.len = start + 1;
+                    // A dying argument's finalizer runs before the next
+                    // instruction, as after the full call (`bool(Dying())`).
+                    if (*s.maybe_dead).get() {
+                        return left_marked(st, pc as u32, start + 1);
+                    }
                     return 0;
                 }
                 // `list(it)`, `tuple(it)` ... of anything else: straight to
@@ -24376,7 +24404,7 @@ unsafe extern "C" fn h_call_type(
                     return None;
                 }
                 interp
-                    .leaf_type_call(&site.cls, args)
+                    .leaf_type_call_released(&site.cls, args)
                     .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))
             }) {
                 crate::release_operands(interp, base.add(start), lenu - start);
@@ -35807,6 +35835,7 @@ impl<'a> Lower<'a> {
             py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),
             type_attr: std::cell::RefCell::new(None),
+            meta_ok: Cell::new(0),
             class_poly: Default::default(),
             class_poly_next: Cell::new(0),
             builtin_attr: std::cell::RefCell::new(None),

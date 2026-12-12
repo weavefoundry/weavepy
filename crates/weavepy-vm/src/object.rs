@@ -6621,7 +6621,9 @@ impl PyFunction {
         };
         let code = self.code();
         let [module_key, name_key, qualname_key, _] = crate::fn_slot_keys();
-        let mut map = DictMap::with_capacity_and_hasher(3, crate::fasthash::FxBuildHasher);
+        // (Room for the three more a decorator's `update_wrapper` stores:
+        // `__doc__`, `__annotate__` and `__type_params__`.)
+        let mut map = DictMap::with_capacity_and_hasher(6, crate::fasthash::FxBuildHasher);
         if let Some(m) = module {
             map.insert(DictKey(module_key.clone()), m);
         }
@@ -6722,9 +6724,11 @@ impl PyFunction {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             crate::rare_events::note_func_edit();
         }
-        self.slots()
-            .borrow_mut()
-            .insert(DictKey(Object::from_str(name)), value);
+        let key = match crate::fn_slot_key(name) {
+            Some(k) => k.clone(),
+            None => Object::from_str(name),
+        };
+        self.slots().borrow_mut().insert(DictKey(key), value);
     }
 }
 
@@ -13273,6 +13277,27 @@ impl PyIterator {
     /// Whether this is a plain cursor (a list's with no owner, a tuple's,
     /// a range's, a `str`'s or `bytes`') with no item left: its next step
     /// runs no code and reports the end.
+    /// The items a plain list, tuple or small range cursor has left, as
+    /// [`Self::remaining`] counts them, read with no borrow; `None` for
+    /// any other cursor. (A reservation hint for a drain: `remaining`'s
+    /// general match cost a three-item `list(map(abs, xs))` 52
+    /// instructions.)
+    #[inline]
+    pub(crate) fn plain_remaining(&self) -> Option<usize> {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.map(|xs| xs.len().saturating_sub(*index))
+            }
+            PyIterator::Tuple { items, index } => Some(items.len().saturating_sub(*index)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn plain_at_end(&self) -> bool {
         match self {
             PyIterator::List {

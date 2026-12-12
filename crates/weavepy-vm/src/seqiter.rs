@@ -351,7 +351,8 @@ impl Interpreter {
         let Object::Iter(c) = src else {
             return None;
         };
-        if let Some(n) = c.try_borrow().ok().and_then(|c| c.remaining()) {
+        // SAFETY: a read that runs no code, ending with the call.
+        if let Some(n) = unsafe { c.peek() }.and_then(PyIterator::plain_remaining) {
             out.reserve(n);
         }
         loop {
@@ -375,6 +376,46 @@ impl Interpreter {
             }
         }
         cursor_end_quietly(src).map(|_| Ok(true))
+    }
+
+    /// [`Self::seq_drain`]'s `starmap(b, pairs)` of the leaf builtin `b`
+    /// (of kind `kind`) over the cursor `src`: each tuple item's fields
+    /// through the leaf half, the cursor stepped past it. `Some(true)` at
+    /// the cursor's quiet end; `None` at the first item the half declines
+    /// or raises on, or that isn't a tuple (left unstepped for the general
+    /// drain, whose step makes the full call), or at an end whose release
+    /// could run code. Before, each item took the adapter's general step
+    /// (a peek, a classified callback and an advance: 250 instructions an
+    /// item for `operator.add`).
+    fn starmap_leaf_cursor_drain(
+        &mut self,
+        b: &Rc<crate::object::BuiltinFn>,
+        kind: LeafKind,
+        src: &Object,
+        out: &mut Vec<Object>,
+    ) -> Option<bool> {
+        use crate::object::PyIterator;
+        let Object::Iter(c) = src else {
+            return None;
+        };
+        // SAFETY: a read that runs no code, ending with the call.
+        if let Some(n) = unsafe { c.peek() }.and_then(PyIterator::plain_remaining) {
+            out.reserve(n);
+        }
+        loop {
+            let Some(v) = cursor_peek(c) else {
+                return cursor_end_quietly(src).map(|_| true);
+            };
+            let Object::Tuple(t) = &v else {
+                return None;
+            };
+            let Some(Ok(r)) = self.leaf_builtin_call(kind, b, t) else {
+                return None;
+            };
+            cursor_advance(c)?;
+            self.release(v);
+            out.push(r);
+        }
     }
 
     /// [`Self::seq_drain`]'s `map(f, xs)` over the plain cursor or the
@@ -550,6 +591,25 @@ impl Interpreter {
             if let Some(kind) = self.leaf_call_kind(&b) {
                 if let Some(done) = self.map_leaf_cursor_drain(&b, kind, &src, out, globals) {
                     return done;
+                }
+            }
+        }
+        // `starmap(f, pairs)` of a leaf builtin over a list's or tuple's
+        // cursor of tuples (`list(starmap(operator.add, pairs))`), likewise.
+        if !one_source {
+            // SAFETY: a read that runs no code, ending with the match.
+            let star_cursor = match unsafe { l.state.peek() } {
+                Some(LazyIterKind::StarMap {
+                    func: Object::Builtin(b),
+                    source: src @ Object::Iter(_),
+                }) => Some((b.clone(), src.clone())),
+                _ => None,
+            };
+            if let Some((b, src)) = star_cursor {
+                if let Some(kind) = self.leaf_call_kind(&b) {
+                    if let Some(done) = self.starmap_leaf_cursor_drain(&b, kind, &src, out) {
+                        return Ok(done);
+                    }
                 }
             }
         }

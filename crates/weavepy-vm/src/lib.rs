@@ -38465,6 +38465,26 @@ impl Interpreter {
     /// allocation would trigger a collection (which may queue
     /// finalizers), the call is left to the full handler.
     #[inline]
+    /// [`Self::leaf_type_call`] for a caller that releases the arguments
+    /// as the full call does (a dying one's finalizer run promptly, the
+    /// dying mark checked after): also `bool(x)` of an instance the call
+    /// holds the last reference to (`bool(Node())`), which the leaf call
+    /// leaves to the full call (2,490 instructions against CPython's
+    /// 1,025, the construction included).
+    #[cfg(feature = "jit")]
+    pub(crate) fn leaf_type_call_released(
+        &self,
+        ty: &Rc<TypeObject>,
+        args: &[Object],
+    ) -> Option<Object> {
+        if let [recv @ Object::Instance(inst)] = args {
+            if Rc::strong_count(inst) <= 1 && Rc::ptr_eq(ty, &builtin_types().bool_) {
+                return self.leaf_instance_truth(recv).map(Object::Bool);
+            }
+        }
+        self.leaf_type_call(ty, args)
+    }
+
     fn leaf_type_call(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
         // `ValueError("msg")`: a builtin exception class whose
         // construction is the instance alone (no group's validating
@@ -55831,20 +55851,29 @@ impl Interpreter {
         if let Object::Str(s) = v {
             return Ok(Object::str_chars(s));
         }
-        if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
-            return Ok(items);
+        // An adapter (`list(map(f, xs))`), ahead of the instance kinds'
+        // probes below (each a call that turns it away).
+        if let Object::LazyIter(l) = v {
+            if let Some(items) = crate::seqiter::lazy_collect(l, false) {
+                return Ok(items);
+            }
         }
-        if let Some(items) = crate::stdlib::struct_mod::unpack_iter_items(v) {
-            return Ok(items);
-        }
-        // A deque's items (`list(d)`, `sorted(d)`), copied off its backing
-        // list with no iterator made.
-        if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
-            return Ok(items);
-        }
-        // An `xml.etree` element's children (`list(elem)`), likewise.
-        if let Some(items) = crate::stdlib::elementtree_native::element_items(v) {
-            return Ok(items);
+        if let Object::Instance(_) = v {
+            if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
+                return Ok(items);
+            }
+            if let Some(items) = crate::stdlib::struct_mod::unpack_iter_items(v) {
+                return Ok(items);
+            }
+            // A deque's items (`list(d)`, `sorted(d)`), copied off its
+            // backing list with no iterator made.
+            if let Some(items) = crate::stdlib::collections_native::deque_items(v) {
+                return Ok(items);
+            }
+            // An `xml.etree` element's children (`list(elem)`), likewise.
+            if let Some(items) = crate::stdlib::elementtree_native::element_items(v) {
+                return Ok(items);
+            }
         }
         // A byte-format memoryview's bytes, as ints (`tuple(view)`).
         if let Object::MemoryView(mv) = v {
@@ -55899,11 +55928,6 @@ impl Interpreter {
         }
         if let Object::Type(t) = v {
             if let Some(items) = Self::enum_members(t) {
-                return Ok(items);
-            }
-        }
-        if let Object::LazyIter(l) = v {
-            if let Some(items) = crate::seqiter::lazy_collect(l, false) {
                 return Ok(items);
             }
         }
@@ -106394,6 +106418,35 @@ pub(crate) fn fn_slot_keys() -> &'static [Object; 4] {
             crate::stdlib::sys::intern_name("__annotations__"),
         ]
     })
+}
+
+/// The interned key of a function slot's name (see
+/// [`crate::object::is_function_slot`]), with its hash kept: a store
+/// (`update_wrapper`'s six per decoration) makes and hashes no new string.
+pub(crate) fn fn_slot_key(name: &str) -> Option<&'static Object> {
+    const NAMES: [&str; 9] = [
+        "__module__",
+        "__name__",
+        "__qualname__",
+        "__annotations__",
+        "__doc__",
+        "__annotate__",
+        "__type_params__",
+        "__defaults__",
+        "__kwdefaults__",
+    ];
+    static KEYS: std::sync::OnceLock<[Object; 9]> = std::sync::OnceLock::new();
+    let i = NAMES.iter().position(|n| *n == name)?;
+    let keys = KEYS.get_or_init(|| {
+        NAMES.map(|n| {
+            let k = crate::stdlib::sys::intern_name(n);
+            if let Object::Str(s) = &k {
+                crate::shared_value::SharedStr::hash_cached(s);
+            }
+            k
+        })
+    });
+    Some(&keys[i])
 }
 
 /// The exception families `build_exception_instance` branches on, as
