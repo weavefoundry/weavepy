@@ -63,6 +63,7 @@ memmap2               = { workspace = true }
 memchr                = { workspace = true }
 libc                  = { workspace = true }
 rustls                = { workspace = true }
+ring                  = { workspace = true }
 rustls-pki-types      = { workspace = true }
 pkcs8                 = { workspace = true }
 rustls-pemfile        = { workspace = true }
@@ -106,6 +107,10 @@ jit = [
     "dep:weavepy-jit",
     "dep:weavepy-codegen",
 ]
+# A diagnostic: count the reads that mark a class's attribute version
+# seen, by caller, and print them at exit under `WEAVEPY_SEEN_TRACE`
+# (see `types::SeenVersion`).
+seen-trace = []
 
 [lints]
 workspace = true

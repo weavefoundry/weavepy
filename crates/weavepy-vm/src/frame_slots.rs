@@ -559,15 +559,16 @@ fn release_held_cells_and_locals(
         return release_values(locals);
     };
     // The slot of each cell variable that is an argument (its value moved
-    // out of the slot into the cell).
-    let args: &[u32] = crate::code_vm_ext(code).map_or(&[], |ext| &ext.cell_args);
+    // out of the slot into the cell), and the inverse.
+    let (args, of_slot): (&[u32], &[u32]) =
+        crate::code_vm_ext(code).map_or((&[], &[]), |ext| (&ext.cell_args, &ext.cell_of_slot));
     let args = &args[..args.len().min(held.len())];
-    let Some(top_arg) = args.iter().copied().filter(|&s| s != u32::MAX).max() else {
+    if of_slot.is_empty() {
         while let Some(cell) = held.pop() {
             drop(cell);
         }
         return release_values(locals);
-    };
+    }
     let ncells = held.len();
     let cell_base = held.as_mut_ptr();
     let nlocals = locals.len();
@@ -585,9 +586,10 @@ fn release_held_cells_and_locals(
         }
         for k in (0..nlocals).rev() {
             std::ptr::drop_in_place(local_base.add(k));
-            if k <= top_arg as usize {
-                if let Some(i) = args.iter().position(|&s| s as usize == k) {
-                    std::ptr::drop_in_place(cell_base.add(i));
+            // (`u32::MAX`, a slot with no cell, is past `args`.)
+            if let Some(&i) = of_slot.get(k) {
+                if (i as usize) < args.len() {
+                    std::ptr::drop_in_place(cell_base.add(i as usize));
                 }
             }
         }

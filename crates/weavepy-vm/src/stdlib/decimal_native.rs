@@ -139,7 +139,7 @@ fn digits_u128(v: u128) -> u64 {
 fn digits_big(b: &BigUint) -> u64 {
     let bits = b.bits();
     let t = (bits * 1233) >> 12;
-    if *b >= pow10_big(t) {
+    if *b >= *pow10_big(t) {
         t + 1
     } else {
         t
@@ -161,8 +161,26 @@ fn divrem_pow10_u128(v: u128, k: u64) -> (u128, u128) {
     (v / p, v % p)
 }
 
-fn pow10_big(k: u64) -> BigUint {
-    num_traits::pow(BigUint::from(10u32), k as usize)
+/// The largest power of ten [`pow10_big`] keeps.
+const POW10_KEPT: usize = 256;
+
+/// `10**k`: from a table made once for the exponents arithmetic at
+/// ordinary precisions asks for, computed for a larger one.
+fn pow10_big(k: u64) -> std::borrow::Cow<'static, BigUint> {
+    static TABLE: std::sync::OnceLock<Vec<BigUint>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = Vec::with_capacity(POW10_KEPT + 1);
+        let mut p = BigUint::from(1u32);
+        for _ in 0..=POW10_KEPT {
+            t.push(p.clone());
+            p *= 10u32;
+        }
+        t
+    });
+    match usize::try_from(k).ok().and_then(|k| table.get(k)) {
+        Some(p) => std::borrow::Cow::Borrowed(p),
+        None => std::borrow::Cow::Owned(num_traits::pow(BigUint::from(10u32), k as usize)),
+    }
 }
 
 impl Coef {
@@ -216,7 +234,7 @@ impl Coef {
         if self.ndigits().saturating_add(k) > MAX_DIGITS {
             return None;
         }
-        Some(Coef::from_big(self.to_big() * pow10_big(k)))
+        Some(Coef::from_big(self.to_big() * &*pow10_big(k)))
     }
 
     /// `divmod(self, 10**k)`.
@@ -664,6 +682,617 @@ fn fix(d: Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
         return Fin::new(d.sign, coef, etop);
     }
     Some(d)
+}
+
+/// `Decimal.sqrt` of a finite value that isn't negative: the root to one
+/// digit more than the precision, rounded down, with its last digit
+/// nudged off 0 or 5 when the root is inexact, so the final half-even
+/// rounding is correct and raises the right flags.
+fn sqrt(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let exp = i128::from(x.exp);
+    if x.is_zero() {
+        // (`sqrt(-0)` is `-0`; the exponent halves, rounding down.)
+        return fix(Fin::new(x.sign, Coef::ZERO, exp >> 1)?, c, sig);
+    }
+    let prec = c.prec + 1;
+    if x.sign == 1 || 2 * prec > i128::from(MAX_DIGITS) {
+        return None;
+    }
+    // `x` as `v * 100**e`, with `l` base-100 digits in `v`.
+    let len = i128::from(x.coef.ndigits());
+    let mut e = exp >> 1;
+    let (mut v, l) = if exp & 1 != 0 {
+        (x.coef.to_big() * 10u32, (len >> 1) + 1)
+    } else {
+        (x.coef.to_big(), (len + 1) >> 1)
+    };
+    // Scaled so that `v` has exactly `prec` base-100 digits.
+    let shift = prec - l;
+    let mut exact = true;
+    if shift >= 0 {
+        v *= &*pow10_big(2 * shift as u64);
+    } else {
+        let (q, r) = v.div_rem(&pow10_big((-2 * shift) as u64));
+        exact = r.is_zero();
+        v = q;
+    }
+    e -= shift;
+    let mut n = v.sqrt();
+    exact = exact && &n * &n == v;
+    if exact {
+        // An exact root goes back to the ideal exponent.
+        if shift >= 0 {
+            n /= &*pow10_big(shift as u64);
+        } else {
+            n *= &*pow10_big((-shift) as u64);
+        }
+        e += shift;
+    } else if (&n % 5u32).is_zero() {
+        n += 1u32;
+    }
+    let ans = Fin::new(0, Coef::from_big(n), e)?;
+    fix(
+        ans,
+        &CtxP {
+            round: Round::HalfEven,
+            ..*c
+        },
+        sig,
+    )
+}
+
+// ---------------------------------------------------------------------
+// The integer algorithms behind `exp`, `ln` and `log10`: the Python
+// module's (`_ilog`, `_iexp`, `_dlog`, `_dlog10`, `_dexp`), step for
+// step, so a result agrees with the Python methods' digit for digit.
+
+/// The largest precision the transcendental methods serve here (the
+/// work grows with its square, and nothing interrupts it).
+const TRANSCENDENTAL_PREC: i128 = 1000;
+
+/// `10**k` as a signed integer, for a `k` these algorithms reach.
+fn spow10(k: i128) -> Option<BigInt> {
+    let k = u64::try_from(k).ok().filter(|k| *k <= 2 * MAX_DIGITS)?;
+    Some(BigInt::from(pow10_big(k).into_owned()))
+}
+
+/// `len(str(abs(v)))`.
+fn dec_len(v: &BigInt) -> i128 {
+    if v.is_zero() {
+        1
+    } else {
+        i128::from(digits_big(v.magnitude()))
+    }
+}
+
+/// `_div_nearest(a, b)`: the integer closest to `a / b` for a positive
+/// `b`, an even one on a tie.
+fn div_nearest(a: &BigInt, b: &BigInt) -> BigInt {
+    let (q, r) = a.div_mod_floor(b);
+    if (r << 1u32) + BigInt::from(u8::from(q.is_odd())) > *b {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// `_rshift_nearest(x, shift)`: the integer closest to `x / 2**shift`,
+/// an even one on a tie.
+fn rshift_nearest(x: &BigInt, shift: u64) -> BigInt {
+    let q: BigInt = x >> shift;
+    let r = x - (&q << shift);
+    let b = BigInt::from(1u8) << shift;
+    if (r << 1u32) + BigInt::from(u8::from(q.is_odd())) > b {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// `_sqrt_nearest(n, a)`: the integer closest to the square root of a
+/// positive `n`, by Newton's method from the approximation `a`.
+fn sqrt_nearest(n: &BigInt, mut a: BigInt) -> BigInt {
+    let mut b = BigInt::zero();
+    while a != b {
+        // (`a - (-n // a) >> 1`.)
+        let next: BigInt = (&a - (-n).div_floor(&a)) >> 1u32;
+        b = std::mem::replace(&mut a, next);
+    }
+    a
+}
+
+/// The number of series terms `_ilog` and `_iexp` take for the scale
+/// `m`: `ceil(10 * len(str(m)) / 24)`.
+fn series_terms(m: &BigInt) -> i128 {
+    (10 * dec_len(m) + 23) / 24
+}
+
+/// `_ilog(x, M)`: an integer approximation to `M * log(x / M)`.
+fn ilog(x: &BigInt, m: &BigInt) -> BigInt {
+    const L: u64 = 8;
+    let mut y = x - m;
+    let mut r: u64 = 0;
+    loop {
+        let mag = y.magnitude();
+        let more = if r <= L {
+            BigInt::from(mag << (L - r)) >= *m
+        } else {
+            BigInt::from(mag >> (r - L)) >= *m
+        };
+        if !more {
+            break;
+        }
+        let root = sqrt_nearest(&(m * (m + rshift_nearest(&y, r))), m.clone());
+        y = div_nearest(&((m * &y) << 1u32), &(m + root));
+        r += 1;
+    }
+    let t = series_terms(m);
+    let yshift = rshift_nearest(&y, r);
+    let mut w = div_nearest(m, &BigInt::from(t));
+    for k in (1..t).rev() {
+        w = div_nearest(m, &BigInt::from(k)) - div_nearest(&(&yshift * &w), m);
+    }
+    div_nearest(&(w * y), m)
+}
+
+/// `_log10_digits(p)`: `floor(10**p * log(10))`, from digits kept (and
+/// extended when a call needs more) for the process.
+fn log10_digits(p: i128) -> Option<BigInt> {
+    static DIGITS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let p = usize::try_from(p).ok()?;
+    let mut digits = DIGITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if digits.is_empty() {
+        digits.push_str("23025850929940456840179914546843642076011014886");
+    }
+    if p >= digits.len() {
+        let mut extra = 3usize;
+        loop {
+            let m = spow10((p + extra + 2) as i128)?;
+            let text = div_nearest(&ilog(&(&m * 10u32), &m), &BigInt::from(100u8)).to_string();
+            if !text.ends_with(&"0".repeat(extra)) {
+                let kept = text.trim_end_matches('0');
+                *digits = kept[..kept.len() - 1].to_owned();
+                break;
+            }
+            extra += 3;
+        }
+    }
+    digits.get(..=p)?.parse().ok()
+}
+
+/// `c * 10**k`, or the nearest integer to it for a negative `k`.
+fn scale_nearest(c: &BigInt, k: i128) -> Option<BigInt> {
+    Some(if k >= 0 {
+        c * spow10(k)?
+    } else {
+        div_nearest(c, &spow10(-k)?)
+    })
+}
+
+/// `_dlog10(c, e, p)`: an integer approximation to
+/// `10**p * log10(c * 10**e)` for a positive `c`.
+fn dlog10(c: &BigInt, e: i128, p: i128) -> Option<BigInt> {
+    let p = p + 2;
+    let l = dec_len(c);
+    let f = e + l - i128::from(e + l >= 1);
+    let (log_d, log_tenpower) = if p > 0 {
+        let m = spow10(p)?;
+        let c = scale_nearest(c, e + p - f)?;
+        let log_d = div_nearest(&(ilog(&c, &m) * &m), &log10_digits(p)?);
+        (log_d, BigInt::from(f) * m)
+    } else {
+        (BigInt::zero(), div_nearest(&BigInt::from(f), &spow10(-p)?))
+    };
+    Some(div_nearest(&(log_tenpower + log_d), &BigInt::from(100u8)))
+}
+
+/// `_dlog(c, e, p)`: an integer approximation to
+/// `10**p * log(c * 10**e)` for a positive `c`.
+fn dlog(c: &BigInt, e: i128, p: i128) -> Option<BigInt> {
+    let p = p + 2;
+    let l = dec_len(c);
+    let f = e + l - i128::from(e + l >= 1);
+    let log_d = if p > 0 {
+        ilog(&scale_nearest(c, e + p - f)?, &spow10(p)?)
+    } else {
+        BigInt::zero()
+    };
+    let f_log_ten = if f != 0 {
+        let extra = f.unsigned_abs().to_string().len() as i128 - 1;
+        if p + extra >= 0 {
+            div_nearest(
+                &(BigInt::from(f) * log10_digits(p + extra)?),
+                &spow10(extra)?,
+            )
+        } else {
+            BigInt::zero()
+        }
+    } else {
+        BigInt::zero()
+    };
+    Some(div_nearest(&(f_log_ten + log_d), &BigInt::from(100u8)))
+}
+
+/// `_iexp(x, M)`: an integer approximation to `M * exp(x / M)` for a
+/// small `x / M`.
+fn iexp(x: &BigInt, m: &BigInt) -> BigInt {
+    const L: u32 = 8;
+    let r = (x << L).div_floor(m).bits();
+    let t = series_terms(m);
+    let mut y = div_nearest(x, &BigInt::from(t));
+    let mut mshift: BigInt = m << r;
+    for i in (1..t).rev() {
+        y = div_nearest(&(x * (&mshift + &y)), &(&mshift * BigInt::from(i)));
+    }
+    for k in (0..r).rev() {
+        mshift = m << (k + 2);
+        y = div_nearest(&(&y * (&y + &mshift)), &mshift);
+    }
+    m + y
+}
+
+/// `_dexp(c, e, p)`: `(d, f)` with `d * 10**f` an approximation to
+/// `exp(c * 10**e)` of `p` digits.
+fn dexp(c: &BigInt, e: i128, p: i128) -> Option<(BigInt, i128)> {
+    let p = p + 2;
+    // (`len(str(c))` counts a minus sign.)
+    let len = dec_len(c) + i128::from(c.sign() == Sign::Minus);
+    let extra = (e + len - 1).max(0);
+    let q = p + extra;
+    let shift = e + q;
+    let cshift = if shift >= 0 {
+        c * spow10(shift)?
+    } else {
+        c.div_floor(&spow10(-shift)?)
+    };
+    let (quot, rem) = cshift.div_mod_floor(&log10_digits(q)?);
+    let rem = div_nearest(&rem, &spow10(extra)?);
+    let d = div_nearest(&iexp(&rem, &spow10(p)?), &BigInt::from(1000u16));
+    Some((d, quot.to_i128()? - p + 3))
+}
+
+/// Whether the approximation `coeff` settles a rounding to `prec`
+/// digits: it isn't halfway between two of them (nor exactly one).
+fn settles(coeff: &BigInt, prec: i128) -> Option<bool> {
+    let step = BigInt::from(5u8) * spow10(dec_len(coeff) - prec - 1)?;
+    Some(!(coeff % step).is_zero())
+}
+
+/// The value `(-1)**neg * |coeff| * 10**exp`, rounded half-even under
+/// the context (how the three methods finish).
+fn finish_approx(coeff: &BigInt, exp: i128, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let ans = Fin::new(
+        u8::from(coeff.sign() == Sign::Minus),
+        Coef::from_big(coeff.magnitude().clone()),
+        exp,
+    )?;
+    fix(
+        ans,
+        &CtxP {
+            round: Round::HalfEven,
+            ..*c
+        },
+        sig,
+    )
+}
+
+/// `Decimal.exp` of a finite nonzero value.
+fn exp(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let p = c.prec;
+    if p > TRANSCENDENTAL_PREC {
+        return None;
+    }
+    let adj = x.adjusted();
+    let len = |v: i128| v.to_string().len() as i128;
+    let (coeff, exp) = if x.sign == 0 && adj > len((c.emax + 1) * 3) {
+        // (Overflows below.)
+        (BigInt::from(1u8), c.emax + 1)
+    } else if x.sign == 1 && adj > len((-c.etiny() + 1) * 3) {
+        (BigInt::from(1u8), c.etiny() - 1)
+    } else if x.sign == 0 && adj < -p {
+        // `1` and a little: rounds to `1.000...1` or `1`.
+        (spow10(p)? + 1, -p)
+    } else if x.sign == 1 && adj < -p - 1 {
+        (spow10(p + 1)? - 1, -p - 1)
+    } else {
+        let mut v = BigInt::from(x.coef.to_big());
+        if x.sign == 1 {
+            v = -v;
+        }
+        let mut extra = 3;
+        loop {
+            let (coeff, exp) = dexp(&v, i128::from(x.exp), p + extra)?;
+            if settles(&coeff, p)? {
+                break (coeff, exp);
+            }
+            extra += 3;
+        }
+    };
+    finish_approx(&coeff, exp, c, sig)
+}
+
+/// A lower bound for the adjusted exponent of `ln(x)`
+/// (`Decimal._ln_exp_bound`) or of `log10(x)` (`_log10_exp_bound`), for
+/// a positive `x` other than one.
+fn log_exp_bound(x: &Fin, base10: bool) -> Option<i128> {
+    let len = |v: i128| v.to_string().len() as i128;
+    let adj = x.adjusted();
+    if adj >= 1 {
+        return Some(len(if base10 { adj } else { adj * 23 / 10 }) - 1);
+    }
+    if adj <= -2 {
+        return Some(
+            len(if base10 {
+                -1 - adj
+            } else {
+                (-1 - adj) * 23 / 10
+            }) - 1,
+        );
+    }
+    let v = BigInt::from(x.coef.to_big());
+    let e = i128::from(x.exp);
+    let unit = spow10(-e)?;
+    // (The Python code compares the decimal texts, as strings.)
+    if adj == 0 {
+        let num = (&v - unit).to_string();
+        let den = if base10 { v * 231u32 } else { v }.to_string();
+        let below = i128::from(num < den);
+        let d = num.len() as i128 - den.len() as i128 - below;
+        return Some(if base10 { d + 2 } else { d });
+    }
+    let num = (unit - v).to_string();
+    Some(if base10 {
+        num.len() as i128 + e - i128::from(num.as_str() < "231") - 1
+    } else {
+        e + num.len() as i128 - 1
+    })
+}
+
+/// `Decimal.ln` (`base10` false) and `Decimal.log10` of a positive finite
+/// value.
+fn log(x: &Fin, c: &CtxP, sig: &mut u16, base10: bool) -> Option<Fin> {
+    let p = c.prec;
+    if p > TRANSCENDENTAL_PREC || x.sign == 1 || x.is_zero() {
+        return None;
+    }
+    if base10 {
+        // A power of ten: its exponent, exactly.
+        let d = x.coef.to_digits();
+        if d.starts_with('1') && d.bytes().skip(1).all(|b| b == b'0') {
+            return finish_approx(&BigInt::from(x.adjusted()), 0, c, sig);
+        }
+    }
+    let v = BigInt::from(x.coef.to_big());
+    let mut places = p - log_exp_bound(x, base10)? + 2;
+    let coeff = loop {
+        let coeff = if base10 {
+            dlog10(&v, i128::from(x.exp), places)?
+        } else {
+            dlog(&v, i128::from(x.exp), places)?
+        };
+        if settles(&coeff, p)? {
+            break coeff;
+        }
+        places += 3;
+    };
+    finish_approx(&coeff, -places, c, sig)
+}
+
+/// `Decimal.remainder_near` for finite operands: `None` where the method
+/// raises (a zero divisor, a quotient past the precision).
+fn remainder_near(x: &Fin, y: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    if y.is_zero() {
+        return None;
+    }
+    let ideal = i128::from(x.exp.min(y.exp));
+    if x.is_zero() {
+        return fix(Fin::new(x.sign, Coef::ZERO, ideal)?, c, sig);
+    }
+    let expdiff = x.adjusted() - y.adjusted();
+    if expdiff > c.prec {
+        return None;
+    }
+    if expdiff <= -2 {
+        // `abs(x / y) < 0.1`: the remainder is `x`.
+        return fix(rescale(x, ideal, c.round)?, c, sig);
+    }
+    let (mut a, mut b) = (x.coef.clone(), y.coef.clone());
+    if x.exp >= y.exp {
+        a = a.mul_pow10(x.exp.abs_diff(y.exp))?;
+    } else {
+        b = b.mul_pow10(x.exp.abs_diff(y.exp))?;
+    }
+    let (mut q, mut r) = a.divrem(&b);
+    // The nearest multiple, an even quotient on a tie: a remainder past
+    // half of `y` crosses to the other side.
+    let twice = r.add(&r);
+    let twice = if q.rem_small(2) == 1 {
+        twice.incr()
+    } else {
+        twice
+    };
+    let mut sign = x.sign;
+    if twice.cmp(&b) == Ordering::Greater {
+        r = b.sub(&r);
+        q = q.incr();
+        sign ^= 1;
+    }
+    if i128::from(q.ndigits()) > c.prec {
+        return None;
+    }
+    fix(Fin::new(sign, r, ideal)?, c, sig)
+}
+
+/// `Decimal.next_plus` (`up`) and `next_minus` of a finite value: the
+/// value rounded toward the direction when the context can't hold it,
+/// else moved by less than its last place and rounded the same way. No
+/// flag is raised (the methods work on a copy of the context that ignores
+/// them all). `None` where a result would overflow.
+fn next_step(x: &Fin, c: &CtxP, up: bool) -> Option<Fin> {
+    let p = CtxP {
+        round: if up { Round::Ceiling } else { Round::Floor },
+        ..*c
+    };
+    let mut ignored = 0;
+    let fixed = fix(x.clone(), &p, &mut ignored)?;
+    if cmp(&fixed, x)? != Ordering::Equal {
+        return Some(fixed);
+    }
+    let tiny = Fin::new(u8::from(!up), Coef::S(1), p.etiny() - 1)?;
+    add(x, &tiny, &p, &mut ignored)
+}
+
+/// The flags `next_toward` raises for its finite result `ans`.
+fn next_toward_flags(ans: &Fin, c: &CtxP) -> u16 {
+    if ans.adjusted() >= c.emin {
+        return 0;
+    }
+    let mut sig = S_UNDERFLOW | S_SUBNORMAL | S_INEXACT | S_ROUNDED;
+    if ans.is_zero() {
+        sig |= S_CLAMPED;
+    }
+    sig
+}
+
+/// The integer a finite operand with a zero exponent holds, within
+/// `-limit..=limit` (`scaleb`'s, `shift`'s and `rotate`'s second
+/// operand): `None` where the methods raise.
+fn small_int(y: &Fin, limit: i128) -> Option<i128> {
+    if y.exp != 0 {
+        return None;
+    }
+    let Coef::S(v) = y.coef else { return None };
+    let v = i128::try_from(v).ok().filter(|v| *v <= limit)?;
+    Some(if y.sign == 1 { -v } else { v })
+}
+
+/// `Decimal.scaleb` for finite operands.
+fn scaleb(x: &Fin, y: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let n = small_int(y, 2 * (c.emax + c.prec))?;
+    fix(
+        Fin::new(x.sign, x.coef.clone(), i128::from(x.exp) + n)?,
+        c,
+        sig,
+    )
+}
+
+/// A coefficient's digits as exactly `prec` of them: zeros added on the
+/// left, or the leading digits past `prec` dropped (what `rotate`,
+/// `shift` and the logical operations start from).
+fn digits_to_prec(coef: &Coef, prec: i128) -> Option<Vec<u8>> {
+    let prec = usize::try_from(prec)
+        .ok()
+        .filter(|p| *p as u64 <= MAX_DIGITS)?;
+    let d = coef.to_digits().into_bytes();
+    Some(if d.len() >= prec {
+        d[d.len() - prec..].to_vec()
+    } else {
+        let mut v = vec![b'0'; prec - d.len()];
+        v.extend_from_slice(&d);
+        v
+    })
+}
+
+/// `Decimal.rotate` (`rotate`) and `Decimal.shift` of a finite value by
+/// the digits count `y` holds, over the context's precision.
+fn rotate_shift(x: &Fin, y: &Fin, c: &CtxP, rotate: bool) -> Option<Fin> {
+    let n = small_int(y, c.prec)?;
+    let d = digits_to_prec(&x.coef, c.prec)?;
+    let len = d.len();
+    let out: Vec<u8> = if rotate {
+        // (`digits[n:] + digits[:n]`, a negative `n` counted from the end.)
+        let k = if n >= 0 {
+            n as usize
+        } else {
+            len - n.unsigned_abs() as usize
+        };
+        [&d[k..], &d[..k]].concat()
+    } else if n < 0 {
+        d[..len - n.unsigned_abs() as usize].to_vec()
+    } else {
+        // (Zeros come in on the right; the last `prec` digits stay.)
+        let n = n as usize;
+        let mut v = d[n..].to_vec();
+        v.resize(len, b'0');
+        v
+    };
+    let coef = if out.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&out)?
+    };
+    Some(Fin {
+        sign: x.sign,
+        coef,
+        exp: x.exp,
+    })
+}
+
+/// `Decimal.compare_total` for finite operands: the sign, then the value,
+/// then the exponent (reversed for negative values).
+fn compare_total(x: &Fin, y: &Fin) -> Option<Ordering> {
+    if x.sign != y.sign {
+        return Some(if x.sign == 1 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    Some(match cmp(x, y)? {
+        Ordering::Equal => {
+            let e = x.exp.cmp(&y.exp);
+            if x.sign == 1 {
+                e.reverse()
+            } else {
+                e
+            }
+        }
+        c => c,
+    })
+}
+
+/// A logical operand's digits over the context's precision
+/// (`Decimal._islogical` and `_fill_logical`): `None` for an operand the
+/// logical methods reject.
+fn logical_digits(x: &Fin, c: &CtxP) -> Option<Vec<u8>> {
+    if x.sign != 0 || x.exp != 0 {
+        return None;
+    }
+    let d = x.coef.to_digits();
+    if !d.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    digits_to_prec(&x.coef, c.prec)
+}
+
+/// `Decimal.logical_and` (`op` 0), `logical_or` (1) and `logical_xor`
+/// (2) of two logical operands.
+fn logical(x: &Fin, y: &Fin, c: &CtxP, op: u8) -> Option<Fin> {
+    let (a, b) = (logical_digits(x, c)?, logical_digits(y, c)?);
+    let out: Vec<u8> = a
+        .iter()
+        .zip(&b)
+        .map(|(p, q)| {
+            let (p, q) = (p - b'0', q - b'0');
+            b'0' + match op {
+                0 => p & q,
+                1 => p | q,
+                _ => p ^ q,
+            }
+        })
+        .collect();
+    let coef = if out.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&out)?
+    };
+    Some(Fin {
+        sign: 0,
+        coef,
+        exp: 0,
+    })
 }
 
 /// `Decimal._rescale` (quiet).
@@ -1315,9 +1944,20 @@ struct State {
     ctx_epoch: AtomicU64,
     /// The last context read (see [`State::read_ctx`]).
     ctx_cache: RefCell<Option<CtxCache>>,
+    /// The context [`State::current`] found last, with the `contextvars`
+    /// generation it was found under (see
+    /// `contextvars_native::generation`).
+    current_memo: RefCell<Option<(u64, Weak<PyInstance>)>>,
     /// The native `Decimal` methods (by address) → their [`SPECS`] index,
     /// for keyword calls from the dispatch loop (see [`method_kw`]).
     methods: HashMap<usize, usize>,
+    /// `DefaultContext`, `BasicContext` and `ExtendedContext` (held
+    /// weakly, as the classes are): `setcontext` installs a copy of one
+    /// of them, and a new context takes its defaults from the first.
+    templates: Vec<Weak<PyInstance>>,
+    /// The nine signals, in `_signals` order, each mapped to `False`:
+    /// what a new context's flags start as.
+    clear_flags: DictData,
 }
 
 const POOL_CAP: usize = 64;
@@ -1411,6 +2051,38 @@ const OWNER_CACHE: usize = 16;
 
 const C_DECIMAL: u8 = 0;
 const C_CONTEXT: u8 = 1;
+
+/// The native `Context.__setattr__`'s name, in storage of its own: a
+/// builtin whose name is this very string is that method (see
+/// [`is_setattr_hook`]).
+static CTX_SETATTR: [u8; 11] = *b"__setattr__";
+
+/// Whether `b` is the native `Context.__setattr__`, which compiled code
+/// calls in place (see [`setattr_fast`]).
+pub(crate) fn is_setattr_hook(b: &BuiltinFn) -> bool {
+    std::ptr::eq(b.name.as_ptr(), CTX_SETATTR.as_ptr())
+}
+
+/// The largest precision and exponent a context takes (`MAX_PREC` and
+/// `MAX_EMAX`, and `-MIN_EMIN`).
+const CTX_CAP: i64 = if cfg!(target_pointer_width = "64") {
+    999_999_999_999_999_999
+} else {
+    425_000_000
+};
+
+/// `object.__setattr__(inst, name, value)` for a plain instance
+/// attribute: no descriptor or hook is consulted.
+fn store_attr(inst: &PyInstance, name: &SharedStr, value: Object) {
+    let old = match inst.split_store(name, value) {
+        Ok(old) => old,
+        Err(value) => inst
+            .dict_cell()
+            .borrow_mut()
+            .insert(DictKey(Object::Str(name.clone())), value),
+    };
+    drop(old);
+}
 
 /// The [`State`] a class marked by [`install`] carries in its
 /// `native_ext` slot.
@@ -1575,8 +2247,10 @@ impl State {
             drop(Rc::into_arc(inst));
         }
         let cls = self.decimal.upgrade()?;
-        let mut i = PyInstance::new(cls);
-        *i.slots.get_mut() = SlotStorage::from_packed(PackedSlots::new_decimal(parts));
+        let i = PyInstance::with_slots(
+            cls,
+            SlotStorage::from_packed(PackedSlots::new_decimal(parts)),
+        );
         Some(Object::Instance(Rc::new(i)))
     }
 
@@ -1584,15 +2258,17 @@ impl State {
     fn make_fixed(&self, d: &Fin) -> Option<Object> {
         let cls = self.decimal.upgrade()?;
         let digits = Object::Str(d.coef.with_digits(SharedStr::from_ascii));
-        let mut i = PyInstance::new(cls);
-        *i.slots.get_mut() = SlotStorage::from_layout(
-            self.layout.clone(),
-            vec![
-                Object::Int(i64::from(d.sign)),
-                digits,
-                Object::Int(d.exp),
-                Object::Bool(false),
-            ],
+        let i = PyInstance::with_slots(
+            cls,
+            SlotStorage::from_layout(
+                self.layout.clone(),
+                vec![
+                    Object::Int(i64::from(d.sign)),
+                    digits,
+                    Object::Int(d.exp),
+                    Object::Bool(false),
+                ],
+            ),
         );
         Some(Object::Instance(Rc::new(i)))
     }
@@ -1626,13 +2302,230 @@ impl State {
     /// A new exact `Decimal` with the slot values `v` (a copy).
     fn make_raw(&self, v: [Object; 4]) -> Option<Object> {
         let cls = self.decimal.upgrade()?;
-        let mut i = PyInstance::new(cls);
-        *i.slots.get_mut() = SlotStorage::from_layout(self.layout.clone(), v.to_vec());
+        let i = PyInstance::with_slots(
+            cls,
+            SlotStorage::from_layout(self.layout.clone(), v.to_vec()),
+        );
         Some(Object::Instance(Rc::new(i)))
     }
 
     fn signal(&self, bit: usize) -> &Object {
         &self.signals[bit]
+    }
+
+    /// The `_signals` position of the signal class `key`.
+    fn signal_bit(&self, key: &Object) -> Option<usize> {
+        let Object::Type(t) = key else { return None };
+        self.signals
+            .iter()
+            .position(|s| matches!(s, Object::Type(w) if Rc::ptr_eq(w, t)))
+    }
+
+    /// Whether `map`'s keys are exactly the nine signals (what
+    /// `Context._set_signal_dict` checks of a mapping).
+    fn exact_signals(&self, map: &DictData) -> bool {
+        if map.len() != N_SIGNALS {
+            return false;
+        }
+        // (Usually in `_signals` order, as every mapping made here is.)
+        let ordered = (0..N_SIGNALS).all(|i| {
+            matches!(
+                (map.get_index(i), &self.signals[i]),
+                (Some((DictKey(Object::Type(k)), _)), Object::Type(w)) if Rc::ptr_eq(k, w)
+            )
+        });
+        ordered
+            || (0..N_SIGNALS).all(|i| {
+                map.get_index(i)
+                    .is_some_and(|(k, _)| self.signal_bit(&k.0).is_some())
+            })
+    }
+
+    /// The mapping of the exact `SignalDict` `d` while it is usable
+    /// (`SignalDict._check_valid`): it holds entries, and its owner is
+    /// alive.
+    fn valid_signal_map<'a>(&self, d: &'a PyInstance) -> Option<&'a Rc<RefCell<DictData>>> {
+        if !std::ptr::eq(d.cls_raw(), self.signal_dict.as_ptr()) {
+            return None;
+        }
+        let Some(Object::Dict(map)) = d.native.get() else {
+            return None;
+        };
+        // SAFETY: a read that runs no code.
+        if unsafe { map.peek() }?.is_empty() {
+            return None;
+        }
+        let owner = d.attr_get_str(&self.names.owner)?;
+        match crate::stdlib::weakref_real::c_referent(&owner) {
+            Some(Some(_)) => Some(map),
+            _ => None,
+        }
+    }
+
+    /// `weakref.ref(ctx)`: what a context's mappings name it by.
+    fn owner_ref(ctx: &Rc<PyInstance>) -> Option<Object> {
+        crate::stdlib::weakref_real::ref_pure(&Object::Instance(ctx.clone()), None)
+    }
+
+    /// A mapping of the nine signals, in `_signals` order, each to
+    /// whether it is in `set` (by position): a copy of the all-clear
+    /// mapping, with the set ones raised.
+    fn signal_data(&self, set: u16) -> DictData {
+        let mut d = self.clear_flags.clone();
+        if set != 0 {
+            let m = d.map_mut_value_store();
+            for bit in 0..N_SIGNALS {
+                if set & (1 << bit) != 0 {
+                    if let Some((_, v)) = m.get_index_mut(bit) {
+                        *v = Object::Bool(true);
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// The mapping `Context.__init__` stores for a `flags` or `traps`
+    /// argument: a list of signals as `{signal: int(signal in list)}`, or
+    /// a mapping as [`Self::signal_dict_value`] takes it.
+    fn signal_arg(&self, ctx: &Rc<PyInstance>, o: &Object) -> Option<Object> {
+        match o {
+            Object::List(l) => {
+                let mut set = 0u16;
+                // SAFETY: a read that runs no code.
+                for item in unsafe { l.peek() }?.iter() {
+                    set |= 1 << self.signal_bit(item)?;
+                }
+                self.new_signal_dict(self.signal_data(set), Self::owner_ref(ctx)?)
+            }
+            _ => self.signal_dict_value(ctx, o),
+        }
+    }
+
+    /// The names of a context's attributes, in `Context.__init__`'s
+    /// order.
+    fn ctx_names(&self) -> [&SharedStr; 9] {
+        let n = &self.names;
+        [
+            &n.prec,
+            &n.rounding,
+            &n.emin,
+            &n.emax,
+            &n.capitals,
+            &n.clamp,
+            &n.ignored,
+            &n.traps,
+            &n.flags,
+        ]
+    }
+
+    /// What `Context.__setattr__` stores for the attribute at position
+    /// `field` of [`Self::ctx_names`] given `value`, where the method
+    /// only checks the value: an `int` in range for the five numeric
+    /// attributes, a rounding mode, the ignored-flags list, or a mapping
+    /// [`Self::signal_dict_value`] accepts. `None` for anything else (the
+    /// Python method raises or converts).
+    fn ctx_checked(&self, ctx: &Rc<PyInstance>, field: usize, value: &Object) -> Option<Object> {
+        let int = |lo: i64, hi: i64| matches!(value, Object::Int(v) if (lo..=hi).contains(v));
+        let fits = match field {
+            0 => int(1, CTX_CAP),
+            1 => round_of(value).is_some(),
+            2 => int(-CTX_CAP, 0),
+            3 => int(0, CTX_CAP),
+            4 | 5 => int(0, 1),
+            6 => !matches!(value, Object::BoundMethod(_)),
+            _ => return self.signal_dict_value(ctx, value),
+        };
+        fits.then(|| value.clone())
+    }
+
+    /// A new `SignalDict` over `data` whose `_owner` is `owner`
+    /// (`SignalDict(d)`, with the reference `Context._set_signal_dict`
+    /// gives it).
+    fn new_signal_dict(&self, data: DictData, owner: Object) -> Option<Object> {
+        let cls = self.signal_dict.upgrade()?;
+        let d = Rc::new(PyInstance::with_native(
+            cls,
+            Object::Dict(Rc::new(RefCell::new(data))),
+        ));
+        store_attr(&d, &self.names.owner, owner);
+        let d = Object::Instance(d);
+        crate::gc_trace::track(&d);
+        Some(d)
+    }
+
+    /// What `ctx.flags = d` (or `traps`) stores when
+    /// `Context._set_signal_dict` accepts `d` on its checks alone: a
+    /// usable `SignalDict` as it is, or a new one over a plain `dict` of
+    /// the nine signals. `None` for anything else (the Python method
+    /// converts or raises).
+    fn signal_dict_value(&self, ctx: &Rc<PyInstance>, d: &Object) -> Option<Object> {
+        match d {
+            Object::Instance(i) => {
+                let map = self.valid_signal_map(i)?;
+                // SAFETY: a read that runs no code.
+                self.exact_signals(unsafe { map.peek() }?)
+                    .then(|| d.clone())
+            }
+            Object::Dict(map) => {
+                // SAFETY: as above; the copy is taken before anything
+                // else runs.
+                let data = unsafe { map.peek() }?;
+                if !self.exact_signals(data) {
+                    return None;
+                }
+                self.new_signal_dict(data.clone(), Self::owner_ref(ctx)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a context's attributes may be stored in place: a plain
+    /// instance, with nothing watching its dictionary.
+    fn ctx_storable(ctx: &PyInstance) -> bool {
+        ctx.native.get().is_none()
+            && ctx.c_body.get() == 0
+            && !crate::object::exotic_str_keys_possible()
+            && !crate::capi_watchers::dicts_active()
+    }
+
+    /// `Context.__setattr__(ctx, name, value)` where the method only
+    /// checks the value and stores it (see [`Self::ctx_checked`]). `None`
+    /// stores nothing (the Python method raises or converts).
+    fn ctx_store(&self, ctx: &Rc<PyInstance>, name: &str, value: &Object) -> Option<()> {
+        if !Self::ctx_storable(ctx) {
+            return None;
+        }
+        let field = match name {
+            "prec" => 0,
+            "rounding" => 1,
+            "Emin" => 2,
+            "Emax" => 3,
+            "capitals" => 4,
+            "clamp" => 5,
+            "_ignored_flags" => 6,
+            "traps" => 7,
+            "flags" => 8,
+            _ => return None,
+        };
+        let stored = self.ctx_checked(ctx, field, value)?;
+        store_attr(ctx, self.ctx_names()[field], stored);
+        self.ctx_epoch.fetch_add(1, Relaxed);
+        Some(())
+    }
+
+    /// A context's nine attribute values, in `Context.__init__`'s order,
+    /// however its attributes are laid out (`None` when one is missing).
+    fn ctx_values(&self, inst: &PyInstance) -> Option<[Object; 9]> {
+        // SAFETY: the values are cloned before anything else runs.
+        if let Some(v) = unsafe { self.ctx_fields(inst) } {
+            return Some(std::array::from_fn(|i| v[i].clone()));
+        }
+        let mut out: [Object; 9] = std::array::from_fn(|_| Object::None);
+        for (slot, name) in out.iter_mut().zip(self.ctx_names()) {
+            *slot = inst.attr_get_str(name)?;
+        }
+        Some(out)
     }
 
     /// Whether `d` (an exact `SignalDict`) names `ctx` as its live owner
@@ -1676,6 +2569,26 @@ impl State {
     /// (an exact `Context`): the thread's current `contextvars.Context`'s
     /// `_data[var]`.
     fn current(&self) -> Option<Rc<PyInstance>> {
+        // While the thread's current context and the mappings stand, the
+        // context found last.
+        let gen = crate::stdlib::contextvars_native::generation();
+        // SAFETY: a guard-free read that runs no code.
+        if let Some((g, w)) = unsafe { self.current_memo.peek() }.and_then(Option::as_ref) {
+            if *g == gen && gen != 0 {
+                if let Some(c) = w.upgrade() {
+                    return Some(c);
+                }
+            }
+        }
+        let c = self.current_lookup()?;
+        if let Ok(mut memo) = self.current_memo.try_borrow_mut() {
+            *memo = Some((gen, Rc::downgrade(&c)));
+        }
+        Some(c)
+    }
+
+    /// [`Self::current`] past its memo.
+    fn current_lookup(&self) -> Option<Rc<PyInstance>> {
         let data = crate::stdlib::contextvars_native::peek_current_data()?;
         // SAFETY: reads that run no code (the key is a plain instance,
         // which hashes and compares natively); the context is cloned
@@ -2041,6 +2954,15 @@ impl State {
                     }
                 }
             }
+        }
+        self.raise_flags(ctx, sig)
+    }
+
+    /// Set the flags of the conditions `sig` in the context, trapped or
+    /// not (`context.flags[signal] = 1`).
+    fn raise_flags(&self, ctx: &Ctx, sig: u16) -> Option<()> {
+        // SAFETY: as in `commit`.
+        unsafe {
             let flags = (*ctx.flags).peek_mut()?;
             for bit in 0..N_SIGNALS {
                 if sig & (1 << bit) != 0 {
@@ -2448,34 +3370,57 @@ fn d_abs(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     unary(&rest, x.sign == 1)
 }
 
-/// The comparison of the receiver with an exact `Decimal` or an `int`.
-fn compare_with(a: &[Object]) -> Option<Ordering> {
+/// The comparison of the finite value `x` with `other`, as
+/// `_convert_for_comparison` readies it: an exact `Decimal`, an `int`, or
+/// a finite `float`, compared by its exact value. A float records
+/// `FloatOperation` on the current context first: its flag alone for
+/// equality (`eq`), the signal for an ordering (trapped, the Python code
+/// raises).
+fn compare_operand(st: &State, x: &Fin, other: &Object, eq: bool) -> Option<Ordering> {
+    let y = match other {
+        Object::Float(f) => {
+            let y = from_f64(*f)?;
+            let ctx = st.resolve(None)?;
+            if eq {
+                st.raise_flags(&ctx, S_FLOATOP)?;
+            } else {
+                st.commit(&ctx, S_FLOATOP)?;
+            }
+            y
+        }
+        o => st.operand(o)?,
+    };
+    cmp(x, &y)
+}
+
+/// The comparison of the receiver with an exact `Decimal`, an `int` or a
+/// `float` (see [`compare_operand`]).
+fn compare_with(a: &[Object], eq: bool) -> Option<Ordering> {
     let (st, x) = recv(a, 3)?;
-    let y = st.operand(a.get(1)?)?;
     if arg(a, 2).is_some_and(|c| !matches!(c, Object::None)) {
         return None;
     }
-    cmp(&x, &y)
+    compare_operand(st, &x, a.get(1)?, eq)
 }
 
 fn d_eq(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)? == Ordering::Equal))
+    ok(Object::Bool(compare_with(a, true)? == Ordering::Equal))
 }
 
 fn d_lt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_lt()))
+    ok(Object::Bool(compare_with(a, false)?.is_lt()))
 }
 
 fn d_le(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_le()))
+    ok(Object::Bool(compare_with(a, false)?.is_le()))
 }
 
 fn d_gt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_gt()))
+    ok(Object::Bool(compare_with(a, false)?.is_gt()))
 }
 
 fn d_ge(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    ok(Object::Bool(compare_with(a)?.is_ge()))
+    ok(Object::Bool(compare_with(a, false)?.is_ge()))
 }
 
 fn d_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -2840,7 +3785,7 @@ fn d_as_integer_ratio(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     let mut n = x.coef.to_big();
     let d = if x.exp >= 0 {
-        n *= pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= MAX_DIGITS)?);
+        n *= &*pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= MAX_DIGITS)?);
         BigUint::from(1u32)
     } else {
         let k = x.exp.unsigned_abs();
@@ -2938,6 +3883,44 @@ pub(crate) fn construct_names(
     construct_value(st, value, context)
 }
 
+/// `Decimal((sign, digits, exponent))` for a finite value: an `int` sign
+/// of 0 or 1, a tuple or list of `int` digits, and an `int` exponent.
+/// `None` for anything else (a special value's letter, a `bool`, a
+/// value to reject).
+fn triple_fin(t: &[Object]) -> Option<Fin> {
+    let [Object::Int(sign @ 0..=1), digits, Object::Int(exp)] = t else {
+        return None;
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let mut push = |items: &[Object]| -> Option<()> {
+        for d in items {
+            let d = match d {
+                Object::Int(d @ 0..=9) => *d as u8,
+                Object::Bool(b) => u8::from(*b),
+                _ => return None,
+            };
+            text.push(b'0' + d);
+        }
+        Some(())
+    };
+    match digits {
+        Object::Tuple(items) => push(items)?,
+        // SAFETY: a read that runs no code.
+        Object::List(l) => push(unsafe { l.peek() }?)?,
+        _ => return None,
+    }
+    let coef = if text.is_empty() {
+        Coef::ZERO
+    } else {
+        Coef::parse(&text)?
+    };
+    Some(Fin {
+        sign: *sign as u8,
+        coef,
+        exp: *exp,
+    })
+}
+
 fn construct_value(
     st: &State,
     value: Option<&Object>,
@@ -2965,6 +3948,7 @@ fn construct_value(
             return ok(r);
         }
         Some(Object::Instance(i)) if st.is_decimal(i) => return ok(st.copy_of(i)?),
+        Some(Object::Tuple(t)) => triple_fin(t)?,
         Some(o) => int_fin(o)?,
     };
     // The context-free constructor's exact range.
@@ -3129,6 +4113,655 @@ fn c_to_sci_string(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let x = st.operand(a.get(1)?)?;
     let s = to_sci(&x, false, ctx.capitals);
     ok(Object::Str(SharedStr::from_ascii(&s)))
+}
+
+/// `Context.__setattr__(recv, name, value)` where it runs no Python code
+/// (see [`State::ctx_store`]): `true` once stored, `false` touching
+/// nothing.
+pub(crate) fn setattr_fast(recv: &Object, name: &Object, value: &Object) -> bool {
+    let (Object::Instance(inst), Object::Str(n)) = (recv, name) else {
+        return false;
+    };
+    let Some(st) = state_of(recv) else {
+        return false;
+    };
+    std::ptr::eq(inst.cls_raw(), st.context.as_ptr())
+        && st.ctx_store(inst, n.as_ref(), value).is_some()
+}
+
+/// `Decimal.sqrt(context=None)`.
+fn d_sqrt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    let mut sig = 0;
+    let r = sqrt(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.sqrt(a)`.
+fn c_sqrt(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    let mut sig = 0;
+    let r = sqrt(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `x * y + z` with the product exact (`Decimal.fma`'s finite case).
+fn fma(x: &Fin, y: &Fin, z: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let product = Fin::new(
+        x.sign ^ y.sign,
+        x.coef.mul(&y.coef)?,
+        i128::from(x.exp) + i128::from(y.exp),
+    )?;
+    add(&product, z, c, sig)
+}
+
+/// `Decimal.fma(other, third, context=None)`.
+fn d_fma(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 4)?;
+    let y = st.operand(a.get(1)?)?;
+    let z = st.operand(a.get(2)?)?;
+    let ctx = st.resolve(ctx_arg(a, 3))?;
+    let mut sig = 0;
+    let r = fma(&x, &y, &z, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.fma(a, b, c)`.
+fn c_fma(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 4, 4)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    let z = st.operand(a.get(3)?)?;
+    let mut sig = 0;
+    let r = fma(&x, &y, &z, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `Context.Etiny()`: `Emin - prec + 1`.
+fn c_etiny(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (_, ctx) = ctx_recv(a, 1, 1)?;
+    ok(Object::Int(i64::try_from(ctx.p.etiny()).ok()?))
+}
+
+/// `Context.Etop()`: `Emax - prec + 1`.
+fn c_etop(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (_, ctx) = ctx_recv(a, 1, 1)?;
+    ok(Object::Int(i64::try_from(ctx.p.etop()).ok()?))
+}
+
+/// A `Decimal` method of `(other, context=None)` that rounds its result
+/// under the context: `f(x, y)`.
+fn d_with_other(
+    a: &[Object],
+    f: impl FnOnce(&Fin, &Fin, &CtxP, &mut u16) -> Option<Fin>,
+) -> Option<Result<Object, RuntimeError>> {
+    binary(a, false, f)
+}
+
+fn d_remainder_near(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, remainder_near)
+}
+
+fn c_remainder_near(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, remainder_near)
+}
+
+fn d_scaleb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, scaleb)
+}
+
+fn c_scaleb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, scaleb)
+}
+
+fn d_rotate(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| rotate_shift(x, y, c, true))
+}
+
+fn c_rotate(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| rotate_shift(x, y, c, true))
+}
+
+fn d_shift(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| rotate_shift(x, y, c, false))
+}
+
+fn c_shift(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| rotate_shift(x, y, c, false))
+}
+
+fn d_logical_and(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 0))
+}
+
+fn c_logical_and(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 0))
+}
+
+fn d_logical_or(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 1))
+}
+
+fn c_logical_or(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 1))
+}
+
+fn d_logical_xor(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, _| logical(x, y, c, 2))
+}
+
+fn c_logical_xor(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, _| logical(x, y, c, 2))
+}
+
+/// `x ^ 111...1` over the precision (`logical_invert`).
+fn logical_invert(x: &Fin, c: &CtxP) -> Option<Fin> {
+    let prec = usize::try_from(c.prec)
+        .ok()
+        .filter(|p| *p as u64 <= MAX_DIGITS)?;
+    let ones = Fin {
+        sign: 0,
+        coef: Coef::parse(&vec![b'1'; prec])?,
+        exp: 0,
+    };
+    logical(x, &ones, c, 2)
+}
+
+fn d_logical_invert(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(st.make(&logical_invert(&x, &ctx.p)?)?)
+}
+
+fn c_logical_invert(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(st.make(&logical_invert(&x, &ctx.p)?)?)
+}
+
+/// `next_plus(context=None)` and `next_minus(context=None)`.
+fn d_next(a: &[Object], up: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(st.make(&next_step(&x, &ctx.p, up)?)?)
+}
+
+fn d_next_plus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_next(a, true)
+}
+
+fn d_next_minus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_next(a, false)
+}
+
+fn c_next(a: &[Object], up: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(st.make(&next_step(&x, &ctx.p, up)?)?)
+}
+
+fn c_next_plus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_next(a, true)
+}
+
+fn c_next_minus(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_next(a, false)
+}
+
+/// `next_toward`: a copy with the other's sign for equal values, else
+/// the next value toward it, with the flags its size calls for.
+fn next_toward(st: &State, ctx: &Ctx, x: &Fin, y: &Fin) -> Option<Object> {
+    let up = match cmp(x, y)? {
+        Ordering::Equal => {
+            return st.make(&Fin {
+                sign: y.sign,
+                coef: x.coef.clone(),
+                exp: x.exp,
+            })
+        }
+        Ordering::Less => true,
+        Ordering::Greater => false,
+    };
+    let ans = next_step(x, &ctx.p, up)?;
+    st.finish(ctx, next_toward_flags(&ans, &ctx.p), &ans)
+}
+
+fn d_next_toward(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 3)?;
+    let y = st.operand(a.get(1)?)?;
+    let ctx = st.resolve(ctx_arg(a, 2))?;
+    ok(next_toward(st, &ctx, &x, &y)?)
+}
+
+fn c_next_toward(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 3, 3)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    ok(next_toward(st, &ctx, &x, &y)?)
+}
+
+/// `logb`: the adjusted exponent of a nonzero value, as a `Decimal`.
+fn logb(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    if x.is_zero() {
+        return None;
+    }
+    let e = x.adjusted();
+    fix(
+        Fin {
+            sign: u8::from(e < 0),
+            coef: Coef::S(e.unsigned_abs()),
+            exp: 0,
+        },
+        c,
+        sig,
+    )
+}
+
+fn d_logb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    let mut sig = 0;
+    let r = logb(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+fn c_logb(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    let mut sig = 0;
+    let r = logb(&x, &ctx.p, &mut sig)?;
+    ok(st.finish(&ctx, sig, &r)?)
+}
+
+/// `number_class` of a finite value.
+fn number_class(x: &Fin, c: &CtxP) -> Object {
+    let name = match (x.is_zero(), x.adjusted() < c.emin, x.sign == 1) {
+        (true, _, false) => "+Zero",
+        (true, _, true) => "-Zero",
+        (false, true, false) => "+Subnormal",
+        (false, true, true) => "-Subnormal",
+        (false, false, false) => "+Normal",
+        (false, false, true) => "-Normal",
+    };
+    Object::from_static(name)
+}
+
+fn d_number_class(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    if x.is_zero() {
+        // (A zero's class needs no context, and the method reads none.)
+        return ok(Object::from_static(if x.sign == 1 {
+            "-Zero"
+        } else {
+            "+Zero"
+        }));
+    }
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(number_class(&x, &ctx.p))
+}
+
+fn c_number_class(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(number_class(&x, &ctx.p))
+}
+
+/// An ordering as the `Decimal` `-1`, `0` or `1`.
+fn ordering_decimal(st: &State, c: Ordering) -> Option<Object> {
+    let v = match c {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    st.make(&int_fin(&Object::Int(v))?)
+}
+
+/// `compare_total(other, context=None)` and `compare_total_mag`
+/// (`mag`): the context isn't read.
+fn d_compare_total_impl(a: &[Object], mag: bool) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 3)?;
+    let y = st.operand(a.get(1)?)?;
+    let c = if mag {
+        compare_total(&x.abs(), &y.abs())?
+    } else {
+        compare_total(&x, &y)?
+    };
+    ok(ordering_decimal(st, c)?)
+}
+
+fn d_compare_total(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_compare_total_impl(a, false)
+}
+
+fn d_compare_total_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_compare_total_impl(a, true)
+}
+
+fn c_compare_total_impl(a: &[Object], mag: bool) -> Option<Result<Object, RuntimeError>> {
+    if a.len() != 3 {
+        return None;
+    }
+    let st = state_of(a.first()?)?;
+    let x = st.operand(a.get(1)?)?;
+    let y = st.operand(a.get(2)?)?;
+    let c = if mag {
+        compare_total(&x.abs(), &y.abs())?
+    } else {
+        compare_total(&x, &y)?
+    };
+    ok(ordering_decimal(st, c)?)
+}
+
+fn c_compare_total(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_compare_total_impl(a, false)
+}
+
+fn c_compare_total_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_compare_total_impl(a, true)
+}
+
+/// `max_mag` (`want_max`) and `min_mag`: the operand of the larger (or
+/// smaller) magnitude, the total order settling a tie, rounded under the
+/// context.
+fn mag_pick(x: Fin, y: Fin, c: &CtxP, sig: &mut u16, want_max: bool) -> Option<Fin> {
+    let mut order = cmp(&x.abs(), &y.abs())?;
+    if order == Ordering::Equal {
+        order = compare_total(&x, &y)?;
+    }
+    let pick_y = (order == Ordering::Less) == want_max;
+    fix(if pick_y { y } else { x }, c, sig)
+}
+
+fn d_max_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, true))
+}
+
+fn d_min_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_with_other(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, false))
+}
+
+fn c_max_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, true))
+}
+
+fn c_min_mag(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_binary(a, |x, y, c, s| mag_pick(x.clone(), y.clone(), c, s, false))
+}
+
+/// `exp`, `ln` and `log10` of `x` under `ctx` (`which` 0, 1, 2), with the
+/// exact answers the methods return as they are: `exp(0)` is `1`, and
+/// `ln(1)` is `0`.
+fn transcendental(st: &State, ctx: &Ctx, x: &Fin, which: u8) -> Option<Object> {
+    let exact = |v: i64| st.make(&int_fin(&Object::Int(v))?);
+    let mut sig = 0;
+    let r = match which {
+        0 if x.is_zero() => return exact(1),
+        0 => exp(x, &ctx.p, &mut sig)?,
+        1 if cmp(x, &int_fin(&Object::Int(1))?)? == Ordering::Equal => return exact(0),
+        1 => log(x, &ctx.p, &mut sig, false)?,
+        _ => log(x, &ctx.p, &mut sig, true)?,
+    };
+    st.finish(ctx, sig, &r)
+}
+
+fn d_transcendental(a: &[Object], which: u8) -> Option<Result<Object, RuntimeError>> {
+    let (st, x) = recv(a, 2)?;
+    let ctx = st.resolve(ctx_arg(a, 1))?;
+    ok(transcendental(st, &ctx, &x, which)?)
+}
+
+fn c_transcendental(a: &[Object], which: u8) -> Option<Result<Object, RuntimeError>> {
+    let (st, ctx) = ctx_recv(a, 2, 2)?;
+    let x = st.operand(a.get(1)?)?;
+    ok(transcendental(st, &ctx, &x, which)?)
+}
+
+fn d_exp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 0)
+}
+
+fn d_ln(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 1)
+}
+
+fn d_log10(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    d_transcendental(a, 2)
+}
+
+fn c_exp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 0)
+}
+
+fn c_ln(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 1)
+}
+
+fn c_log10(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    c_transcendental(a, 2)
+}
+
+/// `radix()`: `Decimal(10)`.
+fn d_radix(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = a else { return None };
+    let st = state_of(recv)?;
+    ok(st.make(&int_fin(&Object::Int(10))?)?)
+}
+
+fn c_setattr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, name, value] = a else { return None };
+    setattr_fast(recv, name, value).then(|| Ok(Object::None))
+}
+
+/// `Context.copy()` (and `__copy__()`): a new exact `Context` holding the
+/// source's values, with flag and trap mappings of its own.
+fn c_copy(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(src)] = a else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if !std::ptr::eq(src.cls_raw(), st.context.as_ptr())
+        || crate::object::exotic_str_keys_possible()
+        || crate::capi_watchers::dicts_active()
+    {
+        return None;
+    }
+    let map_of = |o: &Object| -> Option<DictData> {
+        let Object::Instance(d) = o else { return None };
+        if !std::ptr::eq(d.cls_raw(), st.signal_dict.as_ptr()) {
+            return None;
+        }
+        let Some(Object::Dict(m)) = d.native.get() else {
+            return None;
+        };
+        // SAFETY: a read that runs no code.
+        Some(unsafe { m.peek() }?.clone())
+    };
+    let mut values = st.ctx_values(src)?;
+    let (traps, flags) = (map_of(&values[7])?, map_of(&values[8])?);
+    let nc = PyInstance::new_deferred(st.context.upgrade()?);
+    let owner = State::owner_ref(&nc)?;
+    values[7] = st.new_signal_dict(traps, owner.clone())?;
+    values[8] = st.new_signal_dict(flags, owner)?;
+    for (name, value) in st.ctx_names().into_iter().zip(values) {
+        store_attr(&nc, name, value);
+    }
+    st.ctx_epoch.fetch_add(1, Relaxed);
+    ok(Object::Instance(nc))
+}
+
+/// `Context.__init__(self, prec=None, rounding=None, Emin=None,
+/// Emax=None, capitals=None, clamp=None, flags=None, traps=None)` of an
+/// exact `Context`: every attribute stored in the method's order, an
+/// omitted one from `DefaultContext`, each value checked as
+/// `Context.__setattr__` checks it. `None` stores nothing (the Python
+/// method raises or converts).
+fn c_init(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, given) = a.split_first()?;
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if given.len() > 8
+        || !std::ptr::eq(inst.cls_raw(), st.context.as_ptr())
+        || !State::ctx_storable(inst)
+    {
+        return None;
+    }
+    let dc = st.templates.first()?.upgrade()?;
+    let given = |i: usize| match given.get(i) {
+        None | Some(Object::Unbound | Object::None) => None,
+        Some(o) => Some(o),
+    };
+    let defaults = st.ctx_values(&dc)?;
+    let owner = State::owner_ref(inst)?;
+    let mut values: Vec<Object> = Vec::with_capacity(9);
+    for (field, default) in defaults[..6].iter().enumerate() {
+        values.push(st.ctx_checked(inst, field, given(field).unwrap_or(default))?);
+    }
+    values.push(Object::new_list(Vec::new()));
+    let traps = match given(7) {
+        // (`dc.traps.copy()`, checked and wrapped as any mapping is.)
+        None => {
+            let Object::Instance(t) = &defaults[7] else {
+                return None;
+            };
+            // SAFETY: a read that runs no code; the copy is taken before
+            // anything else runs.
+            let data = unsafe { st.valid_signal_map(t)?.peek() }?;
+            if !st.exact_signals(data) {
+                return None;
+            }
+            st.new_signal_dict(data.clone(), owner.clone())?
+        }
+        Some(o) => st.signal_arg(inst, o)?,
+    };
+    let flags = match given(6) {
+        None => st.new_signal_dict(st.signal_data(0), owner)?,
+        Some(o) => st.signal_arg(inst, o)?,
+    };
+    values.push(traps);
+    values.push(flags);
+    for (name, value) in st.ctx_names().into_iter().zip(values) {
+        store_attr(inst, name, value);
+    }
+    st.ctx_epoch.fetch_add(1, Relaxed);
+    ok(Object::None)
+}
+
+/// `setcontext(context)` for an exact `Context` that isn't one of the
+/// three templates (which the Python function copies first).
+fn m_setcontext(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [c @ Object::Instance(i)] = a else {
+        return None;
+    };
+    let st = state_of(c)?;
+    if !std::ptr::eq(i.cls_raw(), st.context.as_ptr())
+        || st
+            .templates
+            .iter()
+            .any(|t| std::ptr::eq(t.as_ptr(), Rc::as_ptr(i)))
+    {
+        return None;
+    }
+    crate::stdlib::contextvars_native::set_untokened(&st.var, c.clone())?;
+    ok(Object::None)
+}
+
+/// `clear_flags()` (`field` 8) and `clear_traps()` (`field` 7): every
+/// entry of the context's mapping set to `False`.
+fn ctx_clear(a: &[Object], field: usize) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(inst)] = a else {
+        return None;
+    };
+    let st = state_of(recv)?;
+    if !std::ptr::eq(inst.cls_raw(), st.context.as_ptr()) {
+        return None;
+    }
+    let values = st.ctx_values(inst)?;
+    let Object::Instance(d) = &values[field] else {
+        return None;
+    };
+    // SAFETY: reads and in-place stores that run no code (the displaced
+    // values are checked to be ints or bools first).
+    unsafe {
+        let data = st.valid_signal_map(d)?.peek_mut()?;
+        if !st.exact_signals(data)
+            || !(0..N_SIGNALS).all(|i| {
+                matches!(
+                    data.get_index(i),
+                    Some((_, Object::Bool(_) | Object::Int(_)))
+                )
+            })
+        {
+            return None;
+        }
+        let m = data.map_mut_value_store();
+        for i in 0..N_SIGNALS {
+            if let Some((_, v)) = m.get_index_mut(i) {
+                *v = Object::Bool(false);
+            }
+        }
+    }
+    ok(Object::None)
+}
+
+fn c_clear_flags(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_clear(a, 8)
+}
+
+fn c_clear_traps(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    ctx_clear(a, 7)
+}
+
+/// The state and usable mapping of the exact `SignalDict` `d`.
+fn sd_recv(d: &PyInstance) -> Option<(&State, &Rc<RefCell<DictData>>)> {
+    let st = state_of_cls(d.cls_raw())?;
+    Some((st, st.valid_signal_map(d)?))
+}
+
+/// `SignalDict.__getitem__(self, signal)` of a usable mapping.
+fn sd_getitem(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(d), key] = a else {
+        return None;
+    };
+    let (st, map) = sd_recv(d)?;
+    let bit = st.signal_bit(key)?;
+    // SAFETY: a read that runs no code (a class hashes and compares
+    // natively).
+    let v = st.signal_entry(unsafe { map.peek() }?, bit)?.clone();
+    ok(v)
+}
+
+/// `SignalDict.__setitem__(self, signal, value)` of a usable mapping,
+/// for an `int` or `bool` value: the entry becomes `bool(value)`.
+fn sd_setitem(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(d), key, value] = a else {
+        return None;
+    };
+    let (st, map) = sd_recv(d)?;
+    let bit = st.signal_bit(key)?;
+    let truth = match value {
+        Object::Bool(b) => *b,
+        Object::Int(v) => *v != 0,
+        _ => return None,
+    };
+    // SAFETY: as in `sd_getitem`; the displaced value is an int or bool.
+    unsafe {
+        let data = map.peek_mut()?;
+        let i = st.signal_index(data, bit)?;
+        if !matches!(
+            data.get_index(i),
+            Some((_, Object::Bool(_) | Object::Int(_)))
+        ) {
+            return None;
+        }
+        if let Some((_, v)) = data.map_mut_value_store().get_index_mut(i) {
+            *v = Object::Bool(truth);
+        }
+    }
+    ok(Object::None)
 }
 
 /// `create_decimal(num='0')`: the conversion, then `_fix` under the
@@ -3563,7 +5196,7 @@ pub(crate) fn leaf_hash(i: &PyInstance) -> Option<i64> {
 
 #[inline]
 fn sealed(st: &State, cls: &TypeObject) -> bool {
-    cls.attr_version.get() == st.sealed
+    cls.attr_version.peek() == st.sealed
 }
 
 /// `a OP b` for an exact `Decimal` left operand, or `None` (full path).
@@ -3652,14 +5285,27 @@ pub(crate) fn leaf_compare(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::CompareKind as C;
-    let (Object::Instance(i), Object::Instance(j)) = (a, b) else {
+    let Object::Instance(i) = a else {
         return None;
     };
     let st = state_of_cls(i.cls_raw())?;
-    if !st.is_decimal(i) || !st.is_decimal(j) || !sealed(st, i.cls_raw()) {
+    if !st.is_decimal(i) || !sealed(st, i.cls_raw()) {
         return None;
     }
-    let o = cmp(&st.fin_of(i)?, &st.fin_of(j)?)?;
+    let o = match b {
+        Object::Instance(j) => {
+            if !st.is_decimal(j) {
+                return None;
+            }
+            cmp(&st.fin_of(i)?, &st.fin_of(j)?)?
+        }
+        // (An `int` or a `float`, as the methods take them.)
+        Object::Int(_) | Object::Bool(_) | Object::Long(_) | Object::Float(_) => {
+            let eq = matches!(op, C::Eq | C::NotEq);
+            compare_operand(st, &st.fin_of(i)?, b, eq)?
+        }
+        _ => return None,
+    };
     Some(Ok(Object::Bool(match op {
         C::Eq => o.is_eq(),
         C::NotEq => !o.is_eq(),
@@ -3672,6 +5318,18 @@ pub(crate) fn leaf_compare(
 
 // ---------------------------------------------------------------------
 // Installation.
+
+/// Give the native `builtin` the docstring and the `__module__` of
+/// `orig`, the Python function it stands in for (so `help` describes it,
+/// and `doctest` still finds its examples under the module).
+fn carry_doc(builtin: &Object, orig: &Object) {
+    if let Ok(doc @ Object::Str(_)) = with_interp(|i| i.load_attr(orig, "__doc__")) {
+        crate::descr_registry::register_doc(builtin, doc);
+    }
+    if let Ok(module @ Object::Str(_)) = with_interp(|i| i.load_attr(orig, "__module__")) {
+        crate::descr_registry::set_builtin_module(builtin, module);
+    }
+}
 
 fn with_interp<R>(
     f: impl FnOnce(&mut crate::Interpreter) -> Result<R, RuntimeError>,
@@ -3963,6 +5621,107 @@ const SPECS: &[Spec] = &[
         d_is_subnormal,
         "($self, /, context=None)"
     ),
+    spec!(
+        D,
+        "remainder_near",
+        ["other", "context"],
+        d_remainder_near,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "scaleb",
+        ["other", "context"],
+        d_scaleb,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "rotate",
+        ["other", "context"],
+        d_rotate,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "shift",
+        ["other", "context"],
+        d_shift,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_and",
+        ["other", "context"],
+        d_logical_and,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_or",
+        ["other", "context"],
+        d_logical_or,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "logical_xor",
+        ["other", "context"],
+        d_logical_xor,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "logical_invert", ["context"], d_logical_invert, "($self, /, context=None)"),
+    spec!(D, "next_plus", ["context"], d_next_plus, "($self, /, context=None)"),
+    spec!(D, "next_minus", ["context"], d_next_minus, "($self, /, context=None)"),
+    spec!(
+        D,
+        "next_toward",
+        ["other", "context"],
+        d_next_toward,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "logb", ["context"], d_logb, "($self, /, context=None)"),
+    spec!(D, "number_class", ["context"], d_number_class, "($self, /, context=None)"),
+    spec!(
+        D,
+        "compare_total",
+        ["other", "context"],
+        d_compare_total,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "compare_total_mag",
+        ["other", "context"],
+        d_compare_total_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "max_mag",
+        ["other", "context"],
+        d_max_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(
+        D,
+        "min_mag",
+        ["other", "context"],
+        d_min_mag,
+        "($self, /, other, context=None)"
+    ),
+    spec!(D, "radix", [], d_radix, "($self, /)"),
+    spec!(D, "exp", ["context"], d_exp, "($self, /, context=None)"),
+    spec!(D, "ln", ["context"], d_ln, "($self, /, context=None)"),
+    spec!(D, "log10", ["context"], d_log10, "($self, /, context=None)"),
+    spec!(D, "sqrt", ["context"], d_sqrt, "($self, /, context=None)"),
+    spec!(
+        D,
+        "fma",
+        ["other", "third", "context"],
+        d_fma,
+        "($self, /, other, third, context=None)"
+    ),
     spec!(D, "as_tuple", [], d_as_tuple, "($self, /)"),
     spec!(D, "as_integer_ratio", [], d_as_integer_ratio, "($self, /)"),
     spec!(
@@ -4043,6 +5802,42 @@ const SPECS: &[Spec] = &[
         c_create_decimal_from_float,
         "($self, f, /)"
     ),
+    spec!(
+        CX,
+        "__init__",
+        ["prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps"],
+        c_init,
+        "($self, /, prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)"
+    ),
+    spec!(CX, "remainder_near", [], c_remainder_near, "($self, a, b, /)"),
+    spec!(CX, "scaleb", [], c_scaleb, "($self, a, b, /)"),
+    spec!(CX, "rotate", [], c_rotate, "($self, a, b, /)"),
+    spec!(CX, "shift", [], c_shift, "($self, a, b, /)"),
+    spec!(CX, "logical_and", [], c_logical_and, "($self, a, b, /)"),
+    spec!(CX, "logical_or", [], c_logical_or, "($self, a, b, /)"),
+    spec!(CX, "logical_xor", [], c_logical_xor, "($self, a, b, /)"),
+    spec!(CX, "logical_invert", [], c_logical_invert, "($self, a, /)"),
+    spec!(CX, "next_plus", [], c_next_plus, "($self, a, /)"),
+    spec!(CX, "next_minus", [], c_next_minus, "($self, a, /)"),
+    spec!(CX, "next_toward", [], c_next_toward, "($self, a, b, /)"),
+    spec!(CX, "logb", [], c_logb, "($self, a, /)"),
+    spec!(CX, "number_class", [], c_number_class, "($self, a, /)"),
+    spec!(CX, "compare_total", [], c_compare_total, "($self, a, b, /)"),
+    spec!(CX, "compare_total_mag", [], c_compare_total_mag, "($self, a, b, /)"),
+    spec!(CX, "max_mag", [], c_max_mag, "($self, a, b, /)"),
+    spec!(CX, "min_mag", [], c_min_mag, "($self, a, b, /)"),
+    spec!(CX, "radix", [], d_radix, "($self, /)"),
+    spec!(CX, "exp", [], c_exp, "($self, a, /)"),
+    spec!(CX, "ln", [], c_ln, "($self, a, /)"),
+    spec!(CX, "log10", [], c_log10, "($self, a, /)"),
+    spec!(CX, "sqrt", [], c_sqrt, "($self, a, /)"),
+    spec!(CX, "fma", [], c_fma, "($self, a, b, c, /)"),
+    spec!(CX, "Etiny", [], c_etiny, "($self, /)"),
+    spec!(CX, "Etop", [], c_etop, "($self, /)"),
+    spec!(CX, "copy", [], c_copy, "($self, /)"),
+    spec!(CX, "__copy__", [], c_copy, "($self, /)"),
+    spec!(CX, "clear_flags", [], c_clear_flags, "($self, /)"),
+    spec!(CX, "clear_traps", [], c_clear_traps, "($self, /)"),
 ];
 
 /// A keyword call of a native method: the positional argument list
@@ -4073,10 +5868,30 @@ fn kw_positional(params: &[&str], a: &[Object], kw: &[(String, Object)]) -> Opti
 /// native `getcontext` (or `None` when the classes were already
 /// installed).
 pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(dec), Object::Type(ctx), Object::Type(sd), Object::Type(dt), Object::List(signals), var, _, Object::Tuple(roundings), getcontext] =
+    let [Object::Type(dec), Object::Type(ctx), Object::Type(sd), Object::Type(dt), Object::List(signals), var, extra, Object::Tuple(roundings), getcontext] =
         args
     else {
         return Err(type_error("install() expects the decimal classes"));
+    };
+    // `(setcontext, DefaultContext, BasicContext, ExtendedContext)`.
+    let (setcontext, templates) = match extra {
+        Object::Tuple(t) => {
+            let mut items = t.iter();
+            let f = items.next().cloned();
+            let templates: Vec<Weak<PyInstance>> = items
+                .filter_map(|o| match o {
+                    Object::Instance(i) => Some(Rc::downgrade(i)),
+                    _ => None,
+                })
+                .collect();
+            if templates.len() != 3 {
+                return Err(type_error(
+                    "install(): expected the three template contexts",
+                ));
+            }
+            (f, templates)
+        }
+        _ => (None, Vec::new()),
     };
     let roundings: Vec<SharedStr> = roundings
         .iter()
@@ -4129,7 +5944,6 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         context: Rc::downgrade(ctx),
         signal_dict: Rc::downgrade(sd),
         decimal_tuple: Rc::downgrade(dt),
-        signals,
         var: var.clone(),
         roundings,
         names,
@@ -4143,7 +5957,17 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         ctx_keys: AtomicUsize::new(0),
         ctx_epoch: AtomicU64::new(1),
         ctx_cache: RefCell::new(None),
+        current_memo: RefCell::new(None),
         methods: HashMap::new(),
+        templates,
+        clear_flags: {
+            let mut d = DictData::default();
+            for s in &signals {
+                d.insert(DictKey(s.clone()), Object::Bool(false));
+            }
+            d
+        },
+        signals,
     };
     // The natives go in first, then the class version they leave is the
     // sealed one.
@@ -4189,6 +6013,9 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         let value = Object::Builtin(b.clone());
         crate::descr_registry::register_text_signature(&value, spec.sig);
+        if let Some(replaced) = state.orig.get(&key) {
+            carry_doc(&value, replaced);
+        }
         let value = if spec.classmethod {
             Object::ClassMethod(crate::object::MethodWrapper::new(value))
         } else {
@@ -4202,13 +6029,67 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .borrow_mut()
             .insert(DictKey(Object::Str(interned(name))), value);
     }
+    // `Context.__setattr__` and the signal mappings' item methods: the
+    // native half, or the Python method each replaces.
+    let hand: [(
+        &Rc<TypeObject>,
+        &'static str,
+        &'static str,
+        Fast,
+        &'static str,
+    ); 3] = [
+        (
+            ctx,
+            "__setattr__",
+            std::str::from_utf8(&CTX_SETATTR).expect("ASCII"),
+            c_setattr,
+            "($self, name, value, /)",
+        ),
+        (
+            sd,
+            "__getitem__",
+            "__getitem__",
+            sd_getitem,
+            "($self, key, /)",
+        ),
+        (
+            sd,
+            "__setitem__",
+            "__setitem__",
+            sd_setitem,
+            "($self, key, value, /)",
+        ),
+    ];
+    for (cls, name, own_name, fast, sig) in hand {
+        let Some(orig) = cls.dict.borrow().get(&crate::object::StrKey(name)).cloned() else {
+            return Err(type_error(format!("install(): {} has no {name}", cls.name)));
+        };
+        let replaced = orig.clone();
+        let b = Rc::new(BuiltinFn {
+            name: own_name,
+            binds_instance: true,
+            call: Box::new(move |a: &[Object]| match fast(a) {
+                Some(r) => r,
+                None => with_interp(|i| i.call_object(orig.clone(), a, &[])),
+            }),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&b, fast);
+        let value = Object::Builtin(b);
+        crate::descr_registry::register_text_signature(&value, sig);
+        carry_doc(&value, &replaced);
+        cls.dict
+            .borrow_mut()
+            .insert(DictKey(Object::Str(interned(name))), value);
+    }
+    sd.bump_attr_version();
     for (_, cls) in &classes {
         cls.bump_attr_version();
     }
     state.sealed = dec.attr_version.get();
     let state = Rc::new(state);
     let _ = pending.set(state.clone());
-    for (_, cls) in &classes {
+    for cls in [dec, ctx, sd] {
         let _ = cls
             .native_ext
             .set(crate::rc_unsize!(state.clone() => dyn std::any::Any + Send + Sync));
@@ -4240,6 +6121,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
     }));
     crate::descr_registry::register_module(&native_getcontext, "decimal");
     crate::descr_registry::register_text_signature(&native_getcontext, "()");
+    carry_doc(&native_getcontext, getcontext);
     // `_context_changed()`: `Context.__setattr__`'s note that a context
     // attribute changed (see `State::read_ctx`).
     let st_changed = state.clone();
@@ -4253,9 +6135,40 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         call_kw: None,
     });
     crate::leaf_builtins::register(&changed);
+    // `setcontext(context)`: the store for a context of the caller's own,
+    // else the Python function (which copies a template, or raises).
+    let native_setcontext = match setcontext {
+        Some(orig) => {
+            let (orig_kw, replaced) = (orig.clone(), orig.clone());
+            let b = Rc::new(BuiltinFn {
+                name: "setcontext",
+                binds_instance: false,
+                call: Box::new(move |a: &[Object]| match m_setcontext(a) {
+                    Some(r) => r,
+                    None => with_interp(|i| i.call_object(orig.clone(), a, &[])),
+                }),
+                call_kw: Some(Box::new(move |a: &[Object], kw: &[(String, Object)]| {
+                    if kw.is_empty() {
+                        if let Some(r) = m_setcontext(a) {
+                            return r;
+                        }
+                    }
+                    with_interp(|i| i.call_object(orig_kw.clone(), a, kw))
+                })),
+            });
+            crate::leaf_builtins::register_fast(&b, m_setcontext);
+            let f = Object::Builtin(b);
+            carry_doc(&f, &replaced);
+            crate::descr_registry::register_module(&f, "decimal");
+            crate::descr_registry::register_text_signature(&f, "(context, /)");
+            f
+        }
+        None => Object::None,
+    };
     Ok(Object::new_tuple_array([
         native_getcontext,
         Object::Builtin(changed),
+        native_setcontext,
     ]))
 }
 

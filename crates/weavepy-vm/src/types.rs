@@ -184,7 +184,9 @@ pub(crate) enum Verdict {
     /// A value of the builtin class (one whose attributes all come from
     /// the class, see `builtin_value_class`) answered `name` with
     /// `AttributeError`: enum asks `hasattr(value, '__get__')` of every
-    /// member value. Recorded like [`Self::TypeAttrMissing`].
+    /// member value. On the function type, a function storing nothing
+    /// under `name` did (`inspect` asks `getattr(func, '__signature__',
+    /// None)`). Recorded like [`Self::TypeAttrMissing`].
     ValueAttrMissing = 7,
     /// The class's instances finalize through the native asyncio `__del__`
     /// `name` names (`"Future"` or `"Task"`): a Python subclass of the
@@ -203,9 +205,321 @@ pub(crate) enum Verdict {
     /// lookup finds first, under `object`'s own `__getattribute__` (see
     /// `slot_member_unset`).
     SlotMember = 11,
+    /// The class is `re.Pattern` and still answers `__hash__` with its
+    /// native method (see `stdlib::sre_objects::native_hash`); `name`
+    /// unused.
+    NativePatternHash = 12,
+    /// The class answers `str(x)` of its instances with their `str`
+    /// payload: no `__str__` that dispatch reaches (see
+    /// `Interpreter::str_payload_class`); `name` unused.
+    StrPayload = 13,
+    /// An instance store of `name` is a `__slots__` member's store: the
+    /// default `__setattr__`, and a writable member without a default
+    /// that the lookup finds first (see `Interpreter::leaf_slot_store`).
+    SlotStore = 14,
+    /// The class, an `int`, `float` or `str` subclass, answers `str(x)` of
+    /// its instances with their payload's text: its `__str__` is the
+    /// base's own method stored in a Python class (an `IntEnum`'s or
+    /// `StrEnum`'s), or a number's `__str__` and `__repr__` both come from
+    /// the base (see `Interpreter::num_str_payload_class`); `name` unused.
+    NumStrPayload = 15,
+    /// The class's `__format__` is its payload type's own, which formats
+    /// the payload (an empty spec is `str(x)`); `name` unused.
+    FormatPayload = 16,
+    /// The class answers `str(x)` with `enum`'s own `Enum.__str__` under
+    /// the default attribute access (see `Interpreter::enum_str`); `name`
+    /// unused.
+    EnumStr = 17,
+    /// The class's `__format__` is `enum`'s own `Enum.__format__`; `name`
+    /// unused.
+    EnumFormat = 18,
+    /// The class hashes with `enum`'s own `Enum.__hash__` under the default
+    /// attribute access (see `Interpreter::enum_hash`); `name` unused.
+    EnumHash = 19,
+    /// The class (`enum.property`) keeps `enum`'s own `property.__get__`
+    /// (see `Interpreter::enum_property_value`); `name` unused.
+    EnumPropertyGet = 20,
+    /// The class reads `_name_` and `_value_` of its instances from their
+    /// dicts under the default attribute access; `name` unused.
+    EnumFields = 21,
+    /// The class (`array.array`) keeps its module's own `__new__` and
+    /// `__init__` (see `stdlib::struct_mod::array_pure_new`); `name`
+    /// unused.
+    ArrayPlainNew = 22,
+    /// The class reads `self._core` from the instance dict: the default
+    /// attribute access, and no `_core` on the class (see
+    /// `stdlib::itertools_mod::core_next_fast`); `name` unused.
+    CoreInDict = 23,
+    /// The class (`weakref.KeyedRef`) keeps its module's own `__new__`
+    /// and `__init__` (see `stdlib::weakref_real::keyedref_pure_new`);
+    /// `name` unused.
+    KeyedRefPlainNew = 24,
+    /// The class (a `defaultdict` or a subclass) keeps the native
+    /// `__missing__` (see `stdlib::collections_native::dd_missing_pure`);
+    /// `name` unused.
+    DefaultDictMissing = 25,
+    /// The class, a `dict` subclass, keeps `dict`'s own `__iter__`,
+    /// `keys` and `__getitem__`: its instances read as their payloads do
+    /// (see `Interpreter::plain_dict_payload`); `name` unused.
+    DictPayloadPlain = 26,
+    /// The class, a `list` or `tuple` subclass, keeps its base's
+    /// `__add__`, `__mul__` and `__rmul__` and defines no `__radd__`: its
+    /// instances concatenate and repeat as their payloads do (see
+    /// `Interpreter::plain_seq_payload`); `name` unused.
+    SeqArithPlain = 27,
+    /// As `PlainNewobj`, for a class with `__slots__` on its MRO (and no
+    /// `__dict__` attribute of its own making): the default reduction's
+    /// state is its instance dictionary and its slots' values (see
+    /// `Interpreter::reduce_newobj_plain`); `name` unused.
+    SlottedNewobj = 28,
+    // (29 was the sequence subclasses' comparison verdict, now a word on
+    // the class: `TypeObject::seq_cmp_plain`.)
+    /// The class, an `int` or `float` subclass, keeps its base's
+    /// conversion method `name` (`__int__` or `__float__`): `int(x)` and
+    /// `float(x)` of its instances convert their payloads (see
+    /// `Interpreter::leaf_type_call`).
+    NumConvPlain = 30,
+    /// The class's plain instances are always true: a Python class under
+    /// the default attribute access with neither `__bool__` nor `__len__`
+    /// (see `instance_always_true`); `name` unused.
+    AlwaysTrue = 31,
+    /// `name` empty: the exception class's `str()` is
+    /// `BaseException.__str__` and its `format()` `object.__format__`
+    /// (see `Interpreter::exc_str_leaf`). `name` `"k"`: the class is a
+    /// `KeyError`, whose lone argument that method shows by its `repr`.
+    ExcBaseStr = 32,
+    /// The class's instances read `x.__dict__` as their own managed dict:
+    /// no `__getattr__`, and the default `__dict__` member (see
+    /// `Interpreter::managed_dict_attr`); `name` unused.
+    ManagedDict = 33,
+    /// The class's instances iterate as their `_core` does: `__iter__` is
+    /// the native `_iter_self`, `__next__` the native `_core_next` over a
+    /// `_core` read from the instance dict, with no `__len__` or
+    /// `__length_hint__` (see `stdlib::itertools_mod::drains_as_core`);
+    /// `name` unused.
+    CoreDrains = 34,
+    /// An instance of the class that itself holds nothing under the
+    /// dunder `name` answered it with `AttributeError`, under the default
+    /// attribute access and with no class attribute of that name: nothing
+    /// a builtin base supplies stands in for it either (an exception
+    /// class, whose bases answer some dunders natively, asked
+    /// `hasattr(e, "__iter__")`). Recorded like
+    /// [`Self::TypeAttrMissing`]; see `probed_miss_class`.
+    ProbedMissing = 35,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
+
+/// [`TypeObject::name_quick`]'s memo: the class's and its metaclass's
+/// stamps, the strings `__qualname__` and `__module__` read as, and
+/// whether `__mro__` reads the class's links.
+#[derive(Default)]
+struct QuickNames {
+    ver: u64,
+    meta: u64,
+    qualname: Option<Object>,
+    module: Option<Object>,
+    mro: bool,
+}
+
+pub(crate) const QUICK_QUALNAME: u8 = 1;
+pub(crate) const QUICK_MODULE: u8 = 2;
+pub(crate) const QUICK_MRO: u8 = 3;
+
+/// Which of [`TypeObject::name_quick`]'s names `name` is (`0`: none).
+pub(crate) fn quick_name_kind(name: &str) -> u8 {
+    match name {
+        "__qualname__" => QUICK_QUALNAME,
+        "__module__" => QUICK_MODULE,
+        "__mro__" => QUICK_MRO,
+        _ => 0,
+    }
+}
+
+/// A class's attribute version ([`TypeObject::attr_version`]): an
+/// [`AttrVersion`] that also knows whether anything may have remembered
+/// one of the class's plain data values under the version it has now.
+///
+/// A read says what it's for. [`Self::get`], the default, is a read that
+/// may stamp anything, a value included, and marks the version *seen*.
+/// [`Self::peek`] is a read for a comparison alone, whose result is kept
+/// nowhere. [`Self::stamp`] is a read for a memo that holds only what
+/// [`TypeObject::bind_version`] could key: functions, descriptors, dunder
+/// entries, the kind of a plain value, an instance's layout, never a
+/// plain value itself. Neither of the two marks it.
+///
+/// A store that replaces one plain data value with another of its kind
+/// ([`TypeObject::bump_attr_version_inert`]) leaves an unseen version
+/// where it is: everything stamped with it still holds. So a class whose
+/// counter is bumped per instance keeps its sites' memos, as long as
+/// none of them remembers the counter.
+#[repr(C)]
+pub struct SeenVersion {
+    /// The version (first: compiled code reads it at the field's offset).
+    ver: std::sync::atomic::AtomicU64,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+/// How many times some class's version went from unseen to seen, a class
+/// was made, or a class joined another's subclasses: while it stands, a
+/// class that found no seen version among its subclasses' has none (see
+/// [`TypeObject::bump_attr_version_inert`]).
+static SEEN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn note_seen_change() {
+    SEEN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl SeenVersion {
+    /// A never-before-used version.
+    pub fn fresh() -> Self {
+        note_seen_change();
+        Self {
+            ver: std::sync::atomic::AtomicU64::new(next_type_version()),
+            seen: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// The version, for any use: it's marked seen.
+    #[inline]
+    #[cfg_attr(all(feature = "seen-trace", unix), track_caller)]
+    pub fn get(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(all(feature = "seen-trace", unix))]
+        seen_trace::note(std::panic::Location::caller());
+        if !self.seen.load(Relaxed) {
+            self.seen.store(true, Relaxed);
+            note_seen_change();
+        }
+        self.ver.load(Relaxed)
+    }
+
+    /// The version, for a comparison alone: what it returns compares
+    /// with a version and goes nowhere else unless the caller says what
+    /// for (see [`Peeked`]).
+    #[inline]
+    pub fn peek(&self) -> Peeked {
+        Peeked(self.ver.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The version, to stamp a memo that holds no plain data value of
+    /// the class's (see the type's docs).
+    #[inline]
+    pub fn stamp(&self) -> u64 {
+        self.ver.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether [`Self::get`] read the version since it last moved.
+    #[inline]
+    pub fn seen(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move to a fresh, never-before-used version, which nothing has
+    /// seen.
+    #[inline]
+    pub fn bump(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ver.store(next_type_version(), Relaxed);
+        self.seen.store(false, Relaxed);
+    }
+}
+
+/// A class's attribute version read without marking it seen
+/// ([`SeenVersion::peek`]). It compares with versions; to hand it on,
+/// the caller names the use: [`Self::key`] for a lookup that only
+/// compares it, [`Self::quiet`] to stamp a memo that holds no plain data
+/// value of the class's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Peeked(u64);
+
+impl Peeked {
+    /// The version, for a lookup that compares it with the versions it
+    /// holds and keeps it nowhere.
+    #[inline]
+    pub fn key(self) -> u64 {
+        self.0
+    }
+
+    /// The version, to stamp a memo that holds no plain data value of
+    /// the class's (as [`SeenVersion::stamp`]).
+    #[inline]
+    pub fn quiet(self) -> u64 {
+        self.0
+    }
+}
+
+impl PartialEq<u64> for Peeked {
+    #[inline]
+    fn eq(&self, other: &u64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Peeked> for u64 {
+    #[inline]
+    fn eq(&self, other: &Peeked) -> bool {
+        *self == other.0
+    }
+}
+
+impl std::fmt::Debug for SeenVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.peek().key())
+    }
+}
+
+/// A diagnostic build's count of [`SeenVersion::get`] calls by caller,
+/// printed at exit when `WEAVEPY_SEEN_TRACE` is set: which reads keep a
+/// class's version seen.
+#[cfg(all(feature = "seen-trace", unix))]
+pub mod seen_trace {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    static ON: AtomicU8 = AtomicU8::new(0);
+    static COUNTS: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+
+    extern "C" fn dump() {
+        let Ok(guard) = COUNTS.lock() else { return };
+        let Some(map) = guard.as_ref() else { return };
+        let mut rows: Vec<_> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1));
+        for ((file, line), n) in rows.iter().take(60) {
+            eprintln!("seen {n:>10}  {file}:{line}");
+        }
+    }
+
+    pub fn note(at: &'static Location<'static>) {
+        let on = match ON.load(Relaxed) {
+            0 => {
+                let on = if std::env::var_os("WEAVEPY_SEEN_TRACE").is_some() {
+                    2
+                } else {
+                    1
+                };
+                ON.store(on, Relaxed);
+                if on == 2 {
+                    // SAFETY: a plain exit hook.
+                    unsafe { libc::atexit(dump) };
+                }
+                on
+            }
+            on => on,
+        };
+        if on == 2 {
+            if let Ok(mut guard) = COUNTS.lock() {
+                *guard
+                    .get_or_insert_with(HashMap::new)
+                    .entry((at.file(), at.line()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+}
 
 impl AttrVersion {
     /// A never-before-used version.
@@ -346,13 +660,6 @@ pub(crate) mod type_cache {
         dict_idx: u32,
     }
 
-    const EMPTY: Entry = Entry {
-        name: None,
-        ver: 0,
-        mro_idx: ABSENT,
-        dict_idx: 0,
-    };
-
     thread_local! {
         /// This thread's table (`SIZE` entries), or null before the first
         /// fill. A plain pointer in a constant-initialized cell with no
@@ -377,17 +684,46 @@ pub(crate) mod type_cache {
             // (`TABLE` and `HASH_MEMO` have no destructor, so they are
             // still readable here.)
             let table = TABLE.with(|t| t.replace(std::ptr::null_mut()));
-            if !table.is_null() {
+            if !table.is_null() && !park(&TABLES, table as usize) {
                 // SAFETY: allocated by `alloc_table` as a boxed slice of
                 // `SIZE` entries, and no longer reachable through `TABLE`.
                 drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(table, SIZE)) });
             }
             let memo = HASH_MEMO.with(|t| t.replace(std::ptr::null_mut()));
-            if !memo.is_null() {
+            if !memo.is_null() && !park(&MEMOS, memo as usize) {
                 // SAFETY: as above, `HASHES` entries from `alloc_memo`.
                 drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(memo, HASHES)) });
             }
         }
+    }
+
+    /// Tables (and name-hash memos) of threads that have exited, for the
+    /// next threads to start with instead of zeroing and later dropping
+    /// their own (a thread's start and join paid both). An entry stays
+    /// valid on any thread: it names its class by the class's version,
+    /// which is unique for the process, and its name is its own. Each
+    /// pointer is one exited thread's, owned by the pool until taken.
+    static TABLES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static MEMOS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// How many of each the pool keeps.
+    const POOLED: usize = 4;
+
+    /// Give an exited thread's table to the pool: `false` when it is full.
+    fn park(pool: &std::sync::Mutex<Vec<usize>>, p: usize) -> bool {
+        let Ok(mut v) = pool.lock() else {
+            return false;
+        };
+        if v.len() >= POOLED {
+            return false;
+        }
+        v.push(p);
+        true
+    }
+
+    /// A table an exited thread left in the pool, if any.
+    fn unpark(pool: &std::sync::Mutex<Vec<usize>>) -> Option<usize> {
+        pool.lock().ok()?.pop()
     }
 
     /// Entries of a thread's name-hash memo.
@@ -404,11 +740,10 @@ pub(crate) mod type_cache {
     #[cold]
     #[inline(never)]
     fn alloc_memo() -> *mut NameHash {
-        let empty = NameHash {
-            name: None,
-            hash: 0,
+        let memo = match unpark(&MEMOS) {
+            Some(p) => p as *mut NameHash,
+            None => zeroed_slice::<NameHash>(HASHES),
         };
-        let memo = Box::into_raw(vec![empty; HASHES].into_boxed_slice()).cast::<NameHash>();
         HASH_MEMO.with(|t| t.set(memo));
         let _ = OWNER.try_with(|_| ());
         memo
@@ -437,11 +772,32 @@ pub(crate) mod type_cache {
         hash
     }
 
+    /// `n` empty entries (each a `None` name and zeros, which is all-zero
+    /// bytes) as a leaked boxed slice: zeroed memory comes from the
+    /// allocator's fresh pages without a store per entry, which a short
+    /// thread would otherwise pay for its whole table.
+    fn zeroed_slice<T>(n: usize) -> *mut T {
+        let layout = std::alloc::Layout::array::<T>(n).expect("small table");
+        // SAFETY: a nonzero layout; an all-zero `T` here is a `None` name
+        // (`Option<Rc<str>>`'s null niche) and zero integers, a valid value,
+        // and the boxed slice `Box::from_raw` rebuilds uses this layout.
+        unsafe {
+            let p = std::alloc::alloc_zeroed(layout).cast::<T>();
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            p
+        }
+    }
+
     /// This thread's table, allocated on first use.
     #[cold]
     #[inline(never)]
     fn alloc_table() -> *mut Entry {
-        let table = Box::into_raw(vec![EMPTY; SIZE].into_boxed_slice()).cast::<Entry>();
+        let table = match unpark(&TABLES) {
+            Some(p) => p as *mut Entry,
+            None => zeroed_slice::<Entry>(SIZE),
+        };
         TABLE.with(|t| t.set(table));
         // (Registers the owner's destructor; a thread already past its
         // destructors keeps the table until the process exits.)
@@ -496,8 +852,9 @@ pub(crate) mod type_cache {
         }
     }
 
-    /// `a == b` for attribute names, in line for the short ones (most
-    /// dunders and identifiers fit in sixteen bytes).
+    /// `a == b` for attribute names, in line up to 32 bytes (identifiers
+    /// and dunders, `__subclasscheck__` and `__init_subclass__` among
+    /// them, with overlapping word loads).
     #[inline]
     pub(crate) fn name_eq(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -505,10 +862,16 @@ pub(crate) mod type_cache {
         if n != b.len() {
             return false;
         }
-        if n > 16 {
+        if n > 32 {
             return a == b;
         }
         let w = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().expect("8"));
+        if n > 16 {
+            return w(a, 0) == w(b, 0)
+                && w(a, 8) == w(b, 8)
+                && w(a, n - 16) == w(b, n - 16)
+                && w(a, n - 8) == w(b, n - 8);
+        }
         if n >= 8 {
             return w(a, 0) == w(b, 0) && w(a, n - 8) == w(b, n - 8);
         }
@@ -736,14 +1099,127 @@ pub(crate) mod vm_key {
     pub(crate) const ABC_CLASS: u32 = 20;
     pub(crate) const CHAINMAP_MAPS: u32 = 21;
     pub(crate) const NATIVE_GETITEM_ANY: u32 = 22;
+    pub(crate) const EQ_FN: u32 = 23;
+    pub(crate) const LT_FN: u32 = 24;
+    pub(crate) const NEXT_FN: u32 = 25;
+    pub(crate) const FORMAT_LACKS: u32 = 26;
+    pub(crate) const ITER_FN: u32 = 27;
+    pub(crate) const FLOAT_FN: u32 = 28;
+    pub(crate) const INT_FN: u32 = 29;
+    pub(crate) const SETITEM_LEAF: u32 = 30;
+    pub(crate) const INSTANCECHECK_FN: u32 = 31;
     /// Per comparison (eight).
     pub(crate) const CMP: u32 = 32;
     /// Per binary operator (sixteen each): its method, and whether the
-    /// reflected and in-place methods are absent.
+    /// in-place method is absent. (64 to 79 held whether the reflected
+    /// method was absent, which nothing asks any more.)
     pub(crate) const BINOP: u32 = 48;
-    pub(crate) const RBINOP: u32 = 64;
     pub(crate) const IBINOP: u32 = 80;
+    /// Whether `__len__` / `__contains__` is a built-in base's own over the
+    /// instance's native payload.
+    pub(crate) const NATIVE_LEN: u32 = 96;
+    pub(crate) const NATIVE_CONTAINS: u32 = 97;
+    pub(crate) const SUBCLASSCHECK_FN: u32 = 98;
+    /// Whether a metaclass's `__subclasscheck__` / `__instancecheck__`
+    /// is `type`'s own.
+    pub(crate) const TYPE_SUBCLASSCHECK: u32 = 99;
+    pub(crate) const TYPE_INSTANCECHECK: u32 = 100;
+    /// A class's native `__next__` that runs no Python code.
+    pub(crate) const NEXT_NATIVE: u32 = 101;
+    /// Whether nothing on the MRO supplies `__str__`.
+    pub(crate) const STR_ABSENT: u32 = 102;
+    /// A class's Python `__anext__`, for compiled `async for` loops' direct
+    /// awaits.
+    pub(crate) const ANEXT_FN: u32 = 103;
+    /// Per comparison (eight): whether the class's method for it is
+    /// `object`'s own.
+    pub(crate) const CMP_OBJECT: u32 = 104;
+    /// The native `__len__` / `__next__` a class resolves (any owner), for
+    /// the leaf calls of an instance's dunder.
+    pub(crate) const LEAF_LEN: u32 = 112;
+    pub(crate) const LEAF_NEXT: u32 = 113;
+    /// The leaf half of the native `__getitem__` a plain Python class
+    /// resolves (the `array` class's), for compiled subscripts.
+    pub(crate) const GETITEM_LEAF: u32 = 114;
+    /// Likewise its `__add__` (an `array`'s concatenation).
+    pub(crate) const ADD_LEAF: u32 = 115;
+    /// A class's own Python `__setattr__`, for the inline stores.
+    pub(crate) const SETATTR_FN: u32 = 116;
+    /// Its native `__setattr__` (a `threading.local`'s hook).
+    pub(crate) const SETATTR_NATIVE: u32 = 117;
+    /// The leaf half of a class's native `__call__` (an `itemgetter`'s),
+    /// for callbacks that call its instances (`map`, a sort's key).
+    pub(crate) const CALL_LEAF: u32 = 118;
+    /// A logger class's `isEnabledFor`, for the native log methods.
+    pub(crate) const LOG_ENABLED_FOR: u32 = 119;
+    /// Its native `__str__` that runs no Python code of its own (an
+    /// exception's), called with the instance, no bound method built.
+    pub(crate) const STR_NATIVE: u32 = 120;
+    /// Its native `__repr__` likewise (an exception's, `object`'s).
+    pub(crate) const REPR_NATIVE: u32 = 121;
+    /// A class's Python `__aiter__`, for compiled `async for` loops.
+    pub(crate) const AITER_FN: u32 = 122;
+    /// A class's Python `__del__`, for the finalizer's direct call.
+    pub(crate) const DEL_FN: u32 = 123;
+    /// The leaf half of a native `__getitem__` a Python class holds for
+    /// instances that carry a payload (a `decimal` signal mapping's).
+    pub(crate) const GETITEM_OWN_LEAF: u32 = 124;
+    /// A class's native `__contains__` (a weak table's), for its
+    /// registered fast half in membership tests.
+    pub(crate) const CONTAINS_NATIVE: u32 = 125;
+    /// Per binary operator (sixteen), then per comparison (eight):
+    /// whether an `int` or `float` subclass takes the operator's methods
+    /// (forward and reflected, and no in-place one) from its built-in
+    /// base unchanged.
+    pub(crate) const NUM_BINOP: u32 = 128;
+    pub(crate) const NUM_CMP: u32 = 144;
+    /// Whether nothing on the MRO supplies `__length_hint__` / `__len__`
+    /// (a container built from an instance probes both).
+    pub(crate) const LENGTH_HINT_ABSENT: u32 = 152;
+    pub(crate) const LEN_ABSENT: u32 = 153;
+    /// A class's Python `__getattr__` hook, for the frameless hook calls.
+    pub(crate) const GETATTR_FN: u32 = 154;
+    /// Its Python `__format__`, for frameless `format(obj, spec)` calls.
+    pub(crate) const FORMAT_FN: u32 = 155;
+    /// Its Python `__bool__`, for compiled truth tests' direct calls.
+    pub(crate) const BOOL_FN: u32 = 156;
+    /// Its Python `__delitem__`, for compiled deletions' direct calls.
+    pub(crate) const DELITEM_FN: u32 = 157;
+    /// A data descriptor's Python `__set__`, for compiled stores' direct
+    /// calls.
+    pub(crate) const SET_FN: u32 = 158;
+    /// A class's Python in-place operator methods (`__iadd__`, …), one per
+    /// `BinOpKind` from here, for compiled augmented assignments' direct
+    /// calls (`IBINOP`'s keys cache whether the class lacks one).
+    pub(crate) const IBINOP_FN: u32 = 160;
+    /// A class's Python unary operator methods (`__pos__`, `__neg__`, and
+    /// at `+ 3` `__invert__`), by `UnaryKind`, for compiled unary
+    /// operators' direct calls.
+    pub(crate) const UNARY_FN: u32 = 176;
+    /// A class's Python `__abs__`, for compiled `abs(obj)`'s direct call
+    /// (past `UNARY_FN`'s three).
+    pub(crate) const ABS_FN: u32 = 180;
+    /// A class's Python reflected binary methods (`__radd__`, ...), by
+    /// `BinOpKind` from here (sixteen), for compiled `n <op> obj` of a
+    /// plain number (apart from `RBINOP`'s absence verdicts).
+    pub(crate) const RBINOP_FN: u32 = 184;
+    /// A class's Python `__index__` (past `RBINOP_FN`'s sixteen), for an
+    /// instance used as an index (`xs[obj]`, `range(obj)`).
+    pub(crate) const INDEX_FN: u32 = 200;
+    /// A class's Python `__round__`, for `round(obj)`.
+    pub(crate) const ROUND_FN: u32 = 201;
+    /// The leaf halves of a natively served class's `__pos__`, `__neg__`,
+    /// `__abs__`, `__round__` and `__divmod__` (a `Decimal`'s, a
+    /// `timedelta`'s), in that order from here, for the operators and
+    /// builtins that call them.
+    pub(crate) const NATIVE_NUM_LEAF: u32 = 202;
+    /// The leaf half of a class's built-in `__delitem__` (an
+    /// `OrderedDict`'s), as [`SETITEM_LEAF`] caches `__setitem__`'s.
+    pub(crate) const DELITEM_LEAF: u32 = 208;
 }
+
+/// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
+pub type PureNew = fn(&Rc<TypeObject>, &[Object]) -> Option<Object>;
 
 /// The cached answer (see [`LeafAttrCache`]).
 #[derive(Clone, Debug)]
@@ -775,6 +1251,11 @@ pub enum LeafAttrKind {
     ValueList(crate::sync::Weak<crate::sync::RefCell<Vec<Object>>>),
     /// A module stored on the class (`PurePath.parser`), likewise.
     ValueModule(crate::sync::Weak<crate::object::PyModule>),
+    /// A tuple, `bytes`, big int, frozenset or set stored on the class (an
+    /// AST node class's `_fields`): a value no access binds, named by the
+    /// MRO class and dict entry that hold it at this version rather than
+    /// by a reference, and read from there at each hit.
+    ValueAt { mro_idx: u32, dict_idx: u32 },
     /// A `property` on the MRO (a data descriptor: it wins over the
     /// instance dict); its getter is read at access time.
     Property(crate::sync::Weak<crate::object::PyProperty>),
@@ -782,15 +1263,21 @@ pub enum LeafAttrKind {
     /// MRO, reading this index of the instance's tuple (the descriptor's
     /// index is fixed for its life).
     TupleField(u32),
-    /// An instance of a Python data descriptor class (a plain-function
-    /// `__get__`, and `__set__` or `__delete__`) on the MRO: it wins over
-    /// the instance dict, and a read calls its `__get__`. Valid while its
-    /// class's attribute version is `dver`; both held weakly.
+    /// An instance of a Python descriptor class (a plain-function
+    /// `__get__`) on the MRO, whose read calls its `__get__`: a data
+    /// descriptor (`__set__` or `__delete__` too, `data`) wins over the
+    /// instance dict, any other yields to the instance's own entry. Valid
+    /// while its class's attribute version is `dver`; both held weakly.
     DataDescr {
         descr: crate::sync::Weak<PyInstance>,
         get: crate::sync::Weak<crate::object::PyFunction>,
         dver: u64,
+        data: bool,
     },
+    /// A built-in base's own special method with a registered leaf half
+    /// (see `leaf_builtins::register_fast`): the half, which runs no Python
+    /// code.
+    LeafFast(crate::leaf_builtins::Fast),
     /// Anything else: the full path decides.
     Other,
 }
@@ -1165,7 +1652,42 @@ pub struct TypeObject {
     /// so installing e.g. a `property` over a name that instances carry
     /// in `__dict__` is seen by already-specialised call sites. Also keys
     /// the per-thread [`type_cache`] (RFC 0077 WS4).
-    pub attr_version: AttrVersion,
+    pub attr_version: SeenVersion,
+    /// How many times (it stops at 255) a store that replaced one plain
+    /// data value with another had to move [`Self::attr_version`],
+    /// something having seen it: see [`Self::plain_values_move`].
+    pub value_moves: std::sync::atomic::AtomicU8,
+    /// The version [`Self::attr_version`] last moved from (`0` before
+    /// its first move): a dead one, which a site that still holds it
+    /// need not keep beside the class's new one.
+    pub last_version: std::sync::atomic::AtomicU64,
+    /// The count of seen changes (see `SEEN_CHANGES`) at which no live
+    /// subclass's version was seen (`0`, never checked).
+    subclasses_unseen_at: std::sync::atomic::AtomicU64,
+    /// The version of where the class's names resolve: it moves with
+    /// [`Self::attr_version`] except when a store only replaces the value
+    /// of an entry the class already has
+    /// ([`Self::bump_attr_version_values`]), which changes no name's place
+    /// on the MRO. The MRO lookup cache, which holds places and not
+    /// values, is keyed by it.
+    pub shape_version: AttrVersion,
+    /// The version of what the class's names bind: it moves with
+    /// [`Self::attr_version`] except when a store replaces one plain data
+    /// value (a number, a string, an exact container) under a plain name
+    /// with another of the same kind
+    /// ([`Self::bump_attr_version_inert`]). No access binds such a value
+    /// or asks it for `__get__`, so what remembers only functions,
+    /// descriptors, dunder entries, the kind of a plain value or an
+    /// instance's layout (never such a value itself) may be keyed by it:
+    /// the verdict memos ([`Self::memo_verdict`]) are.
+    pub bind_version: AttrVersion,
+    /// Whether instances of the class (a list, tuple, `str` or `bytes`
+    /// subclass) compare as their payloads do, for
+    /// `Interpreter::plain_cmp_payload`: [`Self::bind_version`] shifted
+    /// left one, the verdict in the low bit; `0` before the first
+    /// question. (One word read at each comparison of two named tuples,
+    /// where the verdict memo's probe cost some sixty instructions.)
+    pub seq_cmp_plain: Cell<u64>,
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
     pub leaf_attrs: LeafAttrCache,
@@ -1173,6 +1695,14 @@ pub struct TypeObject {
     /// `tp_name` it was computed under, the qualified name, and whether
     /// the module is `__main__`.
     display_name_memo: RefCell<Option<(u64, u64, usize, String, bool)>>,
+    /// The interned `str` objects `cls.__name__` and `cls.__qualname__`
+    /// read as (see [`Self::interned_names`]), the second with the text
+    /// it was made from.
+    name_objs: RefCell<(Option<Object>, Option<Object>)>,
+    /// The tuples `cls.__mro__` and `cls.__bases__` read as (see
+    /// [`Self::links_tuple`]). The collector visits and clears them with
+    /// the class's other links.
+    pub(crate) link_tuples: RefCell<(Option<Object>, Option<Object>)>,
     /// The most attributes an instance's `__dict__` was seen to hold
     /// (capped): new instances' dicts are presized to it, so `__init__`'s
     /// stores do not regrow them.
@@ -1189,6 +1719,36 @@ pub struct TypeObject {
     /// native adapter directly (see `stdlib::itertools_mod::native_new`):
     /// the adapter's kind. A subclass has its own (zero) value.
     pub lazy_ctor: Cell<u8>,
+    /// The class version at which the frame JIT's constructor path found
+    /// its calls to run a framed `__init__` that compiled code enters
+    /// directly (see `frame_jit::records::ctor_enter`); `0` (no version)
+    /// until then.
+    pub framed_ctor: Cell<u64>,
+    /// The class version at which the frame JIT's constructor path built
+    /// an instance store-only (see `frame_jit::records::ctor_enter`); `0`
+    /// (no version) until then.
+    pub store_ctor: Cell<u64>,
+    /// The class version at which `cls.__name__` was found to read the
+    /// class's own name ([`Self::interned_names`]): its metaclass plain
+    /// `type` and no string under the name in its dictionary (see
+    /// [`Self::own_name_quick`]); `0` (no version) until then. (A rename
+    /// adds that entry, which moves the version whoever has seen it.)
+    pub plain_name: Cell<u64>,
+    /// What `cls.__qualname__`, `cls.__module__` and `cls.__mro__` were
+    /// found to read through `type`'s own access (see
+    /// [`Self::name_quick`]).
+    quick_names: RefCell<QuickNames>,
+    /// For an exact builtin type whose call, for some arguments, runs no
+    /// Python code and has no effect beyond building the object
+    /// (`io.BytesIO()`, `threading.Lock()`, `object()`): that call, or
+    /// `None` for arguments it leaves to the full constructor (see
+    /// `seqiter::builtin_ctor_pure`). A subclass has its own (empty) one.
+    pub pure_new: Cell<Option<PureNew>>,
+    /// The names of [`Self::pure_new`]'s positional parameters, in order,
+    /// for a class whose calls may name them as keywords
+    /// (`deque(xs, maxlen=5)`): such a call is that constructor's with the
+    /// keyword values in place (see `Interpreter::core_pure_new_kw`).
+    pub pure_new_kw: Cell<Option<&'static &'static [&'static str]>>,
     /// Non-zero for an exact `_collections` class the interpreter serves
     /// natively: `_tuplegetter`, whose instances the attribute paths read
     /// as tuple items (`stdlib::collections_native::DESCR_TUPLEGETTER`),
@@ -1363,6 +1923,52 @@ pub struct InstancePlan {
     /// order, once its stores proved them for this class version (see
     /// `Interpreter::core_store_init`).
     pub slot_members: std::sync::OnceLock<Box<[u8]>>,
+    /// `user_new` is a Python `__new__` that only allocates (see
+    /// [`TrivialNew`]).
+    pub trivial_new: Option<Box<TrivialNew>>,
+}
+
+/// How many reads a trivial `__new__`'s remembered reassignment
+/// rechecks (see [`TrivialNew::swap_memo`]).
+pub const SWAP_READS: usize = 6;
+
+/// A Python `__new__` whose whole body is `return object.__new__(cls)`,
+/// after an optional `if cls is X: cls = Y` (`pathlib`'s paths), of a
+/// class with a Python `__init__` (see [`InstancePlan::trivial_new`]).
+/// While `object` (and `X`) still resolve as when it was matched, `X`
+/// isn't the class called and the call binds, the call goes by
+/// [`Self::plan`], the class's plan with `object.__new__` in its place
+/// (`Interpreter::call_plan`): the function would return a fresh instance
+/// of the class, which its `__init__` then initializes.
+#[derive(Debug)]
+pub struct TrivialNew {
+    /// The code object the shape was read from (its address).
+    pub code: usize,
+    /// `object`'s index in the code's names.
+    pub object_name: u32,
+    /// `X`'s, for the `if cls is X: cls = Y` form.
+    pub swap: Option<u32>,
+    /// Where that form's reassignment starts and where it ends (the
+    /// `object.__new__` line), see `Interpreter::trivial_new_retarget`.
+    pub swap_body: (u32, u32),
+    /// The reassignment's last pick (`Interpreter::trivial_new_retarget`):
+    /// the function's globals and builtins stamps and the global-value
+    /// epoch it was made at, the verdict (`0` none yet, `1` no pick, `2`
+    /// a pick), the class picked (its address), and how many values the
+    /// reading read (`u64::MAX`: one it can't recheck) and where:
+    /// [`SWAP_READS`] entries of the dict (`0` the globals, `1` the
+    /// builtins, else a module dict's address), that dict's stamp (a
+    /// module's), the position and the value's identity.
+    pub swap_memo: [std::sync::atomic::AtomicU64; 6 + 4 * SWAP_READS],
+    /// The positional parameter count (`cls` included) a call has to
+    /// match; `None` for `(cls, *args)` (with or without `**kwargs`).
+    pub fixed: Option<u32>,
+    /// The class's plan as though `__new__` were `object.__new__`.
+    pub plan: Rc<InstancePlan>,
+    /// The function's globals and builtins stamps at which its names
+    /// were last looked up (`0`s: never), then where `object` and `X`
+    /// were found (see `Interpreter::trivial_new_locate`).
+    pub memo: [std::sync::atomic::AtomicU64; 4],
 }
 
 /// How a fresh instance's `native` payload is provisioned (see
@@ -1649,10 +2255,18 @@ impl TypeObject {
             metaclass: RefCell::new(None),
             leaf_attrs: LeafAttrCache::new(),
             display_name_memo: RefCell::new(None),
+            name_objs: RefCell::new((None, None)),
+            link_tuples: RefCell::new((None, None)),
             inst_dict_hint: std::sync::atomic::AtomicU32::new(0),
             shared_keys: crate::sync::LazyArc::new(),
             native_kind: Cell::new(0),
             lazy_ctor: Cell::new(0),
+            framed_ctor: Cell::new(0),
+            store_ctor: Cell::new(0),
+            plain_name: Cell::new(0),
+            quick_names: RefCell::new(QuickNames::default()),
+            pure_new: Cell::new(None),
+            pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
             native_ext: std::sync::OnceLock::new(),
             abc_state: std::sync::OnceLock::new(),
@@ -1665,7 +2279,13 @@ impl TypeObject {
             getattribute_kind: Cell::new(0),
             setattr_kind: Cell::new(0),
             mro_kind: std::sync::atomic::AtomicU8::new(0),
-            attr_version: AttrVersion::fresh(),
+            attr_version: SeenVersion::fresh(),
+            value_moves: std::sync::atomic::AtomicU8::new(0),
+            last_version: std::sync::atomic::AtomicU64::new(0),
+            subclasses_unseen_at: std::sync::atomic::AtomicU64::new(0),
+            shape_version: AttrVersion::fresh(),
+            bind_version: AttrVersion::fresh(),
+            seq_cmp_plain: Cell::new(0),
             has_del: Cell::new(0),
             dunder_memo: Default::default(),
             instance_plan: RefCell::new(None),
@@ -1771,6 +2391,11 @@ impl TypeObject {
 
     /// [`Self::slot_layout`], decided now if it isn't yet.
     #[inline]
+    /// The class's member layout (see [`Self::fresh_slots`]), if it has one.
+    pub(crate) fn own_slot_layout(&self) -> Option<&SharedSlice<DictKey>> {
+        self.slot_layout_init()
+    }
+
     fn slot_layout_init(&self) -> Option<&SharedSlice<DictKey>> {
         self.slot_layout
             .get_or_init(|| {
@@ -1801,16 +2426,34 @@ impl TypeObject {
     }
 
     /// [`Self::fresh_slots`]'s layout: the member slots the MRO declares,
-    /// base classes first, each name once.
+    /// base classes first, each name once. (A class that declares no
+    /// `__slots__` of its own lays out the members it inherits, beside its
+    /// instances' `__dict__`, unless a base's are served natively.)
     fn member_slot_layout(&self) -> Option<SharedSlice<DictKey>> {
         const MAX: usize = 32;
-        if self.flags.is_exception || !self.declares_slots.get() || self.slots_served_natively() {
+        if self.flags.is_exception || self.slots_served_natively() {
+            return None;
+        }
+        if !self.declares_slots.get()
+            && self
+                .mro
+                .borrow()
+                .iter()
+                .any(|t| t.declares_slots.get() && t.slots_served_natively())
+        {
             return None;
         }
         let mut names: Vec<String> = Vec::new();
         for t in self.mro.borrow().iter().rev() {
             if t.flags.is_builtin {
-                if t.name == "object" {
+                // (A value type's payload lives apart from the slots, and
+                // nothing native adds slots of its own to its subclasses'
+                // instances, as `OrderedDict`'s order does to a dict's:
+                // `configparser`'s `_Line(str)` reads its members compiled.)
+                if matches!(
+                    t.name.as_str(),
+                    "object" | "str" | "int" | "float" | "complex" | "bytes" | "tuple"
+                ) {
                     continue;
                 }
                 return None;
@@ -2127,9 +2770,281 @@ impl TypeObject {
     /// subclass. Call after any class-dict mutation or MRO reshaping that
     /// can change what an attribute name resolves to; specialised
     /// LOAD_ATTR/STORE_ATTR sites guard on the version and deopt.
+    /// `cls.__name__` (`qualified` false) or `cls.__qualname__` as the
+    /// class's own string, the interned object `Object::interned_str`
+    /// makes, remembered on the class: reading a class's name doesn't take
+    /// the intern table's lock each time. (A class dict entry for the name,
+    /// which a read finds first, is the caller's.)
+    #[inline]
+    pub(crate) fn own_name_stands(&self) -> bool {
+        let stamp = self.plain_name.get();
+        stamp != 0 && stamp == self.attr_version.peek() && !crate::capi_watchers::types_active()
+    }
+
+    /// `cls.__name__` of a class found to read its own name at its
+    /// current version ([`Self::plain_name`]): the interned string, with
+    /// no lookup. A site that reads the names of several classes
+    /// (`type(node).__name__` in a visitor's dispatch, a logger's or a
+    /// repr's) has no one class to memoize.
+    #[inline]
+    pub(crate) fn own_name_quick(&self) -> Option<Object> {
+        if !self.own_name_stands() {
+            return None;
+        }
+        match &self.name_objs.try_borrow().ok()?.0 {
+            Some(Object::Str(s)) => Some(Object::Str(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// Note that `cls.__name__` reads the class's own name at its current
+    /// version (the caller found its metaclass plain and no entry for the
+    /// name in its dictionary).
+    #[inline]
+    pub(crate) fn note_own_name(&self) {
+        self.plain_name.set(self.attr_version.stamp());
+    }
+
+    /// The stamp of the class's metaclass (`0` without one): what a read
+    /// of the class's own attribute asks first.
+    #[inline]
+    fn meta_stamp(&self) -> u64 {
+        // SAFETY: GIL-serialized raw read; the reference ends with the
+        // read.
+        unsafe { (*self.metaclass.as_ptr()).as_ref() }.map_or(0, |m| m.attr_version.stamp())
+    }
+
+    /// `cls.__qualname__`, `cls.__module__` or `cls.__mro__` (a
+    /// [`quick_name_kind`]) of a class found to read it through `type`'s
+    /// own access at its and its metaclass's current versions, with no
+    /// lookup: a site that reads it off many classes (`type(x).__module__`
+    /// in a serializer's or a logger's dispatch) has no one class to
+    /// memoize. (Any store of a dunder name moves the class's version,
+    /// seen or not, and the links tuple is checked against the links at
+    /// each read.)
+    #[inline]
+    pub(crate) fn name_quick(&self, kind: u8) -> Option<Object> {
+        let q = self.quick_names.try_borrow().ok()?;
+        if q.ver == 0
+            || q.ver != self.attr_version.stamp()
+            || q.meta != self.meta_stamp()
+            || crate::capi_watchers::types_active()
+        {
+            return None;
+        }
+        match kind {
+            QUICK_QUALNAME => q.qualname.clone(),
+            QUICK_MODULE => q.module.clone(),
+            QUICK_MRO if q.mro => self.links_tuple(false),
+            _ => None,
+        }
+    }
+
+    /// Note what the read [`Self::name_quick`] answers gave at the class's
+    /// current version (the caller found the metaclass to leave the name
+    /// to `type`).
+    pub(crate) fn note_name_quick(&self, kind: u8, value: &Object) {
+        let (ver, meta) = (self.attr_version.stamp(), self.meta_stamp());
+        if ver == 0 {
+            return;
+        }
+        let Ok(mut q) = self.quick_names.try_borrow_mut() else {
+            return;
+        };
+        if q.ver != ver || q.meta != meta {
+            *q = QuickNames {
+                ver,
+                meta,
+                ..QuickNames::default()
+            };
+        }
+        match (kind, value) {
+            (QUICK_QUALNAME, Object::Str(_)) => q.qualname = Some(value.clone()),
+            (QUICK_MODULE, Object::Str(_)) => q.module = Some(value.clone()),
+            (QUICK_MRO, Object::Tuple(_)) => q.mro = true,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn interned_names(&self, qualified: bool) -> Object {
+        // (The name itself never changes: its memo, once made, stands.)
+        if !qualified {
+            if let Ok(memo) = self.name_objs.try_borrow() {
+                if let Some(Object::Str(s)) = &memo.0 {
+                    return Object::Str(s.clone());
+                }
+            }
+        }
+        let qual = if qualified {
+            self.qualname.borrow().clone()
+        } else {
+            None
+        };
+        let text: &str = qual.as_deref().unwrap_or(&self.name);
+        if let Ok(memo) = self.name_objs.try_borrow() {
+            let slot = if qualified { &memo.1 } else { &memo.0 };
+            if let Some(Object::Str(s)) = slot {
+                if &**s == text {
+                    return Object::Str(s.clone());
+                }
+            }
+        }
+        let obj = Object::interned_str(text);
+        if let Ok(mut memo) = self.name_objs.try_borrow_mut() {
+            let slot = if qualified { &mut memo.1 } else { &mut memo.0 };
+            *slot = Some(obj.clone());
+        }
+        obj
+    }
+
+    /// `cls.__mro__` (`bases` false) or `cls.__bases__` as one tuple
+    /// for as long as the links stay what they are, as CPython's
+    /// `tp_mro` and `tp_bases` are (`C.__mro__ is C.__mro__`): the tuple
+    /// made at the first read, while its items are still the class's
+    /// links, else a new one. `None` for an empty MRO (a class mid-
+    /// creation, which the full path answers).
+    pub(crate) fn links_tuple(&self, bases: bool) -> Option<Object> {
+        let current = if bases {
+            self.bases.try_borrow().ok()?
+        } else {
+            self.mro.try_borrow().ok()?
+        };
+        if !bases && current.is_empty() {
+            return None;
+        }
+        if let Ok(memo) = self.link_tuples.try_borrow() {
+            if let Some(Object::Tuple(t)) = if bases { &memo.1 } else { &memo.0 } {
+                if t.len() == current.len()
+                    && t.iter()
+                        .zip(current.iter())
+                        .all(|(o, c)| matches!(o, Object::Type(x) if Rc::ptr_eq(x, c)))
+                {
+                    return Some(Object::Tuple(t.clone()));
+                }
+            }
+        }
+        let tuple = Object::new_tuple(current.iter().map(|b| Object::Type(b.clone())).collect());
+        drop(current);
+        crate::gc_trace::track_built(&tuple);
+        if let Ok(mut memo) = self.link_tuples.try_borrow_mut() {
+            *(if bases { &mut memo.1 } else { &mut memo.0 }) = Some(tuple.clone());
+        }
+        Some(tuple)
+    }
+
     pub fn bump_attr_version(&self) {
+        self.bump_versions(true, true);
+    }
+
+    /// [`Self::bump_attr_version`] for a store that replaced the value of
+    /// an entry the class's dictionary already had, in place: what the
+    /// names resolve to changed, where they resolve didn't
+    /// ([`Self::shape_version`] stands).
+    pub fn bump_attr_version_values(&self) {
+        self.bump_versions(false, true);
+    }
+
+    /// [`Self::bump_attr_version_values`] when the value replaced and the
+    /// one that took its place are both plain data
+    /// ([`Self::bind_version`] stands too).
+    ///
+    /// A version nothing has seen ([`SeenVersion::seen`]) stays where it
+    /// is, the class's and each subclass's judged on its own: no memo
+    /// stamped with it holds a plain value, so none can tell.
+    pub fn bump_attr_version_inert(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let move_on = |t: &TypeObject| {
+            if t.attr_version.seen() {
+                let was = t.attr_version.peek().key();
+                t.attr_version.bump();
+                t.last_version.store(was, Relaxed);
+                t.carry_bound(was);
+                t.mro_kind.store(0, Relaxed);
+                let n = t.value_moves.load(Relaxed);
+                t.value_moves.store(n.saturating_add(1), Relaxed);
+            }
+        };
+        move_on(self);
+        // (A leaf class, the common case, has nothing to walk; nor has a
+        // class none of whose subclasses' versions anything has seen,
+        // which stays so until some version is seen or some class gains
+        // a subclass.)
+        let changes = SEEN_CHANGES.load(Relaxed);
+        if self.subclasses_unseen_at.load(Relaxed) == changes {
+            return;
+        }
+        if !self.subclass_seen(0) {
+            self.subclasses_unseen_at.store(changes, Relaxed);
+            return;
+        }
+        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
+        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
+        while let Some(t) = queue.pop() {
+            let ptr = Rc::as_ptr(&t);
+            if visited.contains(&ptr) {
+                continue;
+            }
+            visited.push(ptr);
+            move_on(&t);
+            queue.extend(t.subclasses());
+        }
+        // (Each seen one moved, and moving marks nothing.)
+        self.subclasses_unseen_at.store(changes, Relaxed);
+    }
+
+    /// After a bump that left [`Self::bind_version`] standing: what the
+    /// class itself remembers under the version it had, `was`, and that
+    /// reads only dunder entries (the construction plan: `__new__`,
+    /// `__init__`, `__abstractmethods__`) is carried to the new one.
+    fn carry_bound(&self, was: u64) {
+        if let Ok(mut plan) = self.instance_plan.try_borrow_mut() {
+            if let Some((v, _)) = plan.as_mut() {
+                if *v == was {
+                    *v = self.attr_version.stamp();
+                }
+            }
+        }
+    }
+
+    /// Whether anything has seen the version of a live subclass of the
+    /// class's (to any depth; `true` past a depth no hierarchy of plain
+    /// classes has, or while the list is being changed).
+    fn subclass_seen(&self, depth: u32) -> bool {
+        let Ok(subs) = self.subclasses.try_borrow() else {
+            return true;
+        };
+        subs.iter().any(|w| {
+            w.upgrade()
+                .is_some_and(|t| depth > 16 || t.attr_version.seen() || t.subclass_seen(depth + 1))
+        })
+    }
+
+    /// Whether the class's plain data values keep being replaced (a
+    /// counter bumped per instance, a flag flipped per call): the stores
+    /// have moved a seen version more than once. What would remember
+    /// such a value under the class's version remembers the entry's
+    /// place instead, and reads it at each hit, or nothing at all, so
+    /// that the version goes unseen and the next such store leaves it
+    /// (and every memo under it) standing.
+    #[inline]
+    pub fn plain_values_move(&self) -> bool {
+        self.value_moves.load(std::sync::atomic::Ordering::Relaxed) >= 2
+    }
+
+    fn bump_versions(&self, shape: bool, bind: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = self.attr_version.peek().key();
         self.attr_version.bump();
+        self.last_version.store(was, Relaxed);
+        if !bind {
+            self.carry_bound(was);
+        }
+        if shape {
+            self.shape_version.bump();
+        }
+        if bind {
+            self.bind_version.bump();
+        }
         self.mro_kind.store(0, Relaxed);
         // (A leaf class, the common case, has nothing to walk.)
         if self
@@ -2147,7 +3062,17 @@ impl TypeObject {
                 continue;
             }
             visited.push(ptr);
+            let was = t.attr_version.peek().key();
             t.attr_version.bump();
+            t.last_version.store(was, Relaxed);
+            if shape {
+                t.shape_version.bump();
+            }
+            if bind {
+                t.bind_version.bump();
+            } else {
+                t.carry_bound(was);
+            }
             t.mro_kind.store(0, Relaxed);
             queue.extend(t.subclasses());
         }
@@ -2291,6 +3216,7 @@ impl TypeObject {
             subs.reserve(room);
         }
         subs.push(Rc::downgrade(sub));
+        note_seen_change();
     }
 
     /// Live direct subclasses, in registration order. Dead weak refs
@@ -2336,12 +3262,10 @@ impl TypeObject {
 
     /// Whether [`Self::metaclass_or_type`] is `type` itself, without
     /// cloning the metaclass handle.
+    #[inline]
     pub fn metaclass_is_type(&self) -> bool {
-        let ext = self.c_ext_ptr.get();
-        if ext != 0 {
-            if let Some(h) = METACLASS_DRIFT_HOOK.get() {
-                h(ext, self);
-            }
+        if self.c_ext_ptr.get() != 0 {
+            self.metaclass_drift();
         }
         // (A read between instructions settles without a borrow guard.)
         // SAFETY: the view ends before anything else runs.
@@ -2350,6 +3274,25 @@ impl TypeObject {
                 .as_ref()
                 .is_none_or(|m| Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_));
         }
+        self.metaclass_is_type_guarded()
+    }
+
+    /// [`Self::metaclass_is_type`]'s re-check of a readied C type's live
+    /// metaclass (see [`Self::metaclass_or_type`]), out of line: the
+    /// common class has no C struct, and the test then saves no register.
+    #[cold]
+    #[inline(never)]
+    fn metaclass_drift(&self) {
+        if let Some(h) = METACLASS_DRIFT_HOOK.get() {
+            h(self.c_ext_ptr.get(), self);
+        }
+    }
+
+    /// [`Self::metaclass_is_type`] while something holds the metaclass
+    /// cell: through a guard.
+    #[cold]
+    #[inline(never)]
+    fn metaclass_is_type_guarded(&self) -> bool {
         let ty = &crate::builtin_types::builtin_types().type_;
         match self.metaclass.borrow().as_ref() {
             Some(m) => Rc::ptr_eq(m, ty),
@@ -2407,14 +3350,15 @@ impl TypeObject {
     /// overridden, and by whom, use this instead of an MRO lookup by name.
     #[inline]
     pub fn dunder(&self, dunder: Dunder) -> DunderInfo {
-        let version = self.attr_version.get();
+        let version = self.attr_version.peek();
         let slot = &self.dunder_memo[dunder as usize];
         let memo = slot.get();
         if memo & u64::from(DunderInfo::VALID) != 0 && memo >> 8 == version {
             return DunderInfo(memo as u8);
         }
         let info = DunderInfo::resolve(self.lookup_with_owner(dunder.name()));
-        slot.set(version << 8 | u64::from(info.0));
+        // (A dunder's resolution: no plain value.)
+        slot.set(version.quiet() << 8 | u64::from(info.0));
         info
     }
 
@@ -2426,6 +3370,20 @@ impl TypeObject {
     pub fn class_attr_is_plain(&self) -> bool {
         self.dunder(Dunder::Class).object_owner()
             && self.dunder(Dunder::GetAttribute).object_owner()
+    }
+
+    /// Whether `x.__class__` of an instance (with no native body) of this
+    /// class is just the class: [`Self::class_attr_is_plain`], of a class
+    /// that isn't builtin (a builtin's instances, weak proxies among them,
+    /// may answer otherwise), or of `super` itself, whose `super_getattro`
+    /// serves `__class__` as the proxy's own class.
+    pub fn class_read_is_plain(&self) -> bool {
+        (!self.flags.is_builtin
+            || std::ptr::eq(
+                self,
+                Rc::as_ptr(&crate::builtin_types::builtin_types().super_),
+            ))
+            && self.class_attr_is_plain()
     }
 
     pub fn lookup_with_owner(&self, name: &str) -> Option<(Object, Rc<TypeObject>)> {
@@ -2465,7 +3423,7 @@ impl TypeObject {
         compute: impl FnOnce() -> bool,
     ) -> bool {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         // (The slot ignores the version's top byte: a family moves its
         // entries off the ones the attribute lookups use.)
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2493,7 +3451,7 @@ impl TypeObject {
     #[inline]
     pub(crate) fn verdict_cached(&self, family: Verdict, name: &str) -> Option<bool> {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         match type_cache::probe(ty, ver, name, h)? {
             type_cache::Hit::Absent => Some(true),
@@ -2506,7 +3464,7 @@ impl TypeObject {
     /// version; the cache may forget it.
     pub(crate) fn verdict_record(&self, family: Verdict, name: &str, verdict: bool) {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get() | (family as u64) << 56;
+        let ver = self.bind_version.get() | (family as u64) << 56;
         let h = type_cache::name_hash(name) ^ (family as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let hit = if verdict {
             type_cache::Hit::Absent
@@ -2525,7 +3483,9 @@ impl TypeObject {
     #[inline]
     fn lookup_cached(&self, name: &str) -> Option<(Object, usize)> {
         let ty = std::ptr::from_ref::<TypeObject>(self) as usize;
-        let ver = self.attr_version.get();
+        // (The cache holds each name's place, read again at every hit: a
+        // value replaced in place leaves it standing.)
+        let ver = self.shape_version.get();
         let h = type_cache::name_hash(name);
         match type_cache::probe(ty, ver, name, h) {
             Some(type_cache::Hit::Absent) => return None,
@@ -2548,7 +3508,7 @@ impl TypeObject {
                 if let Some(owner) = mro.get(mro_idx as usize) {
                     let d = owner.dict.borrow();
                     if let Some((k, v)) = d.get_index(dict_idx as usize) {
-                        if matches!(&k.0, Object::Str(s) if s.as_ref() == name) {
+                        if matches!(&k.0, Object::Str(s) if type_cache::name_eq(s, name)) {
                             return Some((v.clone(), mro_idx as usize));
                         }
                     }
@@ -2563,32 +3523,26 @@ impl TypeObject {
             s: name,
             hash: type_cache::py_hash_of(name, h),
         };
-        let mro = self.mro.borrow();
-        for (i, owner) in mro.iter().enumerate() {
-            let d = owner.dict.borrow();
-            if let Some((dict_idx, _, v)) = d.get_full(&key) {
-                // Introspection-only entries (RFC 0056 WS4) are invisible
-                // to dispatch — keep walking as if absent. Only in
-                // *builtin* dicts, where the docs surface pass installed
-                // them: a user class that aliases one
-                // (`__str__ = object.__str__`) means it, per CPython.
-                if owner.flags.is_builtin && crate::descr_registry::is_surface_only(v) {
-                    continue;
-                }
-                let v = v.clone();
-                drop(d);
-                type_cache::fill(
-                    ty,
-                    ver,
-                    name,
-                    h,
-                    type_cache::Hit::At {
-                        mro_idx: i as u32,
-                        dict_idx: dict_idx as u32,
-                    },
-                );
-                return Some((v, i));
-            }
+        // The MRO's dictionaries probed through guard-free views where
+        // they are free: nothing in the walk runs code (an exact-`str`
+        // probe, a clone), and every view ends before the fill.
+        // SAFETY: as above; the view ends with the walk.
+        let found = match unsafe { self.mro.peek() } {
+            Some(mro) => mro_walk(mro, &key),
+            None => mro_walk(&self.mro.borrow(), &key),
+        };
+        if let Some((i, dict_idx, v)) = found {
+            type_cache::fill(
+                ty,
+                ver,
+                name,
+                h,
+                type_cache::Hit::At {
+                    mro_idx: i as u32,
+                    dict_idx: dict_idx as u32,
+                },
+            );
+            return Some((v, i));
         }
         type_cache::fill(ty, ver, name, h, type_cache::Hit::Absent);
         None
@@ -2748,10 +3702,22 @@ fn compute_c3(
     bases: &[Rc<TypeObject>],
     name: &str,
 ) -> Result<Vec<Rc<TypeObject>>, RuntimeError> {
+    // One base (most classes, and `email`'s header classes made per
+    // header): the class, then the base's MRO, which the merge below
+    // would give one head at a time.
+    if let [base] = bases {
+        let mro = base.mro.borrow();
+        let mut merged = Vec::with_capacity(mro.len() + 1);
+        merged.push(self_ty.clone());
+        merged.extend(mro.iter().cloned());
+        return Ok(merged);
+    }
     let mut lists: Vec<Vec<Rc<TypeObject>>> =
         bases.iter().map(|b| b.mro.borrow().clone()).collect();
     lists.push(bases.to_vec());
-    let mut merged: Vec<Rc<TypeObject>> = vec![self_ty.clone()];
+    let mut merged: Vec<Rc<TypeObject>> =
+        Vec::with_capacity(1 + lists.iter().map(Vec::len).sum::<usize>());
+    merged.push(self_ty.clone());
     loop {
         lists.retain(|l| !l.is_empty());
         if lists.is_empty() {
@@ -2954,6 +3920,12 @@ impl LayoutMemo {
     #[inline(always)]
     fn word(&self) -> usize {
         self.word.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a layout is remembered (it then stays for good).
+    #[inline(always)]
+    pub(crate) fn is_set(&self) -> bool {
+        self.word() != 0
     }
 
     /// Remember `layout` if none is remembered yet and it leads with
@@ -3294,6 +4266,17 @@ pub(crate) enum ExcTail {
 }
 
 impl ExcTail {
+    /// The pseudo-slot named `name`, if one is.
+    pub(crate) fn of_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "__traceback__" => Self::Traceback,
+            "__context__" => Self::Context,
+            "__cause__" => Self::Cause,
+            "__suppress_context__" => Self::SuppressContext,
+            _ => return None,
+        })
+    }
+
     /// The slot's name.
     pub(crate) fn name(self) -> &'static str {
         COMMON_SLOT_NAMES[1 + self as usize]
@@ -3332,6 +4315,11 @@ pub(crate) fn slot_key(name: &str) -> DictKey {
 #[cfg(target_pointer_width = "64")]
 const EXC_TAIL_LEN: usize = 4;
 
+/// An `AttributeError`'s layout (`args`, `name`, `obj`, then the tail):
+/// [`SlotStorage::laid_out_pair_mut`] knows its two fields' places.
+#[cfg(target_pointer_width = "64")]
+static EXC_NAME_OBJ_LAYOUT: std::sync::OnceLock<SharedSlice<DictKey>> = std::sync::OnceLock::new();
+
 /// The shared slot layout of an exception instance whose families' own
 /// fields are `extra`: `args`, `extra`, then the [`ExcTail`] pseudo-slots,
 /// which raising and chaining populate. `None` for a shape without one
@@ -3342,14 +4330,19 @@ fn exception_layout(extra: &[&'static str]) -> Option<SharedSlice<DictKey>> {
     static PLAIN: Layout = Layout::new();
     static VALUE: Layout = Layout::new();
     static MSG: Layout = Layout::new();
-    static NAME_OBJ: Layout = Layout::new();
     static NAME: Layout = Layout::new();
+    static OS: Layout = Layout::new();
+    static OS_FILE: Layout = Layout::new();
+    static OS_FILES: Layout = Layout::new();
     let cell = match extra {
         [] => &PLAIN,
         ["value"] => &VALUE,
         ["msg"] => &MSG,
-        ["name", "obj"] => &NAME_OBJ,
+        ["name", "obj"] => &EXC_NAME_OBJ_LAYOUT,
         ["name"] => &NAME,
+        ["errno", "strerror"] => &OS,
+        ["errno", "strerror", "filename"] => &OS_FILE,
+        ["errno", "strerror", "filename", "filename2"] => &OS_FILES,
         _ => return None,
     };
     Some(
@@ -3994,6 +4987,71 @@ impl SlotStorage {
         self.leading_interned(names)
     }
 
+    /// [`Self::leading_memo`]'s hit alone: the leading `N` values when the
+    /// store's layout is the one `memo` remembers, which a caller can try
+    /// before it has the names at hand. `None` otherwise (the caller then
+    /// asks [`Self::leading_memo`] with them).
+    #[inline(always)]
+    pub fn leading_memo_hit<const N: usize>(&self, memo: &LayoutMemo) -> Option<[&Object; N]> {
+        let SlotsRef::Fixed(layout, values) = self.view() else {
+            return None;
+        };
+        if SharedSlice::word(layout) != memo.word() {
+            return None;
+        }
+        let values = values.get(..N)?;
+        if values.iter().any(|v| matches!(v, Object::Unbound)) {
+            return None;
+        }
+        Some(std::array::from_fn(|i| &values[i]))
+    }
+
+    /// The first `N` values, mutably, when the store is laid out with
+    /// `layout` itself (a native type's own instances, built over the
+    /// layout it keeps): no name comparison. `None` for any other store,
+    /// or one with an unset value among them.
+    #[inline(always)]
+    pub fn own_layout_mut<const N: usize>(
+        &mut self,
+        layout: &SharedSlice<DictKey>,
+    ) -> Option<[&mut Object; N]> {
+        let SlotsMut::Fixed(have, values) = self.view_mut() else {
+            return None;
+        };
+        if SharedSlice::word(have) != SharedSlice::word(layout) {
+            return None;
+        }
+        let values = values.get_mut(..N)?;
+        if values.iter().any(|v| matches!(v, Object::Unbound)) {
+            return None;
+        }
+        let base = values.as_mut_ptr();
+        // SAFETY: `N` distinct in-range values, borrowed from `self` for
+        // the result's lifetime.
+        Some(std::array::from_fn(|i| unsafe { &mut *base.add(i) }))
+    }
+    /// [`Self::leading_memo_hit`], mutably.
+    #[inline(always)]
+    pub fn leading_memo_hit_mut<const N: usize>(
+        &mut self,
+        memo: &LayoutMemo,
+    ) -> Option<[&mut Object; N]> {
+        let SlotsMut::Fixed(layout, values) = self.view_mut() else {
+            return None;
+        };
+        if SharedSlice::word(layout) != memo.word() {
+            return None;
+        }
+        let values = values.get_mut(..N)?;
+        if values.iter().any(|v| matches!(v, Object::Unbound)) {
+            return None;
+        }
+        let base = values.as_mut_ptr();
+        // SAFETY: `N` distinct in-range values, borrowed from `self` for
+        // the result's lifetime.
+        Some(std::array::from_fn(|i| unsafe { &mut *base.add(i) }))
+    }
+
     /// [`Self::leading_memo`], mutably.
     #[inline(always)]
     pub fn leading_memo_mut<const N: usize>(
@@ -4153,6 +5211,23 @@ impl SlotStorage {
         self.get(which.name())
     }
 
+    /// [`Self::get`] of an exception's `args`: the first laid-out place
+    /// when the storage has an exception layout (see [`Self::exception`]),
+    /// without comparing names.
+    #[inline]
+    pub(crate) fn exc_args_get(&self) -> Option<&Object> {
+        if let SlotsRef::Fixed(layout, values) = self.view() {
+            if let (Some(DictKey(Object::Str(laid))), Object::Str(key)) =
+                (layout.first(), &common_slot_keys()[0])
+            {
+                if crate::shared_value::SharedStr::ptr_eq(laid, key) {
+                    return values.first().filter(|v| !matches!(v, Object::Unbound));
+                }
+            }
+        }
+        self.get("args")
+    }
+
     /// [`Self::place_mut`] of the exception pseudo-slot `which`, by
     /// [`Self::exc_tail_mut`] when the storage has an exception layout.
     #[inline]
@@ -4194,6 +5269,17 @@ impl SlotStorage {
         let SlotsMut::Fixed(layout, values) = self.view_mut() else {
             return None;
         };
+        // (An `AttributeError`'s own layout: both places are fixed.)
+        if a == "name"
+            && b == "obj"
+            && values.len() > 2
+            && EXC_NAME_OBJ_LAYOUT
+                .get()
+                .is_some_and(|shared| SharedSlice::ptr_eq(layout, shared))
+        {
+            let (head, tail) = values.split_at_mut(2);
+            return Some((&mut head[1], &mut tail[0]));
+        }
         let pos = |name: &str| {
             layout.iter().position(
                 |key| matches!(&key.0, Object::Str(stored) if slot_name_eq(stored.as_ref(), name)),
@@ -4482,6 +5568,12 @@ impl SlotStorage {
         self.get(which.name())
     }
 
+    /// The populated `args` (see the 64-bit variant).
+    #[inline]
+    pub(crate) fn exc_args_get(&self) -> Option<&Object> {
+        self.get("args")
+    }
+
     pub fn insert(&mut self, name: &str, value: Object) -> Option<Object> {
         self.insert_with_key(name, value, || slot_key(name))
     }
@@ -4621,8 +5713,7 @@ pub struct PyInstance {
 const INSTANCE_POOL_CAP: usize = 128;
 
 thread_local! {
-    static INSTANCE_POOL: std::cell::RefCell<Vec<Rc<PyInstance>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static INSTANCE_POOL: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<Rc<PyInstance>>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
 }
 
 impl PyInstance {
@@ -4778,8 +5869,26 @@ impl PyInstance {
         if m.native.get().is_some() || m.finalize_ran.get() || m.c_body.get() != 0 {
             return Err(inst);
         }
-        // Split values are atomic (the instance is deferred): clearing
-        // them runs no code. The allocation stays for the next tenant.
+        if !m.deferred.get() {
+            // A tracked instance (see `dies_young_and_plainly`) leaves its
+            // young set and runs the death hooks `Drop` would; its values
+            // may be containers, whose release queues any finalizer it
+            // reaches rather than running it. One that grew a `__dict__`
+            // dies as usual: its tenant would start with a published dict,
+            // which every attribute store then goes through. (Checked
+            // before the hooks run, which `Drop` would run again.)
+            let slot = m.gc_slot.get();
+            if !m.gc_slot.is_young() || m.dict.published().is_some() {
+                return Err(inst);
+            }
+            // (Leaving clears the slot.)
+            crate::gc_trace::forget_instance(m, slot);
+            let cls_addr = Rc::as_ptr(m.class.get_mut()) as usize;
+            crate::stdlib::handle_table::on_instance_death(m, cls_addr);
+            crate::weakref_registry::on_death(owner as u64);
+        }
+        // Clearing the split values (atomic ones, for a deferred instance)
+        // runs no code. The allocation stays for the next tenant.
         m.dict.split_mut().reset();
         // An instance that never grew a `__dict__` is the common case
         // now and needs no reset; one that did keeps it for the next
@@ -4854,6 +5963,21 @@ impl PyInstance {
         self.class_lets_die_plainly(&cls)
     }
 
+    /// Whether a dying instance that was tracked may still go back to the
+    /// pool (see [`Self::recycle`]): it's in the young set, not the
+    /// collector's registry, owns no C body and no published `__dict__`,
+    /// and its plain Python class owes no finalizer. (The caller checks
+    /// there's no weak reference.)
+    #[inline]
+    pub fn dies_young_and_plainly(&self) -> bool {
+        if self.c_body.get() != 0 || !self.gc_slot.is_young() || self.dict.published().is_some() {
+            return false;
+        }
+        // SAFETY: as in `dies_by_plain_drop`.
+        unsafe { self.class.peek() }
+            .is_some_and(|cls| cls.native_kind.get() == 0 && !cls.instances_need_finalize())
+    }
+
     /// [`Self::dies_by_plain_drop`]'s verdict for the class `cls`.
     fn class_lets_die_plainly(&self, cls: &TypeObject) -> bool {
         if cls.native_kind.get() != 0 {
@@ -4895,7 +6019,49 @@ impl PyInstance {
             }
         }
         self.deferred.set(false);
-        crate::gc_trace::track_deferred_owner(std::ptr::from_ref(self) as usize);
+        crate::gc_trace::track_cleared_instance(self);
+    }
+
+    /// Whether the instance's `__dict__` is its own dict payload (a dict
+    /// subclass after `self.__dict__ = self`): one dict, which the
+    /// instance holds twice.
+    #[inline]
+    pub(crate) fn dict_is_own_payload(&self) -> bool {
+        matches!(
+            (self.native.get(), self.dict.published()),
+            (Some(Object::Dict(p)), Some(d)) if std::ptr::eq(Rc::as_ptr(p), d)
+        )
+    }
+
+    /// Make `dict` itself the instance's `__dict__` (`obj.__dict__ = d`),
+    /// for an instance the collector already tracks: the dictionary it
+    /// replaces is kept until the instance dies ([`retire_instance_dict`]),
+    /// emptied first when nothing else holds it, as CPython frees it.
+    /// `false`, having changed nothing, when the instance's split values
+    /// are borrowed.
+    pub(crate) fn adopt_dict(&self, dict: Rc<RefCell<DictData>>) -> bool {
+        // SAFETY: the replaced dictionary is retired below, which keeps it
+        // until the instance dies.
+        let Ok((old, values)) = (unsafe { self.dict.adopt(dict) }) else {
+            return false;
+        };
+        let mut spilled = None;
+        if let Some(old) = old {
+            // (Its deferred-tracking record named this instance.)
+            // SAFETY: only the atomic record is touched (as `drop` reads
+            // it past a borrow).
+            unsafe { (*old.as_ptr()).take_deferred_owner() };
+            if Rc::strong_count(&old) == 1 {
+                if let Ok(mut d) = old.try_borrow_mut() {
+                    spilled = Some(std::mem::take(&mut *d));
+                }
+            }
+            retire_instance_dict(self, old);
+        }
+        // (Released last: a finalizer they run sees the new dictionary.)
+        drop(values);
+        drop(spilled);
+        true
     }
 
     /// A value is about to be stored outside the `__dict__` (a slot):
@@ -4911,6 +6077,15 @@ impl PyInstance {
     #[inline]
     pub fn cls(&self) -> Rc<TypeObject> {
         self.class.borrow().clone()
+    }
+
+    /// [`Self::cls`] without the cell's borrow bookkeeping, under
+    /// [`Self::cls_raw`]'s conditions.
+    #[inline]
+    pub(crate) fn cls_shared(&self) -> Rc<TypeObject> {
+        debug_assert!(!crate::gil::free_threading_enabled());
+        // SAFETY: as `cls_raw`: no writer can run during the read.
+        unsafe { (*self.class.as_ptr()).clone() }
     }
 
     /// The class, read without the cell's borrow bookkeeping: for the
@@ -5025,6 +6200,16 @@ impl PyInstance {
         self.slots.borrow().exc_tail_get(which).cloned()
     }
 
+    /// [`Self::slot_get`] of an exception's `args` (see
+    /// `SlotStorage::exc_args_get`).
+    pub(crate) fn exc_args_get(&self) -> Option<Object> {
+        // SAFETY: the view ends with the clone, before anything runs.
+        if let Some(slots) = unsafe { self.slots.peek() } {
+            return slots.exc_args_get().cloned();
+        }
+        self.slots.borrow().exc_args_get().cloned()
+    }
+
     /// Write slot `name` into the side table.
     pub fn slot_set(&self, name: &str, value: Object) {
         self.note_slot_store(&value);
@@ -5063,10 +6248,65 @@ impl PyInstance {
     }
 }
 
+/// How many live instances have a replaced `__dict__` kept for them (see
+/// [`retire_instance_dict`]): zero in nearly every process, so a dying
+/// instance pays one load.
+static RETIRED_DICT_OWNERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The dictionaries `obj.__dict__ = d` replaced, by their instance's
+/// address, as raw owners (`Rc::into_raw`).
+fn retired_dicts() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+/// Keep `old`, the dictionary `inst.__dict__ = d` replaced, until `inst`
+/// dies: Rust frames below the assignment may hold references into it
+/// that were taken through the instance (see
+/// `LazyArc::replace`), and they end with the instance at the latest.
+pub(crate) fn retire_instance_dict(inst: &PyInstance, old: Rc<RefCell<DictData>>) {
+    let addr = std::ptr::from_ref(inst) as usize;
+    let raw = Rc::into_raw(old) as usize;
+    let Ok(mut table) = retired_dicts().lock() else {
+        // (A poisoned table: the dictionary is simply never released.)
+        return;
+    };
+    let entry = table.entry(addr).or_default();
+    if entry.is_empty() {
+        RETIRED_DICT_OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    entry.push(raw);
+}
+
+/// Release the dictionaries kept for the dying instance at `addr`.
+#[cold]
+fn release_retired_dicts(addr: usize) {
+    let taken = match retired_dicts().lock() {
+        Ok(mut table) => table.remove(&addr),
+        Err(_) => None,
+    };
+    let Some(taken) = taken else {
+        return;
+    };
+    RETIRED_DICT_OWNERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    for raw in taken {
+        // SAFETY: each entry is one owner `retire_instance_dict` leaked,
+        // released exactly once (the entry left the table above).
+        drop(unsafe { Rc::from_raw(raw as *const RefCell<DictData>) });
+    }
+}
+
 impl Drop for PyInstance {
     /// An instance dies when its last reference goes, as in CPython, and
     /// the weak references watching it clear.
     fn drop(&mut self) {
+        // Dictionaries an assignment to `__dict__` replaced, kept until
+        // now.
+        if RETIRED_DICT_OWNERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            release_retired_dicts(std::ptr::from_ref(self) as usize);
+        }
         // A deferred-tracking record names this instance; the dict may
         // outlive it (`d = obj.__dict__`), so retire the record first.
         if let Some(d) = self.dict.published() {
@@ -5098,6 +6338,10 @@ impl Drop for PyInstance {
         }
         // A finalizer, if the class has one, already ran: `rc::Rc`'s `Drop`
         // queued this instance for it at its last release.
+        // A native state this instance owns goes with it. (The class
+        // read needs no borrow: nothing else holds a dying instance.)
+        let cls_addr = Rc::as_ptr(self.class.get_mut()) as usize;
+        crate::stdlib::handle_table::on_instance_death(self, cls_addr);
         let id = std::ptr::from_ref(self) as usize as u64;
         crate::weakref_registry::on_death(id);
         // A collector registry entry's weak handle would keep this
@@ -5494,4 +6738,43 @@ mod slot_storage_tests {
         assert_eq!(slots.get("first").and_then(Object::as_i64), Some(4));
         assert_eq!(cloned.get("first").and_then(Object::as_i64), Some(5));
     }
+}
+
+/// [`TypeObject::lookup_cached`]'s walk of a type-cache miss: the first of
+/// `mro`'s dictionaries that holds `key`, its MRO position and dictionary
+/// index with the value. Each dictionary is read through a guard-free view
+/// where one is free (the probe compares exact `str` keys and runs no
+/// code).
+#[inline(always)]
+fn mro_walk(
+    mro: &[Rc<TypeObject>],
+    key: &crate::object::StrKeyHashed<'_>,
+) -> Option<(usize, usize, Object)> {
+    #[inline(always)]
+    fn entry(
+        d: &DictData,
+        owner: &TypeObject,
+        key: &crate::object::StrKeyHashed<'_>,
+    ) -> Option<(usize, Object)> {
+        let (dict_idx, _, v) = d.get_full(key)?;
+        // Introspection-only entries (RFC 0056 WS4) are invisible to
+        // dispatch — keep walking as if absent. Only in *builtin* dicts,
+        // where the docs surface pass installed them: a user class that
+        // aliases one (`__str__ = object.__str__`) means it, per CPython.
+        if owner.flags.is_builtin && crate::descr_registry::is_surface_only(v) {
+            return None;
+        }
+        Some((dict_idx, v.clone()))
+    }
+    for (i, owner) in mro.iter().enumerate() {
+        // SAFETY: a read that runs no code, ended before the next.
+        let hit = match unsafe { owner.dict.peek() } {
+            Some(d) => entry(d, owner, key),
+            None => entry(&owner.dict.borrow(), owner, key),
+        };
+        if let Some((dict_idx, v)) = hit {
+            return Some((i, dict_idx, v));
+        }
+    }
+    None
 }

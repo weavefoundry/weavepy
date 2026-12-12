@@ -446,7 +446,9 @@ class SignalDict(SignalDictMixin, dict):
 
     def copy(self):
         self._check_valid()
-        return dict(self)
+        # (The mapping's own entries, as `dict(self)` reads them through
+        # the checked `__getitem__`, without a call a key.)
+        return dict.copy(self)
 
 ##### Context Functions ##################################################
 
@@ -753,9 +755,9 @@ class Decimal(object):
                 digits = []
                 for digit in value[1]:
                     if isinstance(digit, int) and 0 <= digit <= 9:
-                        # skip leading zeros
+                        # skip leading zeros (a bool digit is its int)
                         if digits or digit != 0:
-                            digits.append(digit)
+                            digits.append(int(digit))
                     else:
                         raise ValueError("The second value in the tuple must "
                                          "be composed of integers in the range "
@@ -4151,14 +4153,14 @@ class Context(object):
         if traps is None:
             self.traps = dc.traps.copy()
         elif not isinstance(traps, dict):
-            self.traps = dict((s, int(s in traps)) for s in _signals + traps)
+            self.traps = dict((s, s in traps) for s in _signals + traps)
         else:
             self.traps = traps
 
         if flags is None:
-            self.flags = dict.fromkeys(_signals, 0)
+            self.flags = dict.fromkeys(_signals, False)
         elif not isinstance(flags, dict):
-            self.flags = dict((s, int(s in flags)) for s in _signals + flags)
+            self.flags = dict((s, s in flags) for s in _signals + flags)
         else:
             self.flags = flags
 
@@ -4265,10 +4267,26 @@ class Context(object):
 
     def copy(self, /):
         """Returns a deep copy from self."""
-        nc = Context(self.prec, self.rounding, self.Emin, self.Emax,
-                     self.capitals, self.clamp,
-                     self.flags.copy(), self.traps.copy())
-        nc._ignored_flags = self._ignored_flags
+        # WEAVEPY: the source's values are a context's, already checked, so
+        # the copy (a plain Context, as the C type's is) takes them as they
+        # are; its flag and trap mappings are new ones it owns.
+        nc = object.__new__(Context)
+        _set = object.__setattr__
+        _set(nc, 'prec', self.prec)
+        _set(nc, 'rounding', self.rounding)
+        _set(nc, 'Emin', self.Emin)
+        _set(nc, 'Emax', self.Emax)
+        _set(nc, 'capitals', self.capitals)
+        _set(nc, 'clamp', self.clamp)
+        # (In `__init__`'s order, so the copy keeps the class's attribute
+        # layout.)
+        _set(nc, '_ignored_flags', self._ignored_flags)
+        owner = _weakref.ref(nc)
+        for name in ('traps', 'flags'):
+            d = SignalDict(dict.copy(getattr(self, name)))
+            d._owner = owner
+            _set(nc, name, d)
+        _context_changed()
         return nc
     __copy__ = copy
 
@@ -6698,8 +6716,10 @@ else:
     import contextvars as _contextvars
     _getcontext = _install_native(Decimal, Context, SignalDict, DecimalTuple,
                                   _signals, _current_context_var,
-                                  None, _rounding_modes,
+                                  (setcontext, DefaultContext, BasicContext,
+                                   ExtendedContext),
+                                  _rounding_modes,
                                   getcontext)
     if _getcontext is not None:
-        getcontext, _context_changed = _getcontext
+        getcontext, _context_changed, setcontext = _getcontext
     del _install_native, _contextvars, _getcontext

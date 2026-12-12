@@ -284,10 +284,15 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("listdir")),
             builtin("listdir", os_listdir),
         );
-        d.insert(
-            DictKey(Object::from_static("urandom")),
-            builtin("urandom", os_urandom),
-        );
+        d.insert(DictKey(Object::from_static("urandom")), {
+            // Takes only a plain int (no `__index__` call): no Python
+            // runs, whatever the arguments.
+            let f = builtin("urandom", os_urandom);
+            if let Object::Builtin(b) = &f {
+                crate::leaf_builtins::register(b);
+            }
+            f
+        });
         d.insert(
             DictKey(Object::from_static("close")),
             builtin("close", os_close_stub),
@@ -2019,7 +2024,7 @@ fn os_listdir(args: &[Object]) -> Result<Object, RuntimeError> {
                 name.to_string_lossy().into_owned().into_bytes(),
             ));
         } else {
-            out.push(Object::from_str(name.to_string_lossy()));
+            out.push(Object::from_str(os_text(&name)));
         }
     }
     Ok(Object::new_list(out))
@@ -2440,8 +2445,9 @@ fn os_fdopen(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     // SAFETY: the caller owns `fd` (typically from `os.open`/`os.pipe`); we
     // take ownership so the resulting file's lifetime governs the descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
-    let pf = PyFile::new(format!("<fdopen fd={fd}>"), mode, FileBackend::Disk(file));
-    pf.no_name.set(true);
+    // (`name` is the descriptor, as `open(fd)` reports it.)
+    let pf = PyFile::new(fd.to_string(), mode, FileBackend::Disk(file));
+    pf.name_is_fd.set(true);
     // CPython's `os.fdopen` *is* `io.open(fd, …)`: the text-layer
     // configuration (buffering / encoding / errors / newline) applies the
     // same way — fileinput's inplace mode fdopens its output with
@@ -2493,8 +2499,9 @@ fn os_fdopen(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
             ))
         }
     };
-    let pf = PyFile::new(format!("<fdopen fd={fd}>"), mode, FileBackend::Disk(file));
-    pf.no_name.set(true);
+    // (`name` is the descriptor, as `open(fd)` reports it.)
+    let pf = PyFile::new(fd.to_string(), mode, FileBackend::Disk(file));
+    pf.name_is_fd.set(true);
     let kw = |name: &str| kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let buffering = args.get(2).or_else(|| kw("buffering"));
     let encoding = args.get(3).or_else(|| kw("encoding"));
@@ -2752,11 +2759,209 @@ fn stat_seq_finish(inst: &crate::types::PyInstance) {
     }
 }
 
+/// A `stat_result`'s named fields as a builder collects them (each name
+/// once), for [`stat_fields_finish`].
+#[cfg(not(unix))]
+struct StatFields(Vec<(&'static str, Object)>);
+
+#[cfg(not(unix))]
+impl StatFields {
+    fn insert(&mut self, name: &'static str, value: Object) {
+        debug_assert!(self.0.iter().all(|(n, _)| *n != name), "{name} twice");
+        self.0.push((name, value));
+    }
+
+    fn get(&self, name: &str) -> Option<&Object> {
+        self.0.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+}
+
+/// [`stat_seq_finish`] of the fields a builder collected: the tuple view
+/// from them directly, and the instance dict laid down in one go, its keys
+/// (and their hashes) made once per thread for each position a builder
+/// fills.
+#[cfg(not(unix))]
+fn stat_fields_finish(inst: &crate::types::PyInstance, fields: StatFields) {
+    #[cfg(target_os = "macos")]
+    let fields = {
+        let mut fields = fields;
+        for f in ["st_flags", "st_gen"] {
+            if fields.get(f).is_none() {
+                fields.insert(f, Object::Int(0));
+            }
+        }
+        if fields.get("st_birthtime").is_none() {
+            let v = fields
+                .get("st_ctime")
+                .cloned()
+                .unwrap_or(Object::Float(0.0));
+            fields.insert("st_birthtime", v);
+        }
+        fields
+    };
+    let mut seq: Vec<Object> = Vec::with_capacity(10);
+    for f in [
+        "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size",
+    ] {
+        seq.push(fields.get(f).cloned().unwrap_or(Object::Int(0)));
+    }
+    for f in ["st_atime", "st_mtime", "st_ctime"] {
+        seq.push(match fields.get(f) {
+            Some(Object::Float(x)) => Object::Int(*x as i64),
+            Some(other) => other.clone(),
+            None => Object::Int(0),
+        });
+    }
+    let _ = inst.native.set(Object::new_tuple(seq));
+    thread_local! {
+        static KEYS: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<(usize, i64, DictKey)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
+    }
+    let n = fields.0.len();
+    let mut values = fields.0.into_iter();
+    let map = KEYS.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        crate::dictmap::DictMap::from_unique_hashed(n, |i| {
+            let (name, value) = values.next().expect("n fields");
+            let at = name.as_ptr() as usize;
+            if keys.get(i).is_none_or(|k| k.0 != at) {
+                let key = static_name_key(name);
+                let entry = (at, crate::object::dict_key_hash(&key.0), key);
+                if i < keys.len() {
+                    keys[i] = entry;
+                } else {
+                    keys.push(entry);
+                }
+            }
+            let (_, hash, key) = &keys[i];
+            (*hash, key.clone(), value)
+        })
+    });
+    *inst.dict_cell().borrow_mut() = DictData::from(map);
+}
+
+/// The named fields of a Unix `stat_result`, in the order its instance
+/// dict holds them.
+#[cfg(unix)]
+const UNIX_STAT_NAMES: [&str; UNIX_STAT_LEN] = [
+    "st_size",
+    "st_mode",
+    "st_mtime",
+    "st_atime",
+    "st_ctime",
+    "st_ino",
+    "st_dev",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_rdev",
+    "st_blocks",
+    "st_blksize",
+    "st_mtime_ns",
+    "st_atime_ns",
+    "st_ctime_ns",
+    #[cfg(target_os = "macos")]
+    "st_flags",
+    #[cfg(target_os = "macos")]
+    "st_gen",
+    #[cfg(target_os = "macos")]
+    "st_birthtime",
+];
+
+#[cfg(all(unix, target_os = "macos"))]
+const UNIX_STAT_LEN: usize = 19;
+#[cfg(all(unix, not(target_os = "macos")))]
+const UNIX_STAT_LEN: usize = 16;
+
+/// A `stat_result` from a file's metadata, on Unix: the fields straight from the
+/// `stat(2)` record into their places, the tuple view from them, and the
+/// instance dict a copy of this thread's keyed template with the values
+/// put in, so no key is hashed or placed per call.
+#[cfg(unix)]
+fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
+    use crate::types::PyInstance;
+    use std::os::unix::fs::MetadataExt;
+    // The float times derive from the integer nanosecond fields, so
+    // `st_atime` and `st_atime_ns` describe the same instant.
+    let ns = |s: i64, n: i64| (s as f64) + (n as f64) * 1e-9;
+    let atime = ns(meta.atime(), meta.atime_nsec());
+    let mtime = ns(meta.mtime(), meta.mtime_nsec());
+    let ctime = ns(meta.ctime(), meta.ctime_nsec());
+    let mode = Object::Int(i64::from(meta.mode()));
+    let size = Object::Int(meta.len() as i64);
+    let ino = Object::Int(meta.ino() as i64);
+    let dev = Object::Int(meta.dev() as i64);
+    let nlink = Object::Int(meta.nlink() as i64);
+    let uid = Object::Int(i64::from(meta.uid()));
+    let gid = Object::Int(i64::from(meta.gid()));
+    let seq = Object::new_tuple_array([
+        mode.clone(),
+        ino.clone(),
+        dev.clone(),
+        nlink.clone(),
+        uid.clone(),
+        gid.clone(),
+        size.clone(),
+        Object::Int(atime as i64),
+        Object::Int(mtime as i64),
+        Object::Int(ctime as i64),
+    ]);
+    let values: [Object; UNIX_STAT_LEN] = [
+        size,
+        mode,
+        Object::Float(mtime),
+        Object::Float(atime),
+        Object::Float(ctime),
+        ino,
+        dev,
+        nlink,
+        uid,
+        gid,
+        Object::Int(meta.rdev() as i64),
+        Object::Int(meta.blocks() as i64),
+        Object::Int(meta.blksize() as i64),
+        Object::Int(meta.mtime() * 1_000_000_000 + meta.mtime_nsec()),
+        Object::Int(meta.atime() * 1_000_000_000 + meta.atime_nsec()),
+        Object::Int(meta.ctime() * 1_000_000_000 + meta.ctime_nsec()),
+        // The BSD extras CPython exposes on macOS, off the same record.
+        #[cfg(target_os = "macos")]
+        Object::Int(i64::from(std::os::macos::fs::MetadataExt::st_flags(meta))),
+        #[cfg(target_os = "macos")]
+        Object::Int(i64::from(std::os::macos::fs::MetadataExt::st_gen(meta))),
+        #[cfg(target_os = "macos")]
+        Object::Float(ns(
+            std::os::macos::fs::MetadataExt::st_birthtime(meta),
+            std::os::macos::fs::MetadataExt::st_birthtime_nsec(meta),
+        )),
+    ];
+    thread_local! {
+        static TEMPLATE: crate::gil::ReleaseUnderGil<std::cell::OnceCell<crate::dictmap::DictMap>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
+    }
+    let map = TEMPLATE.with(|t| {
+        let mut map = t
+            .get_or_init(|| {
+                crate::dictmap::DictMap::from_unique_hashed(UNIX_STAT_LEN, |i| {
+                    let key = static_name_key(UNIX_STAT_NAMES[i]);
+                    (crate::object::dict_key_hash(&key.0), key, Object::None)
+                })
+            })
+            .clone();
+        for (slot, value) in map.values_mut().zip(values) {
+            *slot = value;
+        }
+        map
+    });
+    let inst = PyInstance::new(stat_result_type());
+    let _ = inst.native.set(seq);
+    *inst.dict_cell().borrow_mut() = DictData::from(map);
+    Object::Instance(Rc::new(inst))
+}
+
+#[cfg(not(unix))]
 fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
     use crate::types::PyInstance;
     let ty = stat_result_type();
     let inst = PyInstance::new(ty);
-    let mut d = inst.dict_cell().borrow_mut();
+    let mut d = StatFields(Vec::with_capacity(24));
     // On Unix the OS already encodes the full `st_mode` — file-type bits
     // (S_IFREG / S_IFDIR / S_IFCHR / S_IFBLK / S_IFLNK / S_IFIFO / S_IFSOCK)
     // *and* permissions — so use it verbatim; otherwise char/block devices,
@@ -2786,11 +2991,8 @@ fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
         };
         kind_bits | perm_bits
     };
-    d.insert(
-        DictKey(Object::from_static("st_size")),
-        Object::Int(meta.len() as i64),
-    );
-    d.insert(DictKey(Object::from_static("st_mode")), Object::Int(mode));
+    d.insert("st_size", Object::Int(meta.len() as i64));
+    d.insert("st_mode", Object::Int(mode));
     // On Unix derive the float `st_*time` straight from the integer
     // nanosecond fields below, so `st_atime` and `st_atime_ns` describe the
     // *same* instant (CPython invariant: `test_stat_attributes` checks they
@@ -2825,18 +3027,9 @@ fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
             .map_or(mtime, |d| d.as_secs_f64());
         (atime, mtime, ctime)
     };
-    d.insert(
-        DictKey(Object::from_static("st_mtime")),
-        Object::Float(mtime),
-    );
-    d.insert(
-        DictKey(Object::from_static("st_atime")),
-        Object::Float(atime),
-    );
-    d.insert(
-        DictKey(Object::from_static("st_ctime")),
-        Object::Float(ctime),
-    );
+    d.insert("st_mtime", Object::Float(mtime));
+    d.insert("st_atime", Object::Float(atime));
+    d.insert("st_ctime", Object::Float(ctime));
     // The remaining fields come straight from the OS `stat(2)` record on
     // Unix. Real `st_ino`/`st_dev` are essential: `posixpath.samefile`/
     // `samestat` compare exactly those two, so leaving them 0 made every
@@ -2846,77 +3039,41 @@ fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        d.insert("st_ino", Object::Int(meta.ino() as i64));
+        d.insert("st_dev", Object::Int(meta.dev() as i64));
+        d.insert("st_nlink", Object::Int(meta.nlink() as i64));
+        d.insert("st_uid", Object::Int(i64::from(meta.uid())));
+        d.insert("st_gid", Object::Int(i64::from(meta.gid())));
+        d.insert("st_rdev", Object::Int(meta.rdev() as i64));
+        d.insert("st_blocks", Object::Int(meta.blocks() as i64));
+        d.insert("st_blksize", Object::Int(meta.blksize() as i64));
         d.insert(
-            DictKey(Object::from_static("st_ino")),
-            Object::Int(meta.ino() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_dev")),
-            Object::Int(meta.dev() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_nlink")),
-            Object::Int(meta.nlink() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_uid")),
-            Object::Int(i64::from(meta.uid())),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_gid")),
-            Object::Int(i64::from(meta.gid())),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_rdev")),
-            Object::Int(meta.rdev() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_blocks")),
-            Object::Int(meta.blocks() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_blksize")),
-            Object::Int(meta.blksize() as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_mtime_ns")),
+            "st_mtime_ns",
             Object::Int(meta.mtime() * 1_000_000_000 + meta.mtime_nsec()),
         );
         d.insert(
-            DictKey(Object::from_static("st_atime_ns")),
+            "st_atime_ns",
             Object::Int(meta.atime() * 1_000_000_000 + meta.atime_nsec()),
         );
         d.insert(
-            DictKey(Object::from_static("st_ctime_ns")),
+            "st_ctime_ns",
             Object::Int(meta.ctime() * 1_000_000_000 + meta.ctime_nsec()),
         );
     }
     #[cfg(not(unix))]
     {
-        d.insert(DictKey(Object::from_static("st_ino")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("st_dev")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("st_nlink")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("st_uid")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("st_gid")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("st_rdev")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("st_blocks")), Object::Int(0));
-        d.insert(
-            DictKey(Object::from_static("st_blksize")),
-            Object::Int(4096),
-        );
+        d.insert("st_ino", Object::Int(0));
+        d.insert("st_dev", Object::Int(0));
+        d.insert("st_nlink", Object::Int(1));
+        d.insert("st_uid", Object::Int(0));
+        d.insert("st_gid", Object::Int(0));
+        d.insert("st_rdev", Object::Int(0));
+        d.insert("st_blocks", Object::Int(0));
+        d.insert("st_blksize", Object::Int(4096));
         let mtime_ns = (mtime * 1e9) as i64;
-        d.insert(
-            DictKey(Object::from_static("st_mtime_ns")),
-            Object::Int(mtime_ns),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_atime_ns")),
-            Object::Int((atime * 1e9) as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("st_ctime_ns")),
-            Object::Int((ctime * 1e9) as i64),
-        );
+        d.insert("st_mtime_ns", Object::Int(mtime_ns));
+        d.insert("st_atime_ns", Object::Int((atime * 1e9) as i64));
+        d.insert("st_ctime_ns", Object::Int((ctime * 1e9) as i64));
     }
     // Windows-only extras CPython adds to `stat_result` (posixmodule.c's
     // `STRUCT_STAT` under `MS_WINDOWS`): the raw `dwFileAttributes` word —
@@ -2927,16 +3084,12 @@ fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
     {
         use std::os::windows::fs::MetadataExt;
         d.insert(
-            DictKey(Object::from_static("st_file_attributes")),
+            "st_file_attributes",
             Object::Int(i64::from(meta.file_attributes())),
         );
-        d.insert(
-            DictKey(Object::from_static("st_reparse_tag")),
-            Object::Int(0),
-        );
+        d.insert("st_reparse_tag", Object::Int(0));
     }
-    drop(d);
-    stat_seq_finish(&inst);
+    stat_fields_finish(&inst, d);
     Object::Instance(Rc::new(inst))
 }
 
@@ -2985,29 +3138,26 @@ fn stat_result_from_libc_stat(st: &libc::stat) -> Object {
                 st.st_ctime as i64 * 1_000_000_000 + st.st_ctime_nsec as i64,
             ),
         ] {
-            d.insert(DictKey(Object::from_static(k)), Object::Int(v));
+            d.insert(static_name_key(k), Object::Int(v));
         }
         for (k, v) in [
             ("st_mtime", mtime),
             ("st_atime", atime),
             ("st_ctime", ctime),
         ] {
-            d.insert(DictKey(Object::from_static(k)), Object::Float(v));
+            d.insert(static_name_key(k), Object::Float(v));
         }
         // The BSD extras CPython exposes on macOS (`st_flags`, `st_gen`,
         // `st_birthtime`) come straight off the raw struct.
         #[cfg(target_os = "macos")]
         {
             d.insert(
-                DictKey(Object::from_static("st_flags")),
+                static_name_key("st_flags"),
                 Object::Int(i64::from(st.st_flags)),
             );
+            d.insert(static_name_key("st_gen"), Object::Int(i64::from(st.st_gen)));
             d.insert(
-                DictKey(Object::from_static("st_gen")),
-                Object::Int(i64::from(st.st_gen)),
-            );
-            d.insert(
-                DictKey(Object::from_static("st_birthtime")),
+                static_name_key("st_birthtime"),
                 Object::Float(ns(st.st_birthtime as i64, st.st_birthtime_nsec as i64)),
             );
         }
@@ -3368,6 +3518,8 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     };
+    // (The class is found once for every entry.)
+    let cls = dir_entry_type();
     let entries: Vec<Object> = std::fs::read_dir(&dir_path)
         // CPython sets `OSError.filename` to the path that failed (e.g. a
         // `PermissionError` from `scandir` on a 0o000 dir). `shutil.rmtree`'s
@@ -3377,14 +3529,14 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
         .map_err(|e| crate::error::io_error_to_py_named(&e, Some(&dir_path)))?
         .filter_map(|r| r.ok())
         .map(|entry| {
-            let fs_path = entry.path().to_string_lossy().into_owned();
-            let (name_obj, path_obj) = if bytes_mode {
-                (dir_entry_name_bytes(&entry), dir_entry_path_bytes(&entry))
-            } else {
+            let (name_obj, path_obj, fs_path) = if bytes_mode {
                 (
-                    Object::from_str(entry.file_name().to_string_lossy()),
-                    Object::from_str(fs_path.clone()),
+                    dir_entry_name_bytes(&entry),
+                    dir_entry_path_bytes(&entry),
+                    os_text(entry.path().as_os_str()).into_owned(),
                 )
+            } else {
+                scandir_entry_str(&dir_path, &entry)
             };
             // CPython caches the inode from the directory read, so
             // `DirEntry.inode()` keeps working after the entry is unlinked
@@ -3395,10 +3547,56 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
             let kind = entry
                 .file_type()
                 .map_or(ENTRY_UNKNOWN, entry_kind_of);
-            build_dir_entry(name_obj, path_obj, fs_path, kind, cached_inode)
+            build_dir_entry(&cls, name_obj, path_obj, fs_path, kind, cached_inode)
         })
         .collect();
     Ok(build_scandir_iterator(entries))
+}
+
+/// A `str`-mode entry's name and path, as `os_text` gives the entry's
+/// `file_name()` and `path()`, and the path's text where the path object
+/// doesn't carry it (none on Unix, where the path is the directory `dir`
+/// read joined to the name, validating only the name: `dir` is text
+/// already).
+fn scandir_entry_str(dir: &str, entry: &std::fs::DirEntry) -> (Object, Object, String) {
+    #[cfg(unix)]
+    {
+        let name = entry.file_name();
+        let name = os_text(&name);
+        // (As `Path::join` adds a separator. The path is built where it
+        // lives; a `str` path needs no separate text, see
+        // `build_dir_entry`.)
+        let sep = if dir.ends_with('/') { "" } else { "/" };
+        (
+            Object::from_str(&name),
+            Object::Str(crate::shared_value::SharedStr::concat(&[dir, sep, &name])),
+            String::new(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        let text = os_text(entry.path().as_os_str()).into_owned();
+        (
+            Object::from_str(os_text(&entry.file_name())),
+            Object::from_str(text.as_str()),
+            text,
+        )
+    }
+}
+
+/// An OS string as text, as `to_string_lossy` gives it: validated as UTF-8
+/// first, which runs several times faster than the lossy decoder's scan
+/// for the valid names nearly every directory holds.
+fn os_text(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(t) = std::str::from_utf8(s.as_bytes()) {
+            return std::borrow::Cow::Borrowed(t);
+        }
+    }
+    s.to_string_lossy()
 }
 
 /// `DirEntry.name` as `bytes` for a `bytes`-mode `scandir`. On Unix the OS
@@ -3481,6 +3679,51 @@ fn os_access(args: &[Object], _kwargs: &[(String, Object)]) -> Result<Object, Ru
     }
 }
 
+thread_local! {
+    /// The `posix.ScandirIterator` class, made on first use.
+    static SCANDIR_CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    /// That class's address, for the per-step identity check (a plain
+    /// cell: no borrow).
+    static SCANDIR_CLS_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `inst` is a `ScandirIterator` (whose `__iter__` returns it).
+#[inline]
+pub(crate) fn is_scandir(inst: &crate::types::PyInstance) -> bool {
+    // (Every other class is told apart by its name, without the
+    // thread-local's read.)
+    if inst.cls_raw().name.as_str() != "posix.ScandirIterator" {
+        return false;
+    }
+    let at = std::ptr::from_ref(inst.cls_raw()) as usize;
+    if SCANDIR_CLS_AT.try_with(std::cell::Cell::get) == Ok(at) {
+        return true;
+    }
+    SCANDIR_CLS.with(|slot| {
+        slot.try_borrow().is_ok_and(|c| {
+            c.as_ref()
+                .is_some_and(|c| std::ptr::eq(Rc::as_ptr(c), inst.cls_raw()))
+        })
+    })
+}
+
+/// `next(it)` of a `ScandirIterator` (`os.walk`'s loop, a `for` over
+/// one), as its `__next__` steps it: `Some(Some(entry))`, or `Some(None)`
+/// at the end (the iterator then closed); `None` for any other instance.
+pub(crate) fn scandir_step(inst: &crate::types::PyInstance) -> Option<Option<Object>> {
+    if !is_scandir(inst) {
+        return None;
+    }
+    let Some(Object::Iter(it)) = inst.native.get() else {
+        return None;
+    };
+    let v = it.try_borrow_mut().ok()?.next_value();
+    if v.is_none() {
+        scandir_mark_closed(inst);
+    }
+    Some(v)
+}
+
 /// Wrap the materialised `DirEntry` list in a CPython-shaped
 /// `ScandirIterator`: an iterator that is *also* a context manager
 /// (`with os.scandir(p) as it:`) with a no-op `close()`. CPython's
@@ -3488,20 +3731,27 @@ fn os_access(args: &[Object], _kwargs: &[(String, Object)]) -> Result<Object, Ru
 /// plain list can't satisfy.
 fn build_scandir_iterator(entries: Vec<Object>) -> Object {
     use crate::types::{PyInstance, TypeObject};
-    thread_local! {
-        static CLS: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
-    }
-    let class = CLS.with(|slot| {
+    let class = SCANDIR_CLS.with(|slot| {
         if let Some(c) = slot.borrow().as_ref() {
             return c.clone();
         }
         let bt = crate::builtin_types::builtin_types();
         let mut dict = DictData::default();
-        scandir_method(&mut dict, "__iter__", scandir_self);
-        scandir_method(&mut dict, "__next__", scandir_next);
-        scandir_method(&mut dict, "__enter__", scandir_self);
-        scandir_method(&mut dict, "__exit__", scandir_exit);
-        scandir_method(&mut dict, "close", scandir_exit);
+        // (These run no Python code: compiled code and the core loop step
+        // the iterator through its `__next__` in place.)
+        for (name, body) in [
+            (
+                "__iter__",
+                scandir_self as fn(&[Object]) -> Result<Object, RuntimeError>,
+            ),
+            ("__next__", scandir_next),
+            ("__enter__", scandir_self),
+            ("__exit__", scandir_exit),
+            ("close", scandir_exit),
+        ] {
+            let b = scandir_method(&mut dict, name, body);
+            crate::leaf_builtins::register(&b);
+        }
         // CPython's `ScandirIterator` keeps an open `DIR*`; if it is dropped
         // without being exhausted or closed, `__del__` emits a
         // `ResourceWarning` (`test_os.TestScandir.test_resource_warning`).
@@ -3518,6 +3768,7 @@ fn build_scandir_iterator(entries: Vec<Object>) -> Object {
         );
         let cls = TypeObject::new_user("posix.ScandirIterator", vec![bt.object_.clone()], dict)
             .expect("ScandirIterator type");
+        SCANDIR_CLS_AT.with(|at| at.set(Rc::as_ptr(&cls) as usize));
         *slot.borrow_mut() = Some(cls.clone());
         cls
     });
@@ -3532,16 +3783,18 @@ fn scandir_method(
     dict: &mut DictData,
     name: &'static str,
     body: fn(&[Object]) -> Result<Object, RuntimeError>,
-) {
+) -> Rc<crate::object::BuiltinFn> {
+    let b = Rc::new(crate::object::BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(body),
+        call_kw: None,
+    });
     dict.insert(
         DictKey(Object::from_static(name)),
-        Object::Builtin(Rc::new(crate::object::BuiltinFn {
-            name,
-            binds_instance: true,
-            call: Box::new(body),
-            call_kw: None,
-        })),
+        Object::Builtin(b.clone()),
     );
+    b
 }
 
 fn scandir_self(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -3576,25 +3829,44 @@ fn scandir_exit(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-/// Sentinel key marking a `ScandirIterator` as closed/exhausted so its
-/// `__del__` stays silent. Mirrors CPython closing the `DIR*` on `close()`,
+/// The entries' iterator of a closed (or exhausted) `ScandirIterator`: an
+/// empty range in place of the entry list, so `__del__` stays silent and
+/// `next()` ends at once. Mirrors CPython closing the `DIR*` on `close()`,
 /// `__exit__`, or exhaustion.
-const SCANDIR_CLOSED_KEY: &str = "__weavepy_scandir_closed__";
+const SCANDIR_CLOSED: crate::object::PyIterator = crate::object::PyIterator::Range {
+    current: 0,
+    stop: 0,
+    step: 1,
+};
 
+/// Close `inst`'s scandir iterator: its entries go, and it owes no
+/// finalizer (a closed iterator's `__del__` has nothing to do), so its
+/// death runs none.
 fn scandir_mark_closed(inst: &crate::types::PyInstance) {
-    inst.dict_cell().borrow_mut().insert(
-        DictKey(Object::from_static(SCANDIR_CLOSED_KEY)),
-        Object::Bool(true),
-    );
+    if let Some(Object::Iter(it)) = inst.native.get() {
+        if let Ok(mut it) = it.try_borrow_mut() {
+            let entries = std::mem::replace(&mut *it, SCANDIR_CLOSED);
+            drop(it);
+            drop(entries);
+        }
+    }
+    inst.finalize_ran.set(true);
 }
 
 fn scandir_is_closed(inst: &crate::types::PyInstance) -> bool {
-    matches!(
-        inst.dict_cell()
-            .borrow()
-            .get(&DictKey(Object::from_static(SCANDIR_CLOSED_KEY))),
-        Some(Object::Bool(true))
-    )
+    let Some(Object::Iter(it)) = inst.native.get() else {
+        return true;
+    };
+    it.try_borrow().map_or(true, |it| {
+        matches!(
+            *it,
+            crate::object::PyIterator::Range {
+                current: 0,
+                stop: 0,
+                step: 1
+            }
+        )
+    })
 }
 
 /// `ScandirIterator.__del__`: warn if the iterator was never closed or
@@ -3636,7 +3908,7 @@ fn dir_entry_follow(kwargs: &[(String, Object)]) -> bool {
 pub(crate) fn dir_entry_type() -> Rc<crate::types::TypeObject> {
     use crate::types::TypeObject;
     thread_local! {
-        static CLS: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+        static CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     CLS.with(|slot| {
         if let Some(c) = slot.borrow().as_ref() {
@@ -3664,12 +3936,9 @@ pub(crate) fn dir_entry_type() -> Rc<crate::types::TypeObject> {
                 binds_instance: true,
                 call: Box::new(|args| {
                     let name = match args.first() {
-                        Some(Object::Instance(i)) => i
-                            .dict_cell()
-                            .borrow()
-                            .get(&DictKey(Object::from_static("name")))
-                            .cloned()
-                            .unwrap_or(Object::None),
+                        Some(Object::Instance(i)) => {
+                            entry_get(i, &entry_keys().name).unwrap_or(Object::None)
+                        }
                         _ => Object::None,
                     };
                     Ok(Object::from_str(format!("<DirEntry {}>", name.repr())))
@@ -3775,6 +4044,97 @@ fn entry_self(args: &[Object]) -> Result<&Rc<crate::types::PyInstance>, RuntimeE
     }
 }
 
+/// A `DirEntry`'s attribute `key` (one of [`entry_keys`]), read where it
+/// sits without making the instance's dictionary.
+fn entry_get(inst: &crate::types::PyInstance, key: &DictKey) -> Option<Object> {
+    match &key.0 {
+        Object::Str(name) => inst.attr_get_str(name),
+        _ => None,
+    }
+}
+
+/// Store a `DirEntry`'s attribute `key` (one of [`entry_keys`]) as an
+/// instance's own assignment would: in the class's shared layout while
+/// the entries store their names in one order (so a method call on an
+/// entry stays on the compiled method cache, which proves no instance
+/// value shadows the method through that layout), else in the
+/// instance's dictionary.
+pub(crate) fn entry_set(inst: &crate::types::PyInstance, key: &DictKey, value: Object) {
+    let Object::Str(name) = &key.0 else {
+        return;
+    };
+    match inst.split_store(name, value) {
+        Ok(old) => drop(old),
+        Err(value) => {
+            inst.dict_cell().borrow_mut().insert(key.clone(), value);
+        }
+    }
+}
+
+/// A fresh `DirEntry` holding `items`, its attributes in the order they
+/// are stored (see [`fill_fresh_attrs`]).
+fn new_dir_entry(
+    cls: &Rc<crate::types::TypeObject>,
+    items: &mut [(&DictKey, Option<Object>)],
+) -> crate::types::PyInstance {
+    let inst = crate::types::PyInstance::new(cls.clone());
+    fill_fresh_attrs(&inst, cls, items);
+    inst
+}
+
+/// Store `items` as the attributes of `inst`, a fresh instance of `cls`
+/// no one else holds yet, in order (see [`entry_set`]): the longest run
+/// that matches the class's shared layout from its start goes down at
+/// once, the rest through the stores.
+pub(crate) fn fill_fresh_attrs(
+    inst: &crate::types::PyInstance,
+    cls: &Rc<crate::types::TypeObject>,
+    items: &mut [(&DictKey, Option<Object>)],
+) {
+    let mut filled = 0;
+    if inst.c_body.get() == 0 && !crate::gil::free_threading_enabled() {
+        if let Some(keys) = cls.shared_keys.get() {
+            let same = |k: &DictKey, want: &DictKey| match (&k.0, &want.0) {
+                (Object::Str(a), Object::Str(b)) => {
+                    crate::shared_value::SharedStr::ptr_eq(a, b) || a.as_str() == b.as_str()
+                }
+                _ => false,
+            };
+            let m = items
+                .iter()
+                .enumerate()
+                .take_while(|(i, (want, _))| keys.get(*i).is_some_and(|k| same(k, want)))
+                .count();
+            if m > 0 {
+                if inst.deferred.get()
+                    && !items[..m]
+                        .iter()
+                        .all(|(_, v)| v.as_ref().is_none_or(Object::is_gc_atomic))
+                {
+                    inst.ensure_gc_tracked();
+                }
+                // SAFETY: the instance is fresh and unshared.
+                if let Some(split) = unsafe { inst.dict.split_peek_mut() } {
+                    split.reserve_for(|| cls.shared_keys.share(), items.len().max(keys.len()));
+                    if split.fill_fresh(
+                        keys,
+                        || cls.shared_keys.share(),
+                        m,
+                        |k| items[k].1.take().unwrap_or(Object::None),
+                    ) {
+                        filled = m;
+                    }
+                }
+            }
+        }
+    }
+    for (key, value) in &mut items[filled..] {
+        if let Some(value) = value.take() {
+            entry_set(inst, key, value);
+        }
+    }
+}
+
 /// Where a `DirEntry` is on the file system: a path, or a name under an
 /// open directory.
 enum EntryPlace {
@@ -3786,41 +4146,16 @@ enum EntryPlace {
 impl EntryPlace {
     fn of(inst: &crate::types::PyInstance) -> Result<Self, RuntimeError> {
         let keys = entry_keys();
-        let d = inst.dict_cell().borrow();
-        let Some(Object::Str(fs)) = d.get(&keys.fs).or_else(|| d.get(&keys.path)) else {
+        let Some(Object::Str(fs)) =
+            entry_get(inst, &keys.fs).or_else(|| entry_get(inst, &keys.path))
+        else {
             return Err(type_error("DirEntry is missing its path"));
         };
         #[cfg(unix)]
-        if let Some(Object::Int(fd)) = d.get(&keys.dir_fd) {
-            return Ok(Self::Under(*fd as libc::c_int, fs.to_string()));
+        if let Some(Object::Int(fd)) = entry_get(inst, &keys.dir_fd) {
+            return Ok(Self::Under(fd as libc::c_int, fs.to_string()));
         }
         Ok(Self::Path(fs.to_string()))
-    }
-
-    /// The entry's kind by `stat` (`follow`) or `lstat`; `None` when that
-    /// fails (a dangling link, an entry removed since the read).
-    fn kind(&self, follow: bool) -> Option<i64> {
-        match self {
-            Self::Path(path) => {
-                let md = if follow {
-                    std::fs::metadata(path)
-                } else {
-                    std::fs::symlink_metadata(path)
-                };
-                md.ok().map(|m| entry_kind_of(m.file_type()))
-            }
-            #[cfg(unix)]
-            Self::Under(fd, name) => {
-                fstatat_mode(*fd, name, follow)
-                    .ok()
-                    .map(|m| match m & libc::S_IFMT {
-                        libc::S_IFDIR => ENTRY_DIR,
-                        libc::S_IFREG => ENTRY_FILE,
-                        libc::S_IFLNK => ENTRY_LINK,
-                        _ => ENTRY_OTHER,
-                    })
-            }
-        }
     }
 }
 
@@ -3841,27 +4176,104 @@ fn entry_kind_of(ft: std::fs::FileType) -> i64 {
 /// entry is a link to follow, or the file system didn't say.
 fn entry_is(args: &[Object], follow: bool, want: i64) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    let read = match inst.dict_cell().borrow().get(&entry_keys().kind) {
-        Some(Object::Int(kind)) => *kind,
+    let read = match entry_get(inst, &entry_keys().kind) {
+        Some(Object::Int(kind)) => kind,
         _ => ENTRY_UNKNOWN,
     };
+    // (An entry with no path to look at raises, as before.)
     let kind = match read {
-        ENTRY_UNKNOWN => EntryPlace::of(inst)?.kind(follow),
-        ENTRY_LINK if follow => EntryPlace::of(inst)?.kind(true),
+        ENTRY_UNKNOWN => EntryPlace::of(inst).map(|_| entry_stat_kind(args, follow))?,
+        ENTRY_LINK if follow => EntryPlace::of(inst).map(|_| entry_stat_kind(args, true))?,
         known => Some(known),
     };
     Ok(Object::Bool(kind == Some(want)))
 }
 
+/// The kind of a `DirEntry` by its `stat()` (`follow`) or `lstat()`
+/// result, which the entry keeps once fetched (so a link's target answers
+/// from the first look, as CPython's entry does); `None` when the look
+/// fails (a dangling link, an entry removed since the read).
+fn entry_stat_kind(args: &[Object], follow: bool) -> Option<i64> {
+    let Ok(Object::Instance(st)) = entry_stat(args, follow) else {
+        return None;
+    };
+    let Some(Object::Int(mode)) = st.attr_get_str("st_mode") else {
+        return None;
+    };
+    // (The `S_IF*` file-type bits, the same on every platform `st_mode`
+    // is synthesized for.)
+    Some(match mode & 0o170_000 {
+        0o040_000 => ENTRY_DIR,
+        0o100_000 => ENTRY_FILE,
+        0o120_000 => ENTRY_LINK,
+        _ => ENTRY_OTHER,
+    })
+}
+
+/// The value of a `DirEntry`'s attribute `key` in its split values,
+/// `None` while its dictionary is published (whose lookup could reach a
+/// key's `__eq__`): what the fast halves below read.
+fn entry_split_get(inst: &crate::types::PyInstance, key: &DictKey) -> Option<Object> {
+    let Object::Str(name) = &key.0 else {
+        return None;
+    };
+    if inst.dict.published().is_some() {
+        return None;
+    }
+    inst.dict
+        .split_cell()
+        .try_borrow()
+        .ok()?
+        .get_str(name)
+        .cloned()
+}
+
+/// [`entry_is`]'s pure fast half (no keywords): the kind the directory
+/// read stored, unless it's unknown or a link to follow.
+fn entry_is_fast(args: &[Object], follow: bool, want: i64) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().kind)? {
+        Object::Int(ENTRY_UNKNOWN) => None,
+        Object::Int(ENTRY_LINK) if follow => None,
+        Object::Int(kind) => Some(Ok(Object::Bool(kind == want))),
+        _ => None,
+    }
+}
+
+/// [`entry_is_symlink`]'s pure fast half.
+fn entry_is_symlink_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().kind)? {
+        Object::Int(ENTRY_UNKNOWN) => None,
+        Object::Int(kind) => Some(Ok(Object::Bool(kind == ENTRY_LINK))),
+        _ => None,
+    }
+}
+
+/// [`entry_inode`]'s pure fast half: the number the directory read stored.
+fn entry_inode_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    match entry_split_get(inst, &entry_keys().ino)? {
+        ino @ Object::Int(_) => Some(Ok(ino)),
+        _ => None,
+    }
+}
+
 /// `DirEntry.is_symlink()`: always the link itself, never its target.
 fn entry_is_symlink(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    let read = match inst.dict_cell().borrow().get(&entry_keys().kind) {
-        Some(Object::Int(kind)) => *kind,
+    let read = match entry_get(inst, &entry_keys().kind) {
+        Some(Object::Int(kind)) => kind,
         _ => ENTRY_UNKNOWN,
     };
     let kind = match read {
-        ENTRY_UNKNOWN => EntryPlace::of(inst)?.kind(false),
+        ENTRY_UNKNOWN => EntryPlace::of(inst).map(|_| entry_stat_kind(args, false))?,
         known => Some(known),
     };
     Ok(Object::Bool(kind == Some(ENTRY_LINK)))
@@ -3871,8 +4283,8 @@ fn entry_is_symlink(args: &[Object]) -> Result<Object, RuntimeError> {
 /// survives the entry being unlinked; an `lstat` only when there is none.
 fn entry_inode(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
-    if let Some(ino @ Object::Int(_)) = inst.dict_cell().borrow().get(&entry_keys().ino) {
-        return Ok(ino.clone());
+    if let Some(ino @ Object::Int(_)) = entry_get(inst, &entry_keys().ino) {
+        return Ok(ino);
     }
     Ok(Object::Int(match EntryPlace::of(inst)? {
         EntryPlace::Path(path) => dir_entry_inode(&path),
@@ -3890,14 +4302,13 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
     let inst = entry_self(args)?;
     let keys = entry_keys();
     let (cached, is_link) = {
-        let d = inst.dict_cell().borrow();
         let is_link = !matches!(
-            d.get(&keys.kind),
+            entry_get(inst, &keys.kind),
             Some(Object::Int(ENTRY_DIR | ENTRY_FILE | ENTRY_OTHER))
         );
         let follow = follow && is_link;
         let key = if follow { &keys.stat } else { &keys.lstat };
-        (d.get(key).cloned(), is_link)
+        (entry_get(inst, key), is_link)
     };
     if let Some(result) = cached {
         return Ok(result);
@@ -3909,9 +4320,7 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
         EntryPlace::Under(fd, name) => fstatat_stat_result(fd, &name, follow, None)?,
     };
     let key = if follow { &keys.stat } else { &keys.lstat };
-    inst.dict_cell()
-        .borrow_mut()
-        .insert(key.clone(), result.clone());
+    entry_set(inst, key, result.clone());
     Ok(result)
 }
 
@@ -3919,25 +4328,19 @@ fn entry_stat(args: &[Object], follow: bool) -> Result<Object, RuntimeError> {
 /// for a `bytes` one), which is what lets `shutil.copytree` recurse with an
 /// entry as its source.
 fn entry_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
-    entry_self(args)?
-        .dict_cell()
-        .borrow()
-        .get(&entry_keys().path)
-        .cloned()
+    entry_get(entry_self(args)?, &entry_keys().path)
         .ok_or_else(|| type_error("DirEntry is missing its path"))
 }
 
 /// The methods every `DirEntry` shares, for its type's dict.
 fn dir_entry_methods(dict: &mut DictData) {
     use crate::object::BuiltinFn;
-    let mut method = |name: &'static str,
-                      call: fn(&[Object]) -> Result<Object, RuntimeError>,
-                      call_kw: Option<
-        fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
-    >| {
-        dict.insert(
-            DictKey(Object::from_static(name)),
-            Object::Builtin(Rc::new(BuiltinFn {
+    let mut method =
+        |name: &'static str,
+         call: fn(&[Object]) -> Result<Object, RuntimeError>,
+         call_kw: Option<fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>>,
+         fast: Option<crate::leaf_builtins::Fast>| {
+            let b = Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
                 call: Box::new(call),
@@ -3949,30 +4352,41 @@ fn dir_entry_methods(dict: &mut DictData) {
                                 + Sync,
                         >
                 }),
-            })),
-        );
-    };
-    method("__fspath__", entry_fspath, None);
+            });
+            if let Some(fast) = fast {
+                crate::leaf_builtins::register_fast(&b, fast);
+            }
+            dict.insert(DictKey(Object::from_static(name)), Object::Builtin(b));
+        };
+    method("__fspath__", entry_fspath, None, None);
     method(
         "is_dir",
         |args| entry_is(args, true, ENTRY_DIR),
         Some(|args, kwargs| entry_is(args, dir_entry_follow(kwargs), ENTRY_DIR)),
+        Some(|args| entry_is_fast(args, true, ENTRY_DIR)),
     );
     method(
         "is_file",
         |args| entry_is(args, true, ENTRY_FILE),
         Some(|args, kwargs| entry_is(args, dir_entry_follow(kwargs), ENTRY_FILE)),
+        Some(|args| entry_is_fast(args, true, ENTRY_FILE)),
     );
-    method("is_symlink", entry_is_symlink, None);
+    method(
+        "is_symlink",
+        entry_is_symlink,
+        None,
+        Some(entry_is_symlink_fast),
+    );
     // Windows reparse-point junctions: always `False` on POSIX (matching
     // `os.path.isjunction`). `os.walk`'s `_walk_symlinks_as_files` mode
     // calls this.
-    method("is_junction", |_args| Ok(Object::Bool(false)), None);
-    method("inode", entry_inode, None);
+    method("is_junction", |_args| Ok(Object::Bool(false)), None, None);
+    method("inode", entry_inode, None, Some(entry_inode_fast));
     method(
         "stat",
         |args| entry_stat(args, true),
         Some(|args, kwargs| entry_stat(args, dir_entry_follow(kwargs))),
+        None,
     );
 }
 
@@ -3981,28 +4395,35 @@ fn dir_entry_methods(dict: &mut DictData) {
 /// `bytes` entries for a `bytes` one, the CPython invariant the verbatim
 /// `glob` relies on for bytes globs.
 fn build_dir_entry(
+    cls: &Rc<crate::types::TypeObject>,
     name: Object,
     path: Object,
     fs_path: String,
     kind: i64,
     cached_inode: Option<i64>,
 ) -> Object {
-    use crate::types::PyInstance;
     let keys = entry_keys();
-    let inst = PyInstance::new(dir_entry_type());
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(keys.name.clone(), name);
-        if !matches!(path, Object::Str(_)) {
-            d.insert(keys.fs.clone(), Object::from_str(fs_path));
+    // (In one order for every entry: name, path, kind, then what only
+    // some entries have.)
+    let fs = (!matches!(path, Object::Str(_))).then(|| Object::from_str(fs_path));
+    let mut items = [
+        (&keys.name, Some(name)),
+        (&keys.path, Some(path)),
+        (&keys.kind, Some(Object::Int(kind))),
+        (&keys.ino, cached_inode.map(Object::Int)),
+        (&keys.fs, fs),
+    ];
+    // (Absent ones close the run: their names hold other values' places.)
+    let n = match (cached_inode.is_some(), items[4].1.is_some()) {
+        (true, true) => 5,
+        (true, false) => 4,
+        (false, false) => 3,
+        (false, true) => {
+            items.swap(3, 4);
+            4
         }
-        d.insert(keys.path.clone(), path);
-        d.insert(keys.kind.clone(), Object::Int(kind));
-        if let Some(ino) = cached_inode {
-            d.insert(keys.ino.clone(), Object::Int(ino));
-        }
-    }
-    Object::Instance(Rc::new(inst))
+    };
+    Object::Instance(Rc::new(new_dir_entry(cls, &mut items[..n])))
 }
 
 /// Read every entry of the directory referred to by `fd` as `(name, inode)`
@@ -4102,31 +4523,22 @@ fn fstatat_raw(dir_fd: libc::c_int, name: &str, follow: bool) -> std::io::Result
     Ok(st)
 }
 
-/// `st_mode` of an `fstatat`-relative entry (helper for the `is_*` predicates).
-#[cfg(unix)]
-fn fstatat_mode(dir_fd: libc::c_int, name: &str, follow: bool) -> std::io::Result<libc::mode_t> {
-    fstatat_raw(dir_fd, name, follow).map(|st| st.st_mode)
-}
-
 /// An `os.DirEntry` for an `os.scandir(fd)` listing: `name` and `path` are
 /// the bare entry name (there is no directory path to join onto), and its
 /// methods resolve it against `dir_fd` (RFC 0040 WS1), which the caller keeps
 /// open across them, as CPython's caller does.
 #[cfg(unix)]
 fn build_dir_entry_fd(name: String, dir_fd: libc::c_int, kind: i64, inode: i64) -> Object {
-    use crate::types::PyInstance;
     let keys = entry_keys();
-    let inst = PyInstance::new(dir_entry_type());
     let name = Object::from_str(name);
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(keys.name.clone(), name.clone());
-        d.insert(keys.path.clone(), name);
-        d.insert(keys.dir_fd.clone(), Object::Int(i64::from(dir_fd)));
-        d.insert(keys.kind.clone(), Object::Int(kind));
-        d.insert(keys.ino.clone(), Object::Int(inode));
-    }
-    Object::Instance(Rc::new(inst))
+    let mut items = [
+        (&keys.name, Some(name.clone())),
+        (&keys.path, Some(name)),
+        (&keys.kind, Some(Object::Int(kind))),
+        (&keys.ino, Some(Object::Int(inode))),
+        (&keys.dir_fd, Some(Object::Int(i64::from(dir_fd)))),
+    ];
+    Object::Instance(Rc::new(new_dir_entry(&dir_entry_type(), &mut items)))
 }
 
 /// `DirEntry.stat(follow_symlinks=True)` — a full `stat_result` for the entry,
@@ -6526,7 +6938,7 @@ fn added_dll_directory_type() -> Rc<crate::types::TypeObject> {
     use crate::object::BuiltinFn;
     use crate::types::TypeObject;
     thread_local! {
-        static CLS: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+        static CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     fn self_dict(args: &[Object]) -> Option<Rc<RefCell<DictData>>> {
         match args.first() {
@@ -7076,12 +7488,19 @@ impl StructSeqLayout {
 thread_local! {
     /// name → (memoised type, leaked layout). Memoisation keeps type
     /// identity stable across module rebuilds so `isinstance` holds.
-    static STRUCT_SEQ_REGISTRY: RefCell<
+    static STRUCT_SEQ_REGISTRY: crate::gil::ReleaseUnderGil<RefCell<
         std::collections::HashMap<
             &'static str,
             (Rc<crate::types::TypeObject>, &'static StructSeqLayout),
         >,
-    > = RefCell::new(std::collections::HashMap::new());
+    >> = crate::gil::ReleaseUnderGil::new(RefCell::new(std::collections::HashMap::new()));
+}
+
+thread_local! {
+    /// The addresses of the registry's types, for [`struct_seq_tuple_of`]'s
+    /// check (a handful, scanned without hashing a name).
+    static STRUCT_SEQ_TYPES: RefCell<Vec<(usize, &'static StructSeqLayout)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Fetch a memoised struct-sequence type (and its layout) by name.
@@ -7101,6 +7520,141 @@ pub(crate) fn is_struct_seq_type(ty: &Rc<crate::types::TypeObject>) -> bool {
         r.borrow()
             .get(ty.name.as_str())
             .is_some_and(|(t, _)| Rc::ptr_eq(t, ty))
+    })
+}
+
+/// The tuple a struct sequence's instance keeps of its visible fields:
+/// `None` for any other instance (a subclass's included, which may
+/// override the comparisons).
+fn struct_seq_tuple_of(inst: &crate::types::PyInstance) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if !cls.flags.is_builtin {
+        return None;
+    }
+    let t @ Object::Tuple(_) = inst.native.get()? else {
+        return None;
+    };
+    struct_seq_layout_of(cls).map(|_| t.clone())
+}
+
+/// The layout of `cls` when it's a struct sequence type itself.
+fn struct_seq_layout_of(cls: &crate::types::TypeObject) -> Option<&'static StructSeqLayout> {
+    let at = std::ptr::from_ref(cls) as usize;
+    STRUCT_SEQ_TYPES.with(|types| {
+        types
+            .borrow()
+            .iter()
+            .find_map(|&(t, layout)| (t == at).then_some(layout))
+    })
+}
+
+/// The keys of a layout's named fields in slot order (all of its slots
+/// are named), made once per thread.
+fn struct_seq_layout_keys(layout: &'static StructSeqLayout) -> std::rc::Rc<[DictKey]> {
+    thread_local! {
+        static KEYS: crate::gil::ReleaseUnderGil<RefCell<Vec<(usize, std::rc::Rc<[DictKey]>)>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(Vec::new())) };
+    }
+    let at = std::ptr::from_ref(layout) as usize;
+    KEYS.with(|k| {
+        if let Some((_, keys)) = k.borrow().iter().find(|(a, _)| *a == at) {
+            return keys.clone();
+        }
+        let keys: std::rc::Rc<[DictKey]> = layout
+            .slots
+            .iter()
+            .flatten()
+            .map(|f| static_name_key(f))
+            .collect();
+        k.borrow_mut().push((at, keys.clone()));
+        keys
+    })
+}
+
+/// `T(seq)` of a struct sequence type `ty` whose fields are all named,
+/// from a tuple or list of an accepted length, made directly as
+/// `struct_seq_init` would fill it: the leading items are the visible
+/// fields, the rest (and `None` past them) the hidden ones. `None` for
+/// anything else (a type with its own `__new__`, which refuses instances,
+/// another argument, a length the full path rejects, or a value other
+/// than a number, string or `None`).
+pub(crate) fn struct_seq_from_sequence(
+    ty: &Rc<crate::types::TypeObject>,
+    arg: &Object,
+) -> Option<Object> {
+    let layout = struct_seq_layout_of(ty)?;
+    let n_fields = layout.n_fields();
+    if layout.slots.iter().any(Option::is_none)
+        || layout.name == "stat_result"
+        || ty
+            .dict
+            .borrow()
+            .get(&crate::object::StrKey("__new__"))
+            .is_some()
+    {
+        return None;
+    }
+    let mut values = match arg {
+        Object::Tuple(t) if (layout.n_sequence..=n_fields).contains(&t.len()) => t.to_vec(),
+        Object::List(l) => {
+            let l = l.borrow();
+            if !(layout.n_sequence..=n_fields).contains(&l.len()) {
+                return None;
+            }
+            l.clone()
+        }
+        _ => return None,
+    };
+    // (Only values the instance may hold untracked, as the builders'.)
+    if !values.iter().all(|v| {
+        matches!(
+            v,
+            Object::Int(_) | Object::Float(_) | Object::Str(_) | Object::Bool(_) | Object::None
+        )
+    }) {
+        return None;
+    }
+    let mut hidden = values.split_off(layout.n_sequence);
+    hidden.resize(n_fields - layout.n_sequence, Object::None);
+    Some(struct_seq_instance_keyed(
+        ty.clone(),
+        &struct_seq_layout_keys(layout),
+        values,
+        &hidden,
+    ))
+}
+
+/// The operands of a comparison of a struct sequence with a tuple or with
+/// one of its own type, as the struct sequence's `__eq__`/`__lt__`/...
+/// compare them: as tuples of the visible fields. `None` for anything else.
+pub(crate) fn struct_seq_compare_operands(a: &Object, b: &Object) -> Option<(Object, Object)> {
+    match (a, b) {
+        (Object::Instance(ia), Object::Tuple(_)) => Some((struct_seq_tuple_of(ia)?, b.clone())),
+        (Object::Tuple(_), Object::Instance(ib)) => Some((a.clone(), struct_seq_tuple_of(ib)?)),
+        (Object::Instance(ia), Object::Instance(ib))
+            if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) =>
+        {
+            Some((struct_seq_tuple_of(ia)?, struct_seq_tuple_of(ib)?))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `p`, found on a class's MRO under `name`, is a struct sequence's
+/// own field descriptor: a read-only property whose getter returns the
+/// instance dict's entry for the name. A read through it is then the
+/// instance dict's read (a missing entry is the descriptor's error, which
+/// the full path raises), so the attribute caches treat the name as the
+/// instance's own (`st.st_mode`, `time.localtime().tm_year`).
+pub(crate) fn struct_seq_field_descr(name: &str, p: &Rc<crate::object::PyProperty>) -> bool {
+    if !matches!(&*p.fset.borrow(), Object::None)
+        || !matches!(&*p.fget.borrow(), Object::Builtin(b) if b.name == name)
+    {
+        return false;
+    }
+    crate::descr_registry::lookup(&Object::Property(p.clone())).is_some_and(|m| {
+        matches!(m.kind, crate::descr_registry::DescrKind::Member)
+            && m.name == name
+            && is_struct_seq_type(&m.objclass)
     })
 }
 
@@ -7234,6 +7788,23 @@ pub(crate) fn struct_seq_type_layout(
                 )))
             }
         });
+        // Deletion fails the same way (`del st.st_mode` is CPython's
+        // "readonly attribute"). The override also keeps the fields off
+        // the instance-dict delete paths, which the attribute caches would
+        // otherwise offer them (see `struct_seq_field_descr`).
+        struct_seq_method(&mut dict, "__delattr__", move |args| {
+            let attr = match args.get(1) {
+                Some(Object::Str(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            if layout.is_named(&attr) {
+                Err(crate::error::attribute_error("readonly attribute"))
+            } else {
+                Err(crate::error::attribute_error(format!(
+                    "'{name}' object has no attribute '{attr}'"
+                )))
+            }
+        });
         // CPython struct sequences subclass `tuple`, so `==`/`!=`/`hash()`
         // compare the visible fields by value (e.g. `os.stat(a) == os.stat(a)`
         // in `test_pathlib`, and using a `stat_result` as a dict key). Compare
@@ -7317,6 +7888,10 @@ pub(crate) fn struct_seq_type_layout(
                 }),
                 call_kw: None,
             }));
+            // (The read is a dictionary lookup: no Python runs.)
+            if let Object::Builtin(b) = &fget {
+                crate::leaf_builtins::register(b);
+            }
             let prop = Object::Property(Rc::new(crate::object::PyProperty::new(
                 fget,
                 Object::None,
@@ -7333,6 +7908,7 @@ pub(crate) fn struct_seq_type_layout(
             cls.dict.borrow_mut().insert(key, prop);
         }
         reg.borrow_mut().insert(name, (cls.clone(), layout));
+        STRUCT_SEQ_TYPES.with(|t| t.borrow_mut().push((Rc::as_ptr(&cls) as usize, layout)));
         cls
     })
 }
@@ -7472,7 +8048,7 @@ fn struct_seq_init(
         let mut d = inst.dict_cell().borrow_mut();
         for (i, v) in values.iter().enumerate() {
             if let Some(f) = layout.slots[i] {
-                d.insert(DictKey(Object::from_static(f)), v.clone());
+                d.insert(static_name_key(f), v.clone());
             }
         }
         // Hidden slots the sequence didn't reach: fill from `dict`, default
@@ -7483,11 +8059,11 @@ fn struct_seq_init(
             let f = slot.expect("hidden struct-seq slots are named");
             let v = dict_arg
                 .as_ref()
-                .and_then(|d2| d2.borrow().get(&DictKey(Object::from_static(f))).cloned());
+                .and_then(|d2| d2.borrow().get(&static_name_key(f)).cloned());
             if v.is_some() {
                 n_found += 1;
             }
-            d.insert(DictKey(Object::from_static(f)), v.unwrap_or(Object::None));
+            d.insert(static_name_key(f), v.unwrap_or(Object::None));
         }
         if let Some(d2) = &dict_arg {
             if d2.borrow().len() > n_found {
@@ -7499,7 +8075,7 @@ fn struct_seq_init(
     }
     let _ = inst
         .native
-        .set(Object::new_tuple(values[..layout.n_sequence].to_vec()));
+        .set(Object::tuple_from_slice(&values[..layout.n_sequence]));
     // posixmodule's `statresult_new`: a stat_result initialized from a bare
     // tuple leaves the float `st_?time` members `None`; backfill them from
     // the integer-seconds sequence slots so `os.stat_result(range(10)).st_atime`
@@ -7507,7 +8083,7 @@ fn struct_seq_init(
     if name == "stat_result" {
         let mut d = inst.dict_cell().borrow_mut();
         for (slot, f) in [(7usize, "st_atime"), (8, "st_mtime"), (9, "st_ctime")] {
-            let key = DictKey(Object::from_static(f));
+            let key = static_name_key(f);
             if matches!(d.get(&key), None | Some(Object::None)) {
                 if let Some(v) = values.get(slot) {
                     d.insert(key, v.clone());
@@ -7580,7 +8156,7 @@ fn struct_seq_replace(
     }
     let _ = new_inst
         .native
-        .set(Object::new_tuple(vals[..layout.n_sequence].to_vec()));
+        .set(Object::tuple_from_slice(&vals[..layout.n_sequence]));
     let obj = Object::Instance(Rc::new(new_inst));
     // CPython allocates the copy through the GC heap, so it is tracked from
     // birth (test_structseq.test_replace_gc_tracked builds a cycle out of it).
@@ -7622,6 +8198,17 @@ fn struct_seq_getitem(
 /// slots (`stat_result`'s integer times) that the named dict can't represent.
 /// Instances built before the native view existed fall back to the named
 /// visible fields, with `0` in any gap.
+/// The visible fields as a tuple: the instance's own when it keeps one.
+fn struct_seq_tuple(
+    layout: &'static StructSeqLayout,
+    inst: &Rc<crate::types::PyInstance>,
+) -> Object {
+    match inst.native.get() {
+        Some(t @ Object::Tuple(_)) => t.clone(),
+        _ => Object::new_tuple(struct_seq_values(layout, inst)),
+    }
+}
+
 fn struct_seq_values(
     layout: &'static StructSeqLayout,
     inst: &Rc<crate::types::PyInstance>,
@@ -7722,10 +8309,10 @@ fn struct_seq_richcompare(
             "struct sequence comparison requires an instance",
         ));
     };
-    let self_tuple = Object::new_tuple(struct_seq_values(layout, inst));
+    let self_tuple = struct_seq_tuple(layout, inst);
     let other = match args.get(1) {
         Some(Object::Instance(other_inst)) if Rc::ptr_eq(&inst.cls(), &other_inst.cls()) => {
-            Object::new_tuple(struct_seq_values(layout, other_inst))
+            struct_seq_tuple(layout, other_inst)
         }
         Some(t @ Object::Tuple(_)) => t.clone(),
         Some(Object::List(items)) => Object::new_tuple(items.borrow().clone()),
@@ -7747,8 +8334,7 @@ fn struct_seq_hash(
     let Some(Object::Instance(inst)) = args.first() else {
         return Err(type_error("struct sequence hash requires an instance"));
     };
-    let tuple = Object::new_tuple(struct_seq_values(layout, inst));
-    crate::builtins::hash_object(&tuple)
+    crate::builtins::hash_object(&struct_seq_tuple(layout, inst))
 }
 
 /// Build an instance of a [`struct_seq_type`], binding `values` positionally to
@@ -7812,8 +8398,7 @@ pub(crate) fn struct_seq_instance_keyed(
 /// once per instance.
 pub(crate) fn static_name_keys(fields: &'static [&'static str]) -> std::rc::Rc<[DictKey]> {
     thread_local! {
-        static KEYS: RefCell<std::collections::HashMap<(usize, usize), std::rc::Rc<[DictKey]>, crate::fasthash::FxBuildHasher>> =
-            RefCell::new(std::collections::HashMap::default());
+        static KEYS: crate::gil::ReleaseUnderGil<RefCell<std::collections::HashMap<(usize, usize), std::rc::Rc<[DictKey]>, crate::fasthash::FxBuildHasher>>> = crate::gil::ReleaseUnderGil::new(RefCell::new(std::collections::HashMap::default()));
     }
     let id = (fields.as_ptr() as usize, fields.len());
     if let Some(keys) = KEYS.with(|k| k.borrow().get(&id).cloned()) {
@@ -7830,17 +8415,21 @@ pub(crate) fn static_name_keys(fields: &'static [&'static str]) -> std::rc::Rc<[
 /// their names each time.
 pub(crate) fn static_name_key(name: &'static str) -> DictKey {
     thread_local! {
-        static KEYS: RefCell<std::collections::HashMap<(usize, usize), Object, crate::fasthash::FxBuildHasher>> =
-            RefCell::new(std::collections::HashMap::default());
+        static KEYS: crate::gil::ReleaseUnderGil<RefCell<std::collections::HashMap<(usize, usize), Object, crate::fasthash::FxBuildHasher>>> = crate::gil::ReleaseUnderGil::new(RefCell::new(std::collections::HashMap::default()));
     }
     KEYS.with(|keys| {
         let mut keys = keys.borrow_mut();
         let key = keys
             .entry((name.as_ptr() as usize, name.len()))
             .or_insert_with(|| {
-                let s = crate::shared_value::SharedStr::from(name);
-                crate::shared_value::SharedStr::hash_cached(&s);
-                Object::Str(s)
+                // The interned name: code that reads the field by name
+                // (`st.st_mode`) holds that same string, so a cached read
+                // matches the key by pointer.
+                let key = crate::stdlib::sys::intern_name(name);
+                if let Object::Str(s) = &key {
+                    crate::shared_value::SharedStr::hash_cached(s);
+                }
+                key
             });
         DictKey(key.clone())
     })
@@ -7937,11 +8526,11 @@ fn path_splitroot_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
             let (root, tail) = b.split_at(n);
             Object::new_tuple_array([
                 Object::new_bytes(Vec::new()),
-                Object::new_bytes(root.to_vec()),
+                Object::new_bytes(root),
                 if n == 0 {
                     p.clone()
                 } else {
-                    Object::new_bytes(tail.to_vec())
+                    Object::new_bytes(tail)
                 },
             ])
         }
@@ -8677,6 +9266,9 @@ fn normpath_lexical(s: &str) -> String {
 fn fspath_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match args {
         [x @ (Object::Str(_) | Object::Bytes(_))] => Some(Ok(x.clone())),
+        // A `pathlib` path whose string is cached (see
+        // `Interpreter::pathlib_fspath`).
+        [Object::Instance(inst)] => crate::Interpreter::pathlib_fspath(inst).map(Ok),
         _ => None,
     }
 }

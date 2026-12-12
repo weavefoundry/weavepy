@@ -681,12 +681,22 @@ def unwrap(func, *, stop=None):
    :exc:`ValueError` is raised if a cycle is encountered.
 
     """
+    # WeavePy: an unwrapped function returns at once, and the chain's loop
+    # is in a helper: a loop that never runs in a body (`signature()` of a
+    # plain function) leaves the body interpreted for thousands of calls
+    # while the loop optimizer waits for it.
+    if isinstance(func, type) or not hasattr(func, '__wrapped__'):
+        return func
+    return _unwrap_chain(func, stop)
+
+def _unwrap_chain(func, stop):
+    # `unwrap`'s loop, entered with its first test passed.
     f = func  # remember the original func for error reporting
     # Memoise by id to tolerate non-hashable objects, but store objects to
     # ensure they aren't destroyed, which would allow their IDs to be reused.
     memo = {id(f): f}
     recursion_limit = sys.getrecursionlimit()
-    while not isinstance(func, type) and hasattr(func, '__wrapped__'):
+    while True:
         if stop is not None and stop(func):
             break
         func = func.__wrapped__
@@ -694,6 +704,8 @@ def unwrap(func, *, stop=None):
         if (id_func in memo) or (len(memo) >= recursion_limit):
             raise ValueError('wrapper loop when unwrapping {!r}'.format(f))
         memo[id_func] = func
+        if isinstance(func, type) or not hasattr(func, '__wrapped__'):
+            break
     return func
 
 # -------------------------------------------------- source code extraction

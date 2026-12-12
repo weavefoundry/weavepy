@@ -164,17 +164,10 @@ class Context:
         if not isinstance(var, ContextVar):
             raise TypeError(f"a ContextVar key was expected, got {var!r}")
 
-    def __contains__(self, var):
-        self._check_key(var)
-        return var in self._data
-
-    def __getitem__(self, var):
-        self._check_key(var)
-        return self._data[var]
-
-    def get(self, var, default=None):
-        self._check_key(var)
-        return self._data.get(var, default)
+    # (Native: the key check and the mapping's lookup in one step.)
+    __contains__ = _native.__contains__
+    __getitem__ = _native.__getitem__
+    get = _native.ctx_get
 
     def __eq__(self, other):
         if not isinstance(other, Context):

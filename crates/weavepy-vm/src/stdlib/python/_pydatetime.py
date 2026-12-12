@@ -832,9 +832,15 @@ class timedelta:
         self._hashcode = -1
         # Mirror into the public member-descriptor slots (the C struct
         # fields); the value is immutable after construction.
-        self.days = d
-        self.seconds = s
-        self.microseconds = us
+        if cls is timedelta:
+            self.days = d
+            self.seconds = s
+            self.microseconds = us
+        else:
+            # WeavePy: a subclass may shadow a field (a `days` property),
+            # so the stores go through the base's own member descriptors,
+            # as the C type fills its struct.
+            _td_fill_fields(self, d, s, us)
         return self
 
     def __repr__(self):
@@ -1023,6 +1029,15 @@ timedelta.min = timedelta(-999999999)
 timedelta.max = timedelta(days=999999999, hours=23, minutes=59, seconds=59,
                           microseconds=999999)
 timedelta.resolution = timedelta(microseconds=1)
+
+_TD_FIELDS = (timedelta.__dict__['days'], timedelta.__dict__['seconds'],
+              timedelta.__dict__['microseconds'])
+
+def _td_fill_fields(self, d, s, us):
+    days, seconds, microseconds = _TD_FIELDS
+    days.__set__(self, d)
+    seconds.__set__(self, s)
+    microseconds.__set__(self, us)
 
 class date:
     """Concrete date type.
@@ -1479,8 +1494,12 @@ class IsoCalendarDate(tuple):
         return (tuple, (tuple(self),))
 
     def __repr__(self):
-        return (f'{self.__class__.__name__}'
-                f'(year={self[0]}, week={self[1]}, weekday={self[2]})')
+        # (The C type's `tp_name`, "datetime.IsoCalendarDate"; a
+        # subclass's bare name.)
+        cls = self.__class__
+        name = ('datetime.IsoCalendarDate' if cls is _IsoCalendarDate
+                else cls.__name__)
+        return f'{name}(year={self[0]}, week={self[1]}, weekday={self[2]})'
 
 
 _IsoCalendarDate = IsoCalendarDate
@@ -2674,7 +2693,8 @@ try:
 except ImportError:
     pass
 else:
-    _install_native(timedelta, date, time, datetime, timezone)
+    _install_native(timedelta, date, time, datetime, timezone,
+                    _IsoCalendarDate)
     del _install_native
 
 # CPython ships these as C static types whose `tp_name` carries the dotted

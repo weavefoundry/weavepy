@@ -42,6 +42,23 @@ const _: () = {
     assert_sync::<Object>();
 };
 
+/// Push `b` as two lowercase hex digits.
+#[inline]
+pub(crate) fn push_hex_byte(out: &mut String, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(HEX[usize::from(b >> 4)]));
+    out.push(char::from(HEX[usize::from(b & 15)]));
+}
+
+/// The lowercase hex text of `bytes` (a digest's `hexdigest()`).
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        push_hex_byte(&mut out, b);
+    }
+    out
+}
+
 /// Code-point length of a `str`: O(1) from the count memoised in the
 /// string itself (see [`SharedStr::char_count`]). WeavePy stores `str` as
 /// UTF-8, so the first count is a scan; scanners and tokenisers that ask
@@ -61,15 +78,32 @@ pub(crate) fn str_char_at(s: &SharedStr, index: usize) -> Option<char> {
     s.get(str_byte_offset(s, index)?..)?.chars().next()
 }
 
+/// `s[index]` (a code-point index in range) as its one-character `str`,
+/// found and made in one pass (see [`str_byte_offset`] and
+/// [`Object::char_at_lead`]): the decoded character, built again into a
+/// string, took three calls.
+#[inline]
+pub(crate) fn str_item_at(s: &SharedStr, index: usize) -> Option<Object> {
+    let at = str_byte_offset(s, index)?;
+    let lead = *s.as_bytes().get(at)?;
+    Object::char_at_lead(s, at, lead).map(|(ch, _)| ch)
+}
+
 /// The byte offset of code point `index` of `s` (`s.len()` for the
 /// index just past the end), `None` beyond that. A pure-ASCII string's
-/// offsets are its indices; any other walks its UTF-8 from a per-thread
-/// cursor, the code point and byte offset of this thread's last lookup
-/// in the same string, so a scanner stepping through non-ASCII text
-/// (`src[pos]`, `src[start:pos]`, `pos += 1`) pays O(1) per step rather
-/// than O(pos). The cursor holds a weak reference to its string, which
-/// keeps the allocation (and so its address) from being reused while the
-/// cursor names it.
+/// offsets are its indices; any other walks its UTF-8 from the nearest
+/// place this thread knows in the string: its start, its end, the code
+/// point of the last lookup (so a scanner stepping through non-ASCII
+/// text, `src[pos]`, `src[start:pos]`, `pos += 1`, pays O(1) per step
+/// rather than O(pos)), or, once a lookup has had to walk far, one of
+/// the string's marks, the offset of every 64th code point, built then
+/// (so an index anywhere in a long text is a walk of under 64 code
+/// points, where `text[len(text) // 2]` and `text[-20:]` walked from the
+/// start at every use). The walks step eight bytes at a time. The entry
+/// holds a weak reference to its string, which keeps the allocation (and
+/// so its address) from being reused while the entry names it; this
+/// thread keeps the last two strings' entries.
+#[inline]
 pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let count = SharedStr::char_count(s);
@@ -79,73 +113,422 @@ pub(crate) fn str_byte_offset(s: &SharedStr, index: usize) -> Option<usize> {
     if index >= count {
         return (index == count).then_some(bytes.len());
     }
+    // (Next to either end: the walk costs less than finding the entry.)
+    if index <= STR_NEAR {
+        return Some(str_walk(bytes, 0, 0, index));
+    }
+    if count - index <= STR_NEAR {
+        return Some(str_walk(bytes, count, bytes.len(), index));
+    }
+    str_byte_offset_far(s, index, count)
+}
+
+/// [`str_byte_offset`] away from both ends, through this thread's cursor
+/// entry for `s` (`count` its code points), out of line.
+#[inline(never)]
+fn str_byte_offset_far(s: &SharedStr, index: usize, count: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
     STR_CURSOR.with(|cell| {
-        let mut cursor = cell.borrow_mut();
-        let known = cursor
-            .as_ref()
-            .filter(|(w, ..)| w.addr() == SharedStr::addr(s))
-            .map(|&(_, ci, bo)| (ci, bo));
-        let (mut ci, mut bo) = match known {
-            Some((ci, bo)) if index >= ci || index >= ci / 2 => (ci, bo),
-            _ => (0, 0),
-        };
-        // Walk back from the cursor over continuation bytes, or forward.
-        while ci > index {
-            bo -= 1;
-            while bytes[bo] & 0xC0 == 0x80 {
-                bo -= 1;
+        let mut slots = cell.borrow_mut();
+        let cur = str_cursor_entry(&mut slots, s);
+        // The nearest known place: the start, the end, the last lookup's.
+        let (mut ci, mut bo, mut dist) = (0, 0, index);
+        if count - index < dist {
+            (ci, bo, dist) = (count, bytes.len(), count - index);
+        }
+        if cur.ci.abs_diff(index) < dist {
+            (ci, bo, dist) = (cur.ci, cur.bo, cur.ci.abs_diff(index));
+        }
+        if dist > STR_FAR_WALK && cur.marks.is_none() && u32::try_from(bytes.len()).is_ok() {
+            cur.marks = Some(str_marks(bytes, count));
+        }
+        if let Some(marks) = &cur.marks {
+            let k = index / STR_MARK_EVERY;
+            if index - k * STR_MARK_EVERY < dist {
+                (ci, bo) = (k * STR_MARK_EVERY, marks[k] as usize);
             }
-            ci -= 1;
         }
-        while ci < index {
-            bo += utf8_width(bytes[bo]);
-            ci += 1;
-        }
-        match cursor.as_mut() {
-            Some((w, c0, b0)) if w.addr() == SharedStr::addr(s) => {
-                *c0 = ci;
-                *b0 = bo;
-            }
-            _ => *cursor = Some((SharedStr::downgrade(s), ci, bo)),
-        }
+        let bo = str_walk(bytes, ci, bo, index);
+        cur.ci = index;
+        cur.bo = bo;
         Some(bo)
     })
 }
 
-thread_local! {
-    /// [`str_byte_offset`]'s cursor: its string, code point, and byte
-    /// offset.
-    static STR_CURSOR: std::cell::RefCell<Option<(crate::shared_value::WeakStr, usize, usize)>> =
-        const { std::cell::RefCell::new(None) };
+/// The code point that starts at byte offset `byte` of `s` (a character
+/// boundary; the count for the end): [`str_byte_offset`]'s inverse, from
+/// the same known places, the bytes between counted a word at a time (a
+/// match's index in text past ASCII counted the whole prefix).
+pub(crate) fn str_char_index(s: &SharedStr, byte: usize) -> usize {
+    let bytes = s.as_bytes();
+    let count = SharedStr::char_count(s);
+    if count == bytes.len() || byte == 0 {
+        return byte.min(bytes.len());
+    }
+    if byte >= bytes.len() {
+        return count;
+    }
+    // (The code points starting in a run that begins and ends on
+    // boundaries.)
+    let starts = |from: usize, to: usize| -> usize {
+        bytes[from..to]
+            .iter()
+            .filter(|&&b| b & 0xC0 != 0x80)
+            .count()
+    };
+    STR_CURSOR.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let cur = str_cursor_entry(&mut slots, s);
+        let (mut ci, mut bo, mut dist) = (0, 0, byte);
+        if bytes.len() - byte < dist {
+            (ci, bo, dist) = (count, bytes.len(), bytes.len() - byte);
+        }
+        if cur.bo.abs_diff(byte) < dist {
+            (ci, bo, dist) = (cur.ci, cur.bo, cur.bo.abs_diff(byte));
+        }
+        if dist > 4 * STR_FAR_WALK && cur.marks.is_none() && u32::try_from(bytes.len()).is_ok() {
+            cur.marks = Some(str_marks(bytes, count));
+        }
+        if let Some(marks) = &cur.marks {
+            // (The last mark at or before `byte`; the first is 0.)
+            let k = marks.partition_point(|&m| m as usize <= byte) - 1;
+            if byte - marks[k] as usize <= dist {
+                (ci, bo) = (k * STR_MARK_EVERY, marks[k] as usize);
+            }
+        }
+        let ci = if bo <= byte {
+            ci + starts(bo, byte)
+        } else {
+            ci - starts(byte, bo)
+        };
+        cur.ci = ci;
+        cur.bo = byte;
+        ci
+    })
 }
 
-/// Forget this thread's [`str_byte_offset`] cursor if it names `s`, so a
+/// `s`'s entry in the thread's two, moved to the front (a new one, at
+/// the string's start, in place of the older when neither names it).
+fn str_cursor_entry<'a>(slots: &'a mut [Option<StrCursor>; 2], s: &SharedStr) -> &'a mut StrCursor {
+    let addr = SharedStr::addr(s);
+    if !matches!(&slots[0], Some(c) if c.s.addr() == addr) {
+        if matches!(&slots[1], Some(c) if c.s.addr() == addr) {
+            slots.swap(0, 1);
+        } else {
+            slots[1] = slots[0].take();
+            slots[0] = None;
+        }
+    }
+    slots[0].get_or_insert_with(|| StrCursor {
+        s: SharedStr::downgrade(s),
+        ci: 0,
+        bo: 0,
+        marks: None,
+    })
+}
+
+/// The byte offsets of code points `start` and `stop` of `s` (`start <=
+/// stop <= ` its count): a slice's ends. A short run's end is walked to
+/// from its start, with one lookup of the entry for both.
+pub(crate) fn str_byte_range(s: &SharedStr, start: usize, stop: usize) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let count = SharedStr::char_count(s);
+    let from = str_byte_offset(s, start).unwrap_or(bytes.len());
+    if stop <= start {
+        return (from, from);
+    }
+    if stop >= count {
+        return (from, bytes.len());
+    }
+    if count == bytes.len() {
+        return (from, stop);
+    }
+    if stop - start <= 32 {
+        return (from, str_walk(bytes, start, from, stop));
+    }
+    (from, str_byte_offset(s, stop).unwrap_or(bytes.len()))
+}
+
+/// `s[::-1]` of text past ASCII: its bytes copied last to first into the
+/// new string's own allocation, then each code point's bytes, which that
+/// left trail first, turned back round (the decoding iterator re-encoded
+/// each character, 20 instructions apiece).
+pub(crate) fn str_reversed(s: &SharedStr) -> SharedStr {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    // SAFETY: the fill writes all `len` bytes, the string's code points
+    // each whole and once: valid UTF-8 of the same count.
+    unsafe {
+        SharedStr::build_unchecked(len, Some(SharedStr::char_count(s)), |out| {
+            out.push_with(len, |buf| {
+                const HIGH: u64 = 0x8080_8080_8080_8080;
+                let src = bytes.as_ptr();
+                let dst = buf.as_mut_ptr().cast::<u8>();
+                // (Eight bytes a step, each word's order turned round.)
+                let mut to = 0;
+                while to + 8 <= len {
+                    let w = std::ptr::read_unaligned(src.add(len - to - 8).cast::<u64>());
+                    std::ptr::write_unaligned(dst.add(to).cast::<u64>(), w.swap_bytes());
+                    to += 8;
+                }
+                while to < len {
+                    *dst.add(to) = bytes[len - 1 - to];
+                    to += 1;
+                }
+                // (Every byte is written: the buffer as bytes.) Each code
+                // point past ASCII now stands with its lead last: turned
+                // back round eight bytes a step where the window holds
+                // only ASCII and two-byte characters (a continuation byte
+                // then its lead, swapped by masks), a byte at a time where
+                // it holds a wider one. A window always starts at a code
+                // point's first byte in this order.
+                let buf = std::slice::from_raw_parts_mut(dst, len);
+                let mut at = 0;
+                while at < len {
+                    if at + 8 <= len {
+                        let w = std::ptr::read_unaligned(buf.as_ptr().add(at).cast::<u64>());
+                        let top = w & HIGH;
+                        // (Byte marks: continuation bytes, `10xxxxxx`, and
+                        // two-byte leads, `110xxxxx`; a pair is a
+                        // continuation byte with such a lead next.)
+                        let cont = top & !(w << 1);
+                        let lead2 = top & (w << 1) & !(w << 2);
+                        let pairs = cont & (lead2 >> 8);
+                        let rest = cont & !pairs;
+                        // (Only a continuation byte last may stand
+                        // unpaired: its lead is in the next window, where
+                        // it starts. Any other belongs to a wider
+                        // character.)
+                        if rest & !(1 << 63) == 0 {
+                            let step = if rest == 0 { 8 } else { 7 };
+                            let m = (pairs >> 7) * 0xFF;
+                            let swapped = (w & !(m | (m << 8))) | ((w & m) << 8) | ((w >> 8) & m);
+                            std::ptr::write_unaligned(
+                                buf.as_mut_ptr().add(at).cast::<u64>(),
+                                swapped,
+                            );
+                            at += step;
+                            continue;
+                        }
+                    }
+                    // (Up to the end of this window a byte at a time; a
+                    // sequence may run past it.)
+                    let stop = (at + 8).min(len);
+                    while at < stop {
+                        if buf[at] < 0x80 {
+                            at += 1;
+                            continue;
+                        }
+                        let mut lead = at;
+                        while buf[lead] & 0xC0 == 0x80 {
+                            lead += 1;
+                        }
+                        buf[at..=lead].reverse();
+                        at = lead + 1;
+                    }
+                }
+            });
+        })
+    }
+}
+
+/// `len` code points of `s` (text past ASCII), every `step`th from the
+/// one at byte offset `from` (which the text holds): `s[a:b:step]` going
+/// forward, its bytes copied a code point at a time.
+pub(crate) fn str_stepped(s: &SharedStr, from: usize, step: usize, len: usize) -> SharedStr {
+    let bytes = s.as_bytes();
+    let mut out = vec![0u8; (bytes.len() - from).min(4 * len)];
+    let mut to = 0;
+    if step <= 8 {
+        // One pass over the bytes: each start counts down to the next
+        // code point taken, whose bytes are copied as they pass.
+        let mut left = len;
+        let mut until = 0;
+        let mut taking = false;
+        for &b in &bytes[from..] {
+            if b & 0xC0 != 0x80 {
+                taking = until == 0;
+                if taking {
+                    if left == 0 {
+                        break;
+                    }
+                    left -= 1;
+                    until = step;
+                }
+                until -= 1;
+            }
+            if taking {
+                out[to] = b;
+                to += 1;
+            }
+        }
+    } else {
+        let mut at = from;
+        for k in 0..len {
+            if k > 0 {
+                // (Past the `step - 1` between: `at` starts the first.)
+                at = str_walk(bytes, 0, at, step - 1);
+            }
+            let width = utf8_width(bytes[at]);
+            out[to..to + width].copy_from_slice(&bytes[at..at + width]);
+            to += width;
+            at += width;
+        }
+    }
+    // SAFETY: whole code points of valid UTF-8, `len` of them.
+    SharedStr::with_count(unsafe { std::str::from_utf8_unchecked(&out[..to]) }, len)
+}
+
+/// One string's entry in [`STR_CURSOR`]: the code point and byte offset
+/// of this thread's last lookup in it, and its marks once built (see
+/// [`str_byte_offset`]).
+struct StrCursor {
+    s: crate::shared_value::WeakStr,
+    ci: usize,
+    bo: usize,
+    marks: Option<Box<[u32]>>,
+}
+
+/// An index within this many code points of an end is walked to from it.
+const STR_NEAR: usize = 24;
+
+/// A mark for every this many code points.
+const STR_MARK_EVERY: usize = 64;
+
+/// A walk of more code points than this builds the string's marks.
+const STR_FAR_WALK: usize = 256;
+
+/// The byte offset of every [`STR_MARK_EVERY`]th code point of `bytes`
+/// (UTF-8 of `count` code points, under 4 GiB), the first included.
+fn str_marks(bytes: &[u8], count: usize) -> Box<[u32]> {
+    let mut marks = Vec::with_capacity(count.div_ceil(STR_MARK_EVERY));
+    let mut ci = 0usize;
+    for (bo, &b) in bytes.iter().enumerate() {
+        if b & 0xC0 != 0x80 {
+            if ci.is_multiple_of(STR_MARK_EVERY) {
+                marks.push(bo as u32);
+            }
+            ci += 1;
+        }
+    }
+    marks.into_boxed_slice()
+}
+
+/// A string cursor's step (`for c in s`): the character at byte `index`
+/// of `s`, `index` moved past it, or `None` at the end.
+#[inline(always)]
+pub(crate) fn str_cursor_step(s: &SharedStr, index: &mut usize) -> Option<Object> {
+    let lead = *s.as_bytes().get(*index)?;
+    let (ch, width) = Object::char_at_lead(s, *index, lead)?;
+    *index += width;
+    Some(ch)
+}
+
+/// The byte offset of code point `index` of `bytes` (valid UTF-8 holding
+/// more than `index` code points, or exactly `index` when `bo` starts at
+/// the end), walked from code point `ci` at byte offset `bo` (or the end:
+/// the count and the length), eight bytes a step: a word's code points
+/// are its bytes that aren't continuation bytes, and the one wanted is
+/// picked out of the word that holds it by clearing the marks of those
+/// before it (a byte at a time decoded each lead, 16 instructions a code
+/// point). The last bytes short of a word go one at a time.
+fn str_walk(bytes: &[u8], mut ci: usize, mut bo: usize, index: usize) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // (A mark, its top bit, for each byte of the eight at `at` that starts
+    // a code point: any but `10xxxxxx`.)
+    let starts = |at: usize| -> u64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[at..at + 8]);
+        let w = u64::from_le_bytes(word);
+        (!w | (w << 1)) & HIGH
+    };
+    // (How many marks: their bits summed into the top byte, where the
+    // general count, with no instruction for it in the baseline, took
+    // fifteen.)
+    let count = |marks: u64| ((marks >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+    // (The byte of a word's `k`th mark, counted from 0.)
+    let pick = |mut marks: u64, k: usize| -> usize {
+        for _ in 0..k {
+            marks &= marks - 1;
+        }
+        (marks.trailing_zeros() / 8) as usize
+    };
+    // Throughout, `ci` code points start before `bo`.
+    if ci <= index {
+        while bo + 8 <= bytes.len() {
+            let marks = starts(bo);
+            let n = count(marks);
+            if ci + n > index {
+                return bo + pick(marks, index - ci);
+            }
+            ci += n;
+            bo += 8;
+        }
+        while bo < bytes.len() {
+            if bytes[bo] & 0xC0 != 0x80 {
+                if ci == index {
+                    return bo;
+                }
+                ci += 1;
+            }
+            bo += 1;
+        }
+        bo
+    } else {
+        while bo >= 8 {
+            let marks = starts(bo - 8);
+            let n = count(marks);
+            if ci - n <= index {
+                return bo - 8 + pick(marks, index - (ci - n));
+            }
+            ci -= n;
+            bo -= 8;
+        }
+        while bo > 0 {
+            bo -= 1;
+            if bytes[bo] & 0xC0 != 0x80 {
+                ci -= 1;
+                if ci == index {
+                    return bo;
+                }
+            }
+        }
+        0
+    }
+}
+
+thread_local! {
+    /// [`str_byte_offset`]'s entries: this thread's last two strings.
+    static STR_CURSOR: std::cell::RefCell<[Option<StrCursor>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+/// Forget this thread's [`str_byte_offset`] entry if one names `s`, so a
 /// sole owner can grow `s` in place (see `SharedStr::try_append`).
 /// Returns whether it did.
 pub(crate) fn release_str_cursor(s: &SharedStr) -> bool {
     STR_CURSOR
         .try_with(|cell| {
-            let Ok(mut cursor) = cell.try_borrow_mut() else {
+            let Ok(mut slots) = cell.try_borrow_mut() else {
                 return false;
             };
-            if !matches!(&*cursor, Some((w, ..)) if w.addr() == SharedStr::addr(s)) {
-                return false;
+            let mut found = false;
+            for slot in slots.iter_mut() {
+                if matches!(slot, Some(c) if c.s.addr() == SharedStr::addr(s)) {
+                    *slot = None;
+                    found = true;
+                }
             }
-            *cursor = None;
-            true
+            found
         })
         .unwrap_or(false)
 }
 
 /// The byte length of the UTF-8 sequence that `lead` starts.
 #[inline]
-fn utf8_width(lead: u8) -> usize {
-    match lead {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    }
+pub(crate) fn utf8_width(lead: u8) -> usize {
+    // (Three compares and no branch: a walk's every step runs this.)
+    1 + usize::from(lead >= 0xC0) + usize::from(lead >= 0xE0) + usize::from(lead >= 0xF0)
 }
 
 /// A Python value as seen by the interpreter.
@@ -1235,6 +1618,16 @@ impl<T> FrameSlot<T> {
         }
     }
 
+    /// The value, when this slot owns it, taken out (a borrowed one is
+    /// forgotten); the slot is left empty.
+    pub(crate) fn take_owned(&mut self) -> Option<T> {
+        let value = self.value.take();
+        let owned = std::mem::replace(self.owned.get_mut(), true);
+        value
+            .filter(|_| owned)
+            .map(std::mem::ManuallyDrop::into_inner)
+    }
+
     pub(crate) fn clear(&mut self) {
         if let Some(mut value) = self.value.take() {
             if *self.owned.get_mut() {
@@ -1640,7 +2033,9 @@ pub struct PyTraceback {
     /// The frame this entry records: the frame object, or the live
     /// activation's spine shell until something asks for the object
     /// (see [`TbFrame`]). Read through [`Self::frame`].
-    frame: RefCell<TbFrame>,
+    /// (Taken by the entry's drop, which may keep a departed activation's
+    /// shell for reuse: see [`spare_departed_shell`].)
+    frame: std::mem::ManuallyDrop<RefCell<TbFrame>>,
     pub lineno: u32,
     pub lasti: u32,
     /// `types.TracebackType(…)` stores the caller-supplied `tb_lasti`
@@ -1710,7 +2105,7 @@ impl PyTraceback {
     /// An entry for an existing frame object.
     pub fn new(frame: Rc<PyFrame>, lineno: u32, lasti: u32, raw_lasti: Option<i64>) -> Self {
         Self {
-            frame: RefCell::new(TbFrame::Ready(frame)),
+            frame: std::mem::ManuallyDrop::new(RefCell::new(TbFrame::Ready(frame))),
             lineno,
             lasti,
             raw_lasti,
@@ -1723,7 +2118,9 @@ impl PyTraceback {
     /// [`TbFrame`]).
     pub fn new_lazy(shell: Rc<FrameShell>, lineno: u32, lasti: u32) -> Self {
         Self {
-            frame: RefCell::new(TbFrame::Lazy(LazyShellRef::new(shell))),
+            frame: std::mem::ManuallyDrop::new(RefCell::new(TbFrame::Lazy(LazyShellRef::new(
+                shell,
+            )))),
             lineno,
             lasti,
             raw_lasti: None,
@@ -1825,6 +2222,108 @@ impl Drop for PyTraceback {
             link = unsafe { (*tb.next.as_ptr()).take() };
             drop(tb);
         }
+        // SAFETY: taken once, here, and never read again.
+        let frame = unsafe { std::mem::ManuallyDrop::take(&mut self.frame) }.into_inner();
+        if let TbFrame::Lazy(lazy) = frame {
+            spare_departed_shell(lazy);
+        }
+    }
+}
+
+/// Shells of departed activations (see [`FrameShell::depart`]) and their
+/// locals storage, emptied when the last traceback entry holding them
+/// died, for the next activations' spine shells and locals. An exception
+/// unwinding through calls departs every activation it leaves, and the
+/// traceback is their shells' last holder: without these, every level of
+/// every such unwinding allocated a shell and a locals vector (grown from
+/// empty) and freed both again with the traceback.
+struct DepartedSpares {
+    shells: Vec<Rc<FrameShell>>,
+    locals: Vec<Rc<RefCell<Vec<Object>>>>,
+}
+
+const DEPARTED_SPARES_CAP: usize = 32;
+
+thread_local! {
+    static DEPARTED_SPARES: std::cell::RefCell<DepartedSpares> = const {
+        std::cell::RefCell::new(DepartedSpares {
+            shells: Vec::new(),
+            locals: Vec::new(),
+        })
+    };
+}
+
+/// A departed activation's emptied shell (see [`DepartedSpares`]), sole
+/// owned, its slots empty and nothing materialized.
+pub(crate) fn take_spare_shell() -> Option<Rc<FrameShell>> {
+    DEPARTED_SPARES
+        .try_with(|s| s.borrow_mut().shells.pop())
+        .ok()
+        .flatten()
+}
+
+/// A departed activation's emptied locals vector (see
+/// [`DepartedSpares`]), sole owned.
+pub(crate) fn take_spare_locals() -> Option<Rc<RefCell<Vec<Object>>>> {
+    DEPARTED_SPARES
+        .try_with(|s| s.borrow_mut().locals.pop())
+        .ok()
+        .flatten()
+}
+
+/// A traceback entry's hold on `lazy`'s shell is ending. When that was the
+/// last hold on a departed activation's shell, release what the shell
+/// kept, as its drop would (the values first, as the frame object would
+/// have released them), and keep the emptied shell and locals vector for
+/// reuse (see [`DepartedSpares`]).
+fn spare_departed_shell(lazy: LazyShellRef) {
+    // A departed shell's caller link (see [`FrameShell::depart`]) is
+    // often the last hold on the caller's departed shell: the chain is
+    // walked here, not recursively (a `RecursionError`'s is ~1000 deep).
+    let mut next = Some(lazy);
+    while let Some(lazy) = next.take() {
+        let mut shell = lazy.0.clone();
+        drop(lazy);
+        if shell.is_gen || !shell.has_departed() {
+            return;
+        }
+        let Some(m) = Rc::get_mut(&mut shell) else {
+            return;
+        };
+        if m.materialized.get_mut().is_some() || *m.tb_refs.get_mut() != 0 {
+            return;
+        }
+        m.release_departed_values();
+        let locals = m.locals.take_owned();
+        m.code.clear();
+        m.cells.clear();
+        m.globals.clear();
+        m.builtins.clear();
+        m.builtins_obj = None;
+        m.class_namespace = None;
+        m.class_namespace_obj = None;
+        *m.gen_owner.get_mut() = None;
+        let back = std::mem::take(m.departed.back.get_mut());
+        m.departed = Departed::default();
+        *m.has_materialized.get_mut() = false;
+        // SAFETY: a sole owner's vector: nothing else reaches it.
+        let locals =
+            locals.filter(|l| Rc::strong_count(l) == 1 && unsafe { (*l.as_ptr()).is_empty() });
+        // What the spares can't take drops outside their borrow.
+        let mut rejected = (Some(shell), locals);
+        let _ = DEPARTED_SPARES.try_with(|s| {
+            let mut s = s.borrow_mut();
+            if s.shells.len() < DEPARTED_SPARES_CAP {
+                s.shells.extend(rejected.0.take());
+            }
+            if s.locals.len() < DEPARTED_SPARES_CAP {
+                s.locals.extend(rejected.1.take());
+            }
+        });
+        drop(rejected);
+        if let DepartedBack::Lazy(caller) = back {
+            next = Some(caller);
+        }
     }
 }
 
@@ -1839,11 +2338,11 @@ impl Drop for PyTraceback {
 static BYTEARRAY_EXPORT_TOTAL: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-type ExportMap = std::collections::HashMap<usize, (crate::sync::Weak<RefCell<Vec<u8>>>, usize)>;
+type ExportMap = crate::fasthash::FxHashMap<usize, (crate::sync::Weak<RefCell<Vec<u8>>>, usize)>;
 
 fn bytearray_export_map() -> &'static std::sync::Mutex<ExportMap> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<ExportMap>> = std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(ExportMap::new()))
+    MAP.get_or_init(|| std::sync::Mutex::new(ExportMap::default()))
 }
 
 /// Register a live export of `buf`. Pair with
@@ -2026,6 +2525,14 @@ impl MemoryViewBuffer {
 /// views are RFC 0023 future work; the surface is enough for
 /// `pickle.PickleBuffer`, `socket.recv_into`, and the standard
 /// `memoryview(b'hello').tobytes()` patterns.
+/// The unsigned-byte format `"B"`, one shared string for every view.
+fn unsigned_byte_format() -> SharedStr {
+    match Object::from_static("B") {
+        Object::Str(s) => s,
+        _ => SharedStr::from("B"),
+    }
+}
+
 #[derive(Debug)]
 pub struct PyMemoryView {
     pub buffer: MemoryViewBuffer,
@@ -2038,7 +2545,7 @@ pub struct PyMemoryView {
     pub len: Cell<usize>,
     pub readonly: Cell<bool>,
     pub released: Cell<bool>,
-    pub format: RefCell<String>,
+    pub format: RefCell<SharedStr>,
     pub itemsize: Cell<usize>,
     /// Logical dimensions, in *elements*. Empty means "derive a 1-D
     /// `[len / itemsize]` shape", which keeps every simple constructor a
@@ -2097,7 +2604,7 @@ impl PyMemoryView {
             len: Cell::new(len),
             readonly: Cell::new(true),
             released: Cell::new(false),
-            format: RefCell::new("B".to_owned()),
+            format: RefCell::new(unsigned_byte_format()),
             itemsize: Cell::new(1),
             shape: RefCell::new(Vec::new()),
             strides: RefCell::new(Vec::new()),
@@ -2122,7 +2629,7 @@ impl PyMemoryView {
             len: Cell::new(len),
             readonly: Cell::new(readonly),
             released: Cell::new(false),
-            format: RefCell::new("B".to_owned()),
+            format: RefCell::new(unsigned_byte_format()),
             itemsize: Cell::new(1),
             shape: RefCell::new(Vec::new()),
             strides: RefCell::new(Vec::new()),
@@ -2148,7 +2655,7 @@ impl PyMemoryView {
             len: Cell::new(len),
             readonly: Cell::new(false),
             released: Cell::new(false),
-            format: RefCell::new("B".to_owned()),
+            format: RefCell::new(unsigned_byte_format()),
             itemsize: Cell::new(1),
             shape: RefCell::new(Vec::new()),
             strides: RefCell::new(Vec::new()),
@@ -2180,7 +2687,7 @@ impl PyMemoryView {
             len: Cell::new(len),
             readonly: Cell::new(readonly),
             released: Cell::new(false),
-            format: RefCell::new(format),
+            format: RefCell::new(SharedStr::from(format)),
             itemsize: Cell::new(itemsize),
             shape: RefCell::new(Vec::new()),
             strides: RefCell::new(Vec::new()),
@@ -2207,21 +2714,77 @@ impl PyMemoryView {
             }
             MemoryViewBuffer::Shared(s) => MemoryViewBuffer::Shared(s.clone()),
         };
+        // (Guard-free reads where no borrow is live: cloning these runs no
+        // code. A cell borrowed mutably takes the checked borrow, which
+        // reports it.)
+        fn read<T: Clone>(cell: &RefCell<T>) -> T {
+            // SAFETY: the view ends with the clone, which runs no code.
+            match unsafe { cell.peek() } {
+                Some(v) => v.clone(),
+                None => cell.borrow().clone(),
+            }
+        }
         Self {
             buffer,
             start: Cell::new(self.start.get()),
             len: Cell::new(self.len.get()),
             readonly: Cell::new(self.readonly.get()),
             released: Cell::new(self.released.get()),
-            format: RefCell::new(self.format.borrow().clone()),
+            format: RefCell::new(read(&self.format)),
             itemsize: Cell::new(self.itemsize.get()),
-            shape: RefCell::new(self.shape.borrow().clone()),
-            strides: RefCell::new(self.strides.borrow().clone()),
-            suboffsets: RefCell::new(self.suboffsets.borrow().clone()),
-            exporter: RefCell::new(self.exporter.borrow().clone()),
+            shape: RefCell::new(read(&self.shape)),
+            strides: RefCell::new(read(&self.strides)),
+            suboffsets: RefCell::new(read(&self.suboffsets)),
+            exporter: RefCell::new(read(&self.exporter)),
             zero_dim: Cell::new(self.zero_dim.get()),
             // A fresh object: the hash cache and re-entrancy guard are
             // per-view state, not shared with the source.
+            hash: Cell::new(-1),
+            exports: Cell::new(0),
+            release_inner: RefCell::new(None),
+            restricted: Cell::new(false),
+        }
+    }
+
+    /// A live view of `len` bytes from `start` of this one's buffer, for a
+    /// view in the derived one-dimensional layout (no stored shape,
+    /// strides or suboffsets): `mv[i:j]`. As [`Self::shallow_clone`], with
+    /// the empty layout vectors made new rather than copied.
+    pub(crate) fn plain_subview(&self, start: usize, len: usize) -> Self {
+        let buffer = match &self.buffer {
+            MemoryViewBuffer::Bytes(b) => MemoryViewBuffer::Bytes(b.clone()),
+            MemoryViewBuffer::ByteArray(b) => {
+                bytearray_export_acquire(b);
+                MemoryViewBuffer::ByteArray(b.clone())
+            }
+            MemoryViewBuffer::Shared(s) => MemoryViewBuffer::Shared(s.clone()),
+        };
+        // SAFETY: the views end with the clones, which run no code.
+        let (format, exporter) = unsafe {
+            (
+                match self.format.peek() {
+                    Some(f) => f.clone(),
+                    None => self.format.borrow().clone(),
+                },
+                match self.exporter.peek() {
+                    Some(e) => e.clone(),
+                    None => self.exporter.borrow().clone(),
+                },
+            )
+        };
+        Self {
+            buffer,
+            start: Cell::new(start),
+            len: Cell::new(len),
+            readonly: Cell::new(self.readonly.get()),
+            released: Cell::new(false),
+            format: RefCell::new(format),
+            itemsize: Cell::new(self.itemsize.get()),
+            shape: RefCell::new(Vec::new()),
+            strides: RefCell::new(Vec::new()),
+            suboffsets: RefCell::new(Vec::new()),
+            exporter: RefCell::new(exporter),
+            zero_dim: Cell::new(false),
             hash: Cell::new(-1),
             exports: Cell::new(0),
             release_inner: RefCell::new(None),
@@ -2305,6 +2868,14 @@ impl PyMemoryView {
     /// negative or gapped stride (e.g. `mv[::-1]`, `mv[::2]`) or with
     /// suboffsets is not.
     pub fn is_c_contiguous(&self) -> bool {
+        // (The derived layout, no suboffsets or stored strides, read
+        // guard-free: the common one-dimensional view.)
+        // SAFETY: views that end at once; nothing here runs code.
+        if unsafe { self.suboffsets.peek() }.is_some_and(Vec::is_empty)
+            && unsafe { self.strides.peek() }.is_some_and(Vec::is_empty)
+        {
+            return true;
+        }
         if self.has_suboffsets() {
             return false;
         }
@@ -2446,6 +3017,17 @@ impl PyMemoryView {
     /// fast `[start..start+nbytes]` path; strided/reversed views are gathered
     /// element-by-element following `strides`, exactly like CPython's
     /// `memoryview.tobytes()`.
+    /// `f` on the view's bytes: where they are for a C-contiguous view,
+    /// gathered first for any other (see [`Self::to_bytes`]).
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if self.is_c_contiguous() {
+            let start = self.start.get();
+            let end = start + self.len.get();
+            return self.buffer.with_read(|all| f(&all[start..end]));
+        }
+        f(&self.to_bytes())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let itemsize = self.itemsize.get().max(1);
         if self.is_c_contiguous() {
@@ -2454,6 +3036,28 @@ impl PyMemoryView {
             return self.buffer.with_read(|all| all[start..end].to_vec());
         }
         let shape = self.shape_dims();
+        // A one-dimensional strided view: its elements gathered in one
+        // read of the buffer (any element outside it takes the walk below,
+        // which skips such elements).
+        if let ([n], false) = (shape.as_slice(), self.has_suboffsets()) {
+            let (n, start) = (*n, self.start.get() as isize);
+            let stride = self
+                .stride_bytes()
+                .first()
+                .copied()
+                .unwrap_or(itemsize as isize);
+            let gathered = self.buffer.with_read(|all| {
+                let mut out = Vec::with_capacity(n * itemsize);
+                for i in 0..n {
+                    let off = usize::try_from(start + i as isize * stride).ok()?;
+                    out.extend_from_slice(all.get(off..off + itemsize)?);
+                }
+                Some(out)
+            });
+            if let Some(out) = gathered {
+                return out;
+            }
+        }
         let total: usize = shape.iter().product();
         let mut out = Vec::with_capacity(total * itemsize);
         let mut index = vec![0usize; shape.len()];
@@ -2480,7 +3084,8 @@ impl PyMemoryView {
     /// are also `"B"`.
     fn norm_format(&self) -> String {
         let f = self.format.borrow();
-        f.strip_prefix('@').unwrap_or(&f).to_owned()
+        let f: &str = &f;
+        f.strip_prefix('@').unwrap_or(f).to_owned()
     }
 
     /// `memoryview == memoryview` per CPython's `memory_richcompare`:
@@ -2824,6 +3429,19 @@ impl PyProperty {
         self.fget.borrow().clone()
     }
 
+    /// The getter, viewed in place.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek`]: the view ends before anything
+    /// that could replace the getter runs (the caller keeps what it
+    /// calls alive itself).
+    #[inline]
+    pub(crate) unsafe fn fget_peek(&self) -> Option<&Object> {
+        // SAFETY: forwarded contract.
+        unsafe { self.fget.peek() }
+    }
+
     /// Current setter.
     pub fn fset(&self) -> Object {
         self.fset.borrow().clone()
@@ -3058,6 +3676,33 @@ impl Range {
     }
 }
 
+/// The ints of a range whose bounds and step are machine ints, at most
+/// `cap` of them, in a list sized once: `None` for any other range.
+pub(crate) fn range_int_list(r: &Range, cap: usize) -> Option<Vec<Object>> {
+    if r.big.is_some() {
+        return None;
+    }
+    let start = i64::try_from(r.start).ok()?;
+    let stop = i64::try_from(r.stop).ok()?;
+    let step = i64::try_from(r.step).ok()?;
+    // (The span of two machine ints fits a `u64`.)
+    let n: u64 = if step > 0 && start < stop {
+        (stop.wrapping_sub(start) as u64 - 1) / step as u64 + 1
+    } else if step < 0 && start > stop {
+        (start.wrapping_sub(stop) as u64 - 1) / step.unsigned_abs() + 1
+    } else {
+        0
+    };
+    if n > cap as u64 {
+        return None;
+    }
+    let n = n as usize;
+    let mut items = Vec::with_capacity(n);
+    // (Every item lies between the bounds, so none overflows.)
+    items.extend((0..n).map(|k| Object::Int(start.wrapping_add((k as i64).wrapping_mul(step)))));
+    Some(items)
+}
+
 /// Collect an exact range whose bounds fit the inline integer lane.
 /// Wider bounds and iterator objects keep their existing collection paths.
 pub(crate) fn collect_small_int_range(value: &Object) -> Option<Result<Vec<Object>, RuntimeError>> {
@@ -3196,14 +3841,23 @@ fn read_fd_intr(
     n: Option<usize>,
     lock: &std::sync::Mutex<()>,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let read_once = |buf: &mut [u8]| -> Result<usize, RuntimeError> {
+    // (Into a vector's spare capacity: nothing is zeroed first, and the
+    // length grows by what the call read.)
+    let read_once = |buf: &mut Vec<u8>, want: usize| -> Result<usize, RuntimeError> {
+        buf.reserve(want);
+        let dst = buf.spare_capacity_mut().as_mut_ptr() as usize;
         loop {
             let r = crate::gil::allow_threads_then(|| {
                 let _serialized = fd_lock(lock);
-                unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+                // SAFETY: `dst` has room for `want` bytes, reserved above.
+                unsafe { libc::read(fd, dst as *mut libc::c_void, want) }
             });
             if r >= 0 {
-                return Ok(r as usize);
+                let k = r as usize;
+                // SAFETY: `read(2)` wrote the first `k` (at most `want`)
+                // bytes of the spare capacity.
+                unsafe { buf.set_len(buf.len() + k) };
+                return Ok(k);
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -3218,20 +3872,23 @@ fn read_fd_intr(
     match n {
         Some(0) => Ok(Vec::new()),
         Some(n) => {
-            let mut buf = vec![0u8; n];
-            let k = read_once(&mut buf)?;
-            buf.truncate(k);
+            let mut buf = Vec::new();
+            read_once(&mut buf, n)?;
             Ok(buf)
         }
         None => {
+            // Reads into the room left, grown (by what has come so far,
+            // 8 KB to 64 KB) once under 4 KB is left, until one reads
+            // nothing.
             let mut out = Vec::new();
-            let mut chunk = vec![0u8; 64 * 1024];
             loop {
-                let k = read_once(&mut chunk)?;
-                if k == 0 {
+                if out.capacity() - out.len() < 4 * 1024 {
+                    out.reserve(out.len().clamp(8 * 1024, 64 * 1024));
+                }
+                let want = out.capacity() - out.len();
+                if read_once(&mut out, want)? == 0 {
                     return Ok(out);
                 }
-                out.extend_from_slice(&chunk[..k]);
             }
         }
     }
@@ -3333,6 +3990,19 @@ fn write_drain_fd_intr(
     pending: &mut Vec<u8>,
     lock: &std::sync::Mutex<()>,
 ) -> Result<(), RuntimeError> {
+    let (off, res) = write_slice_fd_intr(fd, pending, lock);
+    pending.drain(..off.min(pending.len()));
+    res
+}
+
+/// [`write_drain_fd_intr`] over a slice: how much of it was written, and how
+/// the writing ended.
+#[cfg(unix)]
+fn write_slice_fd_intr(
+    fd: std::os::unix::io::RawFd,
+    pending: &[u8],
+    lock: &std::sync::Mutex<()>,
+) -> (usize, Result<(), RuntimeError>) {
     let mut off = 0usize;
     let res = loop {
         if off >= pending.len() {
@@ -3379,8 +4049,7 @@ fn write_drain_fd_intr(
             break Err(e);
         }
     };
-    pending.drain(..off.min(pending.len()));
-    res
+    (off, res)
 }
 
 /// EAGAIN value to default to when a `BlockingIOError` lacks an explicit
@@ -3829,6 +4498,17 @@ impl<'a> LeafProbe<'a> {
         }
     }
 
+    /// A probe for an instance hashed by identity (no native value, and
+    /// its class keeps `object`'s `__hash__`), or `None`.
+    #[inline(always)]
+    pub(crate) fn identity_instance(key: &'a Object) -> Option<Self> {
+        let Object::Instance(i) = key else {
+            return None;
+        };
+        (i.native.get().is_none() && i.class_dunder(crate::types::Dunder::Hash).object_owner())
+            .then(|| Self::with_hash(key, pointer_hash(Rc::as_ptr(i).cast())))
+    }
+
     /// [`Self::new`]'s hash for a key other than a `str` or an `int`.
     #[inline(never)]
     fn other_hash(key: &Object) -> Option<i64> {
@@ -3844,6 +4524,14 @@ impl<'a> LeafProbe<'a> {
                 identity_hash(key)
             }
             Object::Type(t) if type_hash_is_identity(t) => identity_hash(key),
+            // A tuple subclass keeping `tuple`'s hash and equality (a named
+            // tuple): its tuple's, when that is one of the tuples below.
+            Object::Instance(i) if tuple_like_value(i).is_some() => {
+                Self::other_hash(i.native.get()?)?
+            }
+            // A tuple of machine ints and strings (the usual composite
+            // key), hashed in one pass.
+            Object::Tuple(t) if plain_tuple_hash(t).is_some() => plain_tuple_hash(t)?,
             // A tuple of machine ints, strings and bytes: its (cached)
             // hash, with no item's `__hash__` to run. (A bytes key too.)
             Object::Tuple(t)
@@ -3856,6 +4544,9 @@ impl<'a> LeafProbe<'a> {
             // (`re`'s `(LITERAL, 97)` and `(RANGE, (48, 57))`): the same.
             Object::Tuple(t) if t.iter().all(|x| leaf_tuple_item(x, 0)) => py_hash_value(key)?,
             Object::Bytes(_) => py_hash_value(key)?,
+            // `None` and the `bool`s (a key of another kind with an equal
+            // hash, `1` against `True`, marks the probe foreign).
+            Object::None | Object::Bool(_) => py_hash_value(key)?,
             // Kinds that hash and compare by identity alone.
             Object::Function(_)
             | Object::Generator(_)
@@ -3874,6 +4565,34 @@ impl<'a> LeafProbe<'a> {
     #[inline]
     pub fn miss_is_exact(&self) -> bool {
         !self.foreign.get()
+    }
+}
+
+/// The tuple of an instance of a `tuple` subclass that keeps `tuple`'s
+/// `__hash__`, `__eq__` and `__ne__` (a named tuple): it hashes and
+/// compares as that tuple, running no Python code of its own.
+#[inline]
+pub(crate) fn tuple_like_value(i: &crate::types::PyInstance) -> Option<&SharedTuple> {
+    use crate::types::Dunder;
+    let Some(Object::Tuple(t)) = i.native.get() else {
+        return None;
+    };
+    let cls = i.cls_raw();
+    (cls.native_kind.get() == 0
+        && cls.c_ext_ptr.get() == 0
+        && cls.dunder(Dunder::Hash).builtin_owner()
+        && cls.dunder(Dunder::Eq).builtin_owner()
+        && cls.dunder(Dunder::Ne).builtin_owner())
+    .then_some(t)
+}
+
+/// An exact tuple, or [`tuple_like_value`]'s of an instance.
+#[inline]
+fn tuple_like(o: &Object) -> Option<&SharedTuple> {
+    match o {
+        Object::Tuple(t) => Some(t),
+        Object::Instance(i) => tuple_like_value(i),
+        _ => None,
     }
 }
 
@@ -3928,7 +4647,14 @@ pub(crate) fn int_order_value(o: &Object) -> Option<i64> {
 fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
     match o {
         Object::Int(_) | Object::Str(_) | Object::Bytes(_) | Object::None => true,
-        Object::Instance(i) => int_like_value(i).is_some(),
+        // (A compiled pattern hashes natively, and equals only itself
+        // here: `re._compile`'s `(type(p), p, flags)` cache key.)
+        Object::Instance(i) => {
+            int_like_value(i).is_some()
+                || identity_instance(i)
+                || crate::stdlib::sre_objects::native_hash(i).is_some()
+        }
+        Object::Type(t) => type_hash_is_identity(t),
         Object::Tuple(t) => depth < 3 && t.iter().all(|x| leaf_tuple_item(x, depth + 1)),
         _ => false,
     }
@@ -3943,10 +4669,26 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
     for (x, y) in a.iter().zip(b.iter()) {
         equal &= match (x, y) {
             (Object::Int(p), Object::Int(q)) => p == q,
-            (Object::Str(p), Object::Str(q)) => p.as_bytes() == q.as_bytes(),
+            // (The same string, as interned names and constants are,
+            // without reading it.)
+            (Object::Str(p), Object::Str(q)) => {
+                let (p, q) = (p.as_bytes(), q.as_bytes());
+                std::ptr::eq(p.as_ptr(), q.as_ptr()) && p.len() == q.len() || p == q
+            }
             (Object::Bytes(p), Object::Bytes(q)) => p[..] == q[..],
             (Object::None, Object::None) => true,
             (Object::Instance(p), Object::Instance(q)) if Rc::ptr_eq(p, q) => true,
+            // Objects that compare by identity alone: only themselves.
+            (Object::Instance(p), Object::Instance(q))
+                if identity_instance(p) && identity_instance(q) =>
+            {
+                false
+            }
+            (Object::Type(p), Object::Type(q))
+                if type_hash_is_identity(p) && type_hash_is_identity(q) =>
+            {
+                Rc::ptr_eq(p, q)
+            }
             (Object::Tuple(p), Object::Tuple(q)) if depth < 3 => {
                 p.len() == q.len() && leaf_tuples_eq(p, q, depth + 1)?
             }
@@ -3957,6 +4699,18 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
         };
     }
     Some(equal)
+}
+
+/// Whether `i` hashes and compares by identity alone: a plain instance
+/// (no native payload) whose class keeps `object`'s `__hash__`, `__eq__`
+/// and `__ne__`.
+#[inline]
+pub(crate) fn identity_instance(i: &crate::types::PyInstance) -> bool {
+    use crate::types::Dunder;
+    i.native.get().is_none()
+        && i.class_dunder(Dunder::Hash).object_owner()
+        && i.class_dunder(Dunder::Eq).object_owner()
+        && i.class_dunder(Dunder::Ne).object_owner()
 }
 
 /// A machine `int`'s value, or an [`int_like_value`] instance's.
@@ -4013,6 +4767,8 @@ impl crate::dictmap::Probe for LeafProbe<'_> {
             (Object::Int(a), Object::Int(b)) => a == b,
             // The same class (a class probe meets its own entry).
             (Object::Type(a), Object::Type(b)) if Rc::ptr_eq(a, b) => true,
+            // The same instance (CPython compares keys with `is` first).
+            (Object::Instance(a), Object::Instance(b)) if Rc::ptr_eq(a, b) => true,
             _ => self.other_eq(key),
         }
     }
@@ -4041,9 +4797,31 @@ impl LeafProbe<'_> {
             | (Object::AsyncGenerator(a), Object::AsyncGenerator(b)) => Rc::ptr_eq(a, b),
             (Object::Module(a), Object::Module(b)) => Rc::ptr_eq(a, b),
             (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
+            (Object::None, Object::None) => true,
+            (Object::Bool(a), Object::Bool(b)) => a == b,
             // Item by item; any item pairing other than int-int or str-str
             // (an equal `True` or `1.0`, say) may need Python's equality.
             (Object::Tuple(a), Object::Tuple(b)) if a.len() == b.len() => {
+                match leaf_tuples_eq(a, b, 0) {
+                    Some(equal) => equal,
+                    None => {
+                        self.foreign.set(true);
+                        false
+                    }
+                }
+            }
+            // `tuple`'s equality, which a tuple subclass that keeps it
+            // shares (named tuples against each other and against plain
+            // tuples): the same, on the tuples they hold.
+            (Object::Instance(_) | Object::Tuple(_), Object::Instance(_) | Object::Tuple(_))
+                if tuple_like(self.key).is_some() && tuple_like(&key.0).is_some() =>
+            {
+                let (Some(a), Some(b)) = (tuple_like(self.key), tuple_like(&key.0)) else {
+                    return false;
+                };
+                if a.len() != b.len() {
+                    return false;
+                }
                 match leaf_tuples_eq(a, b, 0) {
                     Some(equal) => equal,
                     None => {
@@ -4110,6 +4888,15 @@ fn current_interp_hash(obj: &Object) -> Option<i64> {
     // another thread can't take the GIL and then deadlock on that same mutex.
     let _no_yield = crate::gil::no_gil_handoff();
     interp.reentrant_py_hash(obj)
+}
+
+/// [`current_interp_hash`] for an instance whose `__hash__` evaluates as a
+/// pure leaf (see `Interpreter::leaf_instance_hash`): no reentrant call,
+/// and no code run. `None` when it doesn't apply.
+fn current_interp_pure_hash(obj: &Object) -> Option<i64> {
+    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: see `current_interp_hash`; the evaluation reads only.
+    unsafe { &*ptr }.leaf_instance_hash(obj)
 }
 
 /// Companion to [`current_interp_hash`] for `a == b` via Python `__eq__`.
@@ -4382,20 +5169,22 @@ pub(crate) fn take_repr_error() -> Option<RuntimeError> {
 
 impl PartialEq for DictKey {
     fn eq(&self, other: &Self) -> bool {
+        // Two plain strings or machine ints, the common keys, are equal by
+        // value alone (a string by identity first), before the general
+        // identity test below.
+        match (&self.0, &other.0) {
+            (Object::Str(a), Object::Str(b)) => {
+                return SharedStr::ptr_eq(a, b)
+                    || crate::dictmap::key_bytes_eq(a.as_bytes(), b.as_bytes());
+            }
+            (Object::Int(a), Object::Int(b)) => return a == b,
+            _ => {}
+        }
         // CPython compares dict/set keys with `a is b or a == b`; the identity
         // half makes a stored `nan` findable by itself (`{nan}` contains its
         // own nan even though `nan != nan`).
         if self.0.is_same(&other.0) {
             return true;
-        }
-        // Two plain strings or machine ints, the common keys, are equal by
-        // value alone.
-        match (&self.0, &other.0) {
-            (Object::Str(a), Object::Str(b)) => {
-                return crate::dictmap::key_bytes_eq(a.as_bytes(), b.as_bytes());
-            }
-            (Object::Int(a), Object::Int(b)) => return a == b,
-            _ => {}
         }
         // Native fast path also covers instance *identity* (`Rc::ptr_eq`),
         // which is the `a is b` half of CPython's dict-key comparison.
@@ -4584,6 +5373,7 @@ fn key_eq_defer_active() -> bool {
 /// exactly once per operation (`test_setdefault_atomic`). Builtin-owned
 /// overrides (`weakref` comparing by referent) stay on the fast path: they
 /// cannot re-enter user code.
+#[inline]
 pub(crate) fn dict_key_is_reentrant(key: &Object) -> bool {
     match key {
         Object::Instance(inst) => {
@@ -4718,6 +5508,64 @@ pub(crate) fn dict_reentrant_insert(
     }
 }
 
+/// Reentrant-safe `d[key] = d.get(key, 0) + 1` (a `Counter`'s tally of an
+/// instance with a Python `__hash__`): one probe, so one `__hash__` call,
+/// as CPython's `_count_elements` hashes a key once. A count that is
+/// absent or a machine int below the largest is stored in place; any
+/// other is `add`'s answer for it (which may run code), stored at the key
+/// found, or under `key` when that key has gone meanwhile.
+pub(crate) fn dict_reentrant_tally(
+    d: &RefCell<DictData>,
+    key: &Object,
+    add: &mut dyn FnMut(&Object) -> Result<Object, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let probe = dict_reentrant_probe(d, key)?;
+    let target = probe.stored.as_ref().unwrap_or(key);
+    let old = {
+        let mut m = d.borrow_mut();
+        match m.find_by_hash(probe.hash, |k| k.0.is_same(target)) {
+            Some(i) => match m.get_index_mut(i) {
+                Some((_, Object::Int(n))) if *n < i64::MAX => {
+                    *n += 1;
+                    drop(m);
+                    dict_mutation_event(d);
+                    return Ok(());
+                }
+                Some((_, v)) => v.clone(),
+                None => return Ok(()),
+            },
+            None => {
+                m.insert_unique_hashed(probe.hash, DictKey(key.clone()), Object::Int(1));
+                drop(m);
+                dict_watch_bump(d);
+                dict_mutation_event(d);
+                return Ok(());
+            }
+        }
+    };
+    let new = add(&old)?;
+    drop(old);
+    let mut m = d.borrow_mut();
+    match m.find_by_hash(probe.hash, |k| k.0.is_same(target)) {
+        Some(i) => {
+            let Some((_, slot)) = m.get_index_mut(i) else {
+                return Ok(());
+            };
+            let old = std::mem::replace(slot, new);
+            drop(m);
+            // (The count replaced dies with no borrow held.)
+            drop(old);
+        }
+        None => {
+            m.insert_unique_hashed(probe.hash, DictKey(key.clone()), new);
+            drop(m);
+            dict_watch_bump(d);
+        }
+    }
+    dict_mutation_event(d);
+    Ok(())
+}
+
 /// Reentrant-safe `d.setdefault(key, default)`: one probe, one `__hash__`
 /// call (`test_setdefault_atomic` counts them). Returns the stored value
 /// (existing, or the freshly inserted default).
@@ -4846,7 +5694,7 @@ pub(crate) fn dict_reentrant_remove(
             let mut m = d.borrow_mut();
             match m.find_by_hash(probe.hash, |k| k.0.is_same(&stored)) {
                 Some(i) => {
-                    let (k, v) = m.shift_remove_index(i).expect("found above");
+                    let (k, v) = m.lazy_remove_index(i).expect("found above");
                     drop(m);
                     dict_watch_bump(d);
                     dict_mutation_event(d);
@@ -4866,9 +5714,10 @@ pub(crate) fn dict_reentrant_remove(
 // same `ma_used`, so the size trip-wire stays silent — because the delete
 // leaves a tombstone and the reinsert *appends*: the iterator then finds an
 // entry beyond the `di->len` elements it expected and raises `RuntimeError:
-// dictionary keys changed during iteration`. Our table has no
-// tombstones (`shift_remove` compacts in place), so the layout carries no
-// trace of the churn. Instead, dict iterators register a *watch* on their
+// dictionary keys changed during iteration`. Our table keeps positions
+// dense (a removal moves the later keys' positions down, whether or not it
+// leaves a tombstone in the entry list), so an iterator's position carries
+// no trace of the churn. Instead, dict iterators register a *watch* on their
 // source dict; the centralized structural mutators (`dict_insert` on a new
 // key, `dict_remove`, `clear`, `popitem`) bump the watched dict's version,
 // and the iterator's checked `__next__` raises on a version change.
@@ -4880,11 +5729,107 @@ pub(crate) fn dict_reentrant_remove(
 // thread-local read, keeping `d[k] = v` hot paths unaffected.
 // ---------------------------------------------------------------------------
 
+/// The live dict watches of a thread (see the section notes): a few in a
+/// vector scanned in place (one or two dict loops running at a time is
+/// the rule, and each registration through a hash map cost about a
+/// hundred instructions), the rest in a map beside it.
+#[derive(Default)]
+struct DictWatches {
+    /// dict address, shared structural version, live watcher count.
+    small: Vec<(usize, Rc<Cell<u64>>, usize)>,
+    big: std::collections::HashMap<usize, (Rc<Cell<u64>>, usize), crate::fasthash::FxBuildHasher>,
+    /// The version cell of the entry last dropped, for the next fresh
+    /// watch to reuse once its last watcher has let go of it (a loop over
+    /// a small dict otherwise allocates and frees one a run).
+    spare: Option<Rc<Cell<u64>>>,
+}
+
+/// How many watched dicts the scanned vector holds before the map takes
+/// the rest.
+const SMALL_WATCHES: usize = 8;
+
+impl DictWatches {
+    /// Count one more watcher of `ptr`, its version shared (a fresh one,
+    /// `fresh`'s, when the dict had none).
+    fn enter(&mut self, ptr: usize, fresh: impl FnOnce() -> Rc<Cell<u64>>) -> Rc<Cell<u64>> {
+        if let Some(e) = self.small.iter_mut().find(|e| e.0 == ptr) {
+            e.2 += 1;
+            return e.1.clone();
+        }
+        if let Some(e) = self.big.get_mut(&ptr) {
+            e.1 += 1;
+            return e.0.clone();
+        }
+        let version = fresh();
+        if self.small.len() < SMALL_WATCHES {
+            self.small.push((ptr, version.clone(), 1));
+        } else {
+            self.big.insert(ptr, (version.clone(), 1));
+        }
+        version
+    }
+
+    /// Count one watcher of `ptr` fewer, dropping the entry at none.
+    fn leave(&mut self, ptr: usize) {
+        if let Some(i) = self.small.iter().position(|e| e.0 == ptr) {
+            let e = &mut self.small[i];
+            e.2 = e.2.saturating_sub(1);
+            if e.2 == 0 {
+                self.spare = Some(self.small.swap_remove(i).1);
+            }
+            return;
+        }
+        if let Some(e) = self.big.get_mut(&ptr) {
+            e.1 = e.1.saturating_sub(1);
+            if e.1 == 0 {
+                self.spare = self.big.remove(&ptr).map(|e| e.0);
+            }
+        }
+    }
+
+    fn version(&self, ptr: usize) -> Option<&Rc<Cell<u64>>> {
+        match self.small.iter().find(|e| e.0 == ptr) {
+            Some(e) => Some(&e.1),
+            None if self.big.is_empty() => None,
+            None => self.big.get(&ptr).map(|e| &e.0),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.small.len() + self.big.len()
+    }
+}
+
+/// What a dict's, dict view's or set's forward iterator has left, as the
+/// table's own entries (see [`PyIterator::table_view`]).
+#[derive(Clone, Copy)]
+pub(crate) enum TableView<'a> {
+    Keys(&'a [crate::dictmap::Bucket<Object>]),
+    Values(&'a [crate::dictmap::Bucket<Object>]),
+    Items(&'a [crate::dictmap::Bucket<Object>]),
+    Set(&'a [crate::dictmap::Bucket<()>]),
+}
+
+impl TableView<'_> {
+    /// The item `i` steps ahead (within what is left), as the iterator
+    /// would yield it.
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> Object {
+        match self {
+            TableView::Keys(e) => crate::clone_hot(&e[i].key.0),
+            TableView::Values(e) => crate::clone_hot(&e[i].value),
+            TableView::Items(e) => Object::new_tuple_array([
+                crate::clone_hot(&e[i].key.0),
+                crate::clone_hot(&e[i].value),
+            ]),
+            TableView::Set(e) => crate::clone_hot(&e[i].key.0),
+        }
+    }
+}
+
 thread_local! {
-    /// dict address -> (shared structural version, live watcher count).
-    static DICT_WATCHES: std::cell::RefCell<
-        std::collections::HashMap<usize, (Rc<Cell<u64>>, usize), crate::fasthash::FxBuildHasher>,
-    > = std::cell::RefCell::new(std::collections::HashMap::default());
+    static DICT_WATCHES: crate::gil::ReleaseUnderGil<std::cell::RefCell<DictWatches>> =
+        crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(DictWatches::default()));
     /// Number of entries in `DICT_WATCHES` (fast gate for mutators).
     static DICT_WATCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4903,11 +5848,22 @@ impl DictWatch {
         let ptr = std::ptr::from_ref::<RefCell<DictData>>(&**d) as usize;
         let version = DICT_WATCHES.with(|w| {
             let mut w = w.borrow_mut();
-            let entry = w.entry(ptr).or_insert_with(|| (Rc::new(Cell::new(0)), 0));
-            entry.1 += 1;
-            entry.0.clone()
+            // (The spare cell, when its last watcher is gone: no other
+            // watch reads it.)
+            let mut spare = w.spare.take();
+            let v = w.enter(ptr, || match spare.take() {
+                Some(v) if Rc::strong_count(&v) == 1 => {
+                    v.set(0);
+                    v
+                }
+                _ => Rc::new(Cell::new(0)),
+            });
+            if spare.is_some() {
+                w.spare = spare;
+            }
+            DICT_WATCH_COUNT.with(|c| c.set(w.len()));
+            v
         });
-        DICT_WATCH_COUNT.with(|c| c.set(DICT_WATCHES.with(|w| w.borrow().len())));
         let start = version.get();
         DictWatch {
             ptr,
@@ -4930,12 +5886,9 @@ impl Clone for DictWatch {
         // the watch alive after the original drops).
         DICT_WATCHES.with(|w| {
             let mut w = w.borrow_mut();
-            let entry = w
-                .entry(self.ptr)
-                .or_insert_with(|| (self.version.clone(), 0));
-            entry.1 += 1;
+            w.enter(self.ptr, || self.version.clone());
+            DICT_WATCH_COUNT.with(|c| c.set(w.len()));
         });
-        DICT_WATCH_COUNT.with(|c| c.set(DICT_WATCHES.with(|w| w.borrow().len())));
         DictWatch {
             ptr: self.ptr,
             version: self.version.clone(),
@@ -4948,14 +5901,9 @@ impl Drop for DictWatch {
     fn drop(&mut self) {
         DICT_WATCHES.with(|w| {
             let mut w = w.borrow_mut();
-            if let Some(entry) = w.get_mut(&self.ptr) {
-                entry.1 = entry.1.saturating_sub(1);
-                if entry.1 == 0 {
-                    w.remove(&self.ptr);
-                }
-            }
+            w.leave(self.ptr);
+            DICT_WATCH_COUNT.with(|c| c.set(w.len()));
         });
-        DICT_WATCH_COUNT.with(|c| c.set(DICT_WATCHES.with(|w| w.borrow().len())));
     }
 }
 
@@ -4967,7 +5915,7 @@ pub(crate) fn dict_watch_bump(d: &RefCell<DictData>) {
     }
     let ptr = std::ptr::from_ref::<RefCell<DictData>>(d) as usize;
     DICT_WATCHES.with(|w| {
-        if let Some((version, _)) = w.borrow().get(&ptr) {
+        if let Some(version) = w.borrow().version(ptr) {
             version.set(version.get() + 1);
         }
     });
@@ -5162,6 +6110,12 @@ pub struct DictData {
     key_filter: std::sync::atomic::AtomicU64,
 }
 
+impl Drop for DictData {
+    fn drop(&mut self) {
+        self.map.clear_entries_inline();
+    }
+}
+
 impl Clone for DictData {
     fn clone(&self) -> Self {
         Self {
@@ -5174,6 +6128,11 @@ impl Clone for DictData {
 }
 
 impl DictData {
+    /// Room for `additional` more entries without growing.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
     #[inline]
     pub fn with_capacity_and_hasher(n: usize, h: crate::fasthash::FxBuildHasher) -> Self {
         Self {
@@ -5390,8 +6349,8 @@ impl IntoIterator for DictData {
     type Item = (DictKey, Object);
     type IntoIter = crate::dictmap::IntoIter;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.map.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.map).into_iter()
     }
 }
 
@@ -5592,6 +6551,16 @@ pub fn is_function_slot(name: &str) -> bool {
     )
 }
 
+/// Whether `name` is one of the function type's own fields that no slot
+/// stores (`__code__`, `__closure__`, ...): data descriptors in CPython,
+/// so a `__dict__` entry of the same name never shadows them.
+pub fn is_function_field(name: &str) -> bool {
+    matches!(
+        name,
+        "__code__" | "__globals__" | "__closure__" | "__builtins__" | "__dict__"
+    )
+}
+
 impl PyFunction {
     /// The current code object (honours `f.__code__ = …` rebinding).
     pub fn code(&self) -> Rc<CodeObject> {
@@ -5604,6 +6573,11 @@ impl PyFunction {
         // interpreter. The cell lock this skips is two thread-local reads
         // and a compare-exchange on every Python call.
         unsafe { (*self.code.as_ptr()).clone() }
+    }
+
+    /// Whether the current code's qualified name starts with `prefix`.
+    pub fn qualname_starts_with(&self, prefix: &str) -> bool {
+        self.code().qualname.starts_with(prefix)
     }
 
     /// The live `__dict__` payload (honours `f.__dict__ = d` swapping).
@@ -5655,17 +6629,19 @@ impl PyFunction {
         };
         let code = self.code();
         let [module_key, name_key, qualname_key, _] = crate::fn_slot_keys();
-        let mut map = DictMap::with_capacity_and_hasher(3, crate::fasthash::FxBuildHasher);
+        // (Room for the three more a decorator's `update_wrapper` stores:
+        // `__doc__`, `__annotate__` and `__type_params__`.)
+        let mut map = DictMap::with_capacity_and_hasher(6, crate::fasthash::FxBuildHasher);
         if let Some(m) = module {
             map.insert(DictKey(module_key.clone()), m);
         }
         map.insert(
             DictKey(name_key.clone()),
-            crate::stdlib::sys::intern_name(&code.name),
+            crate::stdlib::sys::intern_code_name(&code.name),
         );
         map.insert(
             DictKey(qualname_key.clone()),
-            crate::stdlib::sys::intern_name(&code.qualname),
+            crate::stdlib::sys::intern_code_name(&code.qualname),
         );
         let mut slots = self.slots_cell().borrow_mut();
         // Every store goes through `slots()`, which plants the seed
@@ -5681,8 +6657,8 @@ impl PyFunction {
         if self.names_seeded() {
             let code = self.code();
             return (
-                Some(crate::stdlib::sys::intern_name(&code.name)),
-                Some(crate::stdlib::sys::intern_name(&code.qualname)),
+                Some(crate::stdlib::sys::intern_code_name(&code.name)),
+                Some(crate::stdlib::sys::intern_code_name(&code.qualname)),
             );
         }
         let Some(slots) = self.slots_raw.get() else {
@@ -5754,10 +6730,13 @@ impl PyFunction {
             self.defaults_override
                 .0
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::rare_events::note_func_edit();
         }
-        self.slots()
-            .borrow_mut()
-            .insert(DictKey(Object::from_str(name)), value);
+        let key = match crate::fn_slot_key(name) {
+            Some(k) => k.clone(),
+            None => Object::from_str(name),
+        };
+        self.slots().borrow_mut().insert(DictKey(key), value);
     }
 }
 
@@ -6593,6 +7572,48 @@ impl IoKind {
 pub struct ReadAhead {
     buf: Vec<u8>,
     pos: usize,
+    /// `buf[..plain]` is known to hold only ASCII bytes other than `\r`
+    /// (see [`Self::plain_prefix`]); reset whenever `buf` is replaced.
+    plain: usize,
+}
+
+/// A text line that is ASCII without a `\r`: its bytes are its text in
+/// every codec a text plan serves, and only a `\n` end is there to tally
+/// in `seennl`.
+#[inline(always)]
+fn plain_text_line(seennl: &crate::sync::Cell<u8>, bytes: &[u8]) -> Object {
+    if seennl.get() & 2 == 0 && bytes.last() == Some(&b'\n') {
+        seennl.set(seennl.get() | 2);
+    }
+    // SAFETY: the callers checked the bytes are ASCII, so UTF-8.
+    let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+    if bytes.len() <= 2 {
+        Object::from_str(text)
+    } else {
+        Object::Str(crate::shared_value::SharedStr::from_ascii(text))
+    }
+}
+
+/// The length of the longest prefix of `bytes` that is ASCII without a
+/// `\r`, a word at a time.
+fn plain_ascii_len(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+    let mut at = 0;
+    while let Some(chunk) = bytes.get(at..at + 8) {
+        let w = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        let x = w ^ CR;
+        // (A high bit, or a byte equal to `\r`: zero after the xor.)
+        if (w | (x.wrapping_sub(LO) & !x)) & HI != 0 {
+            break;
+        }
+        at += 8;
+    }
+    at + bytes[at..]
+        .iter()
+        .position(|&b| b >= 0x80 || b == b'\r')
+        .unwrap_or(bytes.len() - at)
 }
 
 impl ReadAhead {
@@ -6621,7 +7642,21 @@ impl ReadAhead {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            self.plain = 0;
         }
+    }
+
+    /// Whether the next `n` waiting bytes are ASCII without a `\r`: text
+    /// in every codec a text plan serves, with no line end to translate.
+    /// The waiting bytes are scanned once, up to the first that isn't.
+    #[inline]
+    fn plain_prefix(&mut self, n: usize) -> bool {
+        let end = self.pos + n;
+        if end > self.plain {
+            let from = self.plain.max(self.pos);
+            self.plain = from + plain_ascii_len(&self.buf[from..]);
+        }
+        end <= self.plain
     }
 
     /// Hand out everything that's waiting, keeping no storage.
@@ -6631,7 +7666,16 @@ impl ReadAhead {
             buf.drain(..self.pos);
             self.pos = 0;
         }
+        self.plain = 0;
         buf
+    }
+
+    /// Drop everything that's waiting, keeping no storage (and moving no
+    /// unread bytes, as [`Self::take_all`] does to hand them out).
+    fn discard(&mut self) {
+        self.buf = Vec::new();
+        self.pos = 0;
+        self.plain = 0;
     }
 
     /// Put `bytes` ahead of whatever is waiting.
@@ -6639,6 +7683,7 @@ impl ReadAhead {
         bytes.extend_from_slice(self.rest());
         self.buf = bytes;
         self.pos = 0;
+        self.plain = 0;
     }
 
     /// Storage to read the next block into: the waiting bytes, moved to the
@@ -7044,8 +8089,8 @@ fn unpack_text_cookie(cookie: &BigInt) -> (u64, BigInt, u64, bool, u64) {
 }
 
 pub struct PyFile {
-    pub name: String,
-    pub mode: String,
+    pub name: std::borrow::Cow<'static, str>,
+    pub mode: std::borrow::Cow<'static, str>,
     pub binary: bool,
     /// The faithful CPython io layer this stream presents (`type()` and
     /// `isinstance` identity); see [`IoKind`].
@@ -7114,6 +8159,11 @@ pub struct PyFile {
     /// `.buffer` access; `None` until then and for streams that are their own
     /// buffer.
     pub binary_buffer_cache: RefCell<Option<Object>>,
+    /// The last `BytesIO.getvalue()` result, handed out again while the
+    /// buffer is unchanged (CPython shares its bytes object the same way).
+    /// Every write, truncate, re-init, `__setstate__` and `getbuffer()`
+    /// clears it; see [`Self::mem_changed`].
+    pub mem_value: RefCell<Option<SharedSlice<u8>>>,
     /// Observed line endings, as CPython's `IncrementalNewlineDecoder` tracks
     /// them for the text-mode `.newlines` attribute. Bit flags: `1`=`\r`,
     /// `2`=`\n`, `4`=`\r\n`. Updated on every text-mode read (regardless of the
@@ -7188,7 +8238,7 @@ pub struct PyFile {
     /// (test_io.test_write_readline_races). `Arc` so the dup-ed `.buffer`
     /// sibling — which shares the OS file description and offset — shares the
     /// lock too.
-    pub fd_syscall_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub fd_syscall_lock: FdSyscallLock,
     /// Bytes read ahead of the logical stream position, served back before the
     /// backend on the next read: line reads fill it a block at a time (see
     /// [`PyFile::read_line_bytes`]), so the descriptor's offset runs ahead of
@@ -7201,8 +8251,34 @@ pub struct PyFile {
     pub read_ahead: RefCell<ReadAhead>,
 }
 
+/// A stream's [`PyFile::fd_syscall_lock`], made at its first use: an
+/// in-memory stream (`io.BytesIO()`, `io.StringIO()`) never issues a
+/// descriptor syscall, so it never pays for the shared allocation.
+#[derive(Default, Debug)]
+pub struct FdSyscallLock(std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<()>>>);
+
+impl FdSyscallLock {
+    /// The same lock, for a sibling stream over the same file description.
+    pub fn share(&self) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(self.0.get_or_init(Default::default).clone());
+        Self(cell)
+    }
+}
+
+impl std::ops::Deref for FdSyscallLock {
+    type Target = std::sync::Mutex<()>;
+    fn deref(&self) -> &std::sync::Mutex<()> {
+        self.0.get_or_init(Default::default)
+    }
+}
+
 impl PyFile {
-    pub fn new(name: impl Into<String>, mode: impl Into<String>, backend: FileBackend) -> Self {
+    pub fn new(
+        name: impl Into<std::borrow::Cow<'static, str>>,
+        mode: impl Into<std::borrow::Cow<'static, str>>,
+        backend: FileBackend,
+    ) -> Self {
         let mode_s = mode.into();
         let binary = mode_s.contains('b');
         let io_kind = IoKind::from_mode(&mode_s);
@@ -7225,6 +8301,7 @@ impl PyFile {
             closefd: crate::sync::Cell::new(true),
             extra_attrs: RefCell::new(Vec::new()),
             binary_buffer_cache: RefCell::new(None),
+            mem_value: RefCell::new(None),
             seennl: crate::sync::Cell::new(0),
             write_buf: RefCell::new(Vec::new()),
             line_buffering: crate::sync::Cell::new(LINE_BUFFER_UNDECIDED),
@@ -7237,7 +8314,7 @@ impl PyFile {
             text_incr: RefCell::new(None),
             blksize: crate::sync::Cell::new(DEFAULT_BUFFER_SIZE as i64),
             repr_class: RefCell::new(None),
-            fd_syscall_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            fd_syscall_lock: FdSyscallLock::default(),
             read_ahead: RefCell::new(ReadAhead::default()),
         }
     }
@@ -7491,7 +8568,7 @@ impl PyFile {
             }
         }
         if self.name_is_bytes.get() {
-            Some(Object::new_bytes(self.name.clone().into_bytes()))
+            Some(Object::new_bytes(self.name.as_bytes()))
         } else {
             Some(Object::from_str(self.name.clone()))
         }
@@ -7552,7 +8629,7 @@ impl PyFile {
                 // The dup-ed descriptor shares the OS file *description* —
                 // and thus the seek offset — with this stream, so raw
                 // syscalls on either object must serialize on one lock.
-                bf.fd_syscall_lock = self.fd_syscall_lock.clone();
+                bf.fd_syscall_lock = self.fd_syscall_lock.share();
                 if let Some(n) = self.name_override.borrow().as_ref() {
                     *bf.name_override.borrow_mut() = Some(n.clone());
                 }
@@ -7579,7 +8656,7 @@ impl PyFile {
     /// stream (`TextIOWrapper`) reports the mode string it was opened with.
     pub fn reported_mode(&self) -> String {
         if !self.binary {
-            return self.mode.clone();
+            return self.mode.to_string();
         }
         let m = &self.mode;
         let created = m.contains('x');
@@ -7696,10 +8773,17 @@ impl PyFile {
     /// do not carry the `mode`/`name` attributes that OS-backed file objects
     /// do, so callers gate those attributes on this.
     pub fn is_memory(&self) -> bool {
-        matches!(
-            &*self.backend.borrow(),
-            FileBackend::MemBytes { .. } | FileBackend::MemText { .. }
-        )
+        let memory = |b: &FileBackend| {
+            matches!(
+                b,
+                FileBackend::MemBytes { .. } | FileBackend::MemText { .. }
+            )
+        };
+        // SAFETY: the variant is read and the view dropped at once.
+        if let Some(b) = unsafe { self.backend.peek() } {
+            return memory(b);
+        }
+        memory(&self.backend.borrow())
     }
 
     /// Whether the stream is attached to a terminal (`f.isatty()`). The
@@ -7882,6 +8966,19 @@ impl PyFile {
         plan
     }
 
+    /// Whether this open `io.StringIO` has been read to the end of its
+    /// text: its `__next__` hands out nothing more (as `file_iter_next`
+    /// finds it), and nothing is touched to tell.
+    pub(crate) fn mem_text_at_end(&self) -> bool {
+        if self.binary || *self.closed.borrow() || self.mem_bridged.get() {
+            return false;
+        }
+        let Ok(backend) = self.backend.try_borrow() else {
+            return false;
+        };
+        matches!(&*backend, FileBackend::MemText { data, pos } if *pos >= data.len())
+    }
+
     /// Work out this text stream's plan, for the pure steps to read.
     pub(crate) fn prepare_text_plan(&self) {
         if self.text_plan.get() == TextPlan::UNKNOWN {
@@ -7896,6 +8993,18 @@ impl PyFile {
     /// translation, or this stream hasn't been through the general path yet.
     /// Runs no code, so a loop can take it without publishing its frame.
     pub(crate) fn next_line_pure(&self, limit: Option<usize>) -> Option<Object> {
+        self.next_line_pure_with(limit, Some)
+    }
+
+    /// [`PyFile::next_line_pure`] handed to `take`, the line consumed only
+    /// when `take` accepts it (the stream is as it was when it declines).
+    /// `take` runs with the stream's buffer borrowed, so it must not touch
+    /// the stream.
+    pub(crate) fn next_line_pure_with<R>(
+        &self,
+        limit: Option<usize>,
+        take: impl FnOnce(Object) -> Option<R>,
+    ) -> Option<R> {
         // (A zero limit reads nothing, which isn't a line to hand out.)
         if limit == Some(0) {
             return None;
@@ -7944,6 +9053,7 @@ impl PyFile {
             out.push('\n');
             Some(Object::from_str(out))
         };
+        let plain = |bytes: &[u8]| plain_text_line(&self.seennl, bytes);
         // A text limit counts characters: UTF-8's as a byte limit on what's
         // buffered, the single-byte codecs' as it is.
         let cut = |rest: &[u8]| match plan {
@@ -7956,7 +9066,11 @@ impl PyFile {
                 // Bytes wait here only on an open stream that has been read.
                 let mut ra = self.read_ahead.try_borrow_mut().ok()?;
                 let n = line_take(ra.rest(), end, cut(ra.rest()))?;
-                let line = make(&ra.rest()[..n])?;
+                let line = if plan.is_some() && ra.plain_prefix(n) {
+                    take(plain(&ra.rest()[..n]))?
+                } else {
+                    take(make(&ra.rest()[..n])?)?
+                };
                 ra.consume(n);
                 Some(line)
             }
@@ -7967,7 +9081,7 @@ impl PyFile {
                 let d = data.try_borrow().ok()?;
                 let rest = d.get(*pos..).filter(|r| !r.is_empty())?;
                 let n = line_take(rest, end, cut(rest)).unwrap_or(rest.len());
-                let line = make(&rest[..n])?;
+                let line = take(make(&rest[..n])?)?;
                 *pos += n;
                 Some(line)
             }
@@ -7977,7 +9091,12 @@ impl PyFile {
                 }
                 let rest = data.as_bytes().get(*pos..).filter(|r| !r.is_empty())?;
                 let n = line_take(rest, end, utf8_limit(rest, limit)).unwrap_or(rest.len());
-                let line = make(&rest[..n])?;
+                let bytes = &rest[..n];
+                let line = if plan.is_some() && plain_ascii_len(bytes) == n {
+                    take(plain(bytes))?
+                } else {
+                    take(make(bytes)?)?
+                };
                 *pos += n;
                 Some(line)
             }
@@ -8059,6 +9178,121 @@ impl PyFile {
         true
     }
 
+    /// `BytesIO.write(data)` at the stream's end with nothing exported (a
+    /// `getbuffer()` view would make it raise): the bytes appended, as
+    /// the full write appends them. `false`, touching nothing, otherwise.
+    pub(crate) fn mem_bytes_append(&self, data: &[u8]) -> bool {
+        if self.io_kind.get() != IoKind::BytesIO || data.is_empty() {
+            return false;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here
+        // runs code).
+        if unsafe { self.closed.peek() }.is_none_or(|c| *c) {
+            return false;
+        }
+        // SAFETY: as above (the cache's release only frees bytes).
+        let Some(FileBackend::MemBytes { data: buf, pos }) = (unsafe { self.backend.peek_mut() })
+        else {
+            return false;
+        };
+        if bytearray_is_exported(buf) {
+            return false;
+        }
+        // SAFETY: as above.
+        let Some(b) = (unsafe { buf.peek_mut() }) else {
+            return false;
+        };
+        // SAFETY: as above.
+        if let Some(m) = unsafe { self.mem_value.peek_mut() } {
+            *m = None;
+        } else {
+            return false;
+        }
+        // (At the end: appended. Inside the buffer, after a seek: written
+        // over what is there, the buffer growing if the data runs past its
+        // end. Past the end is the full method's, which fills the gap.)
+        let at = *pos;
+        if at > b.len() {
+            return false;
+        }
+        let over = data.len().min(b.len() - at);
+        b[at..at + over].copy_from_slice(&data[..over]);
+        b.extend_from_slice(&data[over..]);
+        *pos = at + data.len();
+        true
+    }
+
+    /// `StringIO.read(n)` (all with `None`) when the characters to read
+    /// are ASCII with no `\r` (so no newline translation or surrogate
+    /// bridge touches them): the `str` copied from the buffer, the position
+    /// moved past it. `None`, having changed nothing, otherwise.
+    pub(crate) fn mem_text_read_ascii(&self, n: Option<usize>) -> Option<Object> {
+        if self.io_kind.get() != IoKind::StringIO || self.binary {
+            return None;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here
+        // runs code).
+        if unsafe { self.closed.peek() }.is_none_or(|c| *c)
+            || unsafe { self.read_ahead.peek() }.is_none_or(|ra| ra.pending() != 0)
+        {
+            return None;
+        }
+        let mut backend = self.backend.try_borrow_mut().ok()?;
+        let FileBackend::MemText { data, pos } = &mut *backend else {
+            return None;
+        };
+        let bytes = data.as_bytes();
+        // (At or past the end: nothing, the position kept where a seek
+        // left it.)
+        if *pos >= bytes.len() {
+            return Some(Object::from_static(""));
+        }
+        let start = *pos;
+        let end = n.map_or(bytes.len(), |n| start.saturating_add(n).min(bytes.len()));
+        let run = &bytes[start..end];
+        if !run.is_ascii() || run.contains(&b'\r') {
+            return None;
+        }
+        // SAFETY: an ASCII run of valid UTF-8 is valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(run) };
+        let out = Object::from_str(text);
+        *pos = end;
+        Some(out)
+    }
+
+    /// The open `BytesIO`'s bytes at its position, where they are: `f` on
+    /// up to `n` of them (all of them with `None`), the position then moved
+    /// past the `f`'s count. `None` for any other stream, a closed one, or
+    /// one with bytes parked ahead of it.
+    pub(crate) fn mem_bytes_read_with<R>(
+        &self,
+        n: Option<usize>,
+        f: impl FnOnce(&[u8]) -> (R, usize),
+    ) -> Option<R> {
+        if self.io_kind.get() != IoKind::BytesIO {
+            return None;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here
+        // runs code).
+        if unsafe { self.closed.peek() }.is_none_or(|c| *c)
+            || unsafe { self.read_ahead.peek() }.is_none_or(|ra| ra.pending() != 0)
+        {
+            return None;
+        }
+        let mut backend = self.backend.try_borrow_mut().ok()?;
+        let FileBackend::MemBytes { data, pos } = &mut *backend else {
+            return None;
+        };
+        let d = data.try_borrow().ok()?;
+        let start = (*pos).min(d.len());
+        let end = n.map_or(d.len(), |n| start.saturating_add(n).min(d.len()));
+        let (r, used) = f(&d[start..end]);
+        if used > 0 {
+            *pos = start + used;
+        }
+        Some(r)
+    }
+
     /// `sys.stdout.write(s)` when the text's bytes go to the shared sink as
     /// they are: `None` for any other stream or text, having touched nothing.
     /// Runs no Python code (a full buffer is written out with the handlers
@@ -8125,42 +9359,60 @@ impl PyFile {
     /// and returns `true`. `false` touches nothing; the general path then
     /// runs (overwrites, newline translation, an explicit codec).
     pub fn mem_text_append(&self, s: &str) -> bool {
-        if self.io_kind.get() != IoKind::StringIO || *self.closed.borrow() {
+        if self.io_kind.get() != IoKind::StringIO {
             return false;
         }
-        if self.encoding.borrow().is_some()
-            || self
-                .errors
-                .borrow()
-                .as_deref()
-                .is_some_and(|e| e != "strict")
+        // The settings are read through guard-free views, each dropped at
+        // once (nothing here runs code), and a borrow when one is live.
+        fn read<T, R>(c: &RefCell<T>, f: impl FnOnce(&T) -> R) -> R {
+            // SAFETY: as above.
+            match unsafe { c.peek() } {
+                Some(v) => f(v),
+                None => f(&c.borrow()),
+            }
+        }
+        if read(&self.closed, |c| *c)
+            || read(&self.encoding, Option::is_some)
+            || read(&self.errors, |e| {
+                e.as_deref().is_some_and(|e| e != "strict")
+            })
         {
             return false;
         }
-        let collapse = match self.newline.borrow().as_deref() {
-            Some("\n" | "") => false,
-            None if self.io_kind.get() == IoKind::StringIO => true,
-            _ => return false,
+        let collapse = match read(&self.newline, |n| match n.as_deref() {
+            Some("\n" | "") => Some(false),
+            None => Some(true),
+            _ => None,
+        }) {
+            Some(c) => c,
+            None => return false,
         };
         if collapse && s.as_bytes().contains(&b'\r') {
             return false;
         }
-        let Ok(mut backend) = self.backend.try_borrow_mut() else {
-            return false;
+        let append = |backend: &mut FileBackend| {
+            let FileBackend::MemText { data, pos } = backend else {
+                return false;
+            };
+            if *pos != data.len() {
+                return false;
+            }
+            data.push_str(s);
+            *pos = data.len();
+            true
         };
-        let FileBackend::MemText { data, pos } = &mut *backend else {
-            return false;
+        // SAFETY: the buffer is extended and the view dropped at once.
+        let done = match unsafe { self.backend.peek_mut() } {
+            Some(b) => append(b),
+            None => match self.backend.try_borrow_mut() {
+                Ok(mut b) => append(&mut b),
+                Err(_) => false,
+            },
         };
-        if *pos != data.len() {
-            return false;
-        }
-        data.push_str(s);
-        *pos = data.len();
-        drop(backend);
-        if collapse {
+        if done && collapse {
             self.record_seen_newlines(s);
         }
-        true
+        done
     }
 
     fn translate_newlines_write(&self, s: &str) -> String {
@@ -8898,7 +10150,7 @@ impl PyFile {
             while skip_bytes > 0 {
                 pf_call_method(&decoder, "setstate", &[make_state_tuple(&dec_flags_bi)])?;
                 let upto = &next_input[..skip_bytes as usize];
-                let dec = pf_call_method(&decoder, "decode", &[Object::new_bytes(upto.to_vec())])?;
+                let dec = pf_call_method(&decoder, "decode", &[Object::new_bytes(upto)])?;
                 let n = dec.to_str().chars().count();
                 if n <= chars_to_skip {
                     let st = pf_call_method(&decoder, "getstate", &[])?;
@@ -8934,11 +10186,8 @@ impl PyFile {
             let mut reached = false;
             for i in (skip_bytes as usize)..next_input.len() {
                 bytes_fed += 1;
-                let dec = pf_call_method(
-                    &decoder,
-                    "decode",
-                    &[Object::new_bytes(next_input[i..=i].to_vec())],
-                )?;
+                let dec =
+                    pf_call_method(&decoder, "decode", &[Object::new_bytes(&next_input[i..=i])])?;
                 chars_decoded += dec.to_str().chars().count();
                 let st = pf_call_method(&decoder, "getstate", &[])?;
                 let (b, d) = decoder_state_parts(&st)?;
@@ -9107,7 +10356,7 @@ impl PyFile {
     /// the Python-level `close()` raises it as `OSError`.
     pub fn close_report(&self) -> std::io::Result<()> {
         *self.closed.borrow_mut() = true;
-        self.read_ahead.borrow_mut().take_all();
+        self.read_ahead.borrow_mut().discard();
         // CPython's `TextIOWrapper.close()` closes its underlying buffer
         // layer. The collapsed `PyFile` mints `.buffer` as a memoised
         // *sibling* stream over a dup-ed descriptor (see
@@ -9203,15 +10452,380 @@ impl PyFile {
     /// the rare read↔write re-init, which CPython itself rejects mid-stream).
     pub fn reinit_fileio(&self, new_backend: FileBackend, closefd: bool) {
         self.close();
+        self.mem_changed();
         *self.backend.borrow_mut() = new_backend;
         self.closefd.set(closefd);
         *self.closed.borrow_mut() = false;
         self.write_buf.borrow_mut().clear();
         self.unlist_writer();
-        self.read_ahead.borrow_mut().take_all();
+        self.read_ahead.borrow_mut().discard();
         self.text_plan.set(TextPlan::UNKNOWN);
         self.text_start_of_stream.set(true);
         *self.binary_buffer_cache.borrow_mut() = None;
+    }
+
+    /// The position of an open `BytesIO` with nothing read ahead or written
+    /// to flush (its `tell()`), read guard-free; `None` for anything else.
+    pub(crate) fn mem_bytes_tell(&self) -> Option<usize> {
+        if self.io_kind.get() != IoKind::BytesIO {
+            return None;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here runs
+        // code).
+        unsafe {
+            if self.closed.peek().is_none_or(|c| *c)
+                || self.read_ahead.peek().is_none_or(|r| r.pending() != 0)
+                || self.write_buf.peek().is_none_or(|w| !w.is_empty())
+            {
+                return None;
+            }
+            match self.backend.peek()? {
+                FileBackend::MemBytes { pos, .. } => Some(*pos),
+                _ => None,
+            }
+        }
+    }
+
+    /// `seek(at)` (from the start, `at` not negative) of such a stream: the
+    /// position set as the full method sets it (past the end too), and
+    /// `tell()` enabled. `None`, nothing touched, for anything else.
+    pub(crate) fn mem_bytes_seek(&self, at: usize) -> Option<()> {
+        self.mem_bytes_tell()?;
+        let mut backend = self.backend.try_borrow_mut().ok()?;
+        let FileBackend::MemBytes { pos, .. } = &mut *backend else {
+            return None;
+        };
+        *pos = at;
+        drop(backend);
+        self.telling.set(true);
+        Some(())
+    }
+
+    /// `read(want)` of an open, readable, buffered binary disk stream with
+    /// nothing written to flush and no text sibling, when its read-ahead
+    /// holds all `want` bytes: those bytes, consumed, with no system call
+    /// and no code run (a leaf half's read). `None`, nothing touched, for
+    /// anything else.
+    pub(crate) fn read_ahead_pure(&self, want: usize) -> Option<Object> {
+        if want == 0 || !self.binary || self.io_kind.get() == IoKind::Raw {
+            return None;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here runs
+        // code).
+        unsafe {
+            if self.closed.peek().is_none_or(|c| *c)
+                || self.write_buf.peek().is_none_or(|w| !w.is_empty())
+                || self.binary_buffer_cache.peek().is_none_or(Option::is_some)
+                || !matches!(self.backend.peek()?, FileBackend::Disk(_))
+            {
+                return None;
+            }
+        }
+        if !self.mode.bytes().any(|b| b == b'r' || b == b'+') {
+            return None;
+        }
+        let mut ra = self.read_ahead.try_borrow_mut().ok()?;
+        if ra.pending() < want {
+            return None;
+        }
+        let out = SharedSlice::from(&ra.rest()[..want]);
+        ra.consume(want);
+        Some(Object::Bytes(out))
+    }
+
+    /// `readinto` of `want` bytes into `copy`, when the read-ahead of an
+    /// open, readable, buffered binary disk stream with nothing written to
+    /// flush and no text sibling holds them all: `copy` is handed them and
+    /// they are consumed, with no system call and no code run (a leaf
+    /// half's read). `None`, nothing touched, for anything else.
+    pub(crate) fn read_ahead_into(&self, want: usize, copy: impl FnOnce(&[u8])) -> Option<()> {
+        if want == 0 || !self.binary || self.io_kind.get() == IoKind::Raw {
+            return None;
+        }
+        // SAFETY: guard-free views, each dropped at once (nothing here runs
+        // code).
+        unsafe {
+            if self.closed.peek().is_none_or(|c| *c)
+                || self.write_buf.peek().is_none_or(|w| !w.is_empty())
+                || self.binary_buffer_cache.peek().is_none_or(Option::is_some)
+                || !matches!(self.backend.peek()?, FileBackend::Disk(_))
+            {
+                return None;
+            }
+        }
+        if !self.mode.bytes().any(|b| b == b'r' || b == b'+') {
+            return None;
+        }
+        let mut ra = self.read_ahead.try_borrow_mut().ok()?;
+        if ra.pending() < want {
+            return None;
+        }
+        copy(&ra.rest()[..want]);
+        ra.consume(want);
+        Some(())
+    }
+
+    /// `readinto` of up to `want` bytes from a buffered binary disk file
+    /// through its read-ahead, as CPython's `BufferedReader` serves a read
+    /// of less than half its buffer: `copy` is handed each run taken from
+    /// the read-ahead (which one `read(2)` of a buffer's worth refills, with
+    /// the GIL released and nothing of the caller's borrowed) and returns
+    /// how much of it it took, until `want` bytes are taken or the file
+    /// ends. The count taken, or `None` when another path must serve it
+    /// (another backend or kind of stream, a larger read, a non-blocking
+    /// descriptor with nothing taken yet).
+    #[cfg(unix)]
+    pub fn readinto_buffered(
+        &self,
+        want: usize,
+        mut copy: impl FnMut(&[u8]) -> usize,
+    ) -> Option<Result<usize, RuntimeError>> {
+        use std::os::unix::io::AsRawFd;
+        if want == 0 || !self.binary {
+            return None;
+        }
+        let fd = match &*self.backend.borrow() {
+            FileBackend::Disk(f) if self.io_kind.get() != IoKind::Raw => f.as_raw_fd(),
+            _ => return None,
+        };
+        let room = self.buf_size.get().clamp(8192, 8192 * 1024);
+        if want * 2 > room {
+            return None;
+        }
+        if let Err(e) = self.check_open().and_then(|()| self.flush_write_buf()) {
+            return Some(Err(e));
+        }
+        let lock = &self.fd_syscall_lock;
+        let mut done = 0;
+        while done < want {
+            if self.read_ahead.borrow().pending() == 0 {
+                if fd_is_nonblocking(fd) {
+                    return (done != 0).then_some(Ok(done));
+                }
+                // (The storage leaves the cell for the read, as in
+                // `fill_read_ahead`.)
+                let mut buf = self.read_ahead.borrow_mut().begin_fill(room);
+                let got = read_fd_into(fd, &mut buf, room, lock);
+                self.read_ahead.borrow_mut().put_back(buf);
+                match got {
+                    Err(e) => return Some(Err(e)),
+                    Ok(0) => break,
+                    Ok(_) => {}
+                }
+            }
+            let mut ra = self.read_ahead.borrow_mut();
+            let k = (want - done).min(ra.pending());
+            let took = copy(&ra.rest()[..k]).min(k);
+            ra.consume(took);
+            done += took;
+            if took < k {
+                break;
+            }
+        }
+        Some(Ok(done))
+    }
+
+    /// A sized binary read of a disk file with nothing parked, read straight
+    /// into the `bytes` object's own storage: `Ok(Ok(bytes))` when one
+    /// `read(2)` filled all `want` bytes, `Ok(Err(partial))` with what it
+    /// read otherwise (end of file or a short read, for the caller to carry
+    /// on with). `None` when another path must serve the read (another
+    /// backend, read-ahead waiting, a would-block). The first read of the
+    /// stream sets `PyFile`'s pre-read state as `read_bytes_opt` does.
+    #[cfg(unix)]
+    pub fn read_sized_shared(
+        &self,
+        want: usize,
+    ) -> Option<Result<Result<Object, Vec<u8>>, RuntimeError>> {
+        use std::os::unix::io::AsRawFd;
+        if !(1..=1 << 24).contains(&want) {
+            return None;
+        }
+        let fd = match &*self.backend.borrow() {
+            FileBackend::Disk(f) if self.io_kind.get() != IoKind::Raw => f.as_raw_fd(),
+            _ => return None,
+        };
+        if let Err(e) = self.check_open().and_then(|()| self.flush_write_buf()) {
+            return Some(Err(e));
+        }
+        let lock = &self.fd_syscall_lock;
+        // A read of less than half a buffer is served from the read-ahead,
+        // which one `read(2)` of a buffer's worth fills, as CPython's
+        // `BufferedReader` serves it (line reads share it).
+        let room = self.buf_size.get().clamp(8192, 8192 * 1024);
+        if want * 2 <= room {
+            if self.read_ahead.borrow().pending() == 0 {
+                if fd_is_nonblocking(fd) {
+                    return None;
+                }
+                // (The storage leaves the cell for the read, as in
+                // `fill_read_ahead`.)
+                let mut buf = self.read_ahead.borrow_mut().begin_fill(room);
+                let got = read_fd_into(fd, &mut buf, room, lock);
+                self.read_ahead.borrow_mut().put_back(buf);
+                match got {
+                    Err(e) => return Some(Err(e)),
+                    Ok(0) => return Some(Ok(Err(Vec::new()))),
+                    Ok(_) => {}
+                }
+            }
+            let mut ra = self.read_ahead.borrow_mut();
+            let k = want.min(ra.pending());
+            let out = SharedSlice::from(&ra.rest()[..k]);
+            ra.consume(k);
+            return Some(Ok(if k == want {
+                Ok(Object::Bytes(out))
+            } else {
+                Err(out.to_vec())
+            }));
+        }
+        if self.read_ahead.borrow().pending() != 0 {
+            return None;
+        }
+        // One `read(2)` (retried on a signal): the count, or `usize::MAX`
+        // for a would-block.
+        let read = |dst: *mut u8| -> Result<usize, RuntimeError> {
+            loop {
+                let r = crate::gil::allow_threads_then(|| {
+                    let _serialized = fd_lock(lock);
+                    // SAFETY: `dst` has room for `want` bytes.
+                    unsafe { libc::read(fd, dst.cast(), want) }
+                });
+                if r >= 0 {
+                    return Ok(r as usize);
+                }
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => service_pending_signals_io()?,
+                    Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        return Ok(usize::MAX)
+                    }
+                    _ => return Err(crate::error::io_error_to_py(&err)),
+                }
+            }
+        };
+        let mut got: Result<usize, RuntimeError> = Ok(0);
+        let mut partial = Vec::new();
+        // SAFETY: a full read writes all `want` bytes; after anything less
+        // what came is copied out and the slice zeroed whole before it
+        // drops unread.
+        let full = unsafe {
+            SharedSlice::<u8>::build_uninit(want, |dst| {
+                got = read(dst);
+                match got {
+                    Ok(k) if k == want => {}
+                    Ok(k) => {
+                        if k < want {
+                            partial = std::slice::from_raw_parts(dst, k).to_vec();
+                        }
+                        std::ptr::write_bytes(dst, 0, want);
+                    }
+                    Err(_) => std::ptr::write_bytes(dst, 0, want),
+                }
+            })
+        };
+        match got {
+            Ok(k) if k == want => Some(Ok(Ok(Object::Bytes(full)))),
+            Ok(usize::MAX) => None,
+            Ok(_) => Some(Ok(Err(partial))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// A binary read to the end of a regular disk file, straight into the
+    /// `bytes` object's own storage, sized by what `fstat` says is left: the
+    /// bytes, or `None` when another path must serve it (another backend or
+    /// kind of file, read-ahead waiting, a non-blocking descriptor, an empty
+    /// or very large remainder). A file that grew or shrank meanwhile is
+    /// read on to its end and copied.
+    #[cfg(unix)]
+    pub fn read_all_shared(&self) -> Option<Result<Object, RuntimeError>> {
+        use std::os::unix::io::AsRawFd;
+        let fd = match &*self.backend.borrow() {
+            FileBackend::Disk(f) => f.as_raw_fd(),
+            _ => return None,
+        };
+        if let Err(e) = self.check_open().and_then(|()| self.flush_write_buf()) {
+            return Some(Err(e));
+        }
+        self.rewind_read_ahead();
+        if self.read_ahead.borrow().pending() != 0 || fd_is_nonblocking(fd) {
+            return None;
+        }
+        // SAFETY: plain queries of our own descriptor.
+        let est = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &raw mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return None;
+            }
+            let pos = libc::lseek(fd, 0, libc::SEEK_CUR);
+            if pos < 0 || st.st_size <= pos as libc::off_t {
+                return None;
+            }
+            (st.st_size - pos as libc::off_t) as usize
+        };
+        if est > 1 << 30 {
+            return None;
+        }
+        let lock = &self.fd_syscall_lock;
+        let read = |dst: *mut u8, room: usize| -> Result<usize, RuntimeError> {
+            loop {
+                let r = crate::gil::allow_threads_then(|| {
+                    let _serialized = fd_lock(lock);
+                    // SAFETY: `dst` has room for `room` bytes.
+                    unsafe { libc::read(fd, dst.cast(), room) }
+                });
+                if r >= 0 {
+                    return Ok(r as usize);
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    service_pending_signals_io()?;
+                    continue;
+                }
+                return Err(crate::error::io_error_to_py(&err));
+            }
+        };
+        let mut done = 0usize;
+        let mut failed: Option<RuntimeError> = None;
+        // SAFETY: the bytes past `done` are zeroed before the slice can be
+        // read; when it's kept, `done` is all of it.
+        let full = unsafe {
+            SharedSlice::<u8>::build_uninit(est, |dst| {
+                while done < est {
+                    match read(dst.add(done), est - done) {
+                        Ok(0) => break,
+                        Ok(k) => done += k,
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                std::ptr::write_bytes(dst.add(done), 0, est - done);
+            })
+        };
+        if let Some(e) = failed {
+            return Some(Err(e));
+        }
+        // The end of the file, or whatever it has gained since.
+        let mut more = [0u8; 1];
+        let extra = match read(more.as_mut_ptr(), 1) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        if done == est && extra == 0 {
+            return Some(Ok(Object::Bytes(full)));
+        }
+        let mut out = full[..done].to_vec();
+        if extra > 0 {
+            out.push(more[0]);
+            match read_fd_intr(fd, None, lock) {
+                Ok(rest) => out.extend_from_slice(&rest),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(Object::new_bytes(out)))
     }
 
     /// Read up to `n` bytes from the backend; `None` reads everything.
@@ -9729,6 +11343,37 @@ impl PyFile {
         // raises only here / at close.
         if self.is_write_buffered() {
             let bufsize = self.buf_size.get();
+            // A write of at least a buffer's worth with nothing staged goes
+            // to a blocking descriptor directly, as CPython's
+            // `BufferedWriter` writes it, instead of through the buffer.
+            #[cfg(unix)]
+            if data.len() >= bufsize && self.write_buf.borrow().is_empty() {
+                use std::os::unix::io::AsRawFd;
+                let fd = match &*self.backend.borrow() {
+                    FileBackend::Disk(f) => Some(f.as_raw_fd()),
+                    _ => None,
+                };
+                if let Some(fd) = fd.filter(|&fd| !fd_is_nonblocking(fd)) {
+                    // (Settles a text stream's `.buffer` sibling first.)
+                    self.flush_write_buf()?;
+                    if self.write_buf.borrow().is_empty() {
+                        let (off, res) = write_slice_fd_intr(fd, data, &self.fd_syscall_lock);
+                        if res.is_err() && off < data.len() {
+                            // What a raising signal handler cut short waits
+                            // in the buffer, as a flush leaves it.
+                            self.write_buf.borrow_mut().extend_from_slice(&data[off..]);
+                            let addr = std::ptr::from_ref(self) as usize;
+                            if self.write_listed.get() != addr {
+                                self.unlist_writer();
+                                self.write_listed.set(addr);
+                                pending_writers().push(addr);
+                            }
+                        }
+                        res?;
+                        return Ok(data.len());
+                    }
+                }
+            }
             // Pre-flush if the buffer is already over size (a prior partial
             // non-blocking flush left it full). A `BlockingIOError` here means
             // none of `data` has been accepted yet, so it re-raises with
@@ -9799,6 +11444,7 @@ impl PyFile {
                 if data.is_empty() {
                     return Ok(0);
                 }
+                self.mem_changed();
                 let mut b = buf.borrow_mut();
                 if *pos > b.len() {
                     // Seeked past EOF: writing zero-fills the gap (CPython
@@ -10128,6 +11774,7 @@ impl PyFile {
                 // live (CPython `bytesio.c` `check_exports`).
                 bytearray_check_resizable(data)?;
                 let n = size.unwrap_or(*pos as u64) as usize;
+                self.mem_changed();
                 let mut d = data.borrow_mut();
                 // `bytesio.c` only ever *shrinks*: a size beyond the end
                 // leaves the buffer untouched, and the requested size is
@@ -10162,12 +11809,90 @@ impl PyFile {
         }
     }
 
+    /// Drop the cached `getvalue()` result: the in-memory buffer changed
+    /// (or may change through a `getbuffer()` view).
+    #[inline]
+    pub(crate) fn mem_changed(&self) {
+        // SAFETY: a guard-free view, dropped at once.
+        if unsafe { self.mem_value.peek() }.is_some_and(|v| v.is_some()) {
+            *self.mem_value.borrow_mut() = None;
+        }
+    }
+
+    /// Seed the cached `getvalue()` result with the initial bytes object,
+    /// so `BytesIO(b).getvalue()` returns `b` itself, as in CPython.
+    pub(crate) fn mem_seed(&self, v: SharedSlice<u8>) {
+        *self.mem_value.borrow_mut() = Some(v);
+    }
+
     /// Extract the entire buffer of an in-memory StringIO/BytesIO.
     /// Used by `StringIO.getvalue()` / `BytesIO.getvalue()`.
+    /// `getvalue()` of an open `BytesIO` when the value cached at the last
+    /// call is still the buffer's: shared again, read through guard-free
+    /// views. `None` otherwise (nothing cached, a buffer changed since or
+    /// with a live `getbuffer()` view, a closed or other stream).
+    pub(crate) fn mem_value_cached(&self) -> Option<Object> {
+        // SAFETY: guard-free views, each dropped at once (nothing here runs
+        // code).
+        unsafe {
+            if self.closed.peek().is_none_or(|c| *c) {
+                return None;
+            }
+            let FileBackend::MemBytes { data, .. } = self.backend.peek()? else {
+                return None;
+            };
+            let v = self.mem_value.peek()?.as_ref()?;
+            if v.len() != data.peek()?.len() || bytearray_is_exported(data) {
+                return None;
+            }
+            Some(Object::Bytes(v.clone()))
+        }
+    }
+
     pub fn getvalue(&self) -> Option<Object> {
+        // (A `BytesIO`'s value read through views: nothing here runs code.)
+        // SAFETY: the views end with this block; the cache store only
+        // releases bytes.
+        unsafe {
+            if let Some(FileBackend::MemBytes { data, .. }) = self.backend.peek() {
+                if let Some(d) = data.peek() {
+                    let exported = bytearray_is_exported(data);
+                    if !exported {
+                        if let Some(Some(v)) = self.mem_value.peek() {
+                            if v.len() == d.len() {
+                                return Some(Object::Bytes(v.clone()));
+                            }
+                        }
+                    }
+                    let v = SharedSlice::from(d.as_slice());
+                    if !exported {
+                        if let Some(m) = self.mem_value.peek_mut() {
+                            *m = Some(v.clone());
+                        }
+                    }
+                    return Some(Object::Bytes(v));
+                }
+            }
+        }
         match &*self.backend.borrow() {
             FileBackend::MemBytes { data, .. } => {
-                Some(Object::Bytes(SharedSlice::from(data.borrow().as_slice())))
+                let d = data.borrow();
+                // A cached value is good while nothing has changed the
+                // buffer: the mutators clear it, and a live `getbuffer()`
+                // view (which can write in place) bypasses it.
+                let exported = bytearray_is_exported(data);
+                if !exported {
+                    if let Some(v) = self.mem_value.borrow().as_ref() {
+                        if v.len() == d.len() {
+                            return Some(Object::Bytes(v.clone()));
+                        }
+                    }
+                }
+                let v = SharedSlice::from(d.as_slice());
+                if !exported {
+                    *self.mem_value.borrow_mut() = Some(v.clone());
+                }
+                Some(Object::Bytes(v))
             }
             // The buffer stores lone surrogates as bridged PUA code points
             // (so a Rust `String` can hold them); map them back to a `str`/
@@ -10189,6 +11914,7 @@ impl PyFile {
     /// stream, and the export keeps the buffer pinned (a subsequent
     /// `write`/`truncate` raises `BufferError`) until the view is released.
     pub fn getbuffer(&self) -> Result<Object, RuntimeError> {
+        self.mem_changed();
         match &*self.backend.borrow() {
             FileBackend::MemBytes { data, .. } => Ok(Object::MemoryView(Rc::new(
                 PyMemoryView::from_bytearray(data.clone()),
@@ -10207,6 +11933,17 @@ impl fmt::Debug for PyFile {
 impl Drop for PyFile {
     fn drop(&mut self) {
         crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
+        // An in-memory stream with nothing staged and no `.buffer` sibling
+        // (every `io.BytesIO()`/`io.StringIO()`) has no descriptor to warn
+        // about or close and nothing to flush. (`&mut self`: no borrow
+        // bookkeeping needed to look.)
+        if !matches!(self.backend.get_mut(), FileBackend::Disk(_))
+            && self.write_buf.get_mut().is_empty()
+            && self.binary_buffer_cache.get_mut().is_none()
+            && self.write_listed.get() == 0
+        {
+            return;
+        }
         // CPython's fileio/buffered/textio deallocators emit a
         // `ResourceWarning("unclosed file %R")` when an *open*, fd-backed
         // stream is reclaimed without an explicit `close()`/`with`
@@ -10358,6 +12095,12 @@ pub struct PyLazyIter {
     /// kinds (`map`, `filter`, `zip`, `enumerate`), whose types are
     /// native, and for the cores held by subclass instances.
     pub cls: Option<Rc<crate::types::TypeObject>>,
+    /// Set once the frame JIT's classifier has found that none of the
+    /// steps that step a generator in place can ever take this adapter
+    /// (no generator among its sources, nor among theirs: see
+    /// `seqiter::lazy_gen_lane`), so a loop over a plain adapter asks
+    /// only this. A hint: a stale one costs a lane, never a result.
+    pub no_gen_lane: std::sync::atomic::AtomicBool,
 }
 
 impl PyLazyIter {
@@ -10366,6 +12109,7 @@ impl PyLazyIter {
         Self {
             state: RefCell::new(kind),
             cls: None,
+            no_gen_lane: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -10424,6 +12168,10 @@ impl PyLazyIter {
                 opt(source, visit);
                 opt(old, visit);
             }
+            LazyIterKind::Ahead { item, rest } => {
+                opt(item, visit);
+                visit(rest);
+            }
             LazyIterKind::ZipLongest {
                 iters, fillvalue, ..
             } => {
@@ -10467,13 +12215,14 @@ impl PyLazyIter {
             LazyIterKind::Zip {
                 iters,
                 result,
+                spare,
                 held,
                 ..
             } => {
                 for it in iters.iter().chain(held.iter()) {
                     visit(it);
                 }
-                if let Some(t) = result {
+                for t in result.iter().chain(spare.iter()) {
                     for v in t.iter() {
                         visit(v);
                     }
@@ -10503,6 +12252,12 @@ impl PyLazyIter {
                 visit(&Object::LazyIter(parent.clone()));
                 visit(tgtkey);
             }
+            LazyIterKind::CallIter { pair } => {
+                if let Some((callable, sentinel)) = pair {
+                    visit(callable);
+                    visit(sentinel);
+                }
+            }
         }
     }
 
@@ -10524,6 +12279,7 @@ impl PyLazyIter {
             LazyIterKind::Count { .. } => "count",
             LazyIterKind::Cycle { .. } => "cycle",
             LazyIterKind::Chain { .. } => "chain",
+            LazyIterKind::Ahead { .. } => "_ahead",
             LazyIterKind::Compress { .. } => "compress",
             LazyIterKind::DropWhile { .. } => "dropwhile",
             LazyIterKind::TakeWhile { .. } => "takewhile",
@@ -10539,6 +12295,7 @@ impl PyLazyIter {
             LazyIterKind::Batched { .. } => "batched",
             LazyIterKind::GroupBy { .. } => "groupby",
             LazyIterKind::Grouper { .. } => "_grouper",
+            LazyIterKind::CallIter { .. } => "callable_iterator",
         }
     }
 }
@@ -10604,6 +12361,13 @@ pub enum LazyIterKind {
         source: Option<Object>,
         active: Option<Object>,
     },
+    /// An adapter's source with an item taken from it put back ahead
+    /// (the frame JIT's in-place steps hand a step they can't finish to
+    /// the general one this way, see `Interpreter::filter_put_back`):
+    /// `item` first, then `rest`'s own steps as they are, its end and
+    /// what that carries (`StopIteration(value)`) included. Only ever
+    /// another adapter's source, never a value Python code holds.
+    Ahead { item: Option<Object>, rest: Object },
     /// `itertools.compress(data, selectors)`.
     Compress { data: Object, selectors: Object },
     /// `itertools.dropwhile(func, source)`; `started` once the
@@ -10701,7 +12465,17 @@ pub enum LazyIterKind {
         iters: Vec<Object>,
         strict: bool,
         result: Option<SharedTuple>,
+        /// The result before `result`, kept to refill once its holder
+        /// lets go: a loop that binds each tuple (`for t in zip(xs, ys)`)
+        /// still holds `result` when it asks for the next, so the two
+        /// take turns and no step allocates.
+        spare: Option<SharedTuple>,
         held: Vec<Object>,
+        /// Whether no source is another's alias (the same iterator passed
+        /// twice), decided at the first native step: the sources never
+        /// change, and comparing every pair at every step made
+        /// `zip(*rows)` quadratic in its rows.
+        distinct: Option<bool>,
     },
     /// The builtin `enumerate(iterable, start)` over a source only the
     /// interpreter can step (a generator, a user iterator); a native
@@ -10730,6 +12504,11 @@ pub enum LazyIterKind {
         parent: Rc<PyLazyIter>,
         tgtkey: Object,
     },
+    /// `iter(callable, sentinel)` (CPython's `callable_iterator`): the
+    /// callable and the sentinel, both let go once a result equals the
+    /// sentinel or the callable raises `StopIteration` (CPython's
+    /// `calliter_iternext` clears them).
+    CallIter { pair: Option<(Object, Object)> },
 }
 
 /// State of an active iterator. Slim by design — every iterable
@@ -10827,7 +12606,8 @@ pub enum PyIterator {
         /// key the payload lost raises `KeyError`, as in CPython). The
         /// watch is taken at creation, and a structural change of the
         /// order raises `OrderedDict mutated during iteration` in either
-        /// direction.
+        /// direction. `len` is then the payload's size at creation, as
+        /// CPython's `di_size` is `PyODict_SIZE`.
         odict: Option<Rc<RefCell<DictData>>>,
     },
     Bytes {
@@ -10909,6 +12689,36 @@ pub enum PyIterator {
     },
 }
 
+/// The empty store an exhausted list or reverse iterator detaches to:
+/// one per thread, shared, so a loop's end allocates nothing (CPython
+/// clears `it_seq`). Nothing writes to a detached iterator's store, and
+/// `__reduce__` reports a fresh list for an empty one, so no one sees it
+/// shared. (Never dropped: its thread's exit runs no destructor.)
+#[inline]
+pub(crate) fn detached_store() -> Rc<RefCell<Vec<Object>>> {
+    thread_local! {
+        static EMPTY: std::mem::ManuallyDrop<Rc<RefCell<Vec<Object>>>> =
+            std::mem::ManuallyDrop::new(Rc::new(RefCell::new(Vec::new())));
+    }
+    EMPTY.with(|e| Rc::clone(e))
+}
+
+/// An `enumerate` iterator's next index, its count then stepped (past a
+/// machine word, into `count_big`).
+fn enumerate_index(count: &mut i64, count_big: &mut Option<Box<BigInt>>) -> Object {
+    if let Some(b) = count_big {
+        let cur = (**b).clone();
+        **b += 1;
+        return Object::Long(Rc::new(cur));
+    }
+    let i = *count;
+    match count.checked_add(1) {
+        Some(n) => *count = n,
+        None => *count_big = Some(Box::new(BigInt::from(i) + 1)),
+    }
+    Object::Int(i)
+}
+
 impl PyIterator {
     /// Pull the next value out of the iterator, or `None` if exhausted.
     pub fn next_value(&mut self) -> Option<Object> {
@@ -10932,7 +12742,7 @@ impl PyIterator {
                         // subclass keepalive drops with it, running its
                         // `__del__` here like CPython freeing the list
                         // (test_free_after_iterating).
-                        *items = Rc::new(RefCell::new(Vec::new()));
+                        *items = crate::object::detached_store();
                         *owner = None;
                         None
                     }
@@ -10943,18 +12753,7 @@ impl PyIterator {
                 *index += 1;
                 Some(v)
             }
-            PyIterator::Str { s, index } => {
-                let bytes = s.as_bytes();
-                if *index >= bytes.len() {
-                    return None;
-                }
-                // Advance by one UTF-8 code point.
-                let rest = &s[*index..];
-                let ch = rest.chars().next()?;
-                let len = ch.len_utf8();
-                *index += len;
-                Some(Object::from_char(ch))
-            }
+            PyIterator::Str { s, index } => str_cursor_step(s, index),
             PyIterator::Range {
                 current,
                 stop,
@@ -11123,19 +12922,10 @@ impl PyIterator {
                 count_big,
             } => {
                 let v = inner.borrow_mut().next_value()?;
-                let idx = if let Some(b) = count_big {
-                    let cur = (**b).clone();
-                    **b += 1;
-                    Object::Long(Rc::new(cur))
-                } else {
-                    let i = *count;
-                    match count.checked_add(1) {
-                        Some(n) => *count = n,
-                        None => *count_big = Some(Box::new(BigInt::from(i) + 1)),
-                    }
-                    Object::Int(i)
-                };
-                Some(Object::new_tuple_array([idx, v]))
+                Some(Object::new_tuple_array([
+                    enumerate_index(count, count_big),
+                    v,
+                ]))
             }
             PyIterator::Shared(inner) => inner.borrow_mut().next_value(),
             PyIterator::KeepAlive { inner, owner } => {
@@ -11155,6 +12945,9 @@ impl PyIterator {
                 let is_text = !file.binary;
                 if is_text {
                     file.telling.set(false);
+                    // What the in-place step reads next time (as the
+                    // general `readline` works it out).
+                    file.prepare_text_plan();
                 }
                 let line = file.readline_obj().ok().flatten();
                 if is_text && line.is_none() {
@@ -11178,7 +12971,7 @@ impl PyIterator {
                 owner,
             } => {
                 if *index < 0 {
-                    *items = Rc::new(RefCell::new(Vec::new()));
+                    *items = crate::object::detached_store();
                     *owner = None;
                     return None;
                 }
@@ -11190,7 +12983,7 @@ impl PyIterator {
                     }
                     None => {
                         // Index out of range (list shrank): exhaust + detach.
-                        *items = Rc::new(RefCell::new(Vec::new()));
+                        *items = crate::object::detached_store();
                         *index = -1;
                         *owner = None;
                         None
@@ -11234,13 +13027,150 @@ impl PyIterator {
             PyIterator::Enumerate { inner, .. } | PyIterator::Shared(inner) => {
                 inner.try_borrow().is_ok_and(|i| i.pure_ready())
             }
+            // A set's next element while the set keeps its size (a change
+            // is the checked step's to raise).
+            PyIterator::Set { set, index, len } => set
+                .try_borrow()
+                .is_ok_and(|s| s.len() == *len && s.get_index(*index).is_some()),
+            // A plain dict's forward iterator past its first (checked) step,
+            // its dict unchanged and an entry left: the step `next_value`
+            // takes is the checked one's.
+            PyIterator::DictKeys {
+                index,
+                dict: Some(d),
+                len,
+                watch: Some(w),
+                reverse: false,
+                odict: None,
+                ..
+            } => {
+                !w.changed()
+                    && d.try_borrow()
+                        .is_ok_and(|data| data.len() == *len && data.get_index(*index).is_some())
+            }
+            // An `OrderedDict`'s forward iterator whose next key the payload
+            // finds natively (see `od_peek`).
+            PyIterator::DictKeys { odict: Some(_), .. } => self.od_peek_with(|_, _| ()).is_some(),
             _ => false,
         }
     }
 
+    /// An `OrderedDict` forward iterator's next key and, for its values
+    /// and items, the key's value in the payload, handed to `f`: while
+    /// the order is as the iterator saw it at creation and the key a
+    /// `str` or `int` the payload finds by native equality, the entry
+    /// `od_step` would take, read with nothing that runs code. `None`
+    /// otherwise.
+    #[inline]
+    fn od_peek_with<R>(&self, f: impl FnOnce(&Object, Option<&Object>) -> R) -> Option<R> {
+        let PyIterator::DictKeys {
+            kind,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(w),
+            reverse: false,
+            odict: Some(main),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if w.changed() {
+            return None;
+        }
+        // SAFETY: reads that run no code, ending with this call.
+        let order = unsafe { d.peek() }?;
+        // SAFETY: as above.
+        let main = unsafe { main.peek() }?;
+        if main.len() != *len {
+            return None;
+        }
+        let (k, _) = order.get_index(*index)?;
+        if matches!(kind, DictViewKind::Keys) {
+            return Some(f(&k.0, None));
+        }
+        let probe = LeafProbe::new(&k.0)?;
+        let v = main.get_hot(&probe)?;
+        Some(f(&k.0, Some(v)))
+    }
+
+    /// [`Self::pure_peek`] of an `OrderedDict`'s forward iterator (see
+    /// [`Self::od_peek_with`]).
+    #[inline(never)]
+    fn od_peek(&self) -> Option<Object> {
+        let PyIterator::DictKeys { kind, .. } = self else {
+            return None;
+        };
+        let kind = *kind;
+        self.od_peek_with(|k, v| match (kind, v) {
+            (DictViewKind::Values, Some(v)) => Some(crate::clone_hot(v)),
+            (DictViewKind::Items, Some(v)) => Some(Object::new_tuple_array([
+                crate::clone_hot(k),
+                crate::clone_hot(v),
+            ])),
+            (DictViewKind::Keys, _) => Some(crate::clone_hot(k)),
+            _ => None,
+        })
+        .flatten()
+    }
+
     /// The item [`Self::pure_ready`] promises, without taking it: the
-    /// plain sequence cursors only (`None` for any other iterator).
+    /// plain sequence cursors and a checked dict iterator over an
+    /// unchanged dict only (`None` for any other iterator).
+    #[inline]
     pub fn pure_peek(&self) -> Option<Object> {
+        // (A dict's cursor by itself: the many-armed match below costs
+        // twice its read.)
+        if matches!(self, PyIterator::DictKeys { odict: None, .. }) {
+            self.dict_peek()
+        } else if matches!(self, PyIterator::DictKeys { .. }) {
+            self.od_peek()
+        } else {
+            self.pure_peek_general()
+        }
+    }
+
+    /// [`Self::pure_peek`] of a plain dict's forward iterator past its
+    /// first (checked) step, its dict unchanged (as `pure_ready` takes
+    /// it): the item `next_value` would take.
+    #[inline(never)]
+    fn dict_peek(&self) -> Option<Object> {
+        let PyIterator::DictKeys {
+            kind,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(w),
+            reverse: false,
+            odict: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if w.changed() {
+            return None;
+        }
+        // SAFETY: a read that runs no code.
+        let data = unsafe { d.peek() }?;
+        if data.len() != *len {
+            return None;
+        }
+        let (k, v) = match data.get_index_dense(*index) {
+            Some(entry) => entry,
+            None => data.get_index(*index)?,
+        };
+        Some(match kind {
+            DictViewKind::Keys => crate::clone_hot(&k.0),
+            DictViewKind::Values => crate::clone_hot(v),
+            DictViewKind::Items => {
+                Object::new_tuple_array([crate::clone_hot(&k.0), crate::clone_hot(v)])
+            }
+        })
+    }
+
+    fn pure_peek_general(&self) -> Option<Object> {
         match self {
             PyIterator::List {
                 items,
@@ -11257,10 +13187,22 @@ impl PyIterator {
                 step,
             } => ((*step > 0 && current < stop) || (*step < 0 && current > stop))
                 .then_some(Object::Int(*current)),
-            PyIterator::Str { s, index } => s
-                .get(*index..)
-                .and_then(|rest| rest.chars().next())
-                .map(Object::from_char),
+            // (An ASCII byte is a whole character wherever it stands: the
+            // table's string for it, with no slice checked or decoded.)
+            PyIterator::Str { s, index } => {
+                let lead = *s.as_bytes().get(*index)?;
+                Object::char_at_lead(s, *index, lead).map(|(ch, _)| ch)
+            }
+            // (A `bytes` object's items are small ints.)
+            PyIterator::Bytes { data, index } => {
+                data.get(*index).map(|&b| Object::Int(i64::from(b)))
+            }
+            // (A `bytearray`'s byte as the buffer now holds it.)
+            PyIterator::ByteArray { data, index } => {
+                // SAFETY: as above.
+                let b = *unsafe { data.peek() }?.get(*index)?;
+                Some(Object::Int(i64::from(b)))
+            }
             PyIterator::Reversed {
                 items,
                 index,
@@ -11268,6 +13210,258 @@ impl PyIterator {
             } if *index >= 0 => {
                 // SAFETY: as above.
                 unsafe { items.peek() }?.get(*index as usize).cloned()
+            }
+            // A set's, as `pure_ready` takes it.
+            PyIterator::Set { set, index, len } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                if s.len() != *len {
+                    return None;
+                }
+                s.get_index(*index).map(|k| k.0.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// How many items a plain dict's, dict view's or set's iterator has
+    /// left (forward or reversed), where taking them runs no code: `None`
+    /// for any other iterator, an `OrderedDict`'s or a subclass instance's,
+    /// and one whose dict or set changed since it was made (its checked
+    /// step raises).
+    pub(crate) fn table_left(&self) -> Option<usize> {
+        match self {
+            PyIterator::DictKeys {
+                index,
+                dict: Some(d),
+                len,
+                watch,
+                reverse,
+                owner: None,
+                odict: None,
+                ..
+            } => {
+                if watch.as_ref().is_some_and(DictWatch::changed) {
+                    return None;
+                }
+                // SAFETY: a read that runs no code.
+                let data = unsafe { d.peek() }?;
+                if data.len() != *len {
+                    return None;
+                }
+                Some(if *reverse {
+                    (*index).min(*len)
+                } else {
+                    len.saturating_sub(*index)
+                })
+            }
+            PyIterator::Set { set, index, len } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                if s.len() != *len {
+                    return None;
+                }
+                Some(len.saturating_sub(*index))
+            }
+            _ => None,
+        }
+    }
+
+    /// The entries a forward cursor [`Self::table_left`] counts has left,
+    /// read where they lie: `None` for a reversed one, for a table with
+    /// removed entries in its list (see [`Self::table_rest_upto`]), and
+    /// wherever `table_left` is.
+    pub(crate) fn table_view(&self) -> Option<TableView<'_>> {
+        self.table_left()?;
+        match self {
+            PyIterator::DictKeys {
+                kind,
+                index,
+                dict: Some(d),
+                reverse: false,
+                ..
+            } => {
+                // SAFETY: a read that runs no code.
+                let rest = unsafe { d.peek() }?.dense_entries()?.get(*index..)?;
+                Some(match kind {
+                    DictViewKind::Keys => TableView::Keys(rest),
+                    DictViewKind::Values => TableView::Values(rest),
+                    DictViewKind::Items => TableView::Items(rest),
+                })
+            }
+            PyIterator::Set { set, index, .. } => {
+                // SAFETY: as above.
+                let rest = unsafe { set.peek() }?.dense_entries()?.get(*index..)?;
+                Some(TableView::Set(rest))
+            }
+            _ => None,
+        }
+    }
+
+    /// Every item [`Self::table_left`] counts, as the iterator's steps
+    /// would yield them, the iterator untouched (see
+    /// [`Self::table_rest_skip`]).
+    pub(crate) fn table_rest(&self) -> Option<Vec<Object>> {
+        self.table_rest_upto(usize::MAX)
+    }
+
+    /// The first `limit` of the items [`Self::table_rest`] returns.
+    pub(crate) fn table_rest_upto(&self, limit: usize) -> Option<Vec<Object>> {
+        let left = self.table_left()?.min(limit);
+        match self {
+            PyIterator::DictKeys {
+                kind,
+                index,
+                dict: Some(d),
+                reverse,
+                ..
+            } => {
+                // SAFETY: a read that runs no code (the clones run none).
+                let data = unsafe { d.peek() }?;
+                let item = |(k, v): (&DictKey, &Object)| match kind {
+                    DictViewKind::Keys => k.0.clone(),
+                    DictViewKind::Values => v.clone(),
+                    DictViewKind::Items => Object::new_tuple_array([k.0.clone(), v.clone()]),
+                };
+                // (Sized once: the adapters below don't report a length.)
+                let mut out = Vec::with_capacity(left);
+                if *reverse {
+                    // (Down from the entry below its position.)
+                    let top = (*index).min(data.len());
+                    out.extend(data.iter().take(top).skip(top - left).map(item));
+                    out.reverse();
+                } else {
+                    out.extend(data.iter().skip(*index).take(left).map(item));
+                }
+                Some(out)
+            }
+            PyIterator::Set { set, index, .. } => {
+                // SAFETY: as above.
+                let s = unsafe { set.peek() }?;
+                let mut out = Vec::with_capacity(left);
+                out.extend(s.iter().skip(*index).take(left).map(|k| k.0.clone()));
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Step past the first `n` of the items [`Self::table_rest`] returned.
+    pub(crate) fn table_rest_skip(&mut self, n: usize) {
+        match self {
+            PyIterator::DictKeys {
+                index,
+                reverse: true,
+                ..
+            } => *index = index.saturating_sub(n),
+            PyIterator::DictKeys { index, .. } | PyIterator::Set { index, .. } => {
+                *index = index.saturating_add(n);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this is a plain cursor (a list's with no owner, a tuple's,
+    /// a range's, a `str`'s or `bytes`') with no item left: its next step
+    /// runs no code and reports the end.
+    /// The items a plain list, tuple or small range cursor has left, as
+    /// [`Self::remaining`] counts them, read with no borrow; `None` for
+    /// any other cursor. (A reservation hint for a drain: `remaining`'s
+    /// general match cost a three-item `list(map(abs, xs))` 52
+    /// instructions.)
+    #[inline]
+    pub(crate) fn plain_remaining(&self) -> Option<usize> {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.map(|xs| xs.len().saturating_sub(*index))
+            }
+            PyIterator::Tuple { items, index } => Some(items.len().saturating_sub(*index)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn plain_at_end(&self) -> bool {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.is_some_and(|xs| *index >= xs.len())
+            }
+            PyIterator::Tuple { items, index } => *index >= items.len(),
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => !((*step > 0 && current < stop) || (*step < 0 && current > stop)),
+            PyIterator::Str { s, index } => *index >= s.len(),
+            PyIterator::Bytes { data, index } => *index >= data.len(),
+            _ => false,
+        }
+    }
+
+    /// Whether [`Self::pure_next`] has an item to give.
+    #[inline(always)]
+    pub fn pure_has_next(&self) -> bool {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                unsafe { items.peek() }.is_some_and(|xs| *index < xs.len())
+            }
+            PyIterator::Tuple { items, index } => *index < items.len(),
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => (*step > 0 && current < stop) || (*step < 0 && current > stop),
+            _ => false,
+        }
+    }
+
+    /// [`Self::pure_peek`] and [`Self::pure_skip`] in one, for the plain
+    /// cursors (a list's with no owner, a tuple's, a range's): the next
+    /// item, stepped past. `None`, changing nothing, when there is none or
+    /// for any other iterator.
+    #[inline(always)]
+    pub fn pure_next(&mut self) -> Option<Object> {
+        match self {
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                // SAFETY: a read that runs no code.
+                let v = crate::clone_hot(unsafe { items.peek() }?.get(*index)?);
+                *index += 1;
+                Some(v)
+            }
+            PyIterator::Tuple { items, index } => {
+                let v = crate::clone_hot(items.get(*index)?);
+                *index += 1;
+                Some(v)
+            }
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => {
+                if !((*step > 0 && current < stop) || (*step < 0 && current > stop)) {
+                    return None;
+                }
+                let v = *current;
+                *current = current.wrapping_add(*step);
+                Some(Object::Int(v))
             }
             _ => None,
         }
@@ -11282,15 +13476,26 @@ impl PyIterator {
             PyIterator::List {
                 index, owner: None, ..
             }
-            | PyIterator::Tuple { index, .. } => *index += 1,
+            | PyIterator::Tuple { index, .. }
+            | PyIterator::Bytes { index, .. }
+            | PyIterator::ByteArray { index, .. } => *index += 1,
             PyIterator::Range { current, step, .. } => *current = current.wrapping_add(*step),
-            PyIterator::Str { s, index } => match s.get(*index..).and_then(|r| r.chars().next()) {
-                Some(ch) => *index += ch.len_utf8(),
+            PyIterator::Str { s, index } => match s.as_bytes().get(*index) {
+                Some(&b) => *index += utf8_width(b),
                 None => return false,
             },
             PyIterator::Reversed {
                 index, owner: None, ..
             } if *index >= 0 => *index -= 1,
+            // (Past the item `pure_peek` found.)
+            PyIterator::DictKeys {
+                index,
+                dict: Some(_),
+                watch: Some(_),
+                reverse: false,
+                ..
+            } => *index += 1,
+            PyIterator::Set { index, .. } => *index += 1,
             _ => return false,
         }
         true
@@ -11412,21 +13617,23 @@ impl PyIterator {
             index,
             reverse,
             owner,
-            odict: Some(_),
+            odict: Some(main),
             ..
         } = self
         {
             // An `OrderedDict` order (see `stdlib::collections_odict`): its
             // watch was taken at creation and counts every structural
             // change (CPython's `od_state`), which ends the iterator; a size
-            // change the order didn't see is sticky.
-            let d = dict.as_ref().expect("matched above");
+            // change the order didn't see is sticky. (The size is the
+            // dict's, as `odictiter_nextkey` reads `PyODict_SIZE`: a
+            // `dict.__delitem__(od, k)` changes it and not the order.)
+            debug_assert!(dict.is_some());
             if watch.as_ref().is_some_and(DictWatch::changed) {
                 *dict = None;
                 *owner = None;
                 return Err(runtime_error("OrderedDict mutated during iteration"));
             }
-            if d.borrow().len() != *len {
+            if main.borrow().len() != *len {
                 *len = usize::MAX;
                 *index = if *reverse { 0 } else { usize::MAX };
                 return Err(runtime_error("OrderedDict changed size during iteration"));
@@ -11566,6 +13773,43 @@ impl PyIterator {
         })
     }
 
+    /// The checked step of a plain dict's forward iterator (not an
+    /// `OrderedDict`'s) when it can't raise and frees nothing: the dict is
+    /// as the iterator last saw it, so the step is its next entry, or,
+    /// with `end_too`, its end while someone else holds the dict too (the
+    /// reference the end lets go is then not the last). `None`, nothing
+    /// done, for any other iterator or state: a `yield from`'s or a view
+    /// generator's native step, which may run no code.
+    pub fn dict_step_quiet(&mut self, end_too: bool) -> Option<Option<Object>> {
+        let PyIterator::DictKeys {
+            dict: Some(d),
+            len,
+            watch,
+            index,
+            reverse: false,
+            odict: None,
+            ..
+        } = &*self
+        else {
+            return None;
+        };
+        let left = {
+            let data = d.try_borrow().ok()?;
+            if data.len() != *len || watch.as_ref().is_some_and(DictWatch::changed) {
+                return None;
+            }
+            data.get_index(*index).is_some()
+        };
+        if !left && (!end_too || Rc::strong_count(d) < 2) {
+            return None;
+        }
+        match self.next_value_checked() {
+            Ok(Some(v)) => Some(Some(v)),
+            Ok(None) if !left => Some(None),
+            _ => None,
+        }
+    }
+
     /// Like [`next_value`], but enforces CPython's "container changed
     /// size during iteration" invariant before yielding. Used on the
     /// *user-visible* `__next__` boundaries (`FOR_ITER`, the `next()`
@@ -11600,12 +13844,34 @@ impl PyIterator {
             let is_text = !file.binary;
             if is_text {
                 file.telling.set(false);
+                // What the in-place step reads next time (as the general
+                // `readline` works it out).
+                file.prepare_text_plan();
             }
             let line = file.readline_obj()?;
             if is_text && line.is_none() {
                 file.telling.set(file.seekable());
             }
             return Ok(line);
+        }
+        // (An `enumerate` or a shared cursor: its source's guards, as
+        // for the wrapper below.)
+        if let PyIterator::Enumerate {
+            inner,
+            count,
+            count_big,
+        } = self
+        {
+            let Some(v) = inner.borrow_mut().next_value_checked()? else {
+                return Ok(None);
+            };
+            return Ok(Some(Object::new_tuple_array([
+                enumerate_index(count, count_big),
+                v,
+            ])));
+        }
+        if let PyIterator::Shared(inner) = self {
+            return inner.borrow_mut().next_value_checked();
         }
         if let PyIterator::KeepAlive { inner, owner } = self {
             // Delegate so the inner cursor's mutation guards (set/dict
@@ -11726,7 +13992,7 @@ impl PyIterator {
             }
             PyIterator::Str { s, index } => {
                 let start = (*index).min(s.len());
-                s[start..].chars().map(Object::from_char).collect()
+                Object::str_chars(&s[start..])
             }
             PyIterator::DictKeys {
                 kind,
@@ -11962,6 +14228,11 @@ impl PyIterator {
 /// tells them apart from the rest, here and in compiled code.
 pub(crate) const PLAIN_TAGS: u8 = 5;
 
+/// The variants below this tag (the plain ones, `Long`, `Complex`, `Str`
+/// and `WStr`) are all [`Object::is_gc_atomic`]: one compare in compiled
+/// code's write barrier.
+pub(crate) const ATOMIC_TAGS: u8 = 9;
+
 /// The bytes from a counted variant's pointer to its payload: an `Rc`'s
 /// `Arc` and a [`ThinArc`] both address the allocation's start, strong
 /// count first, then the weak count, then the payload (aligned to at most
@@ -11971,6 +14242,98 @@ const PAYLOAD_OFFSET: usize = 16;
 /// The counted variants that hold no objects and have no weak handle the
 /// collector tracks them by (`Str`, `WStr`, `Bytes`), by tag.
 const TEXT_TAGS: u64 = 1 << 7 | 1 << 8 | 1 << 27;
+
+/// Clones of `src`'s elements written to the `src.len()` slots at `dst`:
+/// the elements copied whole, then their counts taken in a second pass.
+/// (A clone moved through an iterator or `Vec::clone` goes by way of the
+/// stack in two unaligned halves, about twenty instructions an element.)
+///
+/// # Safety
+///
+/// `dst` is valid for `src.len()` writes and doesn't overlap `src`; the
+/// slots hold nothing that needs dropping.
+#[inline]
+pub(crate) unsafe fn clone_objects_into(src: &[Object], dst: *mut Object) {
+    // SAFETY: per the caller; each copied element's count is taken before
+    // anything can release the copy (nothing here runs code or unwinds,
+    // and the bias can't change hands meanwhile).
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        if crate::rc::refcounts_biased() {
+            for item in src {
+                if let Some(word) = item.strong_word() {
+                    crate::rc::plain_increment(word);
+                }
+            }
+        } else {
+            for item in src {
+                if let Some(word) = item.strong_word() {
+                    crate::rc::increment_word(word);
+                }
+            }
+        }
+    }
+}
+
+/// Clones of the objects `items` yields, written to `dst` one after
+/// another: each copied whole and its count taken, as
+/// [`clone_objects_into`] does for a slice (a gather by index moves no
+/// object through the iterator, only its address).
+///
+/// # Safety
+///
+/// As [`clone_objects_into`]: `dst` has room for every item `items` yields.
+pub(crate) unsafe fn clone_refs_into<'a>(
+    items: impl Iterator<Item = &'a Object>,
+    dst: *mut Object,
+) {
+    // SAFETY: per the caller; as `clone_objects_into`'s.
+    unsafe {
+        let biased = crate::rc::refcounts_biased();
+        for (at, item) in items.enumerate() {
+            std::ptr::copy_nonoverlapping(item, dst.add(at), 1);
+            if let Some(word) = item.strong_word() {
+                if biased {
+                    crate::rc::plain_increment(word);
+                } else {
+                    crate::rc::increment_word(word);
+                }
+            }
+        }
+    }
+}
+
+/// Clones of `src`'s elements appended to `dst` (see
+/// [`clone_objects_into`]).
+#[inline]
+pub(crate) fn extend_cloned(dst: &mut Vec<Object>, src: &[Object]) {
+    dst.reserve(src.len());
+    // SAFETY: the reservation leaves room for `src.len()` more elements,
+    // all of them written before the length covers them.
+    unsafe {
+        clone_objects_into(src, dst.as_mut_ptr().add(dst.len()));
+        dst.set_len(dst.len() + src.len());
+    }
+}
+
+/// A vector of clones of `src`'s elements (see [`clone_objects_into`]).
+#[inline]
+pub(crate) fn cloned_vec(src: &[Object]) -> Vec<Object> {
+    let mut items = Vec::with_capacity(src.len());
+    extend_cloned(&mut items, src);
+    items
+}
+
+/// Whether two items of sequences being compared are equal: the same
+/// object, or equal values. (Two machine ints, the commonest pair, are
+/// settled in line, without the two calls.)
+#[inline(always)]
+fn items_equal(x: &Object, y: &Object) -> bool {
+    if let (Object::Int(a), Object::Int(b)) = (x, y) {
+        return a == b;
+    }
+    x.is_same(y) || x.eq_value(y)
+}
 
 impl Clone for Object {
     /// A new owner: the strong count (if any) bumped in place and the two
@@ -12241,6 +14604,14 @@ impl Object {
 
     /// `==` operator semantics — recursive value equality.
     pub fn eq_value(&self, other: &Self) -> bool {
+        // The commonest pairs, ahead of the instance and set checks (the
+        // arms below repeat them for a wrapped value).
+        match (self, other) {
+            (Object::Int(a), Object::Int(b)) => return a == b,
+            (Object::Str(a), Object::Str(b)) => return a == b,
+            (Object::Float(a), Object::Float(b)) => return a == b,
+            _ => {}
+        }
         // Subclasses of immutable built-ins (`class C(int)`,
         // `enum.IntEnum`, `_NamedIntConstant`, …) compare by the value
         // they wrap, so `C(5) == 5` and two distinct instances with the
@@ -12251,6 +14622,19 @@ impl Object {
             let l = lhs_native.as_ref().unwrap_or(self);
             let r = rhs_native.as_ref().unwrap_or(other);
             return l.eq_value(r);
+        }
+        // Two sets: on the sets themselves, with their stored hashes and
+        // any Python comparison deferred (see `setalg`); the arms below
+        // compare snapshots when that leaves it undecided.
+        if matches!(self, Object::Set(_) | Object::FrozenSet(_))
+            && matches!(other, Object::Set(_) | Object::FrozenSet(_))
+        {
+            let eq = crate::setalg::with_sets(self, other, |x, y| {
+                crate::setalg::pure(|| crate::setalg::equal(x, y))
+            });
+            if let Some(Some(eq)) = eq {
+                return eq;
+            }
         }
         match (self, other) {
             (Object::None, Object::None) => true,
@@ -12300,18 +14684,12 @@ impl Object {
             // Sequence comparison is element-wise `PyObject_RichCompareBool`,
             // which is identity-first — so `[nan] == [nan]` (same nan) is true.
             (Object::Tuple(a), Object::Tuple(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.is_same(y) || x.eq_value(y))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| items_equal(x, y))
             }
             (Object::List(a), Object::List(b)) => {
                 let a = a.borrow();
                 let b = b.borrow();
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.is_same(y) || x.eq_value(y))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| items_equal(x, y))
             }
             (Object::Dict(a), Object::Dict(b)) => {
                 let a = a.borrow();
@@ -12685,6 +15063,18 @@ impl Object {
             }
             Object::Bytes(haystack) => bytes_membership(haystack, item),
             Object::ByteArray(haystack) => {
+                // (A plain needle converts without running code: the
+                // bytes are searched where they are.)
+                if matches!(
+                    item,
+                    Object::Int(_)
+                        | Object::Bool(_)
+                        | Object::Long(_)
+                        | Object::Bytes(_)
+                        | Object::ByteArray(_)
+                ) {
+                    return bytes_membership(&haystack.borrow(), item);
+                }
                 // Hold a buffer export: converting `item` can reenter
                 // Python (a user `__index__`/`__buffer__`) that tries to
                 // resize this bytearray; the resize then raises
@@ -12772,6 +15162,7 @@ impl Object {
                 DictViewKind::Items => {
                     if let Object::Tuple(t) = item {
                         if t.len() == 2 {
+                            crate::builtins::ensure_dict_key(&t[0])?;
                             if let Some(stored) = crate::builtins::dict_lookup(&v.dict, &t[0])? {
                                 return member_eq(&stored, &t[1]);
                             }
@@ -12918,7 +15309,9 @@ impl Object {
             }),
             Object::MemoryView(mv) => {
                 if mv.released.get() {
-                    return Err(value_error("memoryview: released"));
+                    return Err(value_error(
+                        "operation forbidden on released memoryview object",
+                    ));
                 }
                 // CPython's `memoryiter` yields *format-unpacked elements*
                 // (an `int64` exporter iterates as Python ints, `'d'` as
@@ -12931,6 +15324,37 @@ impl Object {
                     return Err(crate::error::not_implemented_error(
                         "multi-dimensional sub-views are not implemented",
                     ));
+                }
+                // A plain byte view of a `bytes` object: its bytes, which
+                // can't change, stepped as the `bytes` object's would be
+                // (no object made for each element first).
+                if let (Some((start, len)), MemoryViewBuffer::Bytes(all)) =
+                    (crate::mv_plain_bytes(mv), &mv.buffer)
+                {
+                    // (The whole object shares its storage; a window is
+                    // copied.)
+                    let data = if start == 0 && len == all.len() {
+                        Some(all.clone())
+                    } else {
+                        all.get(start..start + len).map(SharedSlice::from)
+                    };
+                    if let Some(data) = data {
+                        return Ok(PyIterator::Bytes { data, index: 0 });
+                    }
+                }
+                // A plain byte view over a whole `bytearray` (which can't
+                // be resized while the view exports it): the bytearray's
+                // live iterator, which sees a store made mid-loop, as
+                // CPython's `memoryiter` does.
+                if let (Some((0, len)), MemoryViewBuffer::ByteArray(data)) =
+                    (crate::mv_plain_bytes(mv), &mv.buffer)
+                {
+                    if data.try_borrow().is_ok_and(|d| d.len() == len) {
+                        return Ok(PyIterator::ByteArray {
+                            data: data.clone(),
+                            index: 0,
+                        });
+                    }
                 }
                 let items = crate::mv_element_objects(mv)?;
                 Ok(PyIterator::List {
@@ -13158,7 +15582,7 @@ impl Object {
             Object::Unbound => "<unbound>".to_owned(),
             Object::Bool(b) => if *b { "True" } else { "False" }.to_owned(),
             Object::Int(i) => i.to_string(),
-            Object::Long(b) => b.to_string(),
+            Object::Long(b) => bigint_decimal(b),
             Object::Complex(c) => complex_repr(c.real, c.imag),
             Object::Float(f) => float_repr(*f),
             Object::Str(s) => {
@@ -13166,48 +15590,81 @@ impl Object {
                 // `unicode_repr`): use '\'' unless the string contains a
                 // single quote and no double quote, in which case use '"'
                 // so the single quotes need not be escaped.
-                let has_single = s.contains('\'');
-                let has_double = s.contains('"');
-                let quote = if has_single && !has_double { '"' } else { '\'' };
-                let mut out = String::with_capacity(s.len() + 2);
+                // (The quotes found by vector scans, and the text copied
+                // a run of plain bytes at a time: printable ASCII other
+                // than the backslash and the quote. A byte at a time,
+                // each tested on its own, cost 30 instructions a byte;
+                // a character at a time, decoded and encoded again, 65.)
+                let bytes = s.as_bytes();
+                let has_single = memchr::memchr(b'\'', bytes).is_some();
+                let has_double = has_single && memchr::memchr(b'"', bytes).is_some();
+                let quote = if has_single && !has_double {
+                    b'"'
+                } else {
+                    b'\''
+                };
+                let mut out = Vec::with_capacity(bytes.len() + 2);
                 out.push(quote);
-                // Printable ASCII other than the backslash and the quote,
-                // the usual string, is copied whole.
-                if s.bytes()
-                    .all(|b| (0x20..0x7f).contains(&b) && b != b'\\' && b != quote as u8)
-                {
-                    out.push_str(s);
-                    out.push(quote);
-                    return out;
-                }
-                for c in s.chars() {
+                let mut at = 0;
+                while at < bytes.len() {
+                    let run = bytes[at..]
+                        .iter()
+                        .position(|&b| REPR_ATTENTION[usize::from(b)] || b == quote)
+                        .unwrap_or(bytes.len() - at);
+                    out.extend_from_slice(&bytes[at..at + run]);
+                    at += run;
+                    let Some(&b) = bytes.get(at) else {
+                        break;
+                    };
+                    // (U+00C0 to U+00FF, the accented Latin-1 letters and
+                    // the two signs among them, are all printable.)
+                    if b == 0xC3 {
+                        out.extend_from_slice(&bytes[at..at + 2]);
+                        at += 2;
+                        continue;
+                    }
+                    let Some(c) = s[at..].chars().next() else {
+                        break;
+                    };
+                    let width = c.len_utf8();
                     match c {
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if c == quote => {
-                            out.push('\\');
+                        '\\' => out.extend_from_slice(b"\\\\"),
+                        '\n' => out.extend_from_slice(b"\\n"),
+                        '\r' => out.extend_from_slice(b"\\r"),
+                        '\t' => out.extend_from_slice(b"\\t"),
+                        c if c as u32 == u32::from(quote) => {
+                            out.push(b'\\');
                             out.push(quote);
                         }
-                        c if char_is_printable(c) => out.push(c),
+                        c if char_is_printable(c) => {
+                            out.extend_from_slice(&bytes[at..at + width]);
+                        }
                         // Non-printable code points are escaped the way
                         // CPython's `unicode_repr` does: \xNN, \uNNNN or
                         // \UNNNNNNNN depending on the code-point width.
                         c => {
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
                             let n = c as u32;
-                            if n <= 0xff {
-                                out.push_str(&format!("\\x{n:02x}"));
+                            let (tag, digits) = if n <= 0xff {
+                                (b'x', 2)
                             } else if n <= 0xffff {
-                                out.push_str(&format!("\\u{n:04x}"));
+                                (b'u', 4)
                             } else {
-                                out.push_str(&format!("\\U{n:08x}"));
+                                (b'U', 8)
+                            };
+                            out.push(b'\\');
+                            out.push(tag);
+                            for k in (0..digits).rev() {
+                                out.push(HEX[((n >> (4 * k)) & 0xF) as usize]);
                             }
                         }
                     }
+                    at += width;
                 }
                 out.push(quote);
-                out
+                // SAFETY: the quotes and the escapes are ASCII, and every
+                // other byte is a whole character of `s` copied in order.
+                unsafe { String::from_utf8_unchecked(out) }
             }
             Object::WStr(cps) => {
                 // Same algorithm as the `Str` arm, but over raw code points so
@@ -13235,7 +15692,8 @@ impl Object {
                         // non-printable scalars escape by code-point width.
                         _ => {
                             if n <= 0xff {
-                                out.push_str(&format!("\\x{n:02x}"));
+                                out.push_str("\\x");
+                                push_hex_byte(&mut out, n as u8);
                             } else if n <= 0xffff {
                                 out.push_str(&format!("\\u{n:04x}"));
                             } else {
@@ -13252,12 +15710,13 @@ impl Object {
                 if !repr_enter(id) {
                     return "(...)".to_owned();
                 }
-                let mut s = String::from("(");
+                let mut s = String::with_capacity(2 + 4 * items.len());
+                s.push('(');
                 for (i, x) in items.iter().enumerate() {
                     if i > 0 {
                         s.push_str(", ");
                     }
-                    s.push_str(&x.repr());
+                    push_item_repr(&mut s, x);
                 }
                 if items.len() == 1 {
                     s.push(',');
@@ -13277,7 +15736,8 @@ impl Object {
                 // (test_list.test_repr_mutate pops it), which CPython's
                 // index-based `list_repr` tolerates — holding the borrow
                 // across the call would instead panic the cell.
-                let mut s = String::from("[");
+                let mut s = String::with_capacity(2 + 4 * items.borrow().len());
+                s.push('[');
                 let mut i = 0usize;
                 loop {
                     let x = {
@@ -13290,7 +15750,7 @@ impl Object {
                     if i > 0 {
                         s.push_str(", ");
                     }
-                    s.push_str(&x.repr());
+                    push_item_repr(&mut s, &x);
                     i += 1;
                 }
                 s.push(']');
@@ -13311,14 +15771,15 @@ impl Object {
                         .map(|(k, v)| (k.0.clone(), v.clone()))
                         .collect()
                 };
-                let mut s = String::from("{");
+                let mut s = String::with_capacity(2 + 8 * pairs.len());
+                s.push('{');
                 for (i, (k, v)) in pairs.iter().enumerate() {
                     if i > 0 {
                         s.push_str(", ");
                     }
-                    s.push_str(&k.repr());
+                    push_item_repr(&mut s, k);
                     s.push_str(": ");
-                    s.push_str(&v.repr());
+                    push_item_repr(&mut s, v);
                 }
                 s.push('}');
                 repr_leave();
@@ -13517,6 +15978,23 @@ impl Object {
                 file.repr_with_addr(Rc::as_ptr(file) as usize)
             }
             Object::Instance(inst) => {
+                // A class whose `__repr__` is a Python function: called
+                // directly through the live interpreter (as below, with the
+                // same error handling).
+                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
+                    // SAFETY: published by an enclosing VM frame still live on
+                    // this thread; the GIL keeps it exclusive.
+                    let interp = unsafe { &mut *ptr };
+                    if let Some(r) = interp.instance_python_repr(self) {
+                        return match r {
+                            Ok(r) => r.to_str(),
+                            Err(e) => {
+                                stash_repr_error(e);
+                                format!("<{} object>", inst.cls().name)
+                            }
+                        };
+                    }
+                }
                 // The `Ellipsis` / `NotImplemented` singletons render as
                 // fixed text — CPython's `ellipsis`/`NotImplementedType`
                 // `tp_repr`. We supply it here, keyed on the registry type
@@ -13992,7 +16470,7 @@ impl Object {
                     }
                     Err(type_error(format!(
                         "object of type '{}' has no len()",
-                        self.type_name()
+                        self.type_name_owned()
                     )))
                 }
             },
@@ -14005,7 +16483,7 @@ impl Object {
             Object::Foreign(s) => Ok(crate::foreign::length(s)?.max(0) as usize),
             _ => Err(type_error(format!(
                 "object of type '{}' has no len()",
-                self.type_name()
+                self.type_name_owned()
             ))),
         }
     }
@@ -14465,6 +16943,10 @@ pub(crate) fn py_hash_long_i64(n: i64) -> i64 {
     // the high bits onto the low ones instead of dividing: `|n| < 2**64`
     // leaves at most one subtraction.
     const MOD: u64 = (1u64 << PY_HASH_BITS) - 1;
+    // (A non-negative int below the modulus is its own hash.)
+    if (n as u64) < MOD {
+        return n;
+    }
     let a = n.unsigned_abs();
     let mut r = (a & MOD) + (a >> PY_HASH_BITS);
     if r >= MOD {
@@ -14482,10 +16964,85 @@ pub(crate) fn py_hash_long_i64(n: i64) -> i64 {
 
 /// CPython `long_hash` for a big int. `BigInt %` is truncating, so it
 /// already carries the dividend's sign with magnitude `|n| mod P`.
+/// `str(n)` of a big integer: its magnitude's 32-bit limbs folded, most
+/// significant first, into base `10**9` digits, as CPython's
+/// `long_to_decimal_string` does (a division by the constant `10**9`
+/// compiles to a multiply, where num-bigint divides by `10**19` with the
+/// 128-by-64-bit hardware division: 7,500 cycles to 2,900 for a 634-bit
+/// value). The quadratic fold is kept to values of at most 8,192 bits;
+/// larger ones take num-bigint's conversion.
+pub(crate) fn bigint_decimal(b: &BigInt) -> String {
+    const BASE: u64 = 1_000_000_000;
+    let mut small = [0u8; SMALL_DECIMAL];
+    if let Some(text) = small_bigint_decimal(b, &mut small) {
+        return text.to_owned();
+    }
+    let mag = b.magnitude();
+    if mag.bits() > 8192 {
+        return b.to_string();
+    }
+    let limbs: Vec<u32> = mag.iter_u32_digits().collect();
+    // (Each 32-bit limb adds at most 1.07 base-10**9 digits.)
+    let mut out: Vec<u32> = Vec::with_capacity(limbs.len() + limbs.len() / 8 + 2);
+    for &d in limbs.iter().rev() {
+        let mut carry = u64::from(d);
+        for o in &mut out {
+            let z = (u64::from(*o) << 32) + carry;
+            *o = (z % BASE) as u32;
+            carry = z / BASE;
+        }
+        while carry != 0 {
+            out.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+    let mut s = String::with_capacity(out.len() * 9 + 1);
+    if b.sign() == num_bigint::Sign::Minus {
+        s.push('-');
+    }
+    let Some((&top, rest)) = out.split_last() else {
+        s.push('0');
+        return s;
+    };
+    use std::fmt::Write as _;
+    let _ = write!(s, "{top}");
+    let mut buf = [b'0'; 9];
+    for &d in rest.iter().rev() {
+        let mut v = d;
+        for slot in buf.iter_mut().rev() {
+            *slot = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        // SAFETY: ASCII digits.
+        s.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+    }
+    s
+}
+
 pub(crate) fn py_hash_long_bigint(value: &BigInt) -> i64 {
-    let modulus = BigInt::from((1u64 << PY_HASH_BITS) - 1);
-    let rem = value % &modulus;
-    let mut x = rem.to_i64().unwrap_or(0);
+    // `|value| mod P` (P = 2**61 - 1) folded over the magnitude's 64-bit
+    // limbs, most significant first, with shifts and adds instead of a
+    // big division: 2**64 is 8 (mod P), and a word's residue is its low
+    // 61 bits plus its top 3. The sign then applies as CPython's
+    // `long_hash` applies it.
+    const P: u64 = (1u64 << PY_HASH_BITS) - 1;
+    #[inline(always)]
+    fn reduce(v: u64) -> u64 {
+        let r = (v & P) + (v >> PY_HASH_BITS);
+        if r >= P {
+            r - P
+        } else {
+            r
+        }
+    }
+    let mut x: u64 = 0;
+    for d in value.magnitude().iter_u64_digits().rev() {
+        x = reduce(reduce(x << 3) + reduce(d));
+    }
+    let mut x = x as i64;
+    if value.sign() == num_bigint::Sign::Minus {
+        x = -x;
+    }
     if x == -1 {
         x = -2;
     }
@@ -14701,23 +17258,45 @@ impl SipMemo {
     #[cold]
     #[inline(never)]
     fn allocate(&self) -> *mut SipMemoEntry {
-        // SAFETY: the layout has a non-zero size, and zeroed bytes are empty
-        // entries (`len` is `0`).
-        // (The layout is the entries' own, so the block is aligned for them.)
-        #[allow(clippy::cast_ptr_alignment)]
-        let entries = unsafe {
-            std::alloc::alloc_zeroed(std::alloc::Layout::new::<[SipMemoEntry; SIP_MEMO_SLOTS]>())
-        }
-        .cast::<SipMemoEntry>();
+        // An exited thread's memo, when one is parked: its entries hash
+        // with the process's key, so they stand on any thread (a thread's
+        // start paid for zeroing a fresh one, at its first name hash).
+        let parked = SIP_MEMO_POOL.lock().ok().and_then(|mut v| v.pop());
+        let entries =
+            match parked {
+                Some(p) => p as *mut SipMemoEntry,
+                // SAFETY: the layout has a non-zero size, and zeroed bytes are
+                // empty entries (`len` is `0`).
+                // (The layout is the entries' own, so the block is aligned for
+                // them.)
+                #[allow(clippy::cast_ptr_alignment)]
+                None => unsafe {
+                    std::alloc::alloc_zeroed(std::alloc::Layout::new::<
+                        [SipMemoEntry; SIP_MEMO_SLOTS],
+                    >())
+                }
+                .cast::<SipMemoEntry>(),
+            };
         self.0.set(entries);
         entries
     }
 }
 
+/// Memos of exited threads (see [`SipMemo::allocate`]), each owned by the
+/// pool until a new thread takes it; at most [`SIP_MEMO_POOLED`].
+static SIP_MEMO_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+const SIP_MEMO_POOLED: usize = 4;
+
 impl Drop for SipMemo {
     fn drop(&mut self) {
         let entries = self.0.get();
         if !entries.is_null() {
+            if let Ok(mut v) = SIP_MEMO_POOL.lock() {
+                if v.len() < SIP_MEMO_POOLED {
+                    v.push(entries as usize);
+                    return;
+                }
+            }
             // SAFETY: allocated in `allocate` with this layout.
             unsafe {
                 std::alloc::dealloc(
@@ -14777,7 +17356,7 @@ fn sip_memo(bytes: &[u8], compute: impl FnOnce(&[u8]) -> i64) -> i64 {
     h
 }
 
-fn py_hash_bytes_slice(bytes: &[u8]) -> i64 {
+pub(crate) fn py_hash_bytes_slice(bytes: &[u8]) -> i64 {
     if bytes.is_empty() {
         return 0;
     }
@@ -14824,6 +17403,13 @@ pub fn py_str_hash(s: &str) -> i64 {
     if s.is_ascii() || matches!(hash_algo(), HashAlgo::Fx { .. }) {
         return py_hash_bytes_slice(s.as_bytes());
     }
+    // (Text within Latin-1, CPython's one-byte kind: its code points
+    // taken off the UTF-8 into a buffer sized once, where the general
+    // path below scanned for the widest and grew an unsized collection,
+    // 16 instructions a character.)
+    if let Some(units) = latin1_bytes(s) {
+        return py_hash_bytes_slice(&units);
+    }
     // Pinned seed: CPython hashes the *compact-unicode payload* — one byte
     // per char through U+00FF, two through U+FFFF, four beyond, in native
     // endianness (test_hash pins the UCS2 values per endianness) — so the
@@ -14839,6 +17425,29 @@ pub fn py_str_hash(s: &str) -> i64 {
         s.chars().flat_map(|c| (c as u32).to_ne_bytes()).collect()
     };
     py_hash_bytes_slice(&buf)
+}
+
+/// The code points of `s` as one byte each, when every one is within
+/// Latin-1 (the `latin-1` codec's output, and CPython's one-byte kind):
+/// UTF-8 holds those as ASCII bytes and the two-byte sequences that
+/// `0xC2` and `0xC3` lead. `None` for any wider code point.
+pub(crate) fn latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b < 0x80 {
+            out.push(b);
+            at += 1;
+        } else if b == 0xC2 || b == 0xC3 {
+            out.push(((b & 0x03) << 6) | (bytes[at + 1] & 0x3F));
+            at += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Interpreter-independent hash of a `bytes` value — the exact value
@@ -15099,7 +17708,7 @@ pub(crate) fn recorded_key_hash(obj: &Object) -> Option<i64> {
 /// pre-computed element hashes. Shared by the frozenset arm of
 /// [`py_hash_value`] and the PEP 604 union arm (`union_hash` is defined
 /// as `hash(frozenset(args))`).
-fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
+pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     let mut acc: u64 = 0;
     let mut n: u64 = 0;
     for eh in lanes {
@@ -15116,6 +17725,26 @@ fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     } else {
         v
     }
+}
+
+/// The hash of a tuple of machine ints and strings, cached on it: `None`
+/// for a tuple holding anything else (nothing cached).
+#[inline]
+fn plain_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
+    if let Some(hash) = items.cached_hash() {
+        return Some(hash);
+    }
+    let mut hash = TupleHasher::new();
+    for item in items.iter() {
+        hash.push(match item {
+            Object::Int(i) => py_hash_long_i64(*i),
+            Object::Str(s) => SharedStr::hash_cached(s),
+            _ => return None,
+        });
+    }
+    let hash = hash.finish(items.len());
+    items.store_hash(hash);
+    Some(hash)
 }
 
 pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
@@ -15167,18 +17796,21 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             }
             // Ints and strings (the usual composite key): their hashes can
             // neither fail nor run code, so no error scope is needed.
-            if items
-                .iter()
-                .all(|x| matches!(x, Object::Int(_) | Object::Str(_)))
-            {
-                let mut hash = TupleHasher::new();
-                for item in items.iter() {
-                    hash.push(match item {
-                        Object::Int(i) => py_hash_long_i64(*i),
-                        Object::Str(s) => SharedStr::hash_cached(s),
-                        _ => unreachable!("matched above"),
-                    });
-                }
+            // (One pass: anything else ends it, and the general walk below
+            // starts over.)
+            let mut hash = TupleHasher::new();
+            let mut plain = true;
+            for item in items.iter() {
+                hash.push(match item {
+                    Object::Int(i) => py_hash_long_i64(*i),
+                    Object::Str(s) => SharedStr::hash_cached(s),
+                    _ => {
+                        plain = false;
+                        break;
+                    }
+                });
+            }
+            if plain {
                 let hash = hash.finish(items.len());
                 items.store_hash(hash);
                 return Some(hash);
@@ -15285,6 +17917,29 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             {
                 return Some(identity_hash(obj));
             }
+            // An immutable value's subclass instance (a named tuple, a
+            // `str` or `int` subclass) hashed before: the same hash (its
+            // own `__hash__`'s, or its payload's, remembered below).
+            if native_is_immutable(inst.native.get()) {
+                if let Some(h) = inst.hash_cache.get() {
+                    return Some(h);
+                }
+            }
+            // A Python `__hash__` that evaluates as a pure leaf (an `Enum`
+            // member's, a frozen dataclass's): in place, ahead of the native
+            // kinds below, none of which has one. (Recorded as the dispatch
+            // below records its result.)
+            if inst.native.get().is_none() {
+                if let Some(h) = current_interp_pure_hash(obj) {
+                    inst.hash_cache.store(h);
+                    return Some(h);
+                }
+            }
+            // A compiled pattern hashes natively (see
+            // `stdlib::sre_objects::native_hash`).
+            if let Some(h) = crate::stdlib::sre_objects::native_hash(inst) {
+                return Some(h);
+            }
             // An exact `decimal.Decimal` hashes natively (see
             // `stdlib::decimal_native`).
             if crate::stdlib::decimal_native::is_decimal_instance(inst) {
@@ -15332,15 +17987,22 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
                 // (`DictKey::eq` / `dict_reentrant_probe`), CPython reads the
                 // entry, never re-invoking `__hash__` — `test_dict`'s
                 // `test_setdefault_atomic` counts exactly one call per key.
-                let h = current_interp_hash(obj);
+                // (A `__hash__` that evaluates as a pure leaf, an `Enum`
+                // member's, in place: the same value with no call.)
+                let h = current_interp_pure_hash(obj).or_else(|| current_interp_hash(obj));
                 if let Some(hv) = h {
                     inst.hash_cache.store(hv);
                 }
                 return h;
             }
             if let Some(native) = inst.native.get() {
-                // int/str/… subclass instance hashes as the wrapped value.
-                return py_hash_value(native);
+                // int/str/… subclass instance hashes as the wrapped value
+                // (remembered for one that can't change).
+                let h = py_hash_value(native);
+                if let (Some(h), true) = (h, native_is_immutable(Some(native))) {
+                    inst.hash_cache.store(h);
+                }
+                return h;
             }
             // Custom `__hash__` via the interpreter; `None` (no active
             // interpreter or only the inherited identity hash) falls through
@@ -15488,6 +18150,41 @@ impl<const N: usize> fmt::Write for StackText<N> {
     }
 }
 
+/// Room for [`small_bigint_decimal`]'s text: a sign and five base-`10**9`
+/// digits.
+pub(crate) const SMALL_DECIMAL: usize = 48;
+
+/// [`bigint_decimal`] of a value of at most 128 bits (a product or sum of
+/// machine ints, a nanosecond count, a 128-bit identifier), written into
+/// `buf` with no allocation: the same fold, over arrays. `None` for a
+/// wider value.
+pub(crate) fn small_bigint_decimal<'a>(
+    b: &BigInt,
+    buf: &'a mut [u8; SMALL_DECIMAL],
+) -> Option<&'a str> {
+    let digits = b.magnitude().iter_u32_digits();
+    if digits.len() > 4 {
+        return None;
+    }
+    // (The magnitude as one 128-bit word, written by the integer
+    // formatter two digits a step; the fold over nine-digit limbs cost
+    // twenty instructions a digit.)
+    let mut v = 0u128;
+    for (k, d) in digits.enumerate() {
+        v |= u128::from(d) << (32 * k);
+    }
+    let mut text = itoa::Buffer::new();
+    let text = text.format(v).as_bytes();
+    let mut at = buf.len() - text.len();
+    buf[at..].copy_from_slice(text);
+    if b.sign() == num_bigint::Sign::Minus {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    // SAFETY: ASCII digits and a sign.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[at..]) })
+}
+
 /// Exact native scalars have the same `str` and `repr`. Build their Python
 /// string directly, avoiding an intermediate heap-allocated Rust String.
 /// Subclasses and large integers retain their protocol and digit-limit paths.
@@ -15508,6 +18205,11 @@ pub(crate) fn native_scalar_repr(value: &Object) -> Option<Object> {
         Object::Bool(true) => Object::from_static("True"),
         Object::Bool(false) => Object::from_static("False"),
         Object::None => Object::from_static("None"),
+        // (At most 39 digits: under any digit limit that can be set.)
+        Object::Long(b) => {
+            let mut buf = [0u8; SMALL_DECIMAL];
+            Object::Str(SharedStr::from(small_bigint_decimal(b, &mut buf)?))
+        }
         _ => return None,
     })
 }
@@ -15602,6 +18304,19 @@ fn bytes_membership(haystack: &[u8], item: &Object) -> Result<bool, RuntimeError
 /// `Py_UNICODE_ISPRINTABLE`, from the generated UCD 16.0.0 tables (the
 /// `unicode_properties` crate tracks a newer UCD and drifts on newly
 /// assigned code points).
+/// The bytes a `str` repr can't copy as they stand: ASCII control
+/// characters, DEL, the backslash and every byte past ASCII (the quote is
+/// tested on its own).
+static REPR_ATTENTION: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = b < 0x20 || b >= 0x7f || b == b'\\' as usize;
+        b += 1;
+    }
+    t
+};
+
 pub(crate) fn char_is_printable(c: char) -> bool {
     crate::unicode_case::is_printable(c)
 }
@@ -15637,7 +18352,10 @@ fn bytes_repr_inner(b: &[u8], smartquotes: bool) -> String {
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
             0x20..=0x7E => out.push(c as char),
-            _ => out.push_str(&format!("\\x{c:02x}")),
+            _ => {
+                out.push_str("\\x");
+                push_hex_byte(&mut out, c);
+            }
         }
     }
     out.push(quote as char);
@@ -15732,6 +18450,36 @@ impl Object {
         Object::Str(SharedStr::from(s.as_ref()))
     }
 
+    /// The one-character `str` of the code point that starts at byte
+    /// `at` of `s` and the bytes it takes, its lead `lead` (see
+    /// [`str_cursor_step`]).
+    #[inline(always)]
+    pub(crate) fn char_at_lead(s: &str, at: usize, lead: u8) -> Option<(Self, usize)> {
+        if lead < 0x80 {
+            return Some((Object::Str(SharedStr::ascii_char(lead)), 1));
+        }
+        Self::char_at_wide_lead(s, at, lead)
+    }
+
+    /// [`Self::char_at_lead`] past ASCII, out of line.
+    #[inline(never)]
+    fn char_at_wide_lead(s: &str, at: usize, lead: u8) -> Option<(Self, usize)> {
+        let bytes = s.as_bytes();
+        // (A Latin-1 character, `0xC2` or `0xC3` and one continuation
+        // byte: the shared table's string by its code point.)
+        if lead & 0xFE == 0xC2 {
+            let cp = usize::from(((lead & 3) << 6) | (*bytes.get(at + 1)? & 0x3F));
+            return Some((
+                Object::Str(crate::shared_value::small_table()[cp].clone()),
+                2,
+            ));
+        }
+        // (A wider one: its own bytes, one code point.)
+        let width = utf8_width(lead);
+        let text = s.get(at..at + width)?;
+        Some((Object::Str(SharedStr::with_count(text, 1)), width))
+    }
+
     /// A one-character `str`. Latin-1 characters come from a shared table
     /// (CPython caches the same 256), so iterating or indexing a string
     /// allocates nothing for them.
@@ -15742,7 +18490,32 @@ impl Object {
         if ch.is_ascii() {
             return Object::Str(SharedStr::ascii_char(ch as u8));
         }
-        Object::Str(SharedStr::from(&*ch.encode_utf8(&mut [0; 4])))
+        if (ch as u32) < 0x100 {
+            return Object::Str(crate::shared_value::small_table()[ch as usize].clone());
+        }
+        Object::Str(SharedStr::with_count(&*ch.encode_utf8(&mut [0; 4]), 1))
+    }
+
+    /// The characters of `s`, each a one-character `str` (what iterating
+    /// the string yields), sized once: the ASCII ones are the shared
+    /// table's entries taken a byte at a time, where collecting the
+    /// decoder's output grew the vector three times for a dozen
+    /// characters and decoded each (`list("hello world")` spent 900 of its
+    /// 2,500 instructions there).
+    pub fn str_chars(s: &str) -> Vec<Object> {
+        let bytes = s.as_bytes();
+        if bytes.is_ascii() {
+            // (The table found once; the slice's known length sizes the
+            // vector and spares each push its room check.)
+            let table = crate::shared_value::small_table();
+            return bytes
+                .iter()
+                .map(|&b| Object::Str(table[usize::from(b)].clone()))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(s.chars().count());
+        out.extend(s.chars().map(Object::from_char));
+        out
     }
 
     /// Build a `str` from a sequence of code points, each a Unicode scalar
@@ -15805,8 +18578,64 @@ impl Object {
         Object::Str(rc)
     }
 
+    /// A `str` of a literal's text, shared per thread through a small
+    /// direct-mapped cache keyed by the literal's address and length: code
+    /// that builds keys from literals over and over (`os.stat`'s fields,
+    /// attribute names) gets the same hash-caching string back instead of
+    /// allocating and rehashing it. A collision just replaces the entry.
     pub fn from_static(s: &'static str) -> Self {
-        Object::Str(SharedStr::from(s))
+        const SLOTS: usize = 1024;
+        type Slot = Option<((usize, usize), SharedStr)>;
+        /// A thread's table, which an exiting thread leaves to the next
+        /// (a literal's address and text are the process's, so an entry
+        /// holds on any thread) instead of building and dropping its own.
+        struct Statics(Option<Box<[Slot]>>);
+        static POOL: std::sync::Mutex<Vec<Box<[Slot]>>> = std::sync::Mutex::new(Vec::new());
+        impl Drop for Statics {
+            fn drop(&mut self) {
+                if let (Some(t), Ok(mut pool)) = (self.0.take(), POOL.lock()) {
+                    if pool.len() < 4 {
+                        pool.push(t);
+                    }
+                }
+            }
+        }
+        thread_local! {
+            // (Released under the GIL at its thread's exit: a table the
+            // pool has no room for drops its strings.)
+            static STATICS: crate::gil::ReleaseUnderGil<std::cell::RefCell<Statics>> =
+                const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Statics(None))) };
+        }
+        // (One character is the shared table's; two ASCII ones, as
+        // `unicodedata.category` answers, go through the table below,
+        // where each allocated a fresh string.)
+        if s.len() <= 2 {
+            if let Some(small) = SharedStr::small(s) {
+                return Object::Str(small);
+            }
+        }
+        let key = (s.as_ptr() as usize, s.len());
+        let ix = ((key.0 >> 3) ^ (key.0 >> 13) ^ key.1) & (SLOTS - 1);
+        let hit = STATICS.try_with(|t| {
+            let Ok(mut t) = t.try_borrow_mut() else {
+                return SharedStr::from(s);
+            };
+            let table = t.0.get_or_insert_with(|| {
+                POOL.lock()
+                    .ok()
+                    .and_then(|mut p| p.pop())
+                    .unwrap_or_else(|| (0..SLOTS).map(|_| None).collect())
+            });
+            match &table[ix] {
+                Some((k, v)) if *k == key => v.clone(),
+                _ => {
+                    let v = SharedStr::from(s);
+                    table[ix] = Some((key, v.clone()));
+                    v
+                }
+            }
+        });
+        Object::Str(hit.unwrap_or_else(|_| SharedStr::from(s)))
     }
 
     pub fn new_list(items: Vec<Object>) -> Self {
@@ -15819,9 +18648,12 @@ impl Object {
             // `functools.update_wrapper` asserts identity on copied
             // `__type_params__` and similar empty-tuple attributes.
             thread_local! {
-                static EMPTY_TUPLE: crate::object::SharedTuple = TupleStorage::from_array([]);
+                // (Released under the GIL at its thread's exit, as any
+                // other reference to it is.)
+                static EMPTY_TUPLE: crate::gil::ReleaseUnderGil<crate::object::SharedTuple> =
+                    crate::gil::ReleaseUnderGil::new(TupleStorage::from_array([]));
             }
-            return Object::Tuple(EMPTY_TUPLE.with(Clone::clone));
+            return Object::Tuple(EMPTY_TUPLE.with(|t| crate::object::SharedTuple::clone(t)));
         }
         Object::Tuple(TupleStorage::from_vec(items))
     }
@@ -15833,6 +18665,25 @@ impl Object {
             return Self::new_tuple(Vec::new());
         }
         Object::Tuple(TupleStorage::from_exact_iter(items))
+    }
+
+    /// A tuple of clones of the objects `items` yields (a gather from a
+    /// pool by index), each copied into its storage whole (the empty
+    /// tuple is the interned one). `items` yields exactly its length.
+    pub fn tuple_from_refs<'a>(items: impl ExactSizeIterator<Item = &'a Object>) -> Self {
+        if items.len() == 0 {
+            return Self::new_tuple(Vec::new());
+        }
+        Object::Tuple(TupleStorage::from_cloned_refs(items))
+    }
+
+    /// A tuple of clones of `items`, copied into its storage in one pass
+    /// (the empty tuple is the interned one).
+    pub fn tuple_from_slice(items: &[Object]) -> Self {
+        if items.is_empty() {
+            return Self::new_tuple(Vec::new());
+        }
+        Object::Tuple(TupleStorage::from_cloned_slice(items))
     }
 
     /// Build a fixed-size tuple directly in reference-counted storage,
@@ -15891,15 +18742,41 @@ impl Object {
         Object::FrozenSet(Rc::new(FrozenSetObj::new(s)))
     }
 
-    pub fn new_bytes(data: impl Into<Vec<u8>>) -> Self {
-        let v = data.into();
+    /// A `bytes` of `data`, copied once into its own allocation (a slice
+    /// isn't gathered into a vector first).
+    pub fn new_bytes(data: impl AsRef<[u8]>) -> Self {
+        let v = data.as_ref();
         if v.is_empty() {
             // CPython caches the empty bytes object (`b"" is b""` across
             // compiles — test_ast ConstantTests.test_singletons).
             static EMPTY: std::sync::OnceLock<SharedSlice<u8>> = std::sync::OnceLock::new();
             return Object::Bytes(EMPTY.get_or_init(|| SharedSlice::from(&[][..])).clone());
         }
-        Object::Bytes(SharedSlice::from(v.as_slice()))
+        if let [b] = v {
+            // And each one-byte object (CPython's `characters` table:
+            // `bytes([97]) is b"a"`), made once.
+            static ONE: std::sync::OnceLock<Vec<SharedSlice<u8>>> = std::sync::OnceLock::new();
+            let table =
+                ONE.get_or_init(|| (0..=255u8).map(|b| SharedSlice::from(&[b][..])).collect());
+            return Object::Bytes(table[usize::from(*b)].clone());
+        }
+        Object::Bytes(SharedSlice::from(v))
+    }
+
+    /// The `bytes` of `head` followed by `tail`, each copied once into the
+    /// result's allocation.
+    pub fn bytes_concat(head: &[u8], tail: &[u8]) -> Self {
+        let len = head.len() + tail.len();
+        if len == 0 {
+            return Self::new_bytes([]);
+        }
+        // SAFETY: the two copies initialize all `len` bytes.
+        Object::Bytes(unsafe {
+            SharedSlice::build_uninit(len, |dst| {
+                std::ptr::copy_nonoverlapping(head.as_ptr(), dst, head.len());
+                std::ptr::copy_nonoverlapping(tail.as_ptr(), dst.add(head.len()), tail.len());
+            })
+        })
     }
 
     pub fn new_bytearray(data: impl Into<Vec<u8>>) -> Self {
@@ -16007,6 +18884,54 @@ impl Object {
         }
     }
 
+    /// `f` on this value's bytes where they are (a `bytes`, a `bytearray`,
+    /// a contiguous `memoryview`; any other view's are gathered first), or
+    /// `None` for any other type. The buffer is borrowed while `f` runs:
+    /// it must not run Python code or touch the buffer's owner. (A caller
+    /// that needs a few bytes of a large buffer shouldn't pay for a copy of
+    /// all of it, which is what [`Self::as_bytes_view`] makes.)
+    /// For a `memoryview`, CPython's errors for a buffer taken as one
+    /// contiguous run (`PyBUF_SIMPLE`, as `zlib` and `hashlib` take one):
+    /// a released view's `ValueError`, a strided view's `BufferError`.
+    /// `Ok` for anything else.
+    pub fn check_simple_buffer(&self) -> Result<(), crate::RuntimeError> {
+        if let Object::MemoryView(mv) = self {
+            if mv.released.get() {
+                return Err(crate::error::value_error(
+                    "operation forbidden on released memoryview object",
+                ));
+            }
+            if !mv.is_c_contiguous() {
+                return Err(crate::error::buffer_error(
+                    "memoryview: underlying buffer is not C-contiguous",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn with_bytes_view<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match self {
+            Object::Bytes(b) => Some(f(b)),
+            Object::ByteArray(b) => Some(f(&b.borrow())),
+            Object::MemoryView(mv) => Some(mv.with_bytes(f)),
+            _ => None,
+        }
+    }
+
+    /// This value's bytes for a caller that only reads them: a `bytes`
+    /// object's own, borrowed; a copy of a `bytearray`'s or a
+    /// `memoryview`'s (which can change, or be borrowed, while the caller
+    /// works). `None` for any other type.
+    pub fn bytes_cow(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Object::Bytes(b) => Some(std::borrow::Cow::Borrowed(&b[..])),
+            Object::ByteArray(b) => Some(std::borrow::Cow::Owned(b.borrow().clone())),
+            Object::MemoryView(mv) => Some(std::borrow::Cow::Owned(mv.to_bytes())),
+            _ => None,
+        }
+    }
+
     /// Try to view this value as bytes (works for `bytes`, `bytearray`,
     /// and contiguous `memoryview`). Returns `None` for any other type.
     pub fn as_bytes_view(&self) -> Option<Vec<u8>> {
@@ -16023,8 +18948,64 @@ impl Object {
 const _: () = assert!(std::mem::size_of::<Object>() == 16);
 const _: () = assert!(std::mem::size_of::<Option<Object>>() == 16);
 
+/// A container item's repr appended to `out`: an `int`, `bool` or `None`
+/// written in place, anything else through its own [`Object::repr`].
+fn push_item_repr(out: &mut String, x: &Object) {
+    match x {
+        Object::Int(i) => {
+            let mut buf = [0u8; 20];
+            let mut at = buf.len();
+            let mut n = i.unsigned_abs();
+            loop {
+                at -= 1;
+                buf[at] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            if *i < 0 {
+                out.push('-');
+            }
+            // SAFETY: the digits are ASCII.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[at..]) });
+        }
+        Object::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
+        Object::None => out.push_str("None"),
+        // Printable ASCII with no quote or backslash: single-quoted as is.
+        Object::Str(t)
+            if t.as_bytes()
+                .iter()
+                .all(|&c| (0x20..0x7f).contains(&c) && c != b'\'' && c != b'\\') =>
+        {
+            out.push('\'');
+            out.push_str(t);
+            out.push('\'');
+        }
+        _ => out.push_str(&x.repr()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn atomic_tags_are_gc_atomic() {
+        use super::{Object, ATOMIC_TAGS};
+        let below = [
+            Object::None,
+            Object::Bool(true),
+            Object::Int(1),
+            Object::Float(1.0),
+            Object::Long(crate::Rc::new(num_bigint::BigInt::from(1) << 80)),
+            Object::from_str("s"),
+        ];
+        for o in &below {
+            assert!(o.tag() < ATOMIC_TAGS && o.is_gc_atomic());
+        }
+        assert_eq!(Object::from_str("s").tag(), ATOMIC_TAGS - 2);
+        assert_eq!(Object::new_tuple(vec![Object::Int(1)]).tag(), ATOMIC_TAGS);
+    }
+
     #[test]
     fn int_hash_folds_like_the_modulus() {
         let reference = |n: i64| -> i64 {

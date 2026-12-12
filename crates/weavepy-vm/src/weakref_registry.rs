@@ -63,7 +63,7 @@ const WRAPPER_NAMES: [&str; 5] = [
 ];
 
 thread_local! {
-    static WRAPPER_KEYS: [DictKey; 5] = WRAPPER_NAMES.map(|name| DictKey(Object::from_static(name)));
+    static WRAPPER_KEYS: crate::gil::ReleaseUnderGil<[DictKey; 5]> = crate::gil::ReleaseUnderGil::new(WRAPPER_NAMES.map(|name| DictKey(Object::from_static(name))));
 }
 
 impl WrapperKey {
@@ -158,6 +158,27 @@ pub(crate) fn wrapper_value(inst: &crate::types::PyInstance, key: WrapperKey) ->
         .borrow()
         .get(&StrKey(WRAPPER_NAMES[key as usize]))
         .cloned()
+}
+
+/// The referent of weakref wrapper `inst` (or `None` once it died), by a
+/// call of its deref closure read in place from the wrapper's laid-out
+/// slots (no reference taken): `None` for a wrapper that keeps them some
+/// other way, which [`wrapper_value`] reads.
+#[inline]
+pub(crate) fn wrapper_deref_in_place(
+    inst: &crate::types::PyInstance,
+) -> Option<Result<Object, crate::RuntimeError>> {
+    if inst.inline_values.get() {
+        return None;
+    }
+    let layout = WRAPPER_LAYOUT.get()?;
+    // SAFETY: a read of the wrapper's own slots; the closure called below
+    // touches only its weak slot, never the wrapper.
+    let slots = unsafe { inst.slots.peek() }?;
+    match slots.values_for_layout(layout)?.first()? {
+        Object::Builtin(b) => Some((b.call)(&[])),
+        _ => None,
+    }
 }
 
 /// Weakref kinds as exposed to Python. Numeric so the field
@@ -486,6 +507,19 @@ impl WeakRefRegistry {
         }
     }
 
+    /// The first live slot watching `id` that `pick` maps to a value,
+    /// searched in place (no list of the slots built). `pick` runs under
+    /// the registry's borrow, so it must not reach the registry.
+    pub fn find_strong<T>(
+        &self,
+        id: ObjectId,
+        mut pick: impl FnMut(&WeakRefSlot) -> Option<T>,
+    ) -> Option<T> {
+        let g = self.inner.borrow();
+        let list = g.slots.get(&id)?;
+        list.iter().find_map(|w| w.upgrade().and_then(|s| pick(&s)))
+    }
+
     /// Total number of registered weakrefs across all ids.
     pub fn total_alive(&self) -> usize {
         let g = self.inner.borrow();
@@ -666,6 +700,11 @@ pub fn sweep_dead_targets() -> usize {
 /// current thread.
 pub fn collect_for(id: ObjectId) -> Vec<Arc<WeakRefSlot>> {
     with_registry(|r| r.collect_strong(id))
+}
+
+/// [`WeakRefRegistry::find_strong`] on the current thread's registry.
+pub fn find_for<T>(id: ObjectId, pick: impl FnMut(&WeakRefSlot) -> Option<T>) -> Option<T> {
+    with_registry(|r| r.find_strong(id, pick))
 }
 
 /// Allocate a fresh synthetic object id. Used for objects that

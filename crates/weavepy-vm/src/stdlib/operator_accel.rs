@@ -63,6 +63,20 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             }};
         }
 
+        // `_typing._idfunc` (CPython's METH_O identity, `NewType.__call__`):
+        // a builtin, so not a descriptor, called with the argument alone.
+        // `_typing` takes it from `_typing_idfunc()` (a builtin in this
+        // module's namespace would be attributed to `_operator`).
+        d.insert(
+            DictKey(Object::from_static("_typing_idfunc")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_typing_idfunc",
+                binds_instance: false,
+                call: Box::new(|_: &[Object]| Ok(typing_idfunc())),
+                call_kw: None,
+            })),
+        );
+
         // -- binary arithmetic / bitwise --------------------------------
         reg!("add", |a| binary(a, BinOpKind::Add, "add"));
         reg!("sub", |a| binary(a, BinOpKind::Sub, "sub"));
@@ -122,6 +136,49 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg!("truth", op_truth);
         reg!("is_", op_is);
         reg!("is_not", op_is_not);
+        // (CPython's C module serves these too: the Python bodies of the
+        // frozen `operator` cost a frame each, `operator.index(5)` twice
+        // CPython's time.)
+        reg!("is_none", |a| Ok(Object::Bool(matches!(
+            one_arg(a, "is_none")?,
+            Object::None
+        ))));
+        reg!("is_not_none", |a| Ok(Object::Bool(!matches!(
+            one_arg(a, "is_not_none")?,
+            Object::None
+        ))));
+        reg!("abs", |a| crate::builtins::b_abs(std::slice::from_ref(
+            one_arg(a, "abs")?
+        )));
+        reg!("index", op_index);
+        reg!("getitem", |a| {
+            let (obj, key) = two_args(a, "getitem")?;
+            with_interp(|interp| interp.subscr_get_public(obj, key))
+        });
+        reg!("setitem", |a| {
+            let (obj, key, value) = match a {
+                [obj, key, value] => (obj, key, value),
+                _ => {
+                    return Err(type_error(format!(
+                        "setitem expected 3 arguments, got {}",
+                        a.len()
+                    )))
+                }
+            };
+            with_interp(|interp| interp.subscr_set_public(obj, key, value.clone()))?;
+            Ok(Object::None)
+        });
+        reg!("delitem", |a| {
+            let (obj, key) = two_args(a, "delitem")?;
+            with_interp(|interp| interp.subscr_del_public(obj, key))?;
+            Ok(Object::None)
+        });
+        reg!("contains", |a| {
+            let (container, item) = two_args(a, "contains")?;
+            Ok(Object::Bool(with_interp(|interp| {
+                interp.py_contains(container, item)
+            })?))
+        });
 
         d.insert(
             DictKey(Object::from_static("__all__")),
@@ -132,7 +189,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         // have no dunders, so the native arithmetic is the whole call (a
         // core-loop or compiled caller, and a `partial` over one, run it in
         // place). Anything else declines to the full body.
-        for (name, fast) in BINARY_FAST {
+        for (name, fast) in BINARY_FAST.iter().chain(OTHER_FAST).chain(HELD_FAST) {
             if let Some(Object::Builtin(b)) = d.get(&crate::object::StrKey(name)) {
                 crate::leaf_builtins::register_fast(b, *fast);
             }
@@ -181,6 +238,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 // A plain attribute read that runs no code, in place.
                 crate::leaf_builtins::register_fast(&b, attrgetter_fast);
             }
+            if name == ".methodcaller.__call__" {
+                // A native value's leaf method, in place.
+                crate::leaf_builtins::register_fast(&b, methodcaller_fast);
+            }
             d.insert(DictKey(Object::from_static(export)), Object::Builtin(b));
         }
 
@@ -217,6 +278,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                             None,
                         );
                     }
+                    register_getter_ctor(cls);
                 }
                 Ok(Object::None)
             }),
@@ -307,6 +369,9 @@ fn binary_fast(args: &[Object], op: BinOpKind) -> Option<Result<Object, RuntimeE
                 B::Add => x.checked_add(*y),
                 B::Sub => x.checked_sub(*y),
                 B::Mult => x.checked_mul(*y),
+                B::BitAnd => Some(x & y),
+                B::BitOr => Some(x | y),
+                B::BitXor => Some(x ^ y),
                 _ => None,
             };
             Some(match r {
@@ -339,12 +404,186 @@ const BINARY_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
     ("pow", |a| binary_fast(a, BinOpKind::Pow)),
     ("lshift", |a| binary_fast(a, BinOpKind::LShift)),
     ("rshift", |a| binary_fast(a, BinOpKind::RShift)),
+    ("and_", |a| binary_fast(a, BinOpKind::BitAnd)),
+    ("or_", |a| binary_fast(a, BinOpKind::BitOr)),
+    ("xor", |a| binary_fast(a, BinOpKind::BitXor)),
 ];
 
-/// Whether `f` is one of [`BINARY_FAST`]'s halves, which run no code (a
-/// frameless leaf may call them).
-pub(crate) fn is_fast_half(f: crate::leaf_builtins::Fast) -> bool {
-    BINARY_FAST.iter().any(|&(_, p)| std::ptr::fn_addr_eq(p, f))
+/// The leaf halves of the unary and comparison functions: a plain int or
+/// float operand has no dunders, so the native operation is the whole call
+/// (`sorted(xs, key=operator.neg)` computes its keys in place).
+const OTHER_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
+    ("neg", |a| unary_fast(a, UnaryKind::Neg)),
+    ("pos", |a| unary_fast(a, UnaryKind::Pos)),
+    ("invert", |a| unary_fast(a, UnaryKind::Invert)),
+    ("inv", |a| unary_fast(a, UnaryKind::Invert)),
+    ("lt", |a| compare_fast(a, CompareKind::Lt)),
+    ("le", |a| compare_fast(a, CompareKind::LtE)),
+    ("eq", |a| compare_fast(a, CompareKind::Eq)),
+    ("ne", |a| compare_fast(a, CompareKind::NotEq)),
+    ("gt", |a| compare_fast(a, CompareKind::Gt)),
+    ("ge", |a| compare_fast(a, CompareKind::GtE)),
+];
+
+/// Leaf halves whose result may be a value the arguments hold (an item, the
+/// argument itself), so not among [`fast_halves`]' fresh results.
+const HELD_FAST: &[(&str, crate::leaf_builtins::Fast)] = &[
+    ("index", index_fast),
+    ("getitem", getitem_fast),
+    ("contains", contains_fast),
+    ("is_none", |a| match a {
+        [x] => Some(Ok(Object::Bool(matches!(x, Object::None)))),
+        _ => None,
+    }),
+    ("is_not_none", |a| match a {
+        [x] => Some(Ok(Object::Bool(!matches!(x, Object::None)))),
+        _ => None,
+    }),
+];
+
+/// `operator.index` of an int (the argument itself) or a bool (its exact
+/// int), as `PyNumber_Index` returns them.
+fn index_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [x @ (Object::Int(_) | Object::Long(_))] => Some(Ok(x.clone())),
+        [Object::Bool(b)] => Some(Ok(Object::Int(i64::from(*b)))),
+        _ => None,
+    }
+}
+
+/// `operator.getitem` of a list or tuple by a plain int in range, or of a
+/// dict by a key whose hash and equality run no code that it holds; any
+/// other shape (a miss included) declines to the full body.
+fn getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [obj, item] = args else {
+        return None;
+    };
+    let index = |len: usize| -> Option<usize> {
+        let Object::Int(i) = item else {
+            return None;
+        };
+        let len = len as i64;
+        let k = if *i < 0 { i + len } else { *i };
+        (0..len).contains(&k).then_some(k as usize)
+    };
+    Some(Ok(match obj {
+        Object::Tuple(t) => t.get(index(t.len())?).cloned()?,
+        Object::List(l) => {
+            // SAFETY: a view that ends with the clone, running no code.
+            let v = unsafe { l.peek() }?;
+            v.get(index(v.len())?).cloned()?
+        }
+        Object::Dict(d) if !matches!(item, Object::Instance(_)) => {
+            let probe = crate::object::LeafProbe::new(item)?;
+            // SAFETY: as above.
+            unsafe { d.peek() }?.get(&probe).cloned()?
+        }
+        _ => return None,
+    }))
+}
+
+/// `operator.contains` of a dict, set or frozenset by a key whose hash and
+/// equality run no code.
+fn contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [container, item] = args else {
+        return None;
+    };
+    crate::Interpreter::contains_hot(container, item).map(|b| Ok(Object::Bool(b)))
+}
+
+/// `operator.index(a)`, as `PyNumber_Index`: an exact int is its own
+/// index and any other int (a bool, a subclass's instance) its exact
+/// value; anything else is its type's `__index__` called, whose result
+/// must be an int (a strict subclass's warned of and unwrapped).
+fn op_index(args: &[Object]) -> Result<Object, RuntimeError> {
+    let a = one_arg(args, "index")?;
+    match a {
+        Object::Int(_) | Object::Long(_) => return Ok(a.clone()),
+        Object::Bool(b) => return Ok(Object::Int(i64::from(*b))),
+        Object::Instance(inst) => match inst.native.get() {
+            Some(v @ (Object::Int(_) | Object::Long(_))) => return Ok(v.clone()),
+            Some(Object::Bool(b)) => return Ok(Object::Int(i64::from(*b))),
+            _ => {}
+        },
+        _ => {}
+    }
+    with_interp(|interp| {
+        let cls = Object::Type(crate::builtins::class_of(a));
+        let Ok(m) = interp.load_attr_public(&cls, "__index__") else {
+            return Err(type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                a.type_name_owned()
+            )));
+        };
+        let globals = interp.builtins_dict();
+        let r = interp.call_object_with_globals(&m, std::slice::from_ref(a), &[], &globals)?;
+        let strict_sub = match &r {
+            Object::Int(_) | Object::Long(_) => return Ok(r),
+            Object::Bool(_) => true,
+            Object::Instance(inst) => matches!(
+                inst.native.get(),
+                Some(Object::Int(_) | Object::Long(_) | Object::Bool(_))
+            ),
+            _ => false,
+        };
+        if !strict_sub {
+            return Err(type_error(format!(
+                "__index__ returned non-int (type {})",
+                r.type_name_owned()
+            )));
+        }
+        interp.warn_deprecation_from_builtin(format!(
+            "__index__ returned non-int (type {}).  The ability to return an \
+             instance of a strict subclass of int is deprecated, and may be \
+             removed in a future version of Python.",
+            r.type_name_owned()
+        ))?;
+        Ok(match &r {
+            Object::Bool(b) => Object::Int(i64::from(*b)),
+            Object::Instance(inst) => match inst.native.get() {
+                Some(Object::Bool(b)) => Object::Int(i64::from(*b)),
+                Some(v) => v.clone(),
+                None => r.clone(),
+            },
+            _ => r.clone(),
+        })
+    })
+}
+
+fn unary_fast(args: &[Object], op: UnaryKind) -> Option<Result<Object, RuntimeError>> {
+    Some(Ok(match (args, op) {
+        ([Object::Int(x)], UnaryKind::Neg) => Object::Int(x.checked_neg()?),
+        ([Object::Int(x)], UnaryKind::Pos) => Object::Int(*x),
+        ([Object::Int(x)], UnaryKind::Invert) => Object::Int(!x),
+        ([Object::Float(x)], UnaryKind::Neg) => Object::Float(-x),
+        ([Object::Float(x)], UnaryKind::Pos) => Object::Float(*x),
+        _ => return None,
+    }))
+}
+
+fn compare_fast(args: &[Object], op: CompareKind) -> Option<Result<Object, RuntimeError>> {
+    use std::cmp::Ordering;
+    let ord = match args {
+        [Object::Int(x), Object::Int(y)] => Some(x.cmp(y)),
+        [Object::Float(x), Object::Float(y)] => x.partial_cmp(y),
+        _ => return None,
+    };
+    let r = match op {
+        CompareKind::Lt => ord == Some(Ordering::Less),
+        CompareKind::LtE => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
+        CompareKind::Eq => ord == Some(Ordering::Equal),
+        // (NaN is unequal to everything, itself included.)
+        CompareKind::NotEq => ord != Some(Ordering::Equal),
+        CompareKind::Gt => ord == Some(Ordering::Greater),
+        CompareKind::GtE => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+    };
+    Some(Ok(Object::Bool(r)))
+}
+
+/// The module's fast halves, which read their arguments and build a fresh
+/// result (see `pure_fast_half`).
+pub(crate) fn fast_halves() -> impl Iterator<Item = crate::leaf_builtins::Fast> {
+    BINARY_FAST.iter().chain(OTHER_FAST).map(|&(_, p)| p)
 }
 
 fn binary(args: &[Object], op: BinOpKind, name: &str) -> Result<Object, RuntimeError> {
@@ -479,28 +718,207 @@ fn itemgetter_call(args: &[Object]) -> Result<Object, RuntimeError> {
     })
 }
 
-/// `attrgetter.__call__`'s leaf half: one attribute name without dots, read
-/// off the operand as `getattr(obj, name)`'s leaf reads it (an instance's
-/// own value, a class function bound, a plain class value, a named tuple's
-/// field) when that runs no code. Anything else declines to the full body.
+/// `attrgetter.__call__`'s leaf half: each attribute name (a dotted one step
+/// by step) read off the operand as `getattr(obj, name)`'s leaf reads it
+/// (an instance's own value, a class function bound, a plain class value,
+/// a named tuple's field) when that runs no code: the one value, or the
+/// tuple of several. Anything else declines to the full body, nothing
+/// having run.
 fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Instance(inst), obj] = args else {
         return None;
     };
-    // SAFETY: a read that runs no code.
-    let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?
-        .get_hinted(0, "_attrs")?
-        .clone()
-    else {
+    // SAFETY: a view that ends with the reads, which run no code (so
+    // nothing can rebind the getter's names meanwhile).
+    let Object::Tuple(attrs) = unsafe { inst.slots.peek() }?.get_hinted(0, "_attrs")? else {
         return None;
     };
-    let [name @ Object::Str(s)] = &attrs[..] else {
+    // A named tuple's fields, at the positions remembered for this
+    // getter's names and the class's version.
+    if let Some(v) = field_memo_read(attrs, obj) {
+        return Some(Ok(v));
+    }
+    // (Names are short: a plain scan beats `memchr`'s set-up.)
+    let dotless = |name: &Object| matches!(name, Object::Str(s) if !s.as_bytes().contains(&b'.'));
+    match &attrs[..] {
+        [name] if dotless(name) => crate::Interpreter::leaf_getattr_value(obj, name).map(Ok),
+        [a, b] if dotless(a) && dotless(b) => {
+            let x = crate::Interpreter::leaf_getattr_value(obj, a)?;
+            let y = crate::Interpreter::leaf_getattr_value(obj, b)?;
+            Some(Ok(Object::new_tuple_array([x, y])))
+        }
+        names if !names.is_empty() && names.iter().all(dotless) => names
+            .iter()
+            .map(|name| crate::Interpreter::leaf_getattr_value(obj, name))
+            .collect::<Option<Vec<Object>>>()
+            .map(|values| Ok(Object::new_tuple(values))),
+        // A dotted name (`attrgetter("a.b")`): each step read in turn, its
+        // name interned as the full call's `getattr` would see it.
+        [name] => dotted_value(obj, name).map(Ok),
+        names => names
+            .iter()
+            .map(|name| dotted_value(obj, name))
+            .collect::<Option<Vec<Object>>>()
+            .map(|values| Ok(Object::new_tuple(values))),
+    }
+}
+
+/// A remembered resolution of an `attrgetter`'s names on a named tuple
+/// class: the getter's names (held, so the tuple's address stays its
+/// own), the class's version, and each name's field position.
+struct FieldMemo {
+    attrs: Object,
+    ver: u64,
+    ix: [u16; 4],
+    n: u8,
+}
+
+std::thread_local! {
+    /// [`FieldMemo`]s by the names' address, direct-mapped.
+    static FIELD_MEMO: std::cell::RefCell<[Option<FieldMemo>; 4]> =
+        const { std::cell::RefCell::new([const { None }; 4]) };
+}
+
+/// `attrgetter(*names)(obj)` of an exact named tuple's instance `obj`
+/// (default attribute access, each name a field's `_tuplegetter`): its
+/// fields, from the positions [`FIELD_MEMO`] remembers for `attrs` at the
+/// class's version (resolved and remembered on a miss, as
+/// `Interpreter::leaf_getattr_value` finds each). `None` for anything
+/// else.
+fn field_memo_read(attrs: &crate::tuple_storage::SharedTuple, obj: &Object) -> Option<Object> {
+    let Object::Instance(inst) = obj else {
         return None;
     };
-    if s.contains('.') {
+    let Some(Object::Tuple(items)) = inst.native.get() else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    if attrs.is_empty()
+        || attrs.len() > 4
+        || cls.native_kind.get() != 0
+        || crate::object::exotic_str_keys_possible()
+    {
         return None;
     }
-    crate::Interpreter::leaf_getattr_value(obj, name).map(Ok)
+    let at = attrs.as_ptr() as usize;
+    let slot = (at >> 4) & 3;
+    let ver = cls.attr_version.peek().key();
+    let pick = |ix: &[u16]| -> Option<Object> {
+        Some(match ix {
+            [i] => crate::clone_hot(items.get(usize::from(*i))?),
+            ix => Object::new_tuple(
+                ix.iter()
+                    .map(|i| items.get(usize::from(*i)).map(crate::clone_hot))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+        })
+    };
+    let hit = FIELD_MEMO
+        .try_with(|m| {
+            let m = m.try_borrow().ok()?;
+            let e = m[slot].as_ref()?;
+            let same = matches!(&e.attrs, Object::Tuple(t) if t.as_ptr() as usize == at);
+            (same && e.ver == ver).then(|| (e.ix, e.n))
+        })
+        .ok()
+        .flatten();
+    if let Some((ix, n)) = hit {
+        return pick(&ix[..usize::from(n)]);
+    }
+    if !crate::Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    let mut ix = [0u16; 4];
+    for (k, name) in attrs.iter().enumerate() {
+        let Object::Str(s) = name else {
+            return None;
+        };
+        if s.starts_with('_') || s.as_bytes().contains(&b'.') {
+            return None;
+        }
+        let Some(Object::Instance(g)) = cls.lookup(s) else {
+            return None;
+        };
+        ix[k] = u16::try_from(crate::stdlib::collections_native::tuplegetter_index(&g)?).ok()?;
+    }
+    let n = attrs.len() as u8;
+    let ver = cls.attr_version.get();
+    let _ = FIELD_MEMO.try_with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            let old = m[slot].replace(FieldMemo {
+                attrs: Object::Tuple(attrs.clone()),
+                ver,
+                ix,
+                n,
+            });
+            drop(m);
+            drop(old);
+        }
+    });
+    pick(&ix[..usize::from(n)])
+}
+
+/// `obj.a.b...` of the dotted `name` as [`attrgetter_fast`] reads it, or
+/// `None` where a step needs the full path (nothing has run by then: the
+/// steps read without running code).
+fn dotted_value(obj: &Object, name: &Object) -> Option<Object> {
+    let Object::Str(path) = name else {
+        return None;
+    };
+    if !path.as_bytes().contains(&b'.') {
+        return crate::Interpreter::leaf_getattr_value(obj, name);
+    }
+    let mut cur = obj.clone();
+    if let Some(parts) = dotted_parts(name, path.as_str()) {
+        for part in parts.iter() {
+            cur = crate::Interpreter::leaf_getattr_value(&cur, part)?;
+        }
+        return Some(cur);
+    }
+    for part in path.as_str().split('.') {
+        let part = crate::stdlib::sys::intern_name(part);
+        cur = crate::Interpreter::leaf_getattr_value(&cur, &part)?;
+    }
+    Some(cur)
+}
+
+/// The interned steps of the dotted name `path` (`name`'s text), split
+/// once: the last few dotted names seen are kept with their steps, each
+/// entry holding its name (so the address it's found by stays its own).
+fn dotted_parts(name: &Object, path: &str) -> Option<std::rc::Rc<[Object]>> {
+    type Memo = std::cell::RefCell<Vec<(Object, std::rc::Rc<[Object]>)>>;
+    thread_local! {
+        static DOTTED: Memo = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let same = |k: &Object| matches!(k, Object::Str(k) if std::ptr::eq(k.as_ptr(), path.as_ptr()));
+    let hit = DOTTED
+        .try_with(|memo| {
+            let memo = memo.try_borrow().ok()?;
+            memo.iter()
+                .find(|(k, _)| same(k))
+                .map(|(_, parts)| parts.clone())
+        })
+        .ok()
+        .flatten();
+    if hit.is_some() {
+        return hit;
+    }
+    let parts: std::rc::Rc<[Object]> = path
+        .split('.')
+        .map(crate::stdlib::sys::intern_name)
+        .collect();
+    let evicted = DOTTED
+        .try_with(|memo| {
+            let mut memo = memo.try_borrow_mut().ok()?;
+            let old = (memo.len() >= 8).then(|| memo.remove(0));
+            memo.push((name.clone(), parts.clone()));
+            old
+        })
+        .ok()
+        .flatten();
+    // (The evicted entry drops with no borrow held.)
+    drop(evicted);
+    Some(parts)
 }
 
 /// [`itemgetter_call`]'s pure fast half (the dispatch loop's leaf call):
@@ -511,42 +929,310 @@ fn itemgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Instance(inst), obj] = args else {
         return None;
     };
-    // SAFETY: a read that runs no code.
-    let Object::Tuple(items) = unsafe { inst.slots.peek() }?
-        .get_hinted(0, "_items")?
-        .clone()
+    // A subclass of one of them (a named tuple) whose `__getitem__` is
+    // still the base's own reads its payload the same way.
+    let obj = match obj {
+        Object::Instance(o) => match o.native.get() {
+            Some(native @ (Object::Tuple(_) | Object::List(_) | Object::Dict(_)))
+                if crate::Interpreter::native_payload_getitem(o) =>
+            {
+                native
+            }
+            _ => return None,
+        },
+        _ => obj,
+    };
+    // SAFETY: guard-free reads that run no code (nothing below can change
+    // the instance's slots or the operand).
+    unsafe {
+        let Object::Tuple(items) = inst.slots.peek()?.get_hinted(0, "_items")? else {
+            return None;
+        };
+        let get = |item: &Object| -> Option<Object> {
+            let index = |len: usize| -> Option<usize> {
+                let Object::Int(i) = item else {
+                    return None;
+                };
+                let len = len as i64;
+                let k = if *i < 0 { i + len } else { *i };
+                (0..len).contains(&k).then_some(k as usize)
+            };
+            match obj {
+                Object::Tuple(t) => t.get(index(t.len())?).cloned(),
+                Object::List(l) => {
+                    let v = l.peek()?;
+                    v.get(index(v.len())?).cloned()
+                }
+                Object::Dict(d) => {
+                    if matches!(item, Object::Instance(_)) {
+                        return None;
+                    }
+                    let probe = crate::object::LeafProbe::new(item)?;
+                    d.peek()?.get(&probe).cloned()
+                }
+                _ => None,
+            }
+        };
+        Some(Ok(match &items[..] {
+            [item] => get(item)?,
+            // (Two or three, the common record keys: the tuple built from
+            // an array, with no vector between.)
+            [a, b] => Object::new_tuple_array([get(a)?, get(b)?]),
+            [a, b, c] => Object::new_tuple_array([get(a)?, get(b)?, get(c)?]),
+            many => Object::new_tuple(many.iter().map(get).collect::<Option<Vec<_>>>()?),
+        }))
+    }
+}
+
+/// Which of the three classes a pure constructor builds, and the class's
+/// attribute version when it was registered (a class changed since, its
+/// `__init__` replaced say, constructs through its Python methods).
+struct GetterCtor {
+    slots: &'static [&'static str],
+    version: u64,
+}
+
+/// The exact `attrgetter`, `itemgetter` and `methodcaller` classes' pure
+/// constructors (see `TypeObject::pure_new`): `itemgetter(1)` builds its
+/// instance in place, as CPython's C constructor does, rather than running
+/// the Python `__init__` with its `*items`.
+fn register_getter_ctor(cls: &Rc<crate::types::TypeObject>) {
+    let (slots, pure): (&'static [&'static str], crate::types::PureNew) = match cls.name.as_str() {
+        "itemgetter" => (&["_items"], itemgetter_new_pure),
+        "attrgetter" => (&["_attrs"], attrgetter_new_pure),
+        "methodcaller" => (&["_name", "_args", "_kwargs"], methodcaller_new_pure),
+        _ => return,
+    };
+    let laid_out = cls.own_slot_layout().is_some_and(|layout| {
+        layout.len() == slots.len()
+            && layout
+                .iter()
+                .zip(slots)
+                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == *n))
+    });
+    let reg = Rc::new(GetterCtor {
+        slots,
+        version: cls.attr_version.get(),
+    });
+    if laid_out
+        && cls
+            .native_ext
+            .set(crate::rc_unsize!(reg => dyn std::any::Any + Send + Sync))
+            .is_ok()
+    {
+        cls.pure_new.set(Some(pure));
+    }
+}
+
+/// An instance of `cls` with `values` in its slots, laid out at once,
+/// when `cls` is the registered class unchanged since.
+fn getter_instance<const N: usize>(
+    cls: &Rc<crate::types::TypeObject>,
+    values: [Object; N],
+) -> Option<Object> {
+    let reg = cls.native_ext.get()?.downcast_ref::<GetterCtor>()?;
+    if reg.version != cls.attr_version.peek() || reg.slots.len() != N {
+        return None;
+    }
+    let layout = cls.own_slot_layout()?;
+    let inst = crate::types::PyInstance::with_slots(
+        cls.clone(),
+        crate::types::SlotStorage::from_layout_array(layout.clone(), values),
+    );
+    let obj = Object::Instance(Rc::new(inst));
+    crate::gc_trace::track(&obj);
+    Some(obj)
+}
+
+/// `itemgetter(item, *items)`.
+fn itemgetter_new_pure(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    if args.is_empty() {
+        return None;
+    }
+    getter_instance(cls, [Object::tuple_from_slice(args)])
+}
+
+/// `attrgetter(attr, *attrs)` of `str` names (anything else raises from
+/// the Python `__init__`).
+fn attrgetter_new_pure(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    if args.is_empty() || !args.iter().all(|a| matches!(a, Object::Str(_))) {
+        return None;
+    }
+    getter_instance(cls, [Object::tuple_from_slice(args)])
+}
+
+/// `methodcaller(name, *args)` of a `str` name, with no keywords.
+fn methodcaller_new_pure(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    let [name @ Object::Str(_), rest @ ..] = args else {
+        return None;
+    };
+    let kwargs = Object::Dict(Rc::new(RefCell::new(DictData::default())));
+    crate::gc_trace::track(&kwargs);
+    getter_instance(cls, [name.clone(), Object::tuple_from_slice(rest), kwargs])
+}
+
+/// A `methodcaller`'s stored name and positional arguments, read from its
+/// slots, when it stores no keywords.
+pub(crate) fn methodcaller_parts(inst: &crate::types::PyInstance) -> Option<(Object, Object)> {
+    // SAFETY: reads that run no code; the values are cloned out before
+    // anything runs.
+    unsafe {
+        inst.slots.peek().and_then(|slots| {
+            // (The keywords first: a caller that stores some declines
+            // after one read.)
+            let plain = match slots.get_hinted(2, "_kwargs")? {
+                Object::Dict(d) => d.peek()?.is_empty(),
+                _ => false,
+            };
+            if !plain {
+                return None;
+            }
+            let name = slots.get_hinted(0, "_name")?.clone();
+            let stored = slots.get_hinted(1, "_args")?.clone();
+            Some((name, stored))
+        })
+    }
+}
+
+/// A `methodcaller`'s stored name, positional arguments and keywords, read
+/// from its slots.
+fn methodcaller_fields(inst: &crate::types::PyInstance) -> Option<(Object, Object, Object)> {
+    // SAFETY: reads that run no code; the values are cloned out before
+    // anything runs.
+    unsafe {
+        inst.slots.peek().and_then(|slots| {
+            Some((
+                slots.get_hinted(0, "_name")?.clone(),
+                slots.get_hinted(1, "_args")?.clone(),
+                slots.get_hinted(2, "_kwargs")?.clone(),
+            ))
+        })
+    }
+}
+
+/// `methodcaller(name, *args, **kwargs)(obj)` of a builtin value (`str`,
+/// `list`, `dict` and the other kinds whose methods depend only on the
+/// kind and the name) whose method takes keywords: the method's body
+/// called with `obj` first, as the bound method's call would call it,
+/// with no bound method or attribute read. `None` (nothing run) for
+/// anything else.
+fn methodcaller_native_kw(
+    name: &Object,
+    stored: &Object,
+    kwargs: &Object,
+    obj: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let (Object::Str(name), Object::Tuple(stored), Object::Dict(kw)) = (name, stored, kwargs)
     else {
         return None;
     };
-    let get = |item: &Object| -> Option<Object> {
-        let index = |len: usize| -> Option<usize> {
-            let Object::Int(i) = item else {
-                return None;
-            };
-            let len = len as i64;
-            let k = if *i < 0 { i + len } else { *i };
-            (0..len).contains(&k).then_some(k as usize)
-        };
-        match obj {
-            Object::List(l) => {
-                let v = l.try_borrow().ok()?;
-                v.get(index(v.len())?).cloned()
-            }
-            Object::Tuple(t) => t.get(index(t.len())?).cloned(),
-            Object::Dict(d) => {
-                let probe = crate::object::LeafProbe::new(item)?;
-                if matches!(item, Object::Instance(_)) {
-                    return None;
-                }
-                d.try_borrow().ok()?.get(&probe).cloned()
-            }
-            _ => None,
-        }
+    crate::builtins::method_memo_tag(obj)?;
+    let Some(Object::Builtin(b)) = crate::builtins::lookup_method(obj, name) else {
+        return None;
     };
-    Some(Ok(match &items[..] {
-        [item] => get(item)?,
-        many => Object::new_tuple(many.iter().map(get).collect::<Option<Vec<_>>>()?),
-    }))
+    let ckw = b.call_kw.as_ref()?;
+    let call_kwargs = kw
+        .try_borrow()
+        .ok()?
+        .iter()
+        .map(|(k, v)| match &k.0 {
+            Object::Str(s) => Some((s.to_string(), v.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut call_args = Vec::with_capacity(stored.len() + 1);
+    call_args.push(obj.clone());
+    call_args.extend_from_slice(stored);
+    Some(ckw(&call_args, &call_kwargs))
+}
+
+/// `methodcaller(name, *args)(obj)` (`slf` the methodcaller) of a plain
+/// instance whose class's method `name` is a Python function (see
+/// `Interpreter::plain_instance_method`), with no stored keywords: the
+/// function and the stored positional arguments, which the compiled call
+/// site calls directly. `None` for anything else.
+pub(crate) fn methodcaller_target(
+    slf: &crate::types::PyInstance,
+    obj: &Object,
+) -> Option<(Rc<crate::object::PyFunction>, Object)> {
+    let (Object::Str(name), stored @ Object::Tuple(_)) = methodcaller_parts(slf)? else {
+        return None;
+    };
+    Some((
+        crate::Interpreter::plain_instance_method_named(obj, &name)?,
+        stored,
+    ))
+}
+
+/// `methodcaller(name, *args)(obj)`'s leaf half: a native value's method
+/// (`str.lower`, `dict.get`) that is itself a leaf builtin, called with
+/// `obj` and the stored arguments as the core loop's leaf call of
+/// `obj.name(*args)` calls it. `None` (nothing run) for anything else: an
+/// instance, stored keywords, a method that isn't a leaf, or arguments
+/// its leaf doesn't take.
+fn methodcaller_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(slf), obj] = args else {
+        return None;
+    };
+    // (Only the receivers `leaf_builtin_method` knows, tested first: a
+    // declined call may try the half again on its way to the full path.)
+    if !matches!(
+        obj,
+        Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::Str(_)
+            | Object::Int(_)
+            | Object::Bytes(_)
+            | Object::ByteArray(_)
+    ) {
+        return None;
+    }
+    let Some(parts) = methodcaller_parts(slf) else {
+        return methodcaller_str_kw(slf, obj);
+    };
+    let (Object::Str(name), Object::Tuple(stored)) = parts else {
+        return None;
+    };
+    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: published by the enclosing VM frame on this thread; only its
+    // method tables are read.
+    let interp = unsafe { &*ptr };
+    let method = interp.leaf_builtin_method(obj, &name)?;
+    let kind = interp.leaf_call_kind(&method)?;
+    let call = |a: &[Object]| interp.leaf_builtin_call(kind, &method, a);
+    match &stored[..] {
+        [] => call(std::slice::from_ref(obj)),
+        [a] => call(&[obj.clone(), a.clone()]),
+        [a, b] => call(&[obj.clone(), a.clone(), b.clone()]),
+        more => {
+            let mut call_args = Vec::with_capacity(more.len() + 1);
+            call_args.push(obj.clone());
+            call_args.extend_from_slice(more);
+            call(&call_args)
+        }
+    }
+}
+
+/// `methodcaller(name, **kwargs)(s)`'s leaf half for a `str` receiver
+/// and the keyword-taking `str` methods that run no Python code whatever
+/// their arguments (`split(sep=...)`, `splitlines(keepends=...)`): the
+/// method's body called directly. `None` (nothing run) for anything else.
+fn methodcaller_str_kw(
+    slf: &crate::types::PyInstance,
+    obj: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    if !matches!(obj, Object::Str(_)) {
+        return None;
+    }
+    let (name, stored, kwargs) = methodcaller_fields(slf)?;
+    let Object::Str(n) = &name else {
+        return None;
+    };
+    if !matches!(&**n, "split" | "rsplit" | "splitlines" | "expandtabs") {
+        return None;
+    }
+    methodcaller_native_kw(&name, &stored, &kwargs, obj)
 }
 
 /// `methodcaller.__call__(self, obj, /)` without a Python frame. Looks up
@@ -554,13 +1240,46 @@ fn itemgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// args/kwargs through the interpreter.
 fn methodcaller_call(args: &[Object]) -> Result<Object, RuntimeError> {
     let (slf, obj) = two_args(args, "methodcaller.__call__")?;
+    // The usual shape: the stored fields in their slots, positional
+    // arguments only, and a Python method of a plain instance, called
+    // with the instance first (no bound method, no attribute read).
+    // (The three slots are read once for every lane.)
+    let fields = match slf {
+        Object::Instance(inst) => methodcaller_fields(inst),
+        _ => None,
+    };
+    if let Some((name, stored, kwargs)) = &fields {
+        // SAFETY: a length read that runs no code.
+        let plain =
+            matches!(kwargs, Object::Dict(d) if unsafe { d.peek() }.is_some_and(|d| d.is_empty()));
+        if let (true, Object::Str(name), Object::Tuple(stored)) = (plain, name, stored) {
+            if let Some(f) = crate::Interpreter::plain_instance_method(obj, name) {
+                return with_interp(|interp| {
+                    if stored.is_empty() {
+                        return interp.call_dunder_function(f, std::slice::from_ref(obj));
+                    }
+                    let mut call_args = Vec::with_capacity(stored.len() + 1);
+                    call_args.push(obj.clone());
+                    call_args.extend_from_slice(stored);
+                    interp.call_dunder_function(f, &call_args)
+                });
+            }
+        } else if let Some(r) = methodcaller_native_kw(name, stored, kwargs, obj) {
+            return r;
+        }
+    }
     with_interp(|interp| {
-        let name = field(interp, slf, "_name")?;
+        let (name, stored_args, stored_kwargs) = match fields {
+            Some(f) => f,
+            None => (
+                field(interp, slf, "_name")?,
+                field(interp, slf, "_args")?,
+                field(interp, slf, "_kwargs")?,
+            ),
+        };
         let Object::Str(name) = &name else {
             return Err(type_error("method name must be a string"));
         };
-        let stored_args = field(interp, slf, "_args")?;
-        let stored_kwargs = field(interp, slf, "_kwargs")?;
         let call_args: Vec<Object> = match &stored_args {
             Object::Tuple(xs) => xs.to_vec(),
             _ => return Err(type_error("methodcaller '_args' must be a tuple")),
@@ -643,4 +1362,27 @@ fn compare_type_error(a: &Object, b: &Object) -> RuntimeError {
         a.type_name_owned(),
         b.type_name_owned()
     ))
+}
+
+/// A fresh `_typing._idfunc` (see `_typing_idfunc` in [`build`]).
+fn typing_idfunc() -> Object {
+    let f = Rc::new(BuiltinFn {
+        name: "_idfunc",
+        binds_instance: false,
+        call: Box::new(|a: &[Object]| match a {
+            [x] => Ok(x.clone()),
+            _ => Err(crate::error::type_error(format!(
+                "_idfunc() takes exactly one argument ({} given)",
+                a.len()
+            ))),
+        }),
+        call_kw: None,
+    });
+    crate::leaf_builtins::register_fast(&f, |a| match a {
+        [x] => Some(Ok(x.clone())),
+        _ => None,
+    });
+    let f = Object::Builtin(f);
+    crate::descr_registry::register_module(&f, "_typing");
+    f
 }

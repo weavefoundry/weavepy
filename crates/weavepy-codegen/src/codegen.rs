@@ -18,7 +18,7 @@
 
 use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, NOREG};
 use crate::ir::{condcodes::FloatCC, Alu, Block, Function, Inst, Op, Type, Value, ValueDef};
-use crate::liveness::{analyze, each_use, successors, Analysis, NO_BLOCK};
+use crate::liveness::{analyze, successors, Analysis, NO_BLOCK};
 use crate::Error;
 
 const NONE: u32 = u32::MAX;
@@ -432,12 +432,15 @@ impl<A: Asm> Gen<'_, A> {
     }
 
     fn reset(&mut self) {
-        for v in std::mem::take(&mut self.live) {
+        // (The vector keeps its room: a reset comes at every block.)
+        let mut live = std::mem::take(&mut self.live);
+        for v in live.drain(..) {
             let i = v.index();
             self.tracked[i] = false;
             self.reg_of[i] = NOREG;
             self.home_ok[i] = false;
         }
+        self.live = live;
         self.holds = [NONE; 64];
     }
 
@@ -649,8 +652,9 @@ impl<A: Asm> Gen<'_, A> {
     fn consume(&mut self, inst: Inst, at: &mut usize) {
         let mut dead = std::mem::take(&mut self.tmp);
         dead.clear();
-        let f = self.f;
-        each_use(f, inst, |v| {
+        let (s, e) = self.an.use_span[inst.index()];
+        for j in s as usize..e as usize {
+            let v = self.an.use_vals[j];
             let n = self.arg_next[*at];
             *at += 1;
             if self.tracked[v.index()] {
@@ -659,7 +663,7 @@ impl<A: Asm> Gen<'_, A> {
                     dead.push(v);
                 }
             }
-        });
+        }
         for &v in &dead {
             if self.tracked[v.index()] && self.next[v.index()] == NONE {
                 self.untrack(v);
@@ -779,10 +783,9 @@ impl<A: Asm> Gen<'_, A> {
                 }
             });
         }
-        let mut nuses = 0;
+        let nuses = self.an.uses_in(b).len();
         let mut nres = 0;
         for &inst in insts {
-            each_use(f, inst, |_| nuses += 1);
             nres += f.dfg.results(inst).len();
         }
         self.arg_next.clear();
@@ -794,7 +797,6 @@ impl<A: Asm> Gen<'_, A> {
         let mut at = nuses;
         let mut rat = nres;
         let mut call = NONE;
-        let mut occ = std::mem::take(&mut self.tmp2);
         for (k, &inst) in insts.iter().enumerate().rev() {
             let res = f.dfg.results(inst);
             rat -= res.len();
@@ -813,8 +815,7 @@ impl<A: Asm> Gen<'_, A> {
             ) {
                 call = k as u32;
             }
-            occ.clear();
-            each_use(f, inst, |v| occ.push(v));
+            let occ = self.an.uses_of(inst);
             at -= occ.len();
             for (j, &v) in occ.iter().enumerate() {
                 self.arg_next[at + j] = if self.nu_stamp[v.index()] == stamp {
@@ -823,12 +824,11 @@ impl<A: Asm> Gen<'_, A> {
                     NONE
                 };
             }
-            for &v in &occ {
+            for &v in occ {
                 self.nu[v.index()] = k as u32;
                 self.nu_stamp[v.index()] = stamp;
             }
         }
-        self.tmp2 = occ;
     }
 
     /// The first use of `v` in the block `next_uses` ran over.
@@ -1440,7 +1440,9 @@ impl<A: Asm> Gen<'_, A> {
         // Take the uses: what dies here needn't survive the call.
         let mut dead = std::mem::take(&mut self.tmp);
         dead.clear();
-        each_use(f, inst, |v| {
+        let (s, e) = self.an.use_span[inst.index()];
+        for j in s as usize..e as usize {
+            let v = self.an.use_vals[j];
             let n = self.arg_next[*at];
             *at += 1;
             if self.tracked[v.index()] {
@@ -1449,7 +1451,7 @@ impl<A: Asm> Gen<'_, A> {
                     dead.push(v);
                 }
             }
-        });
+        }
         // Save what lives on in the registers the call clobbers: in a free
         // callee-saved register, or in its slot.
         let mut survivors = std::mem::take(&mut self.tmp2);

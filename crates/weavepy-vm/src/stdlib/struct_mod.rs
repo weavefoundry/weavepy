@@ -79,6 +79,8 @@ struct CompiledFormat {
     endian: Endian,
     fields: Vec<Field>,
     size: usize,
+    /// How many values an unpack yields (padding none, a string one).
+    values: usize,
 }
 
 impl CompiledFormat {
@@ -172,10 +174,19 @@ impl CompiledFormat {
                 .filter(|s| *s <= MAX_STRUCT_SIZE)
                 .ok_or_else(|| struct_error("total struct size too long"))?;
         }
+        let values = fields
+            .iter()
+            .map(|f| match f.code {
+                'x' => 0,
+                's' | 'p' => 1,
+                _ => f.count,
+            })
+            .sum();
         Ok(Self {
             endian,
             fields,
             size,
+            values,
         })
     }
 
@@ -260,7 +271,9 @@ impl CompiledFormat {
                     for _ in 0..f.count {
                         let v = &values[idx];
                         idx += 1;
-                        encode_one(code, self.endian, v, &mut out)?;
+                        if !encode_plain(code, self.endian, v, &mut out) {
+                            encode_one(code, self.endian, v, &mut out)?;
+                        }
                     }
                 }
             }
@@ -276,6 +289,17 @@ impl CompiledFormat {
             )));
         }
         self.unpack_from_offset(buf, 0).map(|(v, _)| v)
+    }
+
+    /// [`Self::unpack`] as a tuple (see [`Self::unpack_tuple_at`]).
+    fn unpack_tuple(&self, buf: &[u8]) -> Result<Object, RuntimeError> {
+        if buf.len() != self.size {
+            return Err(struct_error(format!(
+                "unpack requires a buffer of {} bytes",
+                self.size
+            )));
+        }
+        self.unpack_tuple_at(buf, 0)
     }
 
     fn iter_unpack(&self, buf: &[u8]) -> Result<Vec<Vec<Object>>, RuntimeError> {
@@ -300,16 +324,7 @@ impl CompiledFormat {
         buf: &[u8],
         start: usize,
     ) -> Result<(Vec<Object>, usize), RuntimeError> {
-        let values = self
-            .fields
-            .iter()
-            .map(|f| match f.code {
-                'x' => 0,
-                's' | 'p' => 1,
-                _ => f.count,
-            })
-            .sum();
-        let mut out = Vec::with_capacity(values);
+        let mut out = Vec::with_capacity(self.values);
         let mut pos = start;
         for f in &self.fields {
             match f.code {
@@ -318,7 +333,7 @@ impl CompiledFormat {
                 }
                 's' => {
                     let bytes = &buf[pos..pos + f.count];
-                    out.push(Object::new_bytes(bytes.to_vec()));
+                    out.push(Object::new_bytes(bytes));
                     pos += f.count;
                 }
                 'p' => {
@@ -329,12 +344,16 @@ impl CompiledFormat {
                     let len = buf[pos] as usize;
                     let take = len.min(f.count - 1);
                     let bytes = &buf[pos + 1..pos + 1 + take];
-                    out.push(Object::new_bytes(bytes.to_vec()));
+                    out.push(Object::new_bytes(bytes));
                     pos += f.count;
                 }
                 code => {
                     for _ in 0..f.count {
-                        let (val, consumed) = decode_one(code, self.endian, &buf[pos..])?;
+                        let rest = &buf[pos..];
+                        let (val, consumed) = match decode_plain(code, self.endian, rest) {
+                            Some(plain) => plain,
+                            None => decode_one(code, self.endian, rest)?,
+                        };
                         pos += consumed;
                         out.push(val);
                     }
@@ -342,6 +361,61 @@ impl CompiledFormat {
             }
         }
         Ok((out, pos - start))
+    }
+
+    /// [`Self::unpack_from_offset`]'s values as a tuple: one or two
+    /// numbers of a single field built in place, with no list between.
+    fn unpack_tuple_at(&self, buf: &[u8], start: usize) -> Result<Object, RuntimeError> {
+        if let [f] = self.fields.as_slice() {
+            if !matches!(f.code, 'x' | 's' | 'p') && matches!(f.count, 1 | 2) {
+                let read = |at: usize| match decode_plain(f.code, self.endian, &buf[at..]) {
+                    Some(plain) => Ok(plain),
+                    None => decode_one(f.code, self.endian, &buf[at..]),
+                };
+                let (a, n) = read(start)?;
+                if f.count == 1 {
+                    return Ok(Object::new_tuple_array([a]));
+                }
+                let (b, _) = read(start + n)?;
+                return Ok(Object::new_tuple_array([a, b]));
+            }
+        }
+        if let Some(t) = self.unpack_few_at(buf, start) {
+            return Ok(t);
+        }
+        self.unpack_from_offset(buf, start)
+            .map(|(vals, _)| Object::new_tuple(vals))
+    }
+
+    /// [`Self::unpack_tuple_at`] for up to four items of codes that
+    /// [`decode_plain`] reads (`<HH`, `<IHHd`): the tuple built from the
+    /// items in place, with no vector. `None` for any other format, and
+    /// for native alignment (`@`), which may pad between items.
+    #[inline]
+    fn unpack_few_at(&self, buf: &[u8], start: usize) -> Option<Object> {
+        if matches!(self.endian, Endian::Native) {
+            return None;
+        }
+        let mut items = [Object::None, Object::None, Object::None, Object::None];
+        let mut n = 0;
+        let mut at = start;
+        for f in &self.fields {
+            for _ in 0..f.count {
+                let slot = items.get_mut(n)?;
+                let (v, size) = decode_plain(f.code, self.endian, buf.get(at..)?)?;
+                *slot = v;
+                n += 1;
+                at += size;
+            }
+        }
+        let [a, b, c, d] = items;
+        Some(match n {
+            1 => Object::new_tuple_array([a]),
+            2 => Object::new_tuple_array([a, b]),
+            3 => Object::new_tuple_array([a, b, c]),
+            4 => Object::new_tuple_array([a, b, c, d]),
+            _ => return None,
+        })
     }
 }
 
@@ -585,6 +659,124 @@ fn encode_one(
             Ok(())
         }
         _ => Err(struct_error(format!("bad char in struct format: '{code}'"))),
+    }
+}
+
+/// Whether `endian`'s byte order is little-endian on this host.
+#[inline(always)]
+fn little_endian(endian: Endian) -> bool {
+    match endian {
+        Endian::Little => true,
+        Endian::Big => false,
+        // (`=` is written as little-endian throughout this module.)
+        Endian::Standard => true,
+        Endian::Native => cfg!(target_endian = "little"),
+    }
+}
+
+/// [`decode_one`] for the fixed-width integers and floats, read straight
+/// from the buffer's first bytes: the value and its width. `None` for any
+/// other code (and for a short buffer, whose error is `decode_one`'s).
+#[inline(always)]
+fn decode_plain(code: char, endian: Endian, buf: &[u8]) -> Option<(Object, usize)> {
+    let little = little_endian(endian);
+    macro_rules! read {
+        ($t:ty) => {{
+            const N: usize = std::mem::size_of::<$t>();
+            let raw: [u8; N] = buf.get(..N)?.try_into().ok()?;
+            let value = if little {
+                <$t>::from_le_bytes(raw)
+            } else {
+                <$t>::from_be_bytes(raw)
+            };
+            (value, N)
+        }};
+    }
+    macro_rules! int {
+        ($t:ty) => {{
+            let (value, n) = read!($t);
+            (Object::Int(i64::from(value)), n)
+        }};
+    }
+    // (A native `long` is as wide as the host's.)
+    let native = matches!(endian, Endian::Native);
+    Some(match code {
+        'B' => (Object::Int(i64::from(*buf.first()?)), 1),
+        'b' => (Object::Int(i64::from(*buf.first()? as i8)), 1),
+        'H' => int!(u16),
+        'h' => int!(i16),
+        'I' => int!(u32),
+        'i' => int!(i32),
+        'L' if !native => int!(u32),
+        'l' if !native => int!(i32),
+        'q' => int!(i64),
+        'Q' => {
+            let (value, n) = read!(u64);
+            (Object::Int(i64::try_from(value).ok()?), n)
+        }
+        'd' => {
+            let (bits, n) = read!(u64);
+            let value = crate::object::tag_unpacked_nan(f64::from_bits(bits));
+            (Object::Float(value), n)
+        }
+        'f' => {
+            let (bits, n) = read!(u32);
+            let value = crate::object::tag_unpacked_nan(f64::from(f32::from_bits(bits)));
+            (Object::Float(value), n)
+        }
+        _ => return None,
+    })
+}
+
+/// [`encode_one`] for a machine integer the code's width holds, or a
+/// float under `d`, written straight to `out`: whether it was written.
+/// Anything else (another code, a value out of range, one to coerce) is
+/// `encode_one`'s, errors included.
+#[inline(always)]
+fn encode_plain(code: char, endian: Endian, value: &Object, out: &mut Vec<u8>) -> bool {
+    let little = little_endian(endian);
+    macro_rules! put {
+        ($t:ty, $value:expr) => {{
+            let Ok(value) = <$t>::try_from($value) else {
+                return false;
+            };
+            if little {
+                out.extend_from_slice(&value.to_le_bytes());
+            } else {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            true
+        }};
+    }
+    let native = matches!(endian, Endian::Native);
+    match (code, value) {
+        ('B', Object::Int(v)) => put!(u8, *v),
+        ('b', Object::Int(v)) => put!(i8, *v),
+        ('H', Object::Int(v)) => put!(u16, *v),
+        ('h', Object::Int(v)) => put!(i16, *v),
+        ('I', Object::Int(v)) => put!(u32, *v),
+        ('i', Object::Int(v)) => put!(i32, *v),
+        ('L', Object::Int(v)) if !native => put!(u32, *v),
+        ('l', Object::Int(v)) if !native => put!(i32, *v),
+        ('q', Object::Int(v)) => {
+            if little {
+                out.extend_from_slice(&v.to_le_bytes());
+            } else {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            true
+        }
+        ('Q', Object::Int(v)) => put!(u64, *v),
+        ('d', Object::Float(v)) => {
+            let bits = crate::object::untag_nan(*v).to_bits();
+            if little {
+                out.extend_from_slice(&bits.to_le_bytes());
+            } else {
+                out.extend_from_slice(&bits.to_be_bytes());
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -922,6 +1114,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         register(&mut d, "_value_codes", b_value_codes);
         register(&mut d, "pack", b_pack);
         register(&mut d, "_pack_plain", b_pack_plain);
+        register(&mut d, "_native_pack", b_native_pack);
+        register(&mut d, "_native_unpack", b_native_unpack);
+        register(&mut d, "_native_unpack_from", b_native_unpack_from);
+        register(&mut d, "_native_pack_into", b_native_pack_into);
+        register(&mut d, "_native_calcsize", b_native_calcsize);
         register(&mut d, "_clearcache", b_clearcache);
         register(&mut d, "unpack", b_unpack);
         register(&mut d, "pack_into", b_pack_into);
@@ -937,6 +1134,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("_install_struct")),
             Object::Builtin(install),
         );
+        register(&mut d, "_array_methods", array_methods);
+        register(&mut d, "_unpack_iterator_methods", unpack_iterator_methods);
+        register(&mut d, "_native_iter_unpack", b_native_iter_unpack);
+        register(&mut d, "_all_exact", all_exact);
     }
     Rc::new(PyModule {
         name: "_struct".to_owned(),
@@ -966,8 +1167,7 @@ fn register(
 thread_local! {
     /// Compiled formats by their text (CPython's `_struct` cache, flushed
     /// by `_clearcache` and bounded as CPython bounds its own).
-    static FORMATS: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<CompiledFormat>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static FORMATS: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<CompiledFormat>>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// How many compiled formats [`FORMATS`] keeps before starting over.
@@ -1004,8 +1204,7 @@ thread_local! {
     /// Compiled formats by the identity of a `Struct`'s format string
     /// (each held here, so an address names one string), most recent
     /// first: a `Struct` hands its methods the same string every call.
-    static BY_STRING: std::cell::RefCell<Vec<(crate::shared_value::SharedStr, std::rc::Rc<CompiledFormat>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static BY_STRING: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<(crate::shared_value::SharedStr, std::rc::Rc<CompiledFormat>)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
 }
 
 /// How many format strings [`BY_STRING`] remembers.
@@ -1038,6 +1237,15 @@ fn compiled_for(fmt: &crate::shared_value::SharedStr) -> Option<std::rc::Rc<Comp
 /// `struct.Struct` whose `_fmt` is a plain `str` in its own dictionary
 /// (anything else is the Python method's to serve).
 fn struct_format(recv: &Object) -> Option<std::rc::Rc<CompiledFormat>> {
+    match struct_fmt(recv)? {
+        Object::Str(fmt) => compiled_for(&fmt),
+        _ => None,
+    }
+}
+
+/// The format string of `recv` when it is an exact, initialized
+/// `struct.Struct`.
+fn struct_fmt(recv: &Object) -> Option<Object> {
     let Object::Instance(inst) = recv else {
         return None;
     };
@@ -1045,10 +1253,56 @@ fn struct_format(recv: &Object) -> Option<std::rc::Rc<CompiledFormat>> {
     if class != STRUCT_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    match inst.attr_get_str("_fmt")? {
-        Object::Str(fmt) => compiled_for(&fmt),
+    // (The name's hash computed once, its position remembered.)
+    struct FmtName {
+        hash: i64,
+        memo: crate::inst_dict::PosMemo,
+    }
+    static NAME: std::sync::OnceLock<FmtName> = std::sync::OnceLock::new();
+    let n = NAME.get_or_init(|| FmtName {
+        hash: crate::object::py_str_hash("_fmt"),
+        memo: crate::inst_dict::PosMemo::new(),
+    });
+    match inst.attr_get_memo("_fmt", n.hash, &n.memo)? {
+        fmt @ Object::Str(_) => Some(fmt),
         _ => None,
     }
+}
+
+/// `Struct.unpack_from(self, buffer, offset=0)` where the module's
+/// `unpack_from` reads in place (see [`unpack_from_fast`]), or `None` for
+/// the Python method.
+fn struct_unpack_from_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, rest) = args.split_first()?;
+    match rest {
+        [buffer] => unpack_from_fast(&[struct_fmt(recv)?, buffer.clone()]),
+        [buffer, offset] => unpack_from_fast(&[struct_fmt(recv)?, buffer.clone(), offset.clone()]),
+        _ => None,
+    }
+}
+
+/// `Struct.pack_into(self, buffer, offset, *values)` where the module's
+/// `pack_into` writes in place (see [`pack_into_fast`]), or `None` for the
+/// Python method.
+fn struct_pack_into_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, rest) = args.split_first()?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let mut all = Vec::with_capacity(args.len());
+    all.push(struct_fmt(recv)?);
+    all.extend_from_slice(rest);
+    pack_into_fast(&all)
+}
+
+/// `Struct.iter_unpack(self, buffer)` where the module's `iter_unpack`
+/// builds its iterator in place (see [`iter_unpack_fast`]), or `None` for
+/// the Python method.
+fn struct_iter_unpack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, buffer] = args else {
+        return None;
+    };
+    iter_unpack_fast(&[struct_fmt(recv)?, buffer.clone()])
 }
 
 /// `Struct.pack(self, *values)` over plain values (what `_pack_plain`
@@ -1083,8 +1337,1984 @@ fn struct_unpack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     };
     let cf = struct_format(recv)?;
-    let vals = cf.unpack(buf).ok()?;
-    Some(Ok(Object::new_tuple(vals)))
+    Some(Ok(cf.unpack_tuple(buf).ok()?))
+}
+
+pub(crate) type Fast = fn(&[Object]) -> Option<Result<Object, RuntimeError>>;
+
+/// A native method `name` for `cls`: it serves what `fast` takes and
+/// calls the Python method `orig` (the one it replaces) for everything
+/// else. With `keywords` it takes keyword arguments (for `orig`); without,
+/// it is positional only, as a special method's slot is (the subscript
+/// lanes take only such methods).
+pub(crate) fn fast_method(
+    cls: &Rc<crate::types::TypeObject>,
+    name: &'static str,
+    fast: Fast,
+    orig: Object,
+    keywords: bool,
+) -> Object {
+    // (The native keeps the class alive: its address stays its own.)
+    let class = cls.clone();
+    let fallback = move |a: &[Object], kw: &[(String, Object)]| {
+        let _ = &class;
+        let f = orig.clone();
+        let ptr = crate::vm_singletons::current_interpreter_ptr()
+            .ok_or_else(|| type_error("no active interpreter"))?;
+        // SAFETY: published by the enclosing VM frame on this thread.
+        unsafe { &mut *ptr }.call_object(f, a, kw)
+    };
+    let fallback = Rc::new(fallback);
+    let fallback_kw = fallback.clone();
+    let b = Rc::new(BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| match fast(a) {
+            Some(r) => r,
+            None => fallback(a, &[]),
+        }),
+        call_kw: keywords.then(|| -> KwCall {
+            Box::new(move |a: &[Object], kw: &[(String, Object)]| {
+                if kw.is_empty() {
+                    if let Some(r) = fast(a) {
+                        return r;
+                    }
+                }
+                fallback_kw(a, kw)
+            })
+        }),
+    });
+    crate::leaf_builtins::register_fast(&b, fast);
+    Object::Builtin(b)
+}
+
+type KwCall =
+    Box<dyn Fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError> + Send + Sync>;
+
+/// Put a [`fast_method`] in `cls`'s dictionary for each `(name, fast,
+/// original)`.
+pub(crate) fn install_fast_methods<const N: usize>(
+    cls: &Rc<crate::types::TypeObject>,
+    methods: [(&'static str, Fast, Object); N],
+) {
+    for (name, fast, orig) in methods {
+        let method = fast_method(cls, name, fast, orig, true);
+        cls.dict
+            .borrow_mut()
+            .insert(DictKey(Object::from_static(name)), method);
+    }
+    cls.bump_attr_version();
+}
+
+// ---------------------------------------------------------------------
+// `array.array` item access. The class is Python (`array_mod.py`, over a
+// `bytearray` of packed items); its item methods are served here for the
+// plain cases, as CPython's C type serves them, and fall back to the
+// Python methods for everything else (other index and value types, every
+// error).
+
+/// An `array.array` instance's typecode and buffer.
+fn array_parts(recv: &Object) -> Option<(u8, Rc<RefCell<Vec<u8>>>)> {
+    with_array(recv, |typecode, buf| Some((typecode, buf.clone())))
+}
+
+/// The slot layouts of the `array` class and its iterator class (their
+/// addresses), set when `_array_methods` serves them: an instance laid out
+/// over one of these has its slots at known places.
+static ARRAY_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_ITER_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNPACK_ITER_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The `unpack_iterator` class's address and its native `__next__`'s, set
+/// when `_unpack_iterator_methods` serves them (see [`unpack_iter_items`]).
+static UNPACK_ITER_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNPACK_ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `inst`'s slot values when it is laid out over the layout `known` names.
+fn known_slots<'a>(
+    inst: &crate::types::PyInstance,
+    slots: &'a crate::types::SlotStorage,
+    known: &std::sync::atomic::AtomicUsize,
+) -> Option<&'a [Object]> {
+    let layout = inst.cls_raw().own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(layout)
+        != known.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    slots.values_for_layout(layout)
+}
+
+/// `f` on an `array.array` instance's typecode and buffer, the slots read
+/// in place.
+fn with_array<R>(
+    recv: &Object,
+    f: impl FnOnce(u8, &Rc<RefCell<Vec<u8>>>) -> Option<R>,
+) -> Option<R> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let slots = inst.slots.try_borrow().ok()?;
+    let (code, buf) = match known_slots(inst, &slots, &ARRAY_LAYOUT) {
+        Some(values) => (values.first()?, values.get(3)?),
+        None => (
+            slots.get_hinted(0, "_typecode")?,
+            slots.get_hinted(3, "_buf")?,
+        ),
+    };
+    match (code, buf) {
+        (Object::Str(s), Object::ByteArray(b)) if s.len() == 1 => f(s.as_bytes()[0], b),
+        _ => None,
+    }
+}
+
+/// The size in bytes of a numeric typecode's items (the unicode arrays,
+/// whose items are characters, are the Python methods').
+fn array_item_size(typecode: u8) -> Option<usize> {
+    Some(match typecode {
+        b'b' | b'B' => 1,
+        b'h' | b'H' => 2,
+        b'i' | b'I' | b'f' => 4,
+        b'l' | b'L' => std::mem::size_of::<std::ffi::c_long>(),
+        b'q' | b'Q' | b'd' => 8,
+        _ => return None,
+    })
+}
+
+/// The item packed in `raw` (its typecode's size, native order), when it
+/// is a machine int or a float.
+fn array_item_read(typecode: u8, raw: &[u8]) -> Option<Object> {
+    let signed = |raw: &[u8]| match raw.len() {
+        4 => Some(i64::from(i32::from_ne_bytes(raw.try_into().ok()?))),
+        8 => Some(i64::from_ne_bytes(raw.try_into().ok()?)),
+        _ => None,
+    };
+    let unsigned = |raw: &[u8]| match raw.len() {
+        4 => Some(i64::from(u32::from_ne_bytes(raw.try_into().ok()?))),
+        // (One past the machine range is a big int: the Python method's.)
+        8 => i64::try_from(u64::from_ne_bytes(raw.try_into().ok()?)).ok(),
+        _ => None,
+    };
+    Some(match typecode {
+        b'b' => Object::Int(i64::from(raw[0] as i8)),
+        b'B' => Object::Int(i64::from(raw[0])),
+        b'h' => Object::Int(i64::from(i16::from_ne_bytes(raw.try_into().ok()?))),
+        b'H' => Object::Int(i64::from(u16::from_ne_bytes(raw.try_into().ok()?))),
+        b'i' | b'l' | b'q' => Object::Int(signed(raw)?),
+        b'I' | b'L' | b'Q' => Object::Int(unsigned(raw)?),
+        b'f' => Object::Float(f64::from(f32::from_ne_bytes(raw.try_into().ok()?))),
+        b'd' => Object::Float(f64::from_ne_bytes(raw.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+/// `value` packed as an item of `typecode` into `out`: its size, for a
+/// plain `int` in the item's range or a `float` the item holds (a `float`
+/// too large for an `'f'` item, like every other value, is the Python
+/// method's, which converts or refuses it as CPython's setters do).
+fn array_item_write(typecode: u8, value: &Object, out: &mut [u8; 8]) -> Option<usize> {
+    let size = array_item_size(typecode)?;
+    match (typecode, value) {
+        (b'f', Object::Float(v)) => {
+            let narrow = *v as f32;
+            if narrow.is_infinite() && v.is_finite() {
+                return None;
+            }
+            out[..4].copy_from_slice(&narrow.to_ne_bytes());
+        }
+        (b'd', Object::Float(v)) => out.copy_from_slice(&v.to_ne_bytes()),
+        // An int (or bool) stored in a float array: its `float()`, as the
+        // setter converts it (and narrowed from that for `'f'`).
+        (b'f' | b'd', Object::Int(_) | Object::Bool(_)) => {
+            let v = match value {
+                Object::Int(i) => *i as f64,
+                _ => f64::from(u8::from(matches!(value, Object::Bool(true)))),
+            };
+            return array_item_write(typecode, &Object::Float(v), out);
+        }
+        (_, Object::Bool(b)) => {
+            return array_item_write(typecode, &Object::Int(i64::from(*b)), out);
+        }
+        (b'b' | b'h' | b'i' | b'l' | b'q', Object::Int(v)) => {
+            let bits = 8 * size as u32;
+            if bits < 64 && !(-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(v) {
+                return None;
+            }
+            out[..size].copy_from_slice(low_bytes(&v.to_ne_bytes(), size));
+        }
+        (b'B' | b'H' | b'I' | b'L' | b'Q', Object::Int(v)) => {
+            let bits = 8 * size as u32;
+            if *v < 0 || (bits < 64 && *v >= (1i64 << bits)) {
+                return None;
+            }
+            out[..size].copy_from_slice(low_bytes(&v.to_ne_bytes(), size));
+        }
+        _ => return None,
+    }
+    Some(size)
+}
+
+/// The `size` low-order bytes of a native-order 64-bit value, in native
+/// order.
+fn low_bytes(bytes: &[u8; 8], size: usize) -> &[u8] {
+    if cfg!(target_endian = "big") {
+        &bytes[8 - size..]
+    } else {
+        &bytes[..size]
+    }
+}
+
+/// The class `_array_methods` served last (its address): slices of its own
+/// instances are built natively.
+static ARRAY_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The byte range `sl` names in an array of `size`-byte items holding
+/// `len` bytes, for a slice with plain bounds and a step of one.
+fn array_byte_run(sl: &crate::object::PySlice, len: usize, size: usize) -> Option<(usize, usize)> {
+    if ![&sl.start, &sl.stop, &sl.step]
+        .iter()
+        .all(|v| matches!(v, Object::None | Object::Int(_)))
+    {
+        return None;
+    }
+    let (start, stop, step, _) = crate::adjust_slice((len / size) as i64, sl).ok()?;
+    if step != 1 {
+        return None;
+    }
+    let lo = start as usize * size;
+    Some((lo, (stop as usize * size).max(lo)))
+}
+
+/// The seven slot values of an instance of the `array` class itself
+/// (`_typecode`, `_fmt`, `_itemsize`, `_buf`, `_kind`, `_lo`, `_hi`), read
+/// in place when it is laid out over the class's layout with all of them
+/// set.
+fn array_values<'a>(
+    inst: &crate::types::PyInstance,
+    slots: &'a crate::types::SlotStorage,
+) -> Option<&'a [Object; 7]> {
+    if std::ptr::from_ref(inst.cls_raw()) as usize
+        != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let values: &[Object; 7] = known_slots(inst, slots, &ARRAY_LAYOUT)?.try_into().ok()?;
+    (!values.iter().any(|v| matches!(v, Object::Unbound))).then_some(values)
+}
+
+/// A new instance of the `array` class with `values`' fields (see
+/// [`array_values`]) over the bytes `run`, laid out as `_make_array` lays
+/// one out (its slots written at once, in the class's layout).
+fn array_over(
+    inst: &crate::types::PyInstance,
+    values: &[Object; 7],
+    run: Object,
+) -> Option<Object> {
+    let layout = inst.cls_raw().own_slot_layout()?;
+    let out = [
+        values[0].clone(),
+        values[1].clone(),
+        values[2].clone(),
+        run,
+        values[4].clone(),
+        values[5].clone(),
+        values[6].clone(),
+    ];
+    Some(Object::Instance(Rc::new(
+        crate::types::PyInstance::with_slots(
+            inst.cls(),
+            crate::types::SlotStorage::from_layout_array(layout.clone(), out),
+        ),
+    )))
+}
+
+/// The numeric typecode and buffer among [`array_values`]' fields.
+fn array_code_buf(values: &[Object; 7]) -> Option<(u8, &Rc<RefCell<Vec<u8>>>)> {
+    match (&values[0], &values[3]) {
+        (Object::Str(code), Object::ByteArray(buf)) => match code.as_bytes() {
+            [typecode] if array_item_size(*typecode).is_some() => Some((*typecode, buf)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `a[i:j]` or `a[i:j:k]` of an instance of the `array` class itself: a
+/// new array over a copy of the run's bytes, or of the stepped items'.
+fn array_slice_fast(recv: &Object, sl: &crate::object::PySlice) -> Option<Object> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let slots = inst.slots.try_borrow().ok()?;
+    let values = array_values(inst, &slots)?;
+    let (typecode, buf) = array_code_buf(values)?;
+    let size = array_item_size(typecode)?;
+    let run = {
+        let buf = buf.try_borrow().ok()?;
+        if let Some((lo, hi)) = array_byte_run(sl, buf.len(), size) {
+            Object::new_bytearray(&buf[lo..hi])
+        } else {
+            if ![&sl.start, &sl.stop, &sl.step]
+                .iter()
+                .all(|v| matches!(v, Object::None | Object::Int(_)))
+            {
+                return None;
+            }
+            let (start, _, step, count) =
+                crate::adjust_slice((buf.len() / size) as i64, sl).ok()?;
+            let mut out = Vec::with_capacity(count as usize * size);
+            let mut at = start;
+            for _ in 0..count {
+                let lo = usize::try_from(at).ok()? * size;
+                out.extend_from_slice(buf.get(lo..lo + size)?);
+                at += step;
+            }
+            Object::new_bytearray(out)
+        }
+    };
+    array_over(inst, values, run)
+}
+
+/// `array(typecode)` or `array(typecode, items)` of a list of plain ints
+/// or floats that the typecode holds, for a numeric typecode and the
+/// `array` class itself while its `__new__` and `__init__` are the
+/// module's own (a verdict kept per class version): the instance laid
+/// out as `_setup` lays one out, over the packed items, as `__new__`
+/// leaves it. `None` for any other call (a `'u'` or `'w'` array, which
+/// may warn, another initializer, a value out of range), or while a
+/// tracer or profiler would see the methods.
+fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    let (code, items) = match args {
+        [Object::Str(code)] => (code, None),
+        [Object::Str(code), items @ (Object::List(_)
+        | Object::Tuple(_)
+        | Object::Bytes(_)
+        | Object::ByteArray(_)
+        | Object::Instance(_))] => (code, Some(items)),
+        _ => return None,
+    };
+    let [typecode] = *code.as_bytes() else {
+        return None;
+    };
+    let size = array_item_size(typecode)?;
+    if Rc::as_ptr(cls) as usize != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::trace::any_observers_active()
+    {
+        return None;
+    }
+    let own = |name: &str| match cls.dict.borrow().get(&crate::object::StrKey(name)) {
+        Some(Object::Function(f)) => f.code().qualname == format!("array.{name}"),
+        Some(Object::StaticMethod(m)) => {
+            matches!(m.func(), Object::Function(f) if f.code().qualname == format!("array.{name}"))
+        }
+        _ => false,
+    };
+    if !cls.memo_verdict(crate::types::Verdict::ArrayPlainNew, "", || {
+        own("__new__") && own("__init__")
+    }) {
+        return None;
+    }
+    let layout = cls.own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(layout)
+        != ARRAY_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut pack_all = |items: &[Object]| -> Option<()> {
+        buf.reserve(items.len() * size);
+        let mut packed = [0u8; 8];
+        for v in items {
+            let n = array_item_write(typecode, v, &mut packed)?;
+            buf.extend_from_slice(&packed[..n]);
+        }
+        Some(())
+    };
+    match items {
+        Some(Object::List(items)) => pack_all(&items.try_borrow().ok()?)?,
+        Some(Object::Tuple(items)) => pack_all(items)?,
+        // Whole items' bytes, as `frombytes` takes them (a ragged length
+        // is the method's error to raise).
+        Some(Object::Bytes(data)) if data.len() % size == 0 => buf = data.to_vec(),
+        Some(Object::ByteArray(data)) => {
+            let data = data.try_borrow().ok()?;
+            if data.len() % size != 0 {
+                return None;
+            }
+            buf = data.clone();
+        }
+        // An array of the same typecode: a copy of its bytes.
+        Some(Object::Instance(source)) => {
+            let slots = source.slots.try_borrow().ok()?;
+            let (other, data) = array_code_buf(array_values(source, &slots)?)?;
+            if other != typecode {
+                return None;
+            }
+            buf = data.try_borrow().ok()?.clone();
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    // (`_KINDS` and `_INT_RANGES`: an int's range by width and sign.)
+    let (kind, lo, hi) = match typecode {
+        b'f' | b'd' => (1, Object::Int(0), Object::Int(0)),
+        _ => {
+            let shift = 64 - 8 * size as u32;
+            if typecode.is_ascii_lowercase() {
+                (
+                    0,
+                    Object::Int(i64::MIN >> shift),
+                    Object::Int(i64::MAX >> shift),
+                )
+            } else if shift == 0 {
+                (
+                    0,
+                    Object::Int(0),
+                    Object::Long(Rc::new(num_bigint::BigInt::from(u64::MAX))),
+                )
+            } else {
+                (0, Object::Int(0), Object::Int((1i64 << (8 * size)) - 1))
+            }
+        }
+    };
+    let values = [
+        Object::Str(code.clone()),
+        Object::Str(code.clone()),
+        Object::Int(size as i64),
+        Object::new_bytearray(buf),
+        Object::Int(kind),
+        lo,
+        hi,
+    ];
+    Some(Object::Instance(Rc::new(
+        crate::types::PyInstance::with_slots(
+            cls.clone(),
+            crate::types::SlotStorage::from_layout_array(layout.clone(), values),
+        ),
+    )))
+}
+
+/// `a.__copy__()` (`copy.copy(a)`) of an instance of the `array` class
+/// itself with a numeric typecode: a new array over a copy of its bytes.
+fn array_copy_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    let slots = inst.slots.try_borrow().ok()?;
+    let values = array_values(inst, &slots)?;
+    let (_, buf) = array_code_buf(values)?;
+    let run = Object::new_bytearray(buf.try_borrow().ok()?.as_slice());
+    array_over(inst, values, run).map(Ok)
+}
+
+/// `a + b` of two instances of the `array` class itself with one numeric
+/// typecode: a new array over both runs of bytes. (Anything else is the
+/// Python method's, which raises for another typecode or type.)
+fn array_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(a), Object::Instance(b)] = args else {
+        return None;
+    };
+    let (sa, sb) = (a.slots.try_borrow().ok()?, b.slots.try_borrow().ok()?);
+    let (va, vb) = (array_values(a, &sa)?, array_values(b, &sb)?);
+    let ((ca, ba), (cb, bb)) = (array_code_buf(va)?, array_code_buf(vb)?);
+    if ca != cb {
+        return None;
+    }
+    let run = {
+        let (x, y) = (ba.try_borrow().ok()?, bb.try_borrow().ok()?);
+        let mut joined = Vec::with_capacity(x.len() + y.len());
+        joined.extend_from_slice(&x);
+        joined.extend_from_slice(&y);
+        Object::new_bytearray(joined)
+    };
+    array_over(a, va, run).map(Ok)
+}
+
+/// The class version [`unpack_iter_items`] last found the module's own
+/// `unpack_iterator` class keeping its own `__iter__` and native
+/// `__next__` at.
+static UNPACK_ITEMS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The chunks still to come of an `unpack_iterator` whose class keeps its
+/// own `__iter__` and native `__next__`, as stepping it to its end would
+/// give them, for the containers that collect an iterable
+/// (`list(struct.iter_unpack(...))`): read in one pass, the iterator left
+/// at its end. `None` (the iterator untouched) for anything else.
+pub(crate) fn unpack_iter_items(recv: &Object) -> Option<Vec<Object>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Object::Instance(it) = recv else {
+        return None;
+    };
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != UNPACK_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    // (Both looked up once per class version.)
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != UNPACK_ITEMS_VER.load(Relaxed) {
+        match cls.lookup("__iter__") {
+            Some(Object::Function(f)) if f.code().qualname == "unpack_iterator.__iter__" => {}
+            _ => return None,
+        }
+        match cls.lookup("__next__") {
+            Some(Object::Builtin(b))
+                if Rc::as_ptr(&b) as usize == UNPACK_ITER_NEXT.load(Relaxed) => {}
+            _ => return None,
+        }
+        if ver != 0 && !crate::gil::free_threading_enabled() {
+            UNPACK_ITEMS_VER.store(ver, Relaxed);
+        }
+    }
+    let layout = cls.own_slot_layout().filter(|layout| {
+        crate::shared_value::SharedSlice::word(layout) == UNPACK_ITER_LAYOUT.load(Relaxed)
+    })?;
+    let mut slots = it.slots.try_borrow_mut().ok()?;
+    let [Object::Str(fmt), buffer, _, Object::Int(offset), Object::Int(len)] =
+        slots.values_for_layout_mut(layout)?
+    else {
+        return None;
+    };
+    let cf = compiled_for(fmt)?;
+    let (start, end) = (usize::try_from(*offset).ok()?, usize::try_from(*len).ok()?);
+    if cf.size == 0 {
+        return None;
+    }
+    let read = |buf: &[u8]| -> Option<Vec<Object>> {
+        if end > buf.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(end.saturating_sub(start) / cf.size);
+        let mut at = start;
+        while at < end {
+            if at.checked_add(cf.size)? > buf.len() {
+                return None;
+            }
+            out.push(cf.unpack_tuple_at(buf, at).ok()?);
+            at += cf.size;
+        }
+        Some(out)
+    };
+    let items = match &*buffer {
+        Object::Bytes(b) => read(b)?,
+        Object::ByteArray(b) => read(&b.try_borrow().ok()?)?,
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            mv.with_bytes(read)?
+        }
+        _ => return None,
+    };
+    if start < end {
+        *offset += (items.len() * cf.size) as i64;
+    }
+    // (At its end: the buffer's export ends, as the step that finds the
+    // end ends it.)
+    if !matches!(buffer, Object::Bytes(_)) {
+        *buffer = Object::new_bytes(Vec::new());
+    }
+    Some(items)
+}
+
+/// The items of an instance of the `array` class itself (whose `__iter__`
+/// is its own), as iterating it would give them, for the containers that
+/// collect an iterable (`list(a)`, `tuple(a)`, `sorted(a)`).
+pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
+    if !iterates_as_array(recv) {
+        return None;
+    }
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        buf.chunks_exact(size)
+            .map(|raw| array_item_read(typecode, raw))
+            .collect()
+    })
+}
+
+/// Whether `recv` is an instance of the `array` class itself whose
+/// `__iter__` is its own (nothing has replaced it).
+fn iterates_as_array(recv: &Object) -> bool {
+    let Object::Instance(inst) = recv else {
+        return false;
+    };
+    if std::ptr::from_ref(inst.cls_raw()) as usize
+        != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    matches!(
+        inst.cls_raw().lookup("__iter__"),
+        Some(Object::Function(f)) if f.code().qualname == "array.__iter__"
+    )
+}
+
+/// `sum(a, start)` of an array of machine ints (as [`array_items`] would
+/// give them) and an `int` start whose total fits a machine int: added
+/// off the buffer, with no item built. `None` for anything else (a float
+/// or unicode array, an item or total past the machine range).
+pub(crate) fn array_int_sum(recv: &Object, start: &Object) -> Option<Object> {
+    let Object::Int(start) = start else {
+        return None;
+    };
+    if !iterates_as_array(recv) {
+        return None;
+    }
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        let mut total = i128::from(*start);
+        for raw in buf.chunks_exact(size) {
+            let Object::Int(v) = array_item_read(typecode, raw)? else {
+                return None;
+            };
+            total += i128::from(v);
+        }
+        Some(Object::Int(i64::try_from(total).ok()?))
+    })
+}
+
+/// The typecode and buffer of an instance of the `array` class or of a
+/// subclass of it (the methods below read the buffer itself, as
+/// CPython's C methods do, whatever a subclass overrides).
+fn array_instance_parts(recv: &Object) -> Option<(u8, Rc<RefCell<Vec<u8>>>)> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let array = ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed);
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != array
+        && !cls
+            .mro
+            .borrow()
+            .iter()
+            .any(|t| Rc::as_ptr(t) as usize == array)
+    {
+        return None;
+    }
+    array_parts(recv)
+}
+
+/// `on_match(i)` for each item of a numeric array equal to the plain
+/// number `value`, in order, until it answers `true`. `None` (having
+/// called nothing that matters) when the array or the value isn't one
+/// the comparison settles natively.
+fn array_matches(
+    recv: &Object,
+    value: &Object,
+    mut on_match: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    if !matches!(value, Object::Int(_) | Object::Float(_) | Object::Bool(_)) {
+        return None;
+    }
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let buf = buf.try_borrow().ok()?;
+    // (A caller's answer counts only when the whole scan settles: an
+    // item this can't read, or compare, declines it.)
+    for (i, raw) in buf.chunks_exact(size).enumerate() {
+        let item = array_item_read(typecode, raw)?;
+        let equal = match (&item, value) {
+            (Object::Int(x), Object::Int(y)) => x == y,
+            (Object::Float(x), Object::Float(y)) => x == y,
+            _ => crate::plain_compare(&item, value, weavepy_compiler::CompareKind::Eq)?,
+        };
+        if equal && on_match(i) {
+            break;
+        }
+    }
+    Some(())
+}
+
+/// The array class's native `__contains__` (its address), and the class
+/// version at which the class was last found to keep it.
+static ARRAY_CONTAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_CONTAINS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `item in a` for the membership test in compiled code: a plain number
+/// in an instance of the `array` class itself, while the class keeps its
+/// native `__contains__`. `None` for anything else.
+pub(crate) fn array_contains_leaf(
+    inst: &crate::types::PyInstance,
+    recv: &Object,
+    item: &Object,
+) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != ARRAY_CONTAINS_VER.load(Relaxed) {
+        let want = ARRAY_CONTAINS.load(Relaxed);
+        if want == 0
+            || !matches!(cls.lookup("__contains__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want)
+        {
+            return None;
+        }
+        ARRAY_CONTAINS_VER.store(ver, Relaxed);
+    }
+    let mut found = false;
+    array_matches(recv, item, |_| {
+        found = true;
+        true
+    })?;
+    Some(found)
+}
+
+/// The addresses of the native `__getitem__` and `__len__` installed on
+/// the array class, and the class version both were last found at.
+static ARRAY_GETITEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_GETITEM_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The values of an instance of the `array` class itself while its
+/// `__getitem__` and `__len__` are the native ones: its numeric typecode
+/// and its buffer, viewed in place.
+///
+/// # Safety
+///
+/// No code runs while the views are held.
+#[inline(always)]
+unsafe fn array_native_view(inst: &crate::types::PyInstance) -> Option<(u8, &[u8])> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != ARRAY_GETITEM_VER.load(Relaxed) {
+        array_getitem_still_native(cls, ver)?;
+    }
+    let layout = cls.own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(layout) != ARRAY_LAYOUT.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: the caller's contract; the array and its buffer are
+    // distinct objects.
+    let values = unsafe { inst.slots.peek() }?.values_for_layout(layout)?;
+    let (Some(Object::Str(code)), Some(Object::ByteArray(buf))) = (values.first(), values.get(3))
+    else {
+        return None;
+    };
+    let [typecode] = code.as_bytes() else {
+        return None;
+    };
+    // SAFETY: as above.
+    Some((*typecode, unsafe { buf.peek() }?))
+}
+
+/// `len(a)` of an instance of the `array` class itself while its
+/// `__len__` is the native one. `None` for anything else.
+#[inline]
+pub(crate) fn array_len_lane(inst: &crate::types::PyInstance) -> Option<i64> {
+    // SAFETY: nothing runs code below.
+    let (typecode, buf) = unsafe { array_native_view(inst) }?;
+    Some((buf.len() / array_item_size(typecode)?) as i64)
+}
+
+/// `a[i]` of an instance of the `array` class itself while its
+/// `__getitem__` is the native one, for a numeric item at a plain index
+/// in range: the item read off the buffer, as the method reads it.
+/// `None`, touching nothing, for anything else (an index out of range
+/// included, whose error is the full subscript's).
+#[inline]
+pub(crate) fn array_index_lane(inst: &crate::types::PyInstance, index: i64) -> Option<Object> {
+    // SAFETY: nothing runs code below.
+    let (typecode, buf) = unsafe { array_native_view(inst) }?;
+    let at = if index < 0 {
+        index.checked_add((buf.len() / array_item_size(typecode)?) as i64)?
+    } else {
+        index
+    };
+    array_item_at(typecode, buf, usize::try_from(at).ok()?)?
+}
+
+#[cold]
+#[inline(never)]
+fn array_getitem_still_native(cls: &crate::types::TypeObject, ver: u64) -> Option<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let native = |name: &str, want: usize| {
+        want != 0
+            && matches!(cls.lookup(name), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want)
+    };
+    if ver == 0
+        || crate::gil::free_threading_enabled()
+        || !native("__getitem__", ARRAY_GETITEM.load(Relaxed))
+        || !native("__len__", ARRAY_LEN.load(Relaxed))
+    {
+        return None;
+    }
+    ARRAY_GETITEM_VER.store(ver, Relaxed);
+    Some(())
+}
+
+/// `v in a` for a plain number.
+fn array_contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let mut found = false;
+    array_matches(recv, value, |_| {
+        found = true;
+        true
+    })?;
+    Some(Ok(Object::Bool(found)))
+}
+
+/// `a.count(v)` for a plain number.
+fn array_count_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let mut n = 0i64;
+    array_matches(recv, value, |_| {
+        n += 1;
+        false
+    })?;
+    Some(Ok(Object::Int(n)))
+}
+
+/// The first index of the plain number `value` in `recv`.
+fn array_first_index(recv: &Object, value: &Object) -> Option<Option<usize>> {
+    let mut at = None;
+    array_matches(recv, value, |i| {
+        at = Some(i);
+        true
+    })?;
+    Some(at)
+}
+
+/// `a.index(v)` for a plain number the array holds (a miss, and the
+/// bounded forms, are the Python method's).
+fn array_index_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let at = array_first_index(recv, value)??;
+    Some(Ok(Object::Int(at as i64)))
+}
+
+/// The bytes `lo..hi` of an unexported array's buffer removed.
+fn array_drain(buf: &Rc<RefCell<Vec<u8>>>, lo: usize, hi: usize) -> Option<()> {
+    if crate::object::bytearray_is_exported(buf) {
+        return None;
+    }
+    buf.try_borrow_mut().ok()?.drain(lo..hi);
+    Some(())
+}
+
+/// `a.remove(v)` for a plain number the array holds, while no view of
+/// it is exported.
+fn array_remove_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let at = array_first_index(recv, value)??;
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    array_drain(&buf, at * size, at * size + size)?;
+    Some(Ok(Object::None))
+}
+
+/// `a.pop()` and `a.pop(i)` for a plain index in range, while no view
+/// of the array is exported.
+fn array_pop_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, index) = match args {
+        [recv] => (recv, -1),
+        [recv, Object::Int(i)] => (recv, *i),
+        _ => return None,
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let (off, item) = {
+        let b = buf.try_borrow().ok()?;
+        let n = (b.len() / size) as i64;
+        let at = if index < 0 { index + n } else { index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        (off, array_item_read(typecode, &b[off..off + size])?)
+    };
+    array_drain(&buf, off, off + size)?;
+    Some(Ok(item))
+}
+
+/// `a.insert(i, v)` for a plain index and a plain value the item holds,
+/// while no view of the array is exported.
+fn array_insert_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, Object::Int(index), value] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let mut packed = [0u8; 8];
+    let size = array_item_write(typecode, value, &mut packed)?;
+    if crate::object::bytearray_is_exported(&buf) {
+        return None;
+    }
+    let mut b = buf.try_borrow_mut().ok()?;
+    let n = (b.len() / size) as i64;
+    let at = if *index < 0 {
+        (*index + n).max(0)
+    } else {
+        (*index).min(n)
+    };
+    let off = at as usize * size;
+    b.splice(off..off, packed[..size].iter().copied());
+    Some(Ok(Object::None))
+}
+
+/// `del a[i]` for a plain index in range and `del a[i:j]`, while no view
+/// of the array is exported.
+fn array_delitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, key] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let len = buf.try_borrow().ok()?.len();
+    let (lo, hi) = match key {
+        Object::Int(i) => {
+            let n = (len / size) as i64;
+            let at = if *i < 0 { *i + n } else { *i };
+            if !(0..n).contains(&at) {
+                return None;
+            }
+            (at as usize * size, at as usize * size + size)
+        }
+        Object::Slice(sl) => array_byte_run(sl, len, size)?,
+        _ => return None,
+    };
+    array_drain(&buf, lo, hi)?;
+    Some(Ok(Object::None))
+}
+
+/// `a.extend(b)` for another array of the same typecode, while no view
+/// of `a` is exported.
+fn array_extend_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, other] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let (other_code, source) = array_instance_parts(other)?;
+    if typecode != other_code || crate::object::bytearray_is_exported(&buf) {
+        return None;
+    }
+    // (`a.extend(a)` reads its own bytes first.)
+    let data = source.try_borrow().ok()?.clone();
+    buf.try_borrow_mut().ok()?.extend_from_slice(&data);
+    Some(Ok(Object::None))
+}
+
+/// `a.reverse()` of a numeric array: its items swapped end for end, in
+/// place.
+fn array_reverse_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_instance_parts(recv)?;
+    let size = array_item_size(typecode)?;
+    let mut b = buf.try_borrow_mut().ok()?;
+    let n = b.len() / size;
+    for i in 0..n / 2 {
+        let (lo, hi) = (i * size, (n - 1 - i) * size);
+        for k in 0..size {
+            b.swap(lo + k, hi + k);
+        }
+    }
+    Some(Ok(Object::None))
+}
+
+/// `a.tobytes()`: a copy of the buffer.
+fn array_tobytes_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (_, buf) = array_instance_parts(recv)?;
+    let bytes = Object::new_bytes(buf.try_borrow().ok()?.as_slice());
+    Some(Ok(bytes))
+}
+
+/// Whether two arrays of the `array` class itself with one numeric
+/// typecode hold equal items: ints by their bytes, floats by value (a
+/// NaN equals nothing, the zeros equal each other).
+fn array_items_equal(a: &Object, b: &Object) -> Option<bool> {
+    let (typecode, x) = array_instance_parts(a)?;
+    let (other_code, y) = array_instance_parts(b)?;
+    if typecode != other_code {
+        return None;
+    }
+    array_item_size(typecode)?;
+    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    Some(match typecode {
+        b'f' => {
+            let (p, q) = (x.as_chunks::<4>().0, y.as_chunks::<4>().0);
+            x.len() == y.len()
+                && p.iter()
+                    .zip(q)
+                    .all(|(p, q)| f32::from_ne_bytes(*p) == f32::from_ne_bytes(*q))
+        }
+        b'd' => {
+            let (p, q) = (x.as_chunks::<8>().0, y.as_chunks::<8>().0);
+            x.len() == y.len()
+                && p.iter()
+                    .zip(q)
+                    .all(|(p, q)| f64::from_ne_bytes(*p) == f64::from_ne_bytes(*q))
+        }
+        _ => *x == *y,
+    })
+}
+
+/// `a == b` of two arrays (see [`array_items_equal`]).
+fn array_eq_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    array_items_equal(a, b).map(|eq| Ok(Object::Bool(eq)))
+}
+
+/// `a != b` of two arrays (see [`array_items_equal`]).
+fn array_ne_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    array_items_equal(a, b).map(|eq| Ok(Object::Bool(!eq)))
+}
+
+/// An item of a numeric array, for [`array_order`]'s comparisons.
+#[derive(Clone, Copy)]
+enum ArrayNum {
+    Int(i128),
+    Float(f64),
+}
+
+/// The item `raw` holds in an array of `typecode` (a numeric one).
+// (A C `long` is 64 bits wide on some targets and 32 on others.)
+#[allow(clippy::useless_conversion)]
+fn array_num(typecode: u8, raw: &[u8]) -> Option<ArrayNum> {
+    use ArrayNum::{Float, Int};
+    Some(match typecode {
+        b'b' => Int(i8::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'B' => Int(u8::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'h' => Int(i16::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'H' => Int(u16::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'i' => Int(i32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'I' => Int(u32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'l' => Int(i64::from(std::ffi::c_long::from_ne_bytes(raw.try_into().ok()?)).into()),
+        b'L' => Int(u64::from(std::ffi::c_ulong::from_ne_bytes(raw.try_into().ok()?)).into()),
+        b'q' => Int(i64::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'Q' => Int(u64::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'f' => Float(f32::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'd' => Float(f64::from_ne_bytes(raw.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+/// `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3) of two numeric
+/// arrays of one typecode, as CPython's `array_richcompare` orders them:
+/// by the first items that aren't equal (a NaN is unequal to everything
+/// and orders no way), else by length. `None` for anything else.
+fn array_order(args: &[Object], op: u8) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    let (typecode, x) = array_instance_parts(a)?;
+    let (other_code, y) = array_instance_parts(b)?;
+    if typecode != other_code {
+        return None;
+    }
+    let size = array_item_size(typecode)?;
+    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    let decide = |ord: Option<std::cmp::Ordering>| {
+        use std::cmp::Ordering::{Greater, Less};
+        Some(Ok(Object::Bool(match (op, ord) {
+            (_, None) => false,
+            (0, Some(o)) => o == Less,
+            (1, Some(o)) => o != Greater,
+            (2, Some(o)) => o == Greater,
+            (_, Some(o)) => o != Less,
+        })))
+    };
+    // (Integer items are equal exactly when their bytes are: the first
+    // differing byte finds the deciding pair. A float's bytes can be
+    // equal while it isn't, a NaN, or differ while it is, a zero.)
+    let from = if matches!(typecode, b'f' | b'd') {
+        0
+    } else {
+        let n = x.len().min(y.len());
+        if std::ptr::eq(x.as_ptr(), y.as_ptr()) {
+            n
+        } else {
+            // (Eight bytes a step to the first differing word.)
+            let words = x[..n]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(y[..n].as_chunks::<8>().0);
+            let start = words.take_while(|(p, q)| p == q).count() * 8;
+            match x[start..n]
+                .iter()
+                .zip(&y[start..n])
+                .position(|(p, q)| p != q)
+            {
+                Some(at) => (start + at) / size * size,
+                None => n,
+            }
+        }
+    };
+    for (p, q) in x[from..]
+        .chunks_exact(size)
+        .zip(y[from..].chunks_exact(size))
+    {
+        let ord = match (array_num(typecode, p)?, array_num(typecode, q)?) {
+            (ArrayNum::Int(p), ArrayNum::Int(q)) if p != q => p.partial_cmp(&q),
+            (ArrayNum::Float(p), ArrayNum::Float(q)) if p != q => p.partial_cmp(&q),
+            _ => continue,
+        };
+        return decide(ord);
+    }
+    decide((x.len() / size).partial_cmp(&(y.len() / size)))
+}
+
+/// `a.buffer_info()` of a numeric array: its buffer's address and its
+/// length in items, as the Python method answers through
+/// `_ctypes_native.addressof_buffer`.
+fn array_buffer_info_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let (addr, n) = with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        Some((i64::try_from(buf.as_ptr() as usize).ok()?, buf.len() / size))
+    })?;
+    Some(Ok(Object::new_tuple_array([
+        Object::Int(addr),
+        Object::Int(n as i64),
+    ])))
+}
+
+fn array_lt_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 0)
+}
+
+fn array_le_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 1)
+}
+
+fn array_gt_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 2)
+}
+
+fn array_ge_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    array_order(args, 3)
+}
+
+/// `a.tolist()` of an array of machine ints or floats: its items read
+/// off the buffer into a list. (A unicode array's characters, and an
+/// item past the machine range, are the Python method's.)
+fn array_tolist_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let items: Vec<Object> = with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        buf.chunks_exact(size)
+            .map(|raw| array_item_read(typecode, raw))
+            .collect()
+    })?;
+    Some(Ok(Object::new_list(items)))
+}
+
+/// The array iterator class `_array_methods` served last (its address),
+/// and the native `__next__` it was given (its address).
+static ARRAY_ITER_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The version token of the array iterator class when it was last found
+/// to keep its native `__next__`.
+static ARRAY_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The `array` class version last found to keep its own `__iter__`,
+    /// with the iterator class that method makes and the version at which
+    /// that class kept its own `__init__`.
+    static ARRAY_ITER_MEMO: RefCell<Option<(u64, Rc<crate::types::TypeObject>, u64)>> =
+        const { RefCell::new(None) };
+}
+
+/// The array iterator class, when `inst`'s class (the `array` class
+/// itself, at version `ver`) keeps the `__iter__` that makes one and the
+/// iterator class its own `__init__` and two slots.
+#[cold]
+#[inline(never)]
+fn array_iter_class_slow(
+    inst: &crate::types::PyInstance,
+    ver: u64,
+) -> Option<Rc<crate::types::TypeObject>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(Object::Function(f)) = inst.cls_raw().lookup("__iter__") else {
+        return None;
+    };
+    if f.code().qualname != "array.__iter__" {
+        return None;
+    }
+    let it_cls = match f
+        .globals
+        .borrow()
+        .get(&crate::object::StrKey("_array_iterator"))
+    {
+        Some(Object::Type(t)) => t.clone(),
+        _ => return None,
+    };
+    if Rc::as_ptr(&it_cls) as usize != ARRAY_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    match it_cls.lookup("__init__") {
+        Some(Object::Function(f)) if f.code().qualname == "_array_iterator.__init__" => {}
+        _ => return None,
+    }
+    let layout = it_cls.own_slot_layout()?;
+    if layout.len() != 2
+        || crate::shared_value::SharedSlice::word(layout) != ARRAY_ITER_LAYOUT.load(Relaxed)
+    {
+        return None;
+    }
+    let it_ver = it_cls.attr_version.get();
+    ARRAY_ITER_MEMO.with(|m| *m.borrow_mut() = Some((ver, it_cls.clone(), it_ver)));
+    Some(it_cls)
+}
+
+/// `iter(a)` of an instance of the `array` class itself, for a `for`
+/// loop's `GET_ITER` in compiled code: the iterator its `__iter__` makes
+/// (over `a` at index 0), built with no Python code running. `None` for
+/// anything else.
+pub(crate) fn array_iter_lane(v: &Object) -> Option<Object> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    let memo = ARRAY_ITER_MEMO.with(|m| match &*m.borrow() {
+        Some((v, it_cls, it_ver)) if *v == ver && it_cls.attr_version.peek() == *it_ver => {
+            Some(it_cls.clone())
+        }
+        _ => None,
+    });
+    let it_cls = match memo {
+        Some(it_cls) => it_cls,
+        None => array_iter_class_slow(inst, ver)?,
+    };
+    let layout = it_cls.own_slot_layout()?.clone();
+    let slots = crate::types::SlotStorage::from_layout_array(layout, [v.clone(), Object::Int(0)]);
+    let obj = Object::Instance(Rc::new(crate::types::PyInstance::with_slots(it_cls, slots)));
+    crate::gc_trace::track(&obj);
+    Some(obj)
+}
+
+/// One step of a `for` loop over an instance iterator, where it is an
+/// array's.
+pub(crate) enum ArrayStep {
+    /// The next item, the iterator stepped past it.
+    Item(Object),
+    /// The end of the array: the iterator gave up its array (handed
+    /// over here for the loop to release), as its `__next__` does before
+    /// raising `StopIteration`, so it stays exhausted.
+    End(Object),
+    /// Not an array iterator, or a step for its full `__next__` (a
+    /// unicode array's, an item past the machine range, a guarded cell).
+    Other,
+}
+
+#[cold]
+#[inline(never)]
+fn array_steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = ARRAY_ITER_NEXT.load(Relaxed);
+    let ok = want != 0
+        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    if ok {
+        ARRAY_NEXT_VER.store(ver, Relaxed);
+    }
+    ok
+}
+
+/// A `for` loop's step over `it` in compiled code: an array iterator's
+/// next item or its end, read in place off the array's buffer, when its
+/// class keeps the native `__next__`. The array is read as it is now (an
+/// item appended during the loop is reached, as the method reaches it).
+/// Without `may_end`, the end is the full `__next__`'s.
+#[inline]
+pub(crate) fn array_for_step(it: &crate::types::PyInstance, may_end: bool) -> ArrayStep {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_ITER_CLASS.load(Relaxed) {
+        return ArrayStep::Other;
+    }
+    let ver = cls.attr_version.get();
+    if ver != ARRAY_NEXT_VER.load(Relaxed)
+        && (crate::gil::free_threading_enabled() || !array_steps_natively_slow(cls, ver))
+    {
+        return ArrayStep::Other;
+    }
+    array_step_in_place(it, may_end).unwrap_or(ArrayStep::Other)
+}
+
+/// Whether `it` is an instance of the array iterator class (one pointer
+/// test, before [`array_for_step`]'s own).
+#[inline(always)]
+pub(crate) fn is_array_iter(it: &crate::types::PyInstance) -> bool {
+    std::ptr::from_ref(it.cls_raw()) as usize
+        == ARRAY_ITER_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `it`'s class is the array iterator class while it keeps the
+/// native `__next__` ([`array_for_step`]'s checks).
+#[inline(always)]
+fn array_iter_class_ok(it: &crate::types::PyInstance) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != ARRAY_ITER_CLASS.load(Relaxed) {
+        return false;
+    }
+    let ver = cls.attr_version.get();
+    ver == ARRAY_NEXT_VER.load(Relaxed)
+        || (!crate::gil::free_threading_enabled() && array_steps_natively_slow(cls, ver))
+}
+
+/// The next item of an array iterator that [`array_iter_class_ok`]
+/// passed, and the index to advance past it, without the step; `None`
+/// at the end or for anything the full step takes.
+///
+/// # Safety
+///
+/// No Python runs while the index is held, and nothing else views the
+/// iterator's cells meanwhile.
+// (The index lives in the iterator's slot cell: interior state.)
+#[allow(clippy::mut_from_ref)]
+#[inline(always)]
+unsafe fn array_iter_peek(it: &crate::types::PyInstance) -> Option<(Object, &mut i64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let layout = it.cls_raw().own_slot_layout()?;
+    // SAFETY: the caller's contract; the iterator, its array and the
+    // array's buffer are distinct objects.
+    let its = unsafe { it.slots.peek_mut() }?;
+    let [Object::Instance(array), Object::Int(i)] = its.values_for_layout_mut(layout)? else {
+        return None;
+    };
+    let array_layout = array.cls_raw().own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(array_layout) != ARRAY_LAYOUT.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: as above.
+    let values = unsafe { array.slots.peek() }?.values_for_layout(array_layout)?;
+    let (Some(Object::Str(code)), Some(Object::ByteArray(buf))) = (values.first(), values.get(3))
+    else {
+        return None;
+    };
+    let [typecode] = code.as_bytes() else {
+        return None;
+    };
+    // SAFETY: as above.
+    let buf = unsafe { buf.peek() }?;
+    let v = array_item_at(*typecode, buf, usize::try_from(*i).ok()?)??;
+    Some((v, i))
+}
+
+/// Whether [`array_for_step`] would give `it`'s next item (not its end)
+/// in place: an adapter with several sources (`zip(a, b)`) checks every
+/// source before it steps any.
+#[inline]
+pub(crate) fn array_iter_ready(it: &crate::types::PyInstance) -> bool {
+    // SAFETY: a read that runs no code; the index isn't kept.
+    array_iter_class_ok(it) && unsafe { array_iter_peek(it) }.is_some()
+}
+
+/// `zip(a, b)`'s step over two distinct array iterators that both have an
+/// item left: both items, each iterator stepped past its own. `None`,
+/// nothing stepped, otherwise.
+#[inline]
+pub(crate) fn array_iter_pair(
+    a: &crate::types::PyInstance,
+    b: &crate::types::PyInstance,
+) -> Option<(Object, Object)> {
+    if std::ptr::eq(a, b) || !array_iter_class_ok(a) || !array_iter_class_ok(b) {
+        return None;
+    }
+    // SAFETY: nothing runs code below; the two iterators are distinct
+    // objects, so the two views are of different cells.
+    unsafe {
+        let (x, i) = array_iter_peek(a)?;
+        let (y, j) = array_iter_peek(b)?;
+        *i += 1;
+        *j += 1;
+        Some((x, y))
+    }
+}
+
+/// The `index`th item of a numeric array's buffer, as
+/// [`array_item_read`] reads it, in one dispatch on the typecode:
+/// `Some(None)` past the end, `None` for a typecode or an item that
+/// read doesn't take.
+// (A C `long` is 64 bits wide on some targets and 32 on others.)
+#[allow(clippy::useless_conversion)]
+#[inline(always)]
+fn array_item_at(typecode: u8, buf: &[u8], index: usize) -> Option<Option<Object>> {
+    macro_rules! item {
+        ($t:ty) => {{
+            const SIZE: usize = std::mem::size_of::<$t>();
+            let Some(raw) = index
+                .checked_mul(SIZE)
+                .and_then(|off| buf.get(off..)?.first_chunk::<SIZE>())
+            else {
+                return Some(None);
+            };
+            <$t>::from_ne_bytes(*raw)
+        }};
+    }
+    Some(Some(match typecode {
+        b'b' => Object::Int(i64::from(item!(i8))),
+        b'B' => Object::Int(i64::from(item!(u8))),
+        b'h' => Object::Int(i64::from(item!(i16))),
+        b'H' => Object::Int(i64::from(item!(u16))),
+        b'i' => Object::Int(i64::from(item!(i32))),
+        b'I' => Object::Int(i64::from(item!(u32))),
+        b'l' => Object::Int(i64::from(item!(std::ffi::c_long))),
+        b'q' => Object::Int(item!(i64)),
+        // (One past the machine range is a big int: the method's.)
+        b'L' => Object::Int(i64::try_from(u64::from(item!(std::ffi::c_ulong))).ok()?),
+        b'Q' => Object::Int(i64::try_from(item!(u64)).ok()?),
+        b'f' => Object::Float(f64::from(item!(f32))),
+        b'd' => Object::Float(item!(f64)),
+        _ => return None,
+    }))
+}
+
+#[inline(always)]
+fn array_step_in_place(it: &crate::types::PyInstance, may_end: bool) -> Option<ArrayStep> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let layout = it.cls_raw().own_slot_layout()?;
+    // SAFETY: no guard is live on the cells (`peek`/`peek_mut` check), no
+    // Python runs before the last use, and the iterator, its array and
+    // the array's buffer are distinct objects.
+    let its = unsafe { it.slots.peek_mut() }?;
+    let [held, index] = its.values_for_layout_mut(layout)? else {
+        return None;
+    };
+    let (Object::Instance(array), Object::Int(i)) = (&*held, index) else {
+        return None;
+    };
+    let array_layout = array.cls_raw().own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(array_layout) != ARRAY_LAYOUT.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: as above.
+    let values = unsafe { array.slots.peek() }?.values_for_layout(array_layout)?;
+    let (Some(Object::Str(code)), Some(Object::ByteArray(buf))) = (values.first(), values.get(3))
+    else {
+        return None;
+    };
+    let [typecode] = code.as_bytes() else {
+        return None;
+    };
+    // SAFETY: as above.
+    let buf = unsafe { buf.peek() }?;
+    match array_item_at(*typecode, buf, usize::try_from(*i).ok()?)? {
+        Some(v) => {
+            *i += 1;
+            Some(ArrayStep::Item(v))
+        }
+        None if may_end => Some(ArrayStep::End(std::mem::replace(held, Object::None))),
+        None => None,
+    }
+}
+
+/// `a[i]` for a plain index in range, and `a[i:j]` (see
+/// [`array_slice_fast`]).
+fn array_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    if let [recv, Object::Slice(sl)] = args {
+        return array_slice_fast(recv, sl).map(Ok);
+    }
+    let [recv, Object::Int(index)] = args else {
+        return None;
+    };
+    // (The buffer borrowed where the slots hold it: no count taken.)
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        let n = (buf.len() / size) as i64;
+        let at = if *index < 0 { *index + n } else { *index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        array_item_read(typecode, &buf[off..off + size])
+    })
+    .map(Ok)
+}
+
+/// `a[i:j] = b` for another array of the same typecode: the run's bytes
+/// replaced by `b`'s, in place when the lengths match, and otherwise only
+/// while no view of `a` is exported.
+fn array_store_run_fast(recv: &Object, sl: &crate::object::PySlice, value: &Object) -> Option<()> {
+    let (typecode, buf) = array_parts(recv)?;
+    let (other_code, other) = array_parts(value)?;
+    if typecode != other_code || Rc::ptr_eq(&buf, &other) {
+        return None;
+    }
+    let size = array_item_size(typecode)?;
+    let source = other.try_borrow().ok()?;
+    let mut target = buf.try_borrow_mut().ok()?;
+    let (lo, hi) = array_byte_run(sl, target.len(), size)?;
+    if hi - lo == source.len() {
+        target[lo..hi].copy_from_slice(&source);
+    } else {
+        // (The export registry doesn't read the buffer: checking under the
+        // borrow is safe.)
+        if crate::object::bytearray_is_exported(&buf) {
+            return None;
+        }
+        target.splice(lo..hi, source.iter().copied());
+    }
+    Some(())
+}
+
+/// `a[i] = v` for a plain index in range and a plain value the item
+/// holds: written where it goes. And `a[i:j] = b` (see
+/// [`array_store_run_fast`]).
+fn array_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    if let [recv, Object::Slice(sl), value @ Object::Instance(_)] = args {
+        return array_store_run_fast(recv, sl, value).map(|()| Ok(Object::None));
+    }
+    let [recv, Object::Int(index), value] = args else {
+        return None;
+    };
+    with_array(recv, |typecode, buf| {
+        let mut packed = [0u8; 8];
+        let size = array_item_write(typecode, value, &mut packed)?;
+        let mut buf = buf.try_borrow_mut().ok()?;
+        let n = (buf.len() / size) as i64;
+        let at = if *index < 0 { *index + n } else { *index };
+        if !(0..n).contains(&at) {
+            return None;
+        }
+        let off = at as usize * size;
+        buf[off..off + size].copy_from_slice(&packed[..size]);
+        Some(Ok(Object::None))
+    })
+}
+
+/// `a.append(v)` for a plain value the item holds, while no view of the
+/// array is exported (a resize under one is refused by the Python method).
+fn array_append_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, value] = args else {
+        return None;
+    };
+    let (typecode, buf) = array_parts(recv)?;
+    let mut packed = [0u8; 8];
+    let size = array_item_write(typecode, value, &mut packed)?;
+    if crate::object::bytearray_is_exported(&buf) {
+        return None;
+    }
+    buf.try_borrow_mut()
+        .ok()?
+        .extend_from_slice(&packed[..size]);
+    Some(Ok(Object::None))
+}
+
+/// `len(a)`.
+fn array_len_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let n = buf.try_borrow().ok()?.len() / size;
+        Some(Ok(Object::Int(n as i64)))
+    })
+}
+
+/// An array iterator's next item while it has one (its end, and an
+/// iterator already finished, are the Python method's).
+fn array_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(it)] = args else {
+        return None;
+    };
+    let read = |array: &Object, index: i64| {
+        with_array(array, |typecode, buf| {
+            let size = array_item_size(typecode)?;
+            let buf = buf.try_borrow().ok()?;
+            let off = usize::try_from(index).ok()?.checked_mul(size)?;
+            array_item_read(typecode, buf.get(off..off + size)?)
+        })
+    };
+    let mut slots = it.slots.try_borrow_mut().ok()?;
+    // (Laid out as the class declares them: read and advanced in place.)
+    let layout = it.cls_raw().own_slot_layout()?;
+    if crate::shared_value::SharedSlice::word(layout)
+        == ARRAY_ITER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let values = slots.values_for_layout_mut(layout)?;
+        let [array, index @ Object::Int(_), ..] = values else {
+            return None;
+        };
+        let Object::Int(i) = *index else {
+            return None;
+        };
+        let item = read(array, i)?;
+        *index = Object::Int(i + 1);
+        return Some(Ok(item));
+    }
+    let Object::Int(i) = *slots.get_hinted(1, "_index")? else {
+        return None;
+    };
+    let item = read(slots.get_hinted(0, "_ao")?, i)?;
+    *slots.get_hinted_mut(1, "_index")? = Object::Int(i + 1);
+    Some(Ok(item))
+}
+
+/// An `unpack_iterator`'s next tuple while it has one, or its end's
+/// `StopIteration`: the format's fields read at the iterator's offset,
+/// which then moves on by the format's size.
+fn unpack_iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(it)] = args else {
+        return None;
+    };
+    match unpack_iter_step_laid(it) {
+        Some(Some(v)) => Some(Ok(v)),
+        // (The end raises natively: the Python method's raise is a frame
+        // and an exception unwound through it.)
+        Some(None) => Some(Err(crate::error::stop_iteration())),
+        None => unpack_iter_next_named(it),
+    }
+}
+
+/// The step of the cached `__next__` version of the module's own
+/// `unpack_iterator` class (see [`unpack_for_step`]).
+static UNPACK_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `for` loop's step over `it` in compiled code: an `unpack_iterator`'s
+/// next tuple, or `Some(None)` at its end (its buffer let go), when `it`
+/// is the module's own iterator class and that class keeps the native
+/// `__next__`; `None` (nothing done) otherwise.
+#[inline]
+pub(crate) fn unpack_for_step(it: &crate::types::PyInstance) -> Option<Option<Object>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = it.cls_raw();
+    if std::ptr::from_ref(cls) as usize != UNPACK_ITER_CLASS.load(Relaxed) {
+        return None;
+    }
+    let ver = cls.attr_version.get();
+    if ver == 0 || ver != UNPACK_NEXT_VER.load(Relaxed) {
+        if crate::gil::free_threading_enabled() || !unpack_steps_natively_slow(cls, ver) {
+            return None;
+        }
+    }
+    unpack_iter_step_laid(it)
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let want = UNPACK_ITER_NEXT.load(Relaxed);
+    let ok = ver != 0
+        && want != 0
+        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    if ok {
+        UNPACK_NEXT_VER.store(ver, Relaxed);
+    }
+    ok
+}
+
+/// [`unpack_iter_next_fast`]'s step for an iterator laid out as the
+/// module's own class: the next tuple, or `Some(None)` at the end (the
+/// buffer's export then let go); `None` (nothing done) for any other
+/// layout or a read this doesn't take.
+fn unpack_iter_step_laid(it: &crate::types::PyInstance) -> Option<Option<Object>> {
+    // The class's own layout, `_fmt, _buffer, _size, _offset, _len`: the
+    // slots read and the offset moved in place, under one borrow (nothing
+    // below runs code).
+    let laid = it.cls_raw().own_slot_layout().filter(|layout| {
+        crate::shared_value::SharedSlice::word(layout)
+            == UNPACK_ITER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let layout = laid?;
+    let mut slots = it.slots.try_borrow_mut().ok()?;
+    let [Object::Str(fmt), buffer, _, Object::Int(offset), Object::Int(len)] =
+        slots.values_for_layout_mut(layout)?
+    else {
+        return None;
+    };
+    if *offset >= *len {
+        // The buffer's export ends with the iteration, as CPython's
+        // iterator releases it.
+        if !matches!(buffer, Object::Bytes(_)) {
+            *buffer = Object::new_bytes(Vec::new());
+        }
+        return Some(None);
+    }
+    let cf = compiled_for(fmt)?;
+    let off = usize::try_from(*offset).ok()?;
+    let read = |buf: &[u8]| {
+        if off.checked_add(cf.size)? > buf.len() {
+            return None;
+        }
+        cf.unpack_tuple_at(buf, off).ok()
+    };
+    let vals = match &*buffer {
+        Object::Bytes(b) => read(b)?,
+        Object::ByteArray(b) => read(&b.try_borrow().ok()?)?,
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            mv.with_bytes(read)?
+        }
+        _ => return None,
+    };
+    *offset += cf.size as i64;
+    Some(Some(vals))
+}
+
+/// [`unpack_iter_next_fast`] for an iterator whose class isn't laid out as
+/// the module's own: its slots by name.
+fn unpack_iter_next_named(it: &crate::types::PyInstance) -> Option<Result<Object, RuntimeError>> {
+    // (The class's own layout, `_fmt, _buffer, _size, _offset, _len`, is
+    // read at its places; anything else by name.)
+    let (fmt, buffer, offset) = {
+        let slots = it.slots.try_borrow().ok()?;
+        let laid = known_slots(it, &slots, &UNPACK_ITER_LAYOUT);
+        let (fmt, offset, len) = match laid {
+            Some([f, _, _, o, l]) => (f, o, l),
+            _ => (
+                slots.get_hinted(0, "_fmt")?,
+                slots.get_hinted(3, "_offset")?,
+                slots.get_hinted(4, "_len")?,
+            ),
+        };
+        let (Object::Str(fmt), Object::Int(offset), Object::Int(len)) = (fmt, offset, len) else {
+            return None;
+        };
+        if offset >= len {
+            return Some(Err(crate::error::stop_iteration()));
+        }
+        let buffer = match laid {
+            Some([_, b, ..]) => b,
+            _ => slots.get_hinted(1, "_buffer")?,
+        };
+        (fmt.clone(), buffer.clone(), *offset)
+    };
+    let cf = compiled_for(&fmt)?;
+    let read = |buf: &[u8]| {
+        let off = usize::try_from(offset).ok()?;
+        if off.checked_add(cf.size)? > buf.len() {
+            return None;
+        }
+        cf.unpack_tuple_at(buf, off).ok()
+    };
+    let vals = match &buffer {
+        Object::Bytes(b) => read(b)?,
+        Object::ByteArray(b) => read(&b.try_borrow().ok()?)?,
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            mv.with_bytes(read)?
+        }
+        _ => return None,
+    };
+    let next = Object::Int(offset + cf.size as i64);
+    let mut slots = it.slots.try_borrow_mut().ok()?;
+    let laid = it.cls_raw().own_slot_layout().filter(|layout| {
+        crate::shared_value::SharedSlice::word(layout)
+            == UNPACK_ITER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let at = match laid {
+        Some(layout) => slots.values_for_layout_mut(layout)?.get_mut(3)?,
+        None => slots.get_hinted_mut(3, "_offset")?,
+    };
+    *at = next;
+    drop(slots);
+    Some(Ok(vals))
+}
+
+/// `_all_exact(items, cls)`: whether every item of the list is exactly of
+/// the builtin class `cls` (`int` or `float`: `array.fromlist` packs such
+/// a list in one call). `False` for any other class or argument.
+fn all_exact(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::List(items), Object::Type(cls)] = args else {
+        return Ok(Object::Bool(false));
+    };
+    let bt = crate::builtin_types::builtin_types();
+    let items = items.borrow();
+    let all = if Rc::ptr_eq(cls, &bt.int_) {
+        items
+            .iter()
+            .all(|v| matches!(v, Object::Int(_) | Object::Long(_)))
+    } else if Rc::ptr_eq(cls, &bt.float_) {
+        items.iter().all(|v| matches!(v, Object::Float(_)))
+    } else {
+        false
+    };
+    Ok(Object::Bool(all))
+}
+
+/// `_unpack_iterator_methods(unpack_iterator)`: the iterator's native
+/// step, as `(class, name, method)` triples for the module to assign.
+fn unpack_iterator_methods(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Type(cls)] = args else {
+        return Err(type_error(
+            "_unpack_iterator_methods() expects the iterator class",
+        ));
+    };
+    let orig = cls
+        .dict
+        .borrow()
+        .get(&crate::object::StrKey("__next__"))
+        .cloned()
+        .ok_or_else(|| type_error("_unpack_iterator_methods(): no __next__ to replace"))?;
+    if let Some(layout) = cls.own_slot_layout() {
+        UNPACK_ITER_LAYOUT.store(
+            crate::shared_value::SharedSlice::word(layout),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let next = fast_method(cls, "__next__", unpack_iter_next_fast, orig, false);
+    if let Object::Builtin(b) = &next {
+        UNPACK_ITER_NEXT.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        UNPACK_ITER_CLASS.store(
+            Rc::as_ptr(cls) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let mut out = vec![Object::new_tuple(vec![
+        Object::Type(cls.clone()),
+        Object::from_static("__next__"),
+        next,
+    ])];
+    let hint = cls
+        .dict
+        .borrow()
+        .get(&crate::object::StrKey("__length_hint__"))
+        .cloned();
+    if let Some(hint) = hint {
+        out.push(Object::new_tuple(vec![
+            Object::Type(cls.clone()),
+            Object::from_static("__length_hint__"),
+            fast_method(
+                cls,
+                "__length_hint__",
+                unpack_iter_length_hint_fast,
+                hint,
+                false,
+            ),
+        ]));
+    }
+    Ok(Object::new_list(out))
+}
+
+/// An `unpack_iterator`'s `__length_hint__`, the chunks still to come, from
+/// its own layout's slots (anything else is the Python method's).
+fn unpack_iter_length_hint_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(it)] = args else {
+        return None;
+    };
+    let layout = it.cls_raw().own_slot_layout().filter(|layout| {
+        crate::shared_value::SharedSlice::word(layout)
+            == UNPACK_ITER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+    })?;
+    let slots = it.slots.try_borrow().ok()?;
+    let [_, _, Object::Int(size), Object::Int(offset), Object::Int(len)] =
+        slots.values_for_layout(layout)?
+    else {
+        return None;
+    };
+    if *size <= 0 {
+        return None;
+    }
+    Some(Ok(Object::Int((len - offset).div_euclid(*size))))
+}
+
+/// `_array_methods(array, array_iterator)`: the native item methods of
+/// the `array` class and its iterator's native step, as `(class, name,
+/// method)` triples for the module to assign (a class attribute
+/// assignment keeps the special-method caches right).
+fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Type(cls), Object::Type(iter_cls)] = args else {
+        return Err(type_error(
+            "_array_methods() expects the array class and its iterator's",
+        ));
+    };
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 25] = [
+        (cls, "pop", array_pop_fast),
+        (cls, "insert", array_insert_fast),
+        (cls, "remove", array_remove_fast),
+        (cls, "extend", array_extend_fast),
+        (cls, "reverse", array_reverse_fast),
+        (cls, "count", array_count_fast),
+        (cls, "index", array_index_fast),
+        (cls, "tobytes", array_tobytes_fast),
+        (cls, "__contains__", array_contains_fast),
+        (cls, "__delitem__", array_delitem_fast),
+        (cls, "__eq__", array_eq_fast),
+        (cls, "__ne__", array_ne_fast),
+        (cls, "__lt__", array_lt_fast),
+        (cls, "buffer_info", array_buffer_info_fast),
+        (cls, "__le__", array_le_fast),
+        (cls, "__gt__", array_gt_fast),
+        (cls, "__ge__", array_ge_fast),
+        (cls, "tolist", array_tolist_fast),
+        (cls, "__getitem__", array_getitem_fast),
+        (cls, "__add__", array_add_fast),
+        (cls, "__copy__", array_copy_fast),
+        (cls, "__setitem__", array_setitem_fast),
+        (cls, "__len__", array_len_fast),
+        (cls, "append", array_append_fast),
+        (iter_cls, "__next__", array_next_fast),
+    ];
+    ARRAY_CLASS.store(
+        Rc::as_ptr(cls) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ARRAY_ITER_CLASS.store(
+        Rc::as_ptr(iter_cls) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // (Plain constructions build in place: see `array_pure_new`.)
+    cls.pure_new.set(Some(array_pure_new));
+    for (owner, known) in [(cls, &ARRAY_LAYOUT), (iter_cls, &ARRAY_ITER_LAYOUT)] {
+        if let Some(layout) = owner.own_slot_layout() {
+            known.store(
+                crate::shared_value::SharedSlice::word(layout),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+    let mut out = Vec::with_capacity(table.len());
+    for (owner, name, fast) in table {
+        let orig = owner
+            .dict
+            .borrow()
+            .get(&crate::object::StrKey(name))
+            .cloned()
+            .ok_or_else(|| type_error(format!("_array_methods(): no {name} to replace")))?;
+        let method = fast_method(owner, name, fast, orig, false);
+        if let ("__next__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_ITER_NEXT.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let ("__contains__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_CONTAINS.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let ("__getitem__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_GETITEM.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let ("__len__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_LEN.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        out.push(Object::new_tuple(vec![
+            Object::Type(owner.clone()),
+            Object::from_static(name),
+            method,
+        ]));
+    }
+    Ok(Object::new_list(out))
 }
 
 /// `_install_struct(Struct)`: serve the exact class's `pack` and
@@ -1098,43 +3328,21 @@ fn install_struct(args: &[Object]) -> Result<Object, RuntimeError> {
     let (Some(pack), Some(unpack)) = (own("pack"), own("unpack")) else {
         return Err(type_error("_install_struct(): Struct lacks pack/unpack"));
     };
-    type Fast = fn(&[Object]) -> Option<Result<Object, RuntimeError>>;
-    for (name, fast, orig) in [
-        ("pack", struct_pack_fast as Fast, pack),
-        ("unpack", struct_unpack_fast as Fast, unpack),
+    install_fast_methods(
+        cls,
+        [
+            ("pack", struct_pack_fast as Fast, pack),
+            ("unpack", struct_unpack_fast as Fast, unpack),
+        ],
+    );
+    for (name, fast) in [
+        ("unpack_from", struct_unpack_from_fast as Fast),
+        ("pack_into", struct_pack_into_fast as Fast),
+        ("iter_unpack", struct_iter_unpack_fast as Fast),
     ] {
-        // (The natives keep the class alive: its address stays its own.)
-        let class = cls.clone();
-        let fallback = move |a: &[Object], kw: &[(String, Object)]| {
-            let _ = &class;
-            let f = orig.clone();
-            let ptr = crate::vm_singletons::current_interpreter_ptr()
-                .ok_or_else(|| type_error("struct: no active interpreter"))?;
-            // SAFETY: published by the enclosing VM frame on this thread.
-            unsafe { &mut *ptr }.call_object(f, a, kw)
-        };
-        let fallback = Rc::new(fallback);
-        let fallback_kw = fallback.clone();
-        let b = Rc::new(BuiltinFn {
-            name,
-            binds_instance: true,
-            call: Box::new(move |a: &[Object]| match fast(a) {
-                Some(r) => r,
-                None => fallback(a, &[]),
-            }),
-            call_kw: Some(Box::new(move |a: &[Object], kw: &[(String, Object)]| {
-                if kw.is_empty() {
-                    if let Some(r) = fast(a) {
-                        return r;
-                    }
-                }
-                fallback_kw(a, kw)
-            })),
-        });
-        crate::leaf_builtins::register_fast(&b, fast);
-        cls.dict
-            .borrow_mut()
-            .insert(DictKey(Object::from_static(name)), Object::Builtin(b));
+        if let Some(original) = own(name) {
+            install_fast_methods(cls, [(name, fast, original)]);
+        }
     }
     cls.bump_attr_version();
     STRUCT_CLASS.store(
@@ -1174,8 +3382,24 @@ fn fmt_arg(args: &[Object], idx: usize) -> Result<String, RuntimeError> {
     }
 }
 
-fn buffer_arg(o: &Object) -> Result<Vec<u8>, RuntimeError> {
-    o.as_bytes_view()
+/// `f` on the bytes of the bytes-like argument `o`, read where they are
+/// (unpacking a few bytes of a large buffer copies none of it).
+fn with_buffer<R>(o: &Object, f: impl FnOnce(&[u8]) -> R) -> Result<R, RuntimeError> {
+    // (CPython asks for a C-contiguous buffer: a strided view is refused,
+    // not gathered.)
+    if let Object::MemoryView(mv) = o {
+        if mv.released.get() {
+            return Err(value_error(
+                "operation forbidden on released memoryview object",
+            ));
+        }
+        if !mv.is_c_contiguous() {
+            return Err(crate::error::buffer_error(
+                "memoryview: underlying buffer is not C-contiguous",
+            ));
+        }
+    }
+    o.with_bytes_view(f)
         .ok_or_else(|| type_error("argument must be bytes-like".to_owned()))
 }
 
@@ -1211,19 +3435,124 @@ fn b_value_codes(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_pack(args: &[Object]) -> Result<Object, RuntimeError> {
-    let fmt = fmt_arg(args, 0)?;
-    let cf = compiled(&fmt)?;
+    let cf = format_of(args)?;
     let bytes = cf.pack(&args[1..])?;
     Ok(Object::new_bytes(bytes))
 }
 
+/// The compiled format `args[0]` names: a `str` by its identity (a call
+/// site's literal is one string every call), a bytes-like one by text.
+fn format_of(args: &[Object]) -> Result<std::rc::Rc<CompiledFormat>, RuntimeError> {
+    if let Some(Object::Str(s)) = args.first() {
+        if let Some(cf) = compiled_for(s) {
+            return Ok(cf);
+        }
+    }
+    compiled(&fmt_arg(args, 0)?)
+}
+
+/// `struct.pack(format, *v)`'s fast half: a `str` format and plain values
+/// packed at once; `None` (nothing done) for anything else or any error,
+/// which the Python function raises as `struct.error`.
+fn pack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (Some(Object::Str(fmt)), Some(values)) = (args.first(), args.get(1..)) else {
+        return None;
+    };
+    let plain = values.iter().all(|v| {
+        matches!(
+            v,
+            Object::Int(_)
+                | Object::Long(_)
+                | Object::Bool(_)
+                | Object::Float(_)
+                | Object::Complex(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
+                | Object::ByteArray(_)
+        )
+    });
+    if !plain {
+        return None;
+    }
+    let bytes = compiled_for(fmt)?.pack(values).ok()?;
+    Some(Ok(Object::new_bytes(bytes)))
+}
+
+/// `_native_pack(python_pack)`: the public `struct.pack`, which packs
+/// plain values in place (see [`pack_fast`]) and calls the Python
+/// function `python_pack` for anything else.
+fn b_native_pack(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_native_pack() takes the Python pack"));
+    };
+    let fallback = fallback.clone();
+    let b = Rc::new(BuiltinFn {
+        name: "pack",
+        binds_instance: false,
+        call: Box::new(move |a: &[Object]| match pack_fast(a) {
+            Some(r) => r,
+            None => {
+                let interp = crate::builtins::reentrant_interp()?;
+                let globals = interp.builtins_dict();
+                interp.call(&fallback, a, &[], &globals)
+            }
+        }),
+        call_kw: None,
+    });
+    crate::leaf_builtins::register_fast(&b, pack_fast);
+    Ok(Object::Builtin(b))
+}
+
+/// `struct.unpack(format, buffer)`'s fast half: a `str` format over a
+/// `bytes` or `bytearray` buffer, read at once; `None` (nothing done) for anything else
+/// or any error, which the Python function raises as `struct.error`.
+fn unpack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Str(fmt), buffer] = args else {
+        return None;
+    };
+    let vals = match buffer {
+        Object::Bytes(b) => compiled_for(fmt)?.unpack_tuple(b).ok()?,
+        Object::ByteArray(b) => compiled_for(fmt)?
+            .unpack_tuple(&b.try_borrow().ok()?)
+            .ok()?,
+        _ => return None,
+    };
+    Some(Ok(vals))
+}
+
+/// `_native_unpack(python_unpack)`: the public `struct.unpack`, which
+/// reads a `bytes` buffer in place (see [`unpack_fast`]) and calls the
+/// Python function `python_unpack` for anything else.
+fn b_native_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_native_unpack() takes the Python unpack"));
+    };
+    let fallback = fallback.clone();
+    let b = Rc::new(BuiltinFn {
+        name: "unpack",
+        binds_instance: false,
+        call: Box::new(move |a: &[Object]| match unpack_fast(a) {
+            Some(r) => r,
+            None => {
+                let interp = crate::builtins::reentrant_interp()?;
+                let globals = interp.builtins_dict();
+                interp.call(&fallback, a, &[], &globals)
+            }
+        }),
+        call_kw: None,
+    });
+    crate::leaf_builtins::register_fast(&b, unpack_fast);
+    let obj = Object::Builtin(b);
+    crate::descr_registry::register_text_signature(&obj, "(format, buffer, /)");
+    Ok(obj)
+}
+
 fn b_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
-    let fmt = fmt_arg(args, 0)?;
-    let cf = compiled(&fmt)?;
+    let cf = format_of(args)?;
     // (A `bytes` buffer is read in place.)
     let vals = match &args[1] {
         Object::Bytes(b) => cf.unpack(b)?,
-        other => cf.unpack(&buffer_arg(other)?)?,
+        other => with_buffer(other, |buf| cf.unpack(buf))??,
     };
     Ok(Object::new_tuple(vals))
 }
@@ -1239,10 +3568,9 @@ fn ssize_offset(o: &Object) -> Result<i64, RuntimeError> {
         Object::Long(_) => Err(overflow_error(
             "Python int too large to convert to C ssize_t",
         )),
-        other => Err(type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            other.type_name()
-        ))),
+        // (Anything else through `__index__`, as CPython's `n` converter
+        // takes it; an object without one is a `TypeError`.)
+        other => crate::builtins::coerce_index_i64(other),
     }
 }
 
@@ -1337,18 +3665,238 @@ fn b_unpack_from(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let fmt = fmt_arg(args, 0)?;
     let cf = compiled(&fmt)?;
-    let buf = buffer_arg(&args[1])?;
-    let offset = args.get(2).and_then(|o| o.as_i64()).unwrap_or(0);
-    let off = resolve_buffer_offset(offset, buf.len(), cf.size, "unpack_from", false)?;
-    let (vals, _) = cf.unpack_from_offset(&buf, off)?;
+    let offset = match args.get(2) {
+        Some(o) => ssize_offset(o)?,
+        None => 0,
+    };
+    let vals = with_buffer(&args[1], |buf| {
+        let off = resolve_buffer_offset(offset, buf.len(), cf.size, "unpack_from", false)?;
+        cf.unpack_from_offset(buf, off).map(|(vals, _)| vals)
+    })??;
     Ok(Object::new_tuple(vals))
+}
+
+/// `struct.unpack_from(format, buffer, offset=0)`'s fast half: a `str`
+/// format over a `bytes`, `bytearray` or live contiguous `memoryview`
+/// with a plain `int` offset, read where the bytes are; `None` (nothing
+/// done) for anything else or any error, which the Python function raises
+/// as `struct.error`.
+fn unpack_from_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (fmt, buffer, offset) = match args {
+        [Object::Str(fmt), buffer] => (fmt, buffer, 0),
+        [Object::Str(fmt), buffer, Object::Int(offset)] => (fmt, buffer, *offset),
+        _ => return None,
+    };
+    let read = |buf: &[u8]| {
+        let cf = compiled_for(fmt)?;
+        let off = resolve_buffer_offset(offset, buf.len(), cf.size, "unpack_from", false).ok()?;
+        cf.unpack_tuple_at(buf, off).ok()
+    };
+    let vals = match buffer {
+        Object::Bytes(b) => read(b)?,
+        Object::ByteArray(b) => read(&b.try_borrow().ok()?)?,
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            mv.with_bytes(read)?
+        }
+        _ => return None,
+    };
+    Some(Ok(vals))
+}
+
+/// `struct.pack_into(format, buffer, offset, *v)`'s fast half: a `str`
+/// format and plain values written into a `bytearray` or a live, writable,
+/// contiguous `memoryview` at a plain `int` offset; `None` (nothing done)
+/// for anything else or any error.
+fn pack_into_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Str(fmt), target, Object::Int(offset), values @ ..] = args else {
+        return None;
+    };
+    if !values
+        .iter()
+        .all(|v| matches!(v, Object::Int(_) | Object::Bool(_) | Object::Float(_)))
+    {
+        return None;
+    }
+    let cf = compiled_for(fmt)?;
+    let bytes = cf.pack(values).ok()?;
+    let write = |buf: &mut [u8]| {
+        let off = resolve_buffer_offset(*offset, buf.len(), cf.size, "pack_into", true).ok()?;
+        buf[off..off + bytes.len()].copy_from_slice(&bytes);
+        Some(())
+    };
+    match target {
+        Object::ByteArray(b) => write(&mut b.try_borrow_mut().ok()?)?,
+        Object::MemoryView(mv)
+            if !mv.released.get() && !mv.readonly.get() && mv.is_c_contiguous() =>
+        {
+            let (start, len) = (mv.start.get(), mv.len.get());
+            mv.buffer
+                .with_write(|all| write(all.get_mut(start..start + len)?))??;
+        }
+        _ => return None,
+    }
+    Some(Ok(Object::None))
+}
+
+/// A module function `name` that tries `fast` and calls the Python
+/// function `fallback` (with the same arguments) for anything `fast`
+/// leaves: the public `struct.unpack_from` and `struct.pack_into`.
+fn native_with_fallback(
+    name: &'static str,
+    fast: fn(&[Object]) -> Option<Result<Object, RuntimeError>>,
+    fallback: &Object,
+) -> Object {
+    let (plain, keyed) = (fallback.clone(), fallback.clone());
+    let b = Rc::new(BuiltinFn {
+        name,
+        binds_instance: false,
+        call: Box::new(move |a: &[Object]| match fast(a) {
+            Some(r) => r,
+            None => {
+                let interp = crate::builtins::reentrant_interp()?;
+                let globals = interp.builtins_dict();
+                interp.call(&plain, a, &[], &globals)
+            }
+        }),
+        call_kw: Some(Box::new(move |a: &[Object], kw: &[(String, Object)]| {
+            if kw.is_empty() {
+                if let Some(r) = fast(a) {
+                    return r;
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&keyed, a, kw, &globals)
+        })),
+    });
+    crate::leaf_builtins::register_fast(&b, fast);
+    Object::Builtin(b)
+}
+
+/// `_native_unpack_from(python_unpack_from)`: the public
+/// `struct.unpack_from` (see [`unpack_from_fast`]).
+/// `struct.calcsize(format)`'s fast half: a `str` format that compiles.
+/// `None` for anything else, whose error the Python function raises.
+fn calcsize_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Str(fmt)] = args else {
+        return None;
+    };
+    let size = i64::try_from(compiled_for(fmt)?.size).ok()?;
+    Some(Ok(Object::Int(size)))
+}
+
+/// `_native_calcsize(python_calcsize)`: the public `struct.calcsize` (see
+/// [`calcsize_fast`]).
+fn b_native_calcsize(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_native_calcsize() takes the Python calcsize"));
+    };
+    let obj = native_with_fallback("calcsize", calcsize_fast, fallback);
+    crate::descr_registry::register_text_signature(&obj, "(format, /)");
+    Ok(obj)
+}
+
+fn b_native_unpack_from(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error(
+            "_native_unpack_from() takes the Python unpack_from",
+        ));
+    };
+    let obj = native_with_fallback("unpack_from", unpack_from_fast, fallback);
+    crate::descr_registry::register_text_signature(&obj, "(format, /, buffer, offset=0)");
+    Ok(obj)
+}
+
+/// `_native_pack_into(python_pack_into)`: the public `struct.pack_into`
+/// (see [`pack_into_fast`]).
+fn b_native_pack_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_native_pack_into() takes the Python pack_into"));
+    };
+    let obj = native_with_fallback("pack_into", pack_into_fast, fallback);
+    crate::descr_registry::register_text_signature(&obj, "(format, buffer, offset, /, *v)");
+    Ok(obj)
+}
+
+thread_local! {
+    /// Each interpreter's `unpack_iterator` class and its slot layout, by
+    /// the interpreter's address (see [`b_native_iter_unpack`]); the class
+    /// held weakly, so a torn-down interpreter's entry never answers.
+    static UNPACK_ITER_CLASSES: std::cell::RefCell<
+        Vec<(
+            usize,
+            crate::sync::Weak<crate::types::TypeObject>,
+            crate::shared_value::SharedSlice<DictKey>,
+        )>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `_native_iter_unpack(python_iter_unpack, unpack_iterator)`: the public
+/// `struct.iter_unpack` (see [`iter_unpack_fast`]), with the running
+/// interpreter's iterator class noted for it.
+fn b_native_iter_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback, Object::Type(cls)] = args else {
+        return Err(type_error(
+            "_native_iter_unpack() takes the Python iter_unpack and the iterator class",
+        ));
+    };
+    let (Some(layout), Some(interp)) = (
+        cls.own_slot_layout().cloned(),
+        crate::vm_singletons::current_interpreter_ptr(),
+    ) else {
+        return Ok(fallback.clone());
+    };
+    UNPACK_ITER_CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|(p, w, _)| *p != interp as usize && w.strong_count() > 0);
+        c.push((interp as usize, Rc::downgrade(cls), layout));
+    });
+    let obj = native_with_fallback("iter_unpack", iter_unpack_fast, fallback);
+    crate::descr_registry::register_text_signature(&obj, "(format, buffer, /)");
+    Ok(obj)
+}
+
+/// `iter_unpack(format, buffer)` over an exact `bytes` or `bytearray`
+/// whose length the format's size divides: the iterator built in place, as
+/// the Python function's `_make_unpack_iterator` builds it. Anything else
+/// (a view, another buffer, an error to raise) is the Python function's.
+fn iter_unpack_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    // (A `bytearray` is the Python constructor's: it holds the buffer
+    // through a view, an export that keeps it from being resized.)
+    let [Object::Str(fmt), buffer @ Object::Bytes(b)] = a else {
+        return None;
+    };
+    let len = b.len();
+    let size = compiled_for(fmt)?.size;
+    if size == 0 || len % size != 0 {
+        return None;
+    }
+    let interp = crate::vm_singletons::current_interpreter_ptr()? as usize;
+    let (cls, layout) = UNPACK_ITER_CLASSES.with(|c| {
+        let c = c.try_borrow().ok()?;
+        let (_, w, layout) = c.iter().find(|(p, _, _)| *p == interp)?;
+        Some((w.upgrade()?, layout.clone()))
+    })?;
+    if layout.len() != 5 {
+        return None;
+    }
+    let values = vec![
+        Object::Str(fmt.clone()),
+        buffer.clone(),
+        Object::Int(i64::try_from(size).ok()?),
+        Object::Int(0),
+        Object::Int(i64::try_from(len).ok()?),
+    ];
+    let slots = crate::types::SlotStorage::from_layout(layout, values);
+    Some(Ok(Object::Instance(Rc::new(
+        crate::types::PyInstance::with_slots(cls, slots),
+    ))))
 }
 
 fn b_iter_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
     let fmt = fmt_arg(args, 0)?;
     let cf = compiled(&fmt)?;
-    let buf = buffer_arg(&args[1])?;
-    let groups = cf.iter_unpack(&buf)?;
+    let groups = with_buffer(&args[1], |buf| cf.iter_unpack(buf))??;
     let items: Vec<Object> = groups.into_iter().map(Object::new_tuple).collect();
     // Frozen wrapper turns this into an iterator; for now we hand
     // back a list so the Python side can `iter(...)` over it.

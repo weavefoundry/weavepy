@@ -18,8 +18,9 @@
 //! natively too once the callee's own plan is compiled).
 
 use super::{
-    binary, compare, is_same, new_container, new_tuple, norm, plan_store, subscr, truth, unary,
-    LeafPlan, LeafRet, Op, Owned, Pending, NEST, V,
+    binary, compare, hash_items, is_same, items_compare, new_container, new_slice, new_tuple, norm,
+    plan_store, same_plain_class, subscr, truth, unary, LeafPlan, LeafRet, Op, Owned, Pending,
+    NEST, V,
 };
 use crate::object::{Object, PyFunction};
 use crate::sync::Rc;
@@ -32,11 +33,17 @@ use weavepy_codegen::{
 use weavepy_compiler::{BinOpKind, CodeObject, CompareKind};
 
 /// Evaluations of a plan (per effect mode) before it is compiled. A
-/// compile costs millions of instructions and saves tens to hundreds per
-/// evaluation, so a plan compiles once interpreting it has cost about
-/// what compiling would (the rent-or-buy rule): a short run doesn't pay
-/// for code it never amortizes, and a long one loses little.
-const WARM_RUNS: u32 = 20_000;
+/// compile costs 0.5 to 0.8 million instructions for a five-op getter
+/// or a fifteen-op key function (measured under callgrind) and saves
+/// 350 to 430 per evaluation, so it pays for itself after some 1,700
+/// runs: a plan compiles once interpreting it has cost about what
+/// compiling would (the rent-or-buy rule), so a short run doesn't pay
+/// for code it never amortizes, and a long one loses little. (The
+/// estimate is the common case's. A plan that inlines callees costs up
+/// to 1.7 million, and one whose work is all property reads and calls
+/// saves next to nothing, the helpers being the interpreter's own:
+/// `fractions.Fraction.__str__` is both.)
+const WARM_RUNS: u32 = 2_500;
 
 /// How deep callee plans are compiled in line.
 const INLINE_DEPTH: u8 = 2;
@@ -52,7 +59,12 @@ const T_B: u64 = 6;
 const T_N: u64 = 7;
 
 /// A compiled plan: `(ctx, argument words) -> status`, where `0` returned
-/// (the result's words in `ctx.out`) and anything else declined.
+/// (the result's words in `ctx.out`), [`STOPPED`] ended an iterator step
+/// as exhausted, and anything else declined.
+/// The status of a frameless iterator step that ended at a bare `raise
+/// StopIteration` (see `Op::StopIter`).
+const STOPPED: u32 = 2;
+
 type NativeFn = unsafe extern "C" fn(*mut Ctx<'static>, *const u64) -> u32;
 
 /// A plan's native code and what it was compiled against.
@@ -64,11 +76,13 @@ pub(super) struct Native {
     /// The in-line callees' frame descriptors, which the code addresses,
     /// and what keeps their identity guards sound: a function's
     /// allocation stays reserved (so no other function takes its
-    /// address), and its code stays alive.
+    /// address), and its code stays alive. (Not the plan's own code,
+    /// which owns the plan: a count held here would keep the two alive
+    /// for good.)
     // Boxed: the code embeds each descriptor's address.
     #[allow(clippy::vec_box)]
     _frames: Vec<Box<Frame>>,
-    _keep: Vec<(crate::sync::Weak<PyFunction>, Rc<CodeObject>)>,
+    _keep: Vec<(crate::sync::Weak<PyFunction>, Option<Rc<CodeObject>>)>,
     /// The attribute and global sites' caches, which the code addresses.
     #[allow(clippy::vec_box)]
     _fields: Vec<Box<FieldCache>>,
@@ -120,6 +134,14 @@ const CTX_INTERP: i32 = std::mem::offset_of!(Ctx<'static>, interp) as i32;
 const I_MISSING: i32 = std::mem::offset_of!(Interpreter, globals_missing_any) as i32;
 /// Where native code finds the evaluation's own function.
 const TOP_F_OFFSET: i32 = TOP_OFFSET + std::mem::offset_of!(Frame, f) as i32;
+/// Where a function holds its globals and its builtins (each one
+/// pointer: native code compares them as words).
+const F_GLOBALS: i32 = std::mem::offset_of!(PyFunction, globals) as i32;
+const F_BUILTINS: i32 = std::mem::offset_of!(PyFunction, builtins) as i32;
+const _: () = assert!(
+    std::mem::size_of::<Rc<crate::sync::RefCell<crate::object::DictData>>>()
+        == std::mem::size_of::<usize>()
+);
 
 /// A class-attribute stamp's scalar tags (see `class_attr_fill`) and the
 /// register tags of the values they hold.
@@ -242,6 +264,9 @@ pub(super) struct Ctx<'a> {
     owned: Owned,
     pend: Pending,
     nest: u8,
+    /// Set by a declining subscript whose index miss ends the legacy
+    /// sequence step the evaluation is (see `miss_ends_step`).
+    stop: bool,
 }
 
 impl Ctx<'_> {
@@ -362,6 +387,7 @@ fn enter<const EFFECT: bool>(
         owned: Owned::new(),
         pend: Pending::new(),
         nest,
+        stop: false,
     };
     // SAFETY: the code was compiled from `plan` with this signature; the
     // context and the argument words outlive the call, and the lifetime
@@ -373,11 +399,32 @@ fn enter<const EFFECT: bool>(
         )
     };
     if status != 0 {
+        // A frameless iterator step's bare `raise StopIteration` (see
+        // `Op::StopIter`): the stores buffered ahead of it land first, as
+        // a return's do (one that can't declines with nothing done).
+        if status == STOPPED {
+            if ctx.pend.n > 0
+                && interp
+                    .plan_finish::<EFFECT>(code, ext, plan, &ctx.owned, &mut ctx.pend, V::N)
+                    .is_none()
+            {
+                return Some(None);
+            }
+            return Some(Some(LeafRet::Owned(Object::Unbound)));
+        }
+        if ctx.stop {
+            return Some(Some(LeafRet::Owned(Object::Unbound)));
+        }
         return Some(None);
     }
     let v = value(ctx.out[0], ctx.out[1]);
     // In place: registers point into the scratch, which must not move.
-    Some(interp.plan_finish::<EFFECT>(code, ext, plan, &ctx.owned, &mut ctx.pend, v))
+    let r = interp.plan_finish::<EFFECT>(code, ext, plan, &ctx.owned, &mut ctx.pend, v);
+    // (Usually nothing is held or buffered: no drop call then.)
+    if ctx.owned.n == 0 && ctx.pend.n == 0 {
+        std::mem::forget(ctx);
+    }
+    Some(r)
 }
 
 // ---- helpers (the interpreter's operations, for native code) ----------
@@ -397,6 +444,19 @@ unsafe fn cx<'a>(ctx: *mut Ctx<'static>) -> &'a mut Ctx<'a> {
 #[inline(always)]
 fn stamps(ext: &CodeConstObjects) -> crate::Sites<'_, crate::StampSlot> {
     ext.stamp_sites()
+}
+
+/// `Op::StopIter`: `0` when the raise of the value in words `(t, p)`
+/// ends the evaluation as an exhausted iterator step (see
+/// `stop_ends_step`; the stores buffered ahead of it land in [`run`]);
+/// `1` to decline.
+unsafe extern "C" fn h_stop_iter(ctx: *mut Ctx<'static>, t: u64, p: u64) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    // SAFETY: the evaluation's own frame is live.
+    let (code, _, _) = unsafe { c.top.parts() };
+    let lands = c.pend.n == 0 || c.interp.leaf_stop.get().2;
+    u32::from(!(lands && super::stop_ends_step(c.interp, code, c.nest, c.args, value(t, p))))
 }
 
 unsafe extern "C" fn h_global(
@@ -508,6 +568,52 @@ unsafe extern "C" fn h_class<const EFFECT: bool>(
     unsafe { h_attr::<EFFECT>(ctx, fr, t, p, pc_name) }
 }
 
+/// `Op::SameClass`: `a.__class__ is b.__class__` (`!=` with `invert`) put
+/// as a bool. Two instances whose classes keep `object`'s `__class__`
+/// compare their classes; anything else reads both through [`h_class`],
+/// as the unfused ops would. `pcs` holds the two reads' sites, `name_inv`
+/// the name with the inversion in its top bit.
+unsafe extern "C" fn h_same_class<const EFFECT: bool>(
+    ctx: *mut Ctx<'static>,
+    fr: *const Frame,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    pcs: u32,
+    name_inv: u32,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    let invert = name_inv >> 31 != 0;
+    let name = name_inv & 0xffff;
+    let fast = if EFFECT && c.pend.n > 0 {
+        None
+    } else {
+        same_plain_class(value(ta, pa), value(tb, pb))
+    };
+    let same = match fast {
+        Some(same) => same,
+        None => {
+            // SAFETY: forwarded; each read's result is taken before the next.
+            if unsafe { h_class::<EFFECT>(ctx, fr, ta, pa, (pcs & 0xffff) | name << 16) } != 0 {
+                return 1;
+            }
+            let c = unsafe { cx(ctx) };
+            let x = value(c.out[0], c.out[1]);
+            // SAFETY: as above.
+            if unsafe { h_class::<EFFECT>(ctx, fr, tb, pb, (pcs >> 16) | name << 16) } != 0 {
+                return 1;
+            }
+            let c = unsafe { cx(ctx) };
+            is_same(x, value(c.out[0], c.out[1]))
+        }
+    };
+    let c = unsafe { cx(ctx) };
+    c.put(V::B(same != invert));
+    0
+}
+
 /// [`h_attr`] through the site's [`FieldCache`]: a split field of a plain
 /// instance whose class the site has seen answers without the general
 /// read; a general read that found the instance's own field remembers it.
@@ -527,15 +633,22 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         Some(Object::Instance(inst)) => Some(inst),
         _ => None,
     };
-    // A buffered store to this very attribute answers through the general
-    // read; one to anything else leaves the instance's field current.
-    let pending = EFFECT
-        && c.pend.n > 0
-        && inst.is_some()
+    // A buffered store to this very attribute answers with its value (as
+    // the general read would); one to anything else leaves the instance's
+    // field current.
+    if EFFECT && c.pend.n > 0 && inst.is_some() {
         // SAFETY: as above.
-        && c.pend.stores_to(unsafe { &*(p as *const Object) }, pc_name >> 16);
-    if let Some(inst) = inst.filter(|_| !pending) {
-        let ver = inst.cls_raw().attr_version.get();
+        if let Some(v) = c
+            .pend
+            .latest_to(unsafe { &*(p as *const Object) }, pc_name >> 16)
+        {
+            let v = norm(v);
+            c.put(v);
+            return 0;
+        }
+    }
+    if let Some(inst) = inst {
+        let ver = inst.cls_raw().attr_version.peek();
         for e in &cache.entries {
             let (v, idx) = e.get();
             if v == ver && v != 0 {
@@ -544,6 +657,11 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
                 let hit = unsafe {
                     if idx & SLOT_FIELD != 0 {
                         inst.laid_out_slot((idx & !SLOT_FIELD) as usize)
+                    } else if idx & DICT_FIELD != 0 {
+                        let (_, ext, _) = (*fr).parts();
+                        ext.name_objs
+                            .get((pc_name >> 16) as usize)
+                            .and_then(|n| inst.published_field((idx & !DICT_FIELD) as usize, n))
                     } else {
                         inst.split_field(idx as usize)
                     }
@@ -555,13 +673,29 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
                 break;
             }
         }
+        // A class value the site read for this class version (the field
+        // cache holds the instance's own fields only): the general read's
+        // answer, without it or the resolution below.
+        // SAFETY: a live frame.
+        let (code, ext, _) = unsafe { (*fr).parts() };
+        if let Some(v) =
+            Interpreter::leaf_class_value_via(ext, code, inst, pc_name & 0xffff, pc_name >> 16)
+        {
+            return match c.owned.own(v) {
+                Some(v) => {
+                    c.put(v);
+                    0
+                }
+                None => 1,
+            };
+        }
     }
     // SAFETY: forwarded.
     let status = unsafe { h_attr::<EFFECT>(ctx, fr, t, p, pc_name) };
-    if let (0, Some(inst)) = (status, inst.filter(|_| !pending)) {
+    if let (0, Some(inst)) = (status, inst) {
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
-        let ver = inst.cls_raw().attr_version.get();
+        let ver = inst.cls_raw().attr_version.stamp();
         // A property's getter answered (see `plan_getter`): nothing to
         // remember.
         let site = ext.method_slot((pc_name & 0xffff) as usize);
@@ -572,7 +706,11 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         // The instance's own field (not a class value or descriptor),
         // from its split layout.
         let found = match Interpreter::leaf_resolve_instance_attr_ix(code, inst, pc_name >> 16) {
-            Some((_, Some(idx))) => inst.dict.published().is_none().then_some((idx, 0)),
+            // (A published dictionary's position, checked by name as read.)
+            Some((_, Some(idx))) if inst.dict.published().is_some() => {
+                (idx & (SLOT_FIELD | DICT_FIELD) == 0).then_some((idx | DICT_FIELD, 0))
+            }
+            Some((_, Some(idx))) => Some((idx, 0)),
             // A class value or descriptor.
             Some(_) => None,
             // A `__slots__` member laid out over its class's names.
@@ -594,6 +732,12 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
 /// class's slot layout (see [`crate::types::PyInstance::laid_out_slot`])
 /// rather than a split field's.
 const SLOT_FIELD: u32 = 1 << 31;
+
+/// A [`FieldCache`] position in the instance's published dictionary (see
+/// [`crate::types::PyInstance::published_field`]), which the read checks
+/// by name. Native code's in-line read never takes one: it reads split
+/// values only.
+const DICT_FIELD: u32 = 1 << 30;
 
 /// Where `inst` keeps the attribute `code.names[name]` when reading it
 /// means reading a `__slots__` member its class (at version `ver`) lays
@@ -648,13 +792,13 @@ unsafe extern "C" fn h_method(
                 (ext.name_objs.get(i), ext.name_hashes.get(i))
             {
                 let limit = cls.shared_keys.get().map_or(0, |k| k.names_before(n, hash));
-                cache.inst_ver.set(cls.attr_version.get());
+                cache.inst_ver.set(cls.attr_version.stamp());
                 cache.inst_func.set(fp as u64);
                 cache.inst_limit.set(limit as u64);
             }
         }
         (V::Fn(fp), Object::Type(cls)) if matches!(recv, V::Null) => {
-            cache.type_ver.set(cls.attr_version.get());
+            cache.type_ver.set(cls.attr_version.stamp());
             cache.type_func.set(fp as u64);
         }
         _ => {}
@@ -662,11 +806,61 @@ unsafe extern "C" fn h_method(
     0
 }
 
-/// `0`/`1` for the comparison's result, `2` to decline.
-extern "C" fn h_compare(ta: u64, pa: u64, tb: u64, pb: u64, kind: u32) -> u32 {
+/// `0`/`1` for [`items_compare`]'s result, `2` to decline. `n_kind` is
+/// the item count and, above it, the comparison.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn h_items_compare(
+    ta0: u64,
+    pa0: u64,
+    ta1: u64,
+    pa1: u64,
+    ta2: u64,
+    pa2: u64,
+    tb0: u64,
+    pb0: u64,
+    tb1: u64,
+    pb1: u64,
+    tb2: u64,
+    pb2: u64,
+    n_kind: u32,
+) -> u32 {
     // SAFETY: the translation checked `kind` names a comparison.
-    let kind: CompareKind = unsafe { std::mem::transmute(kind as u8) };
-    match compare(value(ta, pa), value(tb, pb), kind) {
+    let kind: CompareKind = unsafe { std::mem::transmute((n_kind >> 8) as u8) };
+    let s = [value(ta0, pa0), value(ta1, pa1), value(ta2, pa2)];
+    let t = [value(tb0, pb0), value(tb1, pb1), value(tb2, pb2)];
+    items_compare(s, t, n_kind as u8, kind).map_or(2, u32::from)
+}
+
+/// `0`/`1` for the comparison's result, `2` to decline. `kind_depth` is
+/// the comparison and, above it, the inline depth of the frame it's in:
+/// two plain instances compare by their method as a nested leaf call.
+unsafe extern "C" fn h_compare(
+    ctx: *mut Ctx<'static>,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    kind_depth: u32,
+) -> u32 {
+    // SAFETY: the translation checked `kind` names a comparison.
+    let kind: CompareKind = unsafe { std::mem::transmute((kind_depth & 0xff) as u8) };
+    let (x, y) = (value(ta, pa), value(tb, pb));
+    if let Some(b) = compare(x, y, kind) {
+        return u32::from(b);
+    }
+    let (V::R(p), V::R(q)) = (x, y) else {
+        return 2;
+    };
+    // SAFETY: called by native code with its context; the operands are
+    // live registers.
+    let c = unsafe { cx(ctx) };
+    if c.pend.n > 0 {
+        return 2;
+    }
+    let nest = c.nest + (kind_depth >> 8) as u8;
+    // SAFETY: as above.
+    let (p, q) = unsafe { (&*p, &*q) };
+    match c.interp.leaf_compare_nested(p, q, kind, nest) {
         Some(b) => u32::from(b),
         None => 2,
     }
@@ -706,7 +900,107 @@ unsafe extern "C" fn h_binary(
 ) -> u32 {
     // SAFETY: called by native code with its context.
     let c = unsafe { cx(ctx) };
-    match binary(value(ta, pa), value(tb, pb), kind as u8) {
+    let (a, b) = (value(ta, pa), value(tb, pb));
+    // (Two strings' sum is a new string, held by the evaluation.)
+    match binary(a, b, kind as u8).or_else(|| super::str_add(&mut c.owned, a, b, kind as u8)) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Text`] (see [`super::text`]).
+unsafe extern "C" fn h_text(ctx: *mut Ctx<'static>, ts: u64, ps: u64) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::text(&mut c.owned, value(ts, ps)) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Convert`] (see [`super::convert`]).
+unsafe extern "C" fn h_convert(ctx: *mut Ctx<'static>, ts: u64, ps: u64, kind: u32) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::convert(&mut c.owned, value(ts, ps), kind as u8) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Unpack`]'s check (see [`super::unpack_ok`]): `0` to go on.
+unsafe extern "C" fn h_unpack(ts: u64, ps: u64, n: u32) -> u32 {
+    u32::from(super::unpack_ok(value(ts, ps), n as u8).is_none())
+}
+
+/// [`Op::Item`] (see [`super::subscr`]).
+unsafe extern "C" fn h_item(ctx: *mut Ctx<'static>, ts: u64, ps: u64, idx: u32) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match subscr(&mut c.owned, value(ts, ps), V::I(i64::from(idx))) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Seq`] of the `n` items whose tag and payload words `w` holds
+/// (see [`super::new_seq`]).
+unsafe extern "C" fn h_seq(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32, list: u32) -> u32 {
+    // SAFETY: called by native code with its context and `n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, n as usize)) };
+    let mut items = [V::N; super::SEQ_MAX];
+    for (item, &[t, p]) in items.iter_mut().zip(w) {
+        *item = value(t, p);
+    }
+    match super::new_seq(&mut c.owned, &items[..w.len()], list != 0) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Map`] of the `n` pairs whose tag and payload words `w` holds,
+/// keys and values alternating (see [`super::new_map`]).
+unsafe extern "C" fn h_map(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
+    // SAFETY: called by native code with its context and `2 * n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, 2 * n as usize)) };
+    let mut items = [V::N; 2 * super::MAP_MAX];
+    for (item, &[t, p]) in items.iter_mut().zip(w) {
+        *item = value(t, p);
+    }
+    match super::new_map(&mut c.owned, &items[..w.len()]) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
+/// [`Op::Join`] of the `n` pieces whose tag and payload pairs `w` holds
+/// (see [`super::join`]).
+unsafe extern "C" fn h_join(ctx: *mut Ctx<'static>, w: *const [u64; 2], n: u32) -> u32 {
+    // SAFETY: called by native code with its context and `n` pairs.
+    let (c, w) = unsafe { (cx(ctx), std::slice::from_raw_parts(w, n as usize)) };
+    let mut pieces = [V::N; super::JOIN_MAX];
+    for (piece, &[t, p]) in pieces.iter_mut().zip(w) {
+        *piece = value(t, p);
+    }
+    match super::join(&mut c.owned, &pieces[..w.len()]) {
         Some(v) => {
             c.put(v);
             0
@@ -751,13 +1045,108 @@ unsafe extern "C" fn h_tuple(
     }
 }
 
+/// `hash` of a tuple of the first `n` of three operands, building no
+/// tuple, when the callee is the builtin `hash` (see [`hash_items`]).
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn h_hash_items(
+    ctx: *mut Ctx<'static>,
+    tf: u64,
+    pf: u64,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    tc: u64,
+    pc: u64,
+    n: u32,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    if !c.interp.is_builtin_hash(value(tf, pf)) {
+        return 1;
+    }
+    let items = [value(ta, pa), value(tb, pb), value(tc, pc)];
+    match hash_items(items, n as u8) {
+        Some(h) => {
+            c.put(V::I(h));
+            0
+        }
+        None => 1,
+    }
+}
+
+/// A slice of the first `n` of three bounds (see [`new_slice`]).
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn h_slice(
+    ctx: *mut Ctx<'static>,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    tc: u64,
+    pc: u64,
+    n: u32,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    let items = [value(ta, pa), value(tb, pb), value(tc, pc)];
+    match new_slice(&mut c.owned, items, n as u8) {
+        Some(v) => {
+            c.put(v);
+            0
+        }
+        None => 1,
+    }
+}
+
 /// `a[b]` (see [`subscr`]).
+/// `Op::Contains`: `0` the answer put, `1` declined.
+unsafe extern "C" fn h_contains(
+    ctx: *mut Ctx<'static>,
+    ta: u64,
+    pa: u64,
+    tb: u64,
+    pb: u64,
+    invert: u32,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    match super::contains(value(ta, pa), value(tb, pb)) {
+        Some(found) => {
+            c.put(V::B(found != (invert != 0)));
+            0
+        }
+        None => 1,
+    }
+}
+
 unsafe extern "C" fn h_subscr(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64, pb: u64) -> u32 {
     // SAFETY: called by native code with its context.
     let c = unsafe { cx(ctx) };
+    // A tuple's or list's item by an int (`kv[1]` in a sort key), as
+    // `subscr` reads it (an item of a container the evaluation holds
+    // itself is `subscr`'s, which holds the item too).
+    if ta == T_R && tb == T_I {
+        // SAFETY: as `norm`; the views end before anything could change
+        // the container (no Python runs during an evaluation).
+        let items: Option<&[Object]> = match unsafe { &*(pa as *const Object) } {
+            Object::Tuple(t) => Some(&t[..]),
+            Object::List(l) => unsafe { l.peek() }.map(Vec::as_slice),
+            _ => None,
+        };
+        if let Some(xs) = items {
+            let (i, n) = (pb as i64, xs.len() as i64);
+            let j = if i < 0 { i + n } else { i };
+            if (0..n).contains(&j) && !c.owned.holds(pa as *const Object) {
+                c.put(norm(&raw const xs[j as usize]));
+                return 0;
+            }
+        }
+    }
     // A dict read by a `str` key (`env[name]`), the commonest shape, as
-    // `subscr` reads it.
-    if ta == T_R && tb == T_R {
+    // `subscr` reads it (a dict the evaluation holds itself is `subscr`'s,
+    // which holds the value too).
+    if ta == T_R && tb == T_R && !c.owned.holds(pa as *const Object) {
         // SAFETY: as `norm`; the borrows end before anything could change
         // the dict (no Python runs during an evaluation).
         let (a, k) = unsafe { (&*(pa as *const Object), &*(pb as *const Object)) };
@@ -776,12 +1165,40 @@ unsafe extern "C" fn h_subscr(ctx: *mut Ctx<'static>, ta: u64, pa: u64, tb: u64,
             };
         }
     }
+    // A run of ASCII text by a constant slice (`h[8:12]`), as `subscr`
+    // slices it.
+    if ta == T_R && tb == T_R {
+        // SAFETY: as above.
+        let (a, k) = unsafe { (&*(pa as *const Object), &*(pb as *const Object)) };
+        if let (Object::Str(s), Object::Slice(sl)) = (a, k) {
+            if let Some(v) = crate::ascii_run_slice(s, sl).and_then(|v| c.owned.own(v)) {
+                c.put(v);
+                return 0;
+            }
+        }
+    }
     match subscr(&mut c.owned, value(ta, pa), value(tb, pb)) {
         Some(v) => {
             c.put(v);
             0
         }
-        None => 1,
+        None => {
+            // SAFETY: the evaluation's own frame is live.
+            let (code, _, _) = unsafe { c.top.parts() };
+            if c.pend.n == 0
+                && super::miss_ends_step(
+                    c.interp,
+                    code,
+                    c.nest,
+                    c.args,
+                    value(ta, pa),
+                    value(tb, pb),
+                )
+            {
+                c.stop = true;
+            }
+            1
+        }
     }
 }
 
@@ -842,6 +1259,28 @@ unsafe extern "C" fn h_store(
     }
 }
 
+/// [`Op::StoreItem`] (only a `last` one reaches here): `0` stored, `1`
+/// declined with nothing done (an attribute store waiting in the buffer
+/// too, which the store would land ahead of).
+unsafe extern "C" fn h_store_item(
+    ctx: *mut Ctx<'static>,
+    tc: u64,
+    pc: u64,
+    tk: u64,
+    pk: u64,
+    tv: u64,
+    pv: u64,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    if c.pend.n > 0 {
+        return 1;
+    }
+    u32::from(
+        super::store_item(&mut c.owned, value(tc, pc), value(tk, pk), value(tv, pv)).is_none(),
+    )
+}
+
 /// A leaf call at `pc` of frame `fr` (at in-line `depth`) on the registers
 /// whose words start at `w`: the callee, its self slot, then `argc`
 /// arguments. A pure-leaf Python callee is evaluated one level down
@@ -869,6 +1308,10 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     if n > 8 {
         return 1;
     }
+    // (A builtin type's pure constructor half, as the plan's interpreter
+    // calls it: `list(self.items)`, `str(n)`; a plain class whose
+    // `__init__` only stores its arguments, `V(self.x + o.x)`.)
+    let mut ctor = None;
     let (fp, native) = match reg(0) {
         V::Fn(fp) => (fp, None),
         V::Bi(b) => (std::ptr::null(), Some((b, None))),
@@ -876,10 +1319,96 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         V::R(p) => match unsafe { &*p } {
             Object::Function(func) => (Rc::as_ptr(func), None),
             Object::Builtin(b) => (std::ptr::null(), Some((Rc::as_ptr(b), Some(b)))),
+            Object::Type(t) => {
+                ctor = Some(t);
+                (std::ptr::null(), None)
+            }
             _ => return 1,
         },
         _ => return 1,
     };
+    // `hash(x)` of a value that hashes natively: its hash, with no call
+    // (as the plan's interpreter takes it).
+    if let Some((b, _)) = native {
+        // `isinstance(other, C)` of an instance of exactly `C` (an
+        // `__eq__`'s first test, true on every call that goes on): true,
+        // ahead of the argument copies and the general check. (An exact
+        // class is an instance of itself whatever its metaclass's
+        // `__instancecheck__`: CPython's `PyObject_IsInstance` answers
+        // that first too.)
+        if n == 2 && c.interp.is_builtin_isinstance_fn(b) {
+            if let (V::R(o), V::R(t)) = (reg(first), reg(first + 1)) {
+                // SAFETY: as `norm`: both registers name live objects.
+                if let (Object::Instance(inst), Object::Type(ty)) = unsafe { (&*o, &*t) } {
+                    if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(ty)) {
+                        c.put(V::B(true));
+                        return 0;
+                    }
+                }
+            }
+        }
+        if n == 1 && c.interp.is_builtin_hash_fn(b) {
+            if let Some(h) = super::hash_item(reg(first)) {
+                c.put(V::I(h));
+                return 0;
+            }
+        }
+        // `len(x)` of a common container: its length, read in line.
+        if n == 1 && c.interp.is_builtin_len_fn(b) {
+            if let Some(k) = super::len_item(reg(first)) {
+                c.put(V::I(k));
+                return 0;
+            }
+        }
+    }
+    if native.is_some() || ctor.is_some() {
+        // A read-only builtin, on borrowed copies of the arguments (scalars
+        // made as objects, which have no drop glue): never dropped, so no
+        // reference moves.
+        let mut copies = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        for (k, slot) in copies.iter_mut().enumerate().take(n) {
+            slot.write(match reg(first + k) {
+                // SAFETY: the register names a live object; the copy is
+                // never dropped.
+                V::R(p) => unsafe { std::ptr::read(p) },
+                V::I(i) => Object::Int(i),
+                V::F(x) => Object::Float(x),
+                V::B(b) => Object::Bool(b),
+                V::N => Object::None,
+                V::Fn(_) | V::Bi(_) | V::Null => return 1,
+            });
+        }
+        // SAFETY: the first `n` copies were written.
+        let args = unsafe { std::slice::from_raw_parts(copies.as_ptr().cast::<Object>(), n) };
+        let r = match (native, ctor) {
+            // (`isinstance(other, C)`, an `__eq__`'s first test: straight to
+            // the check, past the method slot and kind lookups.)
+            (Some((b, _)), _) if n == 2 && c.interp.is_builtin_isinstance_fn(b) => {
+                Interpreter::leaf_isinstance(args)
+            }
+            // (`d.get(k, default)`: the dict's native probe, past the
+            // method slot and kind lookups.)
+            (Some((b, rc)), _) => c
+                .interp
+                .is_dict_get_fn(b)
+                .then(|| Interpreter::leaf_dict_get_fast(args))
+                .flatten()
+                .or_else(|| c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)),
+            (None, Some(t)) if t.flags.is_builtin => crate::seqiter::builtin_ctor_pure(t, args),
+            (None, Some(t)) => c.interp.leaf_class_ctor(t, args),
+            (None, None) => None,
+        };
+        let Some(r) = r else {
+            return 1;
+        };
+        return match c.owned.own(r) {
+            Some(v) => {
+                c.put(v);
+                0
+            }
+            None => 1,
+        };
+    }
     // Scalar arguments are staged as objects (no drop glue); heap ones are
     // borrowed in place.
     let mut staged = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
@@ -897,28 +1426,6 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
             V::Fn(_) | V::Bi(_) | V::Null => return 1,
         };
         ptrs[k] = staged[k].write(o);
-    }
-    if let Some((b, rc)) = native {
-        // A read-only builtin, on borrowed copies of the arguments: never
-        // dropped, so no reference moves.
-        let mut copies = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
-        for k in 0..n {
-            // SAFETY: each pointer names a live object; the copy is never
-            // dropped.
-            copies[k].write(unsafe { std::ptr::read(ptrs[k]) });
-        }
-        // SAFETY: the first `n` copies were written.
-        let args = unsafe { std::slice::from_raw_parts(copies.as_ptr().cast::<Object>(), n) };
-        let Some(r) = c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args) else {
-            return 1;
-        };
-        return match c.owned.own(r) {
-            Some(v) => {
-                c.put(v);
-                0
-            }
-            None => 1,
-        };
     }
     // SAFETY: the class or the namespace holds the callee, and nothing
     // here runs code that could release it.
@@ -1039,6 +1546,7 @@ fn compile_with(
             depth: 0,
             frames: Vec::new(),
             keep: Vec::new(),
+            own: std::ptr::from_ref(code),
             fields: Vec::new(),
             globals: Vec::new(),
             methods: Vec::new(),
@@ -1132,7 +1640,10 @@ struct Lower<'b> {
     // Boxed: the code embeds each descriptor's address.
     #[allow(clippy::vec_box)]
     frames: Vec<Box<Frame>>,
-    keep: Vec<(crate::sync::Weak<PyFunction>, Rc<CodeObject>)>,
+    keep: Vec<(crate::sync::Weak<PyFunction>, Option<Rc<CodeObject>>)>,
+    /// The code the plan being compiled belongs to (never counted in
+    /// `keep`: see `Native::_keep`).
+    own: *const CodeObject,
     #[allow(clippy::vec_box)]
     fields: Vec<Box<FieldCache>>,
     #[allow(clippy::vec_box)]
@@ -1260,6 +1771,21 @@ impl Lower<'_> {
         let at = self.b.ins().iconst(ptr, cache);
         let want = self.b.ins().load(types::I64, f, at, FIELD_VER_OFFSET);
         let idx = self.b.ins().uload32(f, at, FIELD_IDX_OFFSET);
+        // A site whose entry names a member slot reads it first, past none
+        // of the split checks; one that has never read a member slot isn't
+        // compiled to (the helper reads one otherwise).
+        let slots = l.slots_ok && slot_site;
+        let slot = if slots {
+            let slot = self.b.create_block();
+            let split = self.b.create_block();
+            let bit = self.b.ins().band_imm(idx, i64::from(SLOT_FIELD));
+            let is_slot = self.b.ins().icmp_imm(IntCC::NotEqual, bit, 0);
+            self.b.ins().brif(is_slot, slot, &[], split, &[]);
+            self.b.switch_to_block(split);
+            Some(slot)
+        } else {
+            None
+        };
         let lazy = self.b.ins().load(ptr, f, inst, l.inst_dict_lazy);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
         let shared = self.b.ins().uload8(types::I64, f, flag, 0);
@@ -1275,13 +1801,7 @@ impl Lower<'_> {
         let bad = self.b.ins().bor(bad, busy);
         let bad = self.b.ins().bor(bad, empty);
         let bad = self.b.ins().bor(bad, other);
-        // A slot entry fails the split checks (its position is out of any
-        // split range), so the slot read waits behind them; it's compiled
-        // only for a site that has read member slots (the helper reads one
-        // otherwise).
-        let slots = l.slots_ok && slot_site;
-        let slot = if slots { self.b.create_block() } else { miss };
-        self.miss_if(bad, slot);
+        self.miss_if(bad, miss);
         // A block over the class's names that holds the position.
         let keys = self.b.ins().load(ptr, f, block, l.split_keys);
         let ckeys = self.b.ins().load(ptr, f, cls, l.type_shared_keys);
@@ -1292,27 +1812,18 @@ impl Lower<'_> {
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
         let bad = self.b.ins().bor(foreign, absent);
-        self.miss_if(bad, slot);
+        self.miss_if(bad, miss);
         let off = self.b.ins().ishl_imm(idx, 4);
         let v = self.b.ins().iadd(block, off);
         let v = self.b.ins().iadd_imm(v, i64::from(l.split_values));
-        let v = if slots {
+        let v = if let Some(slot) = slot {
             let read = self.b.create_block();
             self.b.append_block_param(read, ptr);
             self.b.ins().jump(read, &[v.into()]);
             // A member slot laid out over the entry's layout, and set, with
-            // the class checked and cells unshared. (Past the entry's kind,
-            // everything is read again here: values the split path reads
-            // stay unneeded past it.)
+            // the class checked and cells unshared. (The instance, its
+            // class and the entry, loaded before the branch, hold here.)
             self.b.switch_to_block(slot);
-            let split_miss = self.b.ins().band_imm(idx, i64::from(SLOT_FIELD));
-            let split_miss = self.b.ins().icmp_imm(IntCC::Equal, split_miss, 0);
-            self.miss_if(split_miss, miss);
-            let inst = self.b.ins().load(ptr, f, p, 8);
-            let cls = self.b.ins().load(ptr, f, inst, l.inst_class);
-            let ver = self.b.ins().load(types::I64, f, cls, l.type_attr_version);
-            let at = self.b.ins().iconst(ptr, cache);
-            let want = self.b.ins().load(types::I64, f, at, FIELD_VER_OFFSET);
             let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
             let shared = self.b.ins().uload8(types::I64, f, flag, 0);
             let unset = self.b.ins().icmp_imm(IntCC::Equal, want, 0);
@@ -1452,17 +1963,33 @@ impl Lower<'_> {
         self.b.ins().jump(done, &hit_args);
     }
 
-    /// [`h_global`]'s cache in line: the frame runs its compile-time
-    /// function, whose globals still have the cached stamp, under the
-    /// cached value epoch. Jumps to `done` with the value's words, or to
-    /// `slow`.
+    /// [`h_global`]'s cache in line: the frame runs a function over its
+    /// compile-time function's globals and builtins, the globals still
+    /// have the cached stamp, and the value epoch is the cached one.
+    /// Jumps to `done` with the value's words, or to `slow`.
     fn inline_global(&mut self, fl: &FrameLower<'_>, cache: i64, done: Block, slow: Block) {
         let f = MemFlags::trusted();
         let ptr = self.ptr;
         if fl.depth == 0 {
-            // The evaluation's own function may be another with this code.
+            // The evaluation's own function may be another with this code
+            // (a lambda or a nested function, made anew each time its
+            // `def` runs): the namespaces are what the read depends on,
+            // and those functions share them.
+            // SAFETY: the compile-time function is alive (see
+            // `FrameLower::func`); each field is one pointer.
+            let (want_g, want_b) = unsafe {
+                let at = fl.func.cast::<u8>();
+                (
+                    at.add(F_GLOBALS as usize).cast::<usize>().read_unaligned(),
+                    at.add(F_BUILTINS as usize).cast::<usize>().read_unaligned(),
+                )
+            };
             let top = self.b.ins().load(ptr, f, self.ctx, TOP_F_OFFSET);
-            let other = self.b.ins().icmp_imm(IntCC::NotEqual, top, fl.func as i64);
+            let g = self.b.ins().load(ptr, f, top, F_GLOBALS);
+            let bi = self.b.ins().load(ptr, f, top, F_BUILTINS);
+            let other_g = self.b.ins().icmp_imm(IntCC::NotEqual, g, want_g as i64);
+            let other_b = self.b.ins().icmp_imm(IntCC::NotEqual, bi, want_b as i64);
+            let other = self.b.ins().bor(other_g, other_b);
             self.miss_if(other, slow);
         }
         // SAFETY: the frame's function is alive while its code runs (see
@@ -1740,7 +2267,7 @@ impl Lower<'_> {
         self.decline = self.b.create_block();
         let fr = self.b.ins().iadd_imm(self.ctx, i64::from(TOP_OFFSET));
         let fl = self.frame(plan, code, ext, fr, 0, None, Rc::as_ptr(f));
-        self.keep.push((Rc::downgrade(f), f.code()));
+        self.keep.push((Rc::downgrade(f), None));
         let flags = MemFlags::trusted();
         for k in 0..usize::from(plan.nargs) {
             let t = self.b.ins().load(types::I64, flags, argw, (16 * k) as i32);
@@ -1791,7 +2318,7 @@ impl Lower<'_> {
             .iter()
             .map(|op| {
                 let before = seen;
-                seen |= matches!(op, Op::StoreAttr { .. });
+                seen |= matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. });
                 before
             })
             .collect();
@@ -1864,7 +2391,7 @@ impl Lower<'_> {
         if cplan
             .ops
             .iter()
-            .any(|op| matches!(op, Op::StoreAttr { .. }))
+            .any(|op| matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. }))
         {
             return None;
         }
@@ -1872,6 +2399,90 @@ impl Lower<'_> {
         // extension and plan, which never move.
         let (cext, cplan) = unsafe { (&*std::ptr::from_ref(cext), &*std::ptr::from_ref(cplan)) };
         Some((f, ccode, cext, cplan))
+    }
+
+    /// [`Self::inline_target`] for a plain function call: the callee
+    /// register `at` was last filled by a global load, and that name is
+    /// bound to a pure-leaf function in the compile-time function's
+    /// globals now. A global's value reaches the register as a borrowed
+    /// object, so the call's guard reads it: the last two results are the
+    /// function value's tag byte and payload word.
+    #[allow(clippy::type_complexity)]
+    fn inline_global_target(
+        &self,
+        fl: &FrameLower<'_>,
+        i: usize,
+        at: u8,
+        argc: u8,
+    ) -> Option<(
+        (
+            Rc<PyFunction>,
+            Rc<CodeObject>,
+            &'static CodeConstObjects,
+            &'static LeafPlan,
+        ),
+        u8,
+        u64,
+    )> {
+        if fl.depth >= INLINE_DEPTH || (self.effect && fl.depth == 0 && fl.may_store[i]) {
+            return None;
+        }
+        let writer = fl.plan.ops[..i]
+            .iter()
+            .rev()
+            .find(|op| op.writes().contains(&Some(at)))?;
+        let Op::Global { pc, .. } = *writer else {
+            return None;
+        };
+        let name = fl
+            .code
+            .names
+            .get(fl.code.instructions.get(usize::from(pc))?.arg as usize)?;
+        // SAFETY: the compile-time function is alive (see
+        // `FrameLower::func`); a read that runs no code, the function
+        // cloned out of it at once. A value is at least two words: its
+        // tag byte first, a pointer payload in the second.
+        let (f, tag, word) = unsafe {
+            let held = (*(*fl.func).globals.as_ptr()).get(&crate::object::StrKey(name))?;
+            let Object::Function(f) = held else {
+                return None;
+            };
+            let at = std::ptr::from_ref(held).cast::<u8>();
+            (
+                f.clone(),
+                at.read(),
+                at.add(8).cast::<u64>().read_unaligned(),
+            )
+        };
+        // (The payload word must be the function's own pointer, or the
+        // guard below would not name it.)
+        // SAFETY: an `Rc` is one pointer word.
+        if word != unsafe { std::mem::transmute_copy::<Rc<PyFunction>, usize>(&f) } as u64 {
+            return None;
+        }
+        let ccode = f.code();
+        if !crate::code_is_pure_leaf(&ccode)
+            || !Interpreter::leaf_code_ok(&ccode)
+            || crate::leaf_arity(&ccode) != usize::from(argc)
+            || ccode.has_varkeywords
+        {
+            return None;
+        }
+        let cext = crate::code_vm_ext(&ccode)?;
+        let cplan = cext
+            .leaf_plan
+            .get_or_init(|| super::build(&ccode, cext).map(Box::new))
+            .as_deref()?;
+        if cplan
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::StoreAttr { .. } | Op::StoreItem { .. }))
+        {
+            return None;
+        }
+        // SAFETY: as in `inline_target`.
+        let (cext, cplan) = unsafe { (&*std::ptr::from_ref(cext), &*std::ptr::from_ref(cplan)) };
+        Some(((f, ccode, cext, cplan), tag, word))
     }
 
     /// Lower one op; whether it falls through to the next.
@@ -2083,8 +2694,66 @@ impl Lower<'_> {
                 let bit = self.b.ins().fcmp(fcc, xa, xb);
                 self.b.ins().jump(merge, &[bit.into()]);
                 self.b.switch_to_block(slow);
-                let k = self.u32c(u32::from(kind));
-                let r = self.call(h_compare as *const () as usize, &[ta, pa, tb, pb, k]);
+                let k = self.u32c(u32::from(kind) | u32::from(fl.depth) << 8);
+                let r = self.call(
+                    h_compare as *const () as usize,
+                    &[self.ctx, ta, pa, tb, pb, k],
+                );
+                let bit = self.bit_or_decline(r);
+                self.b.ins().jump(merge, &[bit.into()]);
+                self.b.switch_to_block(merge);
+                let bit = self.b.block_params(merge)[0];
+                self.set_bool(fl, dst, bit);
+            }
+            Op::ItemsCompare {
+                dst,
+                a0,
+                a1,
+                a2,
+                b0,
+                b1,
+                b2,
+                n,
+                kind,
+            } => {
+                let cc = match kind {
+                    k if k == CompareKind::Lt as u8 => IntCC::SignedLessThan,
+                    k if k == CompareKind::LtE as u8 => IntCC::SignedLessThanOrEqual,
+                    k if k == CompareKind::Eq as u8 => IntCC::Equal,
+                    k if k == CompareKind::NotEq as u8 => IntCC::NotEqual,
+                    k if k == CompareKind::Gt as u8 => IntCC::SignedGreaterThan,
+                    k if k == CompareKind::GtE as u8 => IntCC::SignedGreaterThanOrEqual,
+                    _ => return None,
+                };
+                let (ta0, pa0) = self.get(fl, a0);
+                let (ta1, pa1) = self.get(fl, a1);
+                let (ta2, pa2) = self.get(fl, a2);
+                let (tb0, pb0) = self.get(fl, b0);
+                let (tb1, pb1) = self.get(fl, b1);
+                let (tb2, pb2) = self.get(fl, b2);
+                // Two first items that are unequal ints decide in line;
+                // anything else takes the helper.
+                let ia = self.b.ins().icmp_imm(IntCC::Equal, ta0, T_I as i64);
+                let ib = self.b.ins().icmp_imm(IntCC::Equal, tb0, T_I as i64);
+                let ne = self.b.ins().icmp(IntCC::NotEqual, pa0, pb0);
+                let both = self.b.ins().band(ia, ib);
+                let fast = self.b.ins().band(both, ne);
+                let first = self.b.create_block();
+                let slow = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.append_block_param(merge, types::I8);
+                self.b.ins().brif(fast, first, &[], slow, &[]);
+                self.b.switch_to_block(first);
+                let bit = self.b.ins().icmp(cc, pa0, pb0);
+                self.b.ins().jump(merge, &[bit.into()]);
+                self.b.switch_to_block(slow);
+                let k = self.u32c(u32::from(n) | u32::from(kind) << 8);
+                let r = self.call(
+                    h_items_compare as *const () as usize,
+                    &[
+                        ta0, pa0, ta1, pa1, ta2, pa2, tb0, pb0, tb1, pb1, tb2, pb2, k,
+                    ],
+                );
                 let bit = self.bit_or_decline(r);
                 self.b.ins().jump(merge, &[bit.into()]);
                 self.b.switch_to_block(merge);
@@ -2102,6 +2771,28 @@ impl Lower<'_> {
                 };
                 let bit = self.b.ins().ireduce(types::I8, r);
                 self.set_bool(fl, dst, bit);
+            }
+            Op::SameClass {
+                dst,
+                a,
+                b,
+                invert,
+                pa,
+                pb,
+                name,
+            } => {
+                let (ta, va) = self.get(fl, a);
+                let (tb, vb) = self.get(fl, b);
+                let pcs = self.u32c(u32::from(pa) | u32::from(pb) << 16);
+                let ni = self.u32c(u32::from(name) | u32::from(invert) << 31);
+                let addr = if effect {
+                    h_same_class::<true> as *const () as usize
+                } else {
+                    h_same_class::<false> as *const () as usize
+                };
+                let st = self.call(addr, &[self.ctx, fl.fr, ta, va, tb, vb, pcs, ni]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
             }
             Op::Truth { dst, src } => {
                 let bit = self.truth(fl, src);
@@ -2207,6 +2898,55 @@ impl Lower<'_> {
                     let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
                     let tf = self.b.ins().iconst(types::I64, T_F as i64);
                     self.b.ins().jump(merge, &[tf.into(), bits.into()]);
+                } else if let Some(k) = [
+                    BinOpKind::BitAnd,
+                    BinOpKind::BitOr,
+                    BinOpKind::BitXor,
+                    BinOpKind::RShift,
+                    BinOpKind::Mod,
+                    BinOpKind::FloorDiv,
+                ]
+                .into_iter()
+                .find(|k| *k as u8 == kind)
+                {
+                    // Two ints' bit operations in line, a right shift by
+                    // less than the word, and `%` and `//` of a number
+                    // that isn't negative by a positive one (where the
+                    // machine's division is Python's): a predicate's
+                    // `v & 1` or `v % 2` called the helper at every item.
+                    let ia = self.b.ins().icmp_imm(IntCC::Equal, ta, T_I as i64);
+                    let ib = self.b.ins().icmp_imm(IntCC::Equal, tb, T_I as i64);
+                    let both = self.b.ins().band(ia, ib);
+                    let fast = self.b.create_block();
+                    self.b.ins().brif(both, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let r = match k {
+                        BinOpKind::BitAnd => self.b.ins().band(pa, pb),
+                        BinOpKind::BitOr => self.b.ins().bor(pa, pb),
+                        BinOpKind::BitXor => self.b.ins().bxor(pa, pb),
+                        BinOpKind::RShift => {
+                            let small = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, pb, 64);
+                            let shift = self.b.create_block();
+                            self.b.ins().brif(small, shift, &[], slow, &[]);
+                            self.b.switch_to_block(shift);
+                            self.b.ins().sshr(pa, pb)
+                        }
+                        _ => {
+                            let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, pa, 0);
+                            let by = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, pb, 0);
+                            let off = self.b.ins().bor(neg, by);
+                            let plain = self.b.create_block();
+                            self.b.ins().brif(off, slow, &[], plain, &[]);
+                            self.b.switch_to_block(plain);
+                            if k == BinOpKind::Mod {
+                                self.b.ins().urem(pa, pb)
+                            } else {
+                                self.b.ins().udiv(pa, pb)
+                            }
+                        }
+                    };
+                    let ti = self.b.ins().iconst(types::I64, T_I as i64);
+                    self.b.ins().jump(merge, &[ti.into(), r.into()]);
                 } else {
                     self.b.ins().jump(slow, &[]);
                 }
@@ -2283,12 +3023,107 @@ impl Lower<'_> {
                 self.check(st);
                 self.set_out(fl, dst, 0);
             }
+            Op::Contains {
+                dst,
+                item,
+                cont,
+                invert,
+            } => {
+                let (ta, pa) = self.get(fl, item);
+                let (tb, pb) = self.get(fl, cont);
+                let inv = self.u32c(u32::from(invert));
+                let st = self.call(
+                    h_contains as *const () as usize,
+                    &[self.ctx, ta, pa, tb, pb, inv],
+                );
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
             Op::Subscr { dst, a, b } => {
                 let (ta, pa) = self.get(fl, a);
                 let (tb, pb) = self.get(fl, b);
                 let st = self.call(h_subscr as *const () as usize, &[self.ctx, ta, pa, tb, pb]);
                 self.check(st);
                 self.set_out(fl, dst, 0);
+            }
+            Op::Text { dst, src } => {
+                let (ts, ps) = self.get(fl, src);
+                let st = self.call(h_text as *const () as usize, &[self.ctx, ts, ps]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Convert { dst, src, kind } => {
+                let (ts, ps) = self.get(fl, src);
+                let kv = self.u32c(u32::from(kind));
+                let st = self.call(h_convert as *const () as usize, &[self.ctx, ts, ps, kv]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Unpack { src, n } => {
+                let (ts, ps) = self.get(fl, src);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_unpack as *const () as usize, &[ts, ps, nv]);
+                self.check(st);
+            }
+            Op::Item { dst, src, idx } => {
+                let (ts, ps) = self.get(fl, src);
+                let iv = self.u32c(u32::from(idx));
+                let st = self.call(h_item as *const () as usize, &[self.ctx, ts, ps, iv]);
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
+            Op::Seq { at, n, list } => {
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(n),
+                    3,
+                ));
+                for j in 0..n {
+                    let (t, p) = self.get(fl, at + j);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(j));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(j) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let lv = self.u32c(u32::from(list));
+                let st = self.call(h_seq as *const () as usize, &[self.ctx, w, nv, lv]);
+                self.check(st);
+                self.set_out(fl, at, 0);
+            }
+            Op::Map { at, n } => {
+                let k = 2 * n;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(k),
+                    3,
+                ));
+                for j in 0..k {
+                    let (t, p) = self.get(fl, at + j);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(j));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(j) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_map as *const () as usize, &[self.ctx, w, nv]);
+                self.check(st);
+                self.set_out(fl, at, 0);
+            }
+            Op::Join { at, n } => {
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16 * u32::from(n),
+                    3,
+                ));
+                for k in 0..n {
+                    let (t, p) = self.get(fl, at + k);
+                    self.b.ins().stack_store(t, slot, 16 * i32::from(k));
+                    self.b.ins().stack_store(p, slot, 16 * i32::from(k) + 8);
+                }
+                let w = self.b.ins().stack_addr(self.ptr, slot, 0);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(h_join as *const () as usize, &[self.ctx, w, nv]);
+                self.check(st);
+                self.set_out(fl, at, 0);
             }
             Op::Tuple { dst, a, b, c, n } => {
                 let (ta, pa) = self.get(fl, a);
@@ -2302,9 +3137,67 @@ impl Lower<'_> {
                 self.check(st);
                 self.set_out(fl, dst, 0);
             }
+            Op::HashItems { at, a, b, c, n } => {
+                let (tf, pf) = self.get(fl, at);
+                let (ta, pa) = self.get(fl, a);
+                let (tb, pb) = self.get(fl, b);
+                let (tc, pc) = self.get(fl, c);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(
+                    h_hash_items as *const () as usize,
+                    &[self.ctx, tf, pf, ta, pa, tb, pb, tc, pc, nv],
+                );
+                self.check(st);
+                self.set_out(fl, at, 0);
+            }
+            Op::Slice { dst, a, b, c, n } => {
+                let (ta, pa) = self.get(fl, a);
+                let (tb, pb) = self.get(fl, b);
+                let (tc, pc) = self.get(fl, c);
+                let nv = self.u32c(u32::from(n));
+                let st = self.call(
+                    h_slice as *const () as usize,
+                    &[self.ctx, ta, pa, tb, pb, tc, pc, nv],
+                );
+                self.check(st);
+                self.set_out(fl, dst, 0);
+            }
             Op::Decline => {
                 self.b.ins().jump(self.decline, &[]);
                 return Some(false);
+            }
+            Op::StopIter { src } => {
+                // (An in-line callee's raise declines: only the step's own
+                // frame may end it.)
+                if fl.ret.is_some() {
+                    self.b.ins().jump(self.decline, &[]);
+                    return Some(false);
+                }
+                let (t, p) = self.get(fl, src);
+                let st = self.call(h_stop_iter as *const () as usize, &[self.ctx, t, p]);
+                self.check(st);
+                let two = self.b.ins().iconst(types::I32, i64::from(STOPPED));
+                self.b.ins().return_(&[two]);
+                return Some(false);
+            }
+            Op::StoreItem {
+                cont,
+                key,
+                val,
+                last,
+            } => {
+                if !effect || !last {
+                    self.b.ins().jump(self.decline, &[]);
+                    return Some(false);
+                }
+                let (tc, pc) = self.get(fl, cont);
+                let (tk, pk) = self.get(fl, key);
+                let (tv, pv) = self.get(fl, val);
+                let st = self.call(
+                    h_store_item as *const () as usize,
+                    &[self.ctx, tc, pc, tk, pk, tv, pv],
+                );
+                self.check(st);
             }
             Op::StoreAttr {
                 recv,
@@ -2364,23 +3257,55 @@ impl Lower<'_> {
     /// a guard, falling back to the helper.
     fn call_op(&mut self, fl: &FrameLower<'_>, i: usize, at: u8, argc: u8, pc: u16) -> Option<()> {
         let cont = self.b.create_block();
-        if let Some((f, ccode, cext, cplan)) = self.inline_target(fl, i, at, argc) {
-            // The guard: the register holds this function, called with an
-            // instance receiver, and the function still runs this code.
+        // A method call's callee takes its receiver; a plain function
+        // call's self slot is the empty one.
+        let target = match self.inline_target(fl, i, at, argc) {
+            Some(t) => Some((t, None)),
+            None => self
+                .inline_global_target(fl, i, at, argc)
+                .map(|(t, tag, word)| (t, Some((tag, word)))),
+        };
+        if let Some(((f, ccode, cext, cplan), held)) = target {
+            let method = held.is_none();
             let (tf, pf) = self.get(fl, at);
             let (ts, _) = self.get(fl, at + 1);
-            let is_fn = self.b.ins().icmp_imm(IntCC::Equal, tf, T_FN as i64);
-            let same = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, pf, Rc::as_ptr(&f) as i64);
-            let has_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_R as i64);
-            let ok = self.b.ins().band(is_fn, same);
-            let ok = self.b.ins().band(ok, has_self);
             let code_check = self.b.create_block();
             let inline = self.b.create_block();
             let generic = self.b.create_block();
-            self.b.ins().brif(ok, code_check, &[], generic, &[]);
+            match held {
+                // The guard: the register holds this function, called
+                // with an instance receiver, and (below) the function
+                // still runs this code.
+                None => {
+                    let is_fn = self.b.ins().icmp_imm(IntCC::Equal, tf, T_FN as i64);
+                    let same = self
+                        .b
+                        .ins()
+                        .icmp_imm(IntCC::Equal, pf, Rc::as_ptr(&f) as i64);
+                    let has_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_R as i64);
+                    let ok = self.b.ins().band(is_fn, same);
+                    let ok = self.b.ins().band(ok, has_self);
+                    self.b.ins().brif(ok, code_check, &[], generic, &[]);
+                }
+                // A global's: the register borrows an object that is this
+                // function (its tag, and its payload the function's
+                // pointer), and the self slot is the empty one.
+                Some((tag, word)) => {
+                    let is_obj = self.b.ins().icmp_imm(IntCC::Equal, tf, T_R as i64);
+                    let no_self = self.b.ins().icmp_imm(IntCC::Equal, ts, T_NULL as i64);
+                    let ok = self.b.ins().band(is_obj, no_self);
+                    let probe = self.b.create_block();
+                    self.b.ins().brif(ok, probe, &[], generic, &[]);
+                    self.b.switch_to_block(probe);
+                    let flags = MemFlags::trusted();
+                    let now_tag = self.b.ins().uload8(types::I64, flags, pf, 0);
+                    let now_word = self.b.ins().load(types::I64, flags, pf, 8);
+                    let same_tag = self.b.ins().icmp_imm(IntCC::Equal, now_tag, i64::from(tag));
+                    let same_word = self.b.ins().icmp_imm(IntCC::Equal, now_word, word as i64);
+                    let ok = self.b.ins().band(same_tag, same_word);
+                    self.b.ins().brif(ok, code_check, &[], generic, &[]);
+                }
+            }
             self.b.switch_to_block(code_check);
             let cell = f.code.as_ptr();
             // SAFETY: the cell holds an `Rc` (one pointer word); the guard
@@ -2404,15 +3329,21 @@ impl Lower<'_> {
             self.depth = self.depth.max(depth);
             let ret = Some((fl.tags[usize::from(at)], fl.pays[usize::from(at)], cont));
             let cfl = self.frame(cplan, &ccode, cext, fr, depth, ret, Rc::as_ptr(&f));
-            // The receiver and the arguments become the callee's first
-            // registers.
-            for k in 0..=usize::from(argc) {
-                let (t, p) = self.get(fl, at + 1 + k as u8);
+            // The receiver (a method's) and the arguments become the
+            // callee's first registers.
+            let (first, count) = if method {
+                (1, usize::from(argc) + 1)
+            } else {
+                (2, usize::from(argc))
+            };
+            for k in 0..count {
+                let (t, p) = self.get(fl, at + first + k as u8);
                 self.set(&cfl, k as u8, t, p);
             }
             self.b.ins().jump(cfl.blocks[0], &[]);
             self.frames.push(frame);
-            self.keep.push((Rc::downgrade(&f), ccode.clone()));
+            let held = (!std::ptr::eq(Rc::as_ptr(&ccode), self.own)).then(|| ccode.clone());
+            self.keep.push((Rc::downgrade(&f), held));
             self.body(&cfl)?;
             self.b.switch_to_block(generic);
         }

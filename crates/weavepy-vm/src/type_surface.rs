@@ -1234,6 +1234,9 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
                 return Ok(());
             }
         }
+        if exact_receiver(owner, first) {
+            return Ok(());
+        }
         if let Some(owner) = owner.upgrade() {
             let cls = crate::builtins::class_of(first);
             if !cls.is_subclass_of(&owner) {
@@ -1245,12 +1248,65 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         }
         Ok(())
     }
+    // An exact builtin value of the owner's own type (`str.upper(w)`), by
+    // address: no class to fetch.
+    fn exact_receiver(owner: &crate::sync::Weak<TypeObject>, first: &Object) -> bool {
+        let bt = crate::builtin_types::builtin_types();
+        let exact = match first {
+            Object::Str(_) => &bt.str_,
+            Object::List(_) => &bt.list_,
+            Object::Dict(_) => &bt.dict_,
+            Object::Tuple(_) => &bt.tuple_,
+            Object::Set(_) => &bt.set_,
+            Object::Int(_) => &bt.int_,
+            Object::Float(_) => &bt.float_,
+            Object::Bytes(_) => &bt.bytes_,
+            _ => return false,
+        };
+        std::ptr::eq(Rc::as_ptr(exact), owner.as_ptr())
+    }
     // The dict view methods must see the *instance* receiver: their impl
     // (`dict_self`) unwraps it itself, and the returned view pins the
     // subclass instance so its `__del__` can't fire while a view or view
     // iterator is live (test_dict test_free_after_iterating). Only dict
     // carries these names in the `install_named_methods` tables.
-    let keep_instance = matches!(inner.name, "keys" | "values" | "items");
+    // `dict.__getitem__` likewise: a miss asks the instance's class for
+    // `__missing__` (`dict.__getitem__(d, key)`, `super().__getitem__(key)`
+    // of a `defaultdict` subclass).
+    let keep_instance = matches!(inner.name, "keys" | "values" | "items")
+        || (inner.name == "__getitem__" && &*owner.name == "dict");
+    // The owner's exact value kind, found once: the per-call test is then
+    // one compare of the receiver's variant.
+    // (By name: the shims are built while the builtin-type registry is
+    // still being filled, and only for builtin owners.)
+    let exact_tag = if no_receiver {
+        0
+    } else {
+        match &*owner.name {
+            "str" => 1u8,
+            "list" => 2,
+            "dict" => 3,
+            "tuple" => 4,
+            "set" => 5,
+            "int" => 6,
+            "float" => 7,
+            "bytes" => 8,
+            _ => 0,
+        }
+    };
+    fn value_tag(v: &Object) -> u8 {
+        match v {
+            Object::Str(_) => 1,
+            Object::List(_) => 2,
+            Object::Dict(_) => 3,
+            Object::Tuple(_) => 4,
+            Object::Set(_) => 5,
+            Object::Int(_) => 6,
+            Object::Float(_) => 7,
+            Object::Bytes(_) => 8,
+            _ => 0,
+        }
+    }
     let mut shim = BuiltinFn {
         name: inner.name,
         // `maketrans`/`fromkeys`/`fromhex` are CPython class/static methods:
@@ -1264,13 +1320,25 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         binds_instance: inner.binds_instance && !no_receiver,
         call: Box::new(move |args| {
             if let Some(first) = args.first() {
+                // (The commonest receiver, an exact value of the owner's
+                // type, needs neither the check nor the unwrap below.)
+                if exact_tag != 0 && exact_tag == value_tag(first) {
+                    return (inner_pos.call)(args);
+                }
                 if !no_receiver {
                     check_receiver(inner_pos.name, &owner_pos, first)?;
                 }
                 if !keep_instance {
                     let unwrapped = as_native(first);
                     if !unwrapped.is_same(first) {
-                        return with_receiver(args, unwrapped, |v| (inner_pos.call)(v));
+                        let r = with_receiver(args, unwrapped.clone(), |v| (inner_pos.call)(v))?;
+                        // An iterator type's `__iter__` returns its receiver:
+                        // for a subclass's instance, that's the instance
+                        // (`iter(e) is e`), whose class may step it its own way.
+                        if inner_pos.name == "__iter__" && r.is_same(&unwrapped) {
+                            return Ok(first.clone());
+                        }
+                        return Ok(r);
                     }
                 }
             }

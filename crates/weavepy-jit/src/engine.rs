@@ -71,9 +71,13 @@ pub struct CompiledFrame {
     /// Whether the interpreter should enter this body directly: a
     /// loop-free body that round-trips into the interpreter (generic
     /// calls, dynamic attributes or membership) gains nothing native
-    /// over its interpreted leaf paths and pays the entry/exit on top.
-    /// Native callers use it regardless.
+    /// over its interpreted leaf paths and pays the entry/exit on top, and
+    /// a loop-free body taking an object runs faster as the frame JIT's
+    /// direct call. Native callers use it regardless.
     pub interp_entry: bool,
+    /// Whether the body is loop-free and takes an object (see
+    /// `interp_entry`).
+    pub obj_leaf: bool,
     /// Erased Python callees (RFC 0059 WS3), for rebuilding the callee
     /// object on the interpreter stack after a mid-arguments deopt.
     pub callee_spans: Vec<CalleeSpanMeta>,
@@ -600,6 +604,7 @@ impl JitEngine {
             &mut |_| None,
             &mut |_| None,
             &mut |_, _, _| None,
+            &mut |_| SiteLayout::default(),
             &mut |_| false,
         )
     }
@@ -614,7 +619,11 @@ impl JitEngine {
     /// arguments of those lanes, runs in line once its guard holds (see
     /// [`InlineMethod::of`]). `slot_member(site)` says whether an attribute
     /// site's receiver keeps the attribute in a laid-out member slot (see
-    /// [`AttrSiteMeta::slot_member`]).
+    /// [`AttrSiteMeta::slot_member`]), and whether the site has a position
+    /// compiled code reads or writes in line (see
+    /// [`AttrSiteMeta::in_line`]). `getter_site(pc)` says whether the
+    /// attribute read at `pc` has been running a `property`'s getter (see
+    /// [`getter_bound`]).
     #[allow(clippy::too_many_arguments)]
     pub fn compile_frame_direct(
         &mut self,
@@ -624,9 +633,10 @@ impl JitEngine {
         direct: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         direct_method: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         inline_method: &mut dyn FnMut(u32, &[JitType], u32) -> Option<InlineMethod>,
-        slot_member: &mut dyn FnMut(&AttrSiteMeta) -> bool,
+        slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+        getter_site: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CompiledFrame, JitVerdict> {
-        let tfunc = analyze_admitted(code, resolve, probes, slot_member)?;
+        let tfunc = analyze_admitted(code, resolve, probes, slot_member, getter_site)?;
         self.compile_tfunc_methods(&tfunc, direct, direct_method, inline_method)
     }
 
@@ -644,9 +654,10 @@ impl JitEngine {
         direct: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         direct_method: &mut dyn FnMut(u32) -> Option<DirectLeaf>,
         inline_method: &mut dyn FnMut(u32, &[JitType], u32) -> Option<InlineMethod>,
-        slot_member: &mut dyn FnMut(&AttrSiteMeta) -> bool,
+        slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+        getter_site: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CompiledFrame, JitVerdict> {
-        let tfunc = analyze_admitted(code, resolve, probes, slot_member)?;
+        let tfunc = analyze_admitted(code, resolve, probes, slot_member, getter_site)?;
         if engine.is_none() {
             *engine = JitEngine::new();
         }
@@ -1008,7 +1019,16 @@ impl JitEngine {
                     | TOp::DynUnary { .. }
             )
         });
-        let interp_entry = (has_loop || !round_trips) && tfunc.pc0_entry;
+        // A loop-free body taking an object (a recursive tree walk's
+        // node): the frame JIT's direct calls run it in a fraction of the
+        // native entry's cost (a context, pins and buffers per level:
+        // 2.9x on a binary tree's insert), and tier-2's native callers
+        // still call it natively.
+        let obj_in = !has_loop
+            && tfunc.livein_locals.iter().any(|&s| {
+                tfunc.local_types.get(s as usize).copied().flatten() == Some(JitType::Obj)
+            });
+        let interp_entry = (has_loop || !round_trips) && tfunc.pc0_entry && !obj_in;
         Ok(CompiledFrame {
             func,
             livein: tfunc.livein_locals.clone(),
@@ -1027,6 +1047,7 @@ impl JitEngine {
             stayed_heads: tfunc.stayed_heads.clone(),
             env_heads: tfunc.env_heads.clone(),
             interp_entry,
+            obj_leaf: obj_in,
             callee_spans: tfunc.callee_spans.clone(),
             len_spans: tfunc.len_spans.clone(),
             method_spans: tfunc.method_spans.clone(),
@@ -1086,6 +1107,16 @@ fn calls_dynamically(tfunc: &TFunc) -> bool {
 /// through a helper that redoes the lookups the interpreter's caches
 /// remember, while each typed one saves only a dispatch. A loop-free
 /// body is left alone: other compiled code calls it directly.
+/// What the embedder knows of an attribute site's storage when its code
+/// is compiled (see [`AttrSiteMeta::slot_member`],
+/// [`AttrSiteMeta::in_line`] and [`AttrSiteMeta::position`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SiteLayout {
+    pub slot_member: bool,
+    pub in_line: bool,
+    pub position: Option<(u64, u32, usize)>,
+}
+
 /// The [`JitEngine::compile_frame_lazily`] verdict for a host the code
 /// generator can't target.
 pub const NO_HOST_ENGINE: &str = "no code generator for the host";
@@ -1096,9 +1127,21 @@ fn analyze_admitted(
     code: &CodeObject,
     resolve: &mut dyn FnMut(&str) -> ResolvedGlobal,
     probes: &mut Probes<'_>,
-    slot_member: &mut dyn FnMut(&AttrSiteMeta) -> bool,
+    slot_member: &mut dyn FnMut(&AttrSiteMeta) -> SiteLayout,
+    getter_site: &mut dyn FnMut(u32) -> bool,
 ) -> Result<TFunc, JitVerdict> {
     let mut tfunc = crate::analyze::analyze_frame(code, resolve, probes)?;
+    for site in &mut tfunc.attr_sites {
+        let layout = slot_member(site);
+        site.slot_member = layout.slot_member;
+        site.in_line = layout.in_line;
+        site.position = layout.position;
+    }
+    // A callee's analysis ran out of work budget: what this one made of
+    // the callee (an untyped call) reflects the budget, not the code.
+    if crate::analyze::work_short() {
+        return Err(JitVerdict::ProbeMiss(crate::analyze::OVER_BUDGET));
+    }
     if calls_dynamically(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("dynamic call (loop-free)"));
     }
@@ -1108,14 +1151,247 @@ fn analyze_admitted(
     if attr_bound(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("attribute-bound loop"));
     }
+    if call_bound(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("call-bound loop"));
+    }
+    if getter_bound(&tfunc, getter_site) {
+        return Err(JitVerdict::UnsupportedOpcode("property-bound loop"));
+    }
+    if method_bound(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("method-bound loop"));
+    }
     if unpacks_pairs(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("tuple-target loop"));
     }
-    for site in &mut tfunc.attr_sites {
-        site.slot_member = slot_member(site);
+    if steps_objects(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
+    }
+    if chases_pointers(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("pointer-chasing loop"));
+    }
+    if indexes_objects(&tfunc) {
+        return Err(JitVerdict::UnsupportedOpcode("object-index loop"));
     }
     Ok(tfunc)
 }
+
+/// Whether `tfunc`'s loops read items of no known type (`names[i]` of a
+/// list of strings, `rows[i]` of a list of lists) with too little typed
+/// work to repay the reads. Such a read goes through a helper that
+/// unpacks its staged operands and pins its result (a table entry the
+/// activation holds until it leaves, and leaves for every 512 of them),
+/// where the frame JIT's read counts a reference: `for i in range(n): v
+/// = l[i & 7]` ran at 327 instructions an iteration in tier 2 against 176
+/// in the frame JIT. The frame JIT runs such code instead, unless the
+/// loops do enough typed arithmetic for each read or make a typed Python
+/// call (as for [`steps_objects`]).
+///
+/// A store into, or a membership test of, a container of no known type
+/// counts as a read does: the helper runs the general protocol, where
+/// the frame JIT's site remembers the container's kind and calls a
+/// class's Python `__setitem__` or `__contains__` directly (`m[j] = j`
+/// of an instance whose class defines `__setitem__`: 2,255 instructions
+/// in tier 2 against 1,161; `j in m` of one with `__contains__`, 1,354
+/// against 857; of a dict subclass's instance, 822 against 337; of a
+/// dict or a set held in a local of unknown type, 264 against 217).
+fn indexes_objects(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
+        return false;
+    }
+    let weigh = |blocks: &[crate::ir::TBlock]| {
+        let (mut reads, mut typed) = (0usize, 0usize);
+        for st in blocks.iter().flat_map(|b| &b.stmts) {
+            match st.op {
+                TOp::DynGetItem | TOp::DynSetItem | TOp::ContainsDyn { .. } => reads += 1,
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
+                {
+                    typed += call_weight();
+                }
+                TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert => typed += 1,
+                _ => {}
+            }
+        }
+        reads > 0 && typed < reads * PAIR_LOOP_TYPED_WORK
+    };
+    // Each loop by its own blocks: an inner loop of such reads isn't
+    // repaid by the typed work of the loop around it, which runs once for
+    // all its passes (`for i in range(n): m = Table(); for j in keys: m[j]
+    // = j`, whose constructor is a typed call).
+    loop_spans(tfunc)
+        .into_iter()
+        .any(|(top, end)| weigh(&tfunc.blocks[top..=end]))
+}
+
+/// The block ranges `(top, end)` of `tfunc`'s loops, one for each back
+/// edge (blocks are in instruction order).
+fn loop_spans(tfunc: &TFunc) -> Vec<(usize, usize)> {
+    use crate::ir::TTerm;
+    let mut spans = Vec::new();
+    for (i, b) in tfunc.blocks.iter().enumerate() {
+        let back = |t: usize| (t <= i).then_some(t);
+        let top = match b.term {
+            TTerm::Jump(t) => back(t),
+            TTerm::BranchFalse {
+                target,
+                fallthrough,
+            }
+            | TTerm::BranchTrue {
+                target,
+                fallthrough,
+            } => back(target).into_iter().chain(back(fallthrough)).min(),
+            _ => None,
+        };
+        if let Some(top) = top {
+            spans.push((top, i));
+        }
+    }
+    spans
+}
+
+/// Whether `tfunc`'s loops walk a linked structure (`n = n.next`, `node =
+/// node.left`) with too little typed work to repay the walk. Each new
+/// object such a read yields pins (a table entry the activation holds
+/// until it leaves, appended through the read's helper), about 270
+/// instructions a step where the frame JIT, which counts references
+/// instead, reads the field in line: `while n is not None: t += n.v; n =
+/// n.nxt` ran at 486 instructions a node in tier 2 against 185 in the
+/// frame JIT. The frame JIT runs such code instead, unless the loops do
+/// enough typed arithmetic or make a typed Python call (which tier 2
+/// makes natively, as for [`steps_objects`]: `richards`' scheduler walks
+/// its task list by `t = t.link` between such calls).
+fn chases_pointers(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    use crate::value::JitType;
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
+        return false;
+    }
+    let (mut chases, mut typed) = (false, 0usize);
+    for b in loop_blocks(tfunc) {
+        for (k, st) in b.stmts.iter().enumerate() {
+            match st.op {
+                // `x = x.attr` of the object lane: a load of the local, the
+                // read, and the store back.
+                TOp::AttrGet {
+                    out: JitType::Obj, ..
+                } => {
+                    let before = k.checked_sub(1).map(|j| b.stmts[j].op);
+                    let after = b.stmts.get(k + 1).map(|s| s.op);
+                    if let (Some(TOp::LoadLocal(x)), Some(TOp::StoreLocal(y))) = (before, after) {
+                        chases |= x == y;
+                    }
+                }
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                    if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>
+                {
+                    typed += call_weight();
+                }
+                TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert => typed += 1,
+                _ => {}
+            }
+        }
+    }
+    chases && typed < PAIR_LOOP_TYPED_WORK
+}
+
+/// Whether `tfunc` runs a loop over a list of objects (instances, strings,
+/// tuples) natively, or steps an opaque iterator, with too little typed
+/// work to repay its step. Each
+/// element pins (a table entry the activation holds until it leaves), so
+/// a step costs several times the frame JIT's, which counts references
+/// instead: `for p in points: pass` stepped at 290 instructions an element
+/// against the frame JIT's 39. The frame JIT runs such code instead, as it
+/// does a tuple-target loop (see [`unpacks_pairs`]); a body with enough
+/// typed arithmetic, or a typed Python call (which tier 2 makes natively:
+/// `richards`' `for t in tasks: t.run()` ran half again as long in the
+/// frame JIT), keeps tier 2. Only the loop's own blocks count: a call that
+/// built the list (`[P(i) for i in range(n)]`) doesn't repay its steps,
+/// nor does a call of a small pure leaf method, whose body the frame JIT
+/// puts in line where tier 2 runs it in the leaf evaluator (`for o in
+/// objs: t += o.pick()` ran at a third of tier 2's cost in the frame JIT).
+fn steps_objects(tfunc: &TFunc) -> bool {
+    use crate::ir::{TOp, TTerm};
+    use crate::value::JitType;
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let typed_work = |blocks: &[crate::ir::TBlock]| -> usize {
+        blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .map(|s| match s.op {
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
+                    if tfunc.py_dyn_calls.binary_search(&s.pc).is_err()
+                        && tfunc.leaf_calls.binary_search(&s.pc).is_err() =>
+                {
+                    call_weight()
+                }
+                TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert => 1,
+                _ => 0,
+            })
+            .sum()
+    };
+    // (Blocks are in instruction order: a loop's run from its header to
+    // its exit.)
+    tfunc.blocks.iter().enumerate().any(|(h, b)| match b.term {
+        TTerm::ForList {
+            elem: JitType::Obj,
+            exit,
+            ..
+        } => {
+            let end = if exit > h { exit } else { tfunc.blocks.len() };
+            typed_work(&tfunc.blocks[h..end]) < PAIR_LOOP_TYPED_WORK
+        }
+        // An opaque iterator's step (a tuple's, a dict's, a view's) is a
+        // helper call through the iterator object, half again the frame
+        // JIT's step, which reads the item where the loop stands and
+        // stores it straight into the loop variable: `for x in tup: pass`
+        // stepped at 143 instructions an item against the frame JIT's 95,
+        // `for x in tup: t += x` at 145 against 132 and `for k in d: t +=
+        // k` at 286 against 215, where three typed operations an item
+        // (`t += x * x + x`) put tier 2 ahead, 151 against 169.
+        // The verdict is the whole function's, so one that does typed
+        // work outside the loop keeps tier 2 for it: a fixture whose three
+        // counted loops over a deque's methods end in a `for x in stack:
+        // total += x` lost 4% when that last loop sent all of it to the
+        // frame JIT.
+        TTerm::ForIter { exit, .. } => {
+            let end = if exit > h { exit } else { tfunc.blocks.len() };
+            typed_work(&tfunc.blocks[h..end]) < OPAQUE_LOOP_TYPED_WORK
+                && typed_work(&tfunc.blocks[..h]) + typed_work(&tfunc.blocks[end..])
+                    < OPAQUE_LOOP_TYPED_WORK
+        }
+        _ => false,
+    })
+}
+
+/// The typed work a loop over an opaque iterator needs in its own blocks
+/// before tier 2 takes it (see [`steps_objects`]).
+const OPAQUE_LOOP_TYPED_WORK: usize = 3;
 
 /// Whether `tfunc` runs a tuple-target loop (`for a, b in pairs`) natively.
 /// Its step goes through a helper that pins each unpacked object, three
@@ -1217,12 +1493,16 @@ fn loop_blocks(tfunc: &TFunc) -> impl Iterator<Item = &crate::ir::TBlock> {
 }
 
 /// Whether `tfunc`'s loops access attributes more often than they do
-/// typed arithmetic: each attribute read or write of a tier-2 loop goes
-/// through a helper that redoes its guards (about 50 host instructions),
-/// where the frame JIT reads or writes the field in line, so a loop of
-/// attribute traffic runs faster in the frame JIT unless typed work in
-/// registers repays it. (Calls don't count: a driver loop that calls
-/// compiled functions keeps them native-to-native in tier 2.)
+/// typed arithmetic: an attribute read or write of a tier-2 loop that
+/// has no in-line position goes through a helper that redoes its guards
+/// (about 50 host instructions), where the frame JIT reads or writes the
+/// field in line, so a loop of such attribute traffic runs faster in the
+/// frame JIT unless typed work in registers repays it. An access tier 2
+/// makes in line itself (a scalar field of a split-layout instance or a
+/// laid-out member slot, see [`AttrSiteMeta::in_line`]) doesn't count:
+/// a loop of those, and of the methods it then runs in line, took 1.45
+/// times as long in the frame JIT. (Calls don't count: a driver loop
+/// that calls compiled functions keeps them native-to-native in tier 2.)
 /// `WEAVEPY_T2_ATTRS=0` turns the rule off, a tuning aid.
 fn attr_bound(tfunc: &TFunc) -> bool {
     use crate::ir::TOp;
@@ -1237,6 +1517,11 @@ fn attr_bound(tfunc: &TFunc) -> bool {
     let (mut attrs, mut typed) = (0usize, 0usize);
     for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
         match st.op {
+            TOp::AttrGet { site, .. } | TOp::AttrSet { site }
+                if tfunc
+                    .attr_sites
+                    .get(site as usize)
+                    .is_some_and(|s| s.in_line) => {}
             TOp::AttrGet { .. }
             | TOp::AttrSet { .. }
             | TOp::DynAttrGet { .. }
@@ -1253,6 +1538,170 @@ fn attr_bound(tfunc: &TFunc) -> bool {
         }
     }
     attrs > typed
+}
+
+/// Whether `tfunc`'s loops make dynamic calls of Python functions that
+/// outweigh what tier 2 does better: a Python callee called through tier
+/// 2's generic call helper (one held in a local, say) costs about 800
+/// host instructions more than the frame JIT's call of it, which checks
+/// and enters the callee directly or inlines it (`f(1, 2, 3)` of a local
+/// `f`: 932 instructions against 114), where each typed operation saves
+/// tier 2 only a few, and each guarded call (a global function's, a
+/// method's) it makes native-to-native. So a loop with fewer than
+/// [`call_weight`] typed operations, counting a guarded call as that
+/// many, for each such dynamic call runs faster in the frame JIT. Calls
+/// of builtins don't count: tier 2's helper runs those about as fast. A
+/// loop-free body is left alone, as for [`attr_bound`].
+fn call_bound(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    let weight = call_weight();
+    if weight == 0
+        || tfunc.py_dyn_calls.is_empty()
+        || GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || !has_loop(tfunc)
+    {
+        return false;
+    }
+    let (mut calls, mut typed) = (0usize, 0usize);
+    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
+        match st.op {
+            // (A guarded call the analysis marked runs its callee
+            // frameless, which costs as much as a dynamic call.)
+            TOp::CallDyn { .. } | TOp::CallPy { .. } | TOp::DynGetItem | TOp::DynCompare { .. }
+                if tfunc.py_dyn_calls.binary_search(&st.pc).is_ok() =>
+            {
+                calls += 1;
+            }
+            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => typed += weight,
+            TOp::IntArith(_)
+            | TOp::FloatArith(_)
+            | TOp::IntTrueDiv
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::IntNeg
+            | TOp::FloatNeg
+            | TOp::IntInvert => typed += 1,
+            _ => {}
+        }
+    }
+    calls * weight > typed
+}
+
+/// Whether `tfunc`'s loops read properties more than tier 2 repays: a
+/// `property` read is a call of its getter, which tier 2's generic
+/// attribute helper evaluates as a leaf plan or declines to the
+/// interpreter, where the frame JIT runs the getter's body in line or
+/// enters its compiled code directly (`t += o.size` over a getter that
+/// returns `len(self.items)`: 1,229 host instructions an iteration in
+/// tier 2 against 448; one that calls a function, 1,287 against 343; a
+/// plain field's, 656 against 209). So a loop with fewer than
+/// [`call_weight`] typed operations for each such read (a guarded call
+/// counting as that many, as for [`call_bound`]) runs faster in the
+/// frame JIT. `getter_site(pc)` says whether the read at `pc` has been
+/// running a getter.
+fn getter_bound(tfunc: &TFunc, getter_site: &mut dyn FnMut(u32) -> bool) -> bool {
+    use crate::ir::TOp;
+    let weight = call_weight();
+    if weight == 0
+        || GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || ATTR_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || !has_loop(tfunc)
+    {
+        return false;
+    }
+    let (mut reads, mut typed) = (0usize, 0usize);
+    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
+        match st.op {
+            TOp::DynAttrGet { .. } => reads += usize::from(getter_site(st.pc)),
+            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => typed += weight,
+            TOp::IntArith(_)
+            | TOp::FloatArith(_)
+            | TOp::IntTrueDiv
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::IntNeg
+            | TOp::FloatNeg
+            | TOp::IntInvert => typed += 1,
+            _ => {}
+        }
+    }
+    reads * weight > typed
+}
+
+/// Whether `tfunc`'s loops call methods through the generic load and call
+/// more than tier 2 repays: a method of a value whose class the compile
+/// didn't resolve (`d.pop(k)`, `out.add(x)`, `line.split()`) is a generic
+/// attribute load and a generic call, two helper round trips where the
+/// frame JIT's method site makes one cached call (about 270 host
+/// instructions more for a builtin value's method, more for others), and
+/// each typed operation saves tier 2 only a few. So a loop with fewer
+/// than [`method_weight`] typed operations for each such call runs
+/// faster in the frame JIT.
+fn method_bound(tfunc: &TFunc) -> bool {
+    use crate::ir::TOp;
+    let weight = method_weight();
+    if weight == 0
+        || tfunc.null_spans.is_empty()
+        || GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed)
+        || !has_loop(tfunc)
+    {
+        return false;
+    }
+    let (mut methods, mut typed) = (0usize, 0usize);
+    for st in loop_blocks(tfunc).flat_map(|b| &b.stmts) {
+        match st.op {
+            // (A method-form load: the marker span of its call opens at it.)
+            TOp::DynAttrGet { .. } if tfunc.null_spans.iter().any(|s| s.live_from == st.pc) => {
+                methods += 1;
+            }
+            TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => {
+                typed += call_weight();
+            }
+            TOp::IntArith(_)
+            | TOp::FloatArith(_)
+            | TOp::IntTrueDiv
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::IntNeg
+            | TOp::FloatNeg
+            | TOp::IntInvert => typed += 1,
+            _ => {}
+        }
+    }
+    methods * weight > typed
+}
+
+/// How many typed operations a loop needs for each generic method call
+/// before tier 2 takes it (see [`method_bound`]): 4 unless
+/// `WEAVEPY_T2_METHODS` says otherwise (`0` turns the rule off), a tuning
+/// aid. (At 4 a dict's pop and re-insert loop went from 138 ns to the
+/// frame JIT's 92 and a queue worker's loop ran 4% faster, while the
+/// suite's loops that mix such calls with typed work, `chaos`, `go` and
+/// `raytrace`, stayed within 1% either way; the instruction counts would
+/// allow a larger weight, but nothing measured asks for one.)
+fn method_weight() -> usize {
+    static WEIGHT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WEIGHT.get_or_init(|| {
+        std::env::var("WEAVEPY_T2_METHODS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    })
+}
+
+/// How many typed operations a loop needs for each dynamic call before
+/// tier 2 takes it (see [`call_bound`]): 24 unless `WEAVEPY_T2_CALLS`
+/// says otherwise (`0` turns the rule off), a tuning aid. (A float
+/// operation saves tier 2 about 30 instructions over the frame JIT, so
+/// some 27 of them repay one generic call; integer ones save less.)
+fn call_weight() -> usize {
+    static WEIGHT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WEIGHT.get_or_init(|| {
+        std::env::var("WEAVEPY_T2_CALLS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24)
+    })
 }
 
 /// The generic share [`mostly_generic`] admits, in percent, and whether it

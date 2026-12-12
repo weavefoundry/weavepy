@@ -146,7 +146,7 @@ pub fn attempt_specialize_load_attr(obj: &Object, name: &str) -> InlineCache {
             {
                 return InlineCache::Cooldown(COOLDOWN);
             }
-            let ver = cls.attr_version.get();
+            let ver = cls.attr_version.stamp();
             // A data descriptor on the class (property, `__slots__`
             // member, user `__set__` descriptor) takes priority over the
             // instance dict, so it must be classified *before* the
@@ -290,7 +290,7 @@ pub fn attempt_specialize_store_attr(obj: &Object, name: &str) -> InlineCache {
             {
                 return InlineCache::Cooldown(COOLDOWN);
             }
-            let ver = cls.attr_version.get();
+            let ver = cls.attr_version.stamp();
             // Names intercepted by `generic_setattr_instance` before any
             // store: `__class__` / `__dict__` assignment and, on an
             // exception, BaseException's `args` / `__traceback__` /
@@ -367,6 +367,7 @@ pub fn attempt_specialize_for_iter(it: &Object) -> InlineCache {
             PyIterator::Tuple { .. } => InlineCache::ForIterTuple,
             PyIterator::Range { .. } => InlineCache::ForIterRange,
             PyIterator::Str { .. } => InlineCache::ForIterStr,
+            PyIterator::Bytes { .. } => InlineCache::ForIterBytes,
             PyIterator::DictKeys { .. } => InlineCache::ForIterDict,
             _ => InlineCache::Cooldown(COOLDOWN),
         }

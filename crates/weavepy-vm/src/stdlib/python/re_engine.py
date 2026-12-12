@@ -460,7 +460,9 @@ class Match:
             return None
 
     def expand(self, template):
-        return _expand_template(_parse_template(self.re, template), self)
+        # (The parsed template by the cache `sub` keeps, as CPython's
+        # `expand` goes through `re._compile_template`.)
+        return _expand_template(_compile_template(self.re, template), self)
 
     def __copy__(self):
         return self
@@ -543,10 +545,6 @@ def _is_literal(repl):
         return b'\\' not in memoryview(repl).tobytes()
     except TypeError:
         return False
-
-
-def _parse_template(pattern, repl):
-    return _parser.parse_template(repl, pattern)
 
 
 def _compile_template(pattern, repl):
