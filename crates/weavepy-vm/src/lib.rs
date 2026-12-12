@@ -38514,6 +38514,23 @@ impl Interpreter {
         self.leaf_type_call(ty, args)
     }
 
+    /// A leaf evaluation's call of the plain class `ty` whose `__init__`
+    /// only stores its arguments (`return V(self.x + o.x)` in an
+    /// `__add__`): the fresh instance, as [`Self::store_init_call`] builds
+    /// it, with no frame and no code run. `args` are the call's arguments
+    /// (borrowed copies: the instance takes references of its own). A
+    /// class whose instances finalize is the full call's: an evaluation
+    /// that declines later drops the instance it built, which must run
+    /// nothing.
+    pub(crate) fn leaf_class_ctor(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
+        if ty.flags.is_builtin || args.len() > 8 || ty.instances_need_finalize() {
+            return None;
+        }
+        self.store_init_call(ty, args.len(), crate::recursion::depth_cell(), |j| {
+            args[j - 1].clone()
+        })
+    }
+
     fn leaf_type_call(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
         // `ValueError("msg")`: a builtin exception class whose
         // construction is the instance alone (no group's validating
@@ -39598,6 +39615,34 @@ impl Interpreter {
             }
         }
         Self::leaf_getattr_parts(obj, name, None, false)
+    }
+
+    /// Where `inst` keeps `name` in its split dictionary, from 0, when an
+    /// earlier read remembered the place for its class's version (the
+    /// class supplies nothing for the name), as
+    /// [`Self::leaf_getattr_value`] reads it first: a native caller
+    /// reading the name off many instances of the class then reads
+    /// [`PyInstance::split_field`] there for each one with no native
+    /// payload.
+    pub(crate) fn split_member_place(inst: &PyInstance, name: &Object) -> Option<usize> {
+        let Object::Str(n) = name else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.native.get().is_some()
+            || cls.native_kind.get() != 0
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        match instance_getattr_entry(cls, n) {
+            Some((InstGetattrClass::Nothing | InstGetattrClass::Shadowed, place))
+                if place != 0 && place != PLACE_NONE =>
+            {
+                Some(place as usize - 1)
+            }
+            _ => None,
+        }
     }
 
     /// Where `inst` keeps `name` among its laid-out slots, when its class
@@ -56833,6 +56878,10 @@ impl Interpreter {
             other => self.make_iter(other, globals)?,
         };
         if let Object::Generator(g) = &iter {
+            // A fresh one's fast steps first, as `list(gen)` drains it.
+            if self.gen_fast_sum(g, &mut total)? {
+                return Ok(total.finish());
+            }
             loop {
                 // A lean resume folds scalar yields straight into `total`
                 // (see `Interpreter::sum_fold`); it returns at the first
@@ -63460,6 +63509,55 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::gen_fast_collect`] for `sum()`: the fresh generator `gen`'s
+    /// fast steps fold its yields into `total`, a yield the sink declines
+    /// added to it the full way. `true` once the generator finished (its
+    /// return value dropped, as the general drain drops it); `false` where
+    /// the steps declined or stopped short, for the general resume to go
+    /// on from where they left it. (The general drain's first resume runs
+    /// the same body, through five more layers: `sum(x for x in [])` cost
+    /// 3,487 instructions where CPython's costs 2,183.)
+    fn gen_fast_sum(
+        &mut self,
+        gen: &Rc<PyGenerator>,
+        total: &mut SumState,
+    ) -> Result<bool, RuntimeError> {
+        // SAFETY: a read of the state's tag between instructions.
+        let fresh = matches!(
+            unsafe { gen.state_raw().peek() },
+            Some(crate::object::GeneratorState::Created(_))
+        );
+        if !fresh || !gen_fast::may_step(gen) {
+            return Ok(false);
+        }
+        let Some(snap_gen) = self.lean_snapshot() else {
+            return Ok(false);
+        };
+        if self.dbg_sample
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+            || crate::stdlib::greenlet_native::on_greenlet_stack()
+        {
+            return Ok(false);
+        }
+        match self.gen_fast_drain(
+            gen,
+            FoldSink::Sum(std::ptr::from_mut(total)),
+            snap_gen,
+            crate::gc_trace::maybe_dead_flag(),
+        ) {
+            gen_fast::GenNext::Exhausted(v) => {
+                drop(v);
+                Ok(true)
+            }
+            gen_fast::GenNext::Yielded(v) => {
+                total.add(self, v)?;
+                Ok(false)
+            }
+            gen_fast::GenNext::Declined | gen_fast::GenNext::Partial => Ok(false),
+        }
+    }
+
     /// [`Self::generator_next_raw`]'s fast step, on the lean resume's
     /// terms: `None` when the generator or its body declines, with nothing
     /// run (or the body stopped partway, parked for the general resume to
@@ -64756,19 +64854,30 @@ impl Interpreter {
                 return self.dispatch_binary_op(&a2, &b2, op, globals);
             }
         }
+        // (Operands whose instances have no native payload, of classes
+        // nothing serves natively, `V(1) + V(2)` from `sum()` or
+        // `reduce()`, which the three probes below answer nothing for: to
+        // the method search at once.)
+        let payload_free = |o: &Object| match o {
+            Object::Instance(i) => i.native.get().is_none() && i.cls_raw().native_kind.get() == 0,
+            _ => true,
+        };
+        let probe = matches!(op, BinOpKind::BitOr) || !(payload_free(a) && payload_free(b));
         // A `list` or `tuple` subclass's instance that keeps its base's
         // arithmetic (`L(xs) + L(ys)`, `T(xs) * 2`): its payload's
         // concatenation or repetition, a plain list or tuple as the
         // base's method returns.
-        if let Some(r) = Self::seq_payload_binop(a, b, op) {
-            return r;
+        if probe {
+            if let Some(r) = Self::seq_payload_binop(a, b, op) {
+                return r;
+            }
         }
         // An `int` or `float` subclass's instance that keeps its base's
         // methods for the operator (an `IntEnum` member) with another, or
         // with a plain number: the numbers' operation, which the base's
         // method comes to (`sum`, `functools.reduce`, the `operator`
         // functions).
-        if matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)) {
+        if probe && (matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_))) {
             if let (Some(x), Some(y)) = (
                 Self::binop_number_payload(a, op),
                 Self::binop_number_payload(b, op),
@@ -64781,7 +64890,7 @@ impl Interpreter {
         // code's `BINARY_OP` has it (`sum`, `functools.reduce`, the
         // `operator` functions).
         if let Object::Instance(ia) = a {
-            if ia.cls_raw().native_kind.get() != 0 {
+            if probe && ia.cls_raw().native_kind.get() != 0 {
                 if let Some(r) = Self::core_native_binop(op, a, b) {
                     return r;
                 }

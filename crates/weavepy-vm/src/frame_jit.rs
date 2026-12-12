@@ -9609,8 +9609,106 @@ unsafe extern "C" fn h_unpack_ref(
         if unpack_fast(at, src, n, owned, &*(*st).interp) == 0 {
             return len - 1 + n;
         }
+        if matches!(&*src, Object::Generator(_)) && unpack_gen(&mut *st, at, src, n, owned) == 0 {
+            return len - 1 + n;
+        }
         own_operands(at, &[src], owned);
+        // An instance whose class's `__iter__` is a generator function of
+        // `self` alone (`x, y = point`): the generator, made as
+        // `h_iter_dunder` makes a loop's, replaces the instance in its
+        // slot and unpacks as one; what its steps leave is the general
+        // path's, which finds the generator there (and the items it gave).
+        if n as usize <= UNPACK_OTHER_MAX
+            && !(*st).sw.is_null()
+            && matches!(&*at, Object::Instance(_))
+            && Interpreter::core_droppable(&*at)
+        {
+            if let Some(gen) = (*(*st).interp).instance_gen_call(&*at, "__iter__") {
+                crate::drop_hot(std::mem::replace(&mut *at, gen));
+                if unpack_gen(&mut *st, at, at, n, 1) == 0 {
+                    return len - 1 + n;
+                }
+            }
+        }
         h_container(st, ins, code, pc, len, flags >> 8)
+    }
+}
+
+/// [`h_unpack_ref`] of a generator from a running activation (the switch
+/// present), into `dst` as [`unpack_fast`] writes its items: `n` native
+/// steps and the end, as [`h_for_iter_gen`] steps a loop's generator
+/// (`a, b = pair()`, which left compiled code at each unpack). `0` done;
+/// `1` otherwise. A step that declines or stops partway (or an end too
+/// soon, or an item too many) leaves the items it gave with the
+/// interpreter ([`Interpreter::unpack_prefix`]), whose general unpacking
+/// resumes the generator where it's parked and raises a wrong length's
+/// error; a first step that declines takes nothing.
+///
+/// # Safety
+///
+/// As [`unpack_fast`]'s, the state the code's live one.
+#[inline(never)]
+unsafe fn unpack_gen(
+    st: &mut State,
+    dst: *mut Object,
+    src: *const Object,
+    n: u64,
+    owned: u32,
+) -> u32 {
+    use crate::gen_fast::GenNext;
+    use std::mem::MaybeUninit;
+    let n = n as usize;
+    // SAFETY: the caller's contract; the source's slot keeps the
+    // generator alive while it steps (its body can't reach the caller's
+    // stack or locals: a native step makes no call).
+    unsafe {
+        let Object::Generator(g) = &*src else {
+            return 1;
+        };
+        if n > UNPACK_OTHER_MAX || st.sw.is_null() {
+            return 1;
+        }
+        let interp = &mut *st.interp.cast_mut();
+        let mut buf: [MaybeUninit<Object>; UNPACK_OTHER_MAX + 1] =
+            [const { MaybeUninit::uninit() }; UNPACK_OTHER_MAX + 1];
+        let mut got = 0usize;
+        let ended = loop {
+            match interp.gen_native_next(g, st.snap_gen, st.maybe_dead, st.depth_cell, 0) {
+                GenNext::Yielded(v) => {
+                    buf[got].write(v);
+                    got += 1;
+                    if got > n {
+                        break false;
+                    }
+                }
+                GenNext::Exhausted(v) => {
+                    drop(v);
+                    break true;
+                }
+                GenNext::Declined | GenNext::Partial => break false,
+            }
+        };
+        if !(ended && got == n) {
+            if got != 0 {
+                let items: Vec<Object> = (0..got).map(|j| buf[j].assume_init_read()).collect();
+                // (With the generator itself, so no other value comes to
+                // its address while the items wait.)
+                interp
+                    .unpack_prefix
+                    .set(Some((crate::clone_hot(&*src), items)));
+            }
+            return 1;
+        }
+        // An owned generator leaves its slot (the first item's) before the
+        // items land; a finished one's release runs no code (a finalizer
+        // its frame's release queues is the code's check after the
+        // instruction to find).
+        let held = if owned != 0 { Some(src.read()) } else { None };
+        for k in 0..n {
+            dst.add(k).write(buf[n - 1 - k].assume_init_read());
+        }
+        drop(held);
+        0
     }
 }
 
@@ -27485,8 +27583,10 @@ unsafe extern "C" fn h_load_deref(st: *mut State, i: u64, dst: *mut Object) -> u
 /// `RAISE_VARARGS n` (`raise e`, or `raise e from cause`; the `pc`th
 /// instruction) over the operands atop a `len`-deep stack, as the core
 /// loop's arm raises: an exception instance or builtin exception class,
-/// and a cause of `None` or an exception instance. `RAISED` the exception
-/// in `st` (the operands gone, `st` past the instruction); anything else
+/// and a cause of `None` or an exception instance. A bare `raise` (`n` of
+/// `0`) re-raises the exception being handled as that arm does: with the
+/// traceback it has and no new chaining. `RAISED` the exception in `st`
+/// (the operands gone, `st` past the instruction); anything else
 /// (`CALL_DECLINED`) is the core loop's, untouched.
 unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
     // SAFETY: the code passes its live state, one of its raises, and its
@@ -27494,8 +27594,26 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
     unsafe {
         let st = &mut *st;
         let (len, n) = (len as usize, n as usize);
-        if st.sw.is_null() || !(1..=2).contains(&n) || len < n {
+        if st.sw.is_null() || n > 2 || len < n {
             return CALL_DECLINED;
+        }
+        if n == 0 {
+            // (An observer sees a re-raise event, and with nothing being
+            // handled the error is the core loop's to word.)
+            if crate::trace::any_observers_active() || (*st.frame).py_frame.is_some() {
+                return CALL_DECLINED;
+            }
+            let top = (*st.interp).exc_info_stack.borrow().last().cloned();
+            let Some(top @ Object::Instance(_)) = top else {
+                return CALL_DECLINED;
+            };
+            let mut pe = crate::error::PyException::new(top);
+            pe.suppress_tb_once = true;
+            pe.context_settled = true;
+            st.err = Some(crate::RuntimeError::PyException(pe));
+            st.len = len;
+            st.pc = pc as usize + 1;
+            return RAISED;
         }
         let bt = crate::builtin_types::builtin_types();
         let instance = |v: &Object| match v {
@@ -29863,7 +29981,7 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
             fstring_native(ins.op, ins.arg)
         }
         OpCode::UnaryOp => ins.arg <= 3,
-        OpCode::RaiseVarargs => matches!(ins.arg, 1 | 2),
+        OpCode::RaiseVarargs => ins.arg <= 2,
         OpCode::Reraise | OpCode::WithExceptStart => true,
         // An `async for`'s step (`h_anext`), start and end.
         OpCode::GetAnext => crate::anext_send_exit(code, pc).is_some(),
@@ -31362,7 +31480,7 @@ impl<'a> Lower<'a> {
             | OpCode::PopExcept
             | OpCode::StoreSlice
             | OpCode::DeleteSubscr => return self.container(pc),
-            OpCode::RaiseVarargs if matches!(ins.arg, 1 | 2) && self.depth >= ins.arg as usize => {
+            OpCode::RaiseVarargs if ins.arg <= 2 && self.depth >= ins.arg as usize => {
                 self.flush();
                 self.store_last();
                 let pcv = self.b.ins().iconst(types::I64, pc as i64);

@@ -2315,7 +2315,7 @@ impl Interpreter {
                         V::R(p) => match unsafe { &*p } {
                             Object::Function(func) => Callee::Py(Rc::as_ptr(func)),
                             Object::Builtin(b) => Callee::Native(Rc::as_ptr(b), Some(b)),
-                            Object::Type(t) if t.flags.is_builtin => Callee::Ctor(t),
+                            Object::Type(t) => Callee::Ctor(t),
                             _ => return None,
                         },
                         _ => return None,
@@ -2368,7 +2368,10 @@ impl Interpreter {
                                 Callee::Native(b, rc) => {
                                     self.leaf_pure_builtin(code, usize::from(pc), b, rc, args)?
                                 }
-                                Callee::Ctor(t) => crate::seqiter::builtin_ctor_pure(t, args)?,
+                                Callee::Ctor(t) if t.flags.is_builtin => {
+                                    crate::seqiter::builtin_ctor_pure(t, args)?
+                                }
+                                Callee::Ctor(t) => self.leaf_class_ctor(t, args)?,
                                 Callee::Py(_) => return None,
                             };
                             set!(at, owned.own(r)?);

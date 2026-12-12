@@ -7273,8 +7273,13 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
             return None;
         };
         let s: &str = s;
+        // (And a plain instance's, from the place in its split dictionary
+        // its class's first item found it at. Each class is looked up
+        // once.)
         let mut keys = Vec::with_capacity(items.len());
         let mut slot: Option<(*const crate::types::TypeObject, usize)> = None;
+        let mut place: Option<(*const crate::types::TypeObject, usize)> = None;
+        let mut seen: *const crate::types::TypeObject = std::ptr::null();
         for item in items {
             if let (Object::Instance(inst), Some((cls, ix))) = (item, slot) {
                 if std::ptr::eq(inst.cls_raw(), cls) {
@@ -7291,10 +7296,27 @@ fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
                     }
                 }
             }
+            if let (Object::Instance(inst), Some((cls, at))) = (item, place) {
+                if std::ptr::eq(inst.cls_raw(), cls) && inst.native.get().is_none() {
+                    // SAFETY: a read that runs no code, cloned out.
+                    if let Some(v) = unsafe { inst.split_field(at) } {
+                        keys.push(v.clone());
+                        continue;
+                    }
+                }
+            }
             keys.push(crate::Interpreter::leaf_getattr_value(item, &name)?);
             if let Object::Instance(inst) = item {
-                slot = crate::Interpreter::slot_member_position(inst, s)
-                    .map(|ix| (std::ptr::from_ref(inst.cls_raw()), ix));
+                let cls = std::ptr::from_ref(inst.cls_raw());
+                if !std::ptr::eq(cls, seen) {
+                    seen = cls;
+                    slot = crate::Interpreter::slot_member_position(inst, s).map(|ix| (cls, ix));
+                    place = if slot.is_none() {
+                        crate::Interpreter::split_member_place(inst, &name).map(|at| (cls, at))
+                    } else {
+                        None
+                    };
+                }
             }
         }
         return Some(keys);

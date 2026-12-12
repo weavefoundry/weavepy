@@ -8344,6 +8344,43 @@ branch and pull request.
     over instances with a Python `__add__` (1.8: the native-to-Python
     call's layers), and `[[x] for x in L]` (1.47: a fresh list's two
     allocations and its deferred tracking).
+  - Batch 62 (2026-12-12) took up what batch 61's sweeps left. Unpacking
+    a generator (`a, b = pair()`, or an object whose `__iter__` is a
+    generator function) steps the generator natively in compiled code,
+    where `h_unpack_ref` declined and the core loop made a list first;
+    too few or too many items still raise as before, and a generator that
+    stops early hands its items to the general path. A leaf plan's call of
+    a plain class (`V(self.x + o.x)` in an `__add__`) builds the instance
+    with `store_init_call`, so such methods are pure leaves and `sum` and
+    `functools.reduce` over them call them directly; `sum` over a
+    generator drains it natively before its general loop; and
+    `dispatch_binary_op` skips the probes for native payloads when
+    neither operand is an instance with one. `sorted(xs,
+    key=attrgetter(name))` over instances whose attribute lives in a
+    split dictionary reads it by the position the first item found, once
+    per class. A short line splits by one character through a mask of its
+    separators read eight bytes at a time, where it scanned each byte
+    twice, and `str.strip` keeps its character set in two words, where it
+    zeroed and copied a table of 128 flags each call. A bare `raise` in
+    compiled code re-raises the handled exception in `h_raise`, as the
+    core loop's arm does (its traceback kept and its chaining untouched),
+    where every one left compiled code. Instructions in the container,
+    before, after (CPython 3.14): `a, b = pair(1, 2)` 4,884, 2,862
+    (1,546); `a, b = p` with a generator `__iter__` 4,693, 2,584 (1,824);
+    `sum(vs, V(0))` of ten slotted instances with a Python `__add__`
+    31,162, 25,488 (16,755); `sum(vs)` with `__radd__` 29,692, 24,392
+    (15,836); `reduce(add, ws)` 30,357, 25,602 (18,804); `sorted(ps,
+    key=attrgetter("x"))` of ten dataclass instances 5,630, 4,426
+    (4,838); `[w.strip() for w in line.split(",")]` of a 30-character
+    line 3,575, 3,284 (2,945); a bare `raise` caught a level up 4,542,
+    4,097 (2,264). What's left: raising inside an `except` clause (`except
+    KeyError: raise AttributeError(n) from None`, the usual `__getattr__`
+    translation) runs at 2.0 to 2.2 times CPython's instructions, spread
+    over the catch path's helpers (traceback entries, the handler lookup,
+    the tail slots' stores and the caught exceptions' release, 100 to 350
+    each); an `await` of a custom awaitable at 1.58 (its generator's
+    creation 668, two steps of about 313 each and its retirement 470);
+    and `str.splitlines` of a short string at 1.19.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

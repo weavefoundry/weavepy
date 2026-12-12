@@ -12392,18 +12392,21 @@ fn strip_fast(args: &[Object], left: bool, right: bool) -> Option<Object> {
         return None;
     };
     let spaces = matches!(args.get(1), None | Some(Object::None));
-    let mut set = [false; 128];
-    match args.get(1) {
-        None | Some(Object::None) => set = *ascii_space_table(),
+    // (The ASCII characters stripped, one bit each in two words: a table
+    // of 128 flags cost each call its zeroing and copying, and one
+    // 128-bit mask its two-word shifts.)
+    let set: [u64; 2] = match args.get(1) {
+        None | Some(Object::None) => [ascii_space_mask(), 0],
         Some(Object::Str(chars)) if chars.is_ascii() => {
-            for &c in chars.as_bytes() {
-                set[usize::from(c)] = true;
-            }
+            chars.as_bytes().iter().fold([0, 0], |mut m, &c| {
+                m[usize::from(c >> 6)] |= 1 << (c & 63);
+                m
+            })
         }
         _ => return None,
-    }
+    };
     let b = s.as_bytes();
-    let strips = |c: u8| c < 0x80 && set[usize::from(c)];
+    let strips = |c: u8| c < 0x80 && (set[usize::from(c >> 6) & 1] >> (c & 63)) & 1 != 0;
     let (mut lo, mut hi) = (0, b.len());
     if left {
         while lo < hi && strips(b[lo]) {
@@ -12482,6 +12485,17 @@ fn split_maxsplit(o: Option<&Object>) -> Result<i64, RuntimeError> {
 /// from it so the two can never disagree. The byte scan below is what
 /// makes whitespace splitting cheap on the ASCII text it almost always
 /// gets: `str::split(char_predicate)` decodes every character.
+/// [`ascii_space_table`] as one bit per character: every ASCII space
+/// (`\t` through `\r`, the four separators `\x1c` through `\x1f`, and
+/// `' '`) is below 64.
+#[inline]
+fn ascii_space_mask() -> u64 {
+    const MASK: u64 = (0x1f_u64 << 9) | (0xf_u64 << 0x1c) | (1 << b' ');
+    debug_assert!((0u8..128)
+        .all(|c| crate::unicode_case::is_space(c as char) == (c < 64 && (MASK >> c) & 1 != 0)));
+    MASK
+}
+
 fn ascii_space_table() -> &'static [bool; 128] {
     static TABLE: std::sync::OnceLock<[bool; 128]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::array::from_fn(|i| crate::unicode_case::is_space(i as u8 as char)))
@@ -12762,6 +12776,45 @@ fn str_split(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 /// separator scans with `memchr` rather than `str::split`'s searcher,
 /// whose setup costs more than splitting a short line; fields of ASCII
 /// text are born knowing their counts.
+/// Where `byte` occurs in `h` (at most 64 bytes long): bit `i` set when
+/// `h[i] == byte`, found eight bytes at a time (the last word overlapping
+/// the one before it where the length isn't a multiple of eight).
+#[inline]
+fn short_byte_mask(h: &[u8], byte: u8) -> u64 {
+    debug_assert!(h.len() <= 64);
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let pat = u64::from(byte) * 0x0101_0101_0101_0101;
+    // Bit `j` set for each byte `j` of the word equal to `byte`: a byte's
+    // high bit survives the masked add only where the byte is zero, with
+    // no borrow from its neighbours; the multiply gathers the eight high
+    // bits into the top byte.
+    let word = |at: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&h[at..at + 8]);
+        let w = u64::from_le_bytes(b) ^ pat;
+        let zero = !(((w & LO7) + LO7) | w | LO7);
+        ((zero >> 7).wrapping_mul(0x0102_0408_1020_4080)) >> 56
+    };
+    let n = h.len();
+    if n < 8 {
+        return h
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == byte)
+            .fold(0, |m, (i, _)| m | (1 << i));
+    }
+    let mut mask = 0u64;
+    let mut at = 0;
+    while at + 8 <= n {
+        mask |= word(at) << at;
+        at += 8;
+    }
+    if at < n {
+        mask |= word(n - 8) << (n - 8);
+    }
+    mask
+}
+
 fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> {
     let piece = |text: &str| {
         // (A one-character field is the shared string.)
@@ -12780,20 +12833,22 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
     if let [byte] = *sep.as_bytes() {
         let mut out = Vec::new();
         let mut start = 0;
-        // (A short line by byte: `memchr`'s vector setup costs more there.
-        // Its fields counted first, so the vector is sized once: room for
-        // four regrew for `"a,b,c,d,e,f,g,h".split(",")`.)
-        if s.len() <= 32 {
-            let seps = s.as_bytes().iter().filter(|&&b| b == byte).count();
-            out.reserve_exact(seps.min(limit) + 1);
-            for (at, &b) in s.as_bytes().iter().enumerate() {
-                if b == byte {
-                    if out.len() == limit {
-                        break;
-                    }
-                    out.push(piece(&s[start..at]));
-                    start = at + 1;
+        // (A short line by its separators' mask, read a word at a time:
+        // `memchr`'s vector setup costs more there, and a pass by byte
+        // to count the fields, then another to split, cost 450
+        // instructions for a line of 30. The count sizes the vector once:
+        // room for four regrew for `"a,b,c,d,e,f,g,h".split(",")`.)
+        if s.len() <= 64 {
+            let mut seps = short_byte_mask(s.as_bytes(), byte);
+            out.reserve_exact((seps.count_ones() as usize).min(limit) + 1);
+            while seps != 0 {
+                if out.len() == limit {
+                    break;
                 }
+                let at = seps.trailing_zeros() as usize;
+                seps &= seps - 1;
+                out.push(piece(&s[start..at]));
+                start = at + 1;
             }
             out.push(piece(&s[start..]));
             return out;

@@ -1309,7 +1309,8 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         return 1;
     }
     // (A builtin type's pure constructor half, as the plan's interpreter
-    // calls it: `list(self.items)`, `str(n)`.)
+    // calls it: `list(self.items)`, `str(n)`; a plain class whose
+    // `__init__` only stores its arguments, `V(self.x + o.x)`.)
     let mut ctor = None;
     let (fp, native) = match reg(0) {
         V::Fn(fp) => (fp, None),
@@ -1318,7 +1319,7 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         V::R(p) => match unsafe { &*p } {
             Object::Function(func) => (Rc::as_ptr(func), None),
             Object::Builtin(b) => (std::ptr::null(), Some((Rc::as_ptr(b), Some(b)))),
-            Object::Type(t) if t.flags.is_builtin => {
+            Object::Type(t) => {
                 ctor = Some(t);
                 (std::ptr::null(), None)
             }
@@ -1393,7 +1394,8 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                 .then(|| Interpreter::leaf_dict_get_fast(args))
                 .flatten()
                 .or_else(|| c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)),
-            (None, Some(t)) => crate::seqiter::builtin_ctor_pure(t, args),
+            (None, Some(t)) if t.flags.is_builtin => crate::seqiter::builtin_ctor_pure(t, args),
+            (None, Some(t)) => c.interp.leaf_class_ctor(t, args),
             (None, None) => None,
         };
         let Some(r) = r else {
