@@ -4905,6 +4905,65 @@ pub(crate) fn lazy_has_generator_source(l: &PyLazyIter) -> bool {
     }
 }
 
+/// Whether [`grouper_drain`] would take the group `l` whole: its groupby
+/// has no key function and steps a plain list or tuple cursor whose items
+/// up to the group's end (the current value's key and the next group's
+/// first item among them) are exact `int`s, or exact `str`s, as the
+/// group's key is, so each compares natively.
+fn grouper_drains_whole(l: &Rc<PyLazyIter>) -> bool {
+    // SAFETY: reads that run no code; the views end with this call.
+    let Some(LazyIterKind::Grouper { parent, tgtkey }) = (unsafe { l.state.peek() }) else {
+        return false;
+    };
+    let plain: fn(&Object) -> bool = match tgtkey {
+        Object::Int(_) => |o| matches!(o, Object::Int(_)),
+        Object::Str(_) => |o| matches!(o, Object::Str(_)),
+        _ => return false,
+    };
+    let Some(LazyIterKind::GroupBy {
+        source: source @ Object::Iter(c),
+        keyfunc: Object::None,
+        currkey,
+        currgrouper,
+        ..
+    }) = (unsafe { parent.state.peek() })
+    else {
+        return false;
+    };
+    if !currgrouper
+        .as_ref()
+        .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(l)))
+        || currkey.as_ref().is_some_and(|k| !plain(k))
+    {
+        return false;
+    }
+    // (Only the group's own items and the next one are read, so a long
+    // source's many groups each cost their own length.)
+    let reaches_end = {
+        // SAFETY: as above.
+        let Some((xs, i)) = (unsafe { c.peek_mut() }).and_then(seq_cursor) else {
+            return false;
+        };
+        let Some(rest) = xs.get(*i..) else {
+            return false;
+        };
+        let mut ends = true;
+        for x in rest {
+            if !plain(x) {
+                return false;
+            }
+            if native_key_eq(tgtkey, x) != Some(true) {
+                ends = false;
+                break;
+            }
+        }
+        ends
+    };
+    // (A group that reaches the source's end lets the sequence go there,
+    // which must run nothing: see `cursor_end_quietly`.)
+    !reaches_end || quiet_source(source)
+}
+
 /// `list(g)` of a `groupby` group `l` whose groupby has no key function
 /// and steps a plain list or tuple cursor: the group's items in one loop,
 /// as `_grouper_next` takes them one at a time (the next group's first
@@ -4921,7 +4980,7 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
     let (parent, tgtkey) = (parent.clone(), tgtkey.clone());
     // SAFETY: as above (the parent's distinct cell).
     let Some(LazyIterKind::GroupBy {
-        source: Object::Iter(c),
+        source,
         keyfunc: Object::None,
         currkey,
         currvalue,
@@ -4929,6 +4988,9 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
         ..
     }) = (unsafe { parent.state.peek_mut() })
     else {
+        return false;
+    };
+    let Object::Iter(c) = &*source else {
         return false;
     };
     if !currgrouper
@@ -4940,7 +5002,9 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
     loop {
         if currvalue.is_none() {
             let Some(v) = cursor_peek(c) else {
-                return false;
+                // The source's end ends the group too, leaving the state
+                // as the general step does (see `groupby_step_pure`).
+                return cursor_end_quietly(source).is_some();
             };
             if cursor_advance(c).is_none() {
                 return false;
@@ -6325,6 +6389,20 @@ pub(crate) fn seq_cursor_pair(
 /// registers it on.
 pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     let bt = builtin_types();
+    // `list(g)` of a `groupby` group the native drain takes whole (no key
+    // function, a plain cursor source, keys that compare natively). A
+    // drain that stops partway can't be undone, so it runs only for a
+    // group whose items all compare natively (see `grouper_drain`).
+    if let [Object::LazyIter(l)] = args {
+        if Rc::ptr_eq(cls, &bt.list_) && grouper_drains_whole(l) {
+            let mut out = Vec::new();
+            if grouper_drain(l, &mut out) {
+                return Some(Object::new_list(out));
+            }
+            // (Unreachable by the check; what was taken is kept.)
+            debug_assert!(false, "a checked group's drain stopped");
+        }
+    }
     // `bool(x)` of a plain value or exact container, ahead of the other
     // classes' arms.
     if let ([x], true) = (args, Rc::ptr_eq(cls, &bt.bool_)) {
@@ -7185,6 +7263,15 @@ fn part_key(key: &Object) -> Option<crate::PartShape> {
     }
 }
 
+/// The index an `itemgetter(i)` or a `lambda x: x[i]` key reads from each
+/// item (see [`part_key`]).
+pub(crate) fn getter_index(key: &Object) -> Option<i64> {
+    match part_key(key) {
+        Some(crate::PartShape::Index(i)) => Some(i),
+        _ => None,
+    }
+}
+
 /// Whether `place` (see [`attr_field_place`]) is not `v`'s class's.
 #[inline]
 fn placed_miss(place: Option<&(Rc<TypeObject>, u64, usize)>, v: &Object) -> bool {
@@ -7224,7 +7311,7 @@ fn attr_field_place(v: &Object, name: &str) -> Option<(Rc<TypeObject>, u64, usiz
     Some((cls, ver, idx))
 }
 
-fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
+pub(crate) fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: published by the enclosing VM frame on this thread; only its
     // tables are read.

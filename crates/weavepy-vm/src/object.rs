@@ -8958,6 +8958,19 @@ impl PyFile {
         plan
     }
 
+    /// Whether this open `io.StringIO` has been read to the end of its
+    /// text: its `__next__` hands out nothing more (as `file_iter_next`
+    /// finds it), and nothing is touched to tell.
+    pub(crate) fn mem_text_at_end(&self) -> bool {
+        if self.binary || *self.closed.borrow() || self.mem_bridged.get() {
+            return false;
+        }
+        let Ok(backend) = self.backend.try_borrow() else {
+            return false;
+        };
+        matches!(&*backend, FileBackend::MemText { data, pos } if *pos >= data.len())
+    }
+
     /// Work out this text stream's plan, for the pure steps to read.
     pub(crate) fn prepare_text_plan(&self) {
         if self.text_plan.get() == TextPlan::UNKNOWN {

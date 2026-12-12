@@ -1081,6 +1081,13 @@ fn csv_reader(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         let iterable = args[0].clone();
         let dialect_pos = args.get(1).cloned();
         let input_iter = interp.iter_object(iterable)?;
+        // (A text stream's plan worked out now, as its first `readline`
+        // would, so the leaf half reads the first line too.)
+        if let Object::File(f) = &input_iter {
+            if !f.binary {
+                f.prepare_text_plan();
+            }
+        }
         // (No dialect and no overrides: the default dialect, immutable,
         // built once with its packed view.)
         let (dialect, cfg) = if dialect_pos.is_none() && kwargs.is_empty() {
@@ -1373,10 +1380,18 @@ fn reader_step(inst: &PyInstance) -> Option<Option<Object>> {
             fields
         }
         Object::File(f) => {
-            let fields = f.next_line_pure_with(None, |line| match &line {
+            let Some(fields) = f.next_line_pure_with(None, |line| match &line {
                 Object::Str(s) => record_fields(cfg, s),
                 _ => None,
-            })?;
+            }) else {
+                // An `io.StringIO` read to its end: the end, the stream
+                // left as its own `__next__` leaves it there.
+                if f.mem_text_at_end() {
+                    f.telling.set(f.seekable());
+                    return Some(None);
+                }
+                return None;
+            };
             // (As a text stream's own `__next__` leaves it.)
             f.telling.set(false);
             fields

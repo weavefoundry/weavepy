@@ -56201,6 +56201,29 @@ impl Interpreter {
                         return Ok(keys);
                     }
                 }
+                // A plain instance whose class defines neither `__len__` nor
+                // `__length_hint__` (the hint has nothing to call) and whose
+                // `__iter__` is a generator function: the generator, drained
+                // as one passed directly, with no other probe on the way.
+                if let Object::Instance(inst) = v {
+                    let cls = inst.cls_raw();
+                    if !cls.flags.is_builtin
+                        && Self::class_lacks(
+                            cls,
+                            crate::types::AttrKey::vm(crate::types::vm_key::LEN_ABSENT),
+                            "__len__",
+                        )
+                        && Self::class_lacks(
+                            cls,
+                            crate::types::AttrKey::vm(crate::types::vm_key::LENGTH_HINT_ABSENT),
+                            "__length_hint__",
+                        )
+                    {
+                        if let Some(g) = self.instance_gen_call(v, "__iter__") {
+                            return self.collect_iterable(&g, globals);
+                        }
+                    }
+                }
                 self.probe_length_hint(v, globals)?;
                 // A `collections.abc` mapping view: what its generator
                 // would yield, with none made.
@@ -56941,6 +56964,50 @@ impl Interpreter {
         Ok(total.finish())
     }
 
+    /// The greatest (`want_max`) or least entry of the dict behind the
+    /// items view `view` by its key (`part` 0) or value (`part` 1), as a
+    /// `(key, value)` pair, the first of equals winning as `max` keeps it.
+    /// `None` (nothing done) for an empty or borrowed dict, or a part that
+    /// isn't an exact `int`, `float`, `bool` or `str`, or that doesn't
+    /// compare natively with the best so far.
+    fn min_max_items_by(
+        view: &crate::object::PyDictView,
+        part: i64,
+        want_max: bool,
+    ) -> Option<Object> {
+        let d = view.dict.try_borrow().ok()?;
+        let op = if want_max {
+            CompareKind::Gt
+        } else {
+            CompareKind::Lt
+        };
+        let plain = |o: &Object| {
+            matches!(
+                o,
+                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_)
+            )
+        };
+        let mut best: Option<(&Object, &Object)> = None;
+        for (k, v) in d.iter() {
+            let cand = if part == 0 { &k.0 } else { v };
+            if !plain(cand) {
+                return None;
+            }
+            let take = match best {
+                None => true,
+                Some((bk, bv)) => {
+                    let held = if part == 0 { bk } else { bv };
+                    plain_compare(cand, held, op)?
+                }
+            };
+            if take {
+                best = Some((&k.0, v));
+            }
+        }
+        let (k, v) = best?;
+        Some(Object::new_tuple_array([k.clone(), v.clone()]))
+    }
+
     fn do_min_max_call(
         &mut self,
         name: &str,
@@ -56997,6 +57064,21 @@ impl Interpreter {
             };
             if let Some(ch) = ch {
                 return Ok(Object::from_char(ch));
+            }
+        }
+        // `max(d.items(), key=itemgetter(1))`: the entries compared where
+        // they lie, by key or value, and only the winner's pair built (each
+        // pair was built and freed, where CPython's items iterator reuses
+        // the one its caller let go of). Only while every compared part is
+        // an exact number or string, whose comparison runs no code; the
+        // general path takes anything else from the start.
+        if let ([Object::DictView(view)], Some(f)) = (args, &key_fn) {
+            if view.kind == crate::object::DictViewKind::Items {
+                if let Some(at @ (-2..=1)) = crate::seqiter::getter_index(f) {
+                    if let Some(pair) = Self::min_max_items_by(view, at.rem_euclid(2), want_max) {
+                        return Ok(pair);
+                    }
+                }
             }
         }
         let items: Vec<Object> = if args.len() == 1 {
@@ -57091,10 +57173,30 @@ impl Interpreter {
                 Ok(item.clone())
             }
         };
+        // Keys a getter reads without running code (`itemgetter(1)`,
+        // `attrgetter("x")`, `lambda kv: kv[1]`), all at once, when every
+        // one is an exact number or string: comparing them runs no code
+        // either, so nothing could tell them from keys taken one by one.
+        let native_keys = key_fn.as_ref().and_then(|f| {
+            crate::seqiter::native_sort_keys(&items, f).filter(|keys| {
+                keys.iter().all(|k| {
+                    matches!(
+                        k,
+                        Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_)
+                    )
+                })
+            })
+        });
         let mut best_value = items[0].clone();
-        let mut best_key = key_of(self, &items[0])?;
-        for item in &items[1..] {
-            let candidate_key = key_of(self, item)?;
+        let mut best_key = match &native_keys {
+            Some(keys) => keys[0].clone(),
+            None => key_of(self, &items[0])?,
+        };
+        for (i, item) in items.iter().enumerate().skip(1) {
+            let candidate_key = match &native_keys {
+                Some(keys) => keys[i].clone(),
+                None => key_of(self, item)?,
+            };
             // CPython's `min`/`max` use `PyObject_RichCompareBool` with
             // `Py_LT`/`Py_GT` (not the native ordering), so user `__lt__` /
             // `__gt__` — `Fraction`, `Decimal`, any rich-comparable type —
@@ -61036,6 +61138,12 @@ impl Interpreter {
                     crate::stdlib::collections_native::deque_for_step(inst)
                 {
                     return Ok(Some(v));
+                }
+                // A `csv.reader`'s record read straight off its line
+                // (`list(reader)`), or its end, without its `__next__`'s
+                // state probes and `StopIteration`.
+                if let Some(step) = crate::stdlib::csv_mod::reader_for_step(inst) {
+                    return Ok(step);
                 }
                 // A legacy sequence's iterator steps with no frame of its
                 // own.
@@ -95547,6 +95655,31 @@ pub(crate) fn str_format_map_impl(
             }
             let (field, end) = scan_format_field(bytes, i + 1)?;
             i = end;
+            // A bare name (`{name}`): the mapping's value under it, found
+            // with no key built, and a `str` or machine `int` written
+            // straight in, as the general rendering (no conversion, an
+            // empty spec) writes them.
+            let plain_name = field
+                .as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_digit())
+                && field
+                    .as_bytes()
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+            if plain_name {
+                let found = mapping.borrow().get(&crate::object::StrKey(field)).cloned();
+                match found {
+                    Some(Object::Str(v)) => out.push_str(&v),
+                    Some(Object::Int(v)) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "{v}");
+                    }
+                    Some(v) => out.push_str(&format_via_spec(&v, "")?),
+                    None => return Err(crate::error::key_error_object(Object::from_str(field))),
+                }
+                continue;
+            }
             let rendered = render_format_field(field, &[], &[], &mut auto_idx, Some(mapping))?;
             out.push_str(&rendered);
         } else if b == b'}' {
@@ -95835,9 +95968,8 @@ fn resolve_field_name(
         // Past even the machine word: still the "too many digits" error.
         return Err(value_error("Too many decimal digits in format string"));
     } else if let Some(map) = mapping {
-        let key = DictKey(Object::from_str(base));
         map.borrow()
-            .get(&key)
+            .get(&crate::object::StrKey(base))
             .cloned()
             .ok_or_else(|| crate::error::key_error_object(Object::from_str(base)))?
     } else {

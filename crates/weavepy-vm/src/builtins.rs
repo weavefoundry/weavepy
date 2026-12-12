@@ -14863,9 +14863,14 @@ pub(crate) fn str_format_map_leaf(args: &[Object]) -> Option<Result<Object, Runt
     // SAFETY: a read that runs no code, ended before the engine borrows.
     let m = unsafe { d.peek() }?;
     if !format_map_fields_plain(template, |name| {
-        let key = Object::Str(crate::shared_value::SharedStr::from(name));
-        let probe = crate::object::LeafProbe::new(&key)?;
-        m.get(&probe).map(|v| {
+        // (A probe by the name's bytes, with no key built; a stored key
+        // that could equal it only through Python declines.)
+        let probe = crate::object::LeafNameProbe::new(name, crate::object::py_str_hash(name));
+        let v = m.get(&probe);
+        if probe.saw_exotic() {
+            return None;
+        }
+        v.map(|v| {
             matches!(
                 v,
                 Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None

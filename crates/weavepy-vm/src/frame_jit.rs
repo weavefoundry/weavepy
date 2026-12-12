@@ -17272,6 +17272,13 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A named tuple's field, as `attr_local_slow` takes it
+                // first (one test of the payload for anything else).
+                if let Some(v) = tuple_stamp_hit(site, inst) {
+                    if receiver_leaves(at, v) {
+                        return read_done(st, site, slot);
+                    }
+                }
                 // An exception's pseudo-slot the site found for the class's
                 // version (`ValueError(...).args`, `e.__traceback__` of a
                 // caught one): a data descriptor of a native kind, so no
@@ -17337,12 +17344,6 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                         if receiver_leaves(at, v) {
                             return read_done(st, site, slot);
                         }
-                    }
-                }
-                // A named tuple's field, as `attr_local_slow` takes it first.
-                if let Some(v) = tuple_stamp_hit(site, inst) {
-                    if receiver_leaves(at, v) {
-                        return read_done(st, site, slot);
                     }
                 }
                 // A `threading.local`'s native `__getattribute__`, as

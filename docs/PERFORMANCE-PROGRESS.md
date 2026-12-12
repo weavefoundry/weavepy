@@ -8381,6 +8381,46 @@ branch and pull request.
     each); an `await` of a custom awaitable at 1.58 (its generator's
     creation 668, two steps of about 313 each and its retirement 470);
     and `str.splitlines` of a short string at 1.19.
+  - Batch 63 (2026-12-12) came from stdlib, class and data-processing
+    sweeps. `csv.reader` gets an `iter_step` lane, so a list or loop of
+    its rows steps natively; over a `StringIO` it prepares the text plan
+    once and finds the end in place, where each row went through the
+    general `__next__`. `list(obj)` of an instance whose class defines no
+    `__len__` or `__length_hint__` and whose `__iter__` is a generator
+    function makes the generator and drains it before the instance
+    probes (the length hint, the mapping-view and `keys` tests).
+    `min` and `max` with a getter key (`itemgetter(1)`, `attrgetter("x")`
+    or `lambda kv: kv[1]`) take all the keys natively when each is an
+    exact number or string, and over a dict's items view with an index
+    key they compare the entries in place, building only the winner's
+    pair. `list(g)` of a `groupby` group whose items up to the group's
+    end are all exact `int`s or all exact `str`s is a pure constructor
+    call, the group drained whole (the check reads only the group's own
+    items, so a long source's many groups stay linear), and the native
+    drain ends at the source's end. A named tuple's field read off the
+    stack tries the site's field stamp first, as a local's read does,
+    where nine other lanes went ahead of it. `str.format(**m)` and
+    `format_map` look a bare field name up by its bytes, with no key
+    built, and write a `str` or machine `int` value straight in.
+    Instructions in the container, before, after (CPython 3.14):
+    `list(csv.reader(io.StringIO(text)))` of three lines 26,875, 11,713
+    (12,009); `list(lst)` of a three-node linked list with a generator
+    `__iter__` 5,162, 4,775 (3,262); `max(d.items(),
+    key=itemgetter(1))` of eight entries 5,625, 3,110 (4,289), with
+    `key=lambda kv: kv[1]` 6,656, 3,813 (7,774); `[(k, len(list(g)))
+    for k, g in groupby(l)]` of six ints 14,440, 12,191 (8,196); `nt.b`
+    of a global named tuple 473, 393 (383); `"{name} is {age} in
+    {city}".format(**row)` 7,929, 6,107 (5,506). What's left:
+    `list(map(list, zip(*m)))` of a 4-by-4 matrix at 1.74 (each `zip`
+    step reads four cursors through `seq_cursors_fill`, about 300
+    instructions, and the rows go through `list(tuple)` calls);
+    `list(permutations([1, 2, 3]))` at 1.41 and `list(zip_longest(a, b))`
+    of short lists at 1.77, both spread over construction, steps and
+    tuple churn; `operator.methodcaller("upper")(s)` at 1.40 (the method
+    is resolved by name on every call, about 600 instructions);
+    `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
+    `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
+    spread over the module's Python code.
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts
