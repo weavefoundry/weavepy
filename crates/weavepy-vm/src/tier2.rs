@@ -14417,6 +14417,7 @@ unsafe fn dyn_leaf_binop(
     jf: &JitFrame,
     ctx: &CallCtx,
     kind: weavepy_compiler::BinOpKind,
+    inplace: bool,
 ) -> Option<Object> {
     use weavepy_compiler::BinOpKind as K;
     // SAFETY: per the function contract.
@@ -14447,6 +14448,18 @@ unsafe fn dyn_leaf_binop(
     let (mut a_tmp, mut b_tmp) = (None, None);
     let a = operand(a_bits, a_tag, &ctx.pins, &mut a_tmp)?;
     let b = operand(b_bits, b_tag, &ctx.pins, &mut b_tmp)?;
+    // A natively served left operand (a `Decimal`, `datetime`, `date` or
+    // `timedelta` of its sealed class, which defines no in-place method,
+    // so `s += d` is `s + d`); a raise goes by the full path.
+    if let Object::Instance(i) = a {
+        if i.cls_raw().native_kind.get() != 0 {
+            return crate::stdlib::datetime_native::leaf_binop(kind, a, b)?.ok();
+        }
+    }
+    // (The containers below mutate in place under `+=`.)
+    if inplace {
+        return None;
+    }
     match (a, b) {
         (Object::List(_), Object::List(_)) | (Object::Tuple(_), Object::Tuple(_))
             if kind == K::Add =>
@@ -14493,9 +14506,10 @@ unsafe extern "C" fn wpjit_dyn_binop(frame: *mut JitFrame, arg: i64, _unused: i6
     // A result no Python code computes, built off the borrowed operands
     // (as `wpjit_dyn_getitem` reads one): no guard can have changed, so
     // none is rechecked.
-    if arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG == 0 {
+    {
+        let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
         // SAFETY: native code staged both operands.
-        if let Some(v) = unsafe { dyn_leaf_binop(jf, ctx, kind) } {
+        if let Some(v) = unsafe { dyn_leaf_binop(jf, ctx, kind, inplace) } {
             let v = if ctx.temporary_pin_limit_reached() {
                 ctx.pin_pressure_exit = true;
                 v

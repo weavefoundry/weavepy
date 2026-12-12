@@ -6865,9 +6865,16 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
         [Object::Bytes(b)] => return extreme(b),
         // SAFETY: a read of the bytes, ended with the scan.
         [Object::ByteArray(b)] => return extreme(unsafe { b.peek() }?),
+        [Object::Instance(_), Object::Instance(_)] => return min_max_leaf(args, want_max),
         _ => {}
     }
     let items = scan_items(args, true)?;
+    if items
+        .iter()
+        .all(|x| matches!(x, Object::Instance(i) if i.native.get().is_none()))
+    {
+        return min_max_leaf(&items, want_max);
+    }
     let (first, rest) = items.split_first()?;
     // Ints, big ints and `int` subclasses that keep `int`'s ordering
     // (`re`'s `min(hi, MAXWIDTH)`, its widths against `1 << 64`): by value,
@@ -7848,6 +7855,30 @@ pub(crate) fn divmod_fast(args: &[Object]) -> Option<Result<Object, RuntimeError
         Object::Int(q),
         Object::Int(r),
     ])))
+}
+
+/// [`min_max_fast`] over plain instances whose ordering method is a warm
+/// pure leaf (see `Interpreter::leaf_compare_dunder`): each item against
+/// the best so far as CPython's `min_max` compares them (`item < best`,
+/// `item > best`), the first of equal ones winning. `None` when any
+/// comparison declines (none has an effect, so the full path starts over).
+fn min_max_leaf(items: &[Object], want_max: bool) -> Option<Result<Object, RuntimeError>> {
+    let (first, rest) = items.split_first()?;
+    // SAFETY: published by the enclosing VM frame on this thread; only
+    // pure leaves run below.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    let op = if want_max {
+        weavepy_compiler::CompareKind::Gt
+    } else {
+        weavepy_compiler::CompareKind::Lt
+    };
+    let mut best = first;
+    for x in rest {
+        if interp.leaf_compare_dunder(x, best, op)? {
+            best = x;
+        }
+    }
+    Some(Ok(best.clone()))
 }
 
 pub(crate) fn min_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {

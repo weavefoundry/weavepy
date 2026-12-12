@@ -8304,6 +8304,46 @@ branch and pull request.
     resumption (`gen_native_next` about 277 instructions a resume, its
     state set up field by field), and `try: d.attr except AttributeError`
     on a builtin (1.5: the miss tries every lane and formats its message).
+  - Batch 61 (2026-12-12) came from `tools/pybench`'s workloads measured
+    by instructions at steady state in the container (one call against
+    three, at a quarter of each workload's size), and from more sweeps.
+    The workloads already ran at 0.60 to 1.16 times CPython's
+    instructions, but chaos ran at 1.23: its `Spline.__call__` is too
+    large for one compile (4,947 IR instructions of its own), so it
+    compiles in chunks, and the cut fell on the `STORE_FAST` that its
+    nested loop's `FOR_ITER` fuses. The fused path goes on past the store,
+    in the middle of the other chunk's first block, which only the core
+    loop can enter, so every inner iteration ran interpreted (39% of the
+    workload in `leaf_burst`). `chunk_ranges` no longer cuts between a
+    `FOR_ITER` and the store it fuses; chaos went from 361M to 217M
+    instructions a call (CPython 295M), its first call from 882M to 590M,
+    and raytrace's `Scene.trace`, cut the same way, from 36.3M to 32.6M
+    (CPython 42.2M). Besides that: a store-only `__init__` with
+    keyword-only parameters left at their defaults (`def __init__(self,
+    x, y=0, *, z=None)`) builds its instance without a frame, as one
+    without them did; `range(obj)` asks a pure-leaf `__index__` in place
+    and the general `range()` keeps bounds that `__index__` answers as
+    machine ints out of big ints; `min` and `max` of plain instances (two
+    arguments or a sequence) compare with the class's pure-leaf ordering
+    method; and an in-place operator on a `Decimal`, `datetime`, `date`
+    or `timedelta` (whose sealed classes define no in-place method) takes
+    the native binary operation in `dispatch_inplace_op` and in tier 2's
+    pure-result helper, where tier 2's `s += d` went through the general
+    in-place dispatch. Instructions in the container, before, after
+    (CPython 3.14): `B(i)` with a positional and a keyword-only default
+    2,595, 1,386 (1,868); `range(obj)` 3,101, 1,129 (1,006);
+    `list(range(obj))` 3,909, 1,934 (2,105); `min(a, b)` of two instances
+    1,973, 1,039 (1,144); `max(a, b)` 2,153, 1,182 (1,721); `s += r` of
+    Decimals in a tier-2 loop 2,320, 1,651 (1,260). What the workloads
+    left: coroutines 1.16 (an `await` of a custom awaitable costs two
+    generator resumes, about 300 instructions each), decimal_telco 1.16
+    (`Decimal` multiplication 1.44 and `str` 1.41, spread over the native
+    arithmetic), logging_mix 1.12, async_tree and exceptions 1.09; and
+    from the sweeps, unpacking an object whose `__iter__` is a generator
+    (2.6: the generator's creation and three resumes), `sum` and `reduce`
+    over instances with a Python `__add__` (1.8: the native-to-Python
+    call's layers), and `[[x] for x in L]` (1.47: a fresh list's two
+    allocations and its deferred tracking).
   - The bench gate's macOS leg reads `attr_access` 14% to 20% over the
     merge base run after run (and `str_methods` 11% to 22%), at the 15%
     limit, while on x86 both builds execute the same instruction counts

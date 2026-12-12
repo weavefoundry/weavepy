@@ -3440,6 +3440,27 @@ fn b_range(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Some((a, b, c)) = plain {
         return Ok(Object::Range(Rc::new(Range::new(a, b, c))));
     }
+    // Bounds with `__index__` (each called once, in order), which most
+    // often answer machine ints: no big ints for those either.
+    if (1..=3).contains(&args.len())
+        && args
+            .iter()
+            .any(|a| matches!(a, Object::Instance(_) | Object::Foreign(_)))
+    {
+        let mut ints = Vec::with_capacity(args.len());
+        for a in args {
+            ints.push(match a {
+                Object::Instance(_) | Object::Foreign(_) => match a.as_i64() {
+                    Some(v) => Object::Int(v),
+                    None => coerce_index_object(a)?,
+                },
+                Object::Int(_) | Object::Long(_) | Object::Bool(_) => a.clone(),
+                // (Raises here, before a later bound's `__index__` runs.)
+                other => Object::Int(coerce_index_i64(other)?),
+            });
+        }
+        return b_range(&ints);
+    }
     let to_int = coerce_index_bigint;
     let (start, stop, step) = match args.len() {
         1 => (BigInt::from(0), to_int(&args[0])?, BigInt::from(1)),

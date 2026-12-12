@@ -29312,8 +29312,11 @@ fn chunk_ranges(
     // The cheapest cuts up to each block start (and the end), from the
     // block starts no more than `room` before it (or the one just before,
     // for a block larger than that).
+    // (Never between a `FOR_ITER` and the `STORE_FAST` it fuses: its
+    // stored path goes on past the store, in the middle of the other
+    // chunk's block, which only the core loop could enter.)
     let at: Vec<usize> = (0..n)
-        .filter(|&pc| pc == 0 || starts[pc])
+        .filter(|&pc| pc == 0 || (starts[pc] && fused_store_at(code, pc - 1).is_none()))
         .chain([n])
         .collect();
     let mut best: Vec<(u64, usize)> = vec![(0, 0); at.len()];

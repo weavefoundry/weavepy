@@ -23555,6 +23555,27 @@ impl Interpreter {
         true
     }
 
+    /// `o` as an index, for an in-place constructor: a machine int, or a
+    /// plain instance whose class's `__index__` is a pure leaf answering
+    /// one. `None` for anything else (the general path coerces it).
+    fn leaf_index(&self, o: &Object) -> Option<i128> {
+        match o {
+            Object::Int(i) => Some(i128::from(*i)),
+            Object::Instance(inst) if inst.native.get().is_none() => {
+                let f = Self::instance_dunder_function(
+                    inst,
+                    crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+                    "__index__",
+                )?;
+                match self.call_pure_leaf_with(&f, Some(o), &[])? {
+                    Object::Int(i) => Some(i128::from(i)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `v` holds its object's last reference (a scalar holds
     /// none), so that releasing it frees the object.
     #[inline]
@@ -23653,6 +23674,11 @@ impl Interpreter {
         // with it every memo of the class, once a construction.)
         let ver = ty.attr_version.peek();
         if argc + 1 + missing != code.arg_count as usize
+            // (Keyword-only defaults as compiled, one per parameter in
+            // order: see `kwonly_aligned`.)
+            || (code.kwonly_count != 0
+                && ((init.defaults_maybe_overridden() && init.slot("__kwdefaults__").is_some())
+                    || !Self::kwonly_aligned(init, code)))
             || ty.flags.is_builtin
             || ty.native_kind.get() != 0
             || ty.instances_need_finalize()
@@ -23779,6 +23805,7 @@ impl Interpreter {
         let mut left = [0u8; 8];
         left[..shape.uses.len()].copy_from_slice(&shape.uses);
         let defaults = &init.defaults[init.defaults.len() - missing..];
+        let npos = code.arg_count as usize;
         // A split instance's values, all computed, go down in one pass.
         let mut split_vals = [const { std::mem::MaybeUninit::<Object>::uninit() };
             crate::inst_dict::SHARED_KEYS_CAP];
@@ -23790,8 +23817,10 @@ impl Interpreter {
                     left[j] -= 1;
                     if j <= argc {
                         arg(j, left[j] == 0)
-                    } else {
+                    } else if j < npos {
                         defaults[j - argc - 1].clone()
+                    } else {
+                        init.kw_defaults[j - npos].1.clone()
                     }
                 }
                 StoreSrc::Const(c) => consts[c as usize].clone(),
@@ -38629,6 +38658,15 @@ impl Interpreter {
                 }
                 [Object::Int(start), Object::Int(stop), Object::Int(step)] if *step != 0 => {
                     (i128::from(*start), i128::from(*stop), i128::from(*step))
+                }
+                // (A bound whose class's `__index__` is a pure leaf
+                // answering a machine int: `range(obj)`.)
+                [stop @ Object::Instance(_)] => (0, self.leaf_index(stop)?, 1),
+                [start, stop]
+                    if matches!(start, Object::Instance(_))
+                        || matches!(stop, Object::Instance(_)) =>
+                {
+                    (self.leaf_index(start)?, self.leaf_index(stop)?, 1)
                 }
                 _ => return crate::seqiter::builtin_ctor_pure(ty, args),
             };
@@ -64339,6 +64377,15 @@ impl Interpreter {
         }
         // User instances: dispatch the in-place dunder first.
         if let Object::Instance(inst) = a {
+            // A natively served left operand (a `datetime`, `date`,
+            // `timedelta` or `Decimal` of its sealed class, which defines
+            // no in-place method): the binary operation in place, as the
+            // core loop's `BINARY_OP` has it (tier 2's `s += d`).
+            if inst.cls_raw().native_kind.get() != 0 {
+                if let Some(r) = Self::core_native_binop(op, a, b) {
+                    return r;
+                }
+            }
             if let Some(method) = instance_method(a, op.inplace_dunder()) {
                 let not_impl = crate::vm_singletons::not_implemented();
                 let r = self.call(&method, std::slice::from_ref(b), &[], globals)?;
@@ -105636,15 +105683,18 @@ fn code_store_init(code: &CodeObject) -> Option<&StoreInit> {
 }
 
 fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
-    let nparams = code.arg_count as usize;
-    if nparams == 0
+    // (Keyword-only parameters follow the positional ones among the
+    // locals; a call that passes none stores their defaults.)
+    let nparams = code.arg_count as usize + code.kwonly_count as usize;
+    if code.arg_count == 0
         || nparams > 8
         || code.is_generator
         || code.is_coroutine
         || code.is_async_generator
         || !code.cellvars.is_empty()
         || !code.freevars.is_empty()
-        || Interpreter::has_extended_params(code)
+        || code.has_varargs
+        || code.has_varkeywords
     {
         return None;
     }

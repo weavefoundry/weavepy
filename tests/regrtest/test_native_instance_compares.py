@@ -275,5 +275,68 @@ class TupleItemsTest(unittest.TestCase):
                 (NotImpl(1),) < (NotImpl(2),)
 
 
+class OnlyLt:
+    __slots__ = ("v", "tag")
+
+    def __init__(self, v, tag=None):
+        self.v = v
+        self.tag = tag
+
+    def __lt__(self, o):
+        return self.v < o.v
+
+
+class MinMaxTest(unittest.TestCase):
+    def test_two_arguments(self):
+        for i in range(300):
+            a, b = OnlyLt(i % 7, "a"), OnlyLt(3, "b")
+            self.assertIs(min(a, b), a if a.v <= 3 else b)
+            self.assertIs(max(a, b), a if a.v >= 3 else b)
+            # (Equal ones: the first wins.)
+            c, d = OnlyLt(1, "c"), OnlyLt(1, "d")
+            self.assertEqual((min(c, d).tag, max(c, d).tag), ("c", "c"))
+
+    def test_lists(self):
+        objs = [OnlyLt(v, i) for i, v in enumerate([5, 2, 9, 2, 9, 0, 0])]
+        for _ in range(300):
+            self.assertEqual(min(objs).tag, 5)
+            self.assertEqual(max(objs).tag, 2)
+            self.assertEqual(max(*objs).tag, 2)
+            self.assertEqual(min(tuple(objs)).tag, 5)
+
+    def test_reflected_and_mixed(self):
+        for _ in range(300):
+            self.assertEqual(max(D(1), Rev(2)).v, 1)
+            self.assertEqual(min(D(1), D(2)).v, 1)
+            with self.assertRaises(TypeError):
+                max(NotImpl(1), NotImpl(2))
+            with self.assertRaises(TypeError):
+                min(OnlyLt(1), 5)
+
+    def test_effects_and_errors(self):
+        log = []
+
+        class Loud:
+            def __init__(self, v):
+                self.v = v
+
+            def __lt__(self, o):
+                log.append((self.v, o.v))
+                return self.v < o.v
+
+        class Raises:
+            def __lt__(self, o):
+                raise KeyError("lt")
+
+        for _ in range(100):
+            log.clear()
+            self.assertEqual(min(Loud(3), Loud(1), Loud(2)).v, 1)
+            self.assertEqual(log, [(1, 3), (2, 1)])
+            with self.assertRaises(KeyError):
+                min(Raises(), Raises())
+        with self.assertRaises(ValueError):
+            min([])
+
+
 if __name__ == "__main__":
     unittest.main()
