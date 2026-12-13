@@ -63539,8 +63539,19 @@ impl Interpreter {
                 .instructions
                 .get(frame.pc as usize)
                 .is_some_and(|i| i.op == OpCode::Resume && i.arg & RESUME_DEPTH1_MASK != 0);
-            if !depth1 || detect_yield_from_subiter(frame).is_some() {
+            if detect_yield_from_subiter(frame).is_some() {
                 return None;
+            }
+            // (Handlers of its own that a `GeneratorExit` passes straight
+            // through count for nothing.)
+            if !depth1 {
+                // SAFETY: this thread's interpreter; the check only reads
+                // dicts and fills inline caches.
+                let passes = crate::vm_singletons::current_interpreter_ptr()
+                    .is_some_and(|interp| unsafe { (*interp).gen_exit_passes(frame) });
+                if !passes {
+                    return None;
+                }
             }
         }
         let prev = std::mem::replace(&mut *state, GeneratorState::Finished);
@@ -63549,6 +63560,120 @@ impl Interpreter {
             unreachable!("checked above");
         };
         Some(boxed)
+    }
+
+    /// Whether a `GeneratorExit` thrown at `frame`'s yield (a suspended
+    /// generator's) would leave the frame having run nothing that could
+    /// observe it: each handler it meets is the implicit PEP 479 wrap, or
+    /// `except` clauses naming (by global) exception classes none of which
+    /// is `GeneratorExit` or one of its bases, with the cleanup that pops
+    /// a clause's exception. Closing such a generator is a plain finish
+    /// (see [`Self::gen_close_quiet_detached`]), as for `try: ... except
+    /// IndexError: return` around a `yield` (`Sequence.__iter__`'s).
+    fn gen_exit_passes(&self, frame: &Frame) -> bool {
+        // (The unwinding would release the stack's values before the
+        // locals, as the frame's retirement does with one at most.)
+        if frame.stack.len() > 1
+            || frame
+                .rare
+                .as_ref()
+                .is_some_and(|r| r.builtins_obj.is_some())
+        {
+            return false;
+        }
+        let code: &CodeObject = &frame.code;
+        let Some(ext) = code_vm_ext(code) else {
+            return false;
+        };
+        let at = |pc: usize| code.instructions.get(pc).copied();
+        let is = |pc: usize, op: OpCode| at(pc).is_some_and(|i| i.op == op);
+        let resume = frame.pc as usize;
+        if resume == 0 || !is(resume, OpCode::Resume) || !is(resume - 1, OpCode::YieldValue) {
+            return false;
+        }
+        let table = &code.exception_table;
+        // (The yield and the resume after it share their handler.)
+        let first = find_handler(table, resume as u32 - 1);
+        if first.map(std::ptr::from_ref)
+            != find_handler(table, resume as u32).map(std::ptr::from_ref)
+        {
+            return false;
+        }
+        let bt = crate::builtin_types::builtin_types();
+        let (exit, base) = (&bt.generator_exit, &bt.base_exception);
+        let mut handler = first;
+        for _ in 0..8 {
+            let Some(h) = handler else {
+                return true;
+            };
+            let mut hp = h.handler as usize;
+            if is(hp, OpCode::StopIterationError) {
+                if !is(hp + 1, OpCode::Reraise) {
+                    return false;
+                }
+                handler = find_handler(table, hp as u32 + 1);
+                continue;
+            }
+            if h.push_lasti || !is(hp, OpCode::PushExcInfo) {
+                return false;
+            }
+            hp += 1;
+            // The clauses, each naming its classes, the last one's failed
+            // match jumping to the `RERAISE 0` that sends the exception on.
+            let reraise = loop {
+                let names = hp;
+                while is(hp, OpCode::LoadGlobal) {
+                    hp += 1;
+                }
+                let n = hp - names;
+                if n == 0 {
+                    return false;
+                }
+                if n > 1 {
+                    if at(hp).is_none_or(|i| i.op != OpCode::BuildTuple || i.arg as usize != n) {
+                        return false;
+                    }
+                    hp += 1;
+                }
+                let Some(jump) = at(hp + 1) else {
+                    return false;
+                };
+                if !is(hp, OpCode::CheckExcMatch) || jump.op != OpCode::PopJumpIfFalse {
+                    return false;
+                }
+                for (pc, ins) in (names..).zip(&code.instructions[names..names + n]) {
+                    let Some(Object::Type(t)) = self.global_peek(frame, ext, pc, ins.arg) else {
+                        return false;
+                    };
+                    if (!t.flags.is_exception && !t.is_subclass_of(base))
+                        || Rc::ptr_eq(&t, exit)
+                        || exit.is_subclass_of(&t)
+                    {
+                        return false;
+                    }
+                }
+                let target = hp + 2 + jump.arg as usize;
+                match at(target) {
+                    Some(i) if i.op == OpCode::Reraise && i.arg == 0 => break target,
+                    Some(i) if i.op == OpCode::LoadGlobal => hp = target,
+                    _ => return false,
+                }
+            };
+            // The clause's cleanup (`COPY 3; POP_EXCEPT; RERAISE 1`).
+            let Some(c) = find_handler(table, reraise as u32) else {
+                return false;
+            };
+            let hc = c.handler as usize;
+            if !c.push_lasti
+                || !is(hc, OpCode::CopyTop)
+                || !is(hc + 1, OpCode::PopExcept)
+                || !is(hc + 2, OpCode::Reraise)
+            {
+                return false;
+            }
+            handler = find_handler(table, hc as u32 + 2);
+        }
+        false
     }
 
     fn gen_method_close_inner(&mut self, receiver: &Object) -> Result<Object, RuntimeError> {
@@ -100821,6 +100946,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // `JSONEncoder.encode` left compiled code at every call), and
             // the import system's module locks
             | "sha256" | "sha1" | "md5" | "crc32" | "adler32" | "compress" | "decompress"
+            // (`hashlib.new` and `_hmac.new`: `hmac.new(key, msg, "sha256")`
+            // left compiled code twice a call.)
+            | "new"
             | "audit" | "_remove_dead_weakref" | "make_encoder" | "encode_basestring"
             | "encode_basestring_ascii" | "_acquire_lock" | "_release_lock"
             // `warnings`' filter-version bump, `sys.getsizeof` (a Python

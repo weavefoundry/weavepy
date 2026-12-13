@@ -3313,8 +3313,90 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
         | LazyIterKind::Repeat { .. } => machine_collect(l),
         LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => window_collect(l),
         LazyIterKind::Zip { .. } => zip_collect(l),
+        LazyIterKind::Chain { .. } => chain_collect(l),
         _ => None,
     }
+}
+
+/// The items of a `chain` that [`chain_drain`] copies whole (`list(chain(xs,
+/// ys))`, `list(chain.from_iterable(rows))`), when the drain can't stop
+/// partway and its end lets go of nothing that could run code: the cursor
+/// in progress is over a list, tuple or small range whose items another
+/// owner keeps or are scalars, and the iterables still to come are lists,
+/// tuples, strings and small ranges, read from a list or tuple held
+/// elsewhere or whose items live on. `None`, nothing taken, for any other.
+fn chain_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
+    const MOST: i128 = 1 << 20;
+    // (Bounds that fit `i64`, as the drain's copy takes them.)
+    let small_range = |r: &crate::object::Range| {
+        let fits = |v: i128| i64::try_from(v).is_ok();
+        r.big.is_none() && r.step != 0 && fits(r.start) && fits(r.stop) && fits(r.step) && {
+            let (a, b, k) = (r.start, r.stop, r.step);
+            let n = if k > 0 {
+                (b - a + k - 1) / k
+            } else {
+                (a - b - k - 1) / -k
+            };
+            n <= MOST
+        }
+    };
+    let copies = |v: &Object| match v {
+        Object::List(items) => items.try_borrow().is_ok(),
+        Object::Tuple(_) | Object::Str(_) => true,
+        Object::Range(r) => small_range(r),
+        _ => false,
+    };
+    // SAFETY: reads that run no code; the view ends with the tests.
+    let LazyIterKind::Chain { source, active } = (unsafe { l.state.peek() })? else {
+        return None;
+    };
+    if let Some(a) = active {
+        let Object::Iter(rc) = a else {
+            return None;
+        };
+        // SAFETY: as above.
+        let fits = match unsafe { rc.peek() }? {
+            PyIterator::List { owner: None, .. } | PyIterator::Tuple { .. } => true,
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => {
+                let (a, b, k) = (i128::from(*current), i128::from(*stop), i128::from(*step));
+                k != 0
+                    && (if k > 0 {
+                        (b - a + k - 1) / k
+                    } else {
+                        (a - b - k - 1) / -k
+                    }) <= MOST
+            }
+            _ => false,
+        };
+        if !fits || !quiet_cursor_items(rc) {
+            return None;
+        }
+    }
+    if let Some(src) = source {
+        let Object::Iter(rc) = src else {
+            return None;
+        };
+        // SAFETY: as above.
+        let rest_copies = match unsafe { rc.peek() }? {
+            PyIterator::List { items, index, .. } => unsafe { items.peek() }
+                .is_some_and(|v| v.get(*index..).unwrap_or(&[]).iter().all(copies)),
+            PyIterator::Tuple { items, index } => {
+                items.get(*index..).unwrap_or(&[]).iter().all(copies)
+            }
+            _ => false,
+        };
+        if !rest_copies
+            || !(quiet_source(src) || sole_cursor_items(src).is_some_and(|v| items_survive(&[v])))
+        {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    chain_drain(l, &mut out).then_some(out)
 }
 
 /// The rows of a `zip` over list and tuple cursors (see [`zip_seq_bulk`])
@@ -6269,11 +6351,12 @@ pub(crate) fn builtin_ctor_pure(cls: &Rc<TypeObject>, args: &[Object]) -> Option
 /// one: an evaluation borrows what it loads.) An adapter's construction
 /// (`zip(it, ys)`, `map(f, it)`) only holds its sources.
 pub(crate) fn leaf_ctor_steps_iterator(cls: &Rc<TypeObject>, args: &[Object]) -> bool {
+    // (`struct.iter_unpack`'s iterator is an instance `list(it)` drains.)
     args.iter().any(|a| {
         matches!(
             a,
             Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_)
-        )
+        ) || crate::stdlib::struct_mod::is_unpack_iterator(a)
     }) && SeqType::of_exact(cls).is_none()
         && !Rc::ptr_eq(cls, &crate::builtin_types::builtin_types().enumerate_)
 }
@@ -7066,6 +7149,27 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 Object::LazyIter(l) => lazy_collect(l, true)?,
                 _ => enumerate_seq_collect(src)?,
             };
+            if !is_list {
+                return Some(Object::new_tuple(items));
+            }
+            let obj = Object::new_list(items);
+            crate::gc_trace::track(&obj);
+            return Some(obj);
+        }
+    }
+    // The native instances whose items collect with no code run, as the
+    // core loop's lane collects them (`list(struct.iter_unpack(f, b))`,
+    // `list(arr)`, `tuple(dq)`): at once, with no lane between.
+    if let [src @ Object::Instance(_)] = args {
+        let is_list = Rc::ptr_eq(cls, &bt.list_);
+        if is_list || Rc::ptr_eq(cls, &bt.tuple_) {
+            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
+            {
+                return None;
+            }
+            let items = crate::stdlib::struct_mod::unpack_iter_items(src)
+                .or_else(|| crate::stdlib::struct_mod::array_items(src))
+                .or_else(|| crate::stdlib::collections_native::deque_items(src))?;
             if !is_list {
                 return Some(Object::new_tuple(items));
             }

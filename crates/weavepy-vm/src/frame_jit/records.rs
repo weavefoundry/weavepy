@@ -3040,7 +3040,13 @@ unsafe fn blind_swallow(st: &mut State, rec: &mut DirectRec) -> Option<u32> {
         let cls: *const crate::types::TypeObject = inst.cls_raw();
         let (pc, start) = (rec.call.pc(), rec.call.start());
         let caller_frame = &mut *st.frame;
-        if caller_frame.code.instructions.get(pc as usize)?.op != weavepy_compiler::OpCode::Call {
+        // (A subscript's `__getitem__` raises straight to its caller, as a
+        // call's callee does: no fallback runs for it, unlike an attribute
+        // read's `__getattr__`. Either leaves the callable at `start`.)
+        if !matches!(
+            caller_frame.code.instructions.get(pc as usize)?.op,
+            weavepy_compiler::OpCode::Call | weavepy_compiler::OpCode::BinarySubscr
+        ) {
             return None;
         }
         let interp = &mut *st.interp.cast_mut();

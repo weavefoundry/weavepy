@@ -8421,6 +8421,46 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 72 (2026-12-13) came from an 88-case sweep of standard-library
+    idioms (`abc`, `contextlib`, `hmac`, `itertools`, `array`, `struct`,
+    `collections` and the like) and from `pathlib`'s `relative_to`. A
+    generator suspended at a `yield` inside `try: ... except SomeError:`
+    now finishes quietly when it's closed or dropped, as one suspended
+    outside any handler already did, when every clause a `GeneratorExit`
+    would pass through names (by global) exception classes none of which
+    is `GeneratorExit` or a base of it; clauses that can catch it,
+    `finally` and `with` blocks, and names that don't resolve still run as
+    a thrown `GeneratorExit` runs them. This was the end of every
+    `Sequence.__iter__` that a `for` broke out of or an `in` test answered
+    early, which threw the exit, unwound the frame and queued its
+    finalizer. A `__getitem__` that raises into a caller's clause that
+    can't observe the exception (`Sequence.__iter__`'s `except
+    IndexError: return`) is swallowed there as a call's raise already was,
+    without registering the callee's frame. `hashlib.new` and `_hmac.new`
+    run in place from compiled code, where `hmac.new(key, msg, "sha256")`
+    left it twice a call. `list(chain(xs, ys))` and
+    `list(chain.from_iterable(rows))` over lists, tuples, strings and small
+    ranges collect at once when the drain can't stop partway and its end
+    releases nothing that runs code, as do `list()` and `tuple()` of a
+    `struct.iter_unpack` iterator, an `array` and a `deque`, so the caller
+    no longer publishes its frame for the general lane. `sum()` of an
+    array of floats adds off its buffer with CPython's compensated float
+    loop. Instructions in the container, before, after (CPython 3.14):
+    closing a generator suspended in `try: ... except IndexError:` 13,996,
+    2,766 (3,886); `0 in seq` of a three-item `Sequence` subclass whose
+    `__getitem__` raises `IndexError` 17,525, 4,045 (5,108); `5 in seq` of
+    it 16,290, 10,458 (7,030); `hmac.new(b"k", b"msg",
+    "sha256").hexdigest()` 57,344, 41,207 (24,116); `list(chain(xs, xs))`
+    5,023, 4,201 (2,978); `list(chain.from_iterable(mat))` 4,915, 3,884
+    (3,116); `sum(array("d", [1.0, 2.0, 3.0]))` 3,008, 1,795 (1,720);
+    `PurePath.relative_to` 186,580, 172,473 (127,722). What's left: `hmac`
+    still runs the pure-Python HMAC (a native `_hmac` would also switch on
+    CPython's builtin-HMAC tests for sha3 and blake2); a raise caught by
+    `except E as e` whose exception escapes materializes two frame objects
+    for its traceback (3.6 times CPython); `contextlib.suppress` publishes
+    its frame for the traceback `__exit__` receives (1.8 times);
+    `functools.partial(round, ndigits=2)(x)` is 3 times (a stored keyword
+    over a builtin without a keyword leaf half).
   - Batch 71 (2026-12-13) came from an 81-case sweep of everyday idioms
     (dataclasses, enum flags, `json`, `pathlib`, `textwrap`, `bisect`,
     `itertools`, `random`, `datetime` and the like). A property getter of

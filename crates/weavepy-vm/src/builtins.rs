@@ -9350,6 +9350,27 @@ pub(crate) fn sum_small_int_sequence(iterable: &Object, start: &Object) -> Optio
 
 /// Reduce other exact numeric sequences without iterator locks or VM calls.
 /// Keep the common all-inline-integer loop above separate from float state.
+/// CPython `sum`'s float loop over `values` from the running total
+/// `high`: Neumaier's compensation, in its operation order, the
+/// compensation added at the end only when it's non-zero and finite (so a
+/// negative zero or an infinite sum stays as it is).
+pub(crate) fn neumaier_sum(mut high: f64, values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut low = 0.0;
+    for value in values {
+        let next = high + value;
+        low += if high.abs() >= value.abs() {
+            (high - next) + value
+        } else {
+            (value - next) + high
+        };
+        high = next;
+    }
+    if low != 0.0 && low.is_finite() {
+        high += low;
+    }
+    high
+}
+
 pub(crate) fn sum_numeric_sequence(
     iterable: &Object,
     start: &Object,

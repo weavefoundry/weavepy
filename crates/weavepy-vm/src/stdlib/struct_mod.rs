@@ -1834,6 +1834,14 @@ fn array_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// `__next__` at.
 static UNPACK_ITEMS_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether `obj` is an instance of `struct`'s own unpack iterator class
+/// (`struct.iter_unpack(fmt, buf)`), which a collection consumes.
+pub(crate) fn is_unpack_iterator(obj: &Object) -> bool {
+    matches!(obj, Object::Instance(it)
+        if std::ptr::from_ref(it.cls_raw()) as usize
+            == UNPACK_ITER_CLASS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The chunks still to come of an `unpack_iterator` whose class keeps its
 /// own `__iter__` and native `__next__`, as stepping it to its end would
 /// give them, for the containers that collect an iterable
@@ -1949,16 +1957,44 @@ fn iterates_as_array(recv: &Object) -> bool {
 /// give them) and an `int` start whose total fits a machine int: added
 /// off the buffer, with no item built. `None` for anything else (a float
 /// or unicode array, an item or total past the machine range).
+///
+/// An array of floats (`'d'`, `'f'`) with an `int` or `float` start sums
+/// as CPython's float loop does (see [`crate::builtins::neumaier_sum`]):
+/// an `int` start and the first item added as `int + float` adds them,
+/// the rest compensated, and the total a new float (as CPython's, even
+/// for an empty array and a float start).
 pub(crate) fn array_int_sum(recv: &Object, start: &Object) -> Option<Object> {
-    let Object::Int(start) = start else {
-        return None;
-    };
-    if !iterates_as_array(recv) {
+    if !matches!(start, Object::Int(_) | Object::Float(_)) || !iterates_as_array(recv) {
         return None;
     }
     with_array(recv, |typecode, buf| {
         let size = array_item_size(typecode)?;
         let buf = buf.try_borrow().ok()?;
+        if matches!(typecode, b'd' | b'f') {
+            let item = |raw: &[u8]| match array_item_read(typecode, raw) {
+                Some(Object::Float(v)) => Some(v),
+                _ => None,
+            };
+            let mut raws = buf.chunks_exact(size);
+            let high = match start {
+                Object::Int(i) => *i as f64 + item(raws.next()?)?,
+                Object::Float(f) => *f,
+                _ => return None,
+            };
+            // (Every chunk reads: `ok` is a formality.)
+            let mut ok = true;
+            let values = raws.map(|raw| {
+                item(raw).unwrap_or_else(|| {
+                    ok = false;
+                    0.0
+                })
+            });
+            let total = crate::builtins::neumaier_sum(high, values);
+            return ok.then(|| crate::object::fresh_float(total));
+        }
+        let Object::Int(start) = start else {
+            return None;
+        };
         let mut total = i128::from(*start);
         for raw in buf.chunks_exact(size) {
             let Object::Int(v) = array_item_read(typecode, raw)? else {
