@@ -8421,6 +8421,28 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 69 (2026-12-12) came from a second idiom sweep. A compiled
+    comparison whose method `functools.total_ordering` derived (`a >= b`
+    of a class defining `__lt__`, and the other eleven) evaluates the
+    class's root method's pure leaf in place and combines its answer
+    with `self == other` or `self != other` as the derived method does,
+    where the derived method's own evaluation nested a call of the root
+    through `type(self).__lt__`. A root that answers `NotImplemented` or
+    anything but a bool, an equality method that isn't a pure leaf, and
+    any hook take the method as before. (The native comparisons, as
+    `max(xs)` makes, keep evaluating the derived method's plan whole:
+    two evaluations cost them 7% more.) Instructions in the container,
+    before, after (CPython 3.14): `a >= b` 1,783, 937 (1,432); `a > c`
+    of equal values 2,695, 1,680 (2,734); `a <= c` 2,454, 1,501 (2,129);
+    `x < y` over `__gt__` 2,708, 1,734 (2,738). What's left from the
+    sweep: `statistics.mean` at 1.62, whose `for n, d in
+    map(_exact_ratio, values)` loop calls its Python callback through
+    the native adapter's lean activation (about 600 instructions of
+    entry a call); `isinstance(x, typing.Hashable)` at 1.41, through the
+    same entry for `__instancecheck__`; `inspect.signature` at 1.29,
+    mostly keyword binding for its `Parameter` calls; and argparse's
+    `parse_args` at 1.42 once warm, whose nested `take_action` tier 2
+    rejects and the frame JIT waits `CALL_WAITS` triggers to take.
   - Batch 68 (2026-12-12) came from an idiom sweep and the
     class-protocol sweep. `itertools.accumulate` over a range sums it
     natively, and `dict(zip(keys, range(n)))` takes the pure pair

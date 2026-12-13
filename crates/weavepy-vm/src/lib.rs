@@ -66579,6 +66579,52 @@ impl Interpreter {
         }
     }
 
+    /// `a <op> b` of a method `functools.total_ordering` derived (`code`,
+    /// called as `code(a, b)`) for compiled code's comparison: its root
+    /// method's pure leaf evaluated in place, and the equality test it
+    /// adds evaluated as [`Self::leaf_compare_dunder`] evaluates one,
+    /// where the derived method's own evaluation nests a call of the root
+    /// through `type(self).__lt__`. `None` (nothing run that matters:
+    /// leaves have no effects) when any part declines or answers other
+    /// than a bool. (The native comparisons, `max(xs)`'s, evaluate the
+    /// derived method's plan whole: its nested call costs them less than
+    /// two evaluations.)
+    pub(crate) fn total_ordering_leaf(
+        &self,
+        a: &Object,
+        b: &Object,
+        code: &CodeObject,
+    ) -> Option<bool> {
+        let (root, how) = total_ordering_derived(code)?;
+        let g = Self::cmp_function(a, root)?;
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let gcode = unsafe { &*g.code.as_ptr() };
+        if gcode.arg_count != 2
+            || !crate::code_is_pure_leaf(gcode)
+            || !crate::pure_leaf_warm(gcode)
+            || crate::trace::any_observers_active()
+            || crate::recursion::current_depth() + 1 >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let ptrs = [std::ptr::from_ref(a), std::ptr::from_ref(b)];
+        let r = match self.pure_leaf_eval::<false, false>(gcode, &g, &ptrs)? {
+            Object::Bool(r) => r,
+            v => {
+                drop(v);
+                return None;
+            }
+        };
+        let eq = |op| self.leaf_compare_dunder(a, b, op);
+        Some(match how {
+            TotalOrdering::Not => !r,
+            TotalOrdering::NotAndNe => !r && eq(CompareKind::NotEq)?,
+            TotalOrdering::OrEq => r || eq(CompareKind::Eq)?,
+            TotalOrdering::NotOrEq => !r || eq(CompareKind::Eq)?,
+            TotalOrdering::AndNe => r && eq(CompareKind::NotEq)?,
+        })
+    }
+
     /// `a <op> b`'s truth when it is a plain instance's comparison method
     /// that is a warm pure leaf answering a bool: `a`'s own method, the
     /// reflected one of a class defining only the other ordering (`max` of
@@ -106587,6 +106633,51 @@ pub(crate) fn code_gen_names(code: &CodeObject) -> (Object, Object) {
         Some(ext) => (**ext.gen_names.get_or_init(|| Box::new(intern()))).clone(),
         None => intern(),
     }
+}
+
+/// How one of the twelve methods `functools.total_ordering` derives
+/// combines its root comparison's answer `r` (`op_result =
+/// type(self).__lt__(self, other)` for `__ge__` from `__lt__`) with
+/// `self == other` or `self != other`.
+#[derive(Clone, Copy)]
+enum TotalOrdering {
+    /// `not r`.
+    Not,
+    /// `not r and self != other`.
+    NotAndNe,
+    /// `r or self == other`.
+    OrEq,
+    /// `not r or self == other`.
+    NotOrEq,
+    /// `r and self != other`.
+    AndNe,
+}
+
+/// The root comparison and the combination of `code`, when it is one of
+/// the methods `functools.total_ordering` derives (each returns the
+/// root's `NotImplemented` as it is).
+fn total_ordering_derived(code: &CodeObject) -> Option<(CompareKind, TotalOrdering)> {
+    use CompareKind::{Gt, GtE, Lt, LtE};
+    use TotalOrdering::{AndNe, Not, NotAndNe, NotOrEq, OrEq};
+    if code.arg_count != 2 || code.qualname.len() != 11 {
+        return None;
+    }
+    let d = match &*code.qualname {
+        "_gt_from_lt" => (Lt, NotAndNe),
+        "_le_from_lt" => (Lt, OrEq),
+        "_ge_from_lt" => (Lt, Not),
+        "_ge_from_le" => (LtE, NotOrEq),
+        "_lt_from_le" => (LtE, AndNe),
+        "_gt_from_le" => (LtE, Not),
+        "_lt_from_gt" => (Gt, NotAndNe),
+        "_ge_from_gt" => (Gt, OrEq),
+        "_le_from_gt" => (Gt, Not),
+        "_le_from_ge" => (GtE, NotOrEq),
+        "_gt_from_ge" => (GtE, AndNe),
+        "_lt_from_ge" => (GtE, Not),
+        _ => return None,
+    };
+    code.filename.ends_with("functools.py").then_some(d)
 }
 
 /// The operand stack a generator frame of `code` needs room for: the code's

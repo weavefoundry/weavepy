@@ -10282,6 +10282,14 @@ unsafe fn compare_leaf(
         }
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code = &*f.code.as_ptr();
+        let ptrs = [at.cast_const(), at.add(1).cast_const()];
+        // A method `functools.total_ordering` derived (`__ge__` over a
+        // class's `__lt__`): its parts evaluated in place.
+        if let Some(r) = (*(*st).interp).total_ordering_leaf(a, b, code) {
+            crate::drop_hot_at(at.add(1));
+            crate::drop_hot_at(at);
+            return u32::from(r);
+        }
         if code.arg_count != 2
             || !crate::code_is_pure_leaf(code)
             || !crate::pure_leaf_warm(code)
@@ -10289,7 +10297,6 @@ unsafe fn compare_leaf(
         {
             return 2;
         }
-        let ptrs = [at.cast_const(), at.add(1).cast_const()];
         match (*(*st).interp).pure_leaf_eval::<false, false>(code, f, &ptrs) {
             Some(Object::Bool(r)) => {
                 crate::drop_hot_at(at.add(1));
