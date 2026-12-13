@@ -673,11 +673,35 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
                 break;
             }
         }
+        // SAFETY: a live frame.
+        let (code, ext, _) = unsafe { (*fr).parts() };
+        // A property whose getter the site remembers for this class
+        // version (pathlib's `self._str_normcase`): the getter's answer,
+        // ahead of the class-value and field lookups, which miss for it.
+        let pc = pc_name & 0xffff;
+        // SAFETY: GIL-serialized; the references don't outlive the check.
+        if ext
+            .method_slot(pc as usize)
+            .is_some_and(|s| unsafe { s.getter_peek(ver.key()) }.is_some())
+        {
+            // SAFETY: as `norm`; the receiver is rooted.
+            let recv = unsafe { &*(p as *const Object) };
+            if let Some(v) = c
+                .interp
+                .plan_getter::<EFFECT>(ext, &c.pend, inst, recv, pc, c.nest)
+            {
+                return match c.owned.own(v) {
+                    Some(v) => {
+                        c.put(v);
+                        0
+                    }
+                    None => 1,
+                };
+            }
+        }
         // A class value the site read for this class version (the field
         // cache holds the instance's own fields only): the general read's
         // answer, without it or the resolution below.
-        // SAFETY: a live frame.
-        let (code, ext, _) = unsafe { (*fr).parts() };
         if let Some(v) =
             Interpreter::leaf_class_value_via(ext, code, inst, pc_name & 0xffff, pc_name >> 16)
         {
@@ -1406,7 +1430,14 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                 .then(|| Interpreter::leaf_dict_get_fast(args))
                 .flatten()
                 .or_else(|| c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)),
-            (None, Some(t)) if t.flags.is_builtin => crate::seqiter::builtin_ctor_pure(t, args),
+            // (An iterator something else sees is never stepped: the
+            // evaluation could still decline, and the ordinary call would
+            // find it stepped.)
+            (None, Some(t)) if t.flags.is_builtin => {
+                (!crate::seqiter::leaf_ctor_steps_iterator(t, args))
+                    .then(|| crate::seqiter::builtin_ctor_pure(t, args))
+                    .flatten()
+            }
             (None, Some(t)) => c.interp.leaf_class_ctor(t, args),
             (None, None) => None,
         };

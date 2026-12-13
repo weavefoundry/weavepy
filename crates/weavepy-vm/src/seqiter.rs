@@ -723,7 +723,7 @@ impl Interpreter {
                 })
             );
             if grouper {
-                if grouper_drain(l, out) {
+                if grouper_drain(l, out) || self.grouper_drain_keyed(l, out) {
                     return Ok(true);
                 }
                 // A group under a pure key function (`groupby(xs, key=len)`):
@@ -3312,7 +3312,7 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
         | LazyIterKind::Cwr { .. }
         | LazyIterKind::Repeat { .. } => machine_collect(l),
         LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => window_collect(l),
-        LazyIterKind::Zip { strict: false, .. } => zip_collect(l),
+        LazyIterKind::Zip { .. } => zip_collect(l),
         _ => None,
     }
 }
@@ -5395,13 +5395,14 @@ fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
     // the cells after every view below has ended.
     let Some(LazyIterKind::Zip {
         iters,
-        strict: false,
+        strict,
         held,
         ..
     }) = (unsafe { l.state.peek() })
     else {
         return false;
     };
+    let strict = *strict;
     let width = iters.len();
     if !held.is_empty() || width < 2 {
         return false;
@@ -5416,12 +5417,13 @@ fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             &mut left[..width],
             &mut bases[..width],
             out,
+            strict,
         )
     } else {
         let mut cells: Vec<Option<Rc<RefCell<PyIterator>>>> = vec![None; width];
         let mut left = vec![0usize; width];
         let mut bases = vec![std::ptr::null::<Object>(); width];
-        zip_rows_bulk(iters, &mut cells, &mut left, &mut bases, out)
+        zip_rows_bulk(iters, &mut cells, &mut left, &mut bases, out, strict)
     }
 }
 
@@ -5434,13 +5436,16 @@ enum ZipSrc<'a> {
 }
 
 /// [`zip_seq_bulk`] over its sources `iters`, with a slot a source in
-/// each of the other slices for its bookkeeping.
+/// each of the other slices for its bookkeeping. A `strict` zip's sources
+/// must all have as many items left (else its end raises, the general
+/// step's), and its end step tries every source, as CPython's does.
 fn zip_rows_bulk(
     iters: &[Object],
     cells: &mut [Option<Rc<RefCell<PyIterator>>>],
     left: &mut [usize],
     bases: &mut [*const Object],
     out: &mut Vec<Object>,
+    strict: bool,
 ) -> bool {
     let width = iters.len();
     // How many items each source has left, the rows that makes, and where
@@ -5483,6 +5488,9 @@ fn zip_rows_bulk(
             None => return false,
         };
         n = n.min(left[k]);
+    }
+    if strict && left[..width].iter().any(|&m| m != n) {
+        return false;
     }
     // (A source given twice steps twice a row: the general steps'.)
     if shared
@@ -5546,7 +5554,11 @@ fn zip_rows_bulk(
         drop(cur);
         if ends {
             debug_assert!(last.is_none());
-            break;
+            // (A strict zip's end finds every source at its end.)
+            if !strict {
+                break;
+            }
+            continue;
         }
         dropped.extend(last);
     }
@@ -6248,6 +6260,22 @@ pub(crate) fn builtin_ctor_pure(cls: &Rc<TypeObject>, args: &[Object]) -> Option
     // arms below for the builtin types they serve, or one of its own
     // (`io.BytesIO()`, `threading.Lock()`, `object()`).
     cls.pure_new.get()?(cls, args)
+}
+
+/// Whether a leaf evaluation's construction of `cls` over `args` could
+/// step an iterator (`list(z)` of a `zip`): an evaluation may still
+/// decline after the construction, and the ordinary call that then runs
+/// would find the iterator stepped. (Reference counts can't tell a fresh
+/// one: an evaluation borrows what it loads.) An adapter's construction
+/// (`zip(it, ys)`, `map(f, it)`) only holds its sources.
+pub(crate) fn leaf_ctor_steps_iterator(cls: &Rc<TypeObject>, args: &[Object]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a,
+            Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_)
+        )
+    }) && SeqType::of_exact(cls).is_none()
+        && !Rc::ptr_eq(cls, &crate::builtin_types::builtin_types().enumerate_)
 }
 
 /// `map(...)`, `filter(...)` and `zip(...)` of the exact adapter types
@@ -9411,6 +9439,76 @@ impl Interpreter {
         };
         cursor_advance(c)?;
         Some(Some((value, key)))
+    }
+
+    /// The rest of the group `g` into `out` while its parent steps a plain
+    /// cursor under a builtin key with a leaf half (`groupby(xs,
+    /// key=len)`): each step as [`Self::grouper_peek`] and
+    /// [`grouper_take`] take it, with the key's kind resolved once. `true`
+    /// at the group's end (the next value held, or the source's quiet
+    /// end); `false` where a step can't be taken here (left, as the steps
+    /// before it left the state, to the per-step loop).
+    fn grouper_drain_keyed(&self, g: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
+        // SAFETY: reads that run no code but the key's leaf half, which
+        // can't reach either adapter; the views end here.
+        let Some(LazyIterKind::Grouper { parent, tgtkey }) = (unsafe { g.state.peek() }) else {
+            return false;
+        };
+        let Some(LazyIterKind::GroupBy {
+            source,
+            keyfunc: Object::Builtin(b),
+            currkey,
+            currvalue,
+            currgrouper,
+            ..
+        }) = (unsafe { parent.state.peek_mut() })
+        else {
+            return false;
+        };
+        let source: &Object = source;
+        let Object::Iter(c) = source else {
+            return false;
+        };
+        if b.binds_instance
+            || !currgrouper
+                .as_ref()
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(g)))
+        {
+            return false;
+        }
+        let Some(kind) = self.leaf_call_kind(b) else {
+            return false;
+        };
+        loop {
+            if currvalue.is_none() {
+                let Some(value) = cursor_peek(c) else {
+                    // The source's end, which leaves the state as it is.
+                    return cursor_end_quietly(source).is_some();
+                };
+                let Some(Ok(key)) = self.leaf_builtin_call(kind, b, std::slice::from_ref(&value))
+                else {
+                    return false;
+                };
+                if cursor_advance(c).is_none() {
+                    return false;
+                }
+                let old = (currkey.replace(key), currvalue.replace(value));
+                drop(old);
+            }
+            let Some(curr) = currkey.as_ref() else {
+                return true;
+            };
+            match native_key_eq(tgtkey, curr) {
+                Some(true) => {}
+                Some(false) => return true,
+                None => return false,
+            }
+            let (Some(v), old) = (currvalue.take(), currkey.take()) else {
+                return false;
+            };
+            drop(old);
+            out.push(v);
+        }
     }
 
     /// A `groupby` group's next value, left held by its parent (a whole

@@ -28464,7 +28464,25 @@ impl Interpreter {
             // `leaf_attr_resolve_site`), while the instance is laid out
             // over it and holds a value there.
             // SAFETY: the caller keeps this rooted read callback-free.
-            return unsafe { inst.laid_out_slot((ix & !SLOT_FIELD) as usize) };
+            let v = unsafe { inst.laid_out_slot((ix & !SLOT_FIELD) as usize) }?;
+            // A site whose field shortcut was never filled (its inline
+            // cache settled on something else, a first read that raised)
+            // takes this class's place there, which the next read finds
+            // first (see `field_slot_hit`).
+            if ext
+                .field_slot(cache_pc as usize)
+                .is_none_or(|s| s.get().0 == 0)
+            {
+                slot_field_note(
+                    code,
+                    ext,
+                    cache_pc as usize,
+                    inst,
+                    ix & !SLOT_FIELD,
+                    name_idx,
+                );
+            }
+            return Some(v);
         }
         // SAFETY: as above.
         let (key, value) = unsafe { inst.attr_peek_index(ix as usize) }?;
@@ -28783,7 +28801,7 @@ impl Interpreter {
         use leaf_plan::{compare, norm, V};
         let consts: &[Object] = &ext.objects;
         let instrs: &[weavepy_compiler::Instruction] = &code.instructions;
-        let start = usize::from(instrs.first()?.op == OpCode::Resume);
+        let start = leaf_body_start(instrs);
         let load = instrs.get(start)?;
         match shape {
             16 if EFFECT => {
@@ -32247,7 +32265,7 @@ impl Interpreter {
             return None;
         }
         let instrs = &code.instructions;
-        let start = usize::from(instrs.first()?.op == OpCode::Resume);
+        let start = leaf_body_start(instrs);
         if instrs.get(start)?.arg != 0 {
             return None;
         }
@@ -105673,6 +105691,17 @@ fn code_is_pure_leaf(code: &CodeObject) -> bool {
     }
 }
 
+/// Where a tiny leaf shape's body starts: past the `RESUME` and any `NOP`
+/// (a `try:` opens with one).
+#[inline(always)]
+fn leaf_body_start(instrs: &[weavepy_compiler::Instruction]) -> usize {
+    let mut s = usize::from(instrs.first().is_some_and(|i| i.op == OpCode::Resume));
+    while instrs.get(s).is_some_and(|i| i.op == OpCode::Nop) {
+        s += 1;
+    }
+    s
+}
+
 /// The pcs a call runs through on its ordinary paths: from the entry
 /// along fall-throughs and jumps (not into the exception handlers).
 /// The pcs of `body` (see [`body_pcs`]) every path from which reaches a
@@ -105991,6 +106020,25 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
                     && ret.op == OpCode::ReturnValue =>
             {
                 7
+            }
+            // A field return inside `try` (pathlib's cached properties,
+            // `try: return self._x` with a handler that fills it): the
+            // ordinary path is the field read alone, after the `try`'s
+            // `NOP`; a read that would raise declines, and the ordinary
+            // call then runs the handler.
+            _ if {
+                let s = leaf_body_start(&code.instructions);
+                let i = &code.instructions;
+                kept[..nkept].iter().all(|&pc| {
+                    usize::from(pc) < s + 3
+                        && (usize::from(pc) >= s
+                            || matches!(i[usize::from(pc)].op, OpCode::Resume | OpCode::Nop))
+                }) && i.get(s).is_some_and(|l| argument(l.op))
+                    && i.get(s + 1).is_some_and(|a| a.op == OpCode::LoadAttr)
+                    && i.get(s + 2).is_some_and(|r| r.op == OpCode::ReturnValue)
+            } =>
+            {
+                6
             }
             _ => 2,
         }

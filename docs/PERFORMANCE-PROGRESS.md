@@ -8421,6 +8421,34 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 71 (2026-12-13) came from an 81-case sweep of everyday idioms
+    (dataclasses, enum flags, `json`, `pathlib`, `textwrap`, `bisect`,
+    `itertools`, `random`, `datetime` and the like). A property getter of
+    the form `try: return self._x` (pathlib's cached properties) is now
+    the field-getter shape, read at its field's place without evaluating
+    the body; a slot read whose field shortcut was never filled fills it
+    from the site's polymorphic entry; and a frameless evaluation reads a
+    property through the getter its site remembers before trying the
+    class-value and field lookups that miss for it. Keyword calls of the
+    `bisect` functions (`lo=`, `hi=`, and `key=len` or another builtin with
+    a leaf half) settle in place, where they published the caller's frame
+    for the keyword lane. `list(zip(..., strict=True))` takes every row at
+    once when the sources have as many items left. A `groupby` group under
+    a builtin key drains whole with the key's kind resolved once. A fix: a
+    frameless evaluation that built a list from an iterator it was handed
+    (`lambda: list(z)` for a `zip` the caller holds) could step it and then
+    decline, so the ordinary call found it empty for 64 calls; such
+    constructions now decline before stepping anything. Instructions in
+    the container, before, after (CPython 3.14): `p == q` of two
+    `PurePosixPath`s 4,031, 2,993 (1,790); `bisect_left(xs, 4, lo=1)`
+    2,562, 1,232 (1,594); `bisect_left(words, 4, key=len)` 3,825, 1,665
+    (1,979); `list(zip(a, b, strict=True))` of five-item slices 8,941,
+    6,200 (6,042); `list(g)` of each group of `groupby(words, key=len)`
+    16,470, 14,505 (8,491). What's left: `groupby` is still 1.7 times
+    CPython; an `enum.Flag` iteration is 1.6 times (a generator over
+    `_iter_bits_lsb`); `pathlib`'s `relative_to` and `parents` are about
+    1.5 times, spread over many small steps; `string.Template.substitute`
+    is 1.3 times.
   - Batch 70 (2026-12-12) came from splitting `configparser`'s
     `read_string` (1.45 times CPython's instructions) into pieces. A
     compiled `for x in map(f, xs)` over a list or tuple whose callback is
