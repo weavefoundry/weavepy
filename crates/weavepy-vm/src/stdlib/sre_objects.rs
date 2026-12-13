@@ -234,6 +234,12 @@ fn str_slice(s: &SharedStr, a: usize, b: usize) -> Option<Object> {
 fn subject_slice(o: &Object, a: usize, b: usize) -> Option<Object> {
     match o {
         Object::Str(s) => str_slice(s, a, b),
+        // (A str subclass's instance: its payload's slice, an exact str
+        // as CPython's `PyUnicode_Substring` gives.)
+        Object::Instance(i) => match i.native.get() {
+            Some(Object::Str(s)) => str_slice(s, a, b),
+            _ => None,
+        },
         Object::Bytes(bs) => {
             if b > bs.len() || a > b {
                 return None;
@@ -624,8 +630,12 @@ fn with_pattern_held<R>(
 
 fn pattern_exec(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeError>> {
     let a = exec_args(args)?;
-    with_pattern(a.recv, a.string, |st, cc, _| {
-        let subject = Subject::new(a.string)?;
+    // (A str subclass's instance is matched over its payload, as `_sre`
+    // reads any str's buffer; the match keeps the instance, which
+    // `Match.string` returns.)
+    let units = sliced_subject(a.string);
+    with_pattern(a.recv, units, |st, cc, _| {
+        let subject = Subject::new(units)?;
         let (p, e) = clamp(a.pos, a.endpos, subject.len());
         subject
             .exec(cc, p, e, mode, false, |f| {
@@ -1854,7 +1864,7 @@ pub(crate) fn exec_match(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("exec_match(): expected a pattern"))?;
     let (cc, _) =
         pattern_code(st, inst).ok_or_else(|| type_error("exec_match(): expected a pattern"))?;
-    let subject = Subject::new(string)?;
+    let subject = Subject::new(sliced_subject(string))?;
     let int = |o: &Object| {
         o.as_i64()
             .ok_or_else(|| type_error("exec_match(): expected an int"))

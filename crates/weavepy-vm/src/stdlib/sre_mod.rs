@@ -161,6 +161,17 @@ pub(crate) struct CompiledCode {
     /// Each alternative's slice of `alt_reqs`.
     alt_ranges: Vec<(u32, u32)>,
     alt_reqs: Vec<Req>,
+    /// Per code position, whether a `REPEAT` whose skip word is there has
+    /// a `MARK` in its body (see [`Matcher::repeat_body_has_mark`]), worked
+    /// out once rather than at each repeat's start.
+    marked_repeat: Vec<bool>,
+    /// Per code position, for a `REPEAT` whose skip word is there and whose
+    /// `MAX_UNTIL` body is one single-character test after any zero-width
+    /// lookarounds at the current position with quick bodies
+    /// (`(?:(?!=|:)\S)*`), that test's position ([`NO_TABLE`] for none):
+    /// the iterative driver steps such a body a character at a time
+    /// without matching it whole (see [`Matcher::max_until_iterative`]).
+    single_test: Vec<u32>,
     /// Whether the pattern was a `str` (`Some(true)`) or a bytes-like
     /// object (`Some(false)`); `None` for a pattern compiled from a parsed
     /// tree (`re.Scanner`), which, like CPython's, accepts either subject.
@@ -217,6 +228,8 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let (table_of, tables) = set_tables(&code);
     let (quick_of, quick_ranges, quick_tests) = quick_asserts(&code);
     let (alt_of, alt_ranges, alt_reqs) = alternative_reqs(&code, &quick_of);
+    let marked_repeat = marked_repeats(&code);
+    let single_test = single_char_bodies(&code, &quick_of);
     let cc: &'static CompiledCode = Box::leak(Box::new(CompiledCode {
         code,
         groups,
@@ -228,6 +241,8 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         alt_of,
         alt_ranges,
         alt_reqs,
+        marked_repeat,
+        single_test,
         is_str,
     }));
     let mut reg = registry().lock();
@@ -235,6 +250,77 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let idx = reg.len() - 1;
     publish(idx, cc);
     idx as i64
+}
+
+/// [`CompiledCode::marked_repeat`]: for each word after a `REPEAT` opcode's
+/// value (a real repeat's skip word, or a data word that happens to equal
+/// the opcode, whose entry nothing reads), whether the body it skips over
+/// holds a `MARK`.
+fn marked_repeats(code: &[u32]) -> Vec<bool> {
+    let mut out = vec![false; code.len()];
+    for at in 1..code.len() {
+        if code[at - 1] != OP_REPEAT {
+            continue;
+        }
+        let skip = code[at] as usize;
+        let start = at + 3;
+        let end = (at + skip).min(code.len());
+        out[at] = start <= end && code_range_has_mark(code, start, end);
+    }
+    out
+}
+
+/// [`CompiledCode::single_test`]: for each word after a `REPEAT` opcode's
+/// value whose repeat is greedy (`MAX_UNTIL`), the position of its body's
+/// one consuming op when the body is that op after lookarounds at the
+/// current position (`back` 0) with quick bodies (see [`quick_asserts`]):
+/// a `LITERAL`, `NOT_LITERAL` or their case-folding forms, `ANY`,
+/// `ANY_ALL` or `IN`, which [`Matcher::count`] tests one character of.
+fn single_char_bodies(code: &[u32], quick_of: &[u32]) -> Vec<u32> {
+    let mut out = vec![NO_TABLE; code.len()];
+    for at in 1..code.len() {
+        if code[at - 1] != OP_REPEAT {
+            continue;
+        }
+        let until = at + code[at] as usize;
+        if code.get(until) != Some(&OP_MAX_UNTIL) {
+            continue;
+        }
+        let mut pos = at + 3;
+        // The lookarounds first.
+        while pos < until && matches!(code[pos], OP_ASSERT | OP_ASSERT_NOT) {
+            let (Some(&skip), Some(&back)) = (code.get(pos + 1), code.get(pos + 2)) else {
+                break;
+            };
+            if back != 0 || quick_of.get(pos + 3).is_none_or(|&q| q == NO_TABLE) {
+                break;
+            }
+            pos += 1 + skip as usize;
+        }
+        if pos >= until {
+            continue;
+        }
+        let next = match code[pos] {
+            OP_ANY | OP_ANY_ALL => pos + 1,
+            OP_LITERAL
+            | OP_NOT_LITERAL
+            | OP_LITERAL_IGNORE
+            | OP_NOT_LITERAL_IGNORE
+            | OP_LITERAL_UNI_IGNORE
+            | OP_NOT_LITERAL_UNI_IGNORE
+            | OP_LITERAL_LOC_IGNORE
+            | OP_NOT_LITERAL_LOC_IGNORE => pos + 2,
+            OP_IN => match code.get(pos + 1) {
+                Some(&skip) => pos + 1 + skip as usize,
+                None => continue,
+            },
+            _ => continue,
+        };
+        if next == until {
+            out[at] = pos as u32;
+        }
+    }
+    out
 }
 
 /// One test of a quick assertion body (see [`quick_asserts`]).
@@ -1087,10 +1173,15 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     /// into the recursive engine, tripping the depth guard.
     fn repeat_body_has_mark(&self, idx: usize) -> bool {
         let rpat = self.repeats[idx].pattern;
-        let skip = self.code[rpat] as usize;
-        let start = rpat + 3;
-        let end = (rpat + skip).min(self.code.len());
-        start <= end && code_range_has_mark(self.code, start, end)
+        match self.cc.marked_repeat.get(rpat) {
+            Some(&marked) if rpat > 0 && self.code[rpat - 1] == OP_REPEAT => marked,
+            _ => {
+                let skip = self.code[rpat] as usize;
+                let start = rpat + 3;
+                let end = (rpat + skip).min(self.code.len());
+                start <= end && code_range_has_mark(self.code, start, end)
+            }
+        }
     }
 
     /// The faithful pre-3.11 recursive `MAX_UNTIL` (CPython `_sre`'s
@@ -1202,34 +1293,91 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         let mut n: isize = 0;
         let mut empty = false;
         self.repeat_stop = Some((op_pos, idx));
-        loop {
-            // Honour the upper bound (`{,m}`); `MAXREPEAT` means unbounded.
-            if rmax != MAXREPEAT && (n as u32) >= rmax {
-                break;
+        // A body of one character test after quick lookarounds at the
+        // current position: each repetition takes a character, tested in
+        // place (the lookarounds' quick tests, then the op's test of it),
+        // as matching the body whole would take it.
+        let test = self
+            .cc
+            .single_test
+            .get(self.repeats[idx].pattern)
+            .copied()
+            .unwrap_or(NO_TABLE);
+        if test != NO_TABLE {
+            let test = test as usize;
+            loop {
+                if (rmax != MAXREPEAT && (n as u32) >= rmax) || cur >= self.end {
+                    break;
+                }
+                let mut pos = item;
+                let mut ok = true;
+                while pos < test {
+                    let negate = code[pos] == OP_ASSERT_NOT;
+                    if self.quick_assert(pos + 3, cur) != Some(!negate) {
+                        ok = false;
+                        break;
+                    }
+                    pos += 1 + code[pos + 1] as usize;
+                }
+                if !ok {
+                    break;
+                }
+                let ch = cu(self.s[cur]);
+                let hit = match code[test] {
+                    OP_IN => self.charset(test + 2, ch),
+                    OP_LITERAL => ch == code[test + 1],
+                    OP_NOT_LITERAL => ch != code[test + 1],
+                    OP_ANY => !is_linebreak(ch),
+                    OP_ANY_ALL => true,
+                    _ => {
+                        self.ptr = cur;
+                        match self.count(test, 1) {
+                            Ok(c) => c != 0,
+                            Err(e) => {
+                                self.repeat_stop = saved_stop;
+                                self.repeat_recur = saved_recur;
+                                return Err(e);
+                            }
+                        }
+                    }
+                };
+                if !hit {
+                    break;
+                }
+                n += 1;
+                cur += 1;
             }
             self.ptr = cur;
-            self.cur_repeat = Some(idx);
-            let matched = match self.do_match(item, false) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.repeat_stop = saved_stop;
-                    self.repeat_recur = saved_recur;
-                    return Err(e);
+        } else {
+            loop {
+                // Honour the upper bound (`{,m}`); `MAXREPEAT` means unbounded.
+                if rmax != MAXREPEAT && (n as u32) >= rmax {
+                    break;
                 }
-            };
-            if !matched {
                 self.ptr = cur;
-                break;
+                self.cur_repeat = Some(idx);
+                let matched = match self.do_match(item, false) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.repeat_stop = saved_stop;
+                        self.repeat_recur = saved_recur;
+                        return Err(e);
+                    }
+                };
+                if !matched {
+                    self.ptr = cur;
+                    break;
+                }
+                let next = self.ptr;
+                if next == cur {
+                    // Zero-width body: the recursive engine's `last_ptr` guard has
+                    // subtle semantics here; defer the whole repeat to it.
+                    empty = true;
+                    break;
+                }
+                n += 1;
+                cur = next;
             }
-            let next = self.ptr;
-            if next == cur {
-                // Zero-width body: the recursive engine's `last_ptr` guard has
-                // subtle semantics here; defer the whole repeat to it.
-                empty = true;
-                break;
-            }
-            n += 1;
-            cur = next;
         }
         // Body scan finished: hand the flow-back signal back to the enclosing
         // driver (if any) so this driver's own tail — which continues into that

@@ -88,6 +88,9 @@ pub(super) enum MethodOp<'a> {
     /// A method load's descriptor `__get__` (`obj.attr(...)`): its result
     /// takes an empty self slot above it.
     Method,
+    /// A `FOR_ITER`'s `map` callback: a `StopIteration` it raises ends the
+    /// loop.
+    ForIter,
 }
 
 impl MethodOp<'_> {
@@ -111,6 +114,7 @@ impl MethodOp<'_> {
             MethodOp::HasAttr => crate::MethodOp::HasAttr,
             MethodOp::GetAttrOr(d) => crate::MethodOp::GetAttrOr(d.clone()),
             MethodOp::Method => crate::MethodOp::Method,
+            MethodOp::ForIter => crate::MethodOp::ForIter,
         }
     }
 }

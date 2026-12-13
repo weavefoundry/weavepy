@@ -4040,7 +4040,7 @@ enum GenPred {
 /// (see [`pure_callback_maybe`]) by its recorded verdict: one load for a
 /// pure leaf, ahead of the rest.
 #[inline(always)]
-fn callback_runs_code(func: &Object) -> bool {
+pub(crate) fn callback_runs_code(func: &Object) -> bool {
     let Object::Function(f) = func else {
         return false;
     };
@@ -6717,6 +6717,16 @@ pub(crate) fn seq_cursor_skip(c: &Rc<RefCell<crate::object::PyIterator>>) {
     // SAFETY: as above.
     if let Some((_, i)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
         *i += 1;
+    }
+}
+
+/// Step a list's or tuple's cursor back over the item [`seq_cursor_skip`]
+/// stepped past, nothing having run since.
+#[inline]
+pub(crate) fn seq_cursor_unskip(c: &Rc<RefCell<crate::object::PyIterator>>) {
+    // SAFETY: as above.
+    if let Some((_, i)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
+        *i -= 1;
     }
 }
 

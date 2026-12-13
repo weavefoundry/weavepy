@@ -8421,6 +8421,32 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 70 (2026-12-12) came from splitting `configparser`'s
+    `read_string` (1.45 times CPython's instructions) into pieces. A
+    compiled `for x in map(f, xs)` over a list or tuple whose callback is
+    a Python function or bound method that runs code (it calls or stores,
+    so no step that runs no code takes it) now takes the next item and
+    calls `f` directly from the loop's own site, as a `CALL` there would,
+    where each item went through the adapter's general step and a lean
+    activation of its own. A `StopIteration` the callback raises still ends
+    the loop, as CPython's `map` exhaustion does, including after the call
+    switched to the interpreter (a new `ForIter` call operator settles it
+    there). Regular expression `match`, `search` and `fullmatch` take a str
+    subclass's instance natively (`configparser`'s `_Line`), reading its
+    payload as `_sre` reads any str's buffer, where they fell back to the
+    Python bodies; group slices of it are exact strs, as CPython's are. The
+    matcher works out once per pattern whether each repeat's body has a
+    capturing group, instead of at each repeat's start, and a greedy repeat
+    whose body is one character test after lookaheads with quick bodies
+    (`(?:(?!=|:)\S)*`) steps a character at a time in place. Instructions
+    in the container, before, after (CPython 3.14): `p.search(s)` of a str
+    subclass 9,326, 2,028 (1,942); `p.match(s)` 9,509, 2,208 (2,069); the
+    cost of `for v in map(spec.wrap, lines)` over calling `spec.wrap`
+    directly 2,384, 1,090 an item (426); configparser's option regex match
+    7,673, 6,722 (5,267); `read_string` of 40 sections 8.75 million, 7.49
+    million (6.02 million). What's left there is diffuse: its line loop is
+    `enumerate(map(...))` over a `StringIO`, which the new lane doesn't
+    take, and str subclass construction is about twice CPython's.
   - Batch 69 (2026-12-12) came from a second idiom sweep. A compiled
     comparison whose method `functools.total_ordering` derived (`a >= b`
     of a class defining `__lt__`, and the other eleven) evaluates the

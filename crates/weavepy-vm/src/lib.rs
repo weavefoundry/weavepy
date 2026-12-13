@@ -9638,6 +9638,9 @@ impl Interpreter {
             },
         };
         let op = done.op.take();
+        #[cfg(feature = "jit")]
+        let ends_loop = matches!(op, Some(MethodOp::ForIter))
+            && matches!(&result, Err(e) if crate::seqiter::is_stop_iteration(e));
         let stored = matches!(op, Some(MethodOp::Store));
         let loaded = matches!(op, Some(MethodOp::Method));
         let result = match (op, result) {
@@ -9689,6 +9692,19 @@ impl Interpreter {
         // treats the field as stale until `inline_bind` rewrites it.
         let callable = unsafe { std::ptr::read(&raw const done.callable) };
         self.inline_park(done);
+        #[cfg(feature = "jit")]
+        if ends_loop {
+            // A `map` callback's `StopIteration`: the loop's end, its
+            // iterator (atop the stack under the call) gone and the frame
+            // past the loop, as `FOR_ITER` leaves an exhausted one.
+            drop(result);
+            self.release(callable);
+            if let Some(it) = frame.stack.pop() {
+                self.release(it);
+            }
+            frame.pc = frame_jit::for_iter_exit(&frame.code, call_pc) as u32;
+            return QuietEntry::Returned { cur_pc: call_pc };
+        }
         match result {
             Ok(v) if discard => {
                 self.release(v);
@@ -90514,6 +90530,10 @@ pub(crate) enum MethodOp {
     /// `frame_jit::method_descr`): its result takes an empty self slot
     /// above it, as the load leaves a value that isn't a plain method.
     Method,
+    /// A `FOR_ITER`'s `map` callback (see `frame_jit::for_iter_map_call`):
+    /// its result is the loop's next item, and a `StopIteration` it raises
+    /// ends the loop, as the adapter's exhaustion does.
+    ForIter,
 }
 
 /// A `__str__` result `r` as `str(obj)` takes it: a string (a `str`

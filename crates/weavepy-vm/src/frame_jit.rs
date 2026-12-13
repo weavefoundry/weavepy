@@ -3593,6 +3593,7 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             }
             records::MethodOp::Inplace(..) => Ok(v),
             records::MethodOp::Format => crate::format_result(v),
+            records::MethodOp::ForIter => Ok(v),
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
             records::MethodOp::Hash => interp.normalize_hash_result(v),
@@ -3982,6 +3983,175 @@ unsafe extern "C" fn h_for_iter_inst(
 #[inline]
 fn shared_adapter_end(l: &Rc<crate::object::PyLazyIter>) -> bool {
     Rc::strong_count(l) > 1 && crate::sync::release_gates() == 0
+}
+
+/// [`h_for_iter`] at a site with a direct-call cache of its own: a `map`
+/// over a list's or tuple's cursor whose callback is a plain Python
+/// function, or a method bound to an object, that no step running no code
+/// takes (it calls or stores) is stepped here first ([`for_iter_map_call`]);
+/// everything else is [`h_for_iter`]'s.
+///
+/// # Safety
+///
+/// As [`h_for_iter`]'s, with `site` the site's cache, and the iterator's
+/// slot the top of a stack written out.
+unsafe extern "C" fn h_for_iter_site(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if let Object::LazyIter(l) = &*it {
+            if matches!(
+                l.state.peek(),
+                Some(crate::object::LazyIterKind::Map { .. })
+            ) {
+                if let Some(r) = for_iter_map_call(&mut *st, it, out, pc as usize, &mut *site) {
+                    return r;
+                }
+            }
+        }
+        h_for_iter(st, it, out, pc)
+    }
+}
+
+/// `map(f, xs)`'s next item at the `FOR_ITER` at `pc`, `f` a callback that
+/// runs code (see [`h_for_iter_site`]): the cursor's next item taken, as
+/// the adapter's step takes it before its call, and `f(item)` called
+/// directly ([`direct_call`]) on operands written above the iterator, as a
+/// `CALL` of it there runs, whose result lands where the instruction's
+/// goes and whose return goes on at the loop's body. Without that lane the
+/// call ran through the adapter's general step and a lean activation of
+/// its own, some 2,000 instructions an item (CPython's about 400). (A
+/// callback that runs no code takes the adapter's own step in place, as
+/// `h_for_iter_lazy` takes it.) `1` the result pushed; `2` the loop's end
+/// when the callback raised `StopIteration`, as the adapter's step ends it
+/// (and the call's operator does after a switch: see
+/// `crate::MethodOp::ForIter`); `FOR_RAISED` or `FOR_SWITCHED` as the
+/// call's `RAISED` or `RELOAD`, the iterator still under the call; `None`
+/// touched nothing (an end, a callee without native code).
+///
+/// # Safety
+///
+/// As [`h_for_iter_site`]'s.
+#[inline(never)]
+unsafe fn for_iter_map_call(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract; the adapter's state is read before
+    // the call, which may step the same adapter.
+    unsafe {
+        let slot = it.offset_from(st.stack) as usize;
+        let Object::LazyIter(l) = &*it else {
+            return None;
+        };
+        // (A callback that runs no code first, as `h_for_iter_lazy` takes
+        // it.)
+        if let Some(state) = l.state.peek_mut() {
+            if let Some(r) = (*st.interp).map_seq_step(state) {
+                out.write(r);
+                return Some(1);
+            }
+        }
+        let Some(crate::object::LazyIterKind::Map { func, iters, .. }) = l.state.peek() else {
+            return None;
+        };
+        let [Object::Iter(c)] = iters.as_slice() else {
+            return None;
+        };
+        let (f, recv) = match func {
+            Object::Function(_) if crate::seqiter::callback_runs_code(func) => {
+                (func, &Object::Unbound)
+            }
+            Object::BoundMethod(bm)
+                if !bm.redispatch_descriptor
+                    && matches!(bm.function, Object::Function(_))
+                    && !crate::seqiter::pure_callback_maybe(func) =>
+            {
+                (&bm.function, &bm.receiver)
+            }
+            _ => return None,
+        };
+        // (A generator function's call makes its generator, which no
+        // direct call does.)
+        if let Object::Function(fun) = f {
+            let code: &CodeObject = &*fun.code.as_ptr();
+            if code.is_generator || code.is_coroutine || code.is_async_generator {
+                return None;
+            }
+        }
+        if st.sw.is_null()
+            || !(*st.sw).calls_ok
+            || out != it.add(1)
+            || slot + 4 > st.cap
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let v = crate::seqiter::seq_cursor_item(c)?;
+        let c = c.clone();
+        let at = st.stack.add(slot);
+        at.add(1).write(crate::clone_hot(f));
+        at.add(2).write(crate::clone_hot(recv));
+        at.add(3).write(v);
+        crate::seqiter::seq_cursor_skip(&c);
+        let op = Some(records::MethodOp::ForIter);
+        let r = direct_call_out(st, pc, slot + 1, slot + 4, site, op);
+        match r {
+            Some(0) => Some(1),
+            // A `StopIteration` the callback raised: the loop's end, as the
+            // adapter's step ends it.
+            Some(RAISED)
+                if st
+                    .err
+                    .as_ref()
+                    .is_some_and(crate::seqiter::is_stop_iteration) =>
+            {
+                st.err = None;
+                drop(it.read());
+                Some(2)
+            }
+            Some(RAISED) => Some(FOR_RAISED),
+            Some(RELOAD) => {
+                // (Likewise when the raise waits for the core loop at this
+                // frame, a finalizer being due.)
+                let sw = &mut *st.sw;
+                let frame = &mut *st.frame;
+                if std::ptr::eq(sw.cur, st.frame)
+                    && frame.stack.len() == slot + 1
+                    && matches!(
+                        &sw.pending,
+                        Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)))
+                            if crate::seqiter::is_stop_iteration(e)
+                    )
+                {
+                    sw.pending = None;
+                    drop(it.read());
+                    frame.stack.set_len(slot);
+                    frame.pc = for_iter_exit(&frame.code, pc) as u32;
+                    *sw.last = pc;
+                    if (*sw.maybe_dead).get() {
+                        sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+                    }
+                }
+                Some(FOR_SWITCHED)
+            }
+            Some(r) => unreachable!("a direct call's status {r}"),
+            None => {
+                // Untouched: the item goes back to the cursor.
+                crate::seqiter::seq_cursor_unskip(&c);
+                crate::release_run(at.add(1), 3);
+                None
+            }
+        }
+    }
 }
 
 /// [`h_for_iter`] of an adapter: `chain`'s next item off its current
@@ -18468,7 +18638,7 @@ unsafe fn run_callee_directly(st: &mut State, start: usize) -> bool {
 
 /// The pc a `FOR_ITER` at `pc` of `code` goes on at once its iterator is
 /// exhausted and gone: past the loop's `END_FOR` / `POP_ITER` pair.
-fn for_iter_exit(code: &CodeObject, pc: usize) -> usize {
+pub(crate) fn for_iter_exit(code: &CodeObject, pc: usize) -> usize {
     let mut to = pc + 1 + code.instructions[pc].arg as usize;
     let op = |pc: usize| code.instructions.get(pc).map(|i| i.op);
     if op(to) == Some(OpCode::EndFor) {
@@ -35625,9 +35795,24 @@ impl<'a> Lower<'a> {
         if helper == h_for_iter as *const () as usize {
             self.for_iter_in_line(pc, it, out_slot, int_b, pushed_b);
         }
-        let r = self
-            .call(helper, &[self.st, it, out_slot, pcv], true)
-            .expect("returns");
+        let r = if helper == h_for_iter as *const () as usize {
+            // (A site of its own for a `map` whose callback runs code: see
+            // `h_for_iter_site`.)
+            let site: Box<DirectSite> = Box::default();
+            let at = self
+                .b
+                .ins()
+                .iconst(self.ptr, std::ptr::from_ref::<DirectSite>(&site) as i64);
+            self.direct_sites.push(site);
+            self.call(
+                h_for_iter_site as *const () as usize,
+                &[self.st, it, out_slot, pcv, at],
+                true,
+            )
+        } else {
+            self.call(helper, &[self.st, it, out_slot, pcv], true)
+        }
+        .expect("returns");
         let other = self.b.create_block();
         self.b.ins().brif(r, other, &[], int_b, &[]);
         // An int: unboxed.
