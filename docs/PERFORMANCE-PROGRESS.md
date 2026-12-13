@@ -8421,6 +8421,35 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 68 (2026-12-12) came from an idiom sweep and the
+    class-protocol sweep. `itertools.accumulate` over a range sums it
+    natively, and `dict(zip(keys, range(n)))` takes the pure pair
+    constructor with a range on either side. `str()` of a plain
+    `Decimal` (a short coefficient and no exponent form) is written
+    straight into a stack buffer. A lambda that returns a tuple of two
+    to four of its argument's attributes, subscripts or keys
+    (`lambda p: (p.y, p.x)`) is recognized as a part shape, so sort,
+    `min` and `max` keys build each key natively. A compiled `for` loop
+    over `chain(xs, ys)` moves to the next list or tuple source in the
+    spent cursor's own cell, and over `zip(xs, ys)` of two list or
+    tuple cursors takes the pair step ahead of the adapters' general
+    lanes. Both adapters end the loop in place when releasing their
+    short sources frees nothing that could run code: each item's count
+    is checked against its places in all the sequences that die
+    together, where the old test accepted only scalars, so slices of
+    instances took the general end. Instructions in the container,
+    before, after (CPython 3.14): `list(accumulate(range(6)))` 6,246,
+    3,547 (3,151); `dict(zip(ks, range(4)))` 5,873, 4,183 (3,719);
+    `str(Decimal("1.5"))` 1,182, 918 (855);
+    `sorted(pts, key=lambda p: (p.y, p.x))` of eight points 12,886,
+    8,010 (8,952); `for _ in chain(ql[:3], ql[:3])` of instances 8,076,
+    6,109 (3,307); `for _ in zip(ql[:5], ql[:5])` 8,068, 6,840 (4,023).
+    What's left: a metaclass `__call__` that calls
+    `super().__call__(*a)` at 1.95, spread over seven layers;
+    `Template.safe_substitute` at 1.53, mostly its callback frame and a
+    caught `KeyError`; and the order in which a `chain` or `zip`
+    releases its sources' items at a loop's end, which differs from
+    CPython's (CPython releases the sources last first).
   - Batch 67 (2026-12-12) came from `csv`, `enum`, `weakref`,
     `functools` and `inspect` sweeps. `csv.reader(f, "excel")` and
     `csv.DictReader` read a registered dialect's settings from a cache

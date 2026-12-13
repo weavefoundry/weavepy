@@ -2506,6 +2506,46 @@ fn chain_pure_next(source: &mut Option<Object>, active: &mut Option<Object>) -> 
         }
     }
     let (sources, next) = chain_next_source(source.as_ref())?;
+    // A spent cursor nothing else holds, moving on to a list or tuple:
+    // pointed at it in place, past its first item (its old sequence is
+    // held elsewhere, `spent_cursor_droppable` found).
+    if let Some(Object::Iter(c)) = active.as_ref() {
+        if Rc::strong_count(c) == 1 {
+            // SAFETY: the cell's own view, alone; replacing its cursor
+            // releases a sequence another owner holds, running no code.
+            if let Some(cur) = unsafe { c.peek_mut() } {
+                let made =
+                    match &next {
+                        // SAFETY: a read that runs no code.
+                        Object::List(l) => unsafe { l.peek() }
+                            .and_then(|v| v.first().cloned())
+                            .map(|v| {
+                                let fresh = PyIterator::List {
+                                    items: l.clone(),
+                                    index: 1,
+                                    owner: None,
+                                };
+                                (fresh, v)
+                            }),
+                        Object::Tuple(t) => t.first().cloned().map(|v| {
+                            let fresh = PyIterator::Tuple {
+                                items: t.clone(),
+                                index: 1,
+                            };
+                            (fresh, v)
+                        }),
+                        _ => None,
+                    };
+                if let Some((fresh, v)) = made {
+                    cursor_advance(sources)?;
+                    let old = std::mem::replace(cur, fresh);
+                    drop(old);
+                    drop(next);
+                    return Some(v);
+                }
+            }
+        }
+    }
     let it = Rc::new(RefCell::new(next.make_iter().ok()?));
     let v = cursor_peek(&it)?;
     cursor_advance(&it)?;
@@ -2513,6 +2553,17 @@ fn chain_pure_next(source: &mut Option<Object>, active: &mut Option<Object>) -> 
     let old = active.replace(Object::Iter(it));
     drop(old);
     Some(v)
+}
+
+/// `chain`'s next item when its step runs no code (see
+/// [`chain_pure_next`]), for compiled code's `for` over it: `None` for its
+/// end and anything else, which the general step takes.
+pub(crate) fn chain_step(l: &PyLazyIter) -> Option<Object> {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    match unsafe { l.state.peek_mut() }? {
+        LazyIterKind::Chain { source, active } => chain_pure_next(source, active),
+        _ => None,
+    }
 }
 
 /// The cursor over `chain`'s sources and its next one, where that is an
@@ -2611,6 +2662,55 @@ fn srcs_distinct(iters: &[Object]) -> bool {
     addrs.windows(2).all(|w| w[0] != w[1])
 }
 
+/// A two-source `zip`'s result for `x` and `y`: the previous one
+/// refilled when the adapter holds it alone, else a fresh one.
+#[inline]
+fn pair_result(
+    result: &mut Option<crate::object::SharedTuple>,
+    spare: &mut Option<crate::object::SharedTuple>,
+    x: Object,
+    y: Object,
+) -> Option<Object> {
+    if let Some(slots) = reusable_result(result, spare, 2) {
+        let old = (
+            std::mem::replace(&mut slots[0], x),
+            std::mem::replace(&mut slots[1], y),
+        );
+        drop(old);
+        return Some(Object::Tuple(result.clone()?));
+    }
+    Some(fresh_result(
+        result,
+        spare,
+        crate::object::TupleStorage::from_array([x, y]),
+    ))
+}
+
+/// `zip(xs, ys)`'s next pair over two list or tuple cursors, for compiled
+/// code's `for` over it (ahead of the adapters' general lanes): `None`,
+/// nothing taken, for any other step.
+pub(crate) fn zip_pair_step(l: &PyLazyIter) -> Option<Object> {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let LazyIterKind::Zip {
+        iters,
+        result,
+        spare,
+        held,
+        ..
+    } = (unsafe { l.state.peek_mut() })?
+    else {
+        return None;
+    };
+    let [a, b] = iters.as_slice() else {
+        return None;
+    };
+    if !held.is_empty() {
+        return None;
+    }
+    let (x, y) = cursor_pair(a, b)?;
+    pair_result(result, spare, x, y)
+}
+
 /// One step of a native adapter that runs no code (the core loop's
 /// `FOR_ITER`): `None` when the step needs the interpreter, nothing
 /// having been consumed. Every source must have an item left, so the
@@ -2641,19 +2741,7 @@ pub(crate) fn lazy_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
     // Two plain sequence cursors (`zip(xs, ys)`), the commonest shape.
     if let [a, b] = iters.as_slice() {
         if let Some((x, y)) = hot_pair(a, b) {
-            if let Some(slots) = reusable_result(result, spare, 2) {
-                let old = (
-                    std::mem::replace(&mut slots[0], x),
-                    std::mem::replace(&mut slots[1], y),
-                );
-                drop(old);
-                return Some(Some(Object::Tuple(result.clone()?)));
-            }
-            return Some(Some(fresh_result(
-                result,
-                spare,
-                crate::object::TupleStorage::from_array([x, y]),
-            )));
+            return pair_result(result, spare, x, y).map(Some);
         }
     }
     // Up to eight plain sequence cursors (`zip(xs, ys, zs)`): their items,
@@ -3412,6 +3500,41 @@ pub(crate) fn accumulate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     };
     // SAFETY: the source's own cell, viewed alone.
     let cur = unsafe { c.peek_mut() }?;
+    // A machine `range`'s cursor (`accumulate(range(n))`): its running
+    // sums computed straight from the bounds, with an `int` total.
+    if let PyIterator::Range {
+        current,
+        stop,
+        step,
+    } = cur
+    {
+        let n = range_left(*current, *stop, *step)?;
+        let mut t = match (initial.as_ref(), total.as_ref()) {
+            (Some(Object::Int(v)), _) | (None, Some(Object::Int(v))) => Some(*v),
+            (None, None) => None,
+            _ => return None,
+        };
+        let mut out = Vec::with_capacity(n + 1);
+        if let Some(v) = initial.as_ref() {
+            out.push(v.clone());
+        }
+        let mut x = *current;
+        for _ in 0..n {
+            let next = match t {
+                None => x,
+                Some(a) => a.checked_add(x)?,
+            };
+            out.push(Object::Int(next));
+            t = Some(next);
+            x = x.wrapping_add(*step);
+        }
+        // (Committed: the general steps would have left exactly this.)
+        *current = *stop;
+        *initial = None;
+        let old = std::mem::replace(total, t.map(Object::Int));
+        drop(old);
+        return Some(out);
+    }
     // (A dict's, view's or set's cursor over a table that lives on
     // elsewhere, `accumulate(d.values())`: what it has left, copied out.)
     let owned = if table_ends_quietly(cur) {
@@ -3969,10 +4092,7 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
             {
                 return false;
             }
-            !last
-                || (iters.iter().all(quiet_source)
-                    && quiet_tuple(result.as_ref())
-                    && quiet_tuple(spare.as_ref()))
+            !last || quiet_zip_parts(iters, &[result.as_ref(), spare.as_ref()])
         }
         LazyIterKind::Accumulate {
             source,
@@ -4051,17 +4171,29 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
     if matches!(unsafe { l.state.peek() }, Some(LazyIterKind::Chain { .. })) {
         return chain_stop_quietly(l);
     }
-    fn ended(l: &PyLazyIter) -> bool {
+    // (`lazy_stops_quietly` already found the release of an adapter no
+    // one else holds quiet, sources and all; one held elsewhere too lets
+    // go of only the cursor it exhausts, checked here.)
+    fn ended(l: &Rc<PyLazyIter>) -> bool {
+        let last = Rc::strong_count(l) == 1;
+        let exhaust = |c: &Object| {
+            if last {
+                exhaust_cursor(c);
+                true
+            } else {
+                exhaust_quietly(c)
+            }
+        };
         // SAFETY: reads that run no code; `exhaust_cursor` runs none
-        // either once `quiet_source` holds, and the view ends here.
+        // either once the release is known quiet, and the view ends here.
         match unsafe { l.state.peek() } {
             Some(LazyIterKind::Zip {
                 iters,
                 strict: true,
                 ..
             }) => zip_strict_end(iters),
-            Some(LazyIterKind::Zip { iters, .. }) => iters.first().is_some_and(exhaust_quietly),
-            Some(LazyIterKind::Accumulate { source, .. }) => exhaust_quietly(source),
+            Some(LazyIterKind::Zip { iters, .. }) => iters.first().is_some_and(exhaust),
+            Some(LazyIterKind::Accumulate { source, .. }) => exhaust(source),
             Some(LazyIterKind::Enumerate {
                 source: Object::LazyIter(src),
                 ..
@@ -4070,7 +4202,7 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
         }
     }
     fn exhaust_quietly(c: &Object) -> bool {
-        if !quiet_source(c) {
+        if !quiet_sources(std::slice::from_ref(c)) {
             return false;
         }
         exhaust_cursor(c);
@@ -4109,6 +4241,7 @@ fn chain_stop_quietly(l: &PyLazyIter) -> bool {
                                             || held_elsewhere(x)
                                             || matches!(x, Object::Range(_))
                                     })
+                                    || chain_sources_survive(items, active.as_ref())
                             }
                             _ => quiet_cursor_items(c),
                         })
@@ -4124,6 +4257,178 @@ fn chain_stop_quietly(l: &PyLazyIter) -> bool {
     drop(a);
     drop(s);
     true
+}
+
+/// Whether releasing `chain`'s spent sources, `items` (each a source
+/// `chain(xs[:3], ys[:3])` was given), with `active`, its spent cursor
+/// over the last of them, frees nothing that runs code: each source a
+/// scalar or range, held by an owner outside them, or a list or tuple
+/// that dies with them whose items all survive (see [`items_survive`]).
+fn chain_sources_survive<'a>(items: &'a [Object], active: Option<&Object>) -> bool {
+    // The list or tuple the spent cursor holds, when it dies with the
+    // chain (by address: an empty tuple's may be shared, whose release
+    // frees nothing either way).
+    let mut act_list = std::ptr::null();
+    let mut act_tuple = std::ptr::null();
+    if let Some(Object::Iter(c)) = active {
+        if Rc::strong_count(c) == 1 {
+            // SAFETY: a read that runs no code, ending with this call.
+            match unsafe { c.peek() } {
+                Some(PyIterator::List {
+                    items, owner: None, ..
+                }) => act_list = Rc::as_ptr(items),
+                Some(PyIterator::Tuple { items, .. }) => act_tuple = items.as_ptr(),
+                _ => {}
+            }
+        }
+    }
+    // The source's own count, less the spent cursor's reference, and its
+    // items when that leaves only the chain's.
+    let dying = |x: &'a Object| -> (usize, Option<&'a [Object]>) {
+        match x {
+            Object::List(l) => {
+                let n = Rc::strong_count(l) - usize::from(Rc::as_ptr(l) == act_list);
+                // SAFETY: a read that runs no code; the borrow ends with
+                // the test below, which runs none.
+                (
+                    n,
+                    (n == 1)
+                        .then(|| unsafe { l.peek() }.map(|v| &v[..]))
+                        .flatten(),
+                )
+            }
+            Object::Tuple(t) => {
+                let n = crate::shared_value::ThinArc::strong_count(t)
+                    - usize::from(t.as_ptr() == act_tuple);
+                (n, (n == 1).then_some(&t[..]))
+            }
+            _ => (0, None),
+        }
+    };
+    crate::sync::release_gates() == 0
+        && items.iter().all(|x| {
+            plain_value(x) || matches!(x, Object::Range(_)) || {
+                let (n, seq) = dying(x);
+                n > 1 || seq.is_some()
+            }
+        })
+        && {
+            let mut seqs: [&[Object]; 8] = [&[]; 8];
+            let mut k = 0;
+            for v in items.iter().filter_map(|x| dying(x).1) {
+                if k == seqs.len() {
+                    return false;
+                }
+                seqs[k] = v;
+                k += 1;
+            }
+            items_survive(&seqs[..k])
+        }
+}
+
+/// Whether every item of the sequences in `seqs` survives their release
+/// together (short ones, `zip(xs[:5], ys[:5])`'s and `chain(xs[:3],
+/// ys)`'s slices): a scalar, or one whose count is past its places in
+/// them all (so some owner outside them keeps it), while nothing
+/// observes releases.
+fn items_survive(seqs: &[&[Object]]) -> bool {
+    if crate::sync::release_gates() != 0 {
+        return false;
+    }
+    // Each distinct counted item, and its places.
+    let mut seen: [(*const std::sync::atomic::AtomicUsize, usize); 16] =
+        [(std::ptr::null(), 0); 16];
+    let mut n = 0;
+    for &seq in seqs {
+        for i in seq {
+            if plain_value(i) {
+                continue;
+            }
+            let Some(w) = i.strong_word() else {
+                continue;
+            };
+            let mut k = 0;
+            while k < n && seen[k].0 != w {
+                k += 1;
+            }
+            if k < n {
+                seen[k].1 += 1;
+            } else if n < seen.len() {
+                seen[n] = (w, 1);
+                n += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    seen[..n].iter().all(|&(w, places)| {
+        // SAFETY: an item of the live sequences owns a reference to it.
+        unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > places
+    })
+}
+
+/// The sequence a plain cursor no one else holds walks, when no one
+/// else holds it either.
+fn sole_cursor_items(c: &Object) -> Option<&[Object]> {
+    let Object::Iter(rc) = c else {
+        return None;
+    };
+    if Rc::strong_count(rc) != 1 {
+        return None;
+    }
+    // SAFETY: a read that runs no code; the borrow ends with the caller's
+    // test, which runs none.
+    match unsafe { rc.peek() }? {
+        PyIterator::List {
+            items, owner: None, ..
+        } if Rc::strong_count(items) == 1 => unsafe { items.peek() }.map(|v| &v[..]),
+        PyIterator::Tuple { items, .. }
+            if crate::shared_value::ThinArc::strong_count(items) == 1 =>
+        {
+            Some(items)
+        }
+        _ => None,
+    }
+}
+
+/// Whether releasing the cursors `iters` (a `zip`'s sources) runs no
+/// code: each one [`quiet_source`], or a cursor no one else holds over a
+/// sequence no one else holds whose items all survive (see
+/// [`items_survive`]).
+fn quiet_sources(iters: &[Object]) -> bool {
+    quiet_zip_parts(iters, &[])
+}
+
+/// [`quiet_sources`], with `tuples` (a `zip`'s kept result tuples)
+/// released too: each one held elsewhere or of scalars, or else no one
+/// else's, its items counted with the sources'.
+fn quiet_zip_parts(iters: &[Object], tuples: &[Option<&crate::object::SharedTuple>]) -> bool {
+    // The sequences that die with the adapter, holding more than scalars.
+    let mut seqs: [&[Object]; 8] = [&[]; 8];
+    let mut k = 0;
+    for i in iters {
+        match sole_cursor_items(i) {
+            Some(v) if v.iter().all(quiet_item) => {}
+            Some(v) if k < seqs.len() => {
+                seqs[k] = v;
+                k += 1;
+            }
+            Some(_) => return false,
+            None if quiet_source(i) => {}
+            None => return false,
+        }
+    }
+    for t in tuples.iter().flatten() {
+        if crate::shared_value::ThinArc::strong_count(t) > 1 || t.iter().all(plain_value) {
+            continue;
+        }
+        if k == seqs.len() {
+            return false;
+        }
+        seqs[k] = t;
+        k += 1;
+    }
+    k == 0 || items_survive(&seqs[..k])
 }
 
 /// Whether another owner holds `v` too (so releasing this reference frees
@@ -4455,11 +4760,6 @@ fn quiet_item(v: &Object) -> bool {
         Object::Tuple(t) => t.iter().all(plain_value),
         v => plain_value(v),
     }
-}
-
-/// A result tuple a `zip` keeps for reuse, released quietly.
-fn quiet_tuple(t: Option<&crate::object::SharedTuple>) -> bool {
-    t.is_none_or(|t| crate::shared_value::ThinArc::strong_count(t) > 1 || t.iter().all(plain_value))
 }
 
 /// A tuple's or an unowned list's cursor: the items, and the position.
@@ -7368,6 +7668,15 @@ pub(crate) fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Obj
     // tables are read.
     let interp = unsafe { &*ptr };
     let part = part_key(key);
+    // `lambda p: (p.y, p.x)`: each item's tuple of parts, read natively
+    // (an item whose part isn't settled so takes the full call's keys).
+    if let Some(shape @ crate::PartShape::Tuple(_)) = &part {
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            keys.push(crate::part_value(shape, item)?);
+        }
+        return Some(keys);
+    }
     // `itemgetter(i)` or `lambda x: x[i]` of tuples or lists: each item's
     // `i`th element.
     if let Some(crate::PartShape::Index(i)) = part {
@@ -7691,7 +8000,20 @@ pub(crate) fn plain_hashable(x: &Object, depth: u32) -> bool {
     }
 }
 
-/// `dict(zip(xs, ys))` over two plain list or tuple cursors whose keys
+/// How many values a machine `range`'s cursor at `current` has left.
+pub(crate) fn range_left(current: i64, stop: i64, step: i64) -> Option<usize> {
+    let (x, end, by) = (i128::from(current), i128::from(stop), i128::from(step));
+    let n = if by > 0 && x < end {
+        (end - x - 1) / by + 1
+    } else if by < 0 && x > end {
+        (x - end - 1) / -by + 1
+    } else {
+        0
+    };
+    usize::try_from(n).ok()
+}
+
+/// `dict(zip(xs, ys))` over two list, tuple, str or range cursors whose keys
 /// hash and compare without running code ([`plain_hashable`]): the dict,
 /// with both cursors left as the general `zip` step leaves them (the first
 /// source one past the pairs when the second ran out first, and the source
@@ -7729,6 +8051,9 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
     enum Src<'a> {
         Items(&'a [Object]),
         Text(&'a str),
+        // (A machine `range`'s cursor: its next value, step and count
+        // left, `zip(keys, range(n))`.)
+        Range(i64, i64, usize),
     }
     // A cursor's items from its position, and whether finishing it frees
     // nothing.
@@ -7752,6 +8077,14 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
             // (`zip("abc", values)`: each character a one-character
             // string; finishing it frees only text.)
             PyIterator::Str { s, index } => Some((Src::Text(s.get(*index..)?), true)),
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } => Some((
+                Src::Range(*current, *step, range_left(*current, *stop, *step)?),
+                true,
+            )),
             _ => None,
         }
     }
@@ -7759,6 +8092,7 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
     enum Items<'a> {
         Slice(std::slice::Iter<'a, Object>),
         Chars(std::str::Chars<'a>),
+        Ints(i64, i64),
     }
     impl Iterator for Items<'_> {
         type Item = Object;
@@ -7767,6 +8101,12 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
             match self {
                 Items::Slice(it) => it.next().cloned(),
                 Items::Chars(it) => it.next().map(Object::from_char),
+                // (Taken no further than the range's count.)
+                Items::Ints(x, by) => {
+                    let v = *x;
+                    *x = x.wrapping_add(*by);
+                    Some(Object::Int(v))
+                }
             }
         }
     }
@@ -7774,19 +8114,26 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
         match s {
             Src::Items(v) => Items::Slice(v.iter()),
             Src::Text(t) => Items::Chars(t.chars()),
+            Src::Range(x, by, _) => Items::Ints(x, by),
         }
     }
     let ((xs, a_free), (ys, b_free)) = (rest(ia)?, rest(ib)?);
     // (A string's characters counted only as far as the other source
     // reaches, and one past it.)
-    let bound = match (xs, ys) {
-        (Src::Items(v), Src::Items(w)) => v.len().min(w.len()),
-        (Src::Items(v), _) | (_, Src::Items(v)) => v.len(),
-        _ => MAX_PAIRS,
+    let known = |s: Src<'_>| match s {
+        Src::Items(v) => Some(v.len()),
+        Src::Range(_, _, n) => Some(n),
+        Src::Text(_) => None,
+    };
+    let bound = match (known(xs), known(ys)) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => MAX_PAIRS,
     }
     .min(MAX_PAIRS);
     let len = |s: Src<'_>| match s {
         Src::Items(v) => v.len(),
+        Src::Range(_, _, n) => n,
         Src::Text(t) => t.chars().take(bound + 1).count(),
     };
     let (la, lb) = (len(xs), len(ys));
@@ -7819,6 +8166,16 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
                 .take(by)
                 .map(char::len_utf8)
                 .sum::<usize>();
+        }
+        // (At most its count left: no further than one step past its
+        // last value, clamped to its stop.)
+        PyIterator::Range {
+            current,
+            stop,
+            step,
+        } => {
+            let to = i128::from(*current) + i128::from(*step) * by as i128;
+            *current = i64::try_from(to).unwrap_or(*stop);
         }
         _ => {}
     };

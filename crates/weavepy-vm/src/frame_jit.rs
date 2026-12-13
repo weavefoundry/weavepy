@@ -4027,6 +4027,32 @@ unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: 
                     return 1;
                 }
             }
+            // The move to the next list or tuple source (in the spent
+            // cursor's own cell when nothing else holds it), ahead of the
+            // adapters' general lanes.
+            if matches!(
+                l.state.peek(),
+                Some(crate::object::LazyIterKind::Chain { .. })
+            ) {
+                if let Some(v) = crate::seqiter::chain_step(l) {
+                    if let Object::Int(i) = v {
+                        (*st).out = i as u64;
+                        return 0;
+                    }
+                    out.write(v);
+                    return 1;
+                }
+                // Its end, when releasing its sources runs nothing, as
+                // `h_for_iter_lazy`'s quiet stop leaves the stack.
+                if crate::seqiter::lazy_stop_quietly(l) {
+                    drop(it.read());
+                    return 2;
+                }
+            } else if let Some(v) = crate::seqiter::zip_pair_step(l) {
+                // `zip(xs, ys)` over two list or tuple cursors.
+                out.write(v);
+                return 1;
+            }
         }
         h_for_iter_lazy(st, it, out, pc)
     }

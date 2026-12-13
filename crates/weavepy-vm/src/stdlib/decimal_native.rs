@@ -5163,8 +5163,55 @@ fn sealed_state(i: &PyInstance) -> Option<&State> {
 pub(crate) fn leaf_str(i: &PyInstance) -> Option<Object> {
     let st = sealed_state(i)?;
     let x = st.fin_of(i)?;
+    if let Some(s) = plain_str(&x) {
+        return Some(s);
+    }
     let s = sci_string(st, &x, false, None)?;
     Some(Object::Str(SharedStr::from_ascii(&s)))
+}
+
+/// `str(d)` of a finite value [`to_sci`] writes with no exponent and a
+/// machine coefficient (`Decimal("1.5")`), built on the stack: no context
+/// is read (the exponent's case is the only thing it decides).
+fn plain_str(x: &Fin) -> Option<Object> {
+    if !matches!(x.coef, Coef::S(_)) || x.exp > 0 {
+        return None;
+    }
+    x.coef.with_digits(|digits| {
+        let len = digits.len() as i128;
+        let dotplace = i128::from(x.exp) + len;
+        if dotplace <= -6 {
+            return None;
+        }
+        // (A sign, "0.", five zeros and 39 digits at most.)
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        let mut put = |b: &[u8]| {
+            buf[n..n + b.len()].copy_from_slice(b);
+            n += b.len();
+        };
+        if x.sign == 1 {
+            put(b"-");
+        }
+        let d = digits.as_bytes();
+        if dotplace <= 0 {
+            put(b"0.");
+            for _ in 0..-dotplace {
+                put(b"0");
+            }
+            put(d);
+        } else if dotplace >= len {
+            put(d);
+        } else {
+            let (a, b) = d.split_at(dotplace as usize);
+            put(a);
+            put(b".");
+            put(b);
+        }
+        // SAFETY: ASCII throughout.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..n]) };
+        Some(Object::Str(SharedStr::from_ascii(s)))
+    })
 }
 
 /// `repr(d)`.

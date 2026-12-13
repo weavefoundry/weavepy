@@ -106658,6 +106658,8 @@ pub(crate) enum PartShape {
     Key(Object),
     /// An attribute.
     Attr(Object),
+    /// A tuple of two to four such parts (`lambda p: (p.y, p.x)`).
+    Tuple(Rc<[PartShape]>),
 }
 
 /// The part `f`'s body reads, when `f` is a plain one-parameter function
@@ -106761,6 +106763,21 @@ fn part_shape_of(code: &CodeObject, ext: &CodeConstObjects) -> Option<PartShape>
     let load0 = |i: &weavepy_compiler::Instruction| {
         matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow) && i.arg == 0
     };
+    // A tuple of parts (`lambda p: (p.y, p.x)`, `lambda t: (t[1], t[0])`):
+    // each part's instructions, then `BUILD_TUPLE n` and the return.
+    if let [.., b, r] = &ins[start..] {
+        if b.op == OpCode::BuildTuple && r.op == OpCode::ReturnValue && (2..=4).contains(&b.arg) {
+            let mut parts = Vec::with_capacity(b.arg as usize);
+            let mut i = start;
+            let end = ins.len() - 2;
+            while i < end {
+                let one = part_of(&ins[i..end], ext, &load0)?;
+                i += one.1;
+                parts.push(one.0);
+            }
+            return (parts.len() == b.arg as usize).then(|| PartShape::Tuple(parts.into()));
+        }
+    }
     match ins.get(start..)? {
         [l, a, r] if load0(l) && a.op == OpCode::LoadAttr && r.op == OpCode::ReturnValue => {
             match ext.name_objs.get(a.arg as usize)? {
@@ -106780,6 +106797,37 @@ fn part_shape_of(code: &CodeObject, ext: &CodeConstObjects) -> Option<PartShape>
                 },
                 _ => None,
             }
+        }
+        _ => None,
+    }
+}
+
+/// The part the instructions at the head of `ins` read from argument 0
+/// (an attribute, or an item at a constant index or `str` key), and how
+/// many instructions it took; `None` for anything else.
+fn part_of(
+    ins: &[weavepy_compiler::Instruction],
+    ext: &CodeConstObjects,
+    load0: &impl Fn(&weavepy_compiler::Instruction) -> bool,
+) -> Option<(PartShape, usize)> {
+    match ins {
+        [l, a, ..] if load0(l) && a.op == OpCode::LoadAttr => {
+            match ext.name_objs.get(a.arg as usize)? {
+                n @ Object::Str(_) => Some((PartShape::Attr(n.clone()), 2)),
+                _ => None,
+            }
+        }
+        [l, k, sub, ..] if load0(l) && sub.op == OpCode::BinarySubscr => {
+            let shape = match k.op {
+                OpCode::LoadSmallInt => PartShape::Index(i64::from(k.arg)),
+                OpCode::LoadConst => match ext.objects.get(k.arg as usize)? {
+                    Object::Int(i) => PartShape::Index(*i),
+                    v @ Object::Str(_) => PartShape::Key(v.clone()),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((shape, 3))
         }
         _ => None,
     }
@@ -106811,6 +106859,17 @@ pub(crate) fn part_value(shape: &PartShape, item: &Object) -> Option<Object> {
             unsafe { d.peek() }?.get(&probe).cloned()
         }
         (PartShape::Attr(n), _) => Interpreter::leaf_getattr_value(item, n),
+        // (Each part in turn; a part not settled is the full call's.)
+        (PartShape::Tuple(parts), _) => match &**parts {
+            [a, b] => Some(Object::new_tuple_array([
+                part_value(a, item)?,
+                part_value(b, item)?,
+            ])),
+            _ => {
+                let vals: Option<Vec<Object>> = parts.iter().map(|p| part_value(p, item)).collect();
+                Some(Object::tuple_from_exact(vals?.into_iter()))
+            }
+        },
         _ => None,
     }
 }
