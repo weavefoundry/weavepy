@@ -57709,19 +57709,19 @@ impl Interpreter {
                         let hook = Object::Function(f.clone());
                         if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, false) {
                             let res = check(&[Object::Type(cls.clone()), obj.clone()])?;
-                            return Ok(Object::Bool(res.is_truthy()));
+                            return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                         }
                     }
                     let res =
                         self.call_dunder_function(f, &[Object::Type(cls.clone()), obj.clone()])?;
-                    return Ok(Object::Bool(res.is_truthy()));
+                    return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                 }
                 if let Some(hook) = meta.lookup("__instancecheck__") {
                     // `abc.ABCMeta.__instancecheck__` only forwards to the
                     // native `_abc_instancecheck`: called directly.
                     if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, false) {
                         let res = check(&[Object::Type(cls.clone()), obj.clone()])?;
-                        return Ok(Object::Bool(res.is_truthy()));
+                        return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                     }
                     // A plain function (`typing._ProtocolMeta`'s): called
                     // with the class first, as its bound method would be,
@@ -57731,7 +57731,7 @@ impl Interpreter {
                             f.clone(),
                             &[Object::Type(cls.clone()), obj.clone()],
                         )?;
-                        return Ok(Object::Bool(res.is_truthy()));
+                        return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                     }
                     // `dispatch` (not `new`) so a descriptor-wrapped hook
                     // honours its `__get__`: pandas builds `ABCSeries` etc.
@@ -57744,7 +57744,7 @@ impl Interpreter {
                         hook,
                     )));
                     let res = self.call(&bound, std::slice::from_ref(obj), &[], globals)?;
-                    return Ok(Object::Bool(res.is_truthy()));
+                    return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                 }
             }
             // Concrete `type` check (CPython `recursive_isinstance`'s type
@@ -57791,7 +57791,7 @@ impl Interpreter {
                 "__instancecheck__",
             ) {
                 let res = self.call_dunder_function(f, &[classinfo.clone(), obj.clone()])?;
-                return Ok(Object::Bool(res.is_truthy()));
+                return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
             }
             if let Some(hook) = inst.cls().lookup("__instancecheck__") {
                 // `dispatch` so a descriptor `__instancecheck__` honours its
@@ -57799,7 +57799,7 @@ impl Interpreter {
                 let bound =
                     Object::BoundMethod(Rc::new(BoundMethod::dispatch(classinfo.clone(), hook)));
                 let res = self.call(&bound, std::slice::from_ref(obj), &[], globals)?;
-                return Ok(Object::Bool(res.is_truthy()));
+                return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
             }
         }
         // Otherwise `classinfo` is some other object emulating a class via a
@@ -57913,19 +57913,19 @@ impl Interpreter {
                         let hook = Object::Function(f.clone());
                         if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, true) {
                             let res = check(&[Object::Type(info_cls.clone()), cls.clone()])?;
-                            return Ok(Object::Bool(res.is_truthy()));
+                            return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                         }
                     }
                     let res = self
                         .call_dunder_function(f, &[Object::Type(info_cls.clone()), cls.clone()])?;
-                    return Ok(Object::Bool(res.is_truthy()));
+                    return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                 }
                 if let Some(hook) = meta.lookup("__subclasscheck__") {
                     // `abc.ABCMeta.__subclasscheck__` only forwards to the
                     // native `_abc_subclasscheck`: called directly.
                     if let Some(check) = crate::stdlib::abc_mod::forwarded_check(&hook, true) {
                         let res = check(&[Object::Type(info_cls.clone()), cls.clone()])?;
-                        return Ok(Object::Bool(res.is_truthy()));
+                        return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                     }
                     // A plain function: called with the class first, as
                     // its bound method would be, without building one.
@@ -57934,7 +57934,7 @@ impl Interpreter {
                             f.clone(),
                             &[Object::Type(info_cls.clone()), cls.clone()],
                         )?;
-                        return Ok(Object::Bool(res.is_truthy()));
+                        return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                     }
                     // `dispatch` so a `@classmethod` (pandas' ABC shims) or
                     // other descriptor-wrapped hook honours its `__get__`;
@@ -57944,7 +57944,7 @@ impl Interpreter {
                         hook,
                     )));
                     let res = self.call(&bound, std::slice::from_ref(cls), &[], globals)?;
-                    return Ok(Object::Bool(res.is_truthy()));
+                    return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
                 }
             }
         }
@@ -57990,7 +57990,7 @@ impl Interpreter {
                 "__subclasscheck__",
             ) {
                 let res = self.call_dunder_function(f, &[classinfo.clone(), cls.clone()])?;
-                return Ok(Object::Bool(res.is_truthy()));
+                return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
             }
             if let Some(hook) = inst.cls().lookup("__subclasscheck__") {
                 // `dispatch` so a descriptor `__subclasscheck__` honours its
@@ -57998,7 +57998,7 @@ impl Interpreter {
                 let bound =
                     Object::BoundMethod(Rc::new(BoundMethod::dispatch(classinfo.clone(), hook)));
                 let res = self.call(&bound, std::slice::from_ref(cls), &[], globals)?;
-                return Ok(Object::Bool(res.is_truthy()));
+                return Ok(Object::Bool(self.obj_truthy(&res, globals)?));
             }
         }
         // Duck-typed "abstract class" protocol (CPython `recursive_issubclass`
@@ -110648,7 +110648,7 @@ fn native_scalar_compare(a: &Object, b: &Object, op: CompareKind) -> Option<bool
 /// `type.__instancecheck__`), which the default check computes without a call.
 /// The answer is remembered per metaclass version (an ABC's `isinstance`
 /// asks on every call).
-fn meta_check_is_type(meta: &TypeObject, subclass: bool) -> bool {
+pub(crate) fn meta_check_is_type(meta: &TypeObject, subclass: bool) -> bool {
     use crate::types::{vm_key, AttrKey, LeafAttrKind as K};
     let (name, key) = if subclass {
         ("__subclasscheck__", vm_key::TYPE_SUBCLASSCHECK)

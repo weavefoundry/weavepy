@@ -8421,6 +8421,34 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 73 (2026-12-14) came from breaking down the everyday battery's
+    `inspect_typing_ops` case. `isinstance(obj, spec)` and
+    `issubclass(cls, spec)` in compiled code now call a Python
+    `__instancecheck__` or `__subclasscheck__` directly, as `len(obj)`
+    already calls a Python `__len__`, when `spec` is a class-like instance
+    whose class defines the hook (the `typing` aliases: `typing.Hashable`,
+    `typing.List`) or a class whose metaclass does (a runtime-checkable
+    `typing.Protocol`, or any user metaclass except `abc.ABCMeta`, whose
+    native check already ran in place). A warm hook whose body is a pure
+    leaf is evaluated in place. Before, the call's fast half declined, so
+    the general lane ran it, and the caller's frame was registered first
+    and its return left compiled code. The hook's answer is now taken by
+    its truth as CPython's `PyObject_IsTrue` takes it, a `__bool__`
+    included, where the general path had read an instance as true.
+    Instructions in the container, before, after (CPython 3.14):
+    `isinstance(3, c)` with a hook that returns `True` 2,796, 1,009
+    (1,299); `isinstance(3, typing.Hashable)` 6,857, 4,676 (4,458);
+    `issubclass(int, e)` with a Python hook 2,224, 1,690 (1,602);
+    `isinstance(3, K)` of a class whose metaclass's hook returns `True`
+    3,664, 1,559 (1,299); `isinstance(h, P)` of a runtime-checkable
+    protocol that `h` satisfies 7,575, 5,045 (3,440). What's left: a
+    protocol check that misses runs `inspect.getattr_static` and catches
+    its `AttributeError` (1.8 times CPython); `typing.List[int]` and
+    `G[int]` are 1.4 to 1.5 times, spread over the `_tp_cache` wrapper's
+    `*args, **kwds` call; a raise caught by a clause whose body makes a
+    call (`except KeyError: return mo.group()` in
+    `Template.safe_substitute`) still registers the raising frame and its
+    caller, 2.2 times CPython.
   - Batch 72 (2026-12-13) came from an 88-case sweep of standard-library
     idioms (`abc`, `contextlib`, `hmac`, `itertools`, `array`, `struct`,
     `collections` and the like) and from `pathlib`'s `relative_to`. A

@@ -24134,6 +24134,16 @@ unsafe fn call_leaf_in_place(
             if r.is_none() && site.direct != 0 && !hit && b.name == METHODCALLER_CALL {
                 return methodcaller_direct(s, site, pc as usize, start, lenu);
             }
+            // `isinstance(obj, spec)` or `issubclass(cls, spec)` of a
+            // class-like instance whose class's hook is a Python function.
+            if r.is_none()
+                && site.direct != 0
+                && hit
+                && site.argc == 2
+                && matches!(b.name, "isinstance" | "issubclass")
+            {
+                return check_hook_call(s, site, pc as usize, start, lenu, b.name == "issubclass");
+            }
             if r.is_none() && site.direct != 0 && hit && site.argc != 1 {
                 return attr_probe_call(s, site, pc as usize, start, lenu);
             }
@@ -24521,6 +24531,179 @@ unsafe fn len_call(
                 match settle(at.read()) {
                     Ok(v) => {
                         at.write(v);
+                        s.len = start + 1;
+                        Some(0)
+                    }
+                    Err(e) => {
+                        s.len = start;
+                        s.pc = pc + 1;
+                        s.err = Some(e);
+                        Some(RAISED)
+                    }
+                }
+            }
+            Some(r) => {
+                drop(builtin);
+                Some(r)
+            }
+        }
+    }
+}
+
+/// [`call_leaf_in_place`]'s `isinstance(obj, spec)` (`issubclass(obj,
+/// spec)` when `sub`; the `CALL` at `pc`, the builtin at `start` on a
+/// `lenu`-deep stack) of a class-like instance `spec` (a `typing` alias,
+/// say) whose class's `__instancecheck__` (`__subclasscheck__`) is a Python
+/// function, or of a class whose metaclass's is (a `typing.Protocol`), as
+/// the full call answers it (`Interpreter::do_isinstance_call`): the hook called directly ([`direct_call`]) as `[hook,
+/// spec, obj]`, a warm pure leaf evaluated in place, and its result's truth
+/// the answer (`records::MethodOp::Contains` settles one the core loop
+/// finishes). Where it ran in the full call's lane, the caller registered
+/// first and its return left compiled code. As [`call_leaf_in_place`]'s,
+/// `Some(RELOAD)` too.
+///
+/// # Safety
+///
+/// As [`call_leaf_in_place`]'s, with a non-null switch and the site's
+/// direct-call cache.
+#[inline(never)]
+unsafe fn check_hook_call(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: usize,
+    start: usize,
+    lenu: usize,
+    sub: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = s.stack.add(start);
+        if lenu != start + 4 || !matches!(&*at.add(1), Object::Unbound) {
+            return None;
+        }
+        let (key, name) = if sub {
+            (crate::types::vm_key::SUBCLASSCHECK_FN, "__subclasscheck__")
+        } else {
+            (crate::types::vm_key::INSTANCECHECK_FN, "__instancecheck__")
+        };
+        let key = crate::types::AttrKey::vm(key);
+        let f = match &*at.add(3) {
+            Object::Instance(inst) => Interpreter::instance_dunder_function(inst, key, name)?,
+            // A class whose metaclass's hook is a Python function (a
+            // `typing.Protocol`'s): an object of exactly the class is the
+            // full call's (an instance before any hook is asked), as is
+            // `abc.ABCMeta`'s forwarder.
+            Object::Type(cls) => {
+                if !sub && Rc::ptr_eq(&crate::builtins::class_of(&*at.add(2)), cls) {
+                    return None;
+                }
+                let meta = cls.metaclass_or_type();
+                if Rc::ptr_eq(&meta, &crate::builtin_types::builtin_types().type_)
+                    || crate::meta_check_is_type(&meta, sub)
+                {
+                    return None;
+                }
+                let f = Interpreter::class_dunder_function(&meta, key, name)?;
+                if f.qualname_starts_with("ABCMeta.") {
+                    return None;
+                }
+                f
+            }
+            _ => return None,
+        };
+        {
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let fc = &*f.code.as_ptr();
+            if fc.arg_count != 2
+                || fc.kwonly_count != 0
+                || fc.has_varargs
+                || fc.has_varkeywords
+                || fc.is_generator
+                || fc.is_coroutine
+                || fc.is_async_generator
+            {
+                return None;
+            }
+            // A warm pure leaf evaluates in place (as `len_call`'s); an
+            // answer that isn't a plain truth is the full call's.
+            if crate::code_is_pure_leaf(fc) && crate::pure_leaf_warm(fc) {
+                let depth = crate::recursion::current_depth();
+                if depth >= crate::recursion::recursion_limit()
+                    || !droppable(&*at.add(2))
+                    || !droppable(&*at.add(3))
+                {
+                    return None;
+                }
+                let ptrs = [at.add(3).cast_const(), at.add(2).cast_const()];
+                let v = (*s.interp).pure_leaf_call(fc, &f, &ptrs, false, depth)?;
+                let truth = match &v {
+                    Object::Bool(b) => *b,
+                    Object::None => false,
+                    Object::Int(i) => *i != 0,
+                    _ => return None,
+                };
+                crate::release_operands(&*s.interp, at, 4);
+                at.write(Object::Bool(truth));
+                s.len = start + 1;
+                if (*s.maybe_dead).get() {
+                    return Some(left_marked(s, pc as u32, start + 1));
+                }
+                return Some(0);
+            }
+        }
+        // `[isinstance, NULL, obj, spec]` becomes the method call `[hook,
+        // spec, obj]`.
+        let builtin = at.read();
+        let obj = at.add(2).read();
+        at.write(Object::Function(f));
+        at.add(1).write(at.add(3).read());
+        at.add(2).write(obj);
+        let dsite = &mut *(site.direct as *mut DirectSite);
+        match direct_call_out(
+            s,
+            pc,
+            start,
+            start + 3,
+            dsite,
+            Some(records::MethodOp::Contains(false)),
+        ) {
+            None => {
+                let f = at.read();
+                let obj = at.add(2).read();
+                at.add(3).write(at.add(1).read());
+                at.add(2).write(obj);
+                at.add(1).write(Object::Unbound);
+                at.write(builtin);
+                if let Object::Function(f) = &f {
+                    let fc = f.code();
+                    if let Some(ext) = crate::code_vm_ext(&fc) {
+                        ext.frame_jit
+                            .warm_switched(&fc, ext, fc.varnames.len().max(1));
+                    }
+                }
+                drop(f);
+                None
+            }
+            Some(0) => {
+                drop(builtin);
+                let v = at.read();
+                let truth = match &v {
+                    Object::Bool(b) => Some(*b),
+                    Object::None => Some(false),
+                    Object::Int(i) => Some(*i != 0),
+                    _ => None,
+                };
+                let truth = match truth {
+                    Some(t) => Ok(t),
+                    None => {
+                        let frame = &*s.frame;
+                        (*s.interp.cast_mut()).obj_truthy(&v, &frame.globals)
+                    }
+                };
+                drop(v);
+                match truth {
+                    Ok(t) => {
+                        at.write(Object::Bool(t));
                         s.len = start + 1;
                         Some(0)
                     }
@@ -38055,7 +38238,18 @@ impl<'a> Lower<'a> {
                 Some(LeafKind::GetAttr) => f.name == "getattr" && argc == 3,
                 _ => false,
             };
+        // `isinstance(obj, spec)` and `issubclass(cls, spec)` call a
+        // class-like instance's Python hook directly (see
+        // `check_hook_call`).
+        let check = argc == 2
+            && !f.binds_instance
+            && match kind {
+                Some(LeafKind::Isinstance) => f.name == "isinstance",
+                Some(LeafKind::Fast(_)) => f.name == "issubclass",
+                _ => false,
+            };
         let direct = if probe
+            || check
             || argc == 1
                 && (matches!(kind, Some(LeafKind::Len))
                     || (matches!(kind, Some(LeafKind::Fast(_)))
