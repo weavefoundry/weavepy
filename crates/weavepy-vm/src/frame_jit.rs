@@ -21649,7 +21649,13 @@ unsafe fn partial_here(st: *mut State, start: usize, argc: usize) -> Option<u32>
         if !Interpreter::instance_calls_partial(inst) || !Interpreter::core_all_droppable(ops) {
             return None;
         }
-        let r = (*s.interp).call_partial_leaf(inst, &ops[2..])?;
+        // (Else a native function's keyword half over stored keywords:
+        // `partial(round, ndigits=2)`, see
+        // `Interpreter::partial_native_kw`.)
+        let r = match (*s.interp).call_partial_leaf(inst, &ops[2..]) {
+            Some(r) => r,
+            None => Interpreter::partial_native_kw(inst, &ops[2..])?,
+        };
         crate::release_run(base.add(start), argc + 2);
         base.add(start).write(r);
         s.len = start + 1;
@@ -27061,6 +27067,11 @@ unsafe extern "C" fn h_call_forward(
         {
             st.stack.add(len).write(Object::Unbound);
             if let Some(r) = spread_lru_hit(st, start) {
+                return r;
+            }
+            // (A warm leaf the items fill, evaluated in place, as
+            // `h_call_ex` runs `fn(*args)`.)
+            if let Some(r) = spread_leaf(st, start) {
                 return r;
             }
             if let Some(r) = spread_direct(st, pc + 3, start, &mut *site) {

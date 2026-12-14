@@ -8421,6 +8421,44 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 74 (2026-12-14) came from the rest of the batch 72 sweep and
+    from breaking down the battery's `context_managers_generators` case. A
+    `functools.partial` that stores keywords for a native function or a
+    bound native method with a registered keyword half (`partial(round,
+    ndigits=2)`, `partial(sorted, key=len)`, `partial(max, default=0)`,
+    `partial(s.split, sep=",")`) binds them to the function's parameters
+    by name and runs the half where the arguments are, in compiled code
+    and in the core loop. Before, the partial's native `__call__` built a
+    `String` pair per keyword and made the general call. A type's method
+    called with keywords through the type (`str.split(s, sep=",")`,
+    `int.to_bytes(n, length=2, byteorder="big")`, `list.sort(xs,
+    reverse=True)`) now takes its method's keyword half too, the receiver
+    being its first positional; the half declines a receiver of the wrong
+    kind, which the type's shim then rejects as before (`bytes` and
+    `bytearray` keep their shims, whose halves take either kind). A
+    forwarding wrapper's `fn(*args, **kwargs)` with no keywords evaluates
+    a warm leaf target in place, as `fn(*args)` already did. A function
+    whose code has cell variables of its own (one that defines a closure
+    over its parameters or locals) now takes compiled code's in-line
+    direct entry, which makes its cells fresh, where it went through the
+    general direct call. Instructions in the container, before, after
+    (CPython 3.14): `partial(round, ndigits=2)(x)` 7,472, 2,464 (3,665);
+    `partial(sorted, key=len)(words)` 7,115, 3,170 (3,311);
+    `partial(max, default=0)([])` 6,032, 1,549 (2,480);
+    `partial(str.split, sep=",")(s)` 6,688, 2,061 (2,334);
+    `str.split(s, sep=",")` 3,115, 1,908 (1,389); a `*args, **kwargs`
+    wrapper over a leaf 2,258, 1,868 (1,746); a call of a function that
+    makes a closure and drops it 2,552, 2,363 (1,618); an empty
+    `contextlib.ExitStack` block 7,535, 7,241 (5,193). What's left:
+    making a closure still costs about 1,300 instructions over a
+    cell-free function's call where CPython's costs 520, spread over the
+    cells' and closure tuple's allocations and releases with no single
+    step to cut; `dict(zip("abc", gen(3)))` is 1.6 times CPython, spread
+    over the zip and generator steps; `except E as e` and a clause whose
+    body makes a call still register the raising frame (2 to 3 times
+    CPython per catch), but the battery takes only about 12,800 such
+    catches, roughly 15M instructions, so the lazy traceback entries
+    that would avoid it are put off.
   - Batch 73 (2026-12-14) came from breaking down the everyday battery's
     `inspect_typing_ops` case. `isinstance(obj, spec)` and
     `issubclass(cls, spec)` in compiled code now call a Python

@@ -508,7 +508,6 @@ pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usi
     let nlocals = code.varnames.len();
     let room = nlocals.max(native.need);
     if (packed & super::EXTENDED_BIT as usize != 0 && !stars_only(code))
-        || !code.cellvars.is_empty()
         || !native.chunks.is_empty()
         || !native.enters_at(0)
         || native.nlocals != nlocals
@@ -747,7 +746,12 @@ unsafe extern "C" fn enter_more(
         {
             return NOT_ENTERED;
         }
-        let cells = if shape.closure() {
+        // (A callee with cells of its own makes them fresh below, its
+        // closure's after them: see `crate::fresh_cells`.)
+        let owns = shape.closure() && !code_rc.cellvars.is_empty();
+        let cells = if owns {
+            std::ptr::null()
+        } else if shape.closure() {
             match (*fp).closure_cells.get() {
                 Some(cells) => Rc::as_ptr(cells),
                 None => return NOT_ENTERED,
@@ -806,7 +810,18 @@ unsafe extern "C" fn enter_more(
         }
         (*rec.locals).set_len(shape.total());
         rec.write_handles(fp, code_rc);
-        std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
+        if owns {
+            // Its parameters that are cells move into them, and the return
+            // releases them (see `DirectRec::finish_extra`), as `enter`
+            // binds such a callee.
+            (*rec.st.lazy).owns_cells = true;
+            rec.extra = true;
+            rec.st.clean = false;
+            let fresh = crate::fresh_cells(&*fp, code_rc, &mut *rec.locals);
+            std::ptr::write(&raw mut (*rec.frame).cells, fresh);
+        } else {
+            std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
+        }
         rec.arm(st, call, interp);
         interp.recs.set_top(std::ptr::from_mut(rec).add(1));
         Entered {
@@ -929,10 +944,11 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
                 return NOT_ENTERED;
             }
         }
+        // (Not a callee with cells of its own: see `enter_more`.)
         let cells = if shape.closure() {
             match (*fp).closure_cells.get() {
-                Some(cells) => Rc::as_ptr(cells),
-                None => return NOT_ENTERED,
+                Some(cells) if code_rc.cellvars.is_empty() => Rc::as_ptr(cells),
+                _ => return NOT_ENTERED,
             }
         } else {
             rec.no_cells

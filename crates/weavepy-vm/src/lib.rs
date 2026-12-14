@@ -18978,7 +18978,12 @@ impl Interpreter {
                         Object::Function(f) => (f, stored),
                         Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
                             let Object::Function(f) = &bm.function else {
-                                return None;
+                                // (A bound native method's keyword half
+                                // over stored keywords.)
+                                return (!kw.is_empty() && !crate::trace::any_observers_active())
+                                    .then(|| Self::partial_native_kw_with(func, stored, kw, args))
+                                    .flatten()
+                                    .map(Step::Done);
                             };
                             if stored.is_empty() {
                                 (f, std::slice::from_ref(&bm.receiver))
@@ -19043,7 +19048,16 @@ impl Interpreter {
                 }
                 Object::Builtin(b) => {
                     let n = stored.len() + args.len();
-                    if !kw.is_empty() || b.binds_instance || n > 4 {
+                    // (Stored keywords: the function's registered keyword
+                    // half, see `Self::partial_native_kw_with`.)
+                    if !kw.is_empty() {
+                        if crate::trace::any_observers_active() {
+                            return None;
+                        }
+                        return Self::partial_native_kw_with(func, stored, kw, args)
+                            .map(Step::Done);
+                    }
+                    if b.binds_instance || n > 4 {
                         return None;
                     }
                     let mut buf: [Object; 4] = std::array::from_fn(|_| Object::None);
@@ -31769,18 +31783,21 @@ impl Interpreter {
     /// handler.
     #[inline(never)]
     fn core_native_kw_call(ops: &[Object], argc: usize) -> Option<Object> {
-        let (b, recv) = match (ops.first()?, ops.get(1)?) {
+        // (`skip`: the positionals the receiver takes, one for a type's
+        // method called through the type, `str.split(s, sep=",")`.)
+        let (b, recv, skip) = match (ops.first()?, ops.get(1)?) {
             (Object::BoundMethod(bm), Object::Unbound) if !bm.redispatch_descriptor => {
                 let Object::Builtin(b) = &bm.function else {
                     return None;
                 };
-                (b, Some(&bm.receiver))
+                (b, Some(&bm.receiver), 0)
             }
             (Object::Builtin(b), recv) if !matches!(recv, Object::Unbound) && b.binds_instance => {
-                (b, Some(recv))
+                (b, Some(recv), 0)
             }
             // A builtin function (`sorted(xs, reverse=True)`).
-            (Object::Builtin(b), Object::Unbound) if !b.binds_instance => (b, None),
+            (Object::Builtin(b), Object::Unbound) if !b.binds_instance => (b, None, 0),
+            (Object::Builtin(b), Object::Unbound) if argc != 0 => (b, Some(ops.get(2)?), 1),
             _ => return None,
         };
         let Object::Tuple(names) = ops.last()? else {
@@ -31795,11 +31812,17 @@ impl Interpreter {
         }
         // The site's binding: each bound parameter's operand (an index into
         // `ops`, `UNBOUND` for an optional one the call left out).
-        let (map, n, fast) = kw_bind_memo(b, ops.last()?, argc, || {
+        let (mut map, n, fast) = kw_bind_memo(b, ops.last()?, argc - skip, || {
             let (params, fast) = leaf_builtins::fast_kw(b)?;
-            let (map, n) = Self::kw_bind_plan(params, names, argc)?;
+            let (map, n) = Self::kw_bind_plan(params, names, argc - skip)?;
             Some((map, n, fast))
         })?;
+        if skip != 0 {
+            // (Planned without the receiver: every operand one further on.)
+            for at in map[..n].iter_mut().filter(|at| **at != KW_UNBOUND) {
+                *at += 1;
+            }
+        }
         if !Self::core_all_droppable(ops) {
             return None;
         }
@@ -38154,83 +38177,90 @@ impl Interpreter {
             // keyword binds by name: registered once per process.
             static KW_LEAVES: std::sync::Once = std::sync::Once::new();
             KW_LEAVES.call_once(|| {
-                if let Some(Object::Builtin(b)) = crate::builtins::lookup_method(
+                // A method's keyword half serves the type's own entry for
+                // it too, the receiver-checking shim `str.split` reads as
+                // (its receiver the first positional): the half declines a
+                // receiver of another kind, which the shim then checks.
+                // (Not `bytes` and `bytearray`'s, whose halves take either
+                // kind: `bytes.decode(bytearray())` is the shim's error.)
+                let register = |probe: &Object,
+                                name: &str,
+                                params: leaf_builtins::KwNames,
+                                fast: leaf_builtins::Fast| {
+                    let Some(Object::Builtin(b)) = crate::builtins::lookup_method(probe, name)
+                    else {
+                        return;
+                    };
+                    leaf_builtins::register_fast_kw(&b, params, fast);
+                    if matches!(probe, Object::Bytes(_) | Object::ByteArray(_)) {
+                        return;
+                    }
+                    let cls = crate::builtins::class_of(probe);
+                    let shim = cls.dict.borrow().get(&crate::object::StrKey(name)).cloned();
+                    if let Some(Object::Builtin(shim)) = shim {
+                        if !Rc::ptr_eq(&shim, &b) && shim.binds_instance {
+                            leaf_builtins::register_fast_kw(&shim, params, fast);
+                        }
+                    }
+                };
+                register(
                     &Object::new_bytes(Vec::<u8>::new()),
                     "translate",
-                ) {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["table", "delete"],
-                        crate::builtins::bytes_translate_fast,
-                    );
-                }
+                    &["table", "delete"],
+                    crate::builtins::bytes_translate_fast,
+                );
                 // `s.encode(encoding="utf-8")`, `s.split(maxsplit=1)`.
                 let probe = Object::from_static("");
-                if let Some(Object::Builtin(b)) = crate::builtins::lookup_method(&probe, "encode") {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["encoding", "errors"],
-                        crate::builtins::str_encode_leaf,
-                    );
-                }
-                if let Some(Object::Builtin(b)) = crate::builtins::lookup_method(&probe, "split") {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["?sep", "?maxsplit"],
-                        crate::builtins::str_split_kw_fast,
-                    );
-                }
-                if let Some(Object::Builtin(b)) = crate::builtins::lookup_method(&probe, "rsplit") {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["?sep", "?maxsplit"],
-                        crate::builtins::str_rsplit_kw_fast,
-                    );
-                }
-                if let Some(Object::Builtin(b)) =
-                    crate::builtins::lookup_method(&probe, "splitlines")
-                {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["?keepends"],
-                        crate::builtins::str_splitlines_kw_fast,
-                    );
-                }
+                register(
+                    &probe,
+                    "encode",
+                    &["encoding", "errors"],
+                    crate::builtins::str_encode_leaf,
+                );
+                register(
+                    &probe,
+                    "split",
+                    &["?sep", "?maxsplit"],
+                    crate::builtins::str_split_kw_fast,
+                );
+                register(
+                    &probe,
+                    "rsplit",
+                    &["?sep", "?maxsplit"],
+                    crate::builtins::str_rsplit_kw_fast,
+                );
+                register(
+                    &probe,
+                    "splitlines",
+                    &["?keepends"],
+                    crate::builtins::str_splitlines_kw_fast,
+                );
                 // `n.to_bytes(2, byteorder="big")`.
-                if let Some(Object::Builtin(b)) =
-                    crate::builtins::lookup_method(&Object::Int(0), "to_bytes")
-                {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["?length", "?byteorder", "*signed"],
-                        crate::builtins::int_to_bytes_kw_fast,
-                    );
-                }
+                register(
+                    &Object::Int(0),
+                    "to_bytes",
+                    &["?length", "?byteorder", "*signed"],
+                    crate::builtins::int_to_bytes_kw_fast,
+                );
                 // `b.decode(errors="replace")` of bytes and bytearrays.
                 for probe in [
                     Object::new_bytes(Vec::<u8>::new()),
                     Object::new_bytearray(Vec::new()),
                 ] {
-                    if let Some(Object::Builtin(b)) =
-                        crate::builtins::lookup_method(&probe, "decode")
-                    {
-                        leaf_builtins::register_fast_kw(
-                            &b,
-                            &["?encoding", "?errors"],
-                            crate::builtins::bytes_decode_kw_fast,
-                        );
-                    }
-                }
-                // `xs.sort(reverse=True)`, `xs.sort(key=None)`: keyword-only.
-                if let Some(Object::Builtin(b)) =
-                    crate::builtins::lookup_method(&Object::new_list(Vec::new()), "sort")
-                {
-                    leaf_builtins::register_fast_kw(
-                        &b,
-                        &["*key", "*reverse"],
-                        crate::seqiter::list_sort_kw_fast,
+                    register(
+                        &probe,
+                        "decode",
+                        &["?encoding", "?errors"],
+                        crate::builtins::bytes_decode_kw_fast,
                     );
                 }
+                // `xs.sort(reverse=True)`, `xs.sort(key=None)`: keyword-only.
+                register(
+                    &Object::new_list(Vec::new()),
+                    "sort",
+                    &["*key", "*reverse"],
+                    crate::seqiter::list_sort_kw_fast,
+                );
             });
             // `sorted(xs, reverse=True)`, `max(xs, default=0)` and
             // `round(x, ndigits=2)`, this interpreter's builtins.
@@ -79217,6 +79247,102 @@ impl Interpreter {
             let arity = Self::leaf_bind_keywords(f, code, stored, extra, kws, &mut ptrs)?;
             self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
         })
+    }
+
+    /// A call of the placeholder-free `functools.partial` `inst` over
+    /// `extra` whose function is a native one with a registered keyword
+    /// half (`partial(round, ndigits=2)`, `partial(sorted, key=len)`,
+    /// `partial(s.split, sep=",")`): see [`Self::partial_native_kw_with`].
+    pub(crate) fn partial_native_kw(
+        inst: &crate::types::PyInstance,
+        extra: &[Object],
+    ) -> Option<Object> {
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+            Self::partial_native_kw_with(func, stored, kw, extra)
+        })
+    }
+
+    /// A partial's call (its function `func`, stored positionals `stored`
+    /// and stored keywords `kw`, the call's positionals `extra`) of a
+    /// native function or bound native method registered with a keyword
+    /// half ([`leaf_builtins::register_fast_kw`]): the stored keywords bind
+    /// to its parameters by name, as a keyword call of it binds them
+    /// ([`Self::core_native_kw_call`]), and the half runs on the arguments
+    /// where they are. The native `__call__` built the keywords' `String`
+    /// pairs and made the general call (7,500 instructions for
+    /// `partial(round, ndigits=2)(x)` against CPython's 3,700). `None`,
+    /// nothing done, for a partial without stored keywords, for keywords
+    /// that don't bind, and for anything the half declines (errors
+    /// included: the full call raises them). The caller checks for
+    /// observers.
+    pub(crate) fn partial_native_kw_with(
+        func: &Object,
+        stored: &[Object],
+        kw: &DictData,
+        extra: &[Object],
+    ) -> Option<Object> {
+        let positional = |i: usize| {
+            if i < stored.len() {
+                stored.get(i)
+            } else {
+                extra.get(i - stored.len())
+            }
+        };
+        // (`skip`: the positionals the receiver takes, one for a type's
+        // method, `partial(str.split, sep=",")`.)
+        let (b, recv, skip) = match func {
+            Object::Builtin(b) if !b.binds_instance => (b, None, 0),
+            Object::Builtin(b) => (b, Some(positional(0)?), 1),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Builtin(b) => (b, Some(&bm.receiver), 0),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let kwc = kw.len();
+        let argc = stored.len() + extra.len() - skip;
+        if kwc == 0 || argc + kwc > KW_MAX {
+            return None;
+        }
+        let (params, fast) = leaf_builtins::fast_kw(b)?;
+        // Bitwise views of the stored keywords' names and values, never
+        // dropped: the binding and the half read them, and nothing they
+        // run can reach the partial that holds them.
+        let mut names = [const { std::mem::MaybeUninit::<Object>::uninit() }; KW_MAX];
+        let mut vals: [*const Object; KW_MAX] = [std::ptr::null(); KW_MAX];
+        for ((slot, val), (k, v)) in names.iter_mut().zip(&mut vals).zip(kw.iter()) {
+            // SAFETY: a borrowed copy of a live key.
+            slot.write(unsafe { std::ptr::read(&raw const k.0) });
+            *val = v;
+        }
+        // SAFETY: the first `kwc` entries were written.
+        let names = unsafe { std::slice::from_raw_parts(names.as_ptr().cast::<Object>(), kwc) };
+        let (map, n) = Self::kw_bind_plan(params, names, argc)?;
+        let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; KW_MAX + 1];
+        let first = usize::from(recv.is_some());
+        if let Some(recv) = recv {
+            // SAFETY: a borrowed copy of the live receiver.
+            args[0].write(unsafe { std::ptr::read(recv) });
+        }
+        let unbound = Object::Unbound;
+        for (slot, &at) in args[first..].iter_mut().zip(&map[..n]) {
+            // (The plan's operand indices: the positionals from 2, the
+            // keyword values after them.)
+            let a: &Object = match (at as usize).wrapping_sub(2) {
+                _ if at == KW_UNBOUND => &unbound,
+                i if i < argc => positional(i + skip)?,
+                // SAFETY: a live value of the stored dict.
+                i => unsafe { &*vals[i - argc] },
+            };
+            // SAFETY: a borrowed copy of a live argument (or of `Unbound`).
+            slot.write(unsafe { std::ptr::read(a) });
+        }
+        // SAFETY: the first `n + first` entries were written.
+        let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Object>(), n + first) };
+        fast(args)?.ok()
     }
 
     /// A keyword call (`p(x, c=1)`) of a placeholder-free
