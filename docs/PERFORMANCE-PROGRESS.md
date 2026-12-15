@@ -8421,6 +8421,40 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 83 (2026-12-15) came from sweeps of stdlib calls, small
+    whole programs and data-processing idioms. `pairwise()` and
+    `batched()` over a range's cursor drain at once as over a list's;
+    `enumerate()` over a `str`'s or range's cursor drains at once as
+    over a list's (in `list()`, `tuple()` and `dict()`); a bulk `zip`
+    takes range and `str` sources beside lists, tuples and tables; and
+    `dict(zip(a, b))` over such sources takes its pairs from that bulk
+    drain, where it stepped both sources a pair at a time.
+    `list(map(list, zip(*rows)))` (the transpose) and `map(tuple, ...)`
+    over an adapter whose items are always tuples drain at once, a
+    `zip`'s rows made lists straight off its sources.
+    `filter(str.isdigit, words)` and the other `str` predicates drain
+    at once over exact strs, as `filter(None, xs)` does. A step of
+    `enumerate(reversed(xs))` reads the item in place. A call site whose
+    leaf builtin varies from call to call (`ops[name](a, b)` over
+    `operator` functions) asks each callee's own kind, where it went
+    through every lane and settled the site anew each call.
+    Instructions, before, after (CPython 3.14): `list(pairwise(range(20)))`
+    14,519, 8,086 (7,299); `list(enumerate(s, 1))` of eight characters
+    8,048, 4,423 (3,822); `tuple(zip(xs, s))` of eight 11,525, 6,753
+    (4,929); `list(map(list, zip(*m)))` of an eight-by-eight matrix
+    23,423, 13,220 (12,016); `list(filter(str.isdigit, words))` of ten
+    7,766, 4,943 (3,715); a comprehension over `enumerate(reversed(xs))`
+    of 40 32,577, 26,960 (19,794); `dict(zip(d.values(), d.keys()))` of
+    30 entries 27,067, 23,329 (17,134); 20 calls of `ops[name](acc, i)`
+    18,872, 17,639 (15,266).
+    Still slow: a recursive `lru_cache` function at 1.45x (spread over
+    its lanes, about 1,540 instructions a call against 1,060),
+    `string.Template.substitute()` at 1.4x (the `re.sub` callback's
+    entry), `statistics.mean()` at 1.55x and a groupby over records at
+    1.4x (flat profiles), and an exception caught in a callee whose
+    handler can see it: each lazily running caller level then registers
+    and returns uncleanly, about 1,560 instructions a level
+    (`PurePosixPath(s).suffix` 1.27x, `contextlib.suppress` 1.55x).
   - Batch 82 (2026-12-15) came from an exception-idiom breakdown, a
     sweep of `functools.partial` call shapes and a 35-case sweep of
     class-heavy idioms. An `except E as name:` clause whose body never

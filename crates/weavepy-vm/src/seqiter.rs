@@ -973,7 +973,7 @@ impl Interpreter {
                     return Ok(true);
                 }
             }
-            if zip && zip_seq_bulk(l, out) {
+            if zip && zip_seq_bulk(l, out, false) {
                 return Ok(true);
             }
             // `map(f, xs, ys)` of a leaf builtin over two plain cursors
@@ -1846,6 +1846,19 @@ impl Interpreter {
             } if held.is_empty() && iters.len() == 2 => (iters[0].clone(), iters[1].clone()),
             _ => return None,
         };
+        // Sources whose rows all read with no code run (lists, tuples,
+        // ranges, strs, dicts and views over unchanged tables): at once.
+        if let Some(rows) = zip_collect(l) {
+            let pair = |row: Object| match &row {
+                Object::Tuple(t) if t.len() == 2 => Some((t[0].clone(), t[1].clone())),
+                _ => None,
+            };
+            // (A two-source zip's rows are pairs.)
+            return Some(Ok(rows
+                .into_iter()
+                .map(|row| pair(row).expect("a two-source zip's row"))
+                .collect()));
+        }
         let mut out = Vec::new();
         // (As the consumer draining the zip, a source's `StopIteration`
         // is its end: an instance iterator's `__next__` raises one.)
@@ -3408,6 +3421,12 @@ fn chain_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
 /// whose end step lets go of nothing that could run code: `None`, nothing
 /// taken, for any other.
 fn zip_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
+    zip_collect_as(l, false)
+}
+
+/// [`zip_collect`], each row a fresh list when `lists` (`map(list,
+/// zip(*rows))`, the transpose) where it would be a tuple.
+fn zip_collect_as(l: &PyLazyIter, lists: bool) -> Option<Vec<Object>> {
     // SAFETY: a read that runs no code; the view ends with the test.
     let LazyIterKind::Zip { iters, .. } = (unsafe { l.state.peek() })? else {
         return None;
@@ -3422,7 +3441,7 @@ fn zip_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         return None;
     }
     let mut out = Vec::new();
-    zip_seq_bulk(l, &mut out).then_some(out)
+    zip_seq_bulk(l, &mut out, lists).then_some(out)
 }
 
 pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
@@ -3645,6 +3664,32 @@ fn cursor_take_rest(source: &Object) -> Option<Vec<Object>> {
                 .get(*index..)
                 .map_or_else(Vec::new, <[Object]>::to_vec);
             *index += rest.len();
+            Some(rest)
+        }
+        // (`pairwise(range(n))`: the ints left, the cursor moved past them
+        // as stepping it would move it. A range too long to hold at once
+        // is the general step's.)
+        PyIterator::Range {
+            current,
+            stop,
+            step,
+        } => {
+            let (cur, stop, step) = (i128::from(*current), i128::from(*stop), i128::from(*step));
+            let left = match step {
+                s if s > 0 && cur < stop => (stop - 1 - cur) / s + 1,
+                s if s < 0 && cur > stop => (cur - 1 - stop) / -s + 1,
+                0 => return None,
+                _ => 0,
+            };
+            if left > 1 << 24 {
+                return None;
+            }
+            let end = i64::try_from(cur + left * step).ok()?;
+            // (Each item lies between the start and the stop: an i64.)
+            let rest = (0..left)
+                .map(|k| Object::Int((cur + k * step) as i64))
+                .collect();
+            *current = end;
             Some(rest)
         }
         _ => None,
@@ -5663,7 +5708,7 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
 /// more item from each source before the first exhausted one (dropped,
 /// as it drops them) and that one stepped to its end. Cloning items runs
 /// no code. `false`, touching nothing, for any other `zip`.
-fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
+fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>, lists: bool) -> bool {
     // The widest `zip` whose bookkeeping stays off the heap (a transpose,
     // `zip(*rows)`, has a source a row).
     const WIDTH: usize = 8;
@@ -5694,12 +5739,13 @@ fn zip_seq_bulk(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             &mut bases[..width],
             out,
             strict,
+            lists,
         )
     } else {
         let mut cells: Vec<Option<Rc<RefCell<PyIterator>>>> = vec![None; width];
         let mut left = vec![0usize; width];
         let mut bases = vec![std::ptr::null::<Object>(); width];
-        zip_rows_bulk(iters, &mut cells, &mut left, &mut bases, out, strict)
+        zip_rows_bulk(iters, &mut cells, &mut left, &mut bases, out, strict, lists)
     }
 }
 
@@ -5722,6 +5768,7 @@ fn zip_rows_bulk(
     bases: &mut [*const Object],
     out: &mut Vec<Object>,
     strict: bool,
+    lists: bool,
 ) -> bool {
     let width = iters.len();
     // How many items each source has left, the rows that makes, and where
@@ -5751,6 +5798,20 @@ fn zip_rows_bulk(
                 // SAFETY: as above.
                 bases[k] = unsafe { items.as_ptr().add(at) };
                 items.len() - at
+            }
+            // (A range's or `str`'s cursor: its items made up front, with
+            // the tables' copies, `zip(range(n), xs)`.)
+            Some(cur @ PyIterator::Range { .. }) => {
+                tables = true;
+                match cur.remaining() {
+                    Some(m) => m,
+                    None => return false,
+                }
+            }
+            Some(PyIterator::Str { s, index }) => {
+                tables = true;
+                s.get((*index).min(s.len())..)
+                    .map_or(0, |t| t.chars().count())
             }
             // (A dict's, view's or set's cursor over an unchanged table:
             // `zip(d, e)`, `zip(d.values(), d)`.)
@@ -5789,13 +5850,17 @@ fn zip_rows_bulk(
     }
     out.reserve(n);
     if tables {
-        zip_table_rows(iters, n, out);
+        zip_table_rows(iters, n, out, lists);
     } else {
         let bases = &*bases;
         for row in 0..n {
             // SAFETY: `row` is below every source's count of items left,
             // and nothing has run since they were read.
             let item = |k: usize| crate::clone_hot(unsafe { &*bases[k].add(row) });
+            if lists {
+                out.push(zip_list_row((0..width).map(item)));
+                continue;
+            }
             out.push(match width {
                 2 => Object::new_tuple_array([item(0), item(1)]),
                 3 => Object::new_tuple_array([item(0), item(1), item(2)]),
@@ -5812,6 +5877,11 @@ fn zip_rows_bulk(
         // SAFETY: the views above have ended; this runs no code.
         match unsafe { c.peek_mut() } {
             Some(PyIterator::List { index, .. } | PyIterator::Tuple { index, .. }) => *index += n,
+            Some(cur @ (PyIterator::Range { .. } | PyIterator::Str { .. })) => {
+                for _ in 0..n {
+                    cur.pure_skip();
+                }
+            }
             Some(other) => other.table_rest_skip(n),
             None => unreachable!("checked above"),
         }
@@ -5842,12 +5912,20 @@ fn zip_rows_bulk(
     true
 }
 
+/// A `zip` row made a list (see [`zip_collect_as`]), tracked as a list
+/// display's is.
+fn zip_list_row(items: impl Iterator<Item = Object>) -> Object {
+    let obj = Object::new_list(items.collect());
+    crate::gc_trace::track(&obj);
+    obj
+}
+
 /// [`zip_rows_bulk`]'s `n` rows where a source is a table's cursor: each
 /// source's items from its position read in place, a table cursor's from
 /// the table's own entries, or (a reversed one, a table with removed
 /// entries in its list) the rows' worth copied out first. Reading either
 /// runs no code; the caller has checked every source.
-fn zip_table_rows(iters: &[Object], n: usize, out: &mut Vec<Object>) {
+fn zip_table_rows(iters: &[Object], n: usize, out: &mut Vec<Object>, lists: bool) {
     let width = iters.len();
     fn cursor(src: &Object) -> Option<&PyIterator> {
         match src {
@@ -5860,6 +5938,26 @@ fn zip_table_rows(iters: &[Object], n: usize, out: &mut Vec<Object>) {
         .iter()
         .map(|src| match cursor(src) {
             Some(PyIterator::List { .. } | PyIterator::Tuple { .. }) => None,
+            Some(&PyIterator::Range {
+                current,
+                stop,
+                step,
+            }) => {
+                let mut cur = PyIterator::Range {
+                    current,
+                    stop,
+                    step,
+                };
+                Some((0..n).map_while(|_| cur.pure_next()).collect())
+            }
+            Some(PyIterator::Str { s, index }) => {
+                let mut at = *index;
+                Some(
+                    (0..n)
+                        .map_while(|_| crate::object::str_cursor_step(s, &mut at))
+                        .collect(),
+                )
+            }
             Some(other) if other.table_view().is_some() => None,
             Some(other) => other.table_rest_upto(n),
             None => None,
@@ -5887,6 +5985,10 @@ fn zip_table_rows(iters: &[Object], n: usize, out: &mut Vec<Object>) {
             ZipSrc::Seq(xs) => xs[row].clone(),
             ZipSrc::Table(view) => view.get(row),
         };
+        if lists {
+            out.push(zip_list_row((0..width).map(item)));
+            continue;
+        }
         out.push(match width {
             2 => Object::new_tuple_array([item(0), item(1)]),
             3 => Object::new_tuple_array([item(0), item(1), item(2)]),
@@ -6538,6 +6640,79 @@ pub(crate) fn builtin_ctor_pure(cls: &Rc<TypeObject>, args: &[Object]) -> Option
     cls.pure_new.get()?(cls, args)
 }
 
+/// [`builtin_ctor_arms`]' `list(map(list, zip(*rows)))` (the transpose;
+/// the tuple when `tuple`): `map(list, src)` or `map(tuple, src)` over an
+/// adapter whose items are always exact tuples (`zip`, `pairwise`,
+/// `batched`, the combinatoric machines) and whose whole drain runs no
+/// code (see [`lazy_collect`]), each row made a list (or kept), as the
+/// conversions would make it. `None`, nothing consumed, for anything else.
+fn map_rows_pure(l: &Rc<PyLazyIter>, tuple: bool, bt: &BuiltinTypes) -> Option<Object> {
+    // SAFETY: a read that runs no code, ending with the match.
+    let (to_list, src) = match unsafe { l.state.peek() }? {
+        LazyIterKind::Map {
+            func: Object::Type(t),
+            iters,
+            ..
+        } => match iters.as_slice() {
+            [Object::LazyIter(src)] if Rc::ptr_eq(t, &bt.list_) => (true, src.clone()),
+            [Object::LazyIter(src)] if Rc::ptr_eq(t, &bt.tuple_) => (false, src.clone()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // SAFETY: as above.
+    if !matches!(
+        unsafe { src.state.peek() }?,
+        LazyIterKind::Zip { .. }
+            | LazyIterKind::Pairwise { .. }
+            | LazyIterKind::Batched { .. }
+            | LazyIterKind::Product { .. }
+            | LazyIterKind::Permutations { .. }
+            | LazyIterKind::Combinations { .. }
+            | LazyIterKind::Cwr { .. }
+    ) || crate::stdlib::tracemalloc_real::is_tracking()
+        || crate::gc_trace::auto_collect_due()
+    {
+        return None;
+    }
+    // (A `zip`'s rows made lists straight off its sources.)
+    // SAFETY: as above.
+    if to_list && matches!(unsafe { src.state.peek() }?, LazyIterKind::Zip { .. }) {
+        let rows = zip_collect_as(&src, true)?;
+        return Some(if tuple {
+            Object::new_tuple(rows)
+        } else {
+            let obj = Object::new_list(rows);
+            crate::gc_trace::track(&obj);
+            obj
+        });
+    }
+    let rows = lazy_collect(&src, false)?;
+    let out: Vec<Object> = if to_list {
+        rows.into_iter()
+            .map(|row| {
+                let items = match &row {
+                    Object::Tuple(t) => t.to_vec(),
+                    // (Unreachable: these adapters make tuples alone.)
+                    _ => unreachable!("an adapter row is a tuple"),
+                };
+                let obj = Object::new_list(items);
+                crate::gc_trace::track(&obj);
+                obj
+            })
+            .collect()
+    } else {
+        rows
+    };
+    Some(if tuple {
+        Object::new_tuple(out)
+    } else {
+        let obj = Object::new_list(out);
+        crate::gc_trace::track(&obj);
+        obj
+    })
+}
+
 /// [`builtin_ctor_arms`]' `list(map(T, xs))` (or the tuple when `tuple`)
 /// of a builtin type `T` with a pure constructor over a list's or tuple's
 /// own cursor: every remaining item converted by the constructor before
@@ -7147,6 +7322,9 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
         let tuple = Rc::ptr_eq(cls, &bt.tuple_);
         if tuple || Rc::ptr_eq(cls, &bt.list_) {
             if let Some(v) = map_type_cursor_pure(l, tuple) {
+                return Some(v);
+            }
+            if let Some(v) = map_rows_pure(l, tuple, bt) {
                 return Some(v);
             }
         }
@@ -9157,8 +9335,35 @@ pub(crate) fn enumerate_seq_take(it: &Object) -> Option<(i64, Vec<Object>)> {
     else {
         return None;
     };
+    // (A count this near the machine's end may pass it: the general step
+    // carries it on as a big int.)
+    if *count > i64::MAX - (1 << 48) {
+        return None;
+    }
     let mut src = inner.try_borrow_mut().ok()?;
-    let rest: Vec<Object> = match &*src {
+    // (A `str`'s or range's cursor steps as its items are taken.)
+    let mut stepped = false;
+    let rest: Vec<Object> = match &mut *src {
+        PyIterator::Str { s, index } => {
+            stepped = true;
+            let mut out = Vec::with_capacity(s.len().saturating_sub(*index));
+            while let Some(v) = crate::object::str_cursor_step(s, index) {
+                out.push(v);
+            }
+            out
+        }
+        cur @ PyIterator::Range { .. } => {
+            let n = cur.remaining()?;
+            if n > 1 << 24 {
+                return None;
+            }
+            stepped = true;
+            let mut out = Vec::with_capacity(n);
+            while let Some(v) = cur.pure_next() {
+                out.push(v);
+            }
+            out
+        }
         PyIterator::List {
             items,
             index,
@@ -9177,6 +9382,7 @@ pub(crate) fn enumerate_seq_take(it: &Object) -> Option<(i64, Vec<Object>)> {
     let start = *count;
     *count = count.checked_add(i64::try_from(rest.len()).ok()?)?;
     match &mut *src {
+        _ if stepped => {}
         PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } => *index += rest.len(),
         other => other.table_rest_skip(rest.len()),
     }
@@ -9274,11 +9480,17 @@ pub(crate) fn enumerate_pure_pair(it: &Object) -> Option<(Object, Object)> {
             .and_then(|xs| xs.get(*index))
             .map(crate::clone_hot),
         PyIterator::Tuple { items, index } => items.get(*index).map(crate::clone_hot),
+        // (`enumerate(reversed(xs))`: the item below, read in place.)
+        PyIterator::Reversed { items, index, .. } if *index >= 0 => unsafe { items.peek() }
+            .and_then(|xs| xs.get(*index as usize))
+            .map(crate::clone_hot),
         _ => None,
     };
     if let Some(v) = item {
-        if let PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } = src {
-            *index += 1;
+        match src {
+            PyIterator::List { index, .. } | PyIterator::Tuple { index, .. } => *index += 1,
+            PyIterator::Reversed { index, .. } => *index -= 1,
+            _ => {}
         }
         let i = std::mem::replace(count, next);
         return Some((Object::Int(i), v));
@@ -9344,6 +9556,11 @@ fn filter_seq_bulk(func: &Object, source: &Object, out: &mut Vec<Object>) -> boo
     let Object::Iter(c) = source else {
         return false;
     };
+    // `filter(str.isdigit, words)`: one of `str`'s own predicates over
+    // exact strs.
+    if let (false, Object::Builtin(b)) = (plain, func) {
+        return str_predicate(b) && filter_seq_str_predicate(b, c, out);
+    }
     if !plain {
         return false;
     }
@@ -9376,6 +9593,74 @@ fn filter_seq_bulk(func: &Object, source: &Object, out: &mut Vec<Object>) -> boo
     }
     // (The step that finds the end, so the cursor records its exhaustion;
     // what that releases holds only scalars and strings.)
+    if let Ok(mut cursor) = c.try_borrow_mut() {
+        let end = cursor.next_value();
+        drop(cursor);
+        drop(end);
+    }
+    true
+}
+
+/// Whether `b` is one of `str`'s own predicate methods, whose call on an
+/// exact `str` runs no code and answers a `bool`.
+fn str_predicate(b: &Rc<crate::object::BuiltinFn>) -> bool {
+    const NAMES: [&str; 12] = [
+        "isdigit",
+        "isalpha",
+        "isalnum",
+        "isspace",
+        "isupper",
+        "islower",
+        "isdecimal",
+        "isnumeric",
+        "isidentifier",
+        "istitle",
+        "isascii",
+        "isprintable",
+    ];
+    b.binds_instance
+        && NAMES.contains(&b.name)
+        && matches!(builtin_types().str_.lookup(b.name), Some(Object::Builtin(m)) if Rc::ptr_eq(&m, b))
+}
+
+/// [`filter_seq_bulk`] with the `str` predicate `b` over a plain list or
+/// tuple cursor whose items left are all exact strs: the items kept
+/// appended to `out` at once, the cursor stepped to its end and then past
+/// it. `false`, nothing consumed, for anything else.
+fn filter_seq_str_predicate(
+    b: &crate::object::BuiltinFn,
+    c: &Rc<RefCell<PyIterator>>,
+    out: &mut Vec<Object>,
+) -> bool {
+    {
+        // SAFETY: a view that runs no code (the predicates read their
+        // receiver alone) and ends in this block.
+        let Some((xs, idx)) = (unsafe { c.peek_mut() }).and_then(seq_cursor) else {
+            return false;
+        };
+        let Some(rest) = xs.get(*idx..) else {
+            return false;
+        };
+        if rest.is_empty() || !rest.iter().all(|x| matches!(x, Object::Str(_))) {
+            return false;
+        }
+        let mut keep = Vec::with_capacity(rest.len());
+        for x in rest {
+            match (b.call)(std::slice::from_ref(x)) {
+                Ok(Object::Bool(k)) => keep.push(k),
+                _ => return false,
+            }
+        }
+        out.extend(
+            rest.iter()
+                .zip(keep)
+                .filter(|(_, k)| *k)
+                .map(|(x, _)| x.clone()),
+        );
+        *idx = xs.len();
+    }
+    // (The step that finds the end, as `filter_seq_bulk`'s: what it
+    // releases holds only strs.)
     if let Ok(mut cursor) = c.try_borrow_mut() {
         let end = cursor.next_value();
         drop(cursor);

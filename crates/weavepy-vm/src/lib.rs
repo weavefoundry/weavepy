@@ -106237,6 +106237,15 @@ impl MethodSlot {
         }
     }
 
+    /// Whether this `CALL` site settled on some leaf builtin (a site whose
+    /// callee varies among leaves, `ops[name](a, b)`, asks each callee's
+    /// own kind where the memo names another).
+    #[inline]
+    fn holds_leaf(&self) -> bool {
+        // SAFETY: as `get`.
+        matches!(unsafe { &*self.0.get() }, (_, MethodSlotFn::Leaf(..)))
+    }
+
     /// [`Self::get_leaf`] by pointer identity.
     #[inline]
     fn get_leaf_ptr(&self, f: *const crate::object::BuiltinFn) -> Option<LeafKind> {

@@ -23657,7 +23657,15 @@ unsafe extern "C" fn h_call(
         // through to them untouched (an `isinstance` one isn't asked twice).
         let mut isinstance_declined = false;
         if let Object::Builtin(b) = &*base.add(start) {
-            let kind = ext.method_slot(pc).and_then(|s| s.get_leaf(b));
+            let slot = ext.method_slot(pc);
+            let mut kind = slot.and_then(|s| s.get_leaf(b));
+            // A site whose leaf callee varies call to call (`ops[name](a,
+            // b)` over `operator` functions): the callee's own kind, the
+            // memo left to the first (each call otherwise went through
+            // every lane below to settle the site anew, 360 instructions).
+            if kind.is_none() && slot.is_some_and(|s| s.holds_leaf()) {
+                kind = interp.leaf_call_kind(b);
+            }
             if matches!(kind, Some(LeafKind::Isinstance | LeafKind::Fast(_)))
                 && Rc::strong_count(b) > 1
                 && !st.sw.is_null()
