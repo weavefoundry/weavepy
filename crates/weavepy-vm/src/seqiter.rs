@@ -6818,14 +6818,24 @@ pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
             match view.kind {
                 K::Keys => gather(d.len(), d.keys().map(|k| &k.0)),
                 K::Values => gather(d.len(), d.values()),
-                K::Items => d
-                    .iter()
-                    .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
-                    .collect(),
+                K::Items => item_pairs(d.len(), d.iter()),
             }
         }
         _ => return None,
     })
+}
+
+/// A dict's `(key, value)` pairs, in a vector of the dict's length `len`.
+/// Cloning them runs no code.
+pub(crate) fn item_pairs<'a>(
+    len: usize,
+    it: impl Iterator<Item = (&'a DictKey, &'a Object)>,
+) -> Vec<Object> {
+    let mut out = Vec::with_capacity(len);
+    for (k, v) in it {
+        out.push(Object::new_tuple_array([k.0.clone(), v.clone()]));
+    }
+    out
 }
 
 /// The one-argument constructor of the builtin type `cls` for the plain
@@ -7973,21 +7983,23 @@ pub(crate) fn sorted_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeEr
         return None;
     };
     let reverse = plain_sort_flag(reverse)?;
+    // (Each copied whole, as `cloned_refs_vec` copies.)
+    use crate::object::cloned_refs_vec as gather;
     let mut v = match iterable {
-        Object::List(l) => l.try_borrow().ok()?.clone(),
+        Object::List(l) => crate::object::cloned_vec(&l.try_borrow().ok()?),
         Object::Tuple(t) => crate::object::cloned_vec(t),
         // A dict's keys, or a view's keys, values or `(key, value)` items,
         // in the dict's order (cloning them runs no code).
-        Object::Dict(d) => d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect(),
+        Object::Dict(d) => {
+            let d = d.try_borrow().ok()?;
+            gather(d.len(), d.keys().map(|k| &k.0))
+        }
         Object::DictView(view) => {
             let d = view.dict.try_borrow().ok()?;
             match view.kind {
-                crate::object::DictViewKind::Keys => d.keys().map(|k| k.0.clone()).collect(),
-                crate::object::DictViewKind::Values => d.values().cloned().collect(),
-                crate::object::DictViewKind::Items => d
-                    .iter()
-                    .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
-                    .collect(),
+                crate::object::DictViewKind::Keys => gather(d.len(), d.keys().map(|k| &k.0)),
+                crate::object::DictViewKind::Values => gather(d.len(), d.values()),
+                crate::object::DictViewKind::Items => item_pairs(d.len(), d.iter()),
             }
         }
         _ => return None,

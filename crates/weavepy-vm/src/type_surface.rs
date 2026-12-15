@@ -1377,6 +1377,34 @@ fn builtin(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>)
     }))
 }
 
+/// [`builtin`] for a slot method of the class `owner` shared between
+/// classes: called unbound (`list.__len__(x)`), it refuses a receiver that
+/// isn't an instance of `owner`, as CPython's slot wrappers do.
+fn owned_builtin(
+    name: &'static str,
+    owner: &Rc<TypeObject>,
+    f: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Object {
+    let owner = crate::sync::Rc::downgrade(owner);
+    Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |args: &[Object]| {
+            if let (Some(owner), Some(first)) = (owner.upgrade(), args.first()) {
+                let cls = crate::builtins::class_of(first);
+                if !Rc::ptr_eq(&cls, &owner) && !cls.is_subclass_of(&owner) {
+                    return Err(type_error(format!(
+                        "descriptor '{}' requires a '{}' object but received a '{}'",
+                        name, owner.name, cls.name
+                    )));
+                }
+            }
+            f(args)
+        }),
+        call_kw: None,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // callables: `__call__` (what `collections.abc.Callable`'s hook checks)
 // ---------------------------------------------------------------------------
@@ -1618,21 +1646,29 @@ fn install_container_protocols(bt: &BuiltinTypes) {
         &bt.range_,
     ];
     for ty in iterable {
-        insert_if_absent(ty, "__iter__", builtin("__iter__", obj_iter_builtin));
-        insert_if_absent(ty, "__len__", builtin("__len__", obj_len_builtin));
+        insert_if_absent(
+            ty,
+            "__iter__",
+            owned_builtin("__iter__", ty, obj_iter_builtin),
+        );
+        insert_if_absent(ty, "__len__", owned_builtin("__len__", ty, obj_len_builtin));
         insert_if_absent(
             ty,
             "__contains__",
-            builtin("__contains__", obj_contains_builtin),
+            owned_builtin("__contains__", ty, obj_contains_builtin),
         );
     }
     for ty in [&bt.dict_keys_, &bt.dict_values_, &bt.dict_items_] {
-        insert_if_absent(ty, "__iter__", builtin("__iter__", obj_iter_builtin));
-        insert_if_absent(ty, "__len__", builtin("__len__", obj_len_builtin));
+        insert_if_absent(
+            ty,
+            "__iter__",
+            owned_builtin("__iter__", ty, obj_iter_builtin),
+        );
+        insert_if_absent(ty, "__len__", owned_builtin("__len__", ty, obj_len_builtin));
         insert_if_absent(
             ty,
             "__contains__",
-            builtin("__contains__", obj_contains_builtin),
+            owned_builtin("__contains__", ty, obj_contains_builtin),
         );
         insert_if_absent(
             ty,

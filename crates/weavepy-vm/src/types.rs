@@ -306,6 +306,12 @@ pub(crate) enum Verdict {
     /// `hasattr(e, "__iter__")`). Recorded like
     /// [`Self::TypeAttrMissing`]; see `probed_miss_class`.
     ProbedMissing = 35,
+    /// An instance of the class answers `hasattr(x, name)` with `True`:
+    /// the default attribute access, and a function or builtin method the
+    /// class's MRO supplies under `name`, whose binding can't fail
+    /// (recorded after a full read found it; see
+    /// `Interpreter::do_hasattr_call`).
+    MethodPresent = 36,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

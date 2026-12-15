@@ -21721,7 +21721,7 @@ impl Interpreter {
                     .is_some_and(|m| m.keys().all(|k| matches!(k.0, Object::Str(_))))
             {
                 let out = frame.stack.pop()?;
-                let ops: Vec<Object> = frame.stack.drain(callee_slot..).collect();
+                let ops = pop_call_ex_operands(&mut frame.stack)?;
                 frame.pc = pc as u32 + 1;
                 frame.stack.push(out);
                 for o in ops {
@@ -21744,13 +21744,16 @@ impl Interpreter {
                 && unsafe { d.peek() }
                     .is_some_and(|m| m.keys().all(|k| matches!(k.0, Object::Str(_))))
             {
-                let args = [bm.receiver.clone(), mapping.clone()];
-                if let Some(Ok(v)) = crate::builtins::str_format_map_leaf(&args) {
-                    drop(args);
-                    let ops: Vec<Object> = frame.stack.drain(callee_slot..).collect();
+                let (Object::Str(template), Object::Dict(d)) = (&bm.receiver, mapping) else {
+                    return None;
+                };
+                if let Some(text) = str_format_map_plain(template, d) {
+                    let v = Object::from_str(text);
+                    let mapping = frame.stack.pop()?;
+                    let [callee, null, spread] = pop_call_ex_operands(&mut frame.stack)?;
                     frame.pc = pc as u32 + 1;
                     frame.stack.push(v);
-                    for o in ops {
+                    for o in [callee, null, spread, mapping] {
                         self.release(o);
                     }
                     return Some(Ok(()));
@@ -21803,7 +21806,9 @@ impl Interpreter {
         drop(items);
         // The operands leave the stack; one that dies queues its finalizer,
         // which runs before the next instruction.
-        let ops: Vec<Object> = frame.stack.drain(callee_slot..).collect();
+        let mapping = frame.stack.pop()?;
+        let [callee, null, spread] = pop_call_ex_operands(&mut frame.stack)?;
+        let ops = [callee, null, spread, mapping];
         frame.pc = pc as u32 + 1;
         let out = match r {
             Ok(v) => {
@@ -41321,6 +41326,12 @@ impl Interpreter {
         let [obj, name] = args else {
             return None;
         };
+        // (A method the class supplies, as `do_hasattr_call` notes it.)
+        if let (Object::Instance(inst), Object::Str(n)) = (obj, name) {
+            if method_present_known(inst, n) {
+                return Some(Ok(Object::Bool(true)));
+            }
+        }
         match Self::leaf_getattr_parts(obj, name, Some(&Object::Unbound), true)? {
             Object::Unbound => Some(Ok(Object::Bool(false))),
             _ => Some(Ok(Object::Bool(true))),
@@ -56410,13 +56421,12 @@ impl Interpreter {
             .filter(|m| !matches!(m, Object::Unbound))?;
         let d = self.thin_mapping_dict(&mapping, false)?;
         let d = d.try_borrow().ok()?;
+        // (Each copied whole, as `cloned_refs_vec` copies.)
+        use crate::object::cloned_refs_vec as gather;
         Some(match kind {
-            0 => d.keys().map(|k| k.0.clone()).collect(),
-            1 => d.values().cloned().collect(),
-            _ => d
-                .iter()
-                .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
-                .collect(),
+            0 => gather(d.len(), d.keys().map(|k| &k.0)),
+            1 => gather(d.len(), d.values()),
+            _ => crate::seqiter::item_pairs(d.len(), d.iter()),
         })
     }
 
@@ -56763,13 +56773,12 @@ impl Interpreter {
             Object::DictView(view) => {
                 use crate::object::DictViewKind as K;
                 let d = view.dict.borrow();
+                // (Each copied whole, as `cloned_refs_vec` copies.)
+                use crate::object::cloned_refs_vec as gather;
                 Ok(match view.kind {
-                    K::Keys => d.keys().map(|k| k.0.clone()).collect(),
-                    K::Values => d.values().cloned().collect(),
-                    K::Items => d
-                        .iter()
-                        .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
-                        .collect(),
+                    K::Keys => gather(d.len(), d.keys().map(|k| &k.0)),
+                    K::Values => gather(d.len(), d.values()),
+                    K::Items => crate::seqiter::item_pairs(d.len(), d.iter()),
                 })
             }
             Object::Generator(_) | Object::Instance(_) => {
@@ -58914,6 +58923,13 @@ impl Interpreter {
                 crate::builtins::wstr_attr_get(&args[0], &args[1]).is_some(),
             ));
         }
+        // A method the class supplies, found by an earlier read under the
+        // class's current version: present, with no bound method made.
+        if let Object::Instance(inst) = &args[0] {
+            if method_present_known(inst, &name) {
+                return Ok(Object::Bool(true));
+            }
+        }
         if attr_certainly_missing(&args[0], &name)
             || matches!(&args[0], Object::Type(t) if type_attr_certainly_missing(t, &name))
         {
@@ -58949,6 +58965,9 @@ impl Interpreter {
             Ok(_) => {
                 if let Some(c) = present_class {
                     c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, false);
+                }
+                if let Object::Instance(inst) = &args[0] {
+                    note_method_present(inst, &name);
                 }
                 Ok(Object::Bool(true))
             }
@@ -66426,10 +66445,7 @@ impl Interpreter {
             } else {
                 match &items[k] {
                     Object::Str(s) => out.push_str(s),
-                    Object::Int(v) => {
-                        use std::fmt::Write as _;
-                        let _ = write!(out, "{v}");
-                    }
+                    Object::Int(v) => out.push_str(itoa::Buffer::new().format(*v)),
                     obj => match self.stringify(obj, globals) {
                         Ok(text) => out.push_str(&text),
                         Err(e) => return Some(Err(e)),
@@ -67256,6 +67272,13 @@ impl Interpreter {
             return Some(false);
         }
         for (x, y) in xs.iter().zip(ys) {
+            // (Two machine ints, the commonest pair, settled in line.)
+            if let (Object::Int(p), Object::Int(q)) = (x, y) {
+                if p == q {
+                    continue;
+                }
+                return Some(false);
+            }
             if x.is_same(y) {
                 continue;
             }
@@ -94520,6 +94543,35 @@ fn payload_class_misses(payload: &Object, name: &str) -> bool {
 /// with no class attribute of that name and none in its `__dict__`. A
 /// `getattr` default or `hasattr` then needs no exception at all. Dunder
 /// names, which the lookup special-cases, never qualify.
+/// Record, for `hasattr`, that `inst`'s class supplies `name` as a method
+/// whose binding can't fail (a Python function or a builtin method), under
+/// the default attribute access: every instance of the class then has the
+/// attribute (its own dictionary can only shadow it), for as long as the
+/// class's version stands (see `Verdict::MethodPresent`).
+/// Whether [`note_method_present`] recorded `name` for `inst`'s class under
+/// its current version.
+#[inline]
+fn method_present_known(inst: &crate::types::PyInstance, name: &str) -> bool {
+    inst.c_body.get() == 0
+        && inst
+            .cls()
+            .verdict_cached(crate::types::Verdict::MethodPresent, name)
+            == Some(true)
+}
+
+fn note_method_present(inst: &crate::types::PyInstance, name: &str) {
+    let cls = inst.cls();
+    if inst.c_body.get() != 0 || !Interpreter::default_getattribute(&cls) {
+        return;
+    }
+    match cls.lookup(name) {
+        Some(Object::Function(_)) => {}
+        Some(Object::Builtin(b)) if b.binds_instance => {}
+        _ => return,
+    }
+    cls.verdict_record(crate::types::Verdict::MethodPresent, name, true);
+}
+
 fn attr_certainly_missing(obj: &Object, name: &str) -> bool {
     default_lookup_misses(obj, name, false)
 }
@@ -96863,10 +96915,7 @@ pub(crate) fn str_format_map_impl(
                 let found = mapping.borrow().get(&crate::object::StrKey(field)).cloned();
                 match found {
                     Some(Object::Str(v)) => out.push_str(&v),
-                    Some(Object::Int(v)) => {
-                        use std::fmt::Write as _;
-                        let _ = write!(out, "{v}");
-                    }
+                    Some(Object::Int(v)) => out.push_str(itoa::Buffer::new().format(v)),
                     Some(v) => out.push_str(&format_via_spec(&v, "")?),
                     None => return Err(crate::error::key_error_object(Object::from_str(field))),
                 }
@@ -96891,6 +96940,90 @@ pub(crate) fn str_format_map_impl(
     Ok(out)
 }
 
+/// The callee, self-or-null and spread operands of a `CALL_FUNCTION_EX`
+/// at the top of `stack` (its mapping already taken), off the stack in
+/// stack order.
+fn pop_call_ex_operands(stack: &mut frame_slots::FrameStack) -> Option<[Object; 3]> {
+    let spread = stack.pop()?;
+    let null = stack.pop()?;
+    let callee = stack.pop()?;
+    Some([callee, null, spread])
+}
+
+/// [`str_format_map_impl`] of a template whose every field names a key of
+/// `mapping` outright (no attribute or index trailer, no nested field in
+/// its spec) holding a `str`, a number, a `bool` or `None`, whose
+/// formatting runs no code: the text, in one pass that looks each value up
+/// once. `None` for anything else, a missing key or a spec the value
+/// refuses, which the general engine raises.
+pub(crate) fn str_format_map_plain(
+    template: &str,
+    mapping: &Rc<RefCell<DictData>>,
+) -> Option<String> {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len() + 16);
+    let (mut i, mut lit) = (0, 0);
+    while let Some(off) = memchr::memchr2(b'{', b'}', &bytes[i..]) {
+        let at = i + off;
+        out.push_str(&template[lit..at]);
+        let doubled = bytes.get(at + 1) == Some(&bytes[at]);
+        if doubled || bytes[at] == b'}' {
+            if !doubled {
+                return None;
+            }
+            out.push(char::from(bytes[at]));
+            i = at + 2;
+            lit = i;
+            continue;
+        }
+        let (field, end) = scan_format_field(bytes, at + 1).ok()?;
+        let fb = field.as_bytes();
+        let name_len = fb
+            .iter()
+            .position(|&c| matches!(c, b'.' | b'[' | b'!' | b':'))
+            .unwrap_or(fb.len());
+        if name_len == 0
+            || fb[0].is_ascii_digit()
+            || matches!(fb.get(name_len), Some(b'.' | b'['))
+            || fb[name_len..].contains(&b'{')
+        {
+            return None;
+        }
+        let name = &field[..name_len];
+        let v = {
+            // SAFETY: a read that runs no code, ended before the rendering
+            // below borrows.
+            let m = unsafe { mapping.peek() }?;
+            // (A probe by the name's bytes, with no key built; a stored key
+            // that could equal it only through Python declines.)
+            let probe = crate::object::LeafNameProbe::new(name, crate::object::py_str_hash(name));
+            let v = m.get(&probe).cloned();
+            if probe.saw_exotic() {
+                return None;
+            }
+            v?
+        };
+        match &v {
+            Object::Str(s) if name_len == fb.len() => out.push_str(s),
+            Object::Int(n) if name_len == fb.len() => out.push_str(itoa::Buffer::new().format(*n)),
+            Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None => {
+                if name_len == fb.len() {
+                    out.push_str(&format_via_spec(&v, "").ok()?);
+                } else {
+                    let mut auto_idx = 0;
+                    let r = render_format_field(field, &[], &[], &mut auto_idx, Some(mapping));
+                    out.push_str(&r.ok()?);
+                }
+            }
+            _ => return None,
+        }
+        i = end;
+        lit = i;
+    }
+    out.push_str(&template[lit..]);
+    Some(out)
+}
+
 fn utf8_seq_len(b: u8) -> usize {
     if b < 0x80 {
         1
@@ -96907,7 +97040,7 @@ fn utf8_seq_len(b: u8) -> usize {
 
 /// Scan from just past the opening `{` to the matching `}` at the
 /// same nesting depth. Returns the body and the index after the
-/// closing brace.
+/// closing brace. `bytes` are a `str`'s.
 fn scan_format_field(bytes: &[u8], start: usize) -> Result<(&str, usize), RuntimeError> {
     let mut depth = 0i32;
     // Inside a `[...]` index of the field *name*, every character is literal:
@@ -96915,17 +97048,21 @@ fn scan_format_field(bytes: &[u8], start: usize) -> Result<(&str, usize), Runtim
     // (test_str.test_format). Brace nesting only applies outside it.
     let mut in_index = false;
     let mut in_spec = false;
+    let mut in_conv = false;
     let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
             b'[' if !in_spec && !in_index && depth == 0 => in_index = true,
             b']' if in_index => in_index = false,
             b':' if !in_index && depth == 0 => in_spec = true,
+            b'!' if !in_index && depth == 0 => in_conv = true,
             b'{' if !in_index => depth += 1,
             b'}' if !in_index => {
                 if depth == 0 {
-                    let field = std::str::from_utf8(&bytes[start..i])
-                        .map_err(|_| value_error("invalid utf-8 in format field"))?;
+                    // SAFETY: `bytes` are a `str`'s, and the field lies
+                    // between two ASCII braces: on character boundaries.
+                    let field = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
+                    debug_assert!(std::str::from_utf8(&bytes[start..i]).is_ok());
                     return Ok((field, i + 1));
                 }
                 depth -= 1;
@@ -96934,7 +97071,15 @@ fn scan_format_field(bytes: &[u8], start: usize) -> Result<(&str, usize), Runtim
         }
         i += 1;
     }
-    Err(value_error("Single '{' encountered in format string"))
+    // (A brace that ends the string is a lone one; a field cut short by the
+    // end isn't, and one cut short in its conversion or spec is unmatched.)
+    Err(value_error(if start >= bytes.len() {
+        "Single '{' encountered in format string"
+    } else if in_spec || in_conv {
+        "unmatched '{' in format spec"
+    } else {
+        "expected '}' before end of string"
+    }))
 }
 
 /// The interned name of a format field's `.attr` trailer: the last few
@@ -97533,7 +97678,6 @@ enum PercentArgs<'a> {
 /// `None` for anything else (the general path then renders it, or
 /// raises), including a mapping key the dictionary lacks.
 fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String> {
-    use std::fmt::Write as _;
     let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len() + 32);
     let (mut i, mut lit, mut next) = (0, 0, 0);
@@ -97567,9 +97711,7 @@ fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String>
         // `%r` of a plain value: its repr in place.
         if *bytes.get(k)? == b'r' {
             match v {
-                Object::Int(n) => {
-                    let _ = write!(out, "{n}");
-                }
+                Object::Int(n) => out.push_str(itoa::Buffer::new().format(*n)),
                 Object::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
                 Object::None => out.push_str("None"),
                 Object::Str(_) => out.push_str(&v.repr()),
@@ -97587,9 +97729,7 @@ fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String>
         }
         match (bytes.get(k)?, v) {
             (b's', Object::Str(s)) => out.push_str(s),
-            (b's' | b'd' | b'i', Object::Int(n)) => {
-                let _ = write!(out, "{n}");
-            }
+            (b's' | b'd' | b'i', Object::Int(n)) => out.push_str(itoa::Buffer::new().format(*n)),
             (b's', Object::Bool(b)) => out.push_str(if *b { "True" } else { "False" }),
             (b'd' | b'i', Object::Bool(b)) => out.push(if *b { '1' } else { '0' }),
             (b's', Object::None) => out.push_str("None"),
@@ -97615,7 +97755,6 @@ fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String>
 /// else: `#`, `*`, a length modifier, a non-finite `float`, another
 /// conversion or operand.
 fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object) -> Option<usize> {
-    use std::fmt::Write as _;
     let (mut left, mut zero, mut plus, mut space) = (false, false, false, false);
     loop {
         match *bytes.get(k)? {
@@ -97662,7 +97801,7 @@ fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object)
                 }
                 (b's', Object::None) => "None",
                 (b's', Object::Int(n)) => {
-                    let _ = write!(num, "{n}");
+                    num.push_str(itoa::Buffer::new().format(*n));
                     &num
                 }
                 (b'r', Object::Str(_)) => {
@@ -97686,7 +97825,7 @@ fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object)
                 Object::Int(n) => *n,
                 _ => i64::from(matches!(v, Object::Bool(true))),
             };
-            let _ = write!(num, "{}", n.unsigned_abs());
+            num.push_str(itoa::Buffer::new().format(n.unsigned_abs()));
             // A precision is the least number of digits.
             if let Some(p) = prec {
                 if num.len() < p {

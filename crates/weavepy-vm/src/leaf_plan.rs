@@ -114,6 +114,20 @@ pub(crate) fn compare(a: V, b: V, kind: CompareKind) -> Option<bool> {
 /// and strings, a nested tuple declining), so nothing runs.
 fn tuple_compare(s: &[Object], t: &[Object], kind: CompareKind) -> Option<bool> {
     for (x, y) in s.iter().zip(t) {
+        // (Two machine ints, the commonest items, compared in place.)
+        if let (Object::Int(a), Object::Int(b)) = (x, y) {
+            if a == b {
+                continue;
+            }
+            return Some(match kind {
+                CompareKind::Eq => false,
+                CompareKind::NotEq => true,
+                CompareKind::Lt => a < b,
+                CompareKind::LtE => a <= b,
+                CompareKind::Gt => a > b,
+                CompareKind::GtE => a >= b,
+            });
+        }
         if std::ptr::eq(x, y) {
             continue;
         }

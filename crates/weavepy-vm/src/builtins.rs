@@ -14917,71 +14917,7 @@ pub(crate) fn str_format_map_leaf(args: &[Object]) -> Option<Result<Object, Runt
     let [Object::Str(template), Object::Dict(d)] = args else {
         return None;
     };
-    // SAFETY: a read that runs no code, ended before the engine borrows.
-    let m = unsafe { d.peek() }?;
-    if !format_map_fields_plain(template, |name| {
-        // (A probe by the name's bytes, with no key built; a stored key
-        // that could equal it only through Python declines.)
-        let probe = crate::object::LeafNameProbe::new(name, crate::object::py_str_hash(name));
-        let v = m.get(&probe);
-        if probe.saw_exotic() {
-            return None;
-        }
-        v.map(|v| {
-            matches!(
-                v,
-                Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
-            )
-        })
-    }) {
-        return None;
-    }
-    let out = crate::str_format_map_impl(template, d).ok()?;
-    Some(Ok(Object::from_str(out)))
-}
-
-/// Whether every replacement field of `template` names a key outright
-/// (no attribute or index trailer, no nested field in its spec) whose
-/// value `plain` finds plain: `Some(true)` for a plain value, `Some(false)`
-/// for any other, `None` for a missing key (the full call raises it).
-fn format_map_fields_plain(template: &str, plain: impl Fn(&str) -> Option<bool>) -> bool {
-    let b = template.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
-            b'{' => {
-                let start = i + 1;
-                let Some(len) = b[start..]
-                    .iter()
-                    .position(|&c| matches!(c, b'.' | b'[' | b'!' | b':' | b'}' | b'{'))
-                else {
-                    return false;
-                };
-                let end = start + len;
-                if !matches!(b[end], b'!' | b':' | b'}') {
-                    return false;
-                }
-                let name = &template[start..end];
-                if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
-                    return false;
-                }
-                if plain(name) != Some(true) {
-                    return false;
-                }
-                // The conversion and spec, with no nested field.
-                let Some(close) = b[end..].iter().position(|&c| matches!(c, b'}' | b'{')) else {
-                    return false;
-                };
-                if b[end + close] == b'{' {
-                    return false;
-                }
-                i = end + close + 1;
-            }
-            _ => i += 1,
-        }
-    }
-    true
+    crate::str_format_map_plain(template, d).map(|out| Ok(Object::from_str(out)))
 }
 
 fn str_format_map(args: &[Object]) -> Result<Object, RuntimeError> {

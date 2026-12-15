@@ -8421,6 +8421,43 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 81 (2026-12-15) came from wall-time sweeps of sequence
+    comparisons, a breakdown of the battery's threading case and a
+    70-case idiom sweep. Comparing two tuples or lists item by item
+    (`t1 == t2`, `xs < ys`, and the compiled pure-leaf comparison)
+    settles a pair of machine ints first, where each pair went through
+    the identity test and the general equality. `hasattr(x, name)` of a
+    method that an instance's class supplies, under the default
+    attribute access, is remembered for the class's version once a full
+    read finds it, and answers without the miss test or a bound method
+    made (`Condition.__init__` asks it three times of the lock it
+    wraps). `list(d.items())`, `sorted()` of a list, a dict or a view,
+    and the mapping-mixin and view drains copy their entries into a
+    vector of the dict's length. `str.format_map(d)` and
+    `template.format(**d)` render their fields in one pass that looks
+    each value up once, where a check pass looked every field up first,
+    and the call's operands leave the stack without a vector;
+    `%`-formatting and `str.format` write an int's digits directly,
+    where they went through Rust's general formatting machinery.
+    Container slot methods called unbound (`list.__len__(x)`,
+    `dict.__iter__(x)`) now refuse a receiver of another class, as
+    CPython's slot wrappers do, and a format field cut short by the end
+    of the string raises CPython's message for where it stopped.
+    Container instructions, before, after (CPython 3.14): `T == T` of
+    two 1,000-int tuples 28,728, 20,689 (69,272), and 3.89, 2.15
+    nanoseconds of wall time an item (3.08); `L == list(L)` 52,220,
+    42,408 (35,190); `hasattr(rlock, "_is_owned")` 3,150, 559 (903);
+    `threading.Condition(lock)` 18,431, 11,283 (7,015);
+    `list(d.items())` of 1,000 entries 189,491, 180,306 (217,388);
+    `"{a}-{b}".format(**d)` 4,684, 3,668 (3,594); `"{a}-{b}".format_map
+    (d)` 2,423, 1,667 (2,685); `"%s=%d" % ("k", 12345)` 1,318, 1,140
+    (1,828); `"%(a)s-%(b)s" % d` 1,821, 1,477 (2,362).
+    Still slow: `sys._getframe(1)` three calls deep at 4.2x (every
+    pending caller registers a shell and then returns through the slow
+    path, about 1,600 instructions an activation; `logging`'s
+    `findCaller` pays it on every record), `except E as e` at 2.1-2.3x
+    (the same registration), and the generator lifecycle at 2.0x,
+    spread over a dozen steps.
   - Batch 80 (2026-12-15) came from a third wall-time sweep of bulk
     operations, over sorting, mapping, reducing and object building.
     `sorted()` and `list.sort()` with a key that yields exact ints or
