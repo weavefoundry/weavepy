@@ -3448,6 +3448,19 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         };
         let name: &str = name;
         let cls = inst.cls_raw();
+        // `__dict__` of an instance whose class keeps the default member
+        // (`inspect.getattr_static`'s `_check_instance`, behind every
+        // `isinstance` against a runtime-checkable protocol): its managed
+        // dict, as a plain read gives it.
+        if name == "__dict__" {
+            if inst.native.get().is_some()
+                || inst.c_body.get() != 0
+                || !crate::Interpreter::managed_dict_attr(cls)
+            {
+                return None;
+            }
+            return Some(Ok(Object::Dict(inst.dict_shared())));
+        }
         // (Dunders may be the object's or a builtin base's own.)
         if name.starts_with("__") && name.ends_with("__")
             || inst.native.get().is_some()

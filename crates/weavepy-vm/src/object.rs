@@ -5213,6 +5213,11 @@ impl PartialEq for DictKey {
         // compared via Python `==` (`pd.IntervalIndex` dedup keys `(left,
         // right)` numpy pairs in a `set`).
         if key_needs_interp_eq(&self.0) || key_needs_interp_eq(&other.0) {
+            // Two plain weak references (a `WeakSet`'s probe and member)
+            // whose referents compare natively: no Python to run.
+            if let Some(eq) = crate::stdlib::weakref_real::plain_refs_eq(&self.0, &other.0) {
+                return eq;
+            }
             // Deferred-dispatch probe: report the need for a Python
             // comparison instead of running it under the table's borrow
             // (gh-140551: that user code may mutate the very dict being
@@ -13352,6 +13357,48 @@ impl PyIterator {
             }
             _ => None,
         }
+    }
+
+    /// The keys an `OrderedDict` key iterator (`iter(od)`, `reversed(od)`)
+    /// has left over an order unchanged since it was made, in the order
+    /// its steps yield them (step past them with [`Self::table_rest_skip`]):
+    /// `None` for any other iterator, or once the order or the dict
+    /// changed (its checked step's error).
+    pub(crate) fn odict_keys_rest(&self) -> Option<Vec<Object>> {
+        let PyIterator::DictKeys {
+            kind: DictViewKind::Keys,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(w),
+            reverse,
+            odict: Some(main),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if w.changed() {
+            return None;
+        }
+        // SAFETY: reads that run no code (the clones run none).
+        let (data, main) = unsafe { (d.peek()?, main.peek()?) };
+        if main.len() != *len || data.len() != *len {
+            return None;
+        }
+        let keys = |i: usize, n: usize| data.iter().skip(i).take(n).map(|(k, _)| k.0.clone());
+        Some(if *reverse {
+            let top = (*index).min(*len);
+            let mut out: Vec<Object> = Vec::with_capacity(top);
+            out.extend(keys(0, top));
+            out.reverse();
+            out
+        } else {
+            let left = len.saturating_sub(*index);
+            let mut out: Vec<Object> = Vec::with_capacity(left);
+            out.extend(keys(*index, left));
+            out
+        })
     }
 
     /// Step past the first `n` of the items [`Self::table_rest`] returned.

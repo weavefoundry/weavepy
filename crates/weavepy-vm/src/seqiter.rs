@@ -3015,11 +3015,26 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
             return Some((prev, new));
         }
         // A two-source `zip_longest` with an item left in each of two
-        // plain cursors (its ends, where the fill value comes in, are the
-        // general step's).
-        if let LazyIterKind::ZipLongest { iters, .. } = st {
-            if let [Some(a), Some(b)] = iters.as_slice() {
-                return cursor_pair(a, b);
+        // plain cursors, or in the one left after the other finished on an
+        // earlier step (beside the fill value, as `lazy_pure_next` pairs
+        // them). The step that finishes a source is the general step's.
+        if let LazyIterKind::ZipLongest {
+            iters, fillvalue, ..
+        } = st
+        {
+            match iters.as_slice() {
+                [Some(a), Some(b)] => return cursor_pair(a, b),
+                [Some(Object::Iter(a)), None] => {
+                    let x = cursor_peek(a)?;
+                    cursor_advance(a)?;
+                    return Some((x, fillvalue.clone()));
+                }
+                [None, Some(Object::Iter(b))] => {
+                    let y = cursor_peek(b)?;
+                    cursor_advance(b)?;
+                    return Some((fillvalue.clone(), y));
+                }
+                _ => return None,
             }
         }
         // A `product` of two pools (`for a, b in product(xs, ys)`): the

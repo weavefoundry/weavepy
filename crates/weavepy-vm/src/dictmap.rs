@@ -388,6 +388,10 @@ struct Holes {
     /// [`NO_PAIR`]: a walk by position continues from it, and a position
     /// just found by key is its entry again without a search.
     last: AtomicU64,
+    /// How many keys from past the front the table has moved to it (kept
+    /// across resets): the third such move opens room at the front (see
+    /// [`Table::move_to_front`]).
+    front_moves: u32,
 }
 
 impl Holes {
@@ -399,6 +403,7 @@ impl Holes {
             head: 0,
             first: usize::MAX,
             last: AtomicU64::new(NO_PAIR),
+            front_moves: 0,
         }
     }
 
@@ -2219,8 +2224,92 @@ impl<V: Vacant> Table<V> {
             self.insert_unique_hashed(hash, key, value);
             return;
         }
+        // A move to the front from past the first few keys, in a table
+        // that has made such moves before (`move_to_end(k, last=False)`
+        // in a loop): a lazy removal and a tombstone at the front filled.
+        if to == 0 && from > SHIFT_MAX && !self.is_small() {
+            let h = self.holes.get_or_insert_with(|| Box::new(Holes::new()));
+            h.front_moves = h.front_moves.saturating_add(1);
+            if h.front_moves > 2 || h.head != 0 {
+                self.move_to_front(from);
+                return;
+            }
+        }
         self.make_dense();
         self.rotate_index(from, to);
+    }
+
+    /// Move the key at position `i` (past the first) to the front, through
+    /// the tombstones kept there: the key leaves a tombstone (or closes
+    /// up) where it was and fills the last of the front run, so no other
+    /// entry moves. With no room at the front, [`Self::open_front`] makes
+    /// some first, a pass over the keys once per as many moves as half
+    /// the keys.
+    #[inline(never)]
+    fn move_to_front(&mut self, i: usize) {
+        let p = self.entry_of(i);
+        let hash = self.entries[p].hash;
+        let (key, value) = self.remove_entry(p, true);
+        if self.holes.as_deref().is_none_or(|h| h.head == 0) {
+            self.open_front();
+        }
+        let Some(h) = self.holes.as_deref_mut() else {
+            unreachable!("open_front keeps holes");
+        };
+        let t = h.head - 1;
+        h.unmark(t);
+        h.head = t;
+        self.dead -= 1;
+        // (Every tombstone left is in the front run: no rank is needed.)
+        if self.dead as usize == t {
+            h.first = usize::MAX;
+        }
+        self.entries[t] = Bucket { hash, key, value };
+        let m = mix(hash);
+        let mask = self.slot_mask();
+        let mut pos = (m >> self.shift) as usize;
+        while self.slot(pos) != 0 {
+            pos = (pos + 1) & mask;
+        }
+        self.set_slot(pos, (m & !IX_MASK) | (t as u64 + 1));
+    }
+
+    /// Close the table's gaps and put a run of tombstones, half as many
+    /// as the keys, ahead of them (room for [`Self::move_to_front`]), the
+    /// slot table rebuilt with room for half as many keys again behind
+    /// them (so the appends that follow don't close the run at once).
+    #[cold]
+    #[inline(never)]
+    fn open_front(&mut self) {
+        let keys = self.len();
+        let room = (keys / 2).max(SHIFT_MAX);
+        let mut entries = Vec::with_capacity(room + keys + keys / 2);
+        entries.resize_with(room, || Bucket {
+            hash: 0,
+            key: DictKey(Object::Unbound),
+            value: V::vacant(),
+        });
+        entries.extend(
+            std::mem::take(&mut self.entries)
+                .into_iter()
+                .filter(|b| !is_tomb(b)),
+        );
+        self.entries = entries;
+        self.dead = room as u32;
+        let words = self.entries.capacity().div_ceil(64).next_power_of_two();
+        let h = self.holes.get_or_insert_with(|| Box::new(Holes::new()));
+        h.reset();
+        if h.bits.len() < words {
+            h.bits.resize(words, 0);
+        }
+        h.bits[..room / 64].fill(u64::MAX);
+        if !room.is_multiple_of(64) {
+            h.bits[room / 64] |= (1u64 << (room % 64)) - 1;
+        }
+        h.head = room;
+        h.first = usize::MAX;
+        let n = slots_for(self.entries.len() + keys / 2).max(self.nslots());
+        self.rebuild_slots(n);
     }
 }
 
@@ -3144,6 +3233,56 @@ mod tests {
         }
     }
 
+    /// Moves to the front from deep in a large table go through the
+    /// tombstones kept at the front (no entry moves), and the order,
+    /// lookups and positions match a vector through appends and pops.
+    #[test]
+    fn front_moves_fill_the_front_room() {
+        let mut m = DictMap::new();
+        let mut model: Vec<i64> = (0..300).collect();
+        for &i in &model {
+            m.insert(k(i), Object::Int(i));
+        }
+        let mut fresh = 300;
+        let mut roomy = 0;
+        for step in 0..2000_usize {
+            let n = model.len();
+            let from = 17 + (step * 31) % (n - 17);
+            m.move_index(from, 0);
+            let e = model.remove(from);
+            model.insert(0, e);
+            // (The move that takes the last of the room leaves none; the
+            // next one opens more.)
+            if m.holes.as_deref().is_some_and(|h| h.head > 0) {
+                roomy += 1;
+            }
+            match step % 7 {
+                0 => {
+                    m.insert(k(fresh), Object::Int(fresh));
+                    model.push(fresh);
+                    fresh += 1;
+                }
+                3 => {
+                    let (key, _) = m.pop().expect("a key");
+                    assert_eq!(Some(int(&key.0)), model.pop());
+                }
+                _ => {}
+            }
+            if step % 97 == 0 {
+                check(&m);
+                let keys: Vec<i64> = m.keys().map(|k| int(&k.0)).collect();
+                assert_eq!(keys, model);
+            }
+        }
+        assert!(roomy > 1900, "front room used {roomy} times");
+        check(&m);
+        let keys: Vec<i64> = m.keys().map(|k| int(&k.0)).collect();
+        assert_eq!(keys, model);
+        for (i, &key) in model.iter().enumerate() {
+            assert_eq!(m.get_index_of(&k(key)), Some(i));
+        }
+    }
+
     /// Every operation, in a random order, against a plain vector of
     /// pairs: the same keys at the same positions throughout, whatever
     /// tombstones the table holds.
@@ -3221,11 +3360,13 @@ mod tests {
                     // to the front, anywhere.
                     12 | 13 if n > 0 => {
                         let from = rnd(n);
-                        // (A move that isn't to the end closes the gaps,
-                        // so it is the rare one.)
+                        // (A move anywhere but an end closes the gaps, so
+                        // it is the rare one; a move to the front goes
+                        // through the front room once a table has made a
+                        // few.)
                         let to = match rnd(60) {
-                            0 => 0,
-                            1 => rnd(n),
+                            0..=5 => 0,
+                            6 => rnd(n),
                             _ => n - 1,
                         };
                         m.move_index(from, to);

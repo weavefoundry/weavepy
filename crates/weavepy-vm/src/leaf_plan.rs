@@ -2880,6 +2880,31 @@ fn join(owned: &mut Owned, pieces: &[V]) -> Option<V> {
     )))
 }
 
+/// [`binary`] with a `bool` operand, which takes part as its int value
+/// (`(a > b) - (a < b)`, the comparison idiom a `cmp_to_key` function
+/// returns), except that two bools' `&`, `|` and `^` stay a `bool`, as
+/// Python's do.
+#[cold]
+#[inline(never)]
+fn bool_binary(a: V, b: V, kind: u8) -> Option<V> {
+    if let (V::B(x), V::B(y)) = (a, b) {
+        match kind {
+            k if k == BinOpKind::BitAnd as u8 => return Some(V::B(x & y)),
+            k if k == BinOpKind::BitOr as u8 => return Some(V::B(x | y)),
+            k if k == BinOpKind::BitXor as u8 => return Some(V::B(x ^ y)),
+            _ => {}
+        }
+    }
+    let int = |v: V| match v {
+        V::B(t) => V::I(i64::from(t)),
+        v => v,
+    };
+    match (int(a), int(b)) {
+        (x @ (V::I(_) | V::F(_)), y @ (V::I(_) | V::F(_))) => binary(x, y, kind),
+        _ => None,
+    }
+}
+
 pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {
     Some(match (a, b) {
         // `int / int` of operands a double holds exactly (at most `2**53`
@@ -2930,6 +2955,7 @@ pub(crate) fn binary(a: V, b: V, kind: u8) -> Option<V> {
                 (V::F(x), V::F(y)) => (x, y),
                 (V::I(x), V::F(y)) => (x as f64, y),
                 (V::F(x), V::I(y)) => (x, y as f64),
+                (V::B(_), _) | (_, V::B(_)) => return bool_binary(x, y, kind),
                 _ => return None,
             };
             // SAFETY: as the core loop's `BINARY_OP` arm (the compiler

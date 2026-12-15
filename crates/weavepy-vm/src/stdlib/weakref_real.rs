@@ -763,6 +763,35 @@ fn weakset_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::None))
 }
 
+/// `a == b` of two plain `weakref.ref`s (neither a subclass's instance)
+/// where it settles without running code, as `ref_type_eq` would decide
+/// it: two live references are equal as their referents are, here only
+/// referents that compare natively (no `__eq__` of their own); a dead one
+/// equals only itself. `None` for anything else (a `WeakSet`'s probe and
+/// members compare here, where a full `==` cost 4,800 instructions).
+pub(crate) fn plain_refs_eq(a: &Object, b: &Object) -> Option<bool> {
+    let (Object::Instance(x), Object::Instance(y)) = (a, b) else {
+        return None;
+    };
+    let ref_addr = REF_TYPE_ADDR.with(std::cell::Cell::get);
+    if std::ptr::from_ref(x.cls_raw()) as usize != ref_addr
+        || std::ptr::from_ref(y.cls_raw()) as usize != ref_addr
+    {
+        return None;
+    }
+    match (wrapper_referent(a)?, wrapper_referent(b)?) {
+        // (A referent's own `__eq__` runs even against itself, as
+        // CPython's `weakref_richcompare` calls it: the full comparison's.)
+        (Some(p), Some(q)) => {
+            if crate::object::key_needs_interp_eq(&p) || crate::object::key_needs_interp_eq(&q) {
+                return None;
+            }
+            Some(p.is_same(&q) || p.eq_value(&q))
+        }
+        _ => Some(a.is_same(b)),
+    }
+}
+
 fn wrapper_referent(obj: &Object) -> Option<Option<Object>> {
     let Object::Instance(inst) = obj else {
         return None;

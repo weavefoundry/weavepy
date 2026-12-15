@@ -8287,14 +8287,20 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
 /// elements, or of a dict's keys, taken with their stored hashes. `None`
 /// leaves the general path to it.
 fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
+    /// A key whose hash and equality with any other such key settle
+    /// natively, with no error: a plain scalar, or a (shallowly nested)
+    /// tuple of them (`set(pairs)`).
+    fn simple(v: &Object, depth: u32) -> bool {
+        match v {
+            Object::Int(_) | Object::Str(_) | Object::Float(_) | Object::Bool(_) | Object::None => {
+                true
+            }
+            Object::Tuple(t) => depth < 3 && t.iter().all(|x| simple(x, depth + 1)),
+            _ => false,
+        }
+    }
     fn build(items: &[Object]) -> Option<crate::object::SetData> {
-        let simple = |v: &Object| {
-            matches!(
-                v,
-                Object::Int(_) | Object::Str(_) | Object::Float(_) | Object::Bool(_) | Object::None
-            )
-        };
-        if !items.iter().all(simple) {
+        if !items.iter().all(|v| simple(v, 0)) {
             return None;
         }
         let mut out = crate::object::SetData::with_capacity_and_hasher(

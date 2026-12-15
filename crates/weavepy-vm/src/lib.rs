@@ -56911,9 +56911,12 @@ impl Interpreter {
                         }
                     }
                     // A dict's, view's or set's iterator over an unchanged
-                    // table (`list(reversed(d))`, `sorted(iter(d))`).
+                    // table (`list(reversed(d))`, `sorted(iter(d))`), or an
+                    // `OrderedDict`'s keys over an unchanged order
+                    // (`list(reversed(od))`).
                     other => other
                         .table_rest()
+                        .or_else(|| other.odict_keys_rest())
                         .inspect(|r| other.table_rest_skip(r.len())),
                 };
                 if let Some(rest) = rest {
@@ -102028,6 +102031,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // scanner constructor
             | "getcontext" | "fromkeys" | "_compare_digest" | "decompressobj"
             | "make_scanner"
+            // `_thread._ThreadHandle()` (`threading.Thread.__init__`'s
+            // fresh handle)
+            | "_ThreadHandle"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
             // struct

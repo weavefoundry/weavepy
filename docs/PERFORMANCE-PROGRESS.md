@@ -8421,6 +8421,46 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 85 (2026-12-15) came from sweeps of library idioms and a
+    second scaling sweep of 75 operations at two sizes. An
+    `OrderedDict.move_to_end(k, last=False)` loop moved every key ahead
+    of the one it moved: a table that makes such moves keeps a run of
+    tombstones at the front of its entries, half as many as its keys,
+    and a move fills the last of them, so no other entry moves (the run
+    is made again in one pass once used up). The leaf plans take bool
+    operands in arithmetic (a comparator's `(a > b) - (a < b)` under
+    `cmp_to_key`), where they declined and the callback ran its full
+    call. `object.__getattribute__(obj, "__dict__")` answers with the
+    instance's own dict where its class keeps the default member
+    (`inspect.getattr_static`'s `_check_instance`, behind every
+    `isinstance` against a runtime-checkable protocol). A loop over a
+    two-source `zip_longest` takes its pairs in place past the end of
+    the shorter source too, beside the fill value. Two plain weak
+    references compare natively as set and dict keys when their
+    referents compare natively (a `WeakSet`'s probe and member), where
+    each comparison was a full `==`. `set()` and `frozenset()` of a
+    list of tuples of scalars build in one native pass, as of scalars.
+    `list(reversed(od))` and `list(od)` of an `OrderedDict` copy its
+    keys at once while its order is unchanged. And
+    `_thread._ThreadHandle()` joins the natives compiled code calls in
+    place (`threading.Thread.__init__`). Instructions, before, after
+    (CPython 3.14): `move_to_end(k, last=False)` over every key of a
+    10,000-key `OrderedDict` about 227,000 a move, 1,489 (1,251), and
+    of a 100-key one 4,629, 1,491 (1,028); `sorted()` of eight ints by
+    `cmp_to_key` with that comparator 34,934, 12,750 (19,168);
+    `isinstance` against a protocol with a data member 72,644, 54,362
+    (24,026), and against a method-only one, missing, 46,627, 35,993
+    (24,078); a loop over `zip_longest` of 100 and 150 items 84,299,
+    50,759 (37,661); `WeakSet.add` and `discard` of one object 14,069,
+    10,057 (3,786); `set()` of 200 pairs 91,478, 60,485 (34,167), and
+    `frozenset()` 88,721, 52,924 (34,171); `list(reversed(od))` of 200
+    keys 85,965, 27,411 (47,424); `threading.Thread()` 36,014, 31,546
+    (21,281).
+    Still slow: `itertools.tee` branches at 4.3x (each step reads the
+    branch's `_core` and tries six other iterator kinds first);
+    `SimpleQueue.put` and `get` at 3.3x (a Python class whose native
+    methods read its fields each call); and `raise ... from e` inside a
+    handler at 2.3x, flat across the raise, catch and chaining.
   - Batch 84 (2026-12-15) came from breakdowns of the `typing`,
     `inspect` and `argparse` battery cases and a 63-case sweep of call
     shapes, run both interpreted and compiled. A `__getitem__` with a
