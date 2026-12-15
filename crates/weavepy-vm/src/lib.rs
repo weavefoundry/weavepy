@@ -57655,6 +57655,15 @@ impl Interpreter {
             // are scalars: an addition that could run code ends the hoist,
             // since it could store to the callback's fields.)
             if let Some(h) = self.lazy_map_leaf_hoist(l) {
+                // (`sum(map(len, xs))` while the total is a machine int:
+                // each item's length read where it stands.)
+                if let (crate::seqiter::MapCall::Leaf(LeafKind::Len, b), SumState::Int(acc)) =
+                    (&h.0, &mut total)
+                {
+                    if b.name == "len" && !b.binds_instance {
+                        crate::seqiter::sum_item_lens(&h.1, acc);
+                    }
+                }
                 let fixed = h.0.fixed();
                 while let Some(x) = self.lazy_map_leaf_step(&h) {
                     if fixed {

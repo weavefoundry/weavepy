@@ -3662,6 +3662,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let snapshot = self.vstack.clone();
         let (val, ty) = self.pop();
         let &(pin, _) = self.vstack.last().expect("comp append on empty stack");
+        // (A scalar into a list with room for it, in line, as
+        // `emit_list_append` takes it.)
+        let appended = self.inline_list_append(pin, val, ty);
         self.b
             .ins()
             .store(trusted, val, self.frame_ptr, OFF_RET_BITS);
@@ -3682,6 +3685,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let bad = self.b.ins().icmp_imm(IntCC::NotEqual, status, 0);
         let cont = self.guard(bad, pc, &snapshot);
         self.b.switch_to_block(cont);
+        if let Some(done) = appended {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
     }
 
     /// RFC 0065 WS5 — pinned-instance attribute read via

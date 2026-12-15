@@ -441,6 +441,11 @@ impl Interpreter {
             if let Some(n) = c.try_borrow().ok().and_then(|c| c.remaining()) {
                 out.reserve(n);
             }
+            // (`map(itemgetter(i), rows)` over tuples: each part read off
+            // the row where it stands.)
+            if let MapCall::Part(crate::PartShape::Index(i)) = how {
+                index_part_drain(c, *i, out);
+            }
         }
         loop {
             let v = match src {
@@ -3471,10 +3476,128 @@ pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
             }
         }
     }
+    // `product(xs, ys)`, likewise: the pairs left in two loops, each tuple
+    // copied whole from the pools.
+    if let LazyIterKind::Product {
+        pools,
+        indices,
+        started,
+        stopped,
+    } = st
+    {
+        if let [p, q] = pools.as_slice() {
+            if *stopped {
+                return Some(out);
+            }
+            let (np, nq) = (p.len(), q.len());
+            let resumable = indices.len() == 2 && indices[0] < np && indices[1] < nq;
+            if np > 0 && nq > 0 && (!*started || resumable) {
+                let (mut i, mut j) = match *started {
+                    false => (0, 0),
+                    true if indices[1] + 1 < nq => (indices[0], indices[1] + 1),
+                    true => (indices[0] + 1, 0),
+                };
+                if i < np {
+                    out.reserve(((np - i) * nq - j).min(1 << 16));
+                }
+                while i < np {
+                    while j < nq {
+                        let pair = crate::tuple_storage::TupleStorage::from_cloned_pair(
+                            std::slice::from_ref(&p[i]),
+                            std::slice::from_ref(&q[j]),
+                        );
+                        out.push(Object::Tuple(pair));
+                        j += 1;
+                    }
+                    j = 0;
+                    i += 1;
+                }
+                *started = true;
+                // (As the step that finds the end leaves them.)
+                indices.clear();
+                indices.extend([0, 0]);
+                *stopped = true;
+                return Some(out);
+            }
+        }
+    }
     while let Some(row) = machine_step(st)? {
         out.push(row);
     }
     Some(out)
+}
+
+/// `map(itemgetter(i), rows)`'s results while the rows left on the list's
+/// or tuple's cursor `c` are tuples that have an item at `i` (counted from
+/// the end when negative): each item cloned into `out` and its row taken,
+/// up to the first other row or the end (the general step goes on from
+/// there). Reading runs no code.
+fn index_part_drain(c: &RefCell<PyIterator>, i: i64, out: &mut Vec<Object>) {
+    fn take(items: &[Object], index: &mut usize, i: i64, out: &mut Vec<Object>) {
+        for row in items.get(*index..).unwrap_or_default() {
+            let Object::Tuple(t) = row else { return };
+            let k = if i < 0 { i + t.len() as i64 } else { i };
+            let Some(v) = usize::try_from(k).ok().and_then(|k| t.get(k)) else {
+                return;
+            };
+            out.push(v.clone());
+            *index += 1;
+        }
+    }
+    let Ok(mut c) = c.try_borrow_mut() else {
+        return;
+    };
+    match &mut *c {
+        PyIterator::List { items, index, .. } => {
+            if let Ok(items) = items.try_borrow() {
+                take(&items, index, i, out);
+            }
+        }
+        PyIterator::Tuple { items, index } => take(items, index, i, out),
+        _ => {}
+    }
+}
+
+/// `sum(map(len, xs))`'s items while their lengths read with no code run
+/// (an exact `str`, `list`, `tuple`, `dict`, `bytes`, set or frozenset):
+/// each length added to `acc` and the item taken off the list's or
+/// tuple's cursor `c`, up to the first other item, an overflow or the
+/// end (the general step goes on from there).
+pub(crate) fn sum_item_lens(c: &RefCell<PyIterator>, acc: &mut i64) {
+    fn plain_len(o: &Object) -> Option<usize> {
+        Some(match o {
+            Object::Str(s) => crate::object::str_char_len(s),
+            Object::Tuple(t) => t.len(),
+            Object::List(l) => l.try_borrow().ok()?.len(),
+            Object::Dict(d) => d.try_borrow().ok()?.len(),
+            Object::Bytes(b) => b.len(),
+            _ => return None,
+        })
+    }
+    let step = |items: &[Object], index: &mut usize, acc: &mut i64| {
+        for item in items.get(*index..).unwrap_or_default() {
+            let Some(n) = plain_len(item).and_then(|n| i64::try_from(n).ok()) else {
+                return;
+            };
+            let Some(sum) = acc.checked_add(n) else {
+                return;
+            };
+            *acc = sum;
+            *index += 1;
+        }
+    };
+    let Ok(mut c) = c.try_borrow_mut() else {
+        return;
+    };
+    match &mut *c {
+        PyIterator::List { items, index, .. } => {
+            if let Ok(items) = items.try_borrow() {
+                step(&items, index, acc);
+            }
+        }
+        PyIterator::Tuple { items, index } => step(items, index, acc),
+        _ => {}
+    }
 }
 
 /// How many `r`-combinations `n` items have, for a reservation (at most
@@ -7901,6 +8024,10 @@ fn sort_maybe_keyed(
     }
     let keys = native_sort_keys(v, key)?;
     let kind = plain_kind(&keys)?;
+    // (Int or str keys: the order sorted as compact pairs, then applied.)
+    if sort_permuted(v, &keys, kind, reverse).is_some() {
+        return Some(Ok(()));
+    }
     // Each item moves beside its key (its slot left `None`) and back after.
     let mut pairs: Vec<(Object, Object)> = Vec::with_capacity(v.len());
     for (k, item) in keys.into_iter().zip(v.iter_mut()) {
@@ -7919,6 +8046,62 @@ fn sort_maybe_keyed(
         *slot = item;
     }
     Some(sorted)
+}
+
+/// Sort `v` stably by `keys` (all exact ints, [`plain_kind`] 1, or all
+/// exact strs, kind 0), descending for `reverse` with equal keys still in
+/// their first order, as CPython's reversed sort leaves them: the pairs
+/// of each key and its item's place sorted (the place breaking ties, which
+/// makes the order unique, so an unstable sort gives the stable one), and
+/// the items then moved to their places. `None`, nothing moved, for any
+/// other kind. Comparing runs no code, and moving the items bitwise
+/// neither.
+fn sort_permuted(v: &mut [Object], keys: &[Object], kind: u8, reverse: bool) -> Option<()> {
+    let n = v.len();
+    if keys.len() != n || u32::try_from(n).is_err() {
+        return None;
+    }
+    let order: Vec<u32> = match kind {
+        1 => {
+            let mut p = Vec::with_capacity(n);
+            for (i, k) in keys.iter().enumerate() {
+                let Object::Int(x) = k else { return None };
+                p.push((*x, i as u32));
+            }
+            if reverse {
+                p.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            } else {
+                p.sort_unstable();
+            }
+            p.into_iter().map(|e| e.1).collect()
+        }
+        0 => {
+            let mut p = Vec::with_capacity(n);
+            for (i, k) in keys.iter().enumerate() {
+                let Object::Str(x) = k else { return None };
+                p.push((x.as_bytes(), i as u32));
+            }
+            if reverse {
+                p.sort_unstable_by(|a, b| b.0.cmp(a.0).then(a.1.cmp(&b.1)));
+            } else {
+                p.sort_unstable();
+            }
+            p.into_iter().map(|e| e.1).collect()
+        }
+        _ => return None,
+    };
+    let mut held: Vec<Object> = Vec::with_capacity(n);
+    // SAFETY: the items move out bitwise into `held`'s room, and each slot
+    // of `v` takes back the one `order` names: `order` is a permutation of
+    // `0..n`, so every item lands once, and nothing between can panic.
+    // `held` keeps length 0 and drops none of them.
+    unsafe {
+        std::ptr::copy_nonoverlapping(v.as_ptr(), held.as_mut_ptr(), n);
+        for (i, &j) in order.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(held.as_ptr().add(j as usize), v.as_mut_ptr().add(i), 1);
+        }
+    }
+    Some(())
 }
 
 /// Each item's key under `key` when computing it runs no code: `len` of a
@@ -9545,12 +9728,18 @@ impl Interpreter {
                     if b.binds_instance
                         && crate::builtins::method_memo_tag(&bm.receiver).is_some() =>
                 {
+                    // (The receiver first, then up to two arguments:
+                    // `iter(xs.pop, None)`, `starmap(d.get, pairs)`.)
+                    if args.len() > 2 {
+                        return None;
+                    }
                     let kind = admit(self.leaf_call_kind(b)?)?;
-                    let call = match args {
-                        [a] => [bm.receiver.clone(), a.clone()],
-                        _ => return None,
-                    };
-                    self.leaf_builtin_call(kind, b, &call)?.ok()
+                    let mut call = [const { Object::None }; 3];
+                    call[0] = bm.receiver.clone();
+                    for (slot, a) in call[1..].iter_mut().zip(args) {
+                        *slot = a.clone();
+                    }
+                    self.leaf_builtin_call(kind, b, &call[..=args.len()])?.ok()
                 }
                 // `d.get` of a dict subclass's instance that reads as its
                 // payload does (`max(counts, key=counts.get)`): the

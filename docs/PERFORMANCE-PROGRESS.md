@@ -8421,6 +8421,36 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 80 (2026-12-15) came from a third wall-time sweep of bulk
+    operations, over sorting, mapping, reducing and object building.
+    `sorted()` and `list.sort()` with a key that yields exact ints or
+    exact strs sort compact pairs of each key and its item's place (the
+    place breaking ties, so the order is the stable one, reversed as
+    CPython reverses) and then move the items to their places, where
+    32-byte pairs of key and item moved through every merge.
+    `sum(map(len, xs))` reads each length off the list's or tuple's
+    cursor while the total is a machine int, and `list(map(itemgetter(i),
+    rows))` reads each part off a row of tuples where it stands, without
+    taking and releasing the row. `operator.add`'s native half
+    concatenates two strs (`reduce(operator.add, strs)` made a full call
+    each step). `list(product(xs, ys))` of two pools builds its pairs in
+    two loops, each tuple copied whole. A builtin method bound to its
+    receiver takes zero or two arguments as a pure callback, as it took
+    one (`iter(xs.pop, None)`, `starmap(d.get, pairs)`).
+    The loop tier appends an int, float or bool to a comprehension's list
+    with room for it in line, as it appends one with `xs.append(v)`,
+    where every item called the append helper, and calls a leaf builtin
+    off its pin without counting a reference to it.
+    Container instructions, before, after (CPython 3.14):
+    `sorted(rows, key=itemgetter(0))` of 1,000 pairs 374,597, 312,708
+    (369,346), and 17.2, 11.4 nanoseconds of wall time an item (12.3);
+    `sum(map(len, strs))` of 1,000 strs 327,351, 29,323 (200,699);
+    `list(map(itemgetter(1), rows))` of 1,000 pairs 208,713, 44,658
+    (165,501); `reduce(operator.add, strs)` of 300 strs 419,112, 134,516
+    (191,765); `list(product(xs, ys))` of 992 pairs 319,333, 262,957
+    (222,319); `[x for x in xs]` of 1,000 ints in the loop tier 130,132,
+    107,464 (about 120,000); `[x * 2.5 for x in fs]` 127.1, 105.4 an
+    item (318.3).
   - Batch 79 (2026-12-15) came from wall-time sweeps of bulk operations
     over 1,000 items, which found operations that retire fewer
     instructions than CPython's yet run two to five times longer: an

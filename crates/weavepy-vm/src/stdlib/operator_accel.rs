@@ -389,6 +389,11 @@ fn binary_fast(args: &[Object], op: BinOpKind) -> Option<Result<Object, RuntimeE
         [a @ (Object::Int(_) | Object::Float(_)), b @ (Object::Int(_) | Object::Float(_))] => {
             Some(crate::binary_op(a, b, op))
         }
+        // `reduce(operator.add, strs)`: one allocation, no code run (a
+        // `str` owns no objects).
+        [Object::Str(x), Object::Str(y)] if matches!(op, B::Add) => Some(Ok(Object::Str(
+            crate::shared_value::SharedStr::concat_pair(x, y),
+        ))),
         _ => None,
     }
 }
