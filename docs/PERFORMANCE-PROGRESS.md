@@ -8421,6 +8421,44 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 84 (2026-12-15) came from breakdowns of the `typing`,
+    `inspect` and `argparse` battery cases and a 63-case sweep of call
+    shapes, run both interpreted and compiled. A `__getitem__` with a
+    star parameter, keyword-only parameters with defaults or `**kwargs`
+    (`typing`'s `_SpecialForm.__getitem__(self, *args)` behind
+    `List[int]`) evaluates in place as a plain one does, its parameters
+    bound as a call binds them. A forwarder's `f(*args, **kwds)` call of
+    an `lru_cache` wrapper with an empty or absent mapping answers a
+    cached hit natively, where the interpreter made the full call.
+    `a == b` where `b`'s class is a subclass of `a`'s that defines the
+    comparison asks the subclass first, as CPython does, in the
+    interpreter and compiled code, where it fell to the general
+    protocol; and an `__eq__` that answers `NotImplemented` against an
+    int, float, str, bool or `None` settles `==` and `!=` by identity at
+    once. A descriptor written in Python whose `__get__` is a warm pure
+    leaf evaluates in place for an instance read in the interpreter and
+    for a class read (`Host.attr`) in compiled code, where the class
+    read left compiled code each time. `list(x)` and `tuple(x)` of an
+    instance whose `__iter__` (and any `__len__`) is a pure leaf
+    returning a builtin iterator drain it in place in compiled code,
+    where the frame was registered for the core loop's lane.
+    Instructions, before, after (CPython 3.14): an interpreted
+    `__getitem__(self, *args)` call 7,973, 3,713 (1,247), compiled
+    2,383, 1,933 (1,306); `typing.List[int]` over its first 400 calls
+    14,890, 8,806 (2,815); an interpreted `fwd(*args, **kwds)` of a
+    cached function 7,169, 4,375 (2,013); `p == q` with `q` a subclass's
+    instance 5,112, 918 (1,015), interpreted 4,187, 2,008; `r == 1`
+    through an `__eq__` answering `NotImplemented` 2,348, 1,434 (1,484);
+    an interpreted descriptor read 4,934, 3,796 (1,198); a compiled
+    class-level descriptor read 4,471, 1,171 (1,163); `list(p)` of an
+    instance over a two-item tuple 4,620, 3,465 (2,474). The
+    `inspect_typing_ops` battery case went from 259M to 254M
+    instructions.
+    Still slow: `inspect.signature()`, `get_type_hints()` and
+    `getmembers()` are warm-up bound (most of their functions run a few
+    hundred times, interpreted); an interpreted `__getattr__` hook at
+    3.2x and `itemgetter` at 3.1x; and `__get__(self, *a)` at 7.6x
+    compiled, which still makes the full call.
   - Batch 83 (2026-12-15) came from sweeps of stdlib calls, small
     whole programs and data-processing idioms. `pairwise()` and
     `batched()` over a range's cursor drain at once as over a list's;

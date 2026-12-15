@@ -3322,6 +3322,17 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 if r <= 1 {
                     return answered(r != 0);
                 }
+                // `NotImplemented` for a builtin scalar, whose own method
+                // answers the same: CPython's identity fallback (see
+                // `compare_scalar_declines`).
+                if r == 3
+                    && matches!(kind, CompareKind::Eq | CompareKind::NotEq)
+                    && crate::compare_scalar_declines(&*at.add(1))
+                {
+                    crate::drop_hot_at(at.add(1));
+                    crate::drop_hot_at(at);
+                    return answered(matches!(kind, CompareKind::NotEq));
+                }
                 if !s.direct.is_null() && !(*st).sw.is_null() {
                     let r = compare_method(&mut *st, s, f);
                     if r != CALL_DECLINED {
@@ -3334,6 +3345,16 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
             // ordering (`a > b` of one with `__lt__`): `f(b, a)` in place,
             // the operands swapped for it and back on a decline.
             if let Some(f) = Interpreter::compare_reflected_dunder(&*at, &*at.add(1), kind) {
+                std::ptr::swap(at, at.add(1));
+                let r = compare_leaf(st, at, &f);
+                if r <= 1 {
+                    return answered(r != 0);
+                }
+                std::ptr::swap(at, at.add(1));
+            }
+            // `b` of a strict subclass of `a`'s class (`p == q`): its
+            // reflected method first, as CPython calls it, the same way.
+            if let Some(f) = Interpreter::compare_subclass_reflected(&*at, &*at.add(1), kind) {
                 std::ptr::swap(at, at.add(1));
                 let r = compare_leaf(st, at, &f);
                 if r <= 1 {
@@ -10481,10 +10502,9 @@ unsafe extern "C" fn h_compare_bool(at: *mut Object, arg: u32) -> u32 {
 /// A `COMPARE_OP` over the plain instance and the operand at `at` and
 /// above it, whose class's comparison method `f` (see
 /// `Interpreter::compare_instance_dunder`) is a warm pure leaf: evaluated
-/// in place, `0` or `1` its `bool` answer (the operands released), anything
-/// else declined untouched (another answer, `NotImplemented` among them,
-/// leaves the comparison to the core loop, which may run the method again:
-/// a pure leaf has no effects).
+/// in place, `0` or `1` its `bool` answer (the operands released), `3` an
+/// answer of `NotImplemented` and anything else `2`, both untouched (the
+/// core loop may then run the method again: a pure leaf has no effects).
 ///
 /// # Safety
 ///
@@ -10524,8 +10544,13 @@ unsafe fn compare_leaf(
                 u32::from(r)
             }
             Some(v) => {
+                let declined = crate::vm_singletons::is_not_implemented(&v);
                 drop(v);
-                2
+                if declined {
+                    3
+                } else {
+                    2
+                }
             }
             None => 2,
         }
@@ -14727,6 +14752,65 @@ fn property_lru_read(
     crate::stdlib::functools_mod::lru_hit_if_wrapper(w, std::slice::from_ref(recv))
 }
 
+/// [`attr_miss`]'s read of the class `cls`'s attribute at `site` when it
+/// is a descriptor written in Python (a plain instance whose class's
+/// `__get__` is a warm pure leaf of `(self, instance, owner)`) and the
+/// class's metaclass is `type`: `__get__(descr, None, cls)` evaluated in
+/// place, as `type.__getattribute__` calls it, or `None`. (A dunder name
+/// may be one of `type`'s own data descriptors, which win: the full read
+/// settles it.)
+///
+/// # Safety
+///
+/// `st` is a live state.
+#[inline(never)]
+unsafe fn class_descr_leaf_read(
+    st: *mut State,
+    site: &AttrSite,
+    cls: &Rc<crate::types::TypeObject>,
+) -> Option<Object> {
+    let name = site_name(site)?;
+    if name.starts_with("__")
+        || !cls.metaclass_is_type()
+        || crate::object::exotic_str_keys_possible()
+    {
+        return None;
+    }
+    let Object::Instance(d) = cls.lookup(name)? else {
+        return None;
+    };
+    let dcls = d.cls_raw();
+    if d.native.get().is_some() || dcls.native_kind.get() != 0 || dcls.c_ext_ptr.get() != 0 {
+        return None;
+    }
+    let Object::Function(get) = dcls.lookup("__get__")? else {
+        return None;
+    };
+    // SAFETY: GIL-serialized raw read of the function's code cell; `get`
+    // keeps it alive.
+    let code: &Rc<CodeObject> = unsafe { &*get.code.as_ptr() };
+    if code.arg_count != 3
+        || code.kwonly_count != 0
+        || code.has_varargs
+        || code.has_varkeywords
+        || !crate::code_is_pure_leaf(code)
+        || !crate::pure_leaf_warm(code)
+        || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+    {
+        return None;
+    }
+    let descr = Object::Instance(d);
+    let owner = Object::Type(cls.clone());
+    let none = Object::None;
+    let args = [
+        std::ptr::from_ref(&descr),
+        std::ptr::from_ref(&none),
+        std::ptr::from_ref(&owner),
+    ];
+    // SAFETY: the caller's contract.
+    unsafe { (*(*st).interp).pure_leaf_eval::<false, false>(code, &get, &args) }
+}
+
 /// [`attr_hit`] missed for the receiver at `at`: a property's cached
 /// getter first at a site that has run one, then the core loop's cached
 /// reads, then a property's getter (the code's `0`, a status to return, or
@@ -14785,6 +14869,21 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                     crate::drop_hot(std::mem::replace(&mut *at, v));
                 }
                 return 0;
+            }
+        }
+        // A class's descriptor written in Python whose `__get__` is a warm
+        // pure leaf, read off the class (`Host.attr`): evaluated in place,
+        // where the read left compiled code for the core loop's call.
+        if let Object::Type(cls) = &*at {
+            if local || droppable(&*at) {
+                if let Some(v) = class_descr_leaf_read(st, site, cls) {
+                    if local {
+                        (*st).stack.add(site.slot as usize).write(v);
+                    } else {
+                        crate::drop_hot(std::mem::replace(&mut *at, v));
+                    }
+                    return 0;
+                }
             }
         }
         // A name the receiver's class missed under its version the last
@@ -21478,6 +21577,41 @@ unsafe extern "C" fn h_countdown(countdown: *mut u32) -> u32 {
     0
 }
 
+/// [`type_lane_direct`]'s `list(x)` or `tuple(x)` (operands from
+/// `start` to `len`) of a plain instance whose `__iter__`, with any
+/// `__len__`, evaluates as a pure leaf (see
+/// `Interpreter::leaf_instance_iter`) to a native iterator that
+/// [`crate::seqiter::builtin_ctor_arms`] drains: the result, the operands
+/// untouched; `None` otherwise (the methods had no effect to observe).
+///
+/// # Safety
+///
+/// `st` is a live state with the operands initialized.
+#[inline(never)]
+unsafe fn instance_iter_collect(st: &State, len: usize, start: usize) -> Option<Object> {
+    if len != start + 3 {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let (t, v) = unsafe {
+        let (Object::Type(t), Object::Unbound, v @ Object::Instance(_)) = (
+            &*st.stack.add(start),
+            &*st.stack.add(start + 1),
+            &*st.stack.add(start + 2),
+        ) else {
+            return None;
+        };
+        (t, v)
+    };
+    let bt = crate::builtin_types::builtin_types();
+    if !Rc::ptr_eq(t, &bt.list_) && !Rc::ptr_eq(t, &bt.tuple_) {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let it = unsafe { (*st.interp).leaf_instance_iter(v) }?;
+    crate::seqiter::builtin_ctor_arms(t, std::slice::from_ref(&it))
+}
+
 /// The `CALL` at `pc` (its operands from `start` up a `len`-deep stack)
 /// of a builtin container type with one argument, which
 /// `Interpreter::core_type_lane` builds (see `core_type_lane_class`),
@@ -21493,6 +21627,20 @@ unsafe fn type_lane_direct(st: *mut State, pc: u64, len: usize, start: usize) ->
         let st = &mut *st;
         if st.sw.is_null() {
             return None;
+        }
+        // `list(x)` or `tuple(x)` of a plain instance whose `__iter__` (and
+        // any `__len__`) evaluates as a pure leaf to a native iterator the
+        // pure arms drain: in place, ahead of the frame's registration for
+        // the core loop's lane.
+        if let Some(v) = instance_iter_collect(st, len, start) {
+            let interp = &*st.interp;
+            crate::release_operands(interp, st.stack.add(start), len - start);
+            st.stack.add(start).write(v);
+            st.len = start + 1;
+            if (*st.maybe_dead).get() {
+                return Some(left_marked(st, pc as u32, start + 1));
+            }
+            return Some(0);
         }
         let frame = &mut *st.frame;
         frame.stack.set_len(len);

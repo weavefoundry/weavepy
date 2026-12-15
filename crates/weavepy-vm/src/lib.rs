@@ -12303,15 +12303,14 @@ impl Interpreter {
     /// `__getitem__` is a plain Python function of `(self, key)`, as an
     /// inline activation (CPython's `BINARY_SUBSCR_GETITEM`): the operands
     /// leave the stack as its arguments, and its return pushes the result.
-    /// `container[key]` at `frame.pc` for an instance whose class's
-    /// `__getitem__` (the site's remembered function) is a pure leaf: the
-    /// result replaces the operands, as the full call would leave it.
-    /// `false` touches nothing.
-    /// The `LOAD_ATTR` at `frame`'s pc of an enum member's `name` or
-    /// `value` through `enum.property` (see [`Self::enum_property_value`]):
-    /// the field in place of the receiver, no activation. `false` touches
-    /// nothing.
-    fn try_enum_property_read(&mut self, frame: &mut Frame) -> bool {
+    /// The `LOAD_ATTR` at `frame`'s pc of a descriptor written in Python
+    /// (see [`Self::descr_getter`]), answered without an activation: an
+    /// enum member's `name` or `value` through `enum.property` (see
+    /// [`Self::enum_property_value`]) as its field, and a `__get__` that is
+    /// a warm pure leaf as `__get__(descr, instance, owner)` evaluated in
+    /// place, as [`Self::try_leaf_getitem`] evaluates a `__getitem__`. The
+    /// answer takes the receiver's place; `false` touches nothing.
+    fn try_descr_read_in_place(&mut self, frame: &mut Frame) -> bool {
         let pc = frame.pc as usize;
         let Some(ins) = frame.code.instructions.get(pc) else {
             return false;
@@ -12322,11 +12321,34 @@ impl Interpreter {
         let Some(Object::Instance(inst)) = frame.stack.last() else {
             return false;
         };
-        let Some((descr, _)) = Self::descr_getter(&frame.code, inst, ins.arg) else {
+        let Some((descr, get)) = Self::descr_getter(&frame.code, inst, ins.arg) else {
             return false;
         };
-        let Some(v) = Self::enum_property_value(&descr, inst) else {
-            return false;
+        let v = match Self::enum_property_value(&descr, inst) {
+            Some(v) => v,
+            None => {
+                // SAFETY: GIL-serialized raw read of the function's code
+                // cell; `get` keeps it alive.
+                let code: &Rc<CodeObject> = unsafe { &*get.code.as_ptr() };
+                if !code_is_pure_leaf(code)
+                    || !pure_leaf_warm(code)
+                    || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+                {
+                    return false;
+                }
+                let owner = Object::Type(inst.cls());
+                let descr = Object::Instance(descr);
+                let recv = frame.stack.last().expect("checked above");
+                let args = [
+                    std::ptr::from_ref(&descr),
+                    std::ptr::from_ref(recv),
+                    std::ptr::from_ref(&owner),
+                ];
+                let Some(r) = self.pure_leaf_eval::<false, false>(code, &get, &args) else {
+                    return false;
+                };
+                r
+            }
         };
         let recv = frame.stack.pop().expect("checked above");
         frame.stack.push(v);
@@ -12335,6 +12357,10 @@ impl Interpreter {
         true
     }
 
+    /// `container[key]` at `frame.pc` for an instance whose class's
+    /// `__getitem__` (the site's remembered function) is a pure leaf: the
+    /// result replaces the operands, as the full call would leave it.
+    /// `false` touches nothing.
     fn try_leaf_getitem(&mut self, frame: &mut Frame) -> bool {
         let pc = frame.pc as usize;
         let n = frame.stack.len();
@@ -12506,11 +12532,16 @@ impl Interpreter {
             }
         };
         let code = f.code();
-        if code.arg_count != 2
-            || code.kwonly_count != 0
-            || code.has_varargs
-            || code.has_varkeywords
-            || code.is_generator
+        // A method taking `*args`, `**kwargs` or keyword-only parameters
+        // (typing's `_tp_cache` forwarder, `def inner(*args, **kwds)`, under
+        // `List[int]`) binds its two arguments as a positional call does.
+        let extended = code.has_varargs || code.has_varkeywords || code.kwonly_count != 0;
+        let npos = code.arg_count as usize;
+        if (if extended {
+            (npos < 2 && !code.has_varargs) || npos > 2 || !Self::kwonly_defaults_cover(&f, &code)
+        } else {
+            npos != 2
+        }) || code.is_generator
             || code.is_coroutine
             || code.is_async_generator
             || !Self::lean_code_ok(&code)
@@ -12535,8 +12566,15 @@ impl Interpreter {
         let act = self.inline_slot();
         // SAFETY: a parked slot's locals storage is its own, and empty.
         let locals = unsafe { act.frame.locals.storage() };
-        locals.push(container);
-        locals.push(key);
+        if extended {
+            let args = std::mem::ManuallyDrop::new([container, key]);
+            // SAFETY: the two arguments move into the locals; `args`
+            // forgets them.
+            unsafe { Self::fill_extended_raw(&f, &code, args.as_ptr(), 2, 0, locals) };
+        } else {
+            locals.push(container);
+            locals.push(key);
+        }
         fill_unbound(locals, code.varnames.len());
         frame.pc = pc as u32 + 1;
         Some(self.inline_bind(frame, shell, pc, act, code, Object::Function(f), guard))
@@ -20809,9 +20847,11 @@ impl Interpreter {
             note(unsafe { &*sw.cur }, pc);
             return true;
         }
-        // `member.name` / `member.value`: the field, no activation.
+        // `member.name` / `member.value` (the field), or a descriptor
+        // whose `__get__` is a warm pure leaf (evaluated in place): no
+        // activation.
         // SAFETY: as above.
-        if descr && self.try_enum_property_read(unsafe { &mut *sw.cur }) {
+        if descr && self.try_descr_read_in_place(unsafe { &mut *sw.cur }) {
             return true;
         }
         let mut tmp = None;
@@ -22086,6 +22126,46 @@ impl Interpreter {
         self.pure_leaf_call(code, f, &ptrs[..arity], !pure, depth)
     }
 
+    /// [`Self::try_leaf_call_ex`] for a `functools.lru_cache` wrapper
+    /// over an exact tuple with no keywords, or an empty mapping of them
+    /// (a forwarder's `cached(*args, **kwds)`, typing's `_tp_cache`), when
+    /// the cache holds the result, as compiled code's `lru_spread_hit`
+    /// takes it: the result, or `None` (a miss uncounted).
+    #[inline(never)]
+    fn lru_call_ex_hit(
+        inst: &crate::types::PyInstance,
+        items: &[Object],
+        mapping: &Object,
+    ) -> Option<Object> {
+        match mapping {
+            Object::Unbound => {}
+            // SAFETY: a read that runs no code.
+            Object::Dict(d) if unsafe { d.peek() }.is_some_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, items)
+    }
+
+    /// The `CALL_FUNCTION_EX` at `pc` answered with `r` in place: its four
+    /// operands leave `frame`'s stack (last first) and `r` takes their
+    /// place.
+    fn finish_leaf_call_ex(&mut self, frame: &mut Frame, pc: usize, r: Object) -> bool {
+        let cs = frame.stack.len() - 4;
+        // SAFETY: the four operands leave the stack (read out once), and
+        // the result takes their place.
+        let operands: [Object; 4] = unsafe {
+            let ops = frame.stack.as_ptr().add(cs).cast::<[Object; 4]>().read();
+            frame.stack.set_len(cs);
+            ops
+        };
+        frame.stack.push(r);
+        frame.pc = pc as u32 + 1;
+        for o in operands.into_iter().rev() {
+            self.release_hot(o);
+        }
+        true
+    }
+
     fn try_leaf_call_ex(&mut self, frame: &mut Frame, pc: usize) -> bool {
         let n = frame.stack.len();
         let Some(cs) = n.checked_sub(4) else {
@@ -22102,6 +22182,12 @@ impl Interpreter {
                 Object::Function(f) => (f, std::slice::from_ref(&bm.receiver)),
                 _ => return false,
             },
+            Object::Instance(inst) => {
+                let Some(r) = Self::lru_call_ex_hit(inst, items, mapping) else {
+                    return false;
+                };
+                return self.finish_leaf_call_ex(frame, pc, r);
+            }
             _ => return false,
         };
         let kw = match mapping {
@@ -32694,7 +32780,15 @@ impl Interpreter {
         {
             return None;
         }
-        let f = Self::compare_instance_dunder(a, b, op)?;
+        // (`b` of a strict subclass of `a`'s class: its reflected method,
+        // first as CPython calls it, over the operands swapped.)
+        let (f, args) = match Self::compare_instance_dunder(a, b, op) {
+            Some(f) => (f, [std::ptr::from_ref(a), std::ptr::from_ref(b)]),
+            None => (
+                Self::compare_subclass_reflected(a, b, op)?,
+                [std::ptr::from_ref(b), std::ptr::from_ref(a)],
+            ),
+        };
         // SAFETY: GIL-serialized raw read of the function's code cell; `f`
         // keeps it alive.
         let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
@@ -32704,14 +32798,25 @@ impl Interpreter {
         {
             return None;
         }
-        let r = self.pure_leaf_eval::<false, false>(
-            code,
-            &f,
-            &[std::ptr::from_ref(a), std::ptr::from_ref(b)],
-        )?;
-        let Object::Bool(r) = r else {
-            drop_hot(r);
-            return None;
+        let r = self.pure_leaf_eval::<false, false>(code, &f, &args)?;
+        let r = match r {
+            Object::Bool(r) => r,
+            // `a == b` where `a`'s method answers `NotImplemented` for a
+            // builtin scalar `b`, whose own method answers the same for a
+            // plain instance: CPython's fallback, identity (two distinct
+            // objects), and its inverse for `!=`.
+            v if std::ptr::eq(args[0], a)
+                && matches!(op, CompareKind::Eq | CompareKind::NotEq)
+                && compare_scalar_declines(b)
+                && crate::vm_singletons::is_not_implemented(&v) =>
+            {
+                drop_hot(v);
+                matches!(op, CompareKind::NotEq)
+            }
+            v => {
+                drop_hot(v);
+                return None;
+            }
         };
         // SAFETY: both operands leave by plain decrements (checked).
         unsafe {
@@ -66763,7 +66868,7 @@ impl Interpreter {
             return None;
         }
         if let Object::Instance(bi) = b {
-            if !std::ptr::eq(cls, bi.cls_raw()) && bi.cls().is_subclass_of(&ai.cls()) {
+            if !std::ptr::eq(cls, bi.cls_raw()) && bi.cls_raw().is_subclass_of(cls) {
                 return None;
             }
         }
@@ -67157,6 +67262,35 @@ impl Interpreter {
     /// plain class calls when the class's method for `op` is `object`'s
     /// own (which answers `NotImplemented`): `a > b` of a class defining
     /// only `__lt__` is `b.__lt__(a)`, CPython's `do_richcompare` order.
+    /// The plain Python method CPython's `do_richcompare` calls first for
+    /// `a <op> b` when `b`'s class is a strict subclass of `a`'s (which
+    /// [`Self::compare_instance_dunder`] declines): `b`'s reflected method,
+    /// to call as `f(b, a)` (`P.__eq__` of a subclass that inherits it,
+    /// for `p == q`). Both plain instances, neither class natively served
+    /// nor an extension's.
+    pub(crate) fn compare_subclass_reflected(
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<Rc<PyFunction>> {
+        let (Object::Instance(ia), Object::Instance(ib)) = (a, b) else {
+            return None;
+        };
+        let (ca, cb) = (ia.cls_raw(), ib.cls_raw());
+        if std::ptr::eq(ca, cb)
+            || ia.native.get().is_some()
+            || ib.native.get().is_some()
+            || ca.native_kind.get() != 0
+            || ca.c_ext_ptr.get() != 0
+            || cb.native_kind.get() != 0
+            || cb.c_ext_ptr.get() != 0
+            || !cb.is_subclass_of(ca)
+        {
+            return None;
+        }
+        Self::cmp_function(b, cmp_swapped(op))
+    }
+
     pub(crate) fn compare_reflected_dunder(
         a: &Object,
         b: &Object,
@@ -100820,6 +100954,17 @@ fn binop_dunders(op: BinOpKind) -> (&'static str, &'static str) {
 }
 
 /// The comparison whose forward dunder is `op`'s reflected one.
+/// Whether `b`, the right operand of `a == b` or `a != b` with `a` a plain
+/// instance (no native payload), is a builtin scalar whose own comparison
+/// answers `NotImplemented` for `a` (an exact `int`, `bool`, `float` or
+/// `str`, or `None`): what CPython's fallback then settles by identity.
+pub(crate) fn compare_scalar_declines(b: &Object) -> bool {
+    matches!(
+        b,
+        Object::Int(_) | Object::Bool(_) | Object::Float(_) | Object::Str(_) | Object::None
+    )
+}
+
 fn cmp_swapped(op: CompareKind) -> CompareKind {
     use CompareKind as C;
     match op {
