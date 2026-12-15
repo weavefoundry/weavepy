@@ -235,6 +235,7 @@ fn partial_new_for(args: &[Object]) -> Result<Object, RuntimeError> {
         .is_ok()
     {
         cls.pure_new.set(Some(partial_pure_new));
+        cls.pure_new_kw.set(Some(&VAR_KEYWORDS));
     }
     let reg_kw = reg.clone();
     Ok(Object::Builtin(Rc::new(BuiltinFn {
@@ -416,7 +417,11 @@ fn partial_new(
     let Object::Type(sub) = &args[0] else {
         unreachable!("checked above");
     };
-    Ok(build_partial(reg, &cls, sub, &args[1], &args[2..], kwargs))
+    let mut kw = DictData::default();
+    for (k, v) in kwargs {
+        kw.insert(DictKey(Object::from_str(k.clone())), v.clone());
+    }
+    Ok(build_partial(reg, &cls, sub, &args[1], &args[2..], kw))
 }
 
 /// `partial(func, *args)` of the exact class, from its constructor hook:
@@ -437,8 +442,55 @@ fn partial_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Opti
     {
         return None;
     }
-    Some(build_partial(reg, &own, cls, func, rest, &[]))
+    Some(build_partial(
+        reg,
+        &own,
+        cls,
+        func,
+        rest,
+        DictData::default(),
+    ))
 }
+
+/// `partial(func, *args, **keywords)` of the exact class with keywords
+/// named at the call (`partial(int, base=2)`, a `CALL_KW` whose operands
+/// are `all`, `argc` positionals then the values of `names`): as
+/// [`partial_pure_new`] builds it, the keywords stored under the call's
+/// own name strings. The constructor ran `__new__` through the general
+/// keyword call, which made `String` pairs and the class's whole
+/// instantiation (5,300 instructions against CPython's 1,600). `None`
+/// for anything [`partial_new`] leaves to the Python `__new__`.
+pub(crate) fn partial_pure_new_kw(
+    cls: &Rc<crate::types::TypeObject>,
+    all: &[Object],
+    argc: usize,
+    names: &[Object],
+) -> Option<Object> {
+    let reg = cls.native_ext.get()?.downcast_ref::<PartialReg>()?;
+    let own = reg.cls.upgrade()?;
+    if !Rc::ptr_eq(&own, cls) || argc == 0 || all.len() != argc + names.len() {
+        return None;
+    }
+    let (func, rest, vals) = (&all[0], &all[1..argc], &all[argc..]);
+    if !crate::builtins::object_is_callable(func)
+        || matches!(func, Object::Instance(i) if i.cls().is_subclass_of(&own))
+        || rest.iter().chain(vals).any(|a| a.is_same(&reg.placeholder))
+    {
+        return None;
+    }
+    let mut kw = DictData::default();
+    for (k, v) in names.iter().zip(vals) {
+        if !matches!(k, Object::Str(_)) {
+            return None;
+        }
+        kw.insert(DictKey(k.clone()), v.clone());
+    }
+    Some(build_partial(reg, &own, cls, func, rest, kw))
+}
+
+/// The sentinel parameter list that marks a class whose pure constructor
+/// takes any keywords (see `Interpreter::core_pure_new_kw`).
+pub(crate) static VAR_KEYWORDS: &[&str] = &["**"];
 
 /// A new `partial` instance of `sub` (a subclass of `cls`, the registered
 /// class) over `func`, the stored positionals and keywords, its slots laid
@@ -449,12 +501,8 @@ fn build_partial(
     sub: &Rc<crate::types::TypeObject>,
     func: &Object,
     rest: &[Object],
-    kwargs: &[(String, Object)],
+    kw: DictData,
 ) -> Object {
-    let mut kw = DictData::default();
-    for (k, v) in kwargs {
-        kw.insert(DictKey(Object::from_str(k.clone())), v.clone());
-    }
     let keywords = Object::Dict(Rc::new(RefCell::new(kw)));
     crate::gc_trace::track(&keywords);
     let values = [
@@ -1054,6 +1102,23 @@ fn native_lru_tuple_key(key: &Object, depth: usize, remaining: &mut usize) -> bo
     }
 }
 
+/// `Interpreter::leaf_instance_hash` of `v` by the running thread's
+/// interpreter.
+fn leaf_instance_hash(v: &Object) -> Option<i64> {
+    // SAFETY: the running thread's interpreter, under the GIL; the
+    // evaluation runs no Python and takes no frame.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    interp.leaf_instance_hash(v)
+}
+
+/// `Interpreter::leaf_instance_eq` of a stored key's item and a probe's,
+/// by the running thread's interpreter.
+fn leaf_instance_eq(stored: &Object, key: &Object) -> Option<bool> {
+    // SAFETY: as in `leaf_instance_hash`.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    interp.leaf_instance_eq(stored, key)
+}
+
 /// The Python hash of a key item a probe takes (native scalars, objects
 /// that hash by identity, and, `depth` deep, tuples of these), or `None`.
 fn item_hash(item: &Object, depth: u32) -> Option<i64> {
@@ -1069,8 +1134,13 @@ fn item_hash(item: &Object, depth: u32) -> Option<i64> {
         Object::Instance(_) | Object::Type(_) if identity_item(item) => {
             crate::object::identity_hash(item)
         }
-        // A plain weak reference's remembered hash.
-        Object::Instance(i) => crate::stdlib::weakref_real::plain_ref_key_hash(i)?,
+        // A plain weak reference's remembered hash, or the hash of an
+        // instance whose class's `__hash__` evaluates as a pure leaf
+        // (`ipaddress`'s cached properties key on the address).
+        Object::Instance(i) => match crate::stdlib::weakref_real::plain_ref_key_hash(i) {
+            Some(h) => h,
+            None => leaf_instance_hash(item)?,
+        },
         // (`Dict[str, Any]`'s parameters.)
         Object::Tuple(items) if depth > 0 => {
             let mut hash = crate::object::TupleHasher::new();
@@ -1104,6 +1174,9 @@ fn item_eq(arg: &Object, item: &Object, depth: u32) -> Option<bool> {
         {
             a.is_same(b)
         }
+        // Two instances of a class whose `__eq__` evaluates as a pure leaf:
+        // the stored item's, as the tuples' comparison calls it.
+        (Object::Instance(_), Object::Instance(_)) => leaf_instance_eq(item, arg)?,
         (Object::Instance(_) | Object::Type(_), _) => return None,
         (Object::Tuple(a), Object::Tuple(b)) if depth > 0 => {
             if a.len() != b.len() {
@@ -1971,7 +2044,7 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     // thread's included: it declines once cells are shared).
     let (data, bytes) = unsafe { (cache.peek()?, state.peek_mut()?) };
     let (limit, flags) = lru_state::mode(bytes)?;
-    if limit == 0 || flags & lru_state::FALLBACK != 0 {
+    if limit == 0 {
         return None;
     }
     let typed = flags & lru_state::TYPED != 0;
@@ -1979,6 +2052,21 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     let found = data.get_index_of(probe);
     if !probe.exact() {
         return None;
+    }
+    // A bounded cache that left native mode (a key of another kind, an
+    // instance's): the dictionary's order is the recency, so a hit moves
+    // its entry to the end under the hash the probe found it by, as the
+    // fallback's own `shift_remove` and `insert` do. A miss is the
+    // fallback's to store.
+    if flags & lru_state::FALLBACK != 0 {
+        let index = found?;
+        // SAFETY: as above; the shared view above is no longer used.
+        let data = unsafe { cache.peek_mut() }?;
+        let (k, v) = data.shift_remove_index(index)?;
+        let value = v.clone();
+        data.insert_unique_hashed(probe.probe_hash(), k, v);
+        lru_state::hit(bytes)?;
+        return Some(LruProbe::Hit(value));
     }
     let Some(index) = found else {
         // A miss the caller can run in place: a plain function, and words

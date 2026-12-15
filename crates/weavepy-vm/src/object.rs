@@ -5238,7 +5238,9 @@ impl PartialEq for DictKey {
             if h_self != h_other {
                 return false;
             }
-            if let Some(eq) = current_interp_eq(&self.0, &other.0) {
+            // (The stored key's `__eq__` first, CPython's argument order:
+            // a table's probe compares as `probe == stored`.)
+            if let Some(eq) = current_interp_eq(&other.0, &self.0) {
                 return eq;
             }
         }

@@ -8421,6 +8421,57 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 76 (2026-12-14) came from two idiom sweeps (55 and 95 cases)
+    and the rest of batch 75's. Compiled code's subscript of a mapping
+    proxy over an exact dict (`cls.__dict__[name]`,
+    `MappingProxyType(d)[k]`) reads the dict, where it left compiled code
+    every time, and a class's `__dict__` read at compiled code's site
+    gives the proxy in place, where it took the interpreter's general
+    read. A set display of instances whose class's `__hash__` (and, for
+    two items with equal hashes, `__eq__`) evaluates as a warm pure leaf
+    (`{a, b, a}`) is built in compiled code: the hashes are taken first,
+    each item is kept unless it equals one kept before it, and the kept
+    ones are inserted under their hashes, where `BUILD_SET` left compiled
+    code. A hashed container's probe now calls the stored key's `__eq__`
+    with the new key as its argument, as CPython does; it called the new
+    key's. `functools.partial(f, *args, k=v)` of the exact class is built
+    in place by its constructor hook, the keywords stored under the
+    call's own name strings, where the keyword call went through the
+    class's whole instantiation and built `String` pairs. A loop in a
+    callee the frame JIT lowers in line with its caller (a function
+    returning `{w: len(w) for w in ws}`) steps a list's, tuple's, range's
+    or string's iterator in line, as the caller's own loops do, where
+    every step called the inlined body's helper, and the body's `len(x)`
+    of a plain container skips the general leaf call's lanes. A
+    `functools.lru_cache` wrapper's native probe takes an argument that is
+    an instance whose class's `__hash__` and `__eq__` evaluate as pure
+    leaves (`ipaddress` keys its cached properties on the address), and
+    settles a hit in a bounded cache that has left native mode too,
+    moving the entry to the end under the hash it was found by, where
+    each hit ran the wrapper's Python-visible fallback. A property whose
+    getter is such a wrapper (`ip.is_private`) reads the cached value at
+    compiled code's site. `operator.attrgetter("name")` and
+    `attrgetter("value")` of an enum member read the field as the member's
+    own `.name` does, where they called `enum.property.__get__`. A pure
+    leaf's method load off an unboxed float (`x.as_integer_ratio()` in
+    `statistics`' `_exact_ratio`, `x.is_integer()`) takes the float type's
+    method, as one off an int did; it declined, and a callback that made
+    one ran as a full activation for every item.
+    Instructions in the container, before, after (CPython 3.14):
+    `MappingProxyType(d)[1]` 4,327, 951 (1,373); `C.__dict__["a"]` 1,218,
+    621 (831); `"a" in C.__dict__` 1,242, 645 (804);
+    `C.__dict__.get("zz")` 2,219, 1,622 (1,295); `{a1, a2, a1}` of
+    instances with Python `__hash__` and `__eq__` 5,244, 3,033 (2,826);
+    `{A(1), A(2), A(1)}` 9,563, 7,086 (6,408); `partial(int, base=2)`
+    5,338, 2,357 (1,633); `partial(int, base=2)("101")` 7,257, 4,270
+    (4,131); `mk(words)` returning `{w: len(w) for w in ws}` over nine
+    words 6,809, 5,997 (5,127); an `lru_cache` hit keyed on an instance
+    with a Python `__hash__` 5,324, 2,859 (2,539);
+    `IPv4Address.is_private` 10,350, 4,165 (2,685);
+    `attrgetter("name")(Color.RED)` 5,680, 1,799 (1,675);
+    `statistics.mean` of 50 integral floats 248,751, 192,197 (136,687);
+    `list(map(f, xs))` over 50 floats with `f` returning
+    `x.is_integer()` 62,534, 48,980 (33,340).
   - Batch 75 (2026-12-14) came from two idiom sweeps (62 and 86 cases)
     and from breaking down the battery's `context_managers_generators`
     case. A closure's `callback(*args, **kwds)` over keywords it captured

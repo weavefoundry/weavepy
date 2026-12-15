@@ -135,5 +135,76 @@ class TypeMethodReadTests(unittest.TestCase):
         self.assertEqual(seen, [])
 
 
+class ClassDictReadTests(unittest.TestCase):
+    def test_class_dict(self):
+        class C:
+            a = 1
+
+        def read(n):
+            out = None
+            for _ in range(n):
+                out = (C.__dict__["a"], "a" in C.__dict__, len(C.__dict__))
+            return out
+
+        self.assertEqual(read(3000), (1, True, len(vars(C))))
+        C.b = 2
+        self.assertEqual(C.__dict__["b"], 2)
+        self.assertEqual(read(10)[2], len(vars(C)))
+        del C.a
+        with self.assertRaises(KeyError):
+            read(1)
+        with self.assertRaises(TypeError):
+            C.__dict__["x"] = 1
+
+    def test_metaclass_getattribute(self):
+        class Meta(type):
+            def __getattribute__(cls, name):
+                if name == "__dict__":
+                    return {"meta": True}
+                return super().__getattribute__(name)
+
+        class C(metaclass=Meta):
+            pass
+
+        def read(n):
+            for _ in range(n):
+                v = C.__dict__
+            return v
+
+        self.assertEqual(read(3000), {"meta": True})
+
+    def test_proxy_subscripts(self):
+        import types
+
+        d = {1: "one"}
+        p = types.MappingProxyType(d)
+
+        def read(n, k):
+            for _ in range(n):
+                v = p[k]
+            return v
+
+        self.assertEqual(read(3000, 1), "one")
+        d[2] = "two"
+        self.assertEqual(read(10, 2), "two")
+        with self.assertRaises(KeyError):
+            read(1, 3)
+        self.assertEqual(read(10, 1.0), "one")
+
+        class D(dict):
+            def __missing__(self, k):
+                return ("missing", k)
+
+        q = types.MappingProxyType(D(a=1))
+
+        def read_q(n, k):
+            for _ in range(n):
+                v = q[k]
+            return v
+
+        self.assertEqual(read_q(3000, "a"), 1)
+        self.assertEqual(read_q(10, "zz"), ("missing", "zz"))
+
+
 if __name__ == "__main__":
     unittest.main()

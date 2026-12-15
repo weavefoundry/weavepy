@@ -8888,7 +8888,10 @@ unsafe fn subscr_fast(
             usize::try_from(i).ok().filter(|&i| i < n)
         };
         let r = match c {
-            Object::Dict(d) => match crate::object::LeafProbe::new(k) {
+            // (A mapping proxy of an exact dict, `cls.__dict__` or
+            // `MappingProxyType(d)`, reads as the dict: a dict subclass's
+            // proxy is the other variant.)
+            Object::Dict(d) | Object::MappingProxy(d) => match crate::object::LeafProbe::new(k) {
                 Some(probe) => match d.peek().and_then(|m| m.get_hot(&probe)) {
                     Some(v) => crate::clone_hot(v),
                     // A `defaultdict`'s miss whose factory builds natively:
@@ -14666,6 +14669,32 @@ unsafe fn native_field_read(site: &AttrSite, inst: &crate::types::PyInstance) ->
     crate::stdlib::datetime_native::leaf_field(inst, name)
 }
 
+/// `obj.name` of an instance whose class's `name` is a property with a
+/// `functools.lru_cache` wrapper as its getter, under the default
+/// `__getattribute__`: the wrapper's cached value for the instance, when
+/// its cache holds one (see `functools_mod::lru_hit_if_wrapper`). The read
+/// went through the general attribute path and the wrapper's call.
+#[cold]
+#[inline(never)]
+fn property_lru_read(
+    site: &AttrSite,
+    inst: &crate::types::PyInstance,
+    recv: &Object,
+) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if !Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    let Some(Object::Property(p)) = cls.lookup(site_name(site)?) else {
+        return None;
+    };
+    let fget = p.fget.try_borrow().ok()?;
+    let Object::Instance(w) = &*fget else {
+        return None;
+    };
+    crate::stdlib::functools_mod::lru_hit_if_wrapper(w, std::slice::from_ref(recv))
+}
+
 /// [`attr_hit`] missed for the receiver at `at`: a property's cached
 /// getter first at a site that has run one, then the core loop's cached
 /// reads, then a property's getter (the code's `0`, a status to return, or
@@ -14732,6 +14761,17 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         if let Object::Instance(inst) = &*at {
             if let Some(r) = miss_known(st, site, at, local, inst) {
                 return r;
+            }
+            // A property whose getter is a `functools.lru_cache` wrapper
+            // (`ipaddress`'s `is_private`): the cached value for the
+            // instance, a hit settled natively.
+            if let Some(v) = property_lru_read(site, inst, &*at) {
+                if local {
+                    (*st).stack.add(site.slot as usize).write(v);
+                } else {
+                    crate::drop_hot(std::mem::replace(&mut *at, v));
+                }
+                return 0;
             }
         }
         // (A live frame's line with the running activation's own
@@ -17211,13 +17251,15 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
 }
 
 /// A declined class attribute read that is an enum class's `__members__`
-/// (see `Interpreter::enum_members_view`).
+/// (see `Interpreter::enum_members_view`), or a class's `__dict__` (see
+/// `Interpreter::class_dict_proxy`).
 #[inline]
 fn enum_members_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option<Object> {
-    if site_name(site) != Some("__members__") {
-        return None;
+    match site_name(site)? {
+        "__members__" => Interpreter::enum_members_view(cls),
+        "__dict__" => Interpreter::class_dict_proxy(cls),
+        _ => None,
     }
-    Interpreter::enum_members_view(cls)
 }
 
 /// A [`MEMO_ENTRY`] memo's read: the value at the place `val` holds, when
@@ -18453,8 +18495,9 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
 /// native (`str`, `int`, `bool`, `None`). `0` built, anything else
 /// declined with the slots untouched.
 /// `BUILD_SET` of the `n` items at `at`, as the core loop builds it, when
-/// each item's hash and comparisons are native: `0` the set in the first
-/// item's slot; `1` declines, touching nothing.
+/// each item's hash and comparisons are native, or evaluate as pure leaves
+/// (see [`build_set_leaf`]): `0` the set in the first item's slot; `1`
+/// declines, touching nothing.
 unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
     let n = n as usize;
     // SAFETY: the code passes `n` initialized stack slots (a set's slot
@@ -18463,18 +18506,14 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
         if crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
             || crate::gc_trace::auto_collect_due()
-            || !(0..n).all(|j| {
-                matches!(
-                    &*at.add(j),
-                    Object::Str(_)
-                        | Object::Int(_)
-                        | Object::Bool(_)
-                        | Object::None
-                        | Object::Float(_)
-                )
-            })
         {
             return 1;
+        }
+        if !(0..n).all(|j| native_set_item(&*at.add(j))) {
+            return match build_set_leaf(at, n) {
+                Some(()) => 0,
+                None => 1,
+            };
         }
         // (As the core loop inserts them; these keys' comparisons are
         // native and cannot raise.)
@@ -18486,6 +18525,93 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
         at.write(crate::gc_trace::built_set(data));
     }
     0
+}
+
+/// Whether `v` hashes and compares natively as a set's item.
+#[inline(always)]
+fn native_set_item(v: &Object) -> bool {
+    matches!(
+        v,
+        Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None | Object::Float(_)
+    )
+}
+
+/// [`h_build_set`] of up to eight items, some of them instances whose
+/// class's `__hash__` (and, for two of them with equal hashes, `__eq__`)
+/// evaluates as a pure leaf (`{a, b, a}` over a class defining both): the
+/// hashes taken first, then each item kept unless it equals one kept
+/// before it, the stored item's `__eq__` called as CPython's probe calls
+/// it, then the kept ones inserted under their hashes. The core loop's
+/// arm went through an exit (5,200 instructions for three items against
+/// CPython's 2,800). `None`, the slots untouched, for any other item, for
+/// an evaluation that declines, for equal hashes across an instance and a
+/// native value, and for a dropped duplicate whose release could run
+/// code.
+///
+/// # Safety
+///
+/// `at` holds `n` initialized values.
+unsafe fn build_set_leaf(at: *mut Object, n: usize) -> Option<()> {
+    const MAX: usize = 8;
+    if n > MAX {
+        return None;
+    }
+    // SAFETY: the caller's contract; the running thread's interpreter
+    // under the GIL, whose leaf evaluations run no Python and take no
+    // frame.
+    unsafe {
+        let interp = &*crate::vm_singletons::current_interpreter_ptr()?;
+        let item = |j: usize| &*at.add(j);
+        let mut hashes = [0i64; MAX];
+        for (j, h) in hashes.iter_mut().enumerate().take(n) {
+            let v = item(j);
+            *h = match v {
+                Object::Instance(_) => interp.leaf_instance_hash(v)?,
+                _ if native_set_item(v) => crate::object::py_hash_value(v)?,
+                _ => return None,
+            };
+        }
+        let mut keep = [true; MAX];
+        for j in 1..n {
+            for k in 0..j {
+                if !keep[k] || hashes[k] != hashes[j] {
+                    continue;
+                }
+                let (a, b) = (item(k), item(j));
+                let eq = if a.is_same(b) {
+                    true
+                } else {
+                    match (a, b) {
+                        (Object::Instance(_), Object::Instance(_)) => {
+                            interp.leaf_instance_eq(a, b)?
+                        }
+                        _ if native_set_item(a) && native_set_item(b) => {
+                            crate::plain_compare(a, b, CompareKind::Eq)?
+                        }
+                        _ => return None,
+                    }
+                };
+                if eq {
+                    keep[j] = false;
+                    break;
+                }
+            }
+            if !keep[j] && !droppable(item(j)) {
+                return None;
+            }
+        }
+        let mut data = crate::object::SetData::default();
+        for j in 0..n {
+            let v = at.add(j).read();
+            if keep[j] {
+                data.insert_unique_hashed(hashes[j], crate::object::DictKey(v));
+            } else {
+                drop(v);
+            }
+        }
+        at.write(crate::gc_trace::built_set(data));
+        Some(())
+    }
 }
 
 /// A `BUILD_MAP` of `n` pairs fused with the `DICT_UPDATE` that merges
@@ -36191,7 +36317,12 @@ impl<'a> Lower<'a> {
         let body_compiled = self.inlining()
             || (self.blocks.get(pc + 1).copied().flatten().is_some()
                 && !self.never_ran.get(pc + 1).copied().unwrap_or(false));
-        if helper == h_for_iter as *const () as usize && body_compiled {
+        // (In an inlined body too: the lane runs no code, and its end and
+        // any other iterator still reach the inlined helper.)
+        if (helper == h_for_iter as *const () as usize
+            || helper == inline::h_inline_for_iter as *const () as usize)
+            && body_compiled
+        {
             self.for_iter_in_line(pc, it, out_slot, int_b, pushed_b);
         }
         let r = if helper == h_for_iter as *const () as usize {
@@ -36334,15 +36465,18 @@ impl<'a> Lower<'a> {
         // xs`): the item straight into the local, past the `STORE_FAST`
         // (see `Self::for_iter_item`), joining the store's own path as the
         // refilled pair's does.
-        let store = fused_store_at(self.code, pc).and_then(|i| match self.store_join {
-            Some((at, join)) if at == pc + 1 => Some((i, join)),
-            Some(_) => None,
-            None => {
-                let join = self.b.create_block();
-                self.store_join = Some((pc + 1, join));
-                Some((i, join))
-            }
-        });
+        // (Not in an inlined body, whose locals and stores lower apart.)
+        let store = fused_store_at(self.code, pc)
+            .filter(|_| !self.inlining())
+            .and_then(|i| match self.store_join {
+                Some((at, join)) if at == pc + 1 => Some((i, join)),
+                Some(_) => None,
+                None => {
+                    let join = self.b.create_block();
+                    self.store_join = Some((pc + 1, join));
+                    Some((i, join))
+                }
+            });
         let helper_b = self.b.create_block();
         let tag = self.tag_at(it);
         let other = self

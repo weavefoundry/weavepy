@@ -3386,6 +3386,22 @@ unsafe extern "C" fn h_inline_builtin(
     unsafe {
         let s = &mut *st;
         let site = &*site;
+        // `len(x)` of a container whose length runs no code (a loop's
+        // `len(w)`), ahead of the general leaf call's checks and lanes.
+        if matches!(site.kind, Some(crate::LeafKind::Len)) && site.argc == 1 && !s.sw.is_null() {
+            let start = len as usize - 3;
+            let base = s.stack;
+            if matches!(&*base.add(start), Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), site.f))
+                && matches!(&*base.add(start + 1), Object::Unbound)
+            {
+                if let Some(Ok(v)) = super::len_fast(std::slice::from_ref(&*base.add(start + 2))) {
+                    crate::release_operands(&*s.interp, base.add(start), 3);
+                    base.add(start).write(v);
+                    s.len = start + 1;
+                    return 0;
+                }
+            }
+        }
         if site.kernel.is_some() {
             match call_kernel_in_place(s, site, len as usize) {
                 0 => return 0,

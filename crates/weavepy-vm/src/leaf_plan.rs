@@ -3364,6 +3364,12 @@ impl Interpreter {
                 let b = self.leaf_builtin_method_ptr(ms, &Object::Int(i), code, name)?;
                 return Some((V::Bi(b), src));
             }
+            // Likewise a `float` (`x.as_integer_ratio()` in `statistics`'
+            // `_exact_ratio`, `x.is_integer()`).
+            V::F(x) => {
+                let b = self.leaf_builtin_method_ptr(ms, &Object::Float(x), code, name)?;
+                return Some((V::Bi(b), src));
+            }
             _ => return None,
         };
         // SAFETY: as `norm`.

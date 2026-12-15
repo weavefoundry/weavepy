@@ -22615,6 +22615,28 @@ impl Interpreter {
         }
     }
 
+    /// `cls.__dict__`, a proxy of the class's own dictionary: `type`'s
+    /// `__dict__` is a data descriptor on the metatype that answers ahead
+    /// of everything else, unless the metaclass replaces
+    /// `__getattribute__` (or a watched type re-arms on every lookup).
+    /// `None` for a C extension's class, whose attribute hooks are opaque.
+    pub(crate) fn class_dict_proxy(cls: &TypeObject) -> Option<Object> {
+        if (cls.c_ext_ptr.get() != 0 && !cls.flags.is_builtin)
+            || crate::capi_watchers::types_active()
+        {
+            return None;
+        }
+        // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
+        let meta = unsafe { (*cls.metaclass.as_ptr()).as_ref() };
+        if meta.is_some_and(|m| {
+            !Rc::ptr_eq(m, &builtin_types().type_)
+                && (m.c_ext_ptr.get() != 0 || !Self::default_getattribute(m))
+        }) {
+            return None;
+        }
+        Some(Object::MappingProxy(cls.dict.clone()))
+    }
+
     /// The plain Python function a call of `ty` runs as its metaclass's
     /// `__call__` (see [`Self::unpack_meta_call`]), for compiled code's
     /// call site to bind the class as its receiver. `None` for a class
@@ -31605,6 +31627,10 @@ impl Interpreter {
         let pure = cls.pure_new.get()?;
         let params = *cls.pure_new_kw.get()?;
         let all = ops.get(2..ops.len() - 1)?;
+        // (A constructor taking any keywords: `functools.partial`'s.)
+        if std::ptr::eq(params, crate::stdlib::functools_mod::VAR_KEYWORDS) {
+            return crate::stdlib::functools_mod::partial_pure_new_kw(cls, all, argc, names);
+        }
         if all.len() != argc + names.len() || all.len() > params.len() {
             return None;
         }
@@ -40063,6 +40089,31 @@ impl Interpreter {
             }
         }
         Self::leaf_getattr_parts(obj, name, None, false)
+            .or_else(|| Self::enum_getattr_value(obj, name))
+    }
+
+    /// `getattr(member, name)` of an enum member whose class's `name` is an
+    /// `enum.property` over `Enum.name` or `Enum.value`
+    /// (`attrgetter("name")` over members): the field, as
+    /// [`Self::enum_property_value`] reads it. (The property is a data
+    /// descriptor: the instance's own attributes can't shadow it.)
+    #[cold]
+    #[inline(never)]
+    fn enum_getattr_value(obj: &Object, name: &Object) -> Option<Object> {
+        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if !Self::default_getattribute(cls)
+            || crate::object::exotic_str_keys_possible()
+            || cls.dunder(crate::types::Dunder::GetAttr).present()
+        {
+            return None;
+        }
+        let Some(Object::Instance(descr)) = cls.lookup(n) else {
+            return None;
+        };
+        Self::enum_property_value(&descr, inst)
     }
 
     /// Where `inst` keeps `name` in its split dictionary, from 0, when an
@@ -42559,18 +42610,7 @@ impl Interpreter {
             .get(name_idx as usize)
             .is_some_and(|n| n == "__dict__")
         {
-            if crate::capi_watchers::types_active() {
-                return None;
-            }
-            // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
-            let meta = unsafe { (*cls.metaclass.as_ptr()).as_ref() };
-            if meta.is_some_and(|m| {
-                !Rc::ptr_eq(m, &builtin_types().type_)
-                    && (m.c_ext_ptr.get() != 0 || !Self::default_getattribute(m))
-            }) {
-                return None;
-            }
-            return Some(Object::MappingProxy(cls.dict.clone()));
+            return Self::class_dict_proxy(cls);
         }
         // `cls.__doc__` of a Python class: under `type`, `type_get_doc`
         // reads the class's own dict (`None` without an entry); under a
