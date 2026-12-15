@@ -16165,6 +16165,17 @@ impl Interpreter {
                                 };
                                 match xs.get(*index) {
                                     Some(v) => {
+                                        // (The site's cache settles on the
+                                        // kind at the first step, as a
+                                        // byte string's does: compiled code
+                                        // then steps only a list in line.)
+                                        if *index == 0 {
+                                            Self::settle_for_iter(
+                                                code,
+                                                pc,
+                                                weavepy_compiler::InlineCache::ForIterList,
+                                            );
+                                        }
                                         let v = Self::clone_operand(v);
                                         *index += 1;
                                         v
@@ -16186,6 +16197,13 @@ impl Interpreter {
                             crate::object::PyIterator::Tuple { items, index } => {
                                 match items.get(*index) {
                                     Some(v) => {
+                                        if *index == 0 {
+                                            Self::settle_for_iter(
+                                                code,
+                                                pc,
+                                                weavepy_compiler::InlineCache::ForIterTuple,
+                                            );
+                                        }
                                         let v = v.clone();
                                         *index += 1;
                                         v
@@ -18687,6 +18705,19 @@ impl Interpreter {
                         let Ok(it) = v.make_iter() else {
                             offload!(OFFLOAD_HELPER);
                         };
+                        // (A range's loop settles its `FOR_ITER` site here,
+                        // once a loop, as a list's first step does.)
+                        if matches!(it, crate::object::PyIterator::Range { .. })
+                            && pc + 1 < ninstrs
+                            // SAFETY: `pc + 1` is in range.
+                            && unsafe { (*instrs.add(pc + 1)).op } == OpCode::ForIter
+                        {
+                            Self::settle_for_iter(
+                                code,
+                                pc + 1,
+                                weavepy_compiler::InlineCache::ForIterRange,
+                            );
+                        }
                         let it = Object::Iter(Rc::new(RefCell::new(it)));
                         // SAFETY: the iterable (droppable) is replaced in place.
                         unsafe { drop_hot(std::mem::replace(&mut *top, it)) };
@@ -22545,6 +22576,146 @@ impl Interpreter {
         true
     }
 
+    /// Whether `b` is `type.__call__`, the slot wrapper `type`'s own
+    /// dictionary holds (the default class call, see `slot_call`).
+    pub(crate) fn is_type_call_slot(b: &Rc<crate::object::BuiltinFn>) -> bool {
+        static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let at = SLOT.load(std::sync::atomic::Ordering::Relaxed);
+        if at != 0 {
+            return at == Rc::as_ptr(b) as usize;
+        }
+        if b.name != "__call__" {
+            return false;
+        }
+        // (`type`'s dictionary keeps the wrapper for good: builtin types
+        // take no attribute stores.)
+        let Some(Object::Builtin(w)) = builtin_types().type_.lookup("__call__") else {
+            return false;
+        };
+        SLOT.store(
+            Rc::as_ptr(&w) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Rc::ptr_eq(&w, b)
+    }
+
+    /// A `FOR_ITER` site's cache (`code`'s at `pc`) settled on `kind` at an
+    /// iterator's first step, when nothing settled it before. Compiled
+    /// code steps only the settled kind in line, the others through its
+    /// helper; a site left unsettled got every kind's step, which made a
+    /// loop's `FOR_ITER` a sixth of a short function's compiled code.
+    #[cold]
+    #[inline(never)]
+    fn settle_for_iter(code: &CodeObject, pc: usize, kind: weavepy_compiler::InlineCache) {
+        if matches!(
+            code.caches.get(pc as u32),
+            weavepy_compiler::InlineCache::Empty
+        ) {
+            code.caches.set(pc as u32, kind);
+        }
+    }
+
+    /// The plain Python function a call of `ty` runs as its metaclass's
+    /// `__call__` (see [`Self::unpack_meta_call`]), for compiled code's
+    /// call site to bind the class as its receiver. `None` for a class
+    /// whose call is `type.__call__`'s, or any other metaclass.
+    #[inline]
+    pub(crate) fn meta_call_function(ty: &TypeObject) -> Option<Object> {
+        // (Most classes' metaclass is `type`, and the last metaclass
+        // declined is likely the next (`EnumType`, `ABCMeta`): answered
+        // in line. A stale pointer only declines, which is always safe:
+        // the general call runs any `__call__`.)
+        // SAFETY: as in `plain_metaclass`.
+        let meta = unsafe { (*ty.metaclass.as_ptr()).as_ref() };
+        match meta {
+            None => return None,
+            Some(m)
+                if Rc::ptr_eq(m, &builtin_types().type_)
+                    || Rc::as_ptr(m) as usize
+                        == META_CALL_DECLINED.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                return None;
+            }
+            Some(_) => {}
+        }
+        Self::meta_call_function_slow(ty)
+    }
+
+    /// [`Self::meta_call_function`] past its in-line test.
+    #[inline(never)]
+    fn meta_call_function_slow(ty: &TypeObject) -> Option<Object> {
+        type Memo = (usize, u64, Option<crate::rc::Weak<PyFunction>>);
+        thread_local! {
+            /// The last metaclass answered for, under its version: its
+            /// `__call__` function, held weakly (a metaclass's `__call__`
+            /// that calls `super()` holds the metaclass in its cell).
+            static MEMO: RefCell<Memo> = const { RefCell::new((0, 0, None)) };
+        }
+        // SAFETY: GIL-serialized raw read of the class's metaclass cell;
+        // the lookups below run no code.
+        let meta = unsafe { (*ty.metaclass.as_ptr()).as_ref() }?;
+        if meta.flags.is_builtin || meta.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        // (Not while a `str` subclass's key may shadow a name, which
+        // `metaclass_calls_like_type` asks about each time.)
+        let key = (Rc::as_ptr(meta) as usize, meta.attr_version.get());
+        let key = if crate::object::exotic_str_keys_possible() {
+            (0, 0)
+        } else {
+            key
+        };
+        if key.1 != 0 {
+            let hit = MEMO.with(|m| {
+                let m = m.try_borrow().ok()?;
+                if (m.0, m.1) != key {
+                    return None;
+                }
+                match &m.2 {
+                    None => Some(None),
+                    // (A function that died moves no version: asked again.)
+                    Some(w) => w.upgrade().map(|f| Some(Object::Function(f))),
+                }
+            });
+            if let Some(hit) = hit {
+                return hit;
+            }
+        }
+        // Enum's own `EnumType.__call__` is left to the constructor's
+        // lanes, which answer `SomeEnum(value)` of a member's value
+        // natively.
+        let call = match meta.lookup("__call__") {
+            _ if Self::metaclass_calls_like_type(ty) => None,
+            Some(Object::Function(f)) => {
+                // SAFETY: GIL-serialized raw read of the function's code.
+                let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+                let enums = code.qualname == "EnumType.__call__"
+                    && f.globals.try_borrow().is_ok_and(|g| {
+                        matches!(
+                            g.get(&crate::object::StrKey("__name__")),
+                            Some(Object::Str(n)) if &**n == "enum"
+                        )
+                    });
+                (!enums).then_some(f)
+            }
+            _ => None,
+        };
+        if key.1 != 0 {
+            MEMO.with(|m| {
+                if let Ok(mut m) = m.try_borrow_mut() {
+                    *m = (key.0, key.1, call.as_ref().map(crate::rc::Rc::downgrade));
+                }
+            });
+        }
+        if call.is_none() {
+            META_CALL_DECLINED.store(
+                Rc::as_ptr(meta) as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        call.map(Object::Function)
+    }
+
     /// `cls(*args)` (the `CALL_FUNCTION_EX` at `pc` of `sw`'s synced
     /// running activation) of a plain class over an exact tuple or list,
     /// with no keywords: the items spread into a call's operands for
@@ -23804,6 +23975,20 @@ impl Interpreter {
         {
             return None;
         }
+        // The `STORE_ATTR` whose site speaks for a store: a duplicated
+        // tail's other one (see `StoreSrc::ParamOr`) when only that one
+        // stored for this class version.
+        let site = |pc: u32, src: StoreSrc| match src.alt_pc() {
+            Some(alt)
+                if !matches!(
+                    slots.get(pc as usize).map(FieldSlot::get),
+                    Some((v, _)) if v == ver
+                ) =>
+            {
+                alt
+            }
+            _ => pc,
+        };
         // A class that lays its `__slots__` members out: each store's site
         // must have last stored a distinct member of this class version's
         // instances (sites another version recorded say nothing), whose
@@ -23823,7 +24008,8 @@ impl Interpreter {
             members[..n].copy_from_slice(proved);
         } else if laid_out.is_some() {
             let mut seen = 0u64;
-            for (k, &(pc, _)) in shape.stores.iter().enumerate() {
+            for (k, &(pc, src)) in shape.stores.iter().enumerate() {
+                let pc = site(pc, src);
                 match slots.get(pc as usize).map(FieldSlot::get) {
                     Some((v, idx))
                         if v == ver
@@ -23851,7 +24037,8 @@ impl Interpreter {
             // of this class version's instances. A site proven for another
             // position never will be; one that hasn't stored for this
             // version yet may still.
-            for (k, &(pc, _)) in shape.stores.iter().enumerate() {
+            for (k, &(pc, src)) in shape.stores.iter().enumerate() {
+                let pc = site(pc, src);
                 match slots.get(pc as usize).map(FieldSlot::get) {
                     Some((v, idx)) if v == ver && idx == k as u32 => {}
                     Some((v, _)) if v == ver => {
@@ -23923,34 +24110,42 @@ impl Interpreter {
         // A split instance's values, all computed, go down in one pass.
         let mut split_vals = [const { std::mem::MaybeUninit::<Object>::uninit() };
             crate::inst_dict::SHARED_KEYS_CAP];
+        let new_list = || {
+            let list = Object::new_list(Vec::new());
+            gc_trace::track(&list);
+            list
+        };
+        let new_dict = || {
+            let dict = Object::Dict(Rc::new(RefCell::new(DictData::with_capacity_and_hasher(
+                0,
+                crate::fasthash::FxBuildHasher,
+            ))));
+            gc_trace::track(&dict);
+            dict
+        };
+        let mut param = |j: usize| {
+            left[j] -= 1;
+            if j <= argc {
+                arg(j, left[j] == 0)
+            } else if j < npos {
+                defaults[j - argc - 1].clone()
+            } else {
+                init.kw_defaults[j - npos].1.clone()
+            }
+        };
         for (k, &(_, src)) in shape.stores.iter().enumerate() {
             let value = match src {
                 StoreSrc::Param(0) => inst.clone(),
-                StoreSrc::Param(j) => {
-                    let j = j as usize;
-                    left[j] -= 1;
-                    if j <= argc {
-                        arg(j, left[j] == 0)
-                    } else if j < npos {
-                        defaults[j - argc - 1].clone()
-                    } else {
-                        init.kw_defaults[j - npos].1.clone()
-                    }
-                }
+                StoreSrc::Param(j) => param(j as usize),
                 StoreSrc::Const(c) => consts[c as usize].clone(),
                 StoreSrc::Int(n) => Object::Int(n),
-                StoreSrc::NewList => {
-                    let list = Object::new_list(Vec::new());
-                    gc_trace::track(&list);
-                    list
-                }
-                StoreSrc::NewDict => {
-                    let dict = Object::Dict(Rc::new(RefCell::new(
-                        DictData::with_capacity_and_hasher(0, crate::fasthash::FxBuildHasher),
-                    )));
-                    gc_trace::track(&dict);
-                    dict
-                }
+                StoreSrc::NewList => new_list(),
+                StoreSrc::NewDict => new_dict(),
+                StoreSrc::ParamOr { param: j, dict, .. } => match param(j as usize) {
+                    Object::None if dict => new_dict(),
+                    Object::None => new_list(),
+                    v => v,
+                },
             };
             split_vals[k].write(value);
         }
@@ -40268,16 +40463,22 @@ impl Interpreter {
         let cls = inst.cls_raw();
         // A named tuple's field (`getattr(point, "x")`): the class's
         // tuplegetter, a data descriptor no instance dictionary shadows,
-        // reads the tuple's item, as `point.x` does.
+        // reads the tuple's item, as `point.x` does. Any other name is a
+        // built-in subclass's (below): `getattr(point, "zz", None)` misses
+        // there without raising.
+        // (The class's entry, looked up once for both.)
+        let mut on_tuple_class = None;
         if let (Some(Object::Tuple(items)), 0) = (inst.native.get(), cls.native_kind.get()) {
-            if Self::default_getattribute(cls) {
-                if let Some(Object::Instance(g)) = cls.lookup(name) {
-                    if let Some(ix) = crate::stdlib::collections_native::tuplegetter_index(&g) {
-                        return items.get(ix).cloned();
-                    }
+            if !Self::default_getattribute(cls) {
+                return None;
+            }
+            let found = cls.lookup(name);
+            if let Some(Object::Instance(g)) = &found {
+                if let Some(ix) = crate::stdlib::collections_native::tuplegetter_index(g) {
+                    return items.get(ix).cloned();
                 }
             }
-            return None;
+            on_tuple_class = Some(found);
         }
         if cls.native_kind.get() != 0 {
             return None;
@@ -40291,10 +40492,15 @@ impl Interpreter {
             if !Self::default_getattribute(cls) {
                 return None;
             }
-            return match cls.lookup(name) {
+            return match on_tuple_class.unwrap_or_else(|| cls.lookup(name)) {
                 None => {
-                    if let Some(v) = inst.attr_get_hashed(name, SharedStr::hash_cached(name_obj)) {
-                        return Some(v);
+                    let hash = SharedStr::hash_cached(name_obj);
+                    // SAFETY: a read that runs no code.
+                    let held = unsafe { inst.attr_peek_has(name, hash) };
+                    if held != Some(false) {
+                        if let Some(v) = inst.attr_get_hashed(name, hash) {
+                            return Some(v);
+                        }
                     }
                     if probe
                         && !name.starts_with('_')
@@ -40303,9 +40509,22 @@ impl Interpreter {
                     {
                         return Some(Object::Bool(true));
                     }
-                    default
-                        .filter(|_| attr_certainly_missing(recv, name))
-                        .cloned()
+                    let default = default?;
+                    // Nothing on the class (just looked up) or in the
+                    // instance's dictionary (certainly, keys only a user
+                    // `__eq__` could match included): a miss when the
+                    // payload's class lacks the name and no hook answers,
+                    // as `attr_certainly_missing` finds it after asking
+                    // both again.
+                    let certain = if held == Some(false)
+                        && inst.c_body.get() == 0
+                        && !cls.dunder(crate::types::Dunder::GetAttr).present()
+                    {
+                        payload_class_misses(payload, name)
+                    } else {
+                        attr_certainly_missing(recv, name)
+                    };
+                    certain.then(|| default.clone())
                 }
                 Some(
                     v @ (Object::Int(_)
@@ -66532,6 +66751,15 @@ impl Interpreter {
         op: CompareKind,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // Two exact lists or tuples of instances whose `__eq__` is a warm
+        // pure leaf (see `seq_eq_leaf`).
+        if let (Object::List(_), Object::List(_)) | (Object::Tuple(_), Object::Tuple(_)) = (a, b) {
+            if matches!(op, CompareKind::Eq | CompareKind::NotEq) {
+                if let Some(eq) = self.seq_eq_leaf(a, b) {
+                    return Ok(Object::Bool(eq == matches!(op, CompareKind::Eq)));
+                }
+            }
+        }
         // A plain instance (no payload, so none of the payload lanes below
         // answers for it) whose class's method for `op` is a Python
         // function, against another instance or a builtin value: that
@@ -66845,6 +67073,47 @@ impl Interpreter {
                 None
             }
         }
+    }
+
+    /// `a == b` (or `!=` by the caller) of two exact lists or two exact
+    /// tuples whose items each settle without running code: natively, or
+    /// two plain instances by their class's comparison method when that
+    /// is a warm pure leaf answering a bool, evaluated in place (see
+    /// [`Self::leaf_compare_dunder`]). `None` (nothing run that matters:
+    /// a leaf has no effects) when any item needs the full protocol. A
+    /// list of two instances whose class defines `__eq__` went through
+    /// the protocol's layers for the whole and for each item, 5,500
+    /// instructions against CPython's 1,600.
+    pub(crate) fn seq_eq_leaf(&self, a: &Object, b: &Object) -> Option<bool> {
+        let (xs, ys): (&[Object], &[Object]) = match (a, b) {
+            (Object::Tuple(x), Object::Tuple(y)) => (x, y),
+            // SAFETY: reads ending with this call, during which nothing
+            // runs code that could change either list (a pure leaf has no
+            // effects); a list borrowed for writing declines.
+            (Object::List(x), Object::List(y)) => unsafe { (x.peek()?, y.peek()?) },
+            _ => return None,
+        };
+        // (Lists of different lengths are unequal at once, as CPython's
+        // `list_richcompare` answers; a tuple's items come first, as in
+        // `native_seq_compare`.)
+        if xs.len() != ys.len() && matches!(a, Object::List(_)) {
+            return Some(false);
+        }
+        for (x, y) in xs.iter().zip(ys) {
+            if x.is_same(y) {
+                continue;
+            }
+            let eq = match (x, y) {
+                (Object::Instance(_), Object::Instance(_)) => self
+                    .leaf_compare_dunder(x, y, CompareKind::Eq)
+                    .or_else(|| plain_compare_at(x, y, CompareKind::Eq, 1))?,
+                _ => plain_compare_at(x, y, CompareKind::Eq, 1)?,
+            };
+            if !eq {
+                return Some(false);
+            }
+        }
+        Some(xs.len() == ys.len())
     }
 
     /// [`Self::rich_compare_obj`] past its first steps: the whole protocol,
@@ -72543,6 +72812,9 @@ impl Interpreter {
     fn do_setattr_call(&mut self, args: &[Object]) -> Result<Object, RuntimeError> {
         // (An exact str names the attribute without a copy.)
         if let Object::Str(s) = &args[1] {
+            if self.setattr_leaf_setter(&args[0], s.as_str(), &args[2]) {
+                return Ok(Object::None);
+            }
             self.store_attr(&args[0], s.as_str(), args[2].clone())?;
             return Ok(Object::None);
         }
@@ -72559,6 +72831,49 @@ impl Interpreter {
         }
         self.store_attr(&args[0], &name, args[2].clone())?;
         Ok(Object::None)
+    }
+
+    /// `setattr(obj, name, value)` of a plain instance whose class's
+    /// attribute `name` is a property with a Python setter that is a warm
+    /// effect leaf (`self._v = v`): the setter evaluated in place, as a
+    /// compiled `obj.v = value` runs it, where the store went through the
+    /// class's lookup to a framed call (2,700 instructions against
+    /// CPython's 1,070). `false` (nothing run) for anything else.
+    fn setattr_leaf_setter(&self, obj: &Object, name: &str, value: &Object) -> bool {
+        let Object::Instance(inst) = obj else {
+            return false;
+        };
+        let cls = inst.cls_raw();
+        if inst.c_body.get() != 0
+            || cls.native_kind.get() != 0
+            || crate::object::exotic_str_keys_possible()
+            || !Self::default_setattr(cls)
+        {
+            return false;
+        }
+        let Some(Object::Property(prop)) = cls.lookup(name) else {
+            return false;
+        };
+        // SAFETY: GIL-serialized raw read of the setter cell; the clone is
+        // taken before anything else runs.
+        let Object::Function(f) = (unsafe { &*prop.fset.as_ptr() }).clone() else {
+            return false;
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code = unsafe { &*f.code.as_ptr() };
+        if code.arg_count != 2 || !code_is_effect_leaf(code) || !pure_leaf_warm(code) {
+            return false;
+        }
+        let ptrs = [std::ptr::from_ref(obj), std::ptr::from_ref(value)];
+        match self.pure_leaf_call(code, &f, &ptrs, true, 0) {
+            Some(Object::None) => true,
+            Some(v) => {
+                // (A setter's result is dropped: `setattr` answers None.)
+                drop(v);
+                true
+            }
+            None => false,
+        }
     }
 
     /// `delattr(obj, name)`, as [`Self::do_setattr_call`] stores.
@@ -94662,6 +94977,10 @@ struct AbcKeys {
 /// it: the class's address and its attribute version then (unique in the
 /// process, so a patched or a different class at the address never
 /// matches).
+/// The last metaclass `Interpreter::meta_call_function` declined (see
+/// there), by address.
+static META_CALL_DECLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 static SEQITER_CLASS: [std::sync::atomic::AtomicUsize; 2] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 static SEQITER_VERSION: [std::sync::atomic::AtomicU64; 2] =
@@ -106671,6 +106990,114 @@ enum StoreSrc {
     NewList,
     /// A fresh empty dict (`BUILD_MAP 0`).
     NewDict,
+    /// The parameter at `param`, or a fresh empty list (a dict with
+    /// `dict`) when it is `None`: `[] if p is None else p`, or `p if p is
+    /// not None else []`. `alt` is the other branch's `STORE_ATTR` pc when
+    /// the statement ends the body (its tail is compiled twice), else 0.
+    ParamOr { param: u32, dict: bool, alt: u32 },
+}
+
+impl StoreSrc {
+    /// Whether the store may make a fresh container.
+    fn fresh(self) -> bool {
+        matches!(
+            self,
+            StoreSrc::NewList | StoreSrc::NewDict | StoreSrc::ParamOr { .. }
+        )
+    }
+
+    /// The other branch's `STORE_ATTR` pc of a duplicated tail.
+    fn alt_pc(self) -> Option<u32> {
+        match self {
+            StoreSrc::ParamOr { alt, .. } if alt != 0 => Some(alt),
+            _ => None,
+        }
+    }
+}
+
+/// The conditional store at `pc` of a store-only `__init__` (see
+/// [`StoreSrc::ParamOr`]), with the parameter, the `STORE_ATTR` pc and
+/// the pc after the statement (`None` for a statement that ends the body
+/// with its own `return None`).
+fn store_init_cond(
+    code: &CodeObject,
+    pc: usize,
+    nparams: usize,
+) -> Option<(u32, StoreSrc, u32, Option<usize>)> {
+    let ins = &code.instructions;
+    let op = |k: usize| ins.get(k).map(|i| i.op);
+    let load = |k: usize, a: u32| {
+        ins.get(k).is_some_and(|i| {
+            matches!(
+                i.op,
+                OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::LoadFastCheck
+            ) && i.arg == a
+        })
+    };
+    let fresh_at = |k: usize| match ins.get(k) {
+        Some(i) if i.arg == 0 && i.op == OpCode::BuildList => Some(false),
+        Some(i) if i.arg == 0 && i.op == OpCode::BuildMap => Some(true),
+        _ => None,
+    };
+    let target = |k: usize| ins.get(k).map(|i| k + 1 + i.arg as usize);
+    let ret_none = |k: usize| {
+        op(k) == Some(OpCode::LoadConst)
+            && matches!(
+                code.constants.get(ins[k].arg as usize),
+                Some(Constant::None)
+            )
+            && op(k + 1) == Some(OpCode::ReturnValue)
+    };
+    let p = ins.get(pc)?.arg;
+    if !load(pc, p) || p == 0 || p as usize >= nparams || op(pc + 2) != Some(OpCode::NotTaken) {
+        return None;
+    }
+    let to = target(pc + 1)?;
+    let src = |dict, alt: usize| StoreSrc::ParamOr {
+        param: p,
+        dict,
+        alt: alt as u32,
+    };
+    // The statement's two arms, `none` the one taken for `None`: the
+    // first arm at `pc + 3`, the other at the jump's target.
+    let (none_first, dict) = match op(pc + 1)? {
+        OpCode::PopJumpIfNotNone => (true, fresh_at(pc + 3)?),
+        OpCode::PopJumpIfNone if load(pc + 3, p) => (false, fresh_at(to)?),
+        _ => return None,
+    };
+    let other_ok = |k: usize| {
+        if none_first {
+            load(k, p)
+        } else {
+            fresh_at(k) == Some(dict)
+        }
+    };
+    // Mid-body: `<arm>; JUMP_FORWARD; <arm>; LOAD self; STORE_ATTR`.
+    if op(pc + 4) == Some(OpCode::JumpForward)
+        && target(pc + 4) == Some(pc + 6)
+        && to == pc + 5
+        && other_ok(pc + 5)
+        && load(pc + 6, 0)
+        && op(pc + 7) == Some(OpCode::StoreAttr)
+    {
+        return Some((p, src(dict, 0), (pc + 7) as u32, Some(pc + 8)));
+    }
+    // Ending the body: each arm stores and returns `None` itself.
+    let name = ins.get(pc + 5)?.arg;
+    if load(pc + 4, 0)
+        && op(pc + 5) == Some(OpCode::StoreAttr)
+        && ret_none(pc + 6)
+        && to == pc + 8
+        && other_ok(pc + 8)
+        && load(pc + 9, 0)
+        && op(pc + 10) == Some(OpCode::StoreAttr)
+        && ins[pc + 10].arg == name
+        && ret_none(pc + 11)
+        && pc + 13 == ins.len()
+    {
+        return Some((p, src(dict, pc + 10), (pc + 5) as u32, None));
+    }
+    None
 }
 
 /// A *store-only* `__init__` (see [`code_store_init`]): its attribute
@@ -106729,14 +107156,37 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
                 if pc + 2 != ins.len() || stores.len() > crate::inst_dict::SHARED_KEYS_CAP {
                     return None;
                 }
-                let fresh = stores
-                    .iter()
-                    .any(|&(_, src)| matches!(src, StoreSrc::NewList | StoreSrc::NewDict));
+                let fresh = stores.iter().any(|&(_, src): &(u32, StoreSrc)| src.fresh());
                 return Some(StoreInit {
                     stores: stores.into_boxed_slice(),
                     uses: uses.into_boxed_slice(),
                     fresh,
                 });
+            }
+            _ if matches!(
+                i.op,
+                OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::LoadFastCheck
+            ) && matches!(
+                ins.get(pc + 1).map(|n| n.op),
+                Some(OpCode::PopJumpIfNone | OpCode::PopJumpIfNotNone)
+            ) =>
+            {
+                let (p, src, at, next) = store_init_cond(code, pc, nparams)?;
+                uses[p as usize] = uses[p as usize].checked_add(1)?;
+                stores.push((at, src));
+                match next {
+                    Some(next) => pc = next,
+                    None => {
+                        if stores.len() > crate::inst_dict::SHARED_KEYS_CAP {
+                            return None;
+                        }
+                        return Some(StoreInit {
+                            stores: stores.into_boxed_slice(),
+                            uses: uses.into_boxed_slice(),
+                            fresh: true,
+                        });
+                    }
+                }
             }
             _ => {
                 let src = match i.op {
@@ -106789,6 +107239,25 @@ fn forward_call_shape(code: &CodeObject, pc: usize) -> bool {
         (ops.get(pc + 1), ops.get(pc + 2), ops.get(pc + 3)),
         (Some(load), Some(merge), Some(call))
             if matches!(load.op, OpCode::LoadFast | OpCode::LoadFastBorrow)
+                && merge.op == OpCode::DictUpdate
+                && merge.arg == 1
+                && call.op == OpCode::CallEx
+    )
+}
+
+/// Whether the `BUILD_MAP 0` at `pc` opens `f(*args, **kwargs)`'s mapping
+/// with `kwargs` a cell (a closure's captured keywords, `def w(): return
+/// callback(*args, **kwds)`): `LOAD_DEREF kwargs; DICT_MERGE 1;
+/// CALL_FUNCTION_EX` follow. Compiled code runs it as `CALL_FUNCTION_EX`
+/// over no keywords or the call's own copy of them (see the frame JIT's
+/// `h_call_forward`); the core loop runs its instructions.
+#[inline(always)]
+pub(crate) fn forward_deref_shape(code: &CodeObject, pc: usize) -> bool {
+    let ops = &code.instructions;
+    matches!(
+        (ops.get(pc + 1), ops.get(pc + 2), ops.get(pc + 3)),
+        (Some(load), Some(merge), Some(call))
+            if load.op == OpCode::LoadDeref
                 && merge.op == OpCode::DictUpdate
                 && merge.arg == 1
                 && call.op == OpCode::CallEx

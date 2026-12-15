@@ -8421,6 +8421,83 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 75 (2026-12-14) came from two idiom sweeps (62 and 86 cases)
+    and from breaking down the battery's `context_managers_generators`
+    case. A closure's `callback(*args, **kwds)` over keywords it captured
+    (`contextlib.ExitStack`'s `_exit_wrapper`) now passes no keywords when
+    the captured mapping is empty and a copy of it otherwise, then runs
+    the `CALL_FUNCTION_EX` as its helper does, where the merge made, filled
+    and released a dictionary each call. `getattr(x, name, default)` and
+    `hasattr(x, name)` of a named tuple, or of a list, dict or str
+    subclass's instance, settle a name that isn't a field or an attribute
+    in place: the instance's own dictionary holds no such key and the
+    payload type has no such attribute, so the default comes back without
+    the miss's error. `setattr(obj, "v", x)` of a plain instance whose
+    class's `v` is a property with a Python setter that is a warm effect
+    leaf (`self._v = x`) evaluates the setter in place, as a compiled
+    `obj.v = x` runs it. Two exact lists or tuples of instances whose
+    `__eq__` is a warm pure leaf compare item by item in place, from
+    compiled code's comparison site and from the protocol's first step,
+    where each item went through the protocol's layers. A call of a
+    class whose metaclass defines `__call__` as a Python function (a
+    singleton or registry metaclass) binds the class as that function's
+    receiver at compiled code's call site, as the core loop binds it,
+    and takes the direct call; the metaclass's `super().__call__(*args,
+    **kwargs)`, or `type.__call__(cls, *args, **kwargs)`, with no keywords
+    builds the instance as a call of a class whose metaclass calls like
+    `type` builds it, where the slot wrapper's general call ran the
+    instance's `__init__` in the core loop. The metaclass's `__call__` is
+    looked up once per metaclass version (the function held weakly), and
+    `enum`'s own `EnumType.__call__` stays on the native `SomeEnum(value)`
+    lane. A class's read of a native method that `type` defines
+    (`type.__call__`, `C.__init__`, `object.__repr__`) is memoized at
+    compiled code's site, since it's no data descriptor and the class's own
+    entry wins; it went through the interpreter's general read, the
+    caller's frame registered first. A store-only `__init__` may now
+    store a parameter or, when it is `None`, a fresh empty list or dict
+    (`self.tags = [] if tags is None else tags`, or `tags if tags is not
+    None else {}`), mid-body or as its last statement, whose tail the
+    compiler emits twice (either `STORE_ATTR`'s site then proves the
+    store's position), so the instance is built without running the
+    `__init__`, where it ran in the leaf-plan interpreter. Each compiled
+    `FOR_ITER` also stepped a range's, a list's and a
+    tuple's iterator in line whatever its site had seen, because the core
+    loop left those loops' sites unsettled: a site now settles at a list's
+    or tuple's first step and at the `GET_ITER` that makes a range's
+    iterator, a settled site steps only its kind in line (any other through
+    the helper), and a loop whose body the compile leaves to the core loop,
+    never having run it, steps through the helper alone. The loops of
+    `fnmatch.filter` and `glob` lowered to 287 IR instructions each and
+    lower to 124 now; the battery's `glob_fnmatch` case compiles 3,296 IR
+    instructions where it compiled 4,021, and runs 50.2 million
+    instructions past an empty run's where it ran 51.9 million.
+    Instructions in the container, before, after (CPython 3.14): `w(None,
+    None, None)` of an
+    `_exit_wrapper` closure 1,848, 1,172 (1,182); `w(*d)` of it 2,432,
+    1,757 (1,311); `getattr(nt, "missing", None)` of a named tuple 2,799,
+    843 (567); `hasattr(nt, "missing")` 1,976, 942 (518);
+    `getattr(xs, "missing", None)` of a list subclass's instance 1,068,
+    829 (621); `setattr(obj, "v", 2)` through a property 2,701, 1,688
+    (1,071); `[a, b] == [c, d]` of instances with a pure-leaf `__eq__`
+    5,568, 1,992 (1,629); a call of a class whose metaclass's `__call__`
+    returns `super().__call__(*a, **k)` 6,305, 4,072 (3,497); one that
+    returns `type.__call__(cls, *a, **k)` 13,757, 4,423 (4,030);
+    `P(i, 2)` of a class whose `__init__` ends `self.tags = [] if tags is
+    None else tags` 3,061, 2,119 (1,627); one storing `[] if tags is None
+    else tags` and `index if index is not None else {}` mid-body 3,573,
+    2,481 (1,829). What's
+    left: `Node(1, Node(2))` of a slotted class is 1.46 times CPython
+    where one construction is 1.1, because tier 2 claims the loop and
+    its Python-constructor call costs about 400 instructions more than
+    the frame JIT's in-line one; a set display of instances with a Python
+    `__hash__` is 1.7 times CPython and `list(obj)` through a Python
+    `__iter__` 1.8, both spread over 20 to 40 functions; an `__init__`
+    that computes anything else (`tags or []`) still runs in the
+    leaf-plan interpreter, about 95 instructions an operation (native
+    code, which buffers its stores, is slower still); creating a
+    generator costs 1,675 instructions against
+    CPython's 826 and a `groupby` step 1,960 against 965, spread over the
+    pooled frame's set-up and the iterator protocol.
   - Batch 74 (2026-12-14) came from the rest of the batch 72 sweep and
     from breaking down the battery's `context_managers_generators` case. A
     `functools.partial` that stores keywords for a native function or a

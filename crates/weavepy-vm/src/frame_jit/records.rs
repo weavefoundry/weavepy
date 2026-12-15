@@ -1374,6 +1374,23 @@ unsafe extern "C" fn ctor_enter_framed(st: *mut State, slot: *mut Object, call: 
 #[inline(never)]
 pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
     // SAFETY: the caller's contract.
+    unsafe { ctor_direct_as::<false>(st, call, len) }
+}
+
+/// [`ctor_direct`], with `TYPE_CALL` of `type.__call__(cls, ...)` itself
+/// (a metaclass's `super().__call__(*args)`): the default construction,
+/// whatever `__call__` the class's metaclass defines.
+///
+/// # Safety
+///
+/// As [`ctor_direct`]'s.
+#[inline(never)]
+pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
+    st: &mut State,
+    call: CallAt,
+    len: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
     unsafe {
         let start = call.start();
         let argc = call.argc();
@@ -1391,7 +1408,7 @@ pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Op
             || crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
             || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
-            || !Interpreter::metaclass_calls_like_type(ty)
+            || (!TYPE_CALL && !Interpreter::metaclass_calls_like_type(ty))
         {
             return None;
         }

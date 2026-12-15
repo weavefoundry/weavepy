@@ -1620,7 +1620,10 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             return Some(1);
         }
         // A forwarding call's merge runs with its call (`call_forward`).
-        if op == OpCode::DictUpdate && k >= 2 && crate::forward_call_shape(code, k - 2) {
+        if op == OpCode::DictUpdate
+            && k >= 2
+            && (crate::forward_call_shape(code, k - 2) || crate::forward_deref_shape(code, k - 2))
+        {
             return Some(1);
         }
         if !native_at(code, k) {
@@ -3350,6 +3353,22 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
         let r = h_compare_bool(at, s.arg);
         if r <= 1 {
             return r;
+        }
+        // Two lists or tuples of instances whose `__eq__` is a warm pure
+        // leaf, item by item in place.
+        if matches!(kind, CompareKind::Eq | CompareKind::NotEq)
+            && matches!(
+                (&*at, &*at.add(1)),
+                (Object::List(_), Object::List(_)) | (Object::Tuple(_), Object::Tuple(_))
+            )
+            && droppable(&*at)
+            && droppable(&*at.add(1))
+        {
+            if let Some(eq) = (*(*st).interp).seq_eq_leaf(&*at, &*at.add(1)) {
+                crate::drop_hot_at(at.add(1));
+                crate::drop_hot_at(at);
+                return answered(eq == matches!(kind, CompareKind::Eq));
+            }
         }
         // The plain shapes again, for operands whose release
         // `h_compare_bool` leaves alone (two tuples built for the
@@ -17281,8 +17300,9 @@ fn type_attr_resolve(
         return Some(b);
     } else if name.starts_with("__") && !dunder_memo_ok(name) {
         // (`type`'s own attributes, its data descriptors among them, take
-        // these names.)
-        return None;
+        // these names; but a native method of `type`'s is none, see
+        // `type_method_entry`.)
+        type_method_entry(cls, name)?
     } else {
         cls.lookup(name)?
     };
@@ -17408,33 +17428,57 @@ fn type_attr_resolve(
 /// neither defines it nor serves it natively (CPython's type getsets and
 /// members, whose data descriptors win over a class's own entry).
 fn dunder_memo_ok(name: &str) -> bool {
-    const TYPE_OWN: &[&str] = &[
-        "__name__",
-        "__qualname__",
-        "__module__",
-        "__doc__",
-        "__dict__",
-        "__bases__",
-        "__base__",
-        "__mro__",
-        "__abstractmethods__",
-        "__text_signature__",
-        "__annotations__",
-        "__annotate__",
-        "__type_params__",
-        "__basicsize__",
-        "__itemsize__",
-        "__flags__",
-        "__weakrefoffset__",
-        "__dictoffset__",
-        "__class__",
-    ];
     !TYPE_OWN.contains(&name)
         && crate::builtin_types::builtin_types()
             .type_
             .lookup(name)
             .is_none()
 }
+
+/// A class's read of a dunder `name` that `type` defines as a native
+/// method (`__call__`, `__init__`, `__setattr__`, `__repr__`): no data
+/// descriptor, so an entry on the class's own MRO wins, and a native
+/// method's entry reads through the class as itself (`type.__call__`,
+/// `object.__setattr__`). `None` for a name `type` serves otherwise, or
+/// that the class's MRO doesn't hold as a native method.
+fn type_method_entry(cls: &crate::types::TypeObject, name: &str) -> Option<Object> {
+    if TYPE_OWN.contains(&name)
+        || !matches!(
+            crate::builtin_types::builtin_types().type_.lookup(name),
+            Some(Object::Builtin(_))
+        )
+    {
+        return None;
+    }
+    match cls.lookup(name)? {
+        b @ Object::Builtin(_) => Some(b),
+        _ => None,
+    }
+}
+
+/// The attributes `type` serves itself (CPython's type getsets and
+/// members), whose data descriptors win over a class's own entry.
+const TYPE_OWN: &[&str] = &[
+    "__name__",
+    "__qualname__",
+    "__module__",
+    "__doc__",
+    "__dict__",
+    "__bases__",
+    "__base__",
+    "__mro__",
+    "__abstractmethods__",
+    "__text_signature__",
+    "__annotations__",
+    "__annotate__",
+    "__type_params__",
+    "__basicsize__",
+    "__itemsize__",
+    "__flags__",
+    "__weakrefoffset__",
+    "__dictoffset__",
+    "__class__",
+];
 
 /// A frame's or a code object's plain attribute (`f_back`, `f_code`,
 /// `co_filename`: what `logging` reads to find its caller), as
@@ -21608,6 +21652,21 @@ unsafe extern "C" fn h_call_site(
                     if let Some(r) = str_call(&mut *st, site, pc, lenu - 3, lenu) {
                         return r;
                     }
+                }
+            }
+            // A class whose metaclass's `__call__` is a Python function (a
+            // singleton or registry metaclass): that function's call with
+            // the class as its receiver, as the core loop binds it (see
+            // `Interpreter::unpack_meta_call`), on the direct path. It went
+            // through the general call and the core loop, the callee's
+            // frame registered on the way (6,300 instructions against
+            // CPython's 3,500 for a `__call__` that returns
+            // `super().__call__(*a, **k)`).
+            if let (Object::Type(t), Object::Unbound) = (callee, &*at.add(1)) {
+                if let Some(f) = Interpreter::meta_call_function(t) {
+                    let cls = std::mem::replace(&mut *at, f);
+                    at.add(1).write(cls);
+                    return h_call_direct(st, code, ext, pc_argc, len, site);
                 }
             }
             return h_call_ctor(st, code, ext, pc_argc, len);
@@ -26167,7 +26226,63 @@ unsafe fn spread_direct(
         // A class over a tuple or a list (`type(self)(*segments)`): its
         // construction as a `CALL` of the items would run it.
         if let (Object::Type(_), Object::Unbound) = (&*base.add(start), &*base.add(start + 1)) {
-            return spread_ctor(st, pc, start);
+            return spread_ctor::<false>(st, pc, start);
+        }
+        // `type.__call__` bound to a Python class (a metaclass's
+        // `super().__call__(*args)`): the class's default construction, as
+        // a `CALL` of the class whose metaclass calls like `type` runs it;
+        // a decline puts the method back. It went through the slot
+        // wrapper's general call, the instance's `__init__` run in the
+        // core loop.
+        if let (Object::BoundMethod(bm), Object::Unbound) =
+            (&*base.add(start), &*base.add(start + 1))
+        {
+            if let (Object::Builtin(b), Object::Type(t)) = (&bm.function, &bm.receiver) {
+                if !t.flags.is_builtin
+                    && t.native_kind.get() == 0
+                    && Interpreter::is_type_call_slot(b)
+                {
+                    let cls = Object::Type(t.clone());
+                    let m = base.add(start).replace(cls);
+                    let r = spread_ctor::<true>(st, pc, start);
+                    match r {
+                        Some(_) => drop(m),
+                        None => drop(base.add(start).replace(m)),
+                    }
+                    return r;
+                }
+            }
+        }
+        // `type.__call__(cls, *args)` itself: the same construction over
+        // the items after the class.
+        if let (Object::Builtin(b), Object::Unbound, Object::Tuple(items)) = (
+            &*base.add(start),
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+        ) {
+            if let Some(Object::Type(t)) = items.first() {
+                if !t.flags.is_builtin
+                    && t.native_kind.get() == 0
+                    && Interpreter::is_type_call_slot(b)
+                {
+                    let cls = Object::Type(t.clone());
+                    let rest = Object::new_tuple(items[1..].to_vec());
+                    let m = base.add(start).replace(cls);
+                    let spread = base.add(start + 2).replace(rest);
+                    let r = spread_ctor::<true>(st, pc, start);
+                    match r {
+                        Some(_) => {
+                            drop(m);
+                            drop(spread);
+                        }
+                        None => {
+                            drop(base.add(start).replace(m));
+                            drop(base.add(start + 2).replace(spread));
+                        }
+                    }
+                    return r;
+                }
+            }
         }
         // A bound method of a plain function (`f = obj.method`) spreads
         // as its function with the receiver in the self slot, as a `CALL`
@@ -26212,8 +26327,14 @@ unsafe fn spread_direct(
 /// # Safety
 ///
 /// As [`spread_direct`]'s.
+/// `TYPE_CALL`: as `type.__call__(cls, ...)` runs it, whatever `__call__`
+/// the class's metaclass defines (a plain class's plan alone).
 #[inline(never)]
-unsafe fn spread_ctor(st: &mut State, pc: usize, start: usize) -> Option<u32> {
+unsafe fn spread_ctor<const TYPE_CALL: bool>(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+) -> Option<u32> {
     // SAFETY: the caller's contract: four initialized operand slots.
     unsafe {
         let base = st.stack;
@@ -26229,6 +26350,9 @@ unsafe fn spread_ctor(st: &mut State, pc: usize, start: usize) -> Option<u32> {
             && (ty.native_kind.get() != 0
                 || ty.pure_new.get().is_some()
                 || ty.lazy_ctor.get() != 0);
+        if TYPE_CALL && native {
+            return None;
+        }
         if !native {
             ty.instance_plan.peek().and_then(Option::as_ref)?;
         }
@@ -26268,7 +26392,11 @@ unsafe fn spread_ctor(st: &mut State, pc: usize, start: usize) -> Option<u32> {
                 return None;
             }
         }
-        match records::ctor_direct(st, records::CallAt::new(pc, start, n, None), len) {
+        match records::ctor_direct_as::<TYPE_CALL>(
+            st,
+            records::CallAt::new(pc, start, n, None),
+            len,
+        ) {
             Some(r) => {
                 drop(spread);
                 Some(r)
@@ -27035,6 +27163,66 @@ unsafe fn call_ex_general(st: &mut State, pc: usize, start: usize) -> u32 {
     }
 }
 
+/// [`h_call_forward`] for keywords a closure captured (see
+/// `forward_deref_shape`): the `CALL_FUNCTION_EX` three on over no
+/// keywords (the cell's mapping empty) or the call's own copy of the
+/// mapping (a `dict` with string keys, copied as the merge copies it),
+/// through [`h_call_ex`]. `CALL_DECLINED` untouched (anything else in the
+/// cell, or a copy that can't be made here): the core loop runs the
+/// `BUILD_MAP` on.
+///
+/// # Safety
+///
+/// As `h_call_forward`'s, with `st` live and checked.
+#[inline(never)]
+unsafe fn forward_deref_call(
+    st: &mut State,
+    code: *const CodeObject,
+    pc: usize,
+    len: usize,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the caller's contract; the frame's cells outlive the call's
+    // reads, and nothing below runs code before the call.
+    unsafe {
+        if len >= st.cap {
+            return CALL_DECLINED;
+        }
+        let Some(i) = (&*code).instructions.get(pc + 1).map(|i| i.arg as usize) else {
+            return CALL_DECLINED;
+        };
+        let frame = &*st.frame;
+        let Some(Object::Dict(d)) = frame.cells.get(i).and_then(|c| c.peek()) else {
+            return CALL_DECLINED;
+        };
+        let Some(src) = d.peek() else {
+            return CALL_DECLINED;
+        };
+        let kw = if src.is_empty() {
+            Object::Unbound
+        } else {
+            if crate::capi_watchers::dicts_active()
+                || crate::stdlib::tracemalloc_real::is_tracking()
+                || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+                || crate::gc_trace::auto_collect_due()
+                || !src.keys().all(|k| matches!(k.0, Object::Str(_)))
+            {
+                return CALL_DECLINED;
+            }
+            let mut data = crate::object::DictData::default();
+            let map: &mut crate::object::DictMap = &mut data;
+            *map = src.clone_with_room(5usize.saturating_sub(src.len()));
+            crate::gc_trace::built_dict(data)
+        };
+        st.stack.add(len).write(kw);
+        let r = h_call_ex(st, code, pc as u64 + 3, len as u64 + 1, site);
+        if r == CALL_DECLINED {
+            drop(st.stack.add(len).read());
+        }
+        r
+    }
+}
+
 /// `f(*args, **kwargs)`'s forwarding run (see `forward_call_shape`)
 /// opening at the `BUILD_MAP` at `pc` on a stack `len` deep, as the core
 /// loop's arm runs it (`Interpreter::core_call_forward`), the frame synced
@@ -27056,6 +27244,15 @@ unsafe extern "C" fn h_call_forward(
             return CALL_DECLINED;
         }
         let start = len - 3;
+        // Keywords a closure captured (`callback(*args, **kwds)`, see
+        // `forward_deref_shape`): no keywords when the mapping is empty,
+        // else the call's own copy of it, as the merge would make, and the
+        // `CALL_FUNCTION_EX` three on run as its helper runs it. The merge
+        // of an empty mapping made, filled and released a dictionary each
+        // call (460 instructions of a 1,850-instruction call).
+        if (&*code).instructions.get(pc + 1).map(|i| i.op) == Some(OpCode::LoadDeref) {
+            return forward_deref_call(st, code, pc, len, site);
+        }
         // No keywords to forward (`**kwargs` empty): the spread's direct
         // call (see `spread_direct`), the call's own `CALL_FUNCTION_EX`
         // three on.
@@ -30151,7 +30348,7 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         // `CALL_FUNCTION_EX`.
         if ins.op == OpCode::BuildMap
             && ins.arg == 0
-            && crate::forward_call_shape(code, pc)
+            && (crate::forward_call_shape(code, pc) || crate::forward_deref_shape(code, pc))
             && pc + 4 < n
         {
             starts[pc + 4] = true;
@@ -32200,7 +32397,10 @@ impl<'a> Lower<'a> {
                 return self.fstring_op(pc, ins.op, ins.arg)
             }
             OpCode::BuildMap
-                if ins.arg == 0 && !self.is_gen() && crate::forward_call_shape(self.code, pc) =>
+                if ins.arg == 0
+                    && !self.is_gen()
+                    && (crate::forward_call_shape(self.code, pc)
+                        || crate::forward_deref_shape(self.code, pc)) =>
             {
                 return self.call_forward(pc)
             }
@@ -35985,8 +36185,13 @@ impl<'a> Lower<'a> {
         let int_b = self.b.create_block();
         let pushed_b = self.b.create_block();
         // A list's or a range's iterator, as the site's cache settled, steps
-        // in line; its end, and anything else, through the helper.
-        if helper == h_for_iter as *const () as usize {
+        // in line; its end, and anything else, through the helper. (Not
+        // for a loop whose body this compile leaves out, never having run
+        // it: every step there leaves compiled code anyway.)
+        let body_compiled = self.inlining()
+            || (self.blocks.get(pc + 1).copied().flatten().is_some()
+                && !self.never_ran.get(pc + 1).copied().unwrap_or(false));
+        if helper == h_for_iter as *const () as usize && body_compiled {
             self.for_iter_in_line(pc, it, out_slot, int_b, pushed_b);
         }
         let r = if helper == h_for_iter as *const () as usize {
@@ -36206,8 +36411,28 @@ impl<'a> Lower<'a> {
             IC::ForIterTuple => [2, 1, 0],
             _ => [0, 1, 2],
         };
+        // A site that settled on one kind steps only that one in line,
+        // any other through the helper: each kind's step and store took
+        // 60 to 90 IR instructions, and every loop's `FOR_ITER` lowered to
+        // about 290, a sixth of the code a short function compiles
+        // (`fnmatch.filter`'s 1,540). An unsettled site keeps them all.
+        let only = match self.code.caches.get(pc as u32) {
+            IC::ForIterRange => Some(0),
+            IC::ForIterList => Some(1),
+            IC::ForIterTuple => Some(2),
+            _ => None,
+        };
+        let wanted = |k: usize| only.is_none_or(|o| o == k);
         self.b.set_cold_block(helper_b);
+        if let Some(k) = only {
+            let (d, blk) = kinds[k];
+            let is = self.b.ins().icmp_imm(IntCC::Equal, disc, i64::from(d));
+            self.b.ins().brif(is, blk, &[], helper_b, &[]);
+        }
         for (n, k) in order.into_iter().enumerate() {
+            if only.is_some() {
+                break;
+            }
             let (d, blk) = kinds[k];
             let is = self.b.ins().icmp_imm(IntCC::Equal, disc, i64::from(d));
             if n == 2 {
@@ -36236,23 +36461,25 @@ impl<'a> Lower<'a> {
             );
         }
         // A range: its next `int`, below its stop by a positive step.
-        self.b.switch_to_block(range_b);
-        let cur = self.b.ins().load(types::I64, FLAGS, obj, l.range_current);
-        let stop = self.b.ins().load(types::I64, FLAGS, obj, l.range_stop);
-        let step = self.b.ins().load(types::I64, FLAGS, obj, l.range_step);
-        let down = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, step, 0);
-        self.branch_out(down, helper_b);
-        let done = self
-            .b
-            .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, cur, stop);
-        self.branch_out(done, helper_b);
-        let next = self.b.ins().iadd(cur, step);
-        self.b.ins().store(FLAGS, next, obj, l.range_current);
-        self.for_iter_int(cur, int_b, store);
+        if wanted(0) {
+            self.b.switch_to_block(range_b);
+            let cur = self.b.ins().load(types::I64, FLAGS, obj, l.range_current);
+            let stop = self.b.ins().load(types::I64, FLAGS, obj, l.range_stop);
+            let step = self.b.ins().load(types::I64, FLAGS, obj, l.range_step);
+            let down = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, step, 0);
+            self.branch_out(down, helper_b);
+            let done = self
+                .b
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, cur, stop);
+            self.branch_out(done, helper_b);
+            let next = self.b.ins().iadd(cur, step);
+            self.b.ins().store(FLAGS, next, obj, l.range_current);
+            self.for_iter_int(cur, int_b, store);
+        }
         // A tuple: its next item (nothing to borrow: it never changes).
-        self.b.switch_to_block(tuple_b);
-        {
+        if wanted(2) {
+            self.b.switch_to_block(tuple_b);
             let items = self.b.ins().load(self.ptr, FLAGS, obj, l.tuple_items);
             let i = self.b.ins().load(types::I64, FLAGS, obj, l.tuple_index);
             let len = self.b.ins().load(types::I64, FLAGS, items, s.tuple_len);
@@ -36266,21 +36493,23 @@ impl<'a> Lower<'a> {
             self.for_iter_item(src, out, int_b, pushed_b, store);
         }
         // A list: its next item.
-        self.b.switch_to_block(list_b);
-        let items = self.b.ins().load(self.ptr, FLAGS, obj, l.list_items);
-        let lb = self.b.ins().load(types::I32, FLAGS, items, s.list_borrow);
-        let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, lb, 0);
-        self.branch_out(held, helper_b);
-        let i = self.b.ins().load(types::I64, FLAGS, obj, l.list_index);
-        let len = self.b.ins().load(types::I64, FLAGS, items, s.list_len);
-        let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
-        self.branch_out(end, helper_b);
-        let buf = self.b.ins().load(self.ptr, FLAGS, items, s.list_ptr);
-        let byte = self.b.ins().ishl_imm(i, 4);
-        let src = self.b.ins().iadd(buf, byte);
-        let next = self.b.ins().iadd_imm(i, 1);
-        self.b.ins().store(FLAGS, next, obj, l.list_index);
-        self.for_iter_item(src, out, int_b, pushed_b, store);
+        if wanted(1) {
+            self.b.switch_to_block(list_b);
+            let items = self.b.ins().load(self.ptr, FLAGS, obj, l.list_items);
+            let lb = self.b.ins().load(types::I32, FLAGS, items, s.list_borrow);
+            let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, lb, 0);
+            self.branch_out(held, helper_b);
+            let i = self.b.ins().load(types::I64, FLAGS, obj, l.list_index);
+            let len = self.b.ins().load(types::I64, FLAGS, items, s.list_len);
+            let end = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
+            self.branch_out(end, helper_b);
+            let buf = self.b.ins().load(self.ptr, FLAGS, items, s.list_ptr);
+            let byte = self.b.ins().ishl_imm(i, 4);
+            let src = self.b.ins().iadd(buf, byte);
+            let next = self.b.ins().iadd_imm(i, 1);
+            self.b.ins().store(FLAGS, next, obj, l.list_index);
+            self.for_iter_item(src, out, int_b, pushed_b, store);
+        }
         self.b.set_cold_block(helper_b);
         self.b.switch_to_block(helper_b);
     }
