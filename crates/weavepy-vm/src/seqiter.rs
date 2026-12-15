@@ -3434,10 +3434,66 @@ pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         return None;
     }
     let mut out = Vec::new();
+    // `combinations(pool, r)`, the commonest, in one loop (each step's
+    // dispatch and the index walk's bounds checks cost as much as its
+    // tuple).
+    if let LazyIterKind::Combinations {
+        pool,
+        r,
+        indices,
+        started,
+        stopped,
+    } = st
+    {
+        let (n, r) = (pool.len(), *r);
+        if *stopped {
+            return Some(out);
+        }
+        if r <= n && indices.len() == r && indices.iter().all(|&ix| ix < n) {
+            let idx = &mut indices[..];
+            if !*started {
+                *started = true;
+                out.reserve(binomial_hint(n, r));
+                out.push(Object::tuple_from_refs(idx.iter().map(|&ix| &pool[ix])));
+            }
+            loop {
+                // The rightmost index short of its last place moves on,
+                // and the ones after it follow it.
+                let Some(k) = (0..r).rev().find(|&i| idx[i] != i + n - r) else {
+                    *stopped = true;
+                    return Some(out);
+                };
+                idx[k] += 1;
+                for j in k + 1..r {
+                    idx[j] = idx[j - 1] + 1;
+                }
+                out.push(Object::tuple_from_refs(idx.iter().map(|&ix| &pool[ix])));
+            }
+        }
+    }
     while let Some(row) = machine_step(st)? {
         out.push(row);
     }
     Some(out)
+}
+
+/// How many `r`-combinations `n` items have, for a reservation (at most
+/// 4,096).
+fn binomial_hint(n: usize, r: usize) -> usize {
+    const CAP: usize = 4096;
+    if r > n {
+        return 0;
+    }
+    let r = r.min(n - r);
+    let mut c: usize = 1;
+    for i in 0..r {
+        // (Exact at every step: a product of i + 1 consecutive numbers.)
+        c = c.saturating_mul(n - i) / (i + 1);
+        if c > CAP {
+            return CAP;
+        }
+    }
+    c
 }
 
 /// The items a list's or tuple's cursor has left, cloned (which runs no
@@ -5374,7 +5430,22 @@ fn grouper_drains_whole(l: &Rc<PyLazyIter>) -> bool {
     // source's many groups each cost their own length.)
     let reaches_end = {
         // SAFETY: as above.
-        let Some((xs, i)) = (unsafe { c.peek_mut() }).and_then(seq_cursor) else {
+        let Some(cur) = (unsafe { c.peek_mut() }) else {
+            return false;
+        };
+        // (A string's cursor: its characters, each a plain `str`, compared
+        // with the group's key as text.)
+        if let PyIterator::Str { s, index } = cur {
+            let (Object::Str(key), Some(rest)) = (tgtkey, s.get(*index..)) else {
+                return false;
+            };
+            let key: &str = key;
+            let ends = rest
+                .chars()
+                .all(|ch| key.len() == ch.len_utf8() && key.starts_with(ch));
+            return !ends || quiet_source(source);
+        }
+        let Some((xs, i)) = seq_cursor(cur) else {
             return false;
         };
         let Some(rest) = xs.get(*i..) else {
@@ -6938,6 +7009,44 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             if let Some(v) = map_type_cursor_pure(l, tuple) {
                 return Some(v);
             }
+        }
+    }
+    // `list(it)` and `tuple(it)` of a list's, tuple's or range's own
+    // cursor (`list(reversed(range(n)))`, `list(iter(xs))`).
+    if let [src @ Object::Iter(c)] = args {
+        let tuple = Rc::ptr_eq(cls, &bt.tuple_);
+        if (tuple || Rc::ptr_eq(cls, &bt.list_)) && quiet_source(src) {
+            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
+            {
+                return None;
+            }
+            let mut out = Vec::new();
+            {
+                // SAFETY: steps that run no code; the view ends here.
+                let cur = unsafe { c.peek_mut() }?;
+                // (Only the kinds `pure_next` steps.)
+                let n = match cur {
+                    PyIterator::Range { .. } => cur.remaining()?,
+                    PyIterator::List { owner: None, .. } | PyIterator::Tuple { .. } => {
+                        cur.plain_remaining()?
+                    }
+                    _ => return None,
+                };
+                out.reserve(n.min(1 << 20));
+                while let Some(v) = cur.pure_next() {
+                    out.push(v);
+                }
+            }
+            // (Quiet, as checked: the sequence let go of at the end.)
+            let ended = cursor_end_quietly(src);
+            debug_assert!(ended.is_some());
+            return Some(if tuple {
+                Object::new_tuple(out)
+            } else {
+                let obj = Object::new_list(out);
+                crate::gc_trace::track(&obj);
+                obj
+            });
         }
     }
     // `bool(x)` of a plain value or exact container, ahead of the other

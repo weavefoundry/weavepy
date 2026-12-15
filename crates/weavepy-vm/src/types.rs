@@ -4239,7 +4239,8 @@ fn slot_name_eq(stored: &str, name: &str) -> bool {
 /// The slot names every raise populates (`args`, `__traceback__`, the
 /// chaining links) and the commonest family fields, in [`common_slot_keys`]
 /// order. `__traceback__` through `__suppress_context__` are [`ExcTail`]'s.
-const COMMON_SLOT_NAMES: [&str; 10] = [
+/// (`default_factory` is every `defaultdict`'s, set as it's built.)
+const COMMON_SLOT_NAMES: [&str; 11] = [
     "args",
     "__traceback__",
     "__context__",
@@ -4250,11 +4251,12 @@ const COMMON_SLOT_NAMES: [&str; 10] = [
     "msg",
     "name",
     "obj",
+    "default_factory",
 ];
 
 /// [`COMMON_SLOT_NAMES`], interned once.
-fn common_slot_keys() -> &'static [Object; 10] {
-    static KEYS: std::sync::OnceLock<[Object; 10]> = std::sync::OnceLock::new();
+fn common_slot_keys() -> &'static [Object; 11] {
+    static KEYS: std::sync::OnceLock<[Object; 11]> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| COMMON_SLOT_NAMES.map(crate::stdlib::sys::intern_name))
 }
 
@@ -4301,6 +4303,7 @@ pub(crate) fn slot_key(name: &str) -> DictKey {
         9 if name == "__cause__" => Some(3),
         11 if name == "__context__" => Some(2),
         13 if name == "__traceback__" => Some(1),
+        15 if name == "default_factory" => Some(10),
         20 if name == "__suppress_context__" => Some(4),
         _ => None,
     };

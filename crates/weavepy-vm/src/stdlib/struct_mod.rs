@@ -1930,9 +1930,7 @@ pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
     with_array(recv, |typecode, buf| {
         let size = array_item_size(typecode)?;
         let buf = buf.try_borrow().ok()?;
-        buf.chunks_exact(size)
-            .map(|raw| array_item_read(typecode, raw))
-            .collect()
+        buffer_items(typecode, size, &buf)
     })
 }
 
@@ -2553,11 +2551,39 @@ fn array_tolist_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let items: Vec<Object> = with_array(recv, |typecode, buf| {
         let size = array_item_size(typecode)?;
         let buf = buf.try_borrow().ok()?;
-        buf.chunks_exact(size)
-            .map(|raw| array_item_read(typecode, raw))
-            .collect()
+        buffer_items(typecode, size, &buf)
     })?;
     Some(Ok(Object::new_list(items)))
+}
+
+/// Every item of an array's buffer `buf` (items of `typecode`, `size`
+/// bytes each), as `array_item_read` reads each: the commonest typecodes
+/// in loops of their own, into a vector of the exact length. `None` for
+/// an item it can't read.
+fn buffer_items(typecode: u8, size: usize, buf: &[u8]) -> Option<Vec<Object>> {
+    fn each<const N: usize>(buf: &[u8], read: impl Fn([u8; N]) -> Object) -> Vec<Object> {
+        let (items, _) = buf.as_chunks::<N>();
+        let mut out = Vec::with_capacity(items.len());
+        for raw in items {
+            out.push(read(*raw));
+        }
+        out
+    }
+    Some(match (typecode, size) {
+        (b'i' | b'l' | b'q', 4) => each(buf, |b| Object::Int(i64::from(i32::from_ne_bytes(b)))),
+        (b'i' | b'l' | b'q', 8) => each(buf, |b| Object::Int(i64::from_ne_bytes(b))),
+        (b'I' | b'L', 4) => each(buf, |b| Object::Int(i64::from(u32::from_ne_bytes(b)))),
+        (b'B', 1) => each(buf, |b: [u8; 1]| Object::Int(i64::from(b[0]))),
+        (b'd', 8) => each(buf, |b| Object::Float(f64::from_ne_bytes(b))),
+        (b'f', 4) => each(buf, |b| Object::Float(f64::from(f32::from_ne_bytes(b)))),
+        _ => {
+            let mut out = Vec::with_capacity(buf.len() / size.max(1));
+            for raw in buf.chunks_exact(size) {
+                out.push(array_item_read(typecode, raw)?);
+            }
+            out
+        }
+    })
 }
 
 /// The array iterator class `_array_methods` served last (its address),

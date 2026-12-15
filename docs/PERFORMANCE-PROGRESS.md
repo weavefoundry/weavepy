@@ -8421,6 +8421,27 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 78 (2026-12-14) came from a 71-case idiom sweep, rechecked over
+    10,000 to 20,000 iterations where a 2,000-iteration window had caught
+    compile warm-up. `list(it)` and `tuple(it)` of a list's, tuple's or
+    range's own iterator (`list(reversed(range(n)))`, `list(iter(xs))`)
+    take the items left in place and run the iterator to its end, where
+    the call published its caller's frame and drained the iterator
+    through the general lane. `list(g)` of a `groupby` group over a
+    string's iterator drains the group whole, as it did over a list's or
+    tuple's. `list(combinations(pool, r))` builds its tuples in one loop,
+    the result reserved, rather than through the iterator's step for each.
+    `array.tolist()`, `list(a)` and `tuple(a)` read the commonest
+    typecodes' items in loops of their own into a vector of the exact
+    length, where each item went through the typecode's match and the
+    vector grew. A `defaultdict`'s `default_factory` slot is keyed by a
+    name interned once, where each construction interned it again.
+    Instructions in the container, before, after (CPython 3.14):
+    `list(reversed(range(10)))` 4,331, 3,438 (2,858);
+    `[(k, len(list(g))) for k, g in groupby("aaabbc")]` 15,738, 12,562
+    (8,563); `list(combinations(xs[:5], 2))` 7,513, 6,739 (5,740);
+    `array("i", range(10)).tolist()` 2,055, 1,145 (1,297); three
+    `defaultdict(list)[w].append(1)` 12,809, 12,282 (9,695).
   - Batch 77 (2026-12-14) came from a 55-case idiom sweep and a look at
     thread start, which cost four times CPython's instructions. A finished
     Python thread's OS thread now parks, up to eight of them, and the next
