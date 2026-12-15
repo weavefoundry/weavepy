@@ -282,6 +282,16 @@ impl MonitoringTools {
         }
     }
 
+    /// Whether nothing was ever set: as [`Self::new`] makes it.
+    fn is_pristine(&self) -> bool {
+        self.tools.iter().all(Option::is_none)
+            && self.events.iter().all(|m| *m == 0)
+            && self.local_events.is_empty()
+            && self.disabled.is_empty()
+            && !self.legacy_branch.iter().any(|b| *b)
+            && self.callbacks.iter().flatten().all(Option::is_none)
+    }
+
     /// Union of every tool's active event mask — global and local.
     /// The dispatcher checks `(mask & EVENT_BIT) != 0` to know
     /// whether any tool wants this event before paying for the
@@ -411,6 +421,20 @@ pub fn set_profile_all_threads(hook: Object) {
         observer_transition(was, opt.is_some());
         *slot = opt;
     });
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no trace or profile function and no `sys.monitoring` tools, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    set_trace_hook(Object::None);
+    set_profile_hook(Object::None);
+    // (Most threads never touch `sys.monitoring`: no fresh 3 KB table.)
+    let used = MONITORING_TOOLS
+        .try_with(|cell| cell.try_borrow().map_or(true, |t| !t.is_pristine()))
+        .unwrap_or(false);
+    if used {
+        with_monitoring(|tools| *tools = MonitoringTools::new());
+    }
 }
 
 pub fn with_monitoring<R>(f: impl FnOnce(&mut MonitoringTools) -> R) -> R {

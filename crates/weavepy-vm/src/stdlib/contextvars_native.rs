@@ -301,6 +301,13 @@ pub(crate) fn set_current(ctx: Object) {
     drop(old);
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no current context, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    set_current(Object::None);
+    let _ = BUILT_FROM.try_with(|b| b.set((0, 0)));
+}
+
 /// `contextvars.copy_context()`, for native callers (asyncio).
 pub(crate) fn copy_current() -> Result<Object, RuntimeError> {
     context_over(current_data()?)

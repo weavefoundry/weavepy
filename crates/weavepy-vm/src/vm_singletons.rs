@@ -560,6 +560,10 @@ pub fn clear_thread_python_tls() {
             PENDING_CEXT_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Release);
         }
     }
+    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(false));
+    // (Messages only; a thread that goes on to run another Python thread
+    // mustn't report them there.)
+    let _ = PENDING_RESOURCE_WARNINGS.try_with(|cell| cell.borrow_mut().clear());
     crate::builtin_types::clear_thread_type_registry();
     crate::stdlib::local_native::forget_thread();
     // The thread's entry in the traceback dumper's registry (its frame

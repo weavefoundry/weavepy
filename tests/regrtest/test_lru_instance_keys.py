@@ -177,6 +177,45 @@ class LruInstanceKeyTests(unittest.TestCase):
         info = type(h).doubled.fget.cache_info()
         self.assertEqual(info.misses, 2)
 
+    def test_property_site_over_other_classes(self):
+        class Cached:
+            __slots__ = ("v", "__weakref__")
+
+            def __init__(self, v):
+                self.v = v
+
+            def __eq__(self, o):
+                return isinstance(o, Cached) and self.v == o.v
+
+            def __hash__(self):
+                return hash(self.v)
+
+            @property
+            @functools.lru_cache(maxsize=8)
+            def p(self):
+                return ("cached", self.v)
+
+        class Plain:
+            @property
+            def p(self):
+                return "plain"
+
+        class Field:
+            def __init__(self):
+                self.p = "field"
+
+        def read(o):
+            return o.p
+
+        objs = [Cached(1), Plain(), Field(), Cached(2)]
+        for _ in range(N // 4):
+            self.assertEqual(
+                [read(o) for o in objs],
+                [("cached", 1), "plain", "field", ("cached", 2)],
+            )
+        Cached.p = property(lambda self: "replaced")
+        self.assertEqual(read(objs[0]), "replaced")
+
     def test_ipaddress_properties(self):
         addrs = [ipaddress.ip_address(a) for a in ("192.168.1.1", "8.8.8.8", "::1")]
         expect = [(a.is_private, a.is_global) for a in addrs]

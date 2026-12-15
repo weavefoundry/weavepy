@@ -1942,6 +1942,18 @@ thread_local! {
     static HOST_PTR_STACK: RefCell<Vec<Option<*mut crate::Interpreter>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether this thread is inside a sub-interpreter it entered (its OS
+/// thread then doesn't go on to run another Python thread: see
+/// `thread_real`'s worker pool).
+pub(crate) fn thread_in_subinterpreter() -> bool {
+    CURRENT_ID_STACK
+        .try_with(|cell| !cell.borrow().is_empty())
+        .unwrap_or(true)
+        || HOST_PTR_STACK
+            .try_with(|cell| !cell.borrow().is_empty())
+            .unwrap_or(true)
+}
+
 fn push_current_id(id: u64) {
     CURRENT_ID_STACK.with(|cell| cell.borrow_mut().push(id));
     HOST_PTR_STACK.with(|cell| {

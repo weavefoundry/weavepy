@@ -6344,6 +6344,61 @@ pub(crate) fn builtin_ctor_pure(cls: &Rc<TypeObject>, args: &[Object]) -> Option
     cls.pure_new.get()?(cls, args)
 }
 
+/// [`builtin_ctor_arms`]' `list(map(T, xs))` (or the tuple when `tuple`)
+/// of a builtin type `T` with a pure constructor over a list's or tuple's
+/// own cursor: every remaining item converted by the constructor before
+/// any is taken, then the cursor run to its end as the drain leaves it.
+/// `None`, nothing touched, when an item's conversion would run code (or
+/// raise), or the cursor's end could. Before, the call published its
+/// caller's frame and drained the map through the general lane (a
+/// three-part `list(map(int, s.split(",")))` cost 1.57 times CPython's).
+fn map_type_cursor_pure(l: &Rc<PyLazyIter>, tuple: bool) -> Option<Object> {
+    // SAFETY: a read that runs no code, ending with the match.
+    let (t, src) = match unsafe { l.state.peek() }? {
+        LazyIterKind::Map {
+            func: Object::Type(t),
+            iters,
+            ..
+        } => match iters.as_slice() {
+            [src @ Object::Iter(_)] => (t.clone(), src.clone()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !t.flags.is_builtin || !quiet_source(&src) {
+        return None;
+    }
+    let pure = t.pure_new.get()?;
+    if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due() {
+        return None;
+    }
+    let Object::Iter(c) = &src else {
+        return None;
+    };
+    let mut out = Vec::new();
+    {
+        // SAFETY: a view that runs no code: the constructors below are
+        // pure ones, which never reach this cursor.
+        let (xs, i) = seq_cursor(unsafe { c.peek_mut() }?)?;
+        let rest = xs.get(*i..)?;
+        out.reserve(rest.len());
+        for x in rest {
+            out.push(pure(&t, std::slice::from_ref(x))?);
+        }
+        *i = xs.len();
+    }
+    // (At its end now: the sequence let go of quietly, checked above.)
+    let ended = cursor_end_quietly(&src);
+    debug_assert!(ended.is_some());
+    Some(if tuple {
+        Object::new_tuple(out)
+    } else {
+        let obj = Object::new_list(out);
+        crate::gc_trace::track(&obj);
+        obj
+    })
+}
+
 /// Whether a leaf evaluation's construction of `cls` over `args` could
 /// step an iterator (`list(z)` of a `zip`): an evaluation may still
 /// decline after the construction, and the ordinary call that then runs
@@ -6873,6 +6928,16 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
             // (Unreachable by the check; what was taken is kept.)
             debug_assert!(false, "a checked group's drain stopped");
+        }
+    }
+    // `list(map(T, xs))` and `tuple(map(T, xs))` of a builtin type whose
+    // conversion of every item runs no code (`list(map(int, parts))`).
+    if let [Object::LazyIter(l)] = args {
+        let tuple = Rc::ptr_eq(cls, &bt.tuple_);
+        if tuple || Rc::ptr_eq(cls, &bt.list_) {
+            if let Some(v) = map_type_cursor_pure(l, tuple) {
+                return Some(v);
+            }
         }
     }
     // `bool(x)` of a plain value or exact container, ahead of the other

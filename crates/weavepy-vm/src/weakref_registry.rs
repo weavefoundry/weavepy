@@ -443,19 +443,6 @@ impl WeakRefRegistry {
         Self::clear_entries(entries)
     }
 
-    /// [`Self::notify_clear`] from a `Drop`, which may run while the
-    /// registry is borrowed: `None` then, leaving the slots for the
-    /// collector's sweep.
-    fn try_notify_clear(&self, id: ObjectId) -> Option<Vec<(Arc<WeakRefSlot>, Option<Object>)>> {
-        let entries = {
-            let Ok(mut g) = self.inner.try_borrow_mut() else {
-                return None;
-            };
-            Self::take_entries(&mut g, id)
-        };
-        Some(Self::clear_entries(entries))
-    }
-
     fn take_entries(g: &mut RegistryInner, id: ObjectId) -> Vec<Weak<WeakRefSlot>> {
         // Almost no object was ever weakly referenced: skip the map
         // removal on the miss-filter's say-so, exactly as `count` does.
@@ -547,6 +534,31 @@ impl WeakRefRegistry {
             .sum()
     }
 
+    /// [`maybe_rebuild_filters`]: the entries whose slots all died
+    /// dropped, and both filters rebuilt from the ids left, when `stale`
+    /// registrations since the last rebuild outnumber those four to one.
+    /// (Holding the registry's borrow serializes it against every
+    /// registration, which is what makes the rebuilt filter complete; a
+    /// busy registry skips the tick.)
+    fn rebuild_filters(&self, stale: usize) {
+        let Ok(mut g) = self.inner.try_borrow_mut() else {
+            return;
+        };
+        if stale <= g.slots.len().saturating_mul(4) {
+            return;
+        }
+        g.slots.retain(|_, v| {
+            v.retain(|w| w.strong_count() > 0);
+            !v.is_empty()
+        });
+        let RegistryInner { slots, filter, .. } = &mut *g;
+        filter.clear();
+        for id in slots.keys() {
+            filter.insert(*id);
+        }
+        WEAKREF_FILTER.rebuild(slots.keys().copied());
+    }
+
     /// Drop empty entries. Useful as a maintenance tick after
     /// a GC pass.
     pub fn shrink(&self) {
@@ -617,14 +629,27 @@ impl WeakRefRegistry {
 static REGISTRY: std::sync::LazyLock<WeakRefRegistry> =
     std::sync::LazyLock::new(WeakRefRegistry::new);
 
-/// RFC 0065 (WS4): insert-only miss-filter over every id a weakref was
-/// ever registered for. Every death hook asks "is anything watching
-/// this object?"; the
+/// RFC 0065 (WS4): miss-filter over every id a weakref was registered
+/// for. Every death hook asks "is anything watching this object?"; the
 /// overwhelming "no" answer is two relaxed loads here instead of the
 /// registry cell's borrow protocol. Stale bits (dead referents) are
-/// false positives that take the precise path — never a correctness
-/// change.
-static WEAKREF_FILTER: crate::hot_filter::AtomicBloom = crate::hot_filter::AtomicBloom::new();
+/// false positives that take the precise path, never a correctness
+/// change; once they outnumber the live registrations, a collection
+/// rebuilds the filter from those (see [`maybe_rebuild_filters`]), as an
+/// insert-only filter fills as a process weakly references objects that
+/// then die, and every death then took the precise path.
+static WEAKREF_FILTER: crate::hot_filter::RebuildableBloom =
+    crate::hot_filter::RebuildableBloom::new();
+
+/// Rebuild the weakref miss filters from the live registrations when
+/// most of the ids registered since the last rebuild have died (a
+/// collection's maintenance tick). Dead entries leave the registry first.
+pub fn maybe_rebuild_filters() {
+    let stale = WEAKREF_FILTER.inserts_since_rebuild();
+    if stale > 4096 {
+        REGISTRY.rebuild_filters(stale);
+    }
+}
 
 /// Run a closure with the process-global weakref registry. Used by
 /// helper free functions in this module.
@@ -652,16 +677,22 @@ pub fn notify_clear(id: ObjectId) -> Vec<(Arc<WeakRefSlot>, Option<Object>)> {
 /// ref's callback without calling it).
 pub fn queue_callbacks(cleared: Vec<(Arc<WeakRefSlot>, Option<Object>)>) {
     for (slot, cb) in cleared {
-        let Some(cb) = cb else { continue };
-        let wr = slot
-            .py_ref
-            .borrow()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map(Object::Instance);
-        if let Some(wr) = wr {
-            crate::vm_singletons::push_pending_weakref_callback(cb, wr);
+        if let Some(cb) = cb {
+            queue_callback(&slot, cb);
         }
+    }
+}
+
+/// [`queue_callbacks`] of one cleared slot's callback.
+fn queue_callback(slot: &WeakRefSlot, cb: Object) {
+    let wr = slot
+        .py_ref
+        .borrow()
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .map(Object::Instance);
+    if let Some(wr) = wr {
+        crate::vm_singletons::push_pending_weakref_callback(cb, wr);
     }
 }
 
@@ -699,8 +730,21 @@ pub fn on_death(id: ObjectId) {
 fn on_death_slow(id: ObjectId) {
     // A death during a registry borrow leaves the slots for
     // `sweep_dead_targets`.
-    if let Some(cleared) = REGISTRY.try_notify_clear(id) {
-        queue_callbacks(cleared);
+    let entries = {
+        let Ok(mut g) = REGISTRY.inner.try_borrow_mut() else {
+            return;
+        };
+        WeakRefRegistry::take_entries(&mut g, id)
+    };
+    // `clear_entries` and `queue_callbacks` in one pass, newest first:
+    // the callbacks only queue, so each runs after every slot is clear.
+    for w in entries.into_iter().rev() {
+        let Some(slot) = w.upgrade() else {
+            continue;
+        };
+        if let Some(cb) = slot.clear() {
+            queue_callback(&slot, cb);
+        }
     }
 }
 
@@ -722,6 +766,11 @@ pub fn collect_for(id: ObjectId) -> Vec<Arc<WeakRefSlot>> {
 
 /// [`WeakRefRegistry::find_strong`] on the current thread's registry.
 pub fn find_for<T>(id: ObjectId, pick: impl FnMut(&WeakRefSlot) -> Option<T>) -> Option<T> {
+    // (An id never registered has no slots: `weakref.ref(x)` of an object
+    // with no ref yet, the usual case, skips the registry's borrow.)
+    if !WEAKREF_FILTER.may_contain(id) {
+        return None;
+    }
     with_registry(|r| r.find_strong(id, pick))
 }
 

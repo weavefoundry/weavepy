@@ -58,9 +58,26 @@ pub fn install_capi_init(init: fn()) {
 /// Make the C-API layer ready before running native code that may call
 /// into it (a no-op without one, and after the first call).
 pub fn ensure_capi_ready() {
+    note_capi_used();
     if let Some(init) = CAPI_INIT.get() {
         init();
     }
+}
+
+/// Whether native code that may hold C-API thread state (a loaded
+/// extension module, `ctypes`) ever ran: an OS thread then doesn't go on
+/// to run another Python thread (see `thread_real`'s worker pool), since
+/// that state (`PyThreadState`, its dict, TSS values) is per thread.
+static CAPI_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Note that C-API code ran (see [`capi_used`]).
+pub fn note_capi_used() {
+    CAPI_USED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether C-API code ever ran in this process.
+pub fn capi_used() -> bool {
+    CAPI_USED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Remove the loader hook (if any). Used by tests that need to

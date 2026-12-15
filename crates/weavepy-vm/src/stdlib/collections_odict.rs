@@ -1311,6 +1311,9 @@ fn install_odict(args: &[Object]) -> Result<Object, RuntimeError> {
     // (`OrderedDict()` of the exact class builds in place: its `__init__`
     // does nothing without arguments, the order starting on first use.)
     cls.pure_new.set(Some(od_pure_new));
+    // (Keywords too: see `od_pure_new_kw`.)
+    cls.pure_new_kw
+        .set(Some(&crate::stdlib::functools_mod::VAR_KEYWORDS));
     for view in [k, v, i] {
         view.collections_kind.set(KIND_ODICT_VIEW);
     }
@@ -1412,6 +1415,33 @@ fn od_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     // and the full constructor to run.)
     for (k, v) in pairs.into_iter().flatten() {
         match od_setitem_leaf(&[obj.clone(), k, v]) {
+            Some(Ok(_)) => {}
+            _ => return None,
+        }
+    }
+    Some(obj)
+}
+
+/// `OrderedDict(*all[..argc], **kw)` of the exact class with keyword
+/// arguments (`OrderedDict(a=1, b=2)`, `OrderedDict(pairs, c=3)`), `names`
+/// the call's keyword names: [`od_pure_new`]'s instance with each keyword
+/// stored after the source's entries, in the call's order, as `__init__`'s
+/// update stores them. `None` for anything [`od_pure_new`] declines.
+pub(crate) fn od_pure_new_kw(
+    cls: &Rc<TypeObject>,
+    all: &[Object],
+    argc: usize,
+    names: &[Object],
+) -> Option<Object> {
+    if argc > 1 || all.len() != argc + names.len() {
+        return None;
+    }
+    let obj = od_pure_new(cls, &all[..argc])?;
+    for (name, v) in names.iter().zip(&all[argc..]) {
+        let Object::Str(_) = name else {
+            return None;
+        };
+        match od_setitem_leaf(&[obj.clone(), name.clone(), v.clone()]) {
             Some(Ok(_)) => {}
             _ => return None,
         }

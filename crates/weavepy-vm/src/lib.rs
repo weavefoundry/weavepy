@@ -17389,6 +17389,9 @@ impl Interpreter {
                                 _ => None,
                             };
                             if let Some(r) = r {
+                                // (A class with a native constructor: compiled
+                                // code's site calls it through its type helper.)
+                                note_type_site(code, pc, &ops[0]);
                                 // SAFETY: every operand was checked to leave by a
                                 // plain decrement; the result takes the callee's
                                 // slot.
@@ -31627,8 +31630,12 @@ impl Interpreter {
         let pure = cls.pure_new.get()?;
         let params = *cls.pure_new_kw.get()?;
         let all = ops.get(2..ops.len() - 1)?;
-        // (A constructor taking any keywords: `functools.partial`'s.)
+        // (A constructor taking any keywords: `functools.partial`'s or
+        // `OrderedDict`'s.)
         if std::ptr::eq(params, crate::stdlib::functools_mod::VAR_KEYWORDS) {
+            if cls.collections_kind.get() == crate::stdlib::collections_odict::KIND_ODICT {
+                return crate::stdlib::collections_odict::od_pure_new_kw(cls, all, argc, names);
+            }
             return crate::stdlib::functools_mod::partial_pure_new_kw(cls, all, argc, names);
         }
         if all.len() != argc + names.len() || all.len() > params.len() {
@@ -86308,6 +86315,7 @@ impl Interpreter {
         // any user code runs.
         if let Some(loader) = ext_loader::current_extension_loader() {
             if let Some(loaded) = loader(self, full)? {
+                ext_loader::note_capi_used();
                 self.cache.insert(full, loaded.clone());
                 return Ok(loaded);
             }
@@ -103461,7 +103469,11 @@ fn note_type_site(code: &CodeObject, pc: usize, callee: &Object) {
     let Object::Type(t) = callee else {
         return;
     };
-    if t.flags.is_builtin && t.native_kind.get() == 0 {
+    // (Or a class with a native constructor of its own: compiled code's
+    // type site runs that constructor first.)
+    if (t.flags.is_builtin && t.native_kind.get() == 0)
+        || (!t.flags.is_builtin && t.pure_new.get().is_some())
+    {
         if let Some(slot) = code_method_slot(code, pc as u32) {
             slot.note_builtin_type(t);
         }

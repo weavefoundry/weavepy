@@ -885,6 +885,14 @@ fn set_running_loop(loop_: Object) {
     RUNNING_LOOP.with(|slot| *slot.borrow_mut() = loop_);
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no running loop or current task, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    set_running_loop(Object::None);
+    let old = THREAD_TASK.try_with(|slot| std::mem::replace(&mut slot.lock().task, Object::None));
+    drop(old);
+}
+
 /// Whether `loop_` is this thread's running loop.
 fn is_running_loop(loop_: &Object) -> bool {
     !matches!(loop_, Object::None) && RUNNING_LOOP.with(|slot| slot.borrow().is_same(loop_))

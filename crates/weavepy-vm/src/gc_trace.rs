@@ -2175,6 +2175,7 @@ impl GcState {
         // Referents without a death hook (see `weakref_registry`) are
         // noticed here.
         crate::weakref_registry::sweep_dead_targets();
+        crate::weakref_registry::maybe_rebuild_filters();
         collected
     }
 

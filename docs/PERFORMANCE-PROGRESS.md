@@ -8421,6 +8421,58 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 77 (2026-12-14) came from a 55-case idiom sweep and a look at
+    thread start, which cost four times CPython's instructions. A finished
+    Python thread's OS thread now parks, up to eight of them, and the next
+    `_thread.start_joinable_thread` or `start_new_thread` hands its job to
+    a parked one, skipping the OS thread's creation and teardown (its
+    stack, its thread-locals, the allocator's per-thread heap, the VM's
+    per-thread records), which cost more than CPython's whole thread
+    start. Every piece of per-thread Python state is reset between jobs
+    (the context, `sys.monitoring`, trace and profile hooks, the running
+    event loop, greenlets, `sys` settings, `tracemalloc`, `gc` and `ctypes`
+    state, the type registry); a job that panicked or left a
+    sub-interpreter entered ends its thread instead. The pool is off under
+    free-threading, once an extension module has used the C API (whose
+    `PyThreadState` and TSS values have no reset), in a `fork(2)` child
+    (whose process ends when its last thread does), and under
+    `WEAVEPY_THREAD_POOL=0`. A parked thread waits on `std`'s lock and
+    condition rather than `parking_lot`'s, whose process-wide wait table a
+    forked child inherits with the parked thread still queued, and
+    `os.fork()`'s multi-threaded warning counts running threads only.
+    Joining at exit waits for threads that threads started while it
+    waited. Resetting `sys.monitoring` skips a table no tool touched, and a
+    finished interpreter's direct-call records go to the next thread's
+    interpreter instead of being freed and built again.
+    `list(map(T, xs))` and `tuple(map(T, xs))` of a builtin type whose
+    conversion of every remaining item runs no code (`list(map(int,
+    s.split(",")))`) convert them all before taking any, then run the
+    cursor to its end, where the call published its caller's frame and
+    drained the map through the general lane. Compiled code calls a class
+    with a native constructor (`OrderedDict()`, `itemgetter(1)`) through a
+    type site the core loop now notes, and `OrderedDict(a=1, b=2)` takes a
+    keyword constructor of its own. A property whose getter is an
+    `lru_cache` wrapper is recognized at its attribute site once, so a
+    site that also sees other classes checks it first. The weak
+    reference miss filters, which only grew as a process weakly
+    referenced objects that then died (every later death then took the
+    precise path), are rebuilt from the live registrations at a
+    collection once registrations since the last rebuild outnumber the
+    live ones four to one.
+    Instructions in the container, before, after (CPython 3.14): a raw
+    `_thread.start_joinable_thread(f)` and its join 76,856, 24,056
+    (11,071); `threading.Thread(target=f)` started and joined 206,579,
+    136,664 (63,934); `list(map(int, "1,2,3,4,5".split(",")))` 7,782,
+    4,944 (4,952); `OrderedDict(a=1, b=2)` 6,134, 4,154 (4,088);
+    `IPv4Address.is_private` 4,165, 3,097 (2,685). Wall time in the
+    container, in microseconds: the raw start and join 221, 101 (120);
+    the `threading.Thread` one 361, 146 (157).
+    Instructions retired on the Mac, before, after (CPython 3.14):
+    `OrderedDict()` 2,186, 1,817 (1,544); `OrderedDict(a=1, b=2)` 6,629,
+    4,027 (5,172); `itemgetter(1)` 2,115, 1,400 (1,591); an `A()` whose
+    `__init__` stores `weakref.ref(self)` 5,476, 5,156 (2,849); a raw
+    thread's start and join 215,786, 56,997 (103,129); a
+    `threading.Thread`'s 372,405, 207,153 (183,871).
   - Batch 76 (2026-12-14) came from two idiom sweeps (55 and 95 cases)
     and the rest of batch 75's. Compiled code's subscript of a mapping
     proxy over an exact dict (`cls.__dict__[name]`,

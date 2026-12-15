@@ -2980,6 +2980,18 @@ thread_local! {
     static ASYNCGEN_HOOKS: crate::gil::ReleaseUnderGil<std::cell::RefCell<(Object, Object)>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new((Object::None, Object::None))) };
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): the default coroutine origin tracking depth, asyncgen hooks,
+/// `int_max_str_digits` and switch interval, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = CORO_ORIGIN_DEPTH.try_with(|d| d.set(0));
+    let old = ASYNCGEN_HOOKS
+        .try_with(|h| std::mem::replace(&mut *h.borrow_mut(), (Object::None, Object::None)));
+    drop(old);
+    let _ = INT_MAX_STR_DIGITS.try_with(|d| d.set(4300));
+    let _ = SWITCH_INTERVAL.try_with(|d| d.set(0.005));
+}
+
 /// The currently-installed `(firstiter, finalizer)` asyncgen hooks.
 pub fn asyncgen_hooks() -> (Object, Object) {
     ASYNCGEN_HOOKS.with(|h| h.borrow().clone())

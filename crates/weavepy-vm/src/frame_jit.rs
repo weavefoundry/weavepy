@@ -14114,6 +14114,10 @@ pub(crate) struct AttrSite {
     /// helpers then try them ahead of the slow helpers' chain (see
     /// [`attr_local_descr`]).
     descr_live: Cell<bool>,
+    /// Whether the site has read a property whose getter is a
+    /// `functools.lru_cache` wrapper (see [`property_lru_read`]): the slow
+    /// helpers then try that read first.
+    lru_prop: Cell<bool>,
     /// Where an instance with a published dict (one `copy`, `pickle` or
     /// `vars()` made) last had the site's name: its class's version and
     /// the dict position (see [`pub_hit`]).
@@ -14766,6 +14770,7 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             // (`ipaddress`'s `is_private`): the cached value for the
             // instance, a hit settled natively.
             if let Some(v) = property_lru_read(site, inst, &*at) {
+                site.lru_prop.set(true);
                 if local {
                     (*st).stack.add(site.slot as usize).write(v);
                 } else {
@@ -16227,6 +16232,14 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property over an `lru_cache` wrapper the site read
+                // before (`ip.is_private`).
+                if site.lru_prop.get() {
+                    if let Some(v) = property_lru_read(site, inst, &*at) {
+                        (*st).stack.add(slot).write(v);
+                        return 0;
+                    }
+                }
                 // A natively served value's public field (`td.days`), read
                 // off its packed state: every read of one comes here (the
                 // site keeps nothing for it), and with the class's own
@@ -17686,6 +17699,15 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A property over an `lru_cache` wrapper the site read
+                // before (`ip.is_private`).
+                if site.lru_prop.get() {
+                    if let Some(v) = property_lru_read(site, inst, &*at) {
+                        if receiver_leaves(at, v) {
+                            return read_done(st, site, slot);
+                        }
+                    }
+                }
                 // A named tuple's field, as `attr_local_slow` takes it
                 // first (one test of the payload for anything else).
                 if let Some(v) = tuple_stamp_hit(site, inst) {
@@ -25229,6 +25251,11 @@ unsafe extern "C" fn h_call_type(
             let gen_arg = matches!(args, [Object::Generator(_)])
                 && Interpreter::core_container_class(&site.cls);
             if let Some(v) = quick.or_else(|| {
+                // A class with a native constructor of its own
+                // (`OrderedDict()`, `itemgetter(1)`, `defaultdict(list)`).
+                if !site.cls.flags.is_builtin {
+                    return site.cls.pure_new.get()?(&site.cls, args);
+                }
                 if gen_arg {
                     return None;
                 }
@@ -36954,6 +36981,7 @@ impl<'a> Lower<'a> {
                 false,
             )),
             descr_live: Cell::new(false),
+            lru_prop: Cell::new(false),
             pub_hint: Cell::new((0, 0)),
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),

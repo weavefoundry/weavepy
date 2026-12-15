@@ -211,8 +211,31 @@ unsafe impl Send for DirectRecs {}
 
 const RECS: usize = DIRECT_CALL_DEPTH as usize + 1;
 
+/// A dropped interpreter's records, at rest (see [`SPARE_RECS`]).
+struct SpareRecs(*mut DirectRec);
+
+// SAFETY: records at rest, which nothing else points at, handed to the
+// next interpreter whole (see `DirectRecs`' `Send`).
+unsafe impl Send for SpareRecs {}
+
+/// Records of interpreters that went (a finished thread's fork), for the
+/// next interpreter (the next thread's) to take as they are, parked slots
+/// and all, instead of building its own: [`DirectRecs::sync`] points them
+/// at their new interpreter before they're used.
+static SPARE_RECS: parking_lot::Mutex<Vec<SpareRecs>> = parking_lot::const_mutex(Vec::new());
+
+/// At most this many spare records are kept.
+const SPARE_RECS_MAX: usize = 8;
+
 impl DirectRecs {
     pub(crate) fn new() -> Self {
+        // (`try_lock`: a `fork(2)` child may have inherited the lock held.)
+        if let Some(SpareRecs(base)) = SPARE_RECS.try_lock().and_then(|mut v| v.pop()) {
+            return DirectRecs {
+                base,
+                top: Cell::new(base),
+            };
+        }
         let no_cells = Rc::as_ptr(crate::object::empty_cells_ref());
         let recs: Box<[DirectRec]> = (0..RECS)
             .map(|_| DirectRec {
@@ -325,6 +348,14 @@ impl DirectRecs {
 
 impl Drop for DirectRecs {
     fn drop(&mut self) {
+        if std::ptr::eq(self.top.get(), self.base) {
+            if let Some(mut spare) = SPARE_RECS.try_lock() {
+                if spare.len() < SPARE_RECS_MAX {
+                    spare.push(SpareRecs(self.base));
+                    return;
+                }
+            }
+        }
         // SAFETY: the allocation `new` made; a record at rest owns its
         // parked slot.
         unsafe {

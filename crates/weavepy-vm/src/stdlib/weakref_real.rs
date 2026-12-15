@@ -1906,11 +1906,13 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
     // declares `__slots__` without listing `"__weakref__"`. Any single
     // slots-free (or weakref-slotted) class on the MRO is enough —
     // `__slots__ = ["__dict__"]` grants a dict but *not* weakrefs.
-    let cls = inst.cls();
-    // (The common case first: a class of its own with no `__slots__`.)
-    if !cls.flags.is_builtin && !cls.declares_slots.get() {
+    // (The common case first: a class of its own with no `__slots__`,
+    // read without taking a reference to the class.)
+    let raw = inst.cls_raw();
+    if !raw.flags.is_builtin && !raw.declares_slots.get() {
         return true;
     }
+    let cls = inst.cls();
     // The MRO walk below, in place: a heap class without `__slots__`, or
     // listing `"__weakref__"` in them, grants weak references (every later
     // test only grants them too).

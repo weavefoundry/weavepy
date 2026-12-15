@@ -675,6 +675,9 @@ pub fn process_is_multithreaded() -> bool {
             // program's.)
             #[cfg(feature = "jit")]
             let now = now.saturating_sub(crate::frame_jit::background::worker_threads());
+            // (Nor are the OS threads parked between Python threads: with
+            // no Python thread running, none of them runs anything.)
+            let now = now.saturating_sub(crate::stdlib::thread_real::pooled_os_threads());
             return now > THREAD_BASELINE.load(std::sync::atomic::Ordering::Acquire);
         }
     }

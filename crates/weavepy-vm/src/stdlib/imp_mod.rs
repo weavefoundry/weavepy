@@ -462,6 +462,7 @@ fn imp_load_dynamic(args: &[Object]) -> Result<Object, RuntimeError> {
     // first (using its own search path resolution), falling back
     // to the explicit path if that fails.
     if let Some(module) = loader(interp, &name)? {
+        crate::ext_loader::note_capi_used();
         interp.module_cache().insert(&name, module.clone());
         return Ok(module);
     }
@@ -472,6 +473,7 @@ fn imp_load_dynamic(args: &[Object]) -> Result<Object, RuntimeError> {
     crate::ext_loader::stash_explicit_path(&name, path);
     let module = loader(interp, &name)?
         .ok_or_else(|| import_error(format!("_load_dynamic: could not load extension {name}")))?;
+    crate::ext_loader::note_capi_used();
     interp.module_cache().insert(&name, module.clone());
     Ok(module)
 }

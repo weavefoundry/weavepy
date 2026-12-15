@@ -152,6 +152,21 @@ thread_local! {
     });
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no traces of its own, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let old = TRACE_STATE.try_with(|cell| {
+        std::mem::replace(
+            &mut *cell.borrow_mut(),
+            TraceState {
+                nframe: 1,
+                ..TraceState::default()
+            },
+        )
+    });
+    drop(old);
+}
+
 pub fn with_state<R>(f: impl FnOnce(&mut TraceState) -> R) -> R {
     TRACE_STATE.with(|cell| f(&mut cell.borrow_mut()))
 }
