@@ -25298,8 +25298,12 @@ unsafe extern "C" fn h_call_type(
             if let Some(v) = quick.or_else(|| {
                 // A class with a native constructor of its own
                 // (`OrderedDict()`, `itemgetter(1)`, `defaultdict(list)`).
+                // (A named tuple class: its generated `__new__`'s tuple.)
                 if !site.cls.flags.is_builtin {
-                    return site.cls.pure_new.get()?(&site.cls, args);
+                    return match site.cls.pure_new.get() {
+                        Some(pure_new) => pure_new(&site.cls, args),
+                        None => interp.named_tuple_call_here(&site.cls, args),
+                    };
                 }
                 if gen_arg {
                     return None;

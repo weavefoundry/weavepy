@@ -8421,6 +8421,41 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 82 (2026-12-15) came from an exception-idiom breakdown, a
+    sweep of `functools.partial` call shapes and a 35-case sweep of
+    class-heavy idioms. An `except E as name:` clause whose body never
+    reads the name runs as a blind clause does, with no exception pushed
+    or built, and the name is unbound after it as CPython's cleanup
+    leaves it (an old value is released while handling, as the store
+    releases it). A `functools.partial` over a Python class
+    (`partial(Point, y=0)`) constructs its instance as a call of the
+    class with the stored and given arguments merged, its `__init__` an
+    activation of its own, where the partial's native `__call__` made
+    the general call. Native callers of a pure leaf whose body is one
+    of the tiny shapes (a field read, two fields compared: a class's
+    `__lt__` under `sorted()`, its `__eq__` under `x in xs`) evaluate it
+    without the two outer layers' per-call checks. A named tuple
+    class's call at a compiled site (`P(1, 2)`) builds the tuple its
+    generated `__new__` makes in place, where the site registered the
+    caller's activation and went through the core loop's constructor.
+    Instructions, before, after (CPython 3.14): `try: d[k] except
+    KeyError as e: return None` 6,045, 1,530 (2,424); `raise E` caught
+    by `except E as e` with the name unused 7,015, 2,789 (2,658); ten
+    such misses in a loop 32,652, 14,797 (18,676); `partial(K, b=2)(1)`
+    of a class with a Python `__init__` 9,703, 4,771 (2,832);
+    `sorted()` of 20 slotted instances by `__lt__` 40,195, 38,858
+    (36,608); `x in xs` of 20 instances by `__eq__` 8,922, 8,615
+    (5,656); `P(1, 2)._asdict()` 6,957, 5,253 (5,821);
+    `P(1, 2)._replace(x=3)` 6,823, 5,209 (7,984).
+    Still slow: `x in xs` by a Python `__eq__` at 1.5x (the leaf call's
+    layers, about 700 instructions an element against CPython's 550),
+    `setattr(obj, name, v)` with a computed name at 1.4x (a flat
+    profile), `set()` of instances with a Python `__hash__` at 1.25x, a
+    `partial` over a class at 1.7x (the call registers its caller's
+    activation), and the generator lifecycle: a one-yield generator made
+    and finished costs 2,661 instructions against CPython's 1,358, about
+    300 a step spread over 60 lines, and `await` of an object whose
+    `__await__` is a generator 1.7x.
   - Batch 81 (2026-12-15) came from wall-time sweeps of sequence
     comparisons, a breakdown of the battery's threading case and a
     70-case idiom sweep. Comparing two tuples or lists item by item

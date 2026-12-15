@@ -12956,6 +12956,47 @@ impl Interpreter {
         Some(inst)
     }
 
+    /// `NT(a, b)` of a named tuple class at a compiled type site, built in
+    /// place: the tuple-subclass instance the generated `__new__` makes
+    /// (see [`Self::instantiate_named_tuple`]), the fields the call leaves
+    /// out from its defaults. The general path registered the caller's
+    /// activation and went through the core loop's constructor for the
+    /// same result. `None`, nothing done, for any other call, and when
+    /// anything watches calls or allocations or a collection is due (the
+    /// general path runs it).
+    pub(crate) fn named_tuple_call_here(
+        &self,
+        cls: &Rc<TypeObject>,
+        args: &[Object],
+    ) -> Option<Object> {
+        if !self.inline_calls_ok()
+            || crate::trace::any_observers_active()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || crate::gc_trace::auto_collect_due()
+            || !Self::metaclass_calls_like_type(cls)
+        {
+            return None;
+        }
+        let plan = self.instance_plan(cls);
+        let (Some((code, nfields)), Some(Object::Function(f))) = (plan.tuple_new, &plan.user_new)
+        else {
+            return None;
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell;
+        // only the pointer is compared.
+        if unsafe { Rc::as_ptr(&*f.code.as_ptr()) } as usize != code || args.len() > nfields {
+            return None;
+        }
+        let fields = if args.len() == nfields {
+            args.to_vec()
+        } else {
+            Self::named_tuple_items(&plan, args, &mut std::iter::empty())?
+        };
+        Some(crate::stdlib::collections_native::new_named_tuple(cls, fields).0)
+    }
+
     /// The items `cls(*positional, **kw)` gives a named tuple class whose
     /// plan has its generated `__new__` (see
     /// [`Self::instantiate_named_tuple`]): the positionals, each keyword
@@ -19026,6 +19067,8 @@ impl Interpreter {
             Builtin(Rc<crate::object::BuiltinFn>, [Object; 4], usize),
             Type(Rc<TypeObject>, [Object; 4], usize),
             Bound(Rc<crate::object::PyFunction>),
+            // (Owned copies: the construction releases the partial.)
+            Class(Rc<TypeObject>, Vec<Object>, Vec<(Object, Object)>),
         }
         let depth = crate::recursion::current_depth();
         let args = &frame.stack[callee_slot + 2..];
@@ -19166,9 +19209,46 @@ impl Interpreter {
                     }
                     Some(Step::Type(t.clone(), buf, total))
                 }
+                // A Python class (`partial(Point, y=0)`): constructed as a
+                // call of it with the merged arguments (see
+                // `Self::core_new_bind`).
+                Object::Type(t) => Some(Step::Class(
+                    t.clone(),
+                    stored.to_vec(),
+                    kw.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect(),
+                )),
                 _ => None,
             }
         });
+        if let Some(Step::Class(ty, stored, kws)) = step {
+            if let Some(mut v) = bound {
+                v.clear();
+                self.recycle_scratch(v);
+            }
+            if !self.core_new_ok(sw.snap_gen) {
+                return false;
+            }
+            // SAFETY: as above; the closure's borrows ended.
+            let frame = unsafe { &mut *sw.cur };
+            let merged: Vec<Object>;
+            let positional: &[Object] = if stored.is_empty() {
+                &frame.stack[callee_slot + 2..]
+            } else {
+                merged = stored
+                    .into_iter()
+                    .chain(frame.stack[callee_slot + 2..].iter().cloned())
+                    .collect();
+                &merged
+            };
+            return self.core_new_bind_class(
+                sw,
+                pc,
+                callee_slot,
+                ty,
+                positional,
+                &mut kws.iter().map(|(k, v)| (k, v)),
+            );
+        }
         let (f, mut bound) = match (step, bound) {
             (Some(Step::Bound(f)), Some(bound)) => (f, bound),
             (other, scratch) => {
@@ -22962,14 +23042,30 @@ impl Interpreter {
         let Object::Type(ty) = &frame.stack[callee_slot] else {
             return false;
         };
-        if !matches!(frame.stack[callee_slot + 1], Object::Unbound)
-            || ty.flags.is_builtin
-            || ty.native_kind.get() != 0
-            || !Self::metaclass_calls_like_type(ty)
-        {
+        if !matches!(frame.stack[callee_slot + 1], Object::Unbound) {
             return false;
         }
         let ty = ty.clone();
+        self.core_new_bind_class(sw, pc, callee_slot, ty, positional, kw)
+    }
+
+    /// [`Self::core_new_bind`] of the class `ty`, whatever the operands from
+    /// `callee_slot` up are (a `functools.partial` over the class and its
+    /// call's arguments, `positional` and `kw` merged from both): they all
+    /// leave the stack once the binding holds.
+    fn core_new_bind_class<'a>(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+        callee_slot: usize,
+        ty: Rc<TypeObject>,
+        positional: &'a [Object],
+        kw: &mut dyn Iterator<Item = (&'a Object, &'a Object)>,
+    ) -> bool {
+        if ty.flags.is_builtin || ty.native_kind.get() != 0 || !Self::metaclass_calls_like_type(&ty)
+        {
+            return false;
+        }
         let plan = self.instance_plan(&ty);
         if plan.seeds_exception_args {
             return false;
@@ -23174,6 +23270,7 @@ impl Interpreter {
             // only the pointer is compared.
             let same = unsafe { Rc::as_ptr(&*f.code.as_ptr()) } as usize == code;
             if argc == nfields && same && !crate::trace::any_observers_active() {
+                note_named_tuple_site(&frame.code, pc, &ty);
                 let fields: Vec<Object> = frame.stack.drain(self_slot + 1..).collect();
                 let (inst, tracked) =
                     crate::stdlib::collections_native::new_named_tuple(&ty, fields);
@@ -23196,6 +23293,7 @@ impl Interpreter {
                 })
                 .flatten()
             {
+                note_named_tuple_site(&frame.code, pc, &ty);
                 let (inst, tracked) =
                     crate::stdlib::collections_native::new_named_tuple(&ty, fields);
                 // (The operands leave as the generic call releases them.)
@@ -48192,7 +48290,16 @@ impl Interpreter {
                 return None;
             }
         }
-        let body = &code.instructions[blind.body as usize..blind.end as usize];
+        // A name the clause binds the exception to is unbound again at its
+        // end, its old value released: one that runs no code there.
+        if blind.bound != u32::MAX {
+            // SAFETY: one of the activation's fast locals.
+            let old = unsafe { &*locals.add(blind.bound as usize) };
+            if !matches!(old, Object::Unbound) && !blind_store_stays(old) {
+                return None;
+            }
+        }
+        let body = &code.instructions[blind.body as usize..blind.pop as usize];
         let consts: &[Object] = &ext.objects;
         // SAFETY: `locals` are the activation's (`frame`'s), which the
         // body's instructions name.
@@ -48298,9 +48405,12 @@ impl Interpreter {
                     _ => {}
                 }
             }
-            // The clause's `POP_EXCEPT`.
+            // The clause's `POP_EXCEPT`, then the bound name's unbinding.
             n -= 1;
             drop(stack.add(n).read());
+            if blind.bound != u32::MAX {
+                *locals.add(blind.bound as usize) = Object::Unbound;
+            }
             Some((n, blind.end))
         }
     }
@@ -100750,9 +100860,15 @@ pub(crate) struct BlindHandler {
     /// `except:`).
     names: u32,
     nnames: u32,
-    /// The clause's body, up to its `POP_EXCEPT` at `end`.
+    /// The clause's body, up to its `POP_EXCEPT` at `pop`; `end` is the
+    /// clause's last instruction (that `POP_EXCEPT`, or the `DELETE_FAST`
+    /// that unbinds a name the exception was bound to).
     body: u32,
+    pop: u32,
     pub(crate) end: u32,
+    /// The local an `except ... as name` binds and its clause unbinds
+    /// again, the body never reading it (`u32::MAX`: none).
+    bound: u32,
     /// Whether the body does arithmetic (see [`blind_arith`]).
     arith: bool,
     /// Whether the body reads a global, copies a value or stores into a
@@ -100766,7 +100882,8 @@ const BLIND_BODY: usize = 12;
 /// Whether the handler `h` of `code` is a first `except` clause that
 /// can't observe the exception it catches: it names its classes by
 /// global, closure variable or local (or is bare), doesn't bind the
-/// exception, and its body only moves constants, locals and closure
+/// exception or binds it to a name the body never reads (which the
+/// clause's end unbinds), and its body only moves constants, locals and closure
 /// variables' values (`pass`, `x = default`, `continue`, `return -1`) and
 /// adds, subtracts or multiplies them (`missed += 1`; see
 /// [`blind_arith`]), or stores them into a dict by a key that hashes
@@ -100810,9 +100927,11 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
             pc += 1;
         }
     }
-    if at(pc)?.op != OpCode::PopTop {
-        return None;
-    }
+    let bound = match at(pc)? {
+        i if i.op == OpCode::PopTop => u32::MAX,
+        i if i.op == OpCode::StoreFast && nnames > 0 => i.arg,
+        _ => return None,
+    };
     pc += 1;
     let body = pc;
     let mut arith = false;
@@ -100824,6 +100943,9 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
         let ins = at(pc)?;
         match ins.op {
             OpCode::Nop | OpCode::NotTaken => {}
+            OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::StoreFast if ins.arg == bound => {
+                return None;
+            }
             OpCode::LoadConst
             | OpCode::LoadSmallInt
             | OpCode::LoadFast
@@ -100912,11 +101034,37 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
     if arith && wide {
         return None;
     }
+    let pop = pc;
+    // A bound name's unbinding: `name = None; del name`.
+    if bound != u32::MAX {
+        let none = at(pc + 1)?;
+        if none.op != OpCode::LoadConst
+            || !matches!(
+                code.constants.get(none.arg as usize),
+                Some(weavepy_compiler::Constant::None)
+            )
+            || at(pc + 2)?
+                != (weavepy_compiler::Instruction {
+                    op: OpCode::StoreFast,
+                    arg: bound,
+                })
+            || at(pc + 3)?
+                != (weavepy_compiler::Instruction {
+                    op: OpCode::DeleteFast,
+                    arg: bound,
+                })
+        {
+            return None;
+        }
+        pc += 3;
+    }
     Some(BlindHandler {
         names: names as u32,
         nnames: nnames as u32,
         body: body as u32,
+        pop: pop as u32,
         end: pc as u32,
+        bound,
         arith,
         wide,
     })
@@ -103725,6 +103873,17 @@ fn note_type_site(code: &CodeObject, pc: usize, callee: &Object) {
         if let Some(slot) = code_method_slot(code, pc as u32) {
             slot.note_builtin_type(t);
         }
+    }
+}
+
+/// Note at the `CALL` site at `pc` that its callee, the named tuple class
+/// `t`, was built as its generated `__new__` builds it: compiled code's
+/// type site builds the next one in place (see
+/// `Interpreter::named_tuple_call_here`).
+#[inline(never)]
+fn note_named_tuple_site(code: &CodeObject, pc: usize, t: &Rc<crate::types::TypeObject>) {
+    if let Some(slot) = code_method_slot(code, pc as u32) {
+        slot.note_builtin_type(t);
     }
 }
 

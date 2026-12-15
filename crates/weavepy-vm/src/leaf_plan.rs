@@ -1993,7 +1993,16 @@ impl Interpreter {
                 _ => Object::Int(i64::from(load.arg)),
             }));
         }
-        if shape != 2 || (part && !matches!(ext.part_shape.get(), Some(None))) {
+        // The other tiny shapes (a field read, two fields compared: a
+        // class's `__eq__` or `__lt__` under `x in xs`, `sorted(objs)`)
+        // are evaluated here as `Interpreter::pure_leaf_call` evaluates
+        // them, without its two outer layers' checks per call (they cost
+        // more than the evaluation).
+        let part_unsettled = part && !matches!(ext.part_shape.get(), Some(None));
+        if shape >= 6 && !part_unsettled {
+            return self.leaf_fast_tiny(code, ext, f, recv, args, shape);
+        }
+        if shape != 2 || part_unsettled {
             return None;
         }
         let plan = ext.leaf_plan.get()?.as_deref()?;
@@ -2033,6 +2042,64 @@ impl Interpreter {
             code.jit_hint.note_leaf_miss();
             1 << 32
         };
+        if bails < u64::from(u32::MAX) && done < u64::from(u32::MAX) {
+            ext.leaf_tries.store(tries + bump, Relaxed);
+        }
+        Some(r)
+    }
+
+    /// [`Self::leaf_fast_call`] of a pure leaf of the tiny `shape` (6 or
+    /// more; see `Interpreter::leaf_tiny`) with `recv` and `args` its
+    /// parameters, as `Interpreter::pure_leaf_call` makes it: the same
+    /// entry and exit counts, the general evaluation when the tiny one
+    /// can't answer, and the same tries. A code whose evaluations gave
+    /// up is left to that path, which retries.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn leaf_fast_tiny(
+        &self,
+        code: &CodeObject,
+        ext: &crate::CodeConstObjects,
+        f: &crate::object::PyFunction,
+        recv: Option<&Object>,
+        args: &[Object],
+        shape: u8,
+    ) -> Option<Option<Object>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = args.len() + usize::from(recv.is_some());
+        let tries = ext.leaf_tries.load(Relaxed);
+        let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+        if n != crate::leaf_arity(code)
+            || (bails >= crate::LEAF_BAIL_LIMIT && bails > done)
+            || !self.inline_calls_ok()
+            || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
+        let mut k = 0;
+        if let Some(r) = recv {
+            ptrs[0] = r;
+            k = 1;
+        }
+        for a in args {
+            ptrs[k] = a;
+            k += 1;
+        }
+        let ptrs = &ptrs[..n];
+        // (A call the entry sends to the framed path: as the general
+        // path's.)
+        let r = if Self::leaf_call_entry(code) {
+            let r = match Self::leaf_tiny::<false>(code, ext, shape, ptrs) {
+                Some(r) => r,
+                None => self.leaf_eval::<false, false>(code, f, ptrs, 0),
+            };
+            Self::leaf_call_exit(code, r.is_some());
+            r
+        } else {
+            None
+        };
+        let bump = if r.is_some() { 1 } else { 1 << 32 };
         if bails < u64::from(u32::MAX) && done < u64::from(u32::MAX) {
             ext.leaf_tries.store(tries + bump, Relaxed);
         }
