@@ -511,6 +511,65 @@ fn grow_front(d: &mut Vec<Object>, slack: usize) {
     *d = grown;
 }
 
+/// `d.extend(items)` (or `extendleft`) of a list's or tuple's items over
+/// the deque's unguarded parts (see [`fast_parts`]), as
+/// [`deque_extend_items`] takes them in: the items `maxlen` trimmed, for
+/// the caller to release once nothing is borrowed. `None`, having done
+/// nothing, when the parts are borrowed or the source is the deque's own
+/// list.
+fn deque_extend_fast(recv: &Object, src: &Object, left: bool) -> Option<Vec<Object>> {
+    let mut f = fast_parts(std::slice::from_ref(recv))?;
+    let items: &[Object] = match src {
+        Object::List(l) => {
+            if std::ptr::eq(l.as_ptr().cast_const(), &raw const *f.d) {
+                return None;
+            }
+            // SAFETY: another list than the deque's (checked above), read
+            // while nothing here runs code.
+            unsafe { l.peek() }?
+        }
+        Object::Tuple(t) => t,
+        _ => return None,
+    };
+    // (As `deque_extend_items` leaves out what `maxlen` would trim at once.)
+    let items = &items[f.maxlen().map_or(0, |m| items.len().saturating_sub(m))..];
+    let mut trimmed = Vec::new();
+    f.bump_state();
+    let mut h = f.head().min(f.d.len());
+    if left {
+        let need = items.len();
+        if h < need {
+            let slack = need.max((f.d.len() - h) / 2).max(8) - h;
+            grow_front(f.d, slack);
+            h += slack;
+        }
+        for item in items {
+            h -= 1;
+            // (The free prefix holds placeholders.)
+            let old = std::mem::replace(&mut f.d[h], item.clone());
+            if !matches!(old, Object::None) {
+                trimmed.push(old);
+            }
+        }
+        f.set_head(h);
+        if let Some(m) = f.maxlen() {
+            while f.d.len() - h > m {
+                trimmed.extend(f.d.pop());
+            }
+        }
+    } else {
+        crate::object::extend_cloned(f.d, items);
+        if let Some(m) = f.maxlen() {
+            let live = f.d.len() - h;
+            if live > m {
+                trimmed.extend(f.d.drain(..h + live - m).skip(h));
+                f.set_head(0);
+            }
+        }
+    }
+    Some(trimmed)
+}
+
 /// `_extend_items(d, items, left)`: `d.extend(items)` (or `extendleft`)
 /// for a list or tuple of items, all at once, with the trimming `maxlen`
 /// calls for; `False`, having done nothing, for any other source (the
@@ -551,7 +610,12 @@ fn deque_extend_items(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             for item in items {
                 h -= 1;
-                trimmed.push(std::mem::replace(&mut d[h], item));
+                // (The free prefix holds placeholders, which need no
+                // release.)
+                let old = std::mem::replace(&mut d[h], item);
+                if !matches!(old, Object::None) {
+                    trimmed.push(old);
+                }
             }
             st.set_head(h);
             if let Some(m) = st.maxlen() {
@@ -852,6 +916,10 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
         binds_instance: true,
         call: Box::new(move |a: &[Object]| {
             if let [recv, src @ (Object::List(_) | Object::Tuple(_))] = a {
+                if let Some(trimmed) = deque_extend_fast(recv, src, left) {
+                    drop(trimmed);
+                    return Ok(Object::None);
+                }
                 let side = Object::Bool(left);
                 if let Object::Bool(true) = deque_extend_items(&[recv.clone(), src.clone(), side])?
                 {

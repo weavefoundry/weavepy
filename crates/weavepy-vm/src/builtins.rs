@@ -12193,6 +12193,26 @@ fn double_round(x: f64, ndigits: i64) -> Result<f64, RuntimeError> {
     if ndigits < -308 {
         return Ok(0.0 * x);
     }
+    // A value whose scaled `x * 10**ndigits` (below 2**52) lies clear of a
+    // halfway point by more than twice that product's rounding error: the
+    // exact value rounds to the same integer `k`, and `k / 10**ndigits`
+    // (both exact, so one correctly rounded division) is the double
+    // nearest the decimal the exact path parses. (A tie or near-tie goes
+    // on to the exact path.)
+    if (1..=22).contains(&ndigits) {
+        let p = 10f64.powi(ndigits as i32);
+        let y = x * p;
+        if y.abs() < 4_503_599_627_370_496.0 {
+            let floor = y.floor();
+            let frac = y - floor;
+            if (frac - 0.5).abs() > 2.0 * f64::EPSILON * y.abs().max(1.0) {
+                let k = if frac > 0.5 { floor + 1.0 } else { floor };
+                let r = k / p;
+                // (A zero keeps `x`'s sign, as the decimal "-0.0" parses.)
+                return Ok(if r == 0.0 { 0.0f64.copysign(x) } else { r });
+            }
+        }
+    }
     if ndigits >= 0 {
         let s = format!("{:.*}", ndigits as usize, x);
         let r: f64 = s.parse().unwrap_or(x);
@@ -15430,6 +15450,13 @@ fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
         // A range of machine ints (`xs.extend(range(n))`): its values
         // pushed in one borrow, sized once.
         Object::Range(r) if list_extend_range(&l, r).is_some() => return Ok(Object::None),
+        // An exact dict's, set's or dict view's entries, gathered whole.
+        src @ (Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_)) => {
+            if let Some(items) = crate::seqiter::plain_contents(src) {
+                l.borrow_mut().extend(items);
+                return Ok(Object::None);
+            }
+        }
         _ => {}
     }
     let mut it = args[1].make_iter()?;
@@ -16451,7 +16478,7 @@ pub(crate) fn bytes_decode_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             let text = std::str::from_utf8(b).ok()?;
             return Some(Ok(Object::Str(crate::shared_value::SharedStr::from(text))));
         }
-        PlainCodec::Latin1 => b.iter().map(|&c| char::from(c)).collect::<String>(),
+        PlainCodec::Latin1 => crate::object::latin1_string(b),
         PlainCodec::Ascii => return None,
     };
     Some(Ok(Object::from_str(text)))

@@ -4531,6 +4531,7 @@ impl<'a> LeafProbe<'a> {
             }
             // A tuple of machine ints and strings (the usual composite
             // key), hashed in one pass.
+            Object::Tuple(t) if t.cached_hash().is_some() => t.cached_hash()?,
             Object::Tuple(t) if plain_tuple_hash(t).is_some() => plain_tuple_hash(t)?,
             // A tuple of machine ints, strings and bytes: its (cached)
             // hash, with no item's `__hash__` to run. (A bytes key too.)
@@ -4800,6 +4801,10 @@ impl LeafProbe<'_> {
             (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
             (Object::None, Object::None) => true,
             (Object::Bool(a), Object::Bool(b)) => a == b,
+            // The same tuple: equal, as CPython's `is` test finds it first.
+            (Object::Tuple(a), Object::Tuple(b)) if crate::shared_value::ThinArc::ptr_eq(a, b) => {
+                true
+            }
             // Item by item; any item pairing other than int-int or str-str
             // (an equal `True` or `1.0`, say) may need Python's equality.
             (Object::Tuple(a), Object::Tuple(b)) if a.len() == b.len() => {
@@ -7852,7 +7857,7 @@ impl TextPlan {
                 bytes.is_ascii().then(|| Cow::Borrowed(ascii(bytes)))
             }
             TextCodec::Latin1 if bytes.is_ascii() => Some(Cow::Borrowed(ascii(bytes))),
-            TextCodec::Latin1 => Some(Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect())),
+            TextCodec::Latin1 => Some(Cow::Owned(latin1_string(bytes))),
             TextCodec::Other => None,
         }
     }
@@ -14306,6 +14311,99 @@ pub(crate) unsafe fn clone_refs_into<'a>(
     }
 }
 
+/// A vector of clones of the first `len` objects `items` yields (fewer if
+/// it ends first), each copied whole and its count taken (see
+/// [`clone_refs_into`]): for a container's entries, whose count is known,
+/// where `.cloned().collect()` moves each clone through the stack and
+/// checks the capacity at every push.
+pub(crate) fn cloned_refs_vec<'a>(
+    len: usize,
+    items: impl Iterator<Item = &'a Object>,
+) -> Vec<Object> {
+    let mut out = Vec::<Object>::with_capacity(len);
+    let dst = out.as_mut_ptr();
+    let biased = crate::rc::refcounts_biased();
+    let mut n = 0;
+    // SAFETY: at most `len` items are written, each before the length
+    // covers it; nothing here runs code or unwinds while a copy's count is
+    // still to take.
+    unsafe {
+        for item in items.take(len) {
+            std::ptr::copy_nonoverlapping(item, dst.add(n), 1);
+            if let Some(word) = item.strong_word() {
+                if biased {
+                    crate::rc::plain_increment(word);
+                } else {
+                    crate::rc::increment_word(word);
+                }
+            }
+            n += 1;
+        }
+        out.set_len(n);
+    }
+    out
+}
+
+/// The text of Latin-1 `bytes` (each byte the code point of its value),
+/// written as UTF-8 byte by byte: an ASCII run copied whole, any other
+/// byte as its two-byte sequence (where collecting `char`s encodes each
+/// one through the general encoder).
+pub(crate) fn latin1_string(bytes: &[u8]) -> String {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (words, tail) = bytes.as_chunks::<8>();
+    // (The bytes at 0x80 and up, eight at a time.)
+    let high = words
+        .iter()
+        .map(|w| (u64::from_ne_bytes(*w) & HIGH).count_ones() as usize)
+        .sum::<usize>()
+        + tail.iter().filter(|&&b| b >= 0x80).count();
+    let total = bytes.len() + high;
+    if high == 0 {
+        // SAFETY: ASCII only.
+        return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+    }
+    // (One spare byte: each byte writes two, the second overwritten by
+    // the next unless it belongs.)
+    let mut out = Vec::<u8>::with_capacity(total + 1);
+    let dst = out.as_mut_ptr();
+    let mut j = 0;
+    // (The byte's encoding at `dst + j`, written without a branch, and
+    // the position after it.)
+    #[inline(always)]
+    unsafe fn put(dst: *mut u8, j: usize, b: u8) -> usize {
+        let hi = b >> 7;
+        let lead = 0xC0 | (b >> 6);
+        // SAFETY: per the caller, room for two bytes at `j`.
+        unsafe {
+            *dst.add(j) = if hi != 0 { lead } else { b };
+            *dst.add(j + 1) = 0x80 | (b & 0x3F);
+        }
+        j + 1 + usize::from(hi)
+    }
+    // SAFETY: `total + 1` bytes were reserved; each byte advances one (two
+    // at 0x80 and up, counted in `high`) and writes at most one past that.
+    unsafe {
+        for w in words {
+            // (Eight ASCII bytes copied at once.)
+            if u64::from_ne_bytes(*w) & HIGH == 0 {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), dst.add(j), 8);
+                j += 8;
+            } else {
+                for &b in w {
+                    j = put(dst, j, b);
+                }
+            }
+        }
+        for &b in tail {
+            j = put(dst, j, b);
+        }
+        debug_assert_eq!(j, total);
+        out.set_len(total);
+        // ASCII bytes and well-formed two-byte sequences only.
+        String::from_utf8_unchecked(out)
+    }
+}
+
 /// Clones of `src`'s elements appended to `dst` (see
 /// [`clone_objects_into`]).
 #[inline]
@@ -17733,7 +17831,7 @@ pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
 /// The hash of a tuple of machine ints and strings, cached on it: `None`
 /// for a tuple holding anything else (nothing cached).
 #[inline]
-fn plain_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
+pub(crate) fn plain_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
     if let Some(hash) = items.cached_hash() {
         return Some(hash);
     }

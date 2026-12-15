@@ -30,6 +30,23 @@ impl TupleStorage {
         ThinArc::from_arc(arc)
     }
 
+    /// A tuple of the `len` objects at `src`, moved in whole (the caller
+    /// gives them up).
+    ///
+    /// # Safety
+    ///
+    /// `src` holds `len` initialized objects, which the caller no longer
+    /// owns once this returns.
+    #[inline]
+    pub(crate) unsafe fn from_moved(src: *const Object, len: usize) -> SharedTuple {
+        // SAFETY: per the caller; the copy fills every slot.
+        unsafe {
+            Self::filled(len, |destination| {
+                std::ptr::copy_nonoverlapping(src, destination, len)
+            })
+        }
+    }
+
     /// Move a dynamically sized sequence into one reference-counted block.
     pub fn from_vec(mut items: Vec<Object>) -> SharedTuple {
         let len = items.len();

@@ -13006,6 +13006,31 @@ unsafe fn call_dyn_impl(
             }
         }
     }
+    // A builtin function the core loop's leaf lane runs (`isinstance(x,
+    // int)`, `divmod(i, 7)`, `round(f, 1)`): run as the lane runs it, on
+    // arguments staged in place, with no activation shell. (A call the
+    // lane declines goes on below.)
+    if deferred.is_none() && kwc == 0 && argc <= 4 {
+        if let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) {
+            if let Some(kind) = interp.leaf_call_kind(b) {
+                let b = b.clone();
+                let mut staged = [const { Object::None }; 4];
+                for (j, slot) in staged.iter_mut().enumerate().take(argc as usize) {
+                    // SAFETY: native code wrote `argc` entries.
+                    let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                    *slot = unpack_pins(bits, tag, &ctx.pins);
+                }
+                match interp.leaf_builtin_call(kind, &b, &staged[..argc as usize]) {
+                    Some(Ok(v)) => return dyn_leaf_result(jf, ctx, v, int_result),
+                    Some(Err(e)) => {
+                        ctx.raised = Some(e);
+                        return CallStatus::Raised as i64;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
     let retry_python = if deferred.is_some() {
         false
     } else if kwc == 0 {

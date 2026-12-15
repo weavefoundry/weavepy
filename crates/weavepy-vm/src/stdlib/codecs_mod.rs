@@ -1883,7 +1883,7 @@ fn decode_ascii(bytes: &[u8], errors: &str) -> Result<String, RuntimeError> {
 }
 
 fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    crate::object::latin1_string(bytes)
 }
 
 fn handle_decode_error(

@@ -205,6 +205,42 @@ impl NativeEq for StrEq<'_> {
     }
 }
 
+/// A tuple probe: equal to itself, and to a stored tuple of its length
+/// whose items pair up as equal machine ints or strings (CPython compares
+/// a tuple's items in order and stops at the first unequal pair, so a
+/// differing plain pair ahead of any other settles it). Anything else
+/// leaves the lookup undecided.
+struct TupleEq<'a>(&'a crate::tuple_storage::SharedTuple);
+
+impl NativeEq for TupleEq<'_> {
+    #[inline(always)]
+    fn native_eq(&self, stored: &DictKey) -> Option<bool> {
+        use crate::shared_value::{SharedStr, ThinArc};
+        let Object::Tuple(b) = &stored.0 else {
+            return None;
+        };
+        if ThinArc::ptr_eq(self.0, b) {
+            return Some(true);
+        }
+        if b.len() != self.0.len() {
+            return None;
+        }
+        for (x, y) in self.0.iter().zip(b.iter()) {
+            let equal = match (x, y) {
+                (Object::Int(p), Object::Int(q)) => p == q,
+                (Object::Str(p), Object::Str(q)) => {
+                    SharedStr::ptr_eq(p, q) || key_bytes_eq_native(p.as_bytes(), q.as_bytes())?
+                }
+                _ => return None,
+            };
+            if !equal {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
 /// A machine `int` probe: equal to a stored machine `int` of its value.
 struct IntEq(i64);
 
@@ -1307,7 +1343,8 @@ impl<V> Table<V> {
     }
 
     /// [`Self::find_native`] for `key`, with its hash: a `str` whose hash
-    /// is known, a machine `int` hashed by itself, or a finite `float`,
+    /// is known, a machine `int` hashed by itself, a finite `float`, or a
+    /// tuple whose hash is cached or of ints and strings (see `TupleEq`),
     /// met only by stored keys of its own kind (any other key, or a stored
     /// key of another kind with an equal hash, leaves it undecided).
     #[inline(always)]
@@ -1326,6 +1363,11 @@ impl<V> Table<V> {
             Object::Float(f) if f.is_finite() => {
                 let hash = crate::object::py_hash_double(*f);
                 Some((hash, self.find_native(hash, &FloatEq(*f))?))
+            }
+            // A tuple whose hash is cached or of machine ints and strings.
+            Object::Tuple(t) => {
+                let hash = crate::object::plain_tuple_hash(t)?;
+                Some((hash, self.find_native(hash, &TupleEq(t))?))
             }
             _ => None,
         }

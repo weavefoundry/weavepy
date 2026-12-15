@@ -592,6 +592,8 @@ pub(super) fn hash_item(v: V) -> Option<i64> {
             o @ Object::Instance(i) => (i.native.get().is_none()
                 && i.class_dunder(crate::types::Dunder::Hash).object_owner())
             .then(|| crate::object::identity_hash(o)),
+            // (A cached tuple hash calls no element's hash.)
+            Object::Tuple(t) if t.cached_hash().is_some() => t.cached_hash(),
             o if crate::seqiter::plain_hashable(o, 1) => crate::object::py_hash_value(o),
             _ => None,
         },

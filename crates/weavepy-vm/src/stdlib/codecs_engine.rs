@@ -1114,7 +1114,7 @@ pub fn latin1_decode(data: &[u8], _errors: &str) -> Result<(Object, usize), Runt
         }
     }
     // Latin-1 decode can never fail: bytes are ordinals.
-    let s: String = data.iter().map(|&b| b as char).collect();
+    let s = crate::object::latin1_string(data);
     Ok((Object::from_str(s), data.len()))
 }
 

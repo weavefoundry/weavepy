@@ -200,7 +200,7 @@ fn decode_locale_cstr(ptr: *const libc::c_char) -> String {
     }
     // Undecodable in the current locale: fall back to Latin-1 so the data
     // is at least preserved byte-for-byte.
-    bytes.iter().map(|&b| b as char).collect()
+    crate::object::latin1_string(bytes)
 }
 
 #[cfg(unix)]

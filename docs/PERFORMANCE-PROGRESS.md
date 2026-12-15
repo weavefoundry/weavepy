@@ -8421,6 +8421,52 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 79 (2026-12-15) came from wall-time sweeps of bulk operations
+    over 1,000 items, which found operations that retire fewer
+    instructions than CPython's yet run two to five times longer: an
+    object cloned through an iterator moves through the stack in two
+    halves, and reading it back whole stalls on store forwarding.
+    `list(d.values())`, `list(d)`, `tuple(d.keys())`, `list(s)` and the
+    like now copy each entry whole into a vector of the dict's or set's
+    length, and `xs.extend()` and `xs += ` take a dict's, set's or dict
+    view's entries the same way, in compiled code and in the method
+    (where each went through a general iterator). A compiled
+    `BUILD_TUPLE` or `BUILD_LIST` moves its stack slots in whole, into a
+    pooled tuple when one is free, and a list's `+=` of another list
+    copies it whole. `deque.extend()` and `extendleft()` of a list or
+    tuple work on the deque's unguarded parts, and `extendleft` no longer
+    keeps the placeholders it overwrites. A tuple's cached hash (CPython
+    3.14 caches it too) answers `hash(t)` without first checking that
+    its items hash without code, keys a compiled dict display, and
+    probes a dict natively: a tuple key that is the stored key, or whose
+    items pair up as equal ints and strings, is found without the
+    general comparison (`k in d`, `d[k]`, `d.get(k)`). The loop tier
+    calls a builtin the core loop's leaf lane runs (`isinstance`,
+    `divmod`, `round`, `hash`) on arguments staged in place, where it
+    built an activation shell per call. `list(starmap(f, rows))` over a
+    list of lists or tuples evaluates a builtin callback row by row while
+    it runs no code. `round(x, n)` with `n` from 1 to 22 scales `x` by
+    `10**n` and, when the product lies clear of a halfway point by twice
+    its rounding error, divides the nearest integer back, where every
+    call formatted `x` exactly (often through bignum arithmetic) and
+    parsed the digits. Latin-1 decoding writes UTF-8 eight ASCII bytes
+    at a time and other bytes without a branch, where each byte was
+    encoded as a `char`.
+    Container instructions, before, after (CPython 3.14):
+    `list(d.values())` of 1,000 ints 37,565, 24,500 (45,660), and 9.3,
+    2.0 nanoseconds of wall time an item (3.7); `[].extend(d.values())`
+    21.97, 1.72 nanoseconds an item (3.36); `hash(t)` of a 1,000-item
+    tuple 17,464, 388 (745); `{t: 1}` 4,110, 767 (940); 100 `k in d` by
+    tuple keys 65,176, 33,616 (30,077); 100 `d[k]` 53,976, 29,546
+    (32,277); 100 `d.extendleft()` of an eight-item tuple 247,460,
+    130,215 (98,633); 100 `xs.extend((i, i, i, i, i, i, i, i))` 136,500,
+    94,513 (93,943); 100 `x += [i, i, i, i]` 106,830, 91,167 (83,956);
+    `[isinstance(x, int) for x in xs]` of 1,000 1,811,237, 677,371
+    (299,049); `[divmod(i, 7) for i in xs]` 2,810,688, 765,650
+    (581,585); `[round(f, 1) for f in fs]` 4,662,399, 747,697
+    (2,251,014); `list(starmap(add, rows))` of 1,000 two-item lists
+    1,503,916, 540,750 (527,403); a Latin-1 decode of 500 bytes, half of
+    them past ASCII, 10,578, 6,029 (2,357).
   - Batch 78 (2026-12-14) came from a 71-case idiom sweep, rechecked over
     10,000 to 20,000 iterations where a 2,000-iteration window had caught
     compile warm-up. `list(it)` and `tuple(it)` of a list's, tuple's or

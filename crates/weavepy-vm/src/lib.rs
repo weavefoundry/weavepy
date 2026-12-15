@@ -2997,6 +2997,38 @@ impl Interpreter {
         Object::new_tuple(items)
     }
 
+    /// [`Self::alloc_tuple`] of the `n` objects at `src`, moved in whole
+    /// (compiled code's `BUILD_TUPLE` of its stack slots), with no vector
+    /// between.
+    ///
+    /// # Safety
+    ///
+    /// `src` holds `n` (at least one) initialized objects, which the
+    /// caller gives up.
+    pub(crate) unsafe fn alloc_tuple_moved(&self, src: *const Object, n: usize) -> Object {
+        debug_assert!(n > 0);
+        if n <= 16 {
+            let popped = match self.tuple_pool.try_borrow_mut() {
+                Ok(mut pool) => pool[n - 1].pop(),
+                Err(_) => None,
+            };
+            if let Some(mut tuple) = popped {
+                // SAFETY: as `alloc_tuple_array`'s: a parked tuple is its
+                // allocation's only owner, its `n` slots each `Unbound`.
+                unsafe {
+                    let slots = ThinArc::get_mut_unchecked(&mut tuple);
+                    debug_assert!(
+                        slots.len() == n && slots.iter().all(|s| matches!(s, Object::Unbound))
+                    );
+                    std::ptr::copy_nonoverlapping(src, slots.as_mut_ptr(), n);
+                }
+                return Object::Tuple(tuple);
+            }
+        }
+        // SAFETY: per the caller.
+        Object::Tuple(unsafe { crate::tuple_storage::TupleStorage::from_moved(src, n) })
+    }
+
     /// Reuse the tuple free list without allocating a temporary vector
     /// for small bytecode tuples. A miss needs only the final allocation.
     fn alloc_tuple_array<const N: usize>(&self, items: [Object; N]) -> Object {
@@ -25229,6 +25261,8 @@ impl Interpreter {
         }
         let i = match d.find_object_native(k)? {
             (_, Ok(i)) => i,
+            // (A new tuple key, a container, takes the full arm.)
+            (_, Err(_)) if matches!(k, Object::Tuple(_)) => return None,
             (hash, Err(pos)) => {
                 // (A stamped access, as every dict store makes.)
                 if !d.push_native(pos, hash, || DictKey(clone_hot(k)), value) {
@@ -41404,6 +41438,8 @@ impl Interpreter {
                             O::List(l) => crate::seqiter::seq_cursor_extend_ok(l, src),
                             _ => false,
                         },
+                        // (An exact dict's, set's or view's entries.)
+                        O::Dict(_) | O::Set(_) | O::FrozenSet(_) | O::DictView(_) => true,
                         _ => false,
                     }
             }
@@ -56435,6 +56471,49 @@ impl Interpreter {
         Ok(out)
     }
 
+    /// The results of `starmap(func, rows)` (`list(starmap(add, pairs))`)
+    /// for as long as `func`, a builtin, runs no Python code over each row
+    /// (a tuple or a list) of its source, a list's or tuple's cursor: each
+    /// row stepped past only once its result is in. Empty when the first
+    /// row isn't such; `None` for any other adapter.
+    fn starmap_prefix(&self, l: &crate::object::PyLazyIter) -> Option<Vec<Object>> {
+        // SAFETY: a read that runs no code; the view ends with the clones.
+        let (func, source) = match unsafe { l.state.peek() }? {
+            crate::object::LazyIterKind::StarMap { func, source } => (func.clone(), source.clone()),
+            _ => return None,
+        };
+        if matches!(func, Object::Function(_)) || !crate::seqiter::pure_callback_maybe(&func) {
+            return None;
+        }
+        let Object::Iter(c) = &source else {
+            return None;
+        };
+        let mut out = Vec::new();
+        while let Some(row) = crate::seqiter::cursor_peek(c) {
+            let r = match &row {
+                Object::Tuple(items) => self.pure_callback(&func, items, true),
+                Object::List(items) => match items.try_borrow() {
+                    Ok(items) => {
+                        let items = crate::object::cloned_vec(&items);
+                        self.pure_callback(&func, &items, true)
+                    }
+                    Err(_) => None,
+                },
+                _ => None,
+            };
+            let Some(r) = r else {
+                break;
+            };
+            if crate::seqiter::cursor_advance(c).is_none() {
+                // (Not stepped: the result is the adapter's to make.)
+                drop(r);
+                break;
+            }
+            out.push(r);
+        }
+        Some(out)
+    }
+
     pub(crate) fn collect_iterable(
         &mut self,
         v: &Object,
@@ -56470,6 +56549,14 @@ impl Interpreter {
         if let Object::LazyIter(l) = v {
             if let Some(items) = crate::seqiter::lazy_collect(l, false) {
                 return Ok(items);
+            }
+            // `starmap(f, rows)` while its callback runs no code: those
+            // results, then the rest as the adapter steps it.
+            if let Some(mut out) = self.starmap_prefix(l) {
+                if !out.is_empty() {
+                    out.extend(self.collect_iterable(v, globals)?);
+                    return Ok(out);
+                }
             }
         }
         if let Object::Instance(_) = v {
@@ -62470,8 +62557,21 @@ impl Interpreter {
                 }
                 let call_args: Vec<Object> = match &item {
                     Object::Tuple(items) => crate::object::cloned_vec(items),
+                    // (A list's items, as a tuple's: `starmap(f, [[a, b], ...])`.)
+                    Object::List(l) => match l.try_borrow() {
+                        Ok(items) => crate::object::cloned_vec(&items),
+                        Err(_) => self.collect_iterable(&item, globals)?,
+                    },
                     other => self.collect_iterable(other, globals)?,
                 };
+                if matches!(item, Object::List(_))
+                    && !matches!(func, Object::Function(_))
+                    && crate::seqiter::pure_callback_maybe(&func)
+                {
+                    if let Some(r) = self.pure_callback(&func, &call_args, true) {
+                        return Ok(Some(r));
+                    }
+                }
                 if let Object::Function(f) = &func {
                     if let Some(r) = self.call_pure_leaf(f, &call_args) {
                         return Ok(Some(r));

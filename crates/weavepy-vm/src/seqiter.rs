@@ -6678,16 +6678,23 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
 pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
     // SAFETY (the views below): reads between two instructions; cloning
     // the entries and building the pairs runs no code.
+    use crate::object::cloned_refs_vec as gather;
     Some(match x {
-        Object::Dict(d) => unsafe { d.peek() }?.keys().map(|k| k.0.clone()).collect(),
-        Object::Set(s) => unsafe { s.peek() }?.iter().map(|k| k.0.clone()).collect(),
-        Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
+        Object::Dict(d) => {
+            let d = unsafe { d.peek() }?;
+            gather(d.len(), d.keys().map(|k| &k.0))
+        }
+        Object::Set(s) => {
+            let s = unsafe { s.peek() }?;
+            gather(s.len(), s.iter().map(|k| &k.0))
+        }
+        Object::FrozenSet(s) => gather(s.len(), s.iter().map(|k| &k.0)),
         Object::DictView(view) => {
             use crate::object::DictViewKind as K;
             let d = unsafe { view.dict.peek() }?;
             match view.kind {
-                K::Keys => d.keys().map(|k| k.0.clone()).collect(),
-                K::Values => d.values().cloned().collect(),
+                K::Keys => gather(d.len(), d.keys().map(|k| &k.0)),
+                K::Values => gather(d.len(), d.values()),
                 K::Items => d
                     .iter()
                     .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
@@ -8552,6 +8559,14 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         Object::Type(t) if t.c_ext_ptr.get() == 0 && t.metaclass_is_type() => {
             return Some(crate::builtins::hash_object(x));
         }
+        // A tuple whose hash is cached: no element's hash is called again
+        // (only the hash: a cached hash says nothing of the items'
+        // equality, so `plain_hashable` doesn't take it).
+        Object::Tuple(t) => {
+            if let Some(h) = t.cached_hash() {
+                return Some(Ok(Object::Int(h)));
+            }
+        }
         _ => {}
     }
     if !plain_hashable(x, 0) {
@@ -9212,7 +9227,7 @@ fn native_key_eq(a: &Object, b: &Object) -> Option<bool> {
 /// The next item of a plain sequence cursor, without taking it (see
 /// [`PyIterator::pure_peek`]).
 #[inline]
-fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
+pub(crate) fn cursor_peek(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
     // SAFETY: a read that runs no code; the view ends with this call.
     let cur = unsafe { c.peek_mut() }?;
     // (A list's or tuple's cursor, the commonest, indexed directly.)
@@ -9250,7 +9265,7 @@ fn cursor_pair_next(
 
 /// Step past the item [`cursor_peek`] found.
 #[inline]
-fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
+pub(crate) fn cursor_advance(c: &Rc<RefCell<PyIterator>>) -> Option<()> {
     // SAFETY: as above; the item was found ready.
     let cur = unsafe { c.peek_mut() }?;
     // (A list's or tuple's cursor, as `cursor_peek` reads it.)

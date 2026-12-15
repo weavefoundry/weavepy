@@ -7707,13 +7707,13 @@ unsafe extern "C" fn k_list_extend(
                 let (Some(s), Some(xs)) = (src.peek(), l.peek_mut()) else {
                     return 1;
                 };
-                xs.extend(s.iter().map(crate::clone_hot));
+                crate::object::extend_cloned(xs, s);
             }
             Object::Tuple(t) => {
                 let Some(xs) = l.peek_mut() else {
                     return 1;
                 };
-                xs.extend(t.iter().map(crate::clone_hot));
+                crate::object::extend_cloned(xs, t);
             }
             // A range of machine ints, as `list.extend` fills it.
             Object::Range(r) if r.big.is_none() => {
@@ -7727,6 +7727,21 @@ unsafe extern "C" fn k_list_extend(
                 if !crate::seqiter::seq_cursor_extend(l, src) {
                     return 1;
                 }
+            }
+            // An exact dict's, set's or dict view's entries, gathered whole
+            // (none of them is the list).
+            src @ (Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::DictView(_)) => {
+                let Some(items) = crate::seqiter::plain_contents(src) else {
+                    return 1;
+                };
+                let Some(xs) = l.peek_mut() else {
+                    drop(items);
+                    return 1;
+                };
+                xs.extend(items);
             }
             _ => return 1,
         }
@@ -10069,14 +10084,27 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             (Object::List(x), Object::List(y))
                 if inplace && kind == BinOpKind::Add && droppable(a) && droppable(b) =>
             {
-                let items = y.try_borrow().ok().map(|y| y.clone());
-                match (items, x.try_borrow_mut().ok()) {
-                    (Some(items), Some(mut x)) => {
-                        x.extend(items);
-                        drop(x);
-                        Some(a.clone())
+                if Rc::ptr_eq(x, y) {
+                    let items = y.try_borrow().ok().map(|y| crate::object::cloned_vec(&y));
+                    match (items, x.try_borrow_mut().ok()) {
+                        (Some(items), Some(mut x)) => {
+                            x.extend(items);
+                            drop(x);
+                            Some(a.clone())
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                } else {
+                    // (Copied whole, not moved through the stack one by one.)
+                    match (y.try_borrow().ok(), x.try_borrow_mut().ok()) {
+                        (Some(ys), Some(mut xs)) => {
+                            crate::object::extend_cloned(&mut xs, &ys);
+                            drop(xs);
+                            drop(ys);
+                            Some(a.clone())
+                        }
+                        _ => None,
+                    }
                 }
             }
             // Two exact tuples' or lists' concatenation.
@@ -17982,7 +18010,8 @@ unsafe extern "C" fn h_subscr_hot<const OWNED: u32>(
             (Object::List(_) | Object::Tuple(_), Object::Int(_)) => {
                 crate::h_seq_get::<OWNED>(out, cont, key)
             }
-            (Object::Dict(_), Object::Int(_) | Object::Str(_)) => {
+            // (A tuple key too: its cached hash, or its plain items'.)
+            (Object::Dict(_), Object::Int(_) | Object::Str(_) | Object::Tuple(_)) => {
                 crate::h_dict_get::<OWNED>(out, cont, key)
             }
             (Object::Str(_), Object::Int(_)) => crate::h_str_get::<OWNED>(out, cont, key),
@@ -18486,7 +18515,10 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
             if crate::gc_trace::auto_collect_due() {
                 return 1;
             }
-            let items: Vec<Object> = (0..n).map(|j| at.add(j).read()).collect();
+            let mut items = Vec::<Object>::with_capacity(n);
+            // (Moved whole, not through the stack one by one.)
+            std::ptr::copy_nonoverlapping(at, items.as_mut_ptr(), n);
+            items.set_len(n);
             // (Deferred as a built list is, a collection promoting it once
             // it can anchor a cycle; a call's spread arguments, which only
             // the stack holds until they become a tuple, aren't.)
@@ -18504,7 +18536,7 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
             2 => interp.alloc_tuple_array([at.read(), at.add(1).read()]),
             3 => interp.alloc_tuple_array([at.read(), at.add(1).read(), at.add(2).read()]),
             // (As the core loop's arm builds a longer one.)
-            4..=MAX_NATIVE_TUPLE => interp.alloc_tuple((0..n).map(|j| at.add(j).read()).collect()),
+            4..=MAX_NATIVE_TUPLE => interp.alloc_tuple_moved(at, n),
             _ => return 1,
         };
         at.write(t);
@@ -18641,7 +18673,8 @@ unsafe fn build_set_leaf(at: *mut Object, n: usize) -> Option<()> {
 /// `at + 1`, go straight into the dict at `at`, in order, a repeated key's
 /// value replaced, with no dict built for them. `1`, the stack untouched,
 /// unless the target is an exact dict that every pair's key (a `str`, a
-/// machine `int` or a finite `float`) probes natively, a stored key of
+/// machine `int`, a finite `float` or a tuple of plain items) probes
+/// natively, a stored key of
 /// another kind with an equal hash leaving it to the general path, and no
 /// dict watcher is set.
 unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
@@ -18728,7 +18761,9 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
         // equal pair is the core loop's to settle).
         let native_key =
             |k: &Object| matches!(k, Object::Instance(i) if i.cls_raw().native_kind.get() != 0);
-        if (0..n).any(|j| matches!(&*at.add(2 * j), Object::Instance(_))) {
+        // (A tuple key too: its cached hash, or one of plain items, calls
+        // no code; with every hash distinct no two keys are compared.)
+        if (0..n).any(|j| matches!(&*at.add(2 * j), Object::Instance(_) | Object::Tuple(_))) {
             let mut hashes = [0i64; 8];
             if n > hashes.len() {
                 return 1;
@@ -18745,6 +18780,16 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
                     }
                     k @ Object::Instance(_) => match (*(*st).interp).leaf_instance_hash(k) {
                         Some(h) => h,
+                        None => return 1,
+                    },
+                    k @ Object::Tuple(t) => match t.cached_hash() {
+                        Some(h) => h,
+                        None if crate::seqiter::plain_hashable(k, 0) => {
+                            match crate::object::py_hash_value(k) {
+                                Some(h) => h,
+                                None => return 1,
+                            }
+                        }
                         None => return 1,
                     },
                     _ => return 1,
