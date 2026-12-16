@@ -59,11 +59,17 @@ impl<S: 'static> HandleTable<S> {
 }
 
 /// The `_handle` attribute of `inst`, read in place from either layout of
-/// its `__dict__` by the name's hash (computed once).
+/// its `__dict__` by the name's hash (computed once), at the position it
+/// was last found.
 pub(crate) fn handle_attr(inst: &PyInstance) -> Option<Object> {
-    static HASH: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    let hash = *HASH.get_or_init(|| crate::object::py_str_hash("_handle"));
-    inst.attr_get_hashed("_handle", hash)
+    static NAME: std::sync::OnceLock<(i64, crate::inst_dict::PosMemo)> = std::sync::OnceLock::new();
+    let (hash, memo) = NAME.get_or_init(|| {
+        (
+            crate::object::py_str_hash("_handle"),
+            crate::inst_dict::PosMemo::new(),
+        )
+    });
+    inst.attr_get_memo("_handle", *hash, memo)
 }
 
 /// The `_handle` attribute of `inst`, read without waiting on its dict.

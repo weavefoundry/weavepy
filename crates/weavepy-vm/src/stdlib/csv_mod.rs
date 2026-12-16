@@ -1663,12 +1663,12 @@ fn csv_writer(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         } else {
             call_dialect(interp, dialect_pos, kwargs)?
         };
+        // (Stored through the split layout a plain instance's stores take,
+        // so `w.writerow` loads hit their caches, where a published dict
+        // made each load check it for a shadowing entry.)
         let inst = PyInstance::new(writer_type());
-        {
-            let mut d = inst.dict_cell().borrow_mut();
-            d.insert(key("write"), write);
-            d.insert(dialect_keys().dialect.clone(), dialect);
-        }
+        super::os::entry_set(&inst, &key("write"), write);
+        super::os::entry_set(&inst, &dialect_keys().dialect, dialect);
         Ok(Object::Instance(Rc::new(inst)))
     })
 }
@@ -1788,13 +1788,19 @@ fn join_append(
 
 /// A writer's `write` method and its dialect's settings.
 fn writer_parts(inst: &Rc<PyInstance>) -> Result<(Object, DialectCfg), RuntimeError> {
-    let (write, dialect_obj) = {
-        let d = inst.dict_cell().borrow();
-        (
-            d.get(&key("write")).cloned(),
-            d.get(&dialect_keys().dialect).cloned(),
-        )
-    };
+    // (The names' hashes computed once, their positions remembered.)
+    static NAMES: std::sync::OnceLock<[(i64, crate::inst_dict::PosMemo); 2]> =
+        std::sync::OnceLock::new();
+    let [(wh, wm), (dh, dm)] = NAMES.get_or_init(|| {
+        ["write", "dialect"].map(|n| {
+            (
+                crate::object::py_str_hash(n),
+                crate::inst_dict::PosMemo::new(),
+            )
+        })
+    });
+    let write = inst.attr_get_memo("write", *wh, wm);
+    let dialect_obj = inst.attr_get_memo("dialect", *dh, dm);
     let write = write.ok_or_else(|| type_error("writer is missing its write method"))?;
     let dialect_obj = dialect_obj.ok_or_else(|| type_error("writer is missing its dialect"))?;
     Ok((write, writer_cfg(&dialect_obj)?))
@@ -1840,7 +1846,36 @@ fn writer_writerow_inner(
     cfg: &DialectCfg,
     seq: Object,
 ) -> Result<Object, RuntimeError> {
-    let mut rec = String::new();
+    // A list or tuple of plain strings, numbers, bools and `None`s: its
+    // items in order, read at once (writing them runs no code, so
+    // iterating the sequence live would see the same items).
+    let plain = |x: &Object| {
+        matches!(
+            x,
+            Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+        )
+    };
+    let items = match &seq {
+        Object::List(l) => l
+            .try_borrow()
+            .ok()
+            .filter(|v| v.iter().all(plain))
+            .map(|v| v.clone()),
+        Object::Tuple(t) => t.iter().all(plain).then(|| t.to_vec()),
+        _ => None,
+    };
+    // (The record sized for its fields, a delimiter and a pair of quotes
+    // each, and the terminator: grown a field at a time it took several
+    // reallocations a row.)
+    let guess = items.as_ref().map_or(0, |v| {
+        v.iter()
+            .map(|x| match x {
+                Object::Str(s) => s.len() + 3,
+                _ => 24,
+            })
+            .sum::<usize>()
+    });
+    let mut rec = String::with_capacity(guess + cfg.lineterminator.len());
     let mut num_fields: i64 = 0;
     let mut last_null = false;
     let mut emit = |interp: &mut Interpreter, field: &Object| -> Result<(), RuntimeError> {
@@ -1881,24 +1916,6 @@ fn writer_writerow_inner(
         Ok(())
     };
 
-    // A list or tuple of plain strings, numbers, bools and `None`s: its
-    // items in order, read at once (writing them runs no code, so
-    // iterating the sequence live would see the same items).
-    let plain = |x: &Object| {
-        matches!(
-            x,
-            Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
-        )
-    };
-    let items = match &seq {
-        Object::List(l) => l
-            .try_borrow()
-            .ok()
-            .filter(|v| v.iter().all(plain))
-            .map(|v| v.clone()),
-        Object::Tuple(t) => t.iter().all(plain).then(|| t.to_vec()),
-        _ => None,
-    };
     if let Some(items) = items {
         for field in &items {
             emit(interp, field)?;

@@ -91445,6 +91445,7 @@ fn pure_fast_half(f: leaf_builtins::Fast) -> bool {
         listed
             .into_iter()
             .chain(crate::stdlib::math::fast_halves())
+            .chain(crate::stdlib::cmath_mod::fast_halves())
             .chain(crate::stdlib::operator_accel::fast_halves())
             .map(|p| p as usize)
             .collect()

@@ -758,8 +758,9 @@ fn seed_arg_checked(
 ) -> Result<Option<Object>, RuntimeError> {
     if args.len() > data_pos + 1 {
         return Err(type_error(format!(
-            "{fname}() takes at most {} positional arguments ({} given)",
+            "{fname}() takes at most {} positional argument{} ({} given)",
             data_pos + 1,
+            if data_pos == 0 { "" } else { "s" },
             args.len()
         )));
     }
@@ -786,11 +787,9 @@ fn seed_arg_checked(
     if (pos_data.is_some() || kw_data.is_some()) && kw_string.is_some() {
         return Err(type_error(CONFLICTING_DATA_STRING));
     }
-    Ok(pos_data
-        .or(kw_data)
-        .or(kw_string)
-        .filter(|o| !matches!(o, Object::None))
-        .cloned())
+    // (`None` is data like any other non-buffer, refused by the hasher's
+    // buffer check, as CPython refuses it.)
+    Ok(pos_data.or(kw_data).or(kw_string).cloned())
 }
 
 fn algos_set() -> Object {
@@ -1143,6 +1142,18 @@ fn parse_blake2_params(
 
 /// Build a configured BLAKE2b state from constructor arguments.
 fn blake2b_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHasher, RuntimeError> {
+    // (No parameters, the usual call: a copy of the default state, the
+    // data hashed where it is.)
+    if kwargs.is_empty() && args.len() <= 1 {
+        static DEFAULT: std::sync::OnceLock<blake2b_simd::State> = std::sync::OnceLock::new();
+        let mut state = DEFAULT
+            .get_or_init(|| blake2b_simd::Params::new().to_state())
+            .clone();
+        if let Some(o) = args.first() {
+            state.update(&bytes_of(o)?);
+        }
+        return Ok(AnyHasher::Blake2b(Box::new(state), 64));
+    }
     let p = parse_blake2_params(args, kwargs, 64, (64, 16, 16))?;
     let mut params = blake2b_simd::Params::new();
     params
@@ -1172,6 +1183,18 @@ fn blake2b_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHash
 
 /// Build a configured BLAKE2s state from constructor arguments.
 fn blake2s_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHasher, RuntimeError> {
+    // (No parameters, the usual call: a copy of the default state, the
+    // data hashed where it is.)
+    if kwargs.is_empty() && args.len() <= 1 {
+        static DEFAULT: std::sync::OnceLock<blake2s_simd::State> = std::sync::OnceLock::new();
+        let mut state = DEFAULT
+            .get_or_init(|| blake2s_simd::Params::new().to_state())
+            .clone();
+        if let Some(o) = args.first() {
+            state.update(&bytes_of(o)?);
+        }
+        return Ok(AnyHasher::Blake2s(Box::new(state), 32));
+    }
     let p = parse_blake2_params(args, kwargs, 32, (32, 8, 8))?;
     let mut params = blake2s_simd::Params::new();
     params
@@ -1431,7 +1454,11 @@ fn bytes_of(obj: &Object) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
             }
         }
     }
-    Err(type_error("Strings must be encoded before hashing"))
+    Err(type_error(if is_str {
+        "Strings must be encoded before hashing"
+    } else {
+        "object supporting the buffer API required"
+    }))
 }
 
 /// `hashlib.file_digest(fileobj, digest, /, *, _bufsize=2**18)` — port of

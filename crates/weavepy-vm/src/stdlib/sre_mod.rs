@@ -161,6 +161,11 @@ pub(crate) struct CompiledCode {
     /// Each alternative's slice of `alt_reqs`.
     alt_ranges: Vec<(u32, u32)>,
     alt_reqs: Vec<Req>,
+    /// Per code position, the index in `branch_tables` of the Latin-1
+    /// characters some alternative of the `BRANCH` there might start with
+    /// ([`NO_TABLE`] for none; see [`branch_tables`]).
+    branch_of: Vec<u32>,
+    branch_tables: Vec<[u64; 4]>,
     /// Per code position, whether a `REPEAT` whose skip word is there has
     /// a `MARK` in its body (see [`Matcher::repeat_body_has_mark`]), worked
     /// out once rather than at each repeat's start.
@@ -228,6 +233,7 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let (table_of, tables) = set_tables(&code);
     let (quick_of, quick_ranges, quick_tests) = quick_asserts(&code);
     let (alt_of, alt_ranges, alt_reqs) = alternative_reqs(&code, &quick_of);
+    let (branch_of, branch_tables) = branch_tables(&code, &alt_of, &alt_ranges, &alt_reqs);
     let marked_repeat = marked_repeats(&code);
     let single_test = single_char_bodies(&code, &quick_of);
     let cc: &'static CompiledCode = Box::leak(Box::new(CompiledCode {
@@ -241,6 +247,8 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         alt_of,
         alt_ranges,
         alt_reqs,
+        branch_of,
+        branch_tables,
         marked_repeat,
         single_test,
         is_str,
@@ -422,6 +430,91 @@ enum Req {
     /// Some alternative of the nested `BRANCH` at this code position can
     /// start there.
     Branch(u32),
+}
+
+/// For each `BRANCH` in `code` (every word equal to it, as for
+/// [`alternative_reqs`]), a table of the Latin-1 characters at which some
+/// alternative might start: one whose character requirements all accept
+/// it, a requirement the table can't judge (an assertion, a nested
+/// branch) counting as met. [`Matcher::branch_can_start`] rejects a
+/// position whose character's bit is clear without walking the
+/// alternatives, where `\b(?:fox|dog|cat)\b` walked all three at every
+/// position of a search; a set bit still takes the walk.
+fn branch_tables(
+    code: &[u32],
+    alt_of: &[u32],
+    ranges: &[(u32, u32)],
+    reqs: &[Req],
+) -> (Vec<u32>, Vec<[u64; 4]>) {
+    // Whether `first` might accept `ch` (yes where it can't tell).
+    let accepts = |first: TailFirst, ch: u32| -> bool {
+        let set = |set: usize, c: u32| charset_checked(code, set, c).unwrap_or(true);
+        match first {
+            TailFirst::Literal(c) => ch == c,
+            TailFirst::LiteralIgnore(c) => lower_ascii(ch) == c,
+            TailFirst::LiteralUniIgnore(c) => lower_unicode(ch) == c,
+            TailFirst::Set(at) => set(at, ch),
+            TailFirst::SetIgnore(at) => set(at, lower_ascii(ch)),
+            TailFirst::SetUniIgnore(at) => set(at, lower_unicode(ch)),
+            TailFirst::Any | TailFirst::Branch(_) => true,
+        }
+    };
+    let mut branch_of = vec![NO_TABLE; code.len()];
+    let mut tables = Vec::new();
+    for (i, &op) in code.iter().enumerate() {
+        if op != OP_BRANCH {
+            continue;
+        }
+        // Each alternative's character requirements, or none for one
+        // that has no list (so the table can't narrow anything).
+        let mut alts: Vec<Vec<TailFirst>> = Vec::new();
+        let mut alt = i + 1;
+        let mut open = false;
+        // (Bounded: real code has a skip that moves forward.)
+        for _ in 0..64 {
+            let Some(&skip) = code.get(alt) else {
+                open = true;
+                break;
+            };
+            if skip == 0 {
+                break;
+            }
+            let body = alt + 1;
+            match alt_of.get(body).copied() {
+                Some(at) if at != NO_TABLE => {
+                    let (from, to) = ranges[at as usize];
+                    alts.push(
+                        reqs[from as usize..to as usize]
+                            .iter()
+                            .filter_map(|r| match *r {
+                                Req::Char(first) => Some(first),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+                _ => {
+                    open = true;
+                    break;
+                }
+            }
+            alt += skip as usize;
+        }
+        if open || alts.is_empty() || alts.iter().any(Vec::is_empty) {
+            continue;
+        }
+        let mut t = [0u64; 4];
+        for ch in 0..256u32 {
+            if alts.iter().any(|a| a.iter().all(|&f| accepts(f, ch))) {
+                t[(ch >> 6) as usize] |= 1 << (ch & 63);
+            }
+        }
+        if t != [u64::MAX; 4] {
+            branch_of[i] = tables.len() as u32;
+            tables.push(t);
+        }
+    }
+    (branch_of, tables)
 }
 
 /// [`Matcher::simple_first`] over possibly malformed code: `None` when
@@ -916,9 +1009,39 @@ enum TailFirst {
 /// the marks themselves while a `REPEAT` is active).
 #[derive(Clone)]
 struct MarkSnapshot {
-    marks: Option<Vec<isize>>,
+    marks: Option<SnapMarks>,
     lastmark: isize,
     lastindex: isize,
+}
+
+/// A copy of the marks a snapshot inside a repeat keeps: a pattern's few
+/// marks in place, as CPython pushes them on its data stack, where each
+/// repetition of a capturing group allocated a vector for them.
+#[derive(Clone)]
+enum SnapMarks {
+    Inline(u8, [isize; 8]),
+    Heap(Vec<isize>),
+}
+
+impl SnapMarks {
+    #[inline]
+    fn of(marks: &[isize]) -> Self {
+        if marks.len() <= 8 {
+            let mut buf = [0isize; 8];
+            buf[..marks.len()].copy_from_slice(marks);
+            SnapMarks::Inline(marks.len() as u8, buf)
+        } else {
+            SnapMarks::Heap(marks.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[isize] {
+        match self {
+            SnapMarks::Inline(n, buf) => &buf[..*n as usize],
+            SnapMarks::Heap(v) => v,
+        }
+    }
 }
 
 struct RepeatCtx {
@@ -1142,7 +1265,10 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     #[inline]
     fn snapshot(&self) -> MarkSnapshot {
         MarkSnapshot {
-            marks: self.cur_repeat.is_some().then(|| self.marks.to_vec()),
+            marks: self
+                .cur_repeat
+                .is_some()
+                .then(|| SnapMarks::of(&self.marks)),
             lastmark: self.lastmark,
             lastindex: self.lastindex,
         }
@@ -1151,7 +1277,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     #[inline]
     fn restore(&mut self, snap: &MarkSnapshot) {
         if let Some(marks) = &snap.marks {
-            self.marks.copy_from_slice(marks);
+            self.marks.copy_from_slice(marks.as_slice());
         }
         self.lastmark = snap.lastmark;
         self.lastindex = snap.lastindex;
@@ -1470,6 +1596,30 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         self.charset_walk(set, ch)
     }
 
+    /// How many of `s`'s leading characters, each passed through `fold`,
+    /// are members of the set at `set`: [`Self::charset`] with its table
+    /// looked up once for the run.
+    #[inline]
+    fn count_set(&self, set: usize, s: &[C], fold: impl Fn(u32) -> u32) -> usize {
+        let table = match self.table_of.get(set) {
+            Some(&t) if t != NO_TABLE => Some(&self.tables[t as usize]),
+            _ => None,
+        };
+        let mut n = 0;
+        for &c in s {
+            let ch = fold(cu(c));
+            let hit = match table {
+                Some(bits) if ch < 256 => bits[(ch >> 6) as usize] & (1 << (ch & 63)) != 0,
+                _ => self.charset_walk(set, ch),
+            };
+            if !hit {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// [`Self::charset`] by walking the set.
     fn charset_walk(&self, mut set: usize, ch: u32) -> bool {
         let code = self.code;
@@ -1564,11 +1714,17 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     }
 
     /// [`Self::tail_first`] without the `BRANCH` case, with the position
-    /// of the op it looked at (past any `MARK`s).
+    /// of the op it looked at (past any `MARK`s, and any zero-width `AT`
+    /// but a start anchor: `\b(?:fox|dog)` still needs an `f` or a `d`
+    /// where it starts, while a search for `^a` keeps its one attempt).
     #[inline(always)]
     fn simple_first(code: &[u32], mut tail: usize) -> (TailFirst, usize) {
-        while code[tail] == OP_MARK {
-            tail += 2;
+        loop {
+            match code[tail] {
+                OP_MARK => tail += 2,
+                OP_AT if !matches!(code[tail + 1], AT_BEGINNING | AT_BEGINNING_STRING) => tail += 2,
+                _ => break,
+            }
         }
         let first = match code[tail] {
             // A single-character repeat of at least one item starts with
@@ -1604,6 +1760,21 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     /// Whether some alternative of the `BRANCH` at `op` can start at `pos`.
     #[inline(never)]
     fn branch_can_start(&self, op: usize, pos: usize) -> bool {
+        // (A Latin-1 character no alternative can start with, rejected by
+        // its bit.)
+        if pos < self.end {
+            let ch = cu(self.s[pos]);
+            if ch < 256 {
+                let cc = self.cc;
+                if let Some(&t) = cc.branch_of.get(op) {
+                    if t != NO_TABLE
+                        && cc.branch_tables[t as usize][(ch >> 6) as usize] & (1 << (ch & 63)) == 0
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         let code = self.code;
         let mut alt = op + 1;
         while code[alt] != 0 {
@@ -1757,15 +1928,13 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                             cat => scan(s, |c| category(cat, c)),
                         }
                     }
-                    _ => {
-                        let mut p = ptr;
-                        while p < end && self.charset(set, cu(s[p])) {
-                            p += 1;
-                        }
-                        p - ptr
-                    }
+                    _ => self.count_set(set, &s[ptr..end], |c| c),
                 }
             }
+            // (Case-folded as the match arms fold the character; the
+            // general case below would match the item once a character.)
+            OP_IN_IGNORE => self.count_set(pat + 2, &s[ptr..end], lower_ascii),
+            OP_IN_UNI_IGNORE => self.count_set(pat + 2, &s[ptr..end], lower_unicode),
             OP_ANY => {
                 let mut p = ptr;
                 while p < end && !is_linebreak(cu(s[p])) {

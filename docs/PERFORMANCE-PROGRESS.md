@@ -8421,6 +8421,40 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 87 (2026-12-16) came from sweeps of regular expression shapes,
+    hashing, serialization and numeric modules. In the regular
+    expression engine, a case-insensitive set repeated (`[a-z]+` under
+    `re.I`, `string.Template`'s identifier) counts its run with the set's
+    table, where each character matched the item whole, and a plain set's
+    run fetches the table once. A capturing group inside a repeat keeps
+    its saved marks in place, where each repetition allocated a vector
+    for them. A search past a zero-width assertion (`\b`, `\B`, `$`)
+    skips positions where the consuming op after it can't start, as it
+    already did for patterns starting with that op (a start anchor keeps
+    its single attempt). And each alternation gets a table of the
+    characters its alternatives can start with, so a position none of
+    them can start at is rejected without walking them. `blake2b()` and
+    `blake2s()` without parameters copy a default state, and every
+    hasher finds its handle at the position it was last found. The
+    hashlib constructors refuse `None` data and name it as CPython does.
+    A `csv.writer` sizes each record before writing its fields, and keeps
+    its own fields in the split layout, so `w.writerow` loads hit their
+    caches. And `cmath`'s unary functions get fast halves, called in
+    place as `math`'s are. Instructions, before, after (CPython 3.14):
+    `re.match(r"(?a:[_a-z][_a-z0-9]*)", s, re.I)` of a 12-character
+    identifier 3,884, 2,179 (3,171), and without `re.I` 2,549, 2,117
+    (2,015); `(abc)+` over 120 characters 20,270, 18,930 (11,161);
+    `findall` of `\b(?:fox|dog|cat)\b` over 180 characters 59,741,
+    24,781 (47,028); a search for `\ba` in 1,000 characters 174,896,
+    114,768 (174,662), and for `(?m)^a` 129,879, 92,266 (80,645);
+    `blake2b(b)` of 16 bytes 9,027, 8,157 (3,087); `md5.update` of 16
+    bytes 1,004, 887 (722); a `csv.writer` row of four strings 634, 487
+    (416); `cmath.sqrt` 897, 634 (637).
+    Still slow: a group repeated with an alternation inside (`(a|b|c)*`)
+    at 1.6x, the engine's per-op dispatch; `statistics.mean` of ints at
+    1.5x, flat over `groupby`, a `map` callback and a dict update per
+    value; small BLAKE2 hashes at 2.6x, building a Python-level instance;
+    and `log.info` at 1.3x and pathlib's derived parts at 1.3x, both flat.
   - Batch 86 (2026-12-16) came from the rest of the second scaling sweep
     and a third of 60 operations over modules the first two didn't
     cover. `WeakSet.discard` and `remove` find the member by its
