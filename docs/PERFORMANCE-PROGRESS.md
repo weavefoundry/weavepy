@@ -8421,6 +8421,53 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 86 (2026-12-16) came from the rest of the second scaling sweep
+    and a third of 60 operations over modules the first two didn't
+    cover. `WeakSet.discard` and `remove` find the member by its
+    referent natively, as `add` and `in` do, where each made a
+    reference to compare. Native methods that read an instance's own
+    fields (`SimpleQueue`'s, a `tee` branch's) read the split layout
+    without a borrow's bookkeeping, through an inlined memo.
+    `bytes.replace` and `bytes.split` search with one searcher for the
+    whole haystack, where each match built one once the rest passed 256
+    bytes. Sorts by a key that yields ints or strs use a stable sort,
+    which finds presorted runs as CPython's does and makes fewer
+    comparisons, so no tie-break by place is needed. `lower()` and
+    `upper()` of an ASCII `str` of 2 to 16 bytes map eight bytes at a
+    time. `str.split(sep)` of a line longer than 64 bytes walks its
+    separators a 64-byte window at a time while they come close
+    together. `int.bit_count()` of a big int counts its magnitude's
+    words in place, where it serialized a copy. `list()` and `sum()` of
+    a one-dimensional `memoryview` read its elements under one borrow,
+    where each element made a vector of the strides, and drain them
+    with no iterator stepped. `Counter.elements()` and
+    `chain.from_iterable(starmap(repeat, pairs))` drain in one pass
+    while nothing else holds the inner iterators. Two items views
+    compare (`a.items() == b.items()`, `<=`) by looking each entry up
+    in the other dict and comparing values in place, with no pair
+    built. And `str.encode("latin-1")` writes into presized room,
+    testing for ASCII once per eight bytes. Instructions, before, after
+    (CPython 3.14): `WeakSet.add` and `discard` of one object 10,057,
+    4,392 (3,786); `SimpleQueue.put` and `get` 2,215, 1,882 (680); two
+    `tee` branches over `range(200)` drained 205,620, 190,019 (50,317);
+    `bytes.replace(b"ab", b"xyz")` over 1,000 bytes 127,673, 67,158
+    (54,198); `sorted()` of 200 words by `str.lower` with presorted
+    runs 182,930, 143,009 (118,425), and of the words shuffled,
+    reversed, 194,194, 182,764 (194,211); `s.split(",", 10)` of an
+    800-character line 2,889, 2,284 (2,358), and its full split 56,051,
+    47,024 (52,960); `bit_count()` of 499 big ints 718,234, 242,269
+    (257,030); `list(memoryview(b).cast("i"))` of 300 ints 165,161,
+    26,983 (32,786), and `sum()` of it 186,295, 31,663 (38,443);
+    `list(c.elements())` of a 100-key `Counter` 443,290, 45,087
+    (122,219); `d.items() == d.items()` of 200 entries 88,543, 25,247
+    (57,671); `encode("latin-1")` of 2,048 characters, half above 127,
+    40,291, 25,685 (1,638).
+    Still slow: a generator raising out of a `for` loop at 3.1x (the
+    general unwinding through two activations; raising out of a
+    function is at parity); UTF-16 at 2.7x to 3.4x and Latin-1 decoding
+    at 5.7x (the text is UTF-8 inside, so each character is converted);
+    `sum()` of `Decimal`s at 2x (each addition's signal bookkeeping);
+    and `pattern.match(s).groups()` at 1.4x, spread over the match.
   - Batch 85 (2026-12-15) came from sweeps of library idioms and a
     second scaling sweep of 75 operations at two sizes. An
     `OrderedDict.move_to_end(k, last=False)` loop moved every key ahead

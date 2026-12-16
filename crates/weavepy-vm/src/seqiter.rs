@@ -3351,6 +3351,119 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
     }
 }
 
+/// `list(chain.from_iterable(starmap(repeat, pairs)))`, the iterator
+/// `Counter.elements()` returns: each pair's first item repeated its
+/// count's times, in the pairs' order, when nothing else holds the
+/// starmap or its cursor over the pairs (a dict's items, or a list's or
+/// tuple's), each pair is a 2-tuple with a machine-int count, and there
+/// are at most a million of them. The chain is left exhausted, as the
+/// step-by-step drain leaves it; what it held is released after the view
+/// of its state ends (the cursor may hold the last reference to the dict).
+/// `None`, nothing taken, for any other shape.
+fn chain_repeat_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
+    const MOST: usize = 1 << 20;
+    let old = {
+        // SAFETY: reads that run no code; the view ends with this block,
+        // and what the swap takes out is dropped after it.
+        let st = unsafe { l.state.peek_mut() }?;
+        let LazyIterKind::Chain {
+            source: Some(Object::LazyIter(sm)),
+            active: None,
+        } = &*st
+        else {
+            return None;
+        };
+        if Rc::strong_count(sm) != 1 {
+            return None;
+        }
+        // SAFETY: as above.
+        let LazyIterKind::StarMap {
+            func: Object::Type(t),
+            source: Object::Iter(src),
+        } = (unsafe { sm.state.peek() })?
+        else {
+            return None;
+        };
+        if !crate::stdlib::itertools_mod::is_exact_repeat(t) || Rc::strong_count(src) != 1 {
+            return None;
+        }
+        // SAFETY: as above.
+        let pairs = match unsafe { src.peek() }? {
+            // (A dict subclass's cursor too, `Counter.items()`: what pins
+            // the instance is released with the rest, after the view.)
+            PyIterator::DictKeys {
+                kind: crate::object::DictViewKind::Items,
+                index,
+                dict: Some(d),
+                len,
+                watch,
+                reverse: false,
+                odict: None,
+                ..
+            } => {
+                if watch
+                    .as_ref()
+                    .is_some_and(crate::object::DictWatch::changed)
+                {
+                    return None;
+                }
+                // SAFETY: as above.
+                let data = unsafe { d.peek() }?;
+                if data.len() != *len {
+                    return None;
+                }
+                data.iter()
+                    .skip(*index)
+                    .map(|(k, v)| Object::new_tuple_array([k.0.clone(), v.clone()]))
+                    .collect()
+            }
+            PyIterator::List {
+                items,
+                index,
+                owner: None,
+            } => unsafe { items.peek() }?.get(*index..)?.to_vec(),
+            PyIterator::Tuple { items, index } => items.get(*index..)?.to_vec(),
+            _ => return None,
+        };
+        let mut total = 0usize;
+        for p in &pairs {
+            let Object::Tuple(t) = p else {
+                return None;
+            };
+            let [_, Object::Int(c)] = &t[..] else {
+                return None;
+            };
+            total += usize::try_from(*c).unwrap_or(0);
+            if total > MOST {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        for p in &pairs {
+            if let Object::Tuple(t) = p {
+                if let [k, Object::Int(c)] = &t[..] {
+                    for _ in 0..usize::try_from(*c).unwrap_or(0) {
+                        out.push(k.clone());
+                    }
+                }
+            }
+        }
+        // (The pairs let go while the pairs' owner still holds them.)
+        drop(pairs);
+        let old = std::mem::replace(
+            st,
+            LazyIterKind::Chain {
+                source: None,
+                active: None,
+            },
+        );
+        (old, out)
+    };
+    let (old, out) = old;
+    drop(old);
+    Some(out)
+}
+
 /// The items of a `chain` that [`chain_drain`] copies whole (`list(chain(xs,
 /// ys))`, `list(chain.from_iterable(rows))`), when the drain can't stop
 /// partway and its end lets go of nothing that could run code: the cursor
@@ -3360,6 +3473,9 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
 /// elsewhere or whose items live on. `None`, nothing taken, for any other.
 fn chain_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     const MOST: i128 = 1 << 20;
+    if let Some(items) = chain_repeat_collect(l) {
+        return Some(items);
+    }
     // (Bounds that fit `i64`, as the drain's copy takes them.)
     let small_range = |r: &crate::object::Range| {
         let fits = |v: i128| i64::try_from(v).is_ok();
@@ -8274,9 +8390,9 @@ fn sort_permuted(v: &mut [Object], keys: &[Object], kind: u8, reverse: bool) -> 
                 p.push((*x, i as u32));
             }
             if reverse {
-                p.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                p.sort_by_key(|e| std::cmp::Reverse(e.0));
             } else {
-                p.sort_unstable();
+                p.sort_by_key(|e| e.0);
             }
             p.into_iter().map(|e| e.1).collect()
         }
@@ -8287,9 +8403,9 @@ fn sort_permuted(v: &mut [Object], keys: &[Object], kind: u8, reverse: bool) -> 
                 p.push((x.as_bytes(), i as u32));
             }
             if reverse {
-                p.sort_unstable_by(|a, b| b.0.cmp(a.0).then(a.1.cmp(&b.1)));
+                p.sort_by(|a, b| b.0.cmp(a.0));
             } else {
-                p.sort_unstable();
+                p.sort_by(|a, b| a.0.cmp(b.0));
             }
             p.into_iter().map(|e| e.1).collect()
         }

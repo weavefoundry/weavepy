@@ -787,6 +787,21 @@ impl SplitValues {
                 return self.values().get(i);
             }
         }
+        self.get_memo_miss(keys, n, at, name, hash, memo)
+    }
+
+    /// [`Self::get_memo`] where the memo doesn't name the slot: the name
+    /// looked up, the memo pointed at it.
+    #[inline(never)]
+    fn get_memo_miss<'a>(
+        &'a self,
+        keys: &SharedKeys,
+        n: usize,
+        at: usize,
+        name: &str,
+        hash: i64,
+        memo: &PosMemo,
+    ) -> Option<&'a Object> {
         let i = keys.position_hashed(n, name, hash)?;
         memo.keys.store(at, Ordering::Relaxed);
         memo.pos.store(i, Ordering::Relaxed);
@@ -1668,7 +1683,20 @@ impl crate::types::PyInstance {
     /// layout, with no code run: a published dict probed by the hash, a
     /// split layout at the position `memo` last found it (see
     /// [`SplitValues::get_memo`]). `None` when absent or borrowed.
+    #[inline]
     pub fn attr_get_memo(&self, name: &str, hash: i64, memo: &PosMemo) -> Option<Object> {
+        // (The split layout read in place, without the borrow's count: the
+        // read and the clone run no code, and the view ends here.)
+        // SAFETY: as `split_peek` requires.
+        if let Some(split) = unsafe { self.dict.split_peek() } {
+            return split.get_memo(name, hash, memo).cloned();
+        }
+        self.attr_get_memo_slow(name, hash, memo)
+    }
+
+    /// [`Self::attr_get_memo`] of a published dict or a borrowed layout.
+    #[inline(never)]
+    fn attr_get_memo_slow(&self, name: &str, hash: i64, memo: &PosMemo) -> Option<Object> {
         match self.dict.published() {
             Some(d) => d
                 .try_borrow()

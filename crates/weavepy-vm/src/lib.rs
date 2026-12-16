@@ -56769,6 +56769,14 @@ impl Interpreter {
         if let Object::Str(s) = v {
             return Ok(Object::str_chars(s));
         }
+        // A live one-dimensional memoryview's elements (`list(mv)`), as
+        // its iterator holds them, with no iterator stepped. (Reading them
+        // runs no code; other views take the iterator's errors.)
+        if let Object::MemoryView(mv) = v {
+            if !mv.released.get() && mv.shape_dims().len() == 1 {
+                return crate::mv_element_objects(mv);
+            }
+        }
         // An adapter (`list(map(f, xs))`), ahead of the instance kinds'
         // probes below (each a call that turns it away).
         if let Object::LazyIter(l) = v {
@@ -57799,6 +57807,20 @@ impl Interpreter {
         }
         if let Some(total) = builtins::sum_exact_int_range(&args[0], &acc) {
             return Ok(total);
+        }
+        // A live one-dimensional memoryview (`sum(mv.cast("i"))`): its
+        // elements, read with no code run, summed as a list's (all ints or
+        // floats; a `c` view's bytes take the loop's error below).
+        if let Object::MemoryView(mv) = &args[0] {
+            if !mv.released.get() && mv.shape_dims().len() == 1 {
+                let items = Object::new_list(crate::mv_element_objects(mv)?);
+                if let Some(total) = builtins::sum_small_int_sequence(&items, &acc) {
+                    return Ok(total);
+                }
+                if let Some(total) = builtins::sum_numeric_sequence(&items, &acc) {
+                    return total;
+                }
+            }
         }
         // An `array.array`, a deque, or a list, tuple or set subclass's
         // instance that inherits `__iter__`: its items, which collect with
@@ -67911,6 +67933,17 @@ impl Interpreter {
         y: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        // (Two items views, `a.items() <= b.items()` or `==`: each entry
+        // looked up in the other dict and its value compared in place,
+        // with no pair built, while every step runs no code.)
+        if let (Object::DictView(a), Object::DictView(b)) = (x, y) {
+            use crate::object::DictViewKind::Items;
+            if a.kind == Items && b.kind == Items {
+                if let Some(within) = items_within_plain(&a.dict, &b.dict) {
+                    return Ok(within);
+                }
+            }
+        }
         let elems: Vec<Object> = match x {
             Object::DictView(_) => dict_view_set_elems(x).expect("caller gated on set-like view"),
             Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
@@ -90764,6 +90797,29 @@ pub(crate) fn mv_element_objects(
     }
     let n = shape[0];
     let fmt = mv_adjust_fmt(&mv.format.borrow())?;
+    // (A direct view's elements read under one borrow of the buffer, its
+    // stride looked up once: each element's read made a vector of the
+    // strides.)
+    if !mv.has_suboffsets() {
+        let itemsize = mv.itemsize.get().max(1);
+        let stride = mv
+            .stride_bytes()
+            .first()
+            .copied()
+            .unwrap_or(itemsize as isize);
+        let start = mv.start.get() as isize;
+        return mv.buffer.with_read(|all| {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let off = (start + i as isize * stride).max(0) as usize;
+                let Some(b) = all.get(off..off + itemsize) else {
+                    return Err(value_error("memoryview: invalid buffer access"));
+                };
+                out.push(mv_unpack_single(fmt, b)?);
+            }
+            Ok(out)
+        });
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let item = mv
@@ -90772,6 +90828,41 @@ pub(crate) fn mv_element_objects(
         out.push(item);
     }
     Ok(out)
+}
+
+/// Whether every entry of `a` is an entry of `b` (`a.items() <= b.items()`):
+/// each key found in `b` by a probe that compares natively, and the two
+/// values the same object or equal plain scalars. `None`, having run
+/// nothing, where a key or a value pair would need Python's `==` (or a
+/// dict is borrowed), for the general comparison.
+fn items_within_plain(a: &RefCell<DictData>, b: &RefCell<DictData>) -> Option<bool> {
+    fn plain_eq(x: &Object, y: &Object) -> Option<bool> {
+        if x.is_same(y) {
+            return Some(true);
+        }
+        Some(match (x, y) {
+            (Object::Int(p), Object::Int(q)) => p == q,
+            (Object::Str(p), Object::Str(q)) => p.as_bytes() == q.as_bytes(),
+            (Object::Bool(p), Object::Bool(q)) => p == q,
+            (Object::Float(p), Object::Float(q)) => p == q,
+            (Object::None, Object::None) => true,
+            _ => return None,
+        })
+    }
+    let (a, b) = (a.try_borrow().ok()?, b.try_borrow().ok()?);
+    for (k, v) in a.iter() {
+        let probe = crate::object::LeafProbe::new(&k.0)?;
+        match b.get_full(&probe) {
+            Some((_, _, w)) => {
+                if !plain_eq(v, w)? {
+                    return Some(false);
+                }
+            }
+            None if probe.miss_is_exact() => return Some(false),
+            None => return None,
+        }
+    }
+    Some(true)
 }
 
 /// Unpack one native-endian element (`bytes.len() == itemsize`) into a

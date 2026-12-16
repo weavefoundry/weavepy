@@ -17580,20 +17580,49 @@ pub fn py_str_hash(s: &str) -> i64 {
 /// UTF-8 holds those as ASCII bytes and the two-byte sequences that
 /// `0xC2` and `0xC3` lead. `None` for any wider code point.
 pub(crate) fn latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let b = bytes[at];
-        if b < 0x80 {
-            out.push(b);
-            at += 1;
-        } else if b == 0xC2 || b == 0xC3 {
-            out.push(((b & 0x03) << 6) | (bytes[at + 1] & 0x3F));
-            at += 2;
-        } else {
-            return None;
+    let n = bytes.len();
+    // (Never longer than the text: each character takes one byte.)
+    let mut out = Vec::<u8>::with_capacity(n);
+    let dst = out.as_mut_ptr();
+    let (mut at, mut j) = (0, 0);
+    // SAFETY: `j <= at <= n` throughout (each step writes one byte per
+    // character it consumes, at least one byte of text), so every write
+    // lands inside the reserved room; a two-byte lead in valid UTF-8 has
+    // its continuation byte.
+    unsafe {
+        while at < n {
+            // (Eight ASCII bytes copied at once; a window with a wider
+            // character walked a character at a time to its end, the test
+            // made once for it.)
+            let mut end = n;
+            if let Some(w) = bytes.get(at..at + 8) {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(w);
+                if u64::from_ne_bytes(word) & HIGH == 0 {
+                    std::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(j), 8);
+                    at += 8;
+                    j += 8;
+                    continue;
+                }
+                end = at + 8;
+            }
+            while at < end {
+                let b = *bytes.get_unchecked(at);
+                if b < 0x80 {
+                    *dst.add(j) = b;
+                    at += 1;
+                } else if b == 0xC2 || b == 0xC3 {
+                    *dst.add(j) = ((b & 0x03) << 6) | (*bytes.get_unchecked(at + 1) & 0x3F);
+                    at += 2;
+                } else {
+                    return None;
+                }
+                j += 1;
+            }
         }
+        out.set_len(j);
     }
     Some(out)
 }

@@ -920,6 +920,11 @@ fn step_result(r: Option<Object>) -> Result<Object, RuntimeError> {
     r.ok_or_else(crate::error::stop_iteration)
 }
 
+/// Whether `t` is the module's own `repeat` class (not a subclass).
+pub(crate) fn is_exact_repeat(t: &crate::types::TypeObject) -> bool {
+    t.lazy_ctor.get() == K_REPEAT
+}
+
 /// `_register_types(namespace)`: mark the module's exact classes.
 fn register_types(args: &[Object]) -> Result<Object, RuntimeError> {
     let [Object::Dict(ns)] = args else {

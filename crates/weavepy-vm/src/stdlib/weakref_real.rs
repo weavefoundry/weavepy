@@ -297,12 +297,19 @@ fn install_weak_tables(args: &[Object]) -> Result<Object, RuntimeError> {
             ],
         );
     }
-    if let (Some(add), Some(contains)) = (own(ws, "add"), own(ws, "__contains__")) {
+    if let (Some(add), Some(contains), Some(discard), Some(remove)) = (
+        own(ws, "add"),
+        own(ws, "__contains__"),
+        own(ws, "discard"),
+        own(ws, "remove"),
+    ) {
         crate::stdlib::struct_mod::install_fast_methods(
             ws,
             [
                 ("add", weakset_add_fast as crate::leaf_builtins::Fast, add),
                 ("__contains__", weakset_contains_fast, contains),
+                ("discard", weakset_discard_fast, discard),
+                ("remove", weakset_remove_fast, remove),
             ],
         );
     }
@@ -733,6 +740,40 @@ fn weakset_contains_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         return None;
     };
     Some(Ok(Object::Bool(weakset_has(recv, item)?)))
+}
+
+/// `weakset.discard(item)` and `remove(item)` of an item the set holds:
+/// its member reference taken out, as `self.data.discard(ref(item))`
+/// takes the one equal to a new reference (released once the set is
+/// free again). `Some(false)` for an item it doesn't hold; `None` for a
+/// shape the Python method takes.
+fn weakset_take(recv: &Object, item: &Object) -> Option<bool> {
+    let (Object::Set(s), hash) = weak_table_parts(recv, item)? else {
+        return None;
+    };
+    let taken = s
+        .try_borrow_mut()
+        .ok()?
+        .swap_take(&ReferentProbe { key: item, hash });
+    Some(taken.is_some())
+}
+
+/// `weakset.discard(item)`.
+fn weakset_discard_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, item] = args else {
+        return None;
+    };
+    weakset_take(recv, item)?;
+    Some(Ok(Object::None))
+}
+
+/// `weakset.remove(item)` of an item the set holds (a missing one's
+/// `KeyError`, which names a new reference, is the Python method's).
+fn weakset_remove_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, item] = args else {
+        return None;
+    };
+    weakset_take(recv, item)?.then_some(Ok(Object::None))
 }
 
 /// `weakset.add(item)`: nothing to do for an item already present (the

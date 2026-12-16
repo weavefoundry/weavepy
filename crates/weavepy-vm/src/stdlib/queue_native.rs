@@ -30,41 +30,44 @@ use crate::stdlib::collections_native as deque;
 fn field(
     interp: &mut crate::Interpreter,
     recv: &Object,
-    name: &'static str,
+    which: Field,
 ) -> Result<Object, RuntimeError> {
+    let name = FIELD_NAMES[which as usize];
     if let Object::Instance(inst) = recv {
-        let found = match field_name(name) {
-            // (The names' hashes computed once, their positions remembered.)
-            Some(n) => inst.attr_get_memo(name, n.hash, &n.memo),
-            None => inst.attr_get_str(name),
-        };
-        if let Some(v) = found {
+        // (The names' hashes computed once, their positions remembered.)
+        let n = &field_names()[which as usize];
+        if let Some(v) = inst.attr_get_memo(name, n.hash, &n.memo) {
             return Ok(v);
         }
     }
     interp.load_attr_public(recv, name)
 }
 
-/// A queue attribute the native methods read on every call.
+/// The queue attributes the native methods read on every call.
+#[derive(Clone, Copy)]
+enum Field {
+    Queue,
+    Locked,
+}
+
+const FIELD_NAMES: [&str; 2] = ["_queue", "_locked"];
+
+/// A [`Field`]'s hash and remembered position.
 struct FieldName {
     hash: i64,
     memo: crate::inst_dict::PosMemo,
 }
 
-/// [`FieldName`] of `_queue` or `_locked`.
-fn field_name(name: &str) -> Option<&'static FieldName> {
+/// The [`FieldName`]s, in [`Field`] order.
+#[inline]
+fn field_names() -> &'static [FieldName; 2] {
     static NAMES: std::sync::OnceLock<[FieldName; 2]> = std::sync::OnceLock::new();
-    let names = NAMES.get_or_init(|| {
-        ["_queue", "_locked"].map(|n| FieldName {
+    NAMES.get_or_init(|| {
+        FIELD_NAMES.map(|n| FieldName {
             hash: crate::object::py_str_hash(n),
             memo: crate::inst_dict::PosMemo::new(),
         })
-    });
-    match name {
-        "_queue" => Some(&names[0]),
-        "_locked" => Some(&names[1]),
-        _ => None,
-    }
+    })
 }
 
 /// `SimpleQueue.put(self, item, block=True, timeout=None)` — append to
@@ -80,7 +83,7 @@ fn simplequeue_put(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| crate::error::type_error("put() missing required argument: 'item'"))?;
     let interp = crate::builtins::reentrant_interp()?;
-    let dq = field(interp, recv, "_queue")?;
+    let dq = field(interp, recv, Field::Queue)?;
     // (A deque's append in place; anything else through its method.)
     if deque::fast_op(deque::OP_APPEND, &dq, Some(item)).is_none() {
         let g = interp.builtins_dict();
@@ -93,7 +96,7 @@ fn simplequeue_put(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// The oldest item of the queue's deque: `IndexError` when it's empty.
 fn pop_item(interp: &mut crate::Interpreter, recv: &Object) -> Result<Object, RuntimeError> {
-    let dq = field(interp, recv, "_queue")?;
+    let dq = field(interp, recv, Field::Queue)?;
     if let Some(item) = deque::fast_op(deque::OP_POPLEFT, &dq, None) {
         return Ok(item);
     }
@@ -129,7 +132,7 @@ fn simplequeue_get(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
     // (Only `get()`, `get(block)` and `get(block=...)` are taken here.)
     let plain = args.len() <= 2 && kwargs.iter().all(|(k, _)| k == "block");
     if plain {
-        let dq = field(interp, recv, "_queue")?;
+        let dq = field(interp, recv, Field::Queue)?;
         if let Some(item) = deque::fast_op(deque::OP_POPLEFT, &dq, None) {
             open_gate(interp, recv)?;
             return Ok(item);
@@ -167,7 +170,7 @@ fn simplequeue_put_nowait(args: &[Object]) -> Result<Object, RuntimeError> {
 /// operation, which may collect, stays outside.
 fn open_gate(interp: &mut crate::Interpreter, recv: &Object) -> Result<(), RuntimeError> {
     // (No getter parked, the common case: the flag alone says so.)
-    if !field(interp, recv, "_locked")?.is_truthy() {
+    if !field(interp, recv, Field::Locked)?.is_truthy() {
         return Ok(());
     }
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());

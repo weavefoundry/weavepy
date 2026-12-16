@@ -46,6 +46,37 @@ class WeakKeyTests(unittest.TestCase):
             w.discard(o)
         self.assertEqual(set(w), set(objs[8:]))
 
+    def test_weakset_remove_and_discard_edges(self):
+        objs = [Plain() for _ in range(8)]
+        w = weakref.WeakSet(objs)
+        for _ in range(N // 10):
+            w.discard(Plain())
+            w.discard(objs[0])
+            w.add(objs[0])
+        w.remove(objs[1])
+        self.assertNotIn(objs[1], w)
+        with self.assertRaises(KeyError):
+            w.remove(objs[1])
+        with self.assertRaises(TypeError):
+            w.discard(1)
+        with self.assertRaises(TypeError):
+            w.remove("x")
+
+        class Slotted:
+            __slots__ = ("a",)
+
+        with self.assertRaises(TypeError):
+            w.discard(Slotted())
+        v = Valued(3)
+        w.add(v)
+        w.discard(Valued(3))
+        self.assertNotIn(v, w)
+        self.assertEqual(len(w), 7)
+        it = iter(w)
+        next(it)
+        w.discard(objs[2])
+        self.assertEqual(len(w), 6)
+
     def test_distinct_plain_referents(self):
         a, b = Plain(), Plain()
         s = {weakref.ref(a)}

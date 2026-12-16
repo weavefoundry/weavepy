@@ -6236,17 +6236,24 @@ fn int_bit_count(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Bool(b) => return Ok(Object::Int(i64::from(*b))),
         _ => {}
     }
+    let count = |n: &BigInt| -> u64 {
+        // Python: the number of 1-bits in the absolute value, which is
+        // the magnitude's (read in place, a word at a time).
+        n.magnitude()
+            .iter_u64_digits()
+            .map(|d| u64::from(d.count_ones()))
+            .sum()
+    };
+    if let Object::Long(n) = v {
+        return Ok(Object::Int(count(n) as i64));
+    }
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "bit_count: '{}' object is not an integer",
             v.type_name()
         ))
     })?;
-    // Python: number of 1-bits in the absolute value.
-    let abs = n.abs();
-    let (_, bytes) = abs.to_bytes_be();
-    let count: u32 = bytes.iter().map(|b| b.count_ones()).sum();
-    Ok(Object::Int(i64::from(count)))
+    Ok(Object::Int(count(&n) as i64))
 }
 
 fn int_conjugate(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -12372,6 +12379,52 @@ fn str_arity_error(name: &str, given: usize, min: usize, max: usize) -> RuntimeE
     ))
 }
 
+/// `lower()` or `upper()` of an ASCII `str` of 2 to 16 bytes (a word, a
+/// name, a header key: `sorted(words, key=str.lower)`), mapped eight bytes
+/// at a time: each byte in the range to change (`A`-`Z` for `lower()`)
+/// found by two adds whose top bits bracket it, its case bit flipped. The
+/// receiver itself when nothing changes, as the longer path answers; `None`
+/// for another length or mapping. (The text is ASCII, so no add carries
+/// out of its byte; the zero padding is never in range.)
+#[inline]
+fn short_ascii_case(
+    recv: &Object,
+    s: &SharedStr,
+    case: crate::unicode_case::AsciiCase,
+) -> Option<Object> {
+    use crate::unicode_case::AsciiCase as C;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let b = s.as_bytes();
+    if !(2..=16).contains(&b.len()) {
+        return None;
+    }
+    // (`0x80 - first` sets a byte's top bit from `first` on; `0x80 - last
+    // - 1` from past `last`.)
+    let (from, past) = match case {
+        C::Lower => (0x80 - u64::from(b'A'), 0x80 - u64::from(b'Z') - 1),
+        C::Upper => (0x80 - u64::from(b'a'), 0x80 - u64::from(b'z') - 1),
+        _ => return None,
+    };
+    let mut w = [0u8; 16];
+    w[..b.len()].copy_from_slice(b);
+    let words = [
+        u64::from_le_bytes(w[..8].try_into().ok()?),
+        u64::from_le_bytes(w[8..].try_into().ok()?),
+    ];
+    let flips = words.map(|x| ((x + ONES * from) & !(x + ONES * past) & (ONES << 7)) >> 2);
+    if flips == [0, 0] {
+        return Some(recv.clone());
+    }
+    w[..8].copy_from_slice(&(words[0] ^ flips[0]).to_le_bytes());
+    w[8..].copy_from_slice(&(words[1] ^ flips[1]).to_le_bytes());
+    let n = b.len();
+    // SAFETY: ASCII mapped to ASCII: `n` bytes of valid text, `n` code
+    // points.
+    Some(Object::Str(unsafe {
+        SharedStr::build_unchecked(n, Some(n), |out| out.push(&w[..n]))
+    }))
+}
+
 /// An ASCII `str` receiver's case mapping, written straight into the
 /// result, which is ASCII too and born knowing its count; `None` for any
 /// other receiver.
@@ -12381,6 +12434,9 @@ fn ascii_case_result(args: &[Object], case: crate::unicode_case::AsciiCase) -> O
     };
     if !SharedStr::is_ascii(s) {
         return None;
+    }
+    if let Some(out) = short_ascii_case(&args[0], s, case) {
+        return Some(out);
     }
     // (An exact `str` already in the case `lower()` or `upper()` maps to:
     // itself, as CPython may return it, with nothing built.)
@@ -12916,10 +12972,38 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
             out.push(piece(&s[start..]));
             return out;
         }
-        for at in memchr::memchr_iter(byte, s.as_bytes()) {
+        // (A longer one a window of 64 at a time by the same masks while
+        // the separators come close together: `memchr` restarted its
+        // vector scan at each of them. Once a window holds two or fewer,
+        // the rest goes to `memchr`, which skips long fields faster.)
+        let h = s.as_bytes();
+        let mut base = 0;
+        if limit <= 64 {
+            out.reserve_exact(limit + 1);
+        }
+        while base + 64 <= h.len() {
+            let mut seps = short_byte_mask(&h[base..base + 64], byte);
+            let dense = seps.count_ones() > 2;
+            while seps != 0 {
+                if out.len() == limit {
+                    out.push(piece(&s[start..]));
+                    return out;
+                }
+                let at = base + seps.trailing_zeros() as usize;
+                seps &= seps - 1;
+                out.push(piece(&s[start..at]));
+                start = at + 1;
+            }
+            base += 64;
+            if !dense {
+                break;
+            }
+        }
+        for at in memchr::memchr_iter(byte, &h[base..]) {
             if out.len() == limit {
                 break;
             }
+            let at = base + at;
             out.push(piece(&s[start..at]));
             start = at + 1;
         }
@@ -13648,6 +13732,31 @@ pub(crate) fn substr_find(hay: &str, needle: &str) -> Option<usize> {
 /// by its first byte's `memchr` and an in-line compare of the rest (a
 /// `memmem` searcher's set-up costs more than a short haystack's whole
 /// scan), anything else through `memmem`.
+/// `f` of where each of the first `limit` non-overlapping occurrences of
+/// the non-empty `needle` starts in `data`, in order: one searcher over a
+/// haystack longer than 256 bytes (a search from each match built one per
+/// match there), a plain search from each match in a shorter one (where
+/// building the searcher costs more than the search).
+fn for_each_match(data: &[u8], needle: &[u8], limit: usize, mut f: impl FnMut(usize)) {
+    debug_assert!(!needle.is_empty());
+    if data.len() > 256 {
+        for at in memchr::memmem::find_iter(data, needle).take(limit) {
+            f(at);
+        }
+        return;
+    }
+    let (mut start, mut n) = (0, 0);
+    while n < limit {
+        let Some(rel) = bytes_search(&data[start..], needle) else {
+            break;
+        };
+        f(start + rel);
+        start += rel + needle.len();
+        n += 1;
+    }
+}
+
+#[inline(always)]
 pub(crate) fn bytes_search(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.is_empty() {
         return Some(0);
@@ -19245,10 +19354,10 @@ fn bytes_split_plain(data: &[u8], sep: Option<&[u8]>) -> Object {
         }
         Some(sep) => {
             let mut start = 0;
-            while let Some(rel) = bytes_search(&data[start..], sep) {
-                parts.push(piece(&data[start..start + rel]));
-                start += rel + sep.len();
-            }
+            for_each_match(data, sep, usize::MAX, |at| {
+                parts.push(piece(&data[start..at]));
+                start = at + sep.len();
+            });
             parts.push(piece(&data[start..]));
         }
     }
@@ -19292,17 +19401,11 @@ fn bytes_split_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
         }
         Some(sep) => {
             let mut start = 0;
-            let mut nsplit = 0i64;
-            while maxsplit < 0 || nsplit < maxsplit {
-                match bytes_search(&data[start..], &sep) {
-                    Some(rel) => {
-                        parts.push(data[start..start + rel].to_vec());
-                        start += rel + sep.len();
-                        nsplit += 1;
-                    }
-                    None => break,
-                }
-            }
+            let limit = usize::try_from(maxsplit).unwrap_or(usize::MAX);
+            for_each_match(&data, &sep, limit, |at| {
+                parts.push(data[start..at].to_vec());
+                start = at + sep.len();
+            });
             parts.push(data[start..].to_vec());
         }
     }
@@ -19673,21 +19776,15 @@ fn bytes_replace_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
         }
         out
     } else {
-        // (One searcher over the haystack, and the output sized for the
-        // common no-growth case.)
+        // (The output sized for the common no-growth case.)
         let mut out = Vec::with_capacity(data.len());
         let mut last = 0;
-        let mut done = 0i64;
-        while max < 0 || done < max {
-            let Some(k) = bytes_search(&data[last..], &from) else {
-                break;
-            };
-            let at = last + k;
+        let limit = usize::try_from(max).unwrap_or(usize::MAX);
+        for_each_match(&data, &from, limit, |at| {
             out.extend_from_slice(&data[last..at]);
             out.extend_from_slice(&to);
             last = at + from.len();
-            done += 1;
-        }
+        });
         out.extend_from_slice(&data[last..]);
         out
     };
