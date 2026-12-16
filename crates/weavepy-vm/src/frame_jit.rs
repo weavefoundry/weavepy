@@ -8474,6 +8474,15 @@ unsafe extern "C" fn k_str_join(
             Object::Tuple(t) => t
                 .iter()
                 .all(|x| crate::builtins::join_item_str(x).is_some()),
+            // (`"".join(reversed(s))`: a reversed snapshot of strings, which
+            // the body reads back to front.)
+            Object::Iter(it) => it.try_borrow().is_ok_and(|c| {
+                matches!(&*c, crate::object::PyIterator::Reversed { items, .. }
+                if items.try_borrow().is_ok_and(|xs| {
+                    xs.iter()
+                        .all(|x| crate::builtins::join_item_str(x).is_some())
+                }))
+            }),
             _ => false,
         };
         if !strs {
@@ -20466,6 +20475,13 @@ unsafe extern "C" fn h_subscr_dunder(
                     return 0;
                 }
             }
+            // `G[int]` of a class whose `__class_getitem__` is a Python
+            // function (`typing.Generic`'s): called directly as
+            // `f(cls, key)`, as the interpreter calls it, where the read
+            // left compiled code.
+            if let Some(f) = Interpreter::class_getitem_function(t) {
+                return dunder_call(st, pc, slot, 2, f, site, None);
+            }
         }
         let Some(f) = Interpreter::getitem_dunder(&*code, pc, &*st.stack.add(slot)) else {
             return CALL_DECLINED;
@@ -20737,6 +20753,18 @@ unsafe extern "C" fn h_contains_dunder(
 unsafe fn contains_seq(st: &mut State, pc: usize, slot: usize, invert: bool) -> u32 {
     // SAFETY: as `h_contains_dunder`'s, the operands in the two slots.
     unsafe {
+        // Items whose `__eq__` is a warm pure leaf: compared in place,
+        // ahead of the frame's registration.
+        {
+            let ops = std::slice::from_raw_parts(st.stack.add(slot), 2);
+            if Interpreter::core_all_droppable(ops) {
+                if let Some(b) = (*st.interp).seq_contains_leaf(&ops[1], &ops[0]) {
+                    crate::release_run(st.stack.add(slot), 2);
+                    st.len = slot;
+                    return u32::from(b);
+                }
+            }
+        }
         let interp = &mut *st.interp.cast_mut();
         let frame = &mut *st.frame;
         frame.stack.set_len(slot + 2);

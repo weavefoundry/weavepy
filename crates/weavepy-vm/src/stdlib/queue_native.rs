@@ -94,6 +94,43 @@ fn simplequeue_put(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// The queue's own attribute `which` read from the instance's entry in
+/// place (see [`field`]): `None` when the instance holds none.
+#[inline]
+fn field_here(inst: &crate::types::PyInstance, which: Field) -> Option<Object> {
+    let n = &field_names()[which as usize];
+    inst.attr_get_memo(FIELD_NAMES[which as usize], n.hash, &n.memo)
+}
+
+/// `put(item)`'s fast half, which compiled code calls in place: the item
+/// appended to the queue's deque when no getter holds the wake gate (so
+/// there is nothing to open). `None`, nothing done, for anything else.
+fn simplequeue_put_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst), item] = args else {
+        return None;
+    };
+    if !matches!(field_here(inst, Field::Locked)?, Object::Bool(false)) {
+        return None;
+    }
+    let dq = field_here(inst, Field::Queue)?;
+    deque::fast_op(deque::OP_APPEND, &dq, Some(item))?;
+    Some(Ok(Object::None))
+}
+
+/// `get()`'s fast half: the item already waiting, popped, when no getter
+/// holds the wake gate. `None`, nothing done, for anything else (an empty
+/// queue among them, which the full body waits on).
+fn simplequeue_get_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst)] = args else {
+        return None;
+    };
+    if !matches!(field_here(inst, Field::Locked)?, Object::Bool(false)) {
+        return None;
+    }
+    let dq = field_here(inst, Field::Queue)?;
+    Some(Ok(deque::fast_op(deque::OP_POPLEFT, &dq, None)?))
+}
+
 /// The oldest item of the queue's deque: `IndexError` when it's empty.
 fn pop_item(interp: &mut crate::Interpreter, recv: &Object) -> Result<Object, RuntimeError> {
     let dq = field(interp, recv, Field::Queue)?;
@@ -197,25 +234,29 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("__name__")),
             Object::from_static("_weave_queue"),
         );
+        let put = Rc::new(BuiltinFn {
+            name: "put",
+            binds_instance: true,
+            call: Box::new(simplequeue_put),
+            // `put(item, block=True, timeout=None)` — the keywords are
+            // documented no-ops, so they are accepted and dropped.
+            call_kw: Some(Box::new(|args, _kwargs| simplequeue_put(args))),
+        });
+        crate::leaf_builtins::register_fast(&put, simplequeue_put_fast);
         d.insert(
             DictKey(Object::from_static("simplequeue_put")),
-            Object::Builtin(Rc::new(BuiltinFn {
-                name: "put",
-                binds_instance: true,
-                call: Box::new(simplequeue_put),
-                // `put(item, block=True, timeout=None)` — the keywords are
-                // documented no-ops, so they are accepted and dropped.
-                call_kw: Some(Box::new(|args, _kwargs| simplequeue_put(args))),
-            })),
+            Object::Builtin(put),
         );
+        let get = Rc::new(BuiltinFn {
+            name: "get",
+            binds_instance: true,
+            call: Box::new(|args| simplequeue_get(args, &[])),
+            call_kw: Some(Box::new(simplequeue_get)),
+        });
+        crate::leaf_builtins::register_fast(&get, simplequeue_get_fast);
         d.insert(
             DictKey(Object::from_static("simplequeue_get")),
-            Object::Builtin(Rc::new(BuiltinFn {
-                name: "get",
-                binds_instance: true,
-                call: Box::new(|args| simplequeue_get(args, &[])),
-                call_kw: Some(Box::new(simplequeue_get)),
-            })),
+            Object::Builtin(get),
         );
         for (key, name, body) in [
             (

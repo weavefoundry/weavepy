@@ -53,10 +53,11 @@ pub enum Dunder {
     Delete,
     Class,
     Ne,
+    DelAttr,
 }
 
 impl Dunder {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -73,6 +74,7 @@ impl Dunder {
             Self::Delete => "__delete__",
             Self::Class => "__class__",
             Self::Ne => "__ne__",
+            Self::DelAttr => "__delattr__",
         }
     }
 }

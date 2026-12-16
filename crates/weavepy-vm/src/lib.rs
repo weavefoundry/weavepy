@@ -37575,6 +37575,26 @@ impl Interpreter {
         }
     }
 
+    /// `cls[key]`'s method for a class whose metaclass is `type` (no
+    /// metaclass `__getitem__` comes first) and whose `__class_getitem__`
+    /// is a Python function, as a class method or plain: the function,
+    /// which the subscript calls as `f(cls, key)`.
+    pub(crate) fn class_getitem_function(ty: &Rc<TypeObject>) -> Option<Rc<PyFunction>> {
+        if crate::object::exotic_str_keys_possible()
+            || !Rc::ptr_eq(&ty.metaclass_or_type(), &builtin_types().type_)
+        {
+            return None;
+        }
+        match ty.lookup("__class_getitem__")? {
+            Object::ClassMethod(inner) => match inner.func() {
+                Object::Function(f) => Some(f),
+                _ => None,
+            },
+            Object::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
     /// Whether the class of `inst`, which has a native payload, resolves
     /// `__getitem__` to its built-in base's own method `f`.
     pub(crate) fn payload_getitem_is(
@@ -67862,6 +67882,49 @@ impl Interpreter {
         Some(xs.len() == ys.len())
     }
 
+    /// `item in seq` of an exact list or tuple whose items each settle
+    /// without running code, compared as CPython's `list_contains` does
+    /// (`item_i == item`, each item first): natively, or a plain instance
+    /// by its class's comparison method when that is a warm pure leaf
+    /// answering a bool (see [`Self::leaf_compare_dunder`]). `None`
+    /// (nothing run that matters: a leaf has no effects) when an item
+    /// needs the full protocol. (`w in [A(1), A(2)]` of a class with a
+    /// Python `__eq__` registered the caller's frame and ran the protocol
+    /// for each item.)
+    pub(crate) fn seq_contains_leaf(&self, seq: &Object, item: &Object) -> Option<bool> {
+        let xs: &[Object] = match seq {
+            Object::Tuple(t) => t,
+            // SAFETY: a read ending with this call, during which nothing
+            // runs code that could change the list (a pure leaf has no
+            // effects); a list borrowed for writing declines.
+            Object::List(l) => unsafe { l.peek()? },
+            _ => return None,
+        };
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        for x in xs {
+            if x.is_same(item) {
+                return Some(true);
+            }
+            let eq = match (x, item) {
+                (Object::Instance(_), _) => self
+                    .leaf_compare_dunder(x, item, CompareKind::Eq)
+                    .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))?,
+                // (A native item's `==` answers `NotImplemented` to an
+                // instance, whose reflected `__eq__` decides.)
+                (_, Object::Instance(_)) => self
+                    .leaf_compare_dunder(item, x, CompareKind::Eq)
+                    .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))?,
+                _ => plain_compare_at(x, item, CompareKind::Eq, 1)?,
+            };
+            if eq {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     /// [`Self::rich_compare_obj`] past its first steps: the whole protocol,
     /// or, with `forward_ran`, what follows `a`'s own method (a plain
     /// function, see [`Self::cmp_function`]) having answered
@@ -72024,6 +72087,17 @@ impl Interpreter {
         }
         match obj {
             Object::Instance(inst) => {
+                // `object.__delattr__`, the class's (the memo kept by its
+                // attribute version): the generic delete, as that method
+                // runs it, without its lookup and call.
+                if inst.c_body.get() == 0
+                    && inst
+                        .cls_raw()
+                        .dunder(crate::types::Dunder::DelAttr)
+                        .object_owner()
+                {
+                    return self.generic_delattr_instance(inst, obj, name);
+                }
                 if let Some(delattr) = inst.cls().lookup("__delattr__") {
                     if matches!(
                         delattr,

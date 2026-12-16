@@ -8421,6 +8421,52 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 95 (2026-12-16) came from a 42-case sweep of idioms the earlier
+    sweeps missed (`total_ordering`, `super()` chains, `enum.Flag`,
+    `contextlib`, `heapq`, `copy`, `string.Template`) and a look at the
+    built-in attribute functions. `x in xs` of a list or tuple whose
+    items have a Python `__eq__` (the native tests decline) registered
+    the caller's frame and ran the full protocol for each item; it now
+    compares each item in place when its class's `__eq__` is a warm pure
+    leaf answering a bool, an item first as CPython's `list_contains`
+    compares, and a native item against an instance by the instance's
+    reflected method. Instructions, before, after (CPython 3.14): a hit
+    in a three-item list 5,186, 3,682 (3,108); a miss in it 5,247, 3,687
+    (3,112); `3 in xs` 6,058, 3,542 (3,231); an instance in a list of
+    ints 9,642, 3,639 (3,328).
+  - `delattr(obj, name)` and `del obj.name` of a class that keeps
+    `object.__delattr__` ran it through a lookup and a general call,
+    with a new string for the name; a memo of the class's `__delattr__`
+    (kept by its attribute version) now sends them to the generic
+    delete at once: `p.z = 1; delattr(p, "z")` 2,222, 1,538 (987).
+    `"".join(reversed(s))` left compiled code's join kernel, which took
+    only lists and tuples, though the join reads a reversed snapshot of
+    strings natively: 4,432, 2,982 (2,940).
+  - `queue.SimpleQueue`'s native `put` and `get` get fast halves, which
+    compiled code calls in place: the item appended, or the waiting item
+    popped, when no getter holds the wake gate, where each call went
+    through the general native lane. `q.put(1); q.get()` 2,122, 1,415
+    (953). A thread's start and join reads 1.98 at steady state, spread
+    over `Thread.__init__`'s stores and the new thread's interpreter
+    setup (a known gap); `with cond: cond.notify()` reads 1.47, spread
+    over the inlined calls and `__exit__(*args)`.
+  - A sweep of `inspect` and `typing` pieces (the battery's
+    `inspect_typing_ops` reads 1.48 in whole-process instructions) found
+    that `G[int]` of a `typing.Generic` subclass left compiled code at
+    its `BINARY_SUBSCR` on every call: a class's subscript had no lane
+    for a `__class_getitem__` written in Python. A class whose metaclass
+    is `type` now calls that function directly as `f(cls, key)`, as the
+    interpreter does: 10,555, 7,059 (7,056). `typing.List[int]` (1.28)
+    and `get_type_hints` (1.33) are spread over `_tp_cache`'s wrapper
+    call and typing's own code.
+  - Left: the chained-exception row (`raise ValueError from e` inside an
+    `except ... as e`, 2.81) and `contextlib.suppress` (1.57) are spread
+    over the raise, the catch's frame registration and the context
+    manager's framed `__init__`; `list()` of `itertools.chain`, `zip(*)`,
+    `accumulate` and `enumerate(s, 1)` at 1.23 to 1.29 over the call,
+    the drain and the allocation; `setattr(p, k, v)` over a loop of
+    names at 1.28, spread over the store verdict's name hash and the
+    split-key probe.
   - Batch 94 (2026-12-16) came from a 40-case sweep of class idioms, a
     27-case sweep of small algorithms and a look at generator
     expressions. A `str` subclass's concatenation with a `str`
