@@ -384,6 +384,31 @@ pub(crate) fn deque_iter_lane(v: &Object) -> Option<Object> {
     deque_make_iter(std::slice::from_ref(v), false).ok()
 }
 
+/// [`deque_iter_lane`] for a `for` loop whose `FOR_ITER` takes the
+/// iterator at once, where nothing else sees it: an empty deque's loop
+/// gets `empty()` (an exhausted iterator, which ends it as the deque's
+/// own would, nothing being able to change the deque in between).
+pub(crate) fn deque_loop_iter(v: &Object, empty: impl FnOnce() -> Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    // SAFETY: a look at the layout, with no view kept.
+    if DEQUE_LAYOUT.is_set()
+        && unsafe { inst.slots.peek() }?
+            .leading_memo_hit::<4>(&DEQUE_LAYOUT)
+            .is_none()
+    {
+        return None;
+    }
+    if !iterates_natively(inst) {
+        return None;
+    }
+    if matches!(fast_op(OP_BOOL, v, None), Some(Object::Bool(false))) {
+        return Some(empty());
+    }
+    deque_make_iter(std::slice::from_ref(v), false).ok()
+}
+
 /// One deque operation's common case on `recv` (and its one argument),
 /// over the unguarded views [`fast_parts`] takes: the whole operation,
 /// or `None` with nothing touched when it needs the full body (a guarded
@@ -1256,35 +1281,43 @@ fn deque_make_iter(args: &[Object], reverse: bool) -> Result<Object, RuntimeErro
     // asked about: its `_iter_types` pair.)
     let ver = inst.cls_raw().attr_version.get();
     let memo = ITER_TYPES.with(|m| match &*m.borrow() {
-        Some((v, types)) if *v == ver => Some(types[usize::from(reverse)].clone()),
+        Some((v, types, whole)) if *v == ver => {
+            let at = usize::from(reverse);
+            Some((types[at].clone(), whole[at]))
+        }
         _ => None,
     });
-    let it_cls = match memo {
-        Some(cls) => cls,
+    // The iterator classes' slot order (see `deque_next_fast`): written
+    // whole where the class lays exactly those slots out, by name
+    // otherwise.
+    const SLOTS: [&str; 3] = ["_deq", "_index", "_deq_state"];
+    let lays_whole = |cls: &crate::types::TypeObject| {
+        cls.own_slot_layout().is_some_and(|layout| {
+            layout.len() == SLOTS.len()
+                && layout
+                    .iter()
+                    .zip(SLOTS)
+                    .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+        })
+    };
+    let (it_cls, whole) = match memo {
+        Some(hit) => hit,
         None => match inst.cls().lookup("_iter_types") {
             Some(Object::Tuple(types)) => match (types.first(), types.get(1)) {
                 (Some(Object::Type(f)), Some(Object::Type(r))) => {
                     let pair = [f.clone(), r.clone()];
-                    let cls = pair[usize::from(reverse)].clone();
-                    ITER_TYPES.with(|m| *m.borrow_mut() = Some((ver, pair)));
-                    cls
+                    let whole = [lays_whole(f), lays_whole(r)];
+                    let at = usize::from(reverse);
+                    let hit = (pair[at].clone(), whole[at]);
+                    ITER_TYPES.with(|m| *m.borrow_mut() = Some((ver, pair, whole)));
+                    hit
                 }
                 _ => return Err(type_error("deque iterator types are not set")),
             },
             _ => return Err(type_error("deque iterator types are not set")),
         },
     };
-    // The iterator classes' slot order (see `deque_next_fast`): written
-    // whole where the class lays exactly those slots out, by name
-    // otherwise.
-    const SLOTS: [&str; 3] = ["_deq", "_index", "_deq_state"];
-    if let Some(layout) = it_cls.own_slot_layout().filter(|layout| {
-        layout.len() == SLOTS.len()
-            && layout
-                .iter()
-                .zip(SLOTS)
-                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
-    }) {
+    if let Some(layout) = it_cls.own_slot_layout().filter(|_| whole) {
         let values = [recv.clone(), Object::Int(0), state];
         let slots = crate::types::SlotStorage::from_layout_array(layout.clone(), values);
         let obj = Object::Instance(Rc::new(crate::types::PyInstance::with_slots(it_cls, slots)));
@@ -1302,8 +1335,11 @@ thread_local! {
     /// The deque class version last asked for its iterator types, and
     /// that class's `_iter_types` pair (forward, reverse).
     #[allow(clippy::type_complexity)]
-    static ITER_TYPES: std::cell::RefCell<Option<(u64, [Rc<crate::types::TypeObject>; 2])>> =
-        const { std::cell::RefCell::new(None) };
+    /// (With whether each lays out exactly the slots `deque_make_iter`
+    /// writes whole: a class's slots are fixed when it's made.)
+    static ITER_TYPES: std::cell::RefCell<
+        Option<(u64, [Rc<crate::types::TypeObject>; 2], [bool; 2])>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 fn deque_iter(args: &[Object]) -> Result<Object, RuntimeError> {

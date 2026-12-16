@@ -13236,6 +13236,14 @@ impl Interpreter {
         true
     }
 
+    /// Whether a compiled caller's lazy await may run the coroutine body
+    /// `code` from its start on the frame JIT's code: anything whose run
+    /// hasn't failed (see `frame_jit::lazy_await_to`).
+    #[inline]
+    pub(crate) fn lean_await_code_ok(code: &CodeObject) -> bool {
+        !code.wire.as_ref().is_some_and(|w| w.exec_error.is_some())
+    }
+
     /// Run a fresh ordinary frame as a lean activation (see [`LeanAct`]).
     /// The caller's quiet loop vouches for `snap_gen`: the loop generation
     /// under which it found the dispatch loop quiet.
@@ -20087,9 +20095,10 @@ impl Interpreter {
     }
 
     /// A Python class whose construction runs no Python code of its own
-    /// (`functools.partial`): a native `__new__`, `object`'s `__init__`,
-    /// and `type`'s call. [`Self::core_builtin_kw_lane`] runs a compiled
-    /// `CALL_KW` of one as it does a native callee's.
+    /// (`functools.partial`, `asyncio.Future`): a native `__new__` and
+    /// `object`'s `__init__`, or `object`'s `__new__` and a native
+    /// `__init__`, and `type`'s call. [`Self::core_builtin_kw_lane`] runs a
+    /// compiled `CALL_KW` of one as it does a native callee's.
     pub(crate) fn native_ctor_kw_callee(&self, callee: &Object, slot: &Object) -> bool {
         let (Object::Type(t), Object::Unbound) = (callee, slot) else {
             return false;
@@ -20099,8 +20108,70 @@ impl Interpreter {
         }
         let plan = self.instance_plan(t);
         plan.abstract_error.is_none()
-            && plan.init_from_object
-            && matches!(plan.user_new, Some(Object::Builtin(_)))
+            && ((plan.init_from_object && matches!(plan.user_new, Some(Object::Builtin(_))))
+                || (plan.user_new.is_none()
+                    && !plan.seeds_exception_args
+                    && matches!(plan.native, crate::types::NativeKind::Plain)
+                    && matches!(plan.init_fn, Some(Object::Builtin(_)))))
+    }
+
+    /// `ty(*args, **kwargs)` for a class [`Self::native_ctor_kw_callee`]
+    /// takes for its native `__init__` (`asyncio.Future(loop=loop)`): the
+    /// instance allocated as [`Self::instantiate`] allocates a plain one,
+    /// and the `__init__`'s keyword half called on it with `args` (the
+    /// instance put in front of them), as `init_constructed` would end up
+    /// calling it. `None` (nothing done) for any other shape, or while a
+    /// profiler or tracer watches calls.
+    fn construct_native_init(
+        &mut self,
+        ty: &Rc<TypeObject>,
+        args: &mut Vec<Object>,
+        kwargs: &[(String, Object)],
+    ) -> Option<Result<Object, RuntimeError>> {
+        if ty.flags.is_builtin
+            || ty.native_kind.get() != 0
+            || ty.lazy_ctor.get() != 0
+            || ty.native_ext.get().is_some()
+            || ty.is_type_subclass()
+            || crate::trace::any_observers_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Self::metaclass_calls_like_type(ty)
+        {
+            return None;
+        }
+        let plan = self.instance_plan(ty);
+        if plan.abstract_error.is_some()
+            || plan.user_new.is_some()
+            || !plan.is_object_new
+            || plan.seeds_exception_args
+            || !matches!(plan.native, crate::types::NativeKind::Plain)
+        {
+            return None;
+        }
+        let Some(Object::Builtin(init)) = &plan.init_fn else {
+            return None;
+        };
+        let init = init.clone();
+        let call_kw = init.call_kw.as_ref()?;
+        drop(plan);
+        let (inst, tracked) = self.alloc_plain_instance_obj(ty);
+        if tracked {
+            gc_trace::track(&inst);
+            if gc_trace::maybe_auto_collect() {
+                self.run_pending_finalizers();
+            }
+        }
+        args.insert(0, inst.clone());
+        let r = call_kw(args, kwargs);
+        self.release(args.remove(0));
+        Some(match r {
+            Ok(Object::None) => Ok(inst),
+            Ok(other) => Err(type_error(format!(
+                "__init__() should return None, not '{}'",
+                other.type_name()
+            ))),
+            Err(e) => Err(e),
+        })
     }
 
     /// [`Self::core_builtin_kw_lane`]'s native method or function (not a
@@ -20339,7 +20410,13 @@ impl Interpreter {
         frame.pc = pc as u32 + 1;
         let globals = frame.globals.clone();
         let pending = self.core_pending_enter(sw, frame, pc);
-        let result = self.call(&callee, &args, &kwargs, &globals);
+        let result = match &callee {
+            Object::Type(ty) => match self.construct_native_init(ty, &mut args, &kwargs) {
+                Some(r) => r,
+                None => self.call(&callee, &args, &kwargs, &globals),
+            },
+            _ => self.call(&callee, &args, &kwargs, &globals),
+        };
         self.core_pending_exit(sw, pending);
         drop(names);
         for v in args.drain(..) {
@@ -102163,8 +102240,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "maketrans"
             // warnings (which reads the whole stack, lean activations included)
             | "warn"
-            // asyncio (`gather` reads the running loop's current task)
-            | "current_task"
+            // asyncio (`gather` reads the running loop's current task; the
+            // running loop is a thread-local read)
+            | "current_task" | "get_running_loop" | "_get_running_loop"
             // json's accelerators: a decoder's `scan_once` and an encoder's
             // `_iterencode` (which may call `object_hook`, `default` and the
             // like, through the interpreter's reentrant calls)

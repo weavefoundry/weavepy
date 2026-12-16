@@ -1438,25 +1438,84 @@ fn py_eq(interp: &mut Interp, a: &Object, b: &Object) -> bool {
 
 // ---- Future method bindings ----
 
+/// Argument Clinic's keyword parsing (CPython's `_PyArg_UnpackKeywords`)
+/// for `fname(...)` with the parameters `params`, the first `maxpos` of
+/// them positional-or-keyword and the rest keyword-only, the first
+/// `minpos` required: each parameter's value, or the TypeError CPython
+/// raises for the call, with its wording and in its order of checks.
+fn clinic_args(
+    fname: &str,
+    pos: &[Object],
+    kwargs: &[(String, Object)],
+    params: &[&str],
+    maxpos: usize,
+    minpos: usize,
+) -> Result<Vec<Option<Object>>, RuntimeError> {
+    let maxargs = params.len();
+    let (nargs, nkw) = (pos.len(), kwargs.len());
+    if nargs + nkw > maxargs {
+        return Err(type_error(format!(
+            "{fname}() takes at most {maxargs} {}argument{} ({} given)",
+            if nargs == 0 { "keyword " } else { "" },
+            if maxargs == 1 { "" } else { "s" },
+            nargs + nkw
+        )));
+    }
+    if nargs > maxpos {
+        return Err(type_error(if maxpos == 0 {
+            format!("{fname}() takes no positional arguments")
+        } else {
+            format!(
+                "{fname}() takes {} {maxpos} positional argument{} ({nargs} given)",
+                if minpos == maxpos {
+                    "exactly"
+                } else {
+                    "at most"
+                },
+                if maxpos == 1 { "" } else { "s" }
+            )
+        }));
+    }
+    let mut out: Vec<Option<Object>> = vec![None; maxargs];
+    for (slot, v) in out.iter_mut().zip(pos) {
+        *slot = Some(v.clone());
+    }
+    for (i, p) in params.iter().enumerate() {
+        if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == p) {
+            if i < nargs {
+                return Err(type_error(format!(
+                    "argument for {fname}() given by name ('{p}') and position ({})",
+                    i + 1
+                )));
+            }
+            out[i] = Some(v.clone());
+        } else if i >= nargs && i < minpos {
+            return Err(type_error(format!(
+                "{fname}() missing required argument '{p}' (pos {})",
+                i + 1
+            )));
+        }
+    }
+    if let Some((k, _)) = kwargs.iter().find(|(k, _)| !params.contains(&k.as_str())) {
+        return Err(type_error(format!(
+            "{fname}() got an unexpected keyword argument '{k}'"
+        )));
+    }
+    Ok(out)
+}
+
 fn fut_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let (inst, st) = state_of(args)?;
     let interp = interp()?;
-    let mut loop_ = Object::None;
-    for (k, v) in kwargs {
-        match k.as_str() {
-            "loop" => loop_ = v.clone(),
-            other => {
-                return Err(type_error(format!(
-                    "__init__() got an unexpected keyword argument '{other}'"
-                )))
-            }
+    let loop_ = match (args.len(), kwargs) {
+        (1, []) => Object::None,
+        (1, [(k, v)]) if k == "loop" => v.clone(),
+        _ => {
+            let pos = args.get(1..).unwrap_or_default();
+            let mut vals = clinic_args("Future", pos, kwargs, &["loop"], 0, 0)?;
+            vals[0].take().unwrap_or(Object::None)
         }
-    }
-    if args.len() > 1 {
-        return Err(type_error(
-            "Future.__init__() takes no positional arguments",
-        ));
-    }
+    };
     let loop_ = if matches!(loop_, Object::None) {
         get_event_loop_impl(interp)?
     } else {
@@ -2310,27 +2369,41 @@ fn task_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     let (inst, st) = state_of(args)?;
     let interp = interp()?;
     let self_obj = Object::Instance(inst.clone());
-    let coro = args
-        .get(1)
-        .cloned()
-        .ok_or_else(|| type_error("Task.__init__() missing 1 required argument: 'coro'"))?;
+    const PARAMS: [&str; 5] = ["coro", "loop", "name", "context", "eager_start"];
     let mut loop_ = Object::None;
     let mut name = Object::None;
     let mut context = Object::None;
     let mut eager_start = false;
-    for (k, v) in kwargs {
-        match k.as_str() {
-            "loop" => loop_ = v.clone(),
-            "name" => name = v.clone(),
-            "context" => context = v.clone(),
-            "eager_start" => eager_start = truthy(v),
-            other => {
-                return Err(type_error(format!(
-                    "Task.__init__() got an unexpected keyword argument '{other}'"
-                )))
+    let coro = if args.len() == 2
+        && kwargs.len() <= 4
+        && kwargs
+            .iter()
+            .all(|(k, _)| PARAMS[1..].contains(&k.as_str()))
+        && kwargs
+            .iter()
+            .enumerate()
+            .all(|(i, (k, _))| kwargs[..i].iter().all(|(j, _)| j != k))
+    {
+        for (k, v) in kwargs {
+            match k.as_str() {
+                "loop" => loop_ = v.clone(),
+                "name" => name = v.clone(),
+                "context" => context = v.clone(),
+                _ => eager_start = truthy(v),
             }
         }
-    }
+        args[1].clone()
+    } else {
+        let pos = args.get(1..).unwrap_or_default();
+        let mut vals = clinic_args("Task", pos, kwargs, &PARAMS, 1, 1)?;
+        let mut take = |i: usize| vals[i].take().unwrap_or(Object::None);
+        let coro = take(0);
+        loop_ = take(1);
+        name = take(2);
+        context = take(3);
+        eager_start = truthy(&take(4));
+        coro
+    };
     // Future.__init__(loop=loop) part.
     let loop_ = if matches!(loop_, Object::None) {
         get_event_loop_impl(interp)?

@@ -19161,9 +19161,16 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             return None;
         };
         let from = gen_start + 1;
+        // (A body with a loop that doesn't yield, which the lean resumes
+        // leave to the general path for tier 2's sake, runs here all the
+        // same: this run is the frame JIT's code from the body's start, and
+        // any exit from it goes on by the general path. `Timeout.__aexit__`,
+        // whose loop over an exception group's members seldom runs, was
+        // otherwise made a coroutine and stepped to its return, where it
+        // left native code, on every `async with timeout(...)`.)
         if from >= ext.dispatch_len
             || !native.enters_at(from)
-            || !Interpreter::lean_gen_code_ok(code_rc)
+            || !(Interpreter::lean_gen_code_ok(code_rc) || Interpreter::lean_await_code_ok(code_rc))
             || !f.code_names_kept(|| crate::code_gen_names(code_rc))
         {
             return None;
@@ -29459,6 +29466,35 @@ fn spread_list_at(code: &CodeObject, pc: usize) -> bool {
 /// `GET_ITER` of the value at stack slot `at`, as the core loop's arm
 /// runs it: `0` the iterator in its place, anything else declined
 /// untouched.
+/// [`h_get_iter`] for a `GET_ITER` whose iterator the next instruction's
+/// `FOR_ITER` takes at once, which nothing else sees: an empty deque's
+/// loop gets an exhausted tuple iterator, which ends it as the deque's
+/// own would (nothing can change the deque in between), with no iterator
+/// instance built and dropped.
+unsafe extern "C" fn h_get_iter_loop(at: *mut Object) -> u32 {
+    // SAFETY: the code passes an initialized stack slot.
+    unsafe {
+        let v = &*at;
+        if matches!(v, Object::Instance(_)) && droppable(v) && !crate::trace::any_observers_active()
+        {
+            let empty = || {
+                let Object::Tuple(items) = Object::new_tuple(Vec::new()) else {
+                    unreachable!("an empty tuple")
+                };
+                Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Tuple {
+                    items,
+                    index: 0,
+                })))
+            };
+            if let Some(it) = crate::stdlib::collections_native::deque_loop_iter(v, empty) {
+                crate::drop_hot(std::mem::replace(&mut *at, it));
+                return 0;
+            }
+        }
+        h_get_iter(at)
+    }
+}
+
 unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
     // SAFETY: the code passes an initialized stack slot.
     unsafe {
@@ -33006,9 +33042,16 @@ impl<'a> Lower<'a> {
                 }
                 let s = self.top_to_mem();
                 let at = self.slot_addr(s);
-                let r = self
-                    .call(h_get_iter as *const () as usize, &[at], true)
-                    .expect("returns");
+                // (A `for` loop's own iterator, which its `FOR_ITER` takes
+                // straight off the stack: see `h_get_iter_loop`.)
+                let looped =
+                    self.code.instructions.get(pc + 1).map(|i| i.op) == Some(OpCode::ForIter);
+                let helper = if looped {
+                    h_get_iter_loop as *const () as usize
+                } else {
+                    h_get_iter as *const () as usize
+                };
+                let r = self.call(helper, &[at], true).expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
                 // An instance whose class's `__iter__` is a Python function,
                 // at a site that has run one: the method, called directly

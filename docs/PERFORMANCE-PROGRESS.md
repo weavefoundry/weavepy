@@ -8421,6 +8421,30 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 89 (2026-12-16) came from `asyncio` sweeps. A compiled
+    caller's await of a coroutine function runs the body on the frame
+    JIT's code in place, but it refused a body with a loop that doesn't
+    yield, a rule the generator resumes keep for tier 2's sake. Such a
+    body (`asyncio.timeouts.Timeout.__aexit__`, whose loop over an
+    exception group's members seldom runs) was made a coroutine and
+    stepped instead, leaving native code at its return on every
+    `async with timeout(...)`; the await now runs it. `get_running_loop`
+    and `_get_running_loop`, which read a thread-local, join the natives
+    compiled code calls in place. A class with `object`'s `__new__` and a
+    native `__init__` (`asyncio.Future`, `asyncio.Task`,
+    `decimal.Context`, `ElementTree.Element`) called with keywords takes
+    the keyword lane, which allocates the instance and calls the
+    `__init__`'s keyword half directly, where compiled code left it to
+    the interpreter. `Future()` and `Task()` raise CPython's argument
+    errors, worded and ordered as its argument parser does, and `Task()`
+    takes `coro` by keyword. And a `for` loop over a deque builds the
+    native iterator directly, or an exhausted one for an empty deque.
+    Instructions, before, after (CPython 3.14): `await wait_for(c(), 1)`
+    48,250, 29,460 (23,220); an awaited `async with` whose `__aexit__`
+    has a loop that doesn't run 10,621, 3,433 (3,758); `create_task()`
+    and its await 52,780, 46,730 (35,390); an `Event` set, wait and
+    clear 3,812, 2,557 (2,462); `Future(loop=loop)` 6,993, 4,504 (2,319);
+    a loop over an empty deque 1,816, 561 (614).
   - Batch 88 (2026-12-16) came from the big-int operations in the
     everyday battery's `bigint_ops` case. Compiled code left a unary
     `-`, `+` or `~` of a big int to the interpreter, since its inline
