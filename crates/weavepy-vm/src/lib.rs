@@ -21075,6 +21075,14 @@ impl Interpreter {
     }
 
     fn core_type_lane(&mut self, sw: &mut CoreSwitch) -> bool {
+        self.core_type_lane_with(sw, None)
+    }
+
+    /// [`Self::core_type_lane`], for `list(g)` or `tuple(g)` of a
+    /// generator whose fast steps already took `prefix` (compiled code's
+    /// drain ahead of the frame's registration, which stopped short):
+    /// the rest by its resumes, after those.
+    fn core_type_lane_with(&mut self, sw: &mut CoreSwitch, prefix: Option<Vec<Object>>) -> bool {
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here.
         let frame = unsafe { &mut *sw.cur };
@@ -21101,6 +21109,7 @@ impl Interpreter {
         }
         // (`str(obj)` runs the object's `__str__`.)
         if ins.arg != 1 || !Self::core_type_lane_class(ty) {
+            debug_assert!(prefix.is_none(), "a drained prefix is list's or tuple's");
             // Any other class's call takes the ordinary protocol, on the
             // operands where they are.
             // SAFETY: the activation is synced, and the shape was checked;
@@ -21134,11 +21143,22 @@ impl Interpreter {
         frame.pc = pc as u32 + 1;
         let globals = frame.globals.clone();
         let pending = self.core_pending_enter(sw, frame, pc);
-        let result = match &callee {
-            Object::Type(ty) => self.container_ctor1(ty, &arg),
-            _ => None,
-        }
-        .unwrap_or_else(|| self.call(&callee, std::slice::from_ref(&arg), &[], &globals));
+        let result = match (&callee, &arg, prefix) {
+            (Object::Type(ty), Object::Generator(g), Some(mut out)) => {
+                let tuple = Rc::ptr_eq(ty, &bt.tuple_);
+                self.gen_collect_rest(g, &mut out).map(|()| {
+                    if tuple {
+                        Object::new_tuple(out)
+                    } else {
+                        Object::new_list(out)
+                    }
+                })
+            }
+            (Object::Type(ty), _, _) => self
+                .container_ctor1(ty, &arg)
+                .unwrap_or_else(|| self.call(&callee, std::slice::from_ref(&arg), &[], &globals)),
+            _ => self.call(&callee, std::slice::from_ref(&arg), &[], &globals),
+        };
         self.core_pending_exit(sw, pending);
         self.release(arg);
         drop(callee);
@@ -24707,25 +24727,15 @@ impl Interpreter {
             // A `str`, `list` or `tuple` subclass's instance whose class
             // keeps its base's own `__getitem__` (`email`'s header tokens and
             // token lists): the base's slice, exact, as CPython's is.
+            // (The class's verdict, kept by its attribute version.)
             Object::Instance(inst) => {
                 let native = inst.native.get()?;
-                let bt = builtin_types();
-                let base = match native {
-                    Object::Str(_) => &bt.str_,
-                    Object::List(_) => &bt.list_,
-                    Object::Tuple(_) => &bt.tuple_,
-                    _ => return None,
-                };
-                let own = base
-                    .dict
-                    .try_borrow()
-                    .ok()?
-                    .get(&crate::object::StrKey("__getitem__"))
-                    .cloned()?;
-                match inst.cls_raw().lookup("__getitem__") {
-                    Some(g) if g.is_same(&own) => Self::core_slice(native, sl),
-                    _ => None,
+                if !matches!(native, Object::Str(_) | Object::List(_) | Object::Tuple(_))
+                    || !Self::native_payload_getitem(inst)
+                {
+                    return None;
                 }
+                Self::core_slice(native, sl)
             }
             _ => None,
         }
@@ -25988,6 +25998,64 @@ impl Interpreter {
                 }
                 let displaced_ok = |old: &Object| scalar(old) || Self::core_droppable(old);
                 let old = match (c, k) {
+                    // `xs[a:b:c] = ys` of an exact list by plain bounds, the
+                    // value a list or tuple of scalars (`flags[i*i::i] =
+                    // [False] * k`; it can't be held by the collector, so
+                    // its release is a plain one), whose size an extended
+                    // slice matches: spliced in place. Anything else, and
+                    // every error, is the full arm's.
+                    (Object::List(xs), Object::Slice(sl)) => {
+                        let plain = |o: &Object| matches!(o, Object::None | Object::Int(_));
+                        if !(plain(&sl.start) && plain(&sl.stop) && plain(&sl.step))
+                            || matches!(sl.step, Object::Int(0))
+                        {
+                            return None;
+                        }
+                        // SAFETY: `len >= 3`.
+                        let v = unsafe { &*base.add(len - 3) };
+                        let items: &[Object] = match v {
+                            Object::List(l) if !Rc::ptr_eq(l, xs) => {
+                                // SAFETY: read and copied below before
+                                // anything runs.
+                                unsafe { l.peek() }?
+                            }
+                            Object::Tuple(t) => t,
+                            _ => return None,
+                        };
+                        if !items.iter().all(scalar) {
+                            return None;
+                        }
+                        // SAFETY: a store between two instructions (the
+                        // displaced values' releases, checked below, run
+                        // nothing that could reach the list).
+                        let data = unsafe { xs.peek_mut() }?;
+                        let n = data.len();
+                        // The displaced items, checked before anything moves.
+                        if matches!(sl.step, Object::None | Object::Int(1)) {
+                            let (lo, hi) = Self::slice_bounds(sl, n)?;
+                            let hi = hi.max(lo);
+                            if !data[lo..hi].iter().all(displaced_ok) {
+                                return None;
+                            }
+                            for e in data.splice(lo..hi, items.iter().cloned()) {
+                                drop_hot(e);
+                            }
+                        } else {
+                            let (start, step, count) = strided_slice(n, sl)?;
+                            let at = |k: usize| (start + k as i64 * step) as usize;
+                            if count != items.len()
+                                || !(0..count).all(|k| displaced_ok(&data[at(k)]))
+                            {
+                                return None;
+                            }
+                            for (k, v) in items.iter().enumerate() {
+                                drop_hot(std::mem::replace(&mut data[at(k)], v.clone()));
+                            }
+                        }
+                        // SAFETY: the value slot leaves the stack (released
+                        // below as `old`).
+                        unsafe { base.add(len - 3).read() }
+                    }
                     (Object::List(xs), Object::Int(i)) => {
                         // SAFETY: a store between two instructions (the
                         // displaced value is released after the view ends).
@@ -37507,6 +37575,22 @@ impl Interpreter {
         }
     }
 
+    /// Whether the class of `inst`, which has a native payload, resolves
+    /// `__getitem__` to its built-in base's own method `f`.
+    pub(crate) fn payload_getitem_is(
+        inst: &PyInstance,
+        f: *const crate::object::BuiltinFn,
+    ) -> bool {
+        inst.native.get().is_some()
+            && Self::instance_native_dunder(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::NATIVE_GETITEM),
+                "__getitem__",
+                true,
+            )
+            .is_some_and(|b| std::ptr::eq(Rc::as_ptr(&b), f))
+    }
+
     /// Whether `inst`'s `__getitem__` is a built-in base's own over its
     /// native payload (a `defaultdict`'s): the native subscript serves it.
     pub(crate) fn native_payload_getitem(inst: &PyInstance) -> bool {
@@ -46829,7 +46913,8 @@ impl Interpreter {
                                         .keys()
                                         .all(|k| matches!(k.0, Object::Str(_)))))
                             && Self::dict_merge_plain(&target, &src) => {}
-                    Object::Dict(src) => {
+                    // (A key's `__eq__` that raises makes the merge raise.)
+                    Object::Dict(src) => crate::object::key_cmp_scope(|| {
                         let mut t = target.borrow_mut();
                         for (k, v) in src.borrow().iter() {
                             if is_kw_merge && t.contains_key(k) {
@@ -46841,7 +46926,8 @@ impl Interpreter {
                             }
                             t.insert(k.clone(), v.clone());
                         }
-                    }
+                        Ok(())
+                    })??,
                     _ => {
                         // Iterate the mapping protocol via .keys() + subscript.
                         let globals = frame.globals.clone();
@@ -57930,6 +58016,14 @@ impl Interpreter {
             if let Some(total) = crate::stdlib::struct_mod::array_int_sum(&args[0], &acc) {
                 return Ok(total);
             }
+            // A deque of plain numbers (a moving window's), added in place.
+            if let Some(Some(total)) =
+                crate::stdlib::collections_native::deque_with_items(&args[0], |xs| {
+                    builtins::sum_numeric_slice(xs, &acc)
+                })
+            {
+                return total;
+            }
             let items = crate::stdlib::struct_mod::array_items(&args[0])
                 .or_else(|| crate::stdlib::collections_native::deque_items(&args[0]))
                 .or_else(|| {
@@ -59575,6 +59669,84 @@ impl Interpreter {
                 )
         )
         .then(|| binary_op(&x, &y, op))
+    }
+
+    /// `a | b`, `a & b`, `a - b` or `a ^ b` where an operand is an
+    /// instance of a `set` or `frozenset` subclass that keeps its base's
+    /// methods for the operator (see [`Self::plain_set_payload`]) and the
+    /// other a set or frozenset, or `a | b` of a `dict` subclass's
+    /// instance with a dict: the payloads' operation, a plain set,
+    /// frozenset or dict, as CPython's `set_or` (`make_new_set_basetype`)
+    /// and `dict_or` (`PyDict_Copy`, then a merge that reads a subclass
+    /// keeping `dict`'s `__iter__` straight off its table) return. `None`
+    /// for anything else. (The elements' `__eq__` may run: compiled code
+    /// calls this with its frame settled, see [`Self::set_payload_operands`].)
+    pub(crate) fn set_payload_binop(
+        a: &Object,
+        b: &Object,
+        op: BinOpKind,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let (x, y) = Self::set_payload_operands(a, b, op)?;
+        Some(binary_op(x, y, op))
+    }
+
+    /// The payloads [`Self::set_payload_binop`] combines, when it applies.
+    pub(crate) fn set_payload_operands<'a>(
+        a: &'a Object,
+        b: &'a Object,
+        op: BinOpKind,
+    ) -> Option<(&'a Object, &'a Object)> {
+        if !matches!(
+            op,
+            BinOpKind::BitOr | BinOpKind::BitAnd | BinOpKind::Sub | BinOpKind::BitXor
+        ) || !(matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)))
+        {
+            return None;
+        }
+        let part = |o: &'a Object| match o {
+            Object::Set(_) | Object::FrozenSet(_) | Object::Dict(_) => Some(o),
+            _ => Self::plain_set_payload(o, op),
+        };
+        let (x, y) = (part(a)?, part(b)?);
+        let fits = match (x, y) {
+            (Object::Set(_) | Object::FrozenSet(_), Object::Set(_) | Object::FrozenSet(_)) => true,
+            (Object::Dict(_), Object::Dict(_)) => matches!(op, BinOpKind::BitOr),
+            _ => false,
+        };
+        fits.then_some((x, y))
+    }
+
+    /// The set, frozenset or dict payload of `v` when it is an instance of
+    /// a subclass of one of those that keeps its base's `__iter__` and its
+    /// forward and reflected methods for `op` (remembered per class
+    /// version and operator).
+    pub(crate) fn plain_set_payload(v: &Object, op: BinOpKind) -> Option<&Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let payload = inst.native.get()?;
+        let cls = inst.cls_raw();
+        if !matches!(
+            payload,
+            Object::Set(_) | Object::FrozenSet(_) | Object::Dict(_)
+        ) || cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+        {
+            return None;
+        }
+        let (fwd, refl) = binop_dunders(op);
+        cls.memo_verdict(crate::types::Verdict::SetOpPlain, fwd, || {
+            let bt = crate::builtin_types::builtin_types();
+            let base = match payload {
+                Object::Set(_) => &bt.set_,
+                Object::FrozenSet(_) => &bt.frozenset_,
+                _ => &bt.dict_,
+            };
+            ["__iter__", fwd, refl].iter().all(|name| {
+                matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
+            })
+        })
+        .then_some(payload)
     }
 
     /// The list or tuple payload of `v` when it is an instance of a
@@ -65325,6 +65497,22 @@ impl Interpreter {
         }
     }
 
+    /// The rest of `g`'s items after `out` (what its fast steps took), by
+    /// its resumes, as [`Self::collect_iterable`] drains a generator.
+    fn gen_collect_rest(
+        &mut self,
+        g: &Rc<PyGenerator>,
+        out: &mut Vec<Object>,
+    ) -> Result<(), RuntimeError> {
+        loop {
+            let sink = FoldSink::Collect(std::ptr::from_mut(out));
+            match self.gen_drain_next(g, Some(sink), false)? {
+                Some(x) => out.push(x),
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// The next item a consumer draining `g` (`list`, `sum`, `any`, ...)
     /// gets back from its resume, the yields `fold` takes folded in place
     /// (see [`Self::generator_send_fold`]): `None` once `g` is exhausted.
@@ -66234,6 +66422,11 @@ impl Interpreter {
         // base's method returns.
         if probe {
             if let Some(r) = Self::seq_payload_binop(a, b, op) {
+                return r;
+            }
+            // A `set`, `frozenset` or `dict` subclass's instance that
+            // keeps its base's operator (`S(xs) | ys`): the payloads'.
+            if let Some(r) = Self::set_payload_binop(a, b, op) {
                 return r;
             }
         }
@@ -89920,6 +90113,34 @@ pub(crate) fn apply_slice_assignment(
 /// Compute the concrete indices covered by `s` over a sequence of
 /// length `len` (CPython's `PySlice_Unpack` + `PySlice_AdjustIndices`),
 /// returned in iteration order.
+/// An extended slice of plain bounds (`None` or `int`, a nonzero step)
+/// over `len` items as `(start, step, count)`, its indices `start + k *
+/// step` for `k` below `count`, clamped as [`slice_indices`] clamps them.
+fn strided_slice(len: usize, s: &PySlice) -> Option<(i64, i64, usize)> {
+    let len = len as i64;
+    let step = match s.step {
+        Object::None => 1,
+        Object::Int(i) if i != 0 => i,
+        _ => return None,
+    };
+    let (lower, upper) = if step < 0 { (-1, len - 1) } else { (0, len) };
+    let resolve = |o: &Object, default: i64| match *o {
+        Object::None => Some(default),
+        Object::Int(i) => Some(if i < 0 { i.saturating_add(len) } else { i }.clamp(lower, upper)),
+        _ => None,
+    };
+    let start = resolve(&s.start, if step > 0 { 0 } else { len - 1 })?;
+    let stop = resolve(&s.stop, if step > 0 { len } else { -1 })?;
+    let count = if step > 0 && start < stop {
+        (stop - start - 1) / step + 1
+    } else if step < 0 && stop < start {
+        (start - stop - 1) / -step + 1
+    } else {
+        0
+    };
+    Some((start, step, count as usize))
+}
+
 pub(crate) fn slice_indices(len: usize, s: &PySlice) -> Result<Vec<usize>, RuntimeError> {
     let len = len as i64;
     let step = match &s.step {
@@ -96860,6 +97081,72 @@ pub(crate) fn set_algebra_fast(a: &Object, b: &Object, op: BinOpKind) -> Option<
         Object::FrozenSet(_) => Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(out))),
         _ => Object::Set(Rc::new(RefCell::new(out))),
     })
+}
+
+/// [`binary_op`]'s set algebra of two sets or frozensets whose keys may
+/// run Python code (the caller surfaces what they raise).
+fn set_binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeError> {
+    use BinOpKind as B;
+    use Object as O;
+    match (a, b, op) {
+        (O::Set(x), O::Set(y), B::BitOr) => {
+            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
+            Ok(union_sets(&xs, &ys))
+        }
+        (O::Set(x), O::FrozenSet(y), B::BitOr) => {
+            let xs = x.borrow().clone();
+            Ok(union_sets(&xs, y))
+        }
+        (O::FrozenSet(x), O::Set(y), B::BitOr) => {
+            let ys = y.borrow().clone();
+            Ok(freeze_set_result(union_sets(x, &ys)))
+        }
+        (O::FrozenSet(x), O::FrozenSet(y), B::BitOr) => Ok(freeze_set_result(union_sets(x, y))),
+        (O::Set(x), O::Set(y), B::BitAnd) => {
+            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
+            Ok(intersect_sets(&xs, &ys))
+        }
+        (O::Set(x), O::FrozenSet(y), B::BitAnd) => {
+            let xs = x.borrow().clone();
+            Ok(intersect_sets(&xs, y))
+        }
+        (O::FrozenSet(x), O::Set(y), B::BitAnd) => {
+            let ys = y.borrow().clone();
+            Ok(freeze_set_result(intersect_sets(x, &ys)))
+        }
+        (O::FrozenSet(x), O::FrozenSet(y), B::BitAnd) => {
+            Ok(freeze_set_result(intersect_sets(x, y)))
+        }
+        (O::Set(x), O::Set(y), B::Sub) => {
+            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
+            Ok(difference_sets(&xs, &ys))
+        }
+        (O::Set(x), O::FrozenSet(y), B::Sub) => {
+            let xs = x.borrow().clone();
+            Ok(difference_sets(&xs, y))
+        }
+        (O::FrozenSet(x), O::Set(y), B::Sub) => {
+            let ys = y.borrow().clone();
+            Ok(freeze_set_result(difference_sets(x, &ys)))
+        }
+        (O::FrozenSet(x), O::FrozenSet(y), B::Sub) => Ok(freeze_set_result(difference_sets(x, y))),
+        (O::Set(x), O::Set(y), B::BitXor) => {
+            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
+            Ok(symmetric_diff_sets(&xs, &ys))
+        }
+        (O::Set(x), O::FrozenSet(y), B::BitXor) => {
+            let xs = x.borrow().clone();
+            Ok(symmetric_diff_sets(&xs, y))
+        }
+        (O::FrozenSet(x), O::Set(y), B::BitXor) => {
+            let ys = y.borrow().clone();
+            Ok(freeze_set_result(symmetric_diff_sets(x, &ys)))
+        }
+        (O::FrozenSet(x), O::FrozenSet(y), B::BitXor) => {
+            Ok(freeze_set_result(symmetric_diff_sets(x, y)))
+        }
+        _ => unreachable!("set_binary_op of a non-set operand"),
+    }
 }
 
 fn union_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Object {
@@ -109945,69 +110232,21 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         // backing `SetData` first means the callback mutates the original
         // freely while we compute from a stable snapshot — no crash,
         // matching CPython's "don't crash; maybe raise RuntimeError".
-        (O::Set(x), O::Set(y), B::BitOr) => {
-            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
-            Ok(union_sets(&xs, &ys))
-        }
-        (O::Set(x), O::FrozenSet(y), B::BitOr) => {
-            let xs = x.borrow().clone();
-            Ok(union_sets(&xs, y))
-        }
-        (O::FrozenSet(x), O::Set(y), B::BitOr) => {
-            let ys = y.borrow().clone();
-            Ok(freeze_set_result(union_sets(x, &ys)))
-        }
-        (O::FrozenSet(x), O::FrozenSet(y), B::BitOr) => Ok(freeze_set_result(union_sets(x, y))),
-        (O::Set(x), O::Set(y), B::BitAnd) => {
-            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
-            Ok(intersect_sets(&xs, &ys))
-        }
-        (O::Set(x), O::FrozenSet(y), B::BitAnd) => {
-            let xs = x.borrow().clone();
-            Ok(intersect_sets(&xs, y))
-        }
-        (O::FrozenSet(x), O::Set(y), B::BitAnd) => {
-            let ys = y.borrow().clone();
-            Ok(freeze_set_result(intersect_sets(x, &ys)))
-        }
-        (O::FrozenSet(x), O::FrozenSet(y), B::BitAnd) => {
-            Ok(freeze_set_result(intersect_sets(x, y)))
-        }
-        (O::Set(x), O::Set(y), B::Sub) => {
-            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
-            Ok(difference_sets(&xs, &ys))
-        }
-        (O::Set(x), O::FrozenSet(y), B::Sub) => {
-            let xs = x.borrow().clone();
-            Ok(difference_sets(&xs, y))
-        }
-        (O::FrozenSet(x), O::Set(y), B::Sub) => {
-            let ys = y.borrow().clone();
-            Ok(freeze_set_result(difference_sets(x, &ys)))
-        }
-        (O::FrozenSet(x), O::FrozenSet(y), B::Sub) => Ok(freeze_set_result(difference_sets(x, y))),
-        (O::Set(x), O::Set(y), B::BitXor) => {
-            let (xs, ys) = (x.borrow().clone(), y.borrow().clone());
-            Ok(symmetric_diff_sets(&xs, &ys))
-        }
-        (O::Set(x), O::FrozenSet(y), B::BitXor) => {
-            let xs = x.borrow().clone();
-            Ok(symmetric_diff_sets(&xs, y))
-        }
-        (O::FrozenSet(x), O::Set(y), B::BitXor) => {
-            let ys = y.borrow().clone();
-            Ok(freeze_set_result(symmetric_diff_sets(x, &ys)))
-        }
-        (O::FrozenSet(x), O::FrozenSet(y), B::BitXor) => {
-            Ok(freeze_set_result(symmetric_diff_sets(x, y)))
-        }
+        (
+            O::Set(_) | O::FrozenSet(_),
+            O::Set(_) | O::FrozenSet(_),
+            B::BitOr | B::BitAnd | B::Sub | B::BitXor,
+        ) => crate::object::key_cmp_scope(|| set_binary_op(&a, &b, op))?,
 
         // PEP 584 — `dict | dict` merges left-to-right into a new dict.
         (O::Dict(x), O::Dict(y), B::BitOr) => {
             let mut out = x.borrow().clone();
-            for (k, v) in y.borrow().iter() {
-                out.insert(k.clone(), v.clone());
-            }
+            // (A key's `__eq__` that raises makes the merge raise.)
+            crate::object::key_cmp_scope(|| {
+                for (k, v) in y.borrow().iter() {
+                    out.insert(k.clone(), v.clone());
+                }
+            })?;
             // (New containers: deferred, as every built one is.)
             let out = Object::Dict(Rc::new(RefCell::new(out)));
             gc_trace::track_built(&out);
@@ -112831,7 +113070,8 @@ pub(crate) fn compare_op(a: &Object, b: &Object, op: CompareKind) -> Result<bool
         }
     }
     if let (Some(lhs), Some(rhs)) = (set_view(a), set_view(b)) {
-        return Ok(compare_sets(&lhs, &rhs, op));
+        // (A key's `__eq__` that raises makes the comparison raise.)
+        return crate::object::key_cmp_scope(|| compare_sets(&lhs, &rhs, op));
     }
     match op {
         CompareKind::Eq => Ok(a.eq_value(b)),

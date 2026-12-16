@@ -312,6 +312,12 @@ pub(crate) enum Verdict {
     /// (recorded after a full read found it; see
     /// `Interpreter::do_hasattr_call`).
     MethodPresent = 36,
+    /// The class, a `set`, `frozenset` or `dict` subclass, keeps its
+    /// base's `__iter__` and its methods for the operator whose forward
+    /// method is `name` (and the reflected one): its instances combine
+    /// under it as their payloads do (see
+    /// `Interpreter::plain_set_payload`).
+    SetOpPlain = 37,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

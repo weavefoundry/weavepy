@@ -3114,6 +3114,16 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
                 return r;
             }
         }
+        // A `set`, `frozenset` or `dict` subclass's instance that keeps its
+        // base's operator (`S(xs) | ys`): the payloads', in place.
+        if let Some(op) = set_binop_kind(s.arg) {
+            let at = (*st).stack.add(s.slot as usize);
+            if Interpreter::set_payload_operands(&*at, &*at.add(1), op).is_some() {
+                if let Some(r) = percent_rest(&mut *st, s) {
+                    return r;
+                }
+            }
+        }
         if s.raisable {
             if let Some(r) = binop_number_error(st, s) {
                 return r;
@@ -3123,10 +3133,23 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
     }
 }
 
+/// The set operator a `BINARY_OP` oparg names (not its augmented form).
+fn set_binop_kind(arg: u32) -> Option<BinOpKind> {
+    [
+        BinOpKind::BitOr,
+        BinOpKind::BitAnd,
+        BinOpKind::Sub,
+        BinOpKind::BitXor,
+    ]
+    .into_iter()
+    .find(|&k| k as u32 == arg)
+}
+
 /// [`binop_method`]'s `template % args` of an exact `str` template whose
 /// arguments the plain renderers declined (an instance with a Python
 /// `__str__` or `__repr__`, a tuple that holds one: `"%s" % obj`,
-/// `"%s=%r" % (name, obj)`), at a site that may call a method (nothing
+/// `"%s=%r" % (name, obj)`), or a set-like subclass's operator (see
+/// `Interpreter::set_payload_binop`, whose elements' `__eq__` may run), at a site that may call a method (nothing
 /// virtual below the operands): the full operator where the read stands
 /// (`Interpreter::op_binary`, the core loop's own answer, which runs the
 /// instance's methods), the caller's frame synced and its shell built
@@ -3139,15 +3162,22 @@ unsafe fn percent_rest(st: &mut State, s: &BinopSite) -> Option<u32> {
     // SAFETY: as `h_binop_site`'s, the stack below the operands the
     // frame's own.
     unsafe {
-        if st.sw.is_null() || s.arg as u8 != BinOpKind::Mod as u8 {
+        if st.sw.is_null() {
             return None;
         }
         let (pc, slot) = (s.pc as usize, s.slot as usize);
         let at = st.stack.add(slot);
-        if !matches!(
-            (&*at, &*at.add(1)),
-            (Object::Str(_), Object::Instance(_) | Object::Tuple(_))
-        ) {
+        // (Or a set-like subclass operand's operator, which runs its
+        // elements' `__eq__`: see `binop_method`.)
+        let set_op = set_binop_kind(s.arg)
+            .filter(|&op| Interpreter::set_payload_operands(&*at, &*at.add(1), op).is_some());
+        if set_op.is_none()
+            && (s.arg as u8 != BinOpKind::Mod as u8
+                || !matches!(
+                    (&*at, &*at.add(1)),
+                    (Object::Str(_), Object::Instance(_) | Object::Tuple(_))
+                ))
+        {
             return None;
         }
         let (a, b) = (std::ptr::read(at), std::ptr::read(at.add(1)));
@@ -3163,8 +3193,10 @@ unsafe fn percent_rest(st: &mut State, s: &BinopSite) -> Option<u32> {
         // (`str`'s `%` never defers to an operand that is no `str`
         // subclass's instance: its left slot directly, past the
         // operator's general dispatch.)
-        let r = match &b {
-            Object::Instance(inst) if inst.native.get().is_some() => {
+        let r = match (&b, set_op) {
+            (_, Some(op)) => Interpreter::set_payload_binop(&a, &b, op)
+                .unwrap_or_else(|| interp.op_binary(&a, &b, op)),
+            (Object::Instance(inst), None) if inst.native.get().is_some() => {
                 interp.op_binary(&a, &b, BinOpKind::Mod)
             }
             _ => {
@@ -10116,7 +10148,15 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
                 }
             }
             (Object::Str(_), _) | (Object::Int(_), Object::Str(_)) => {
-                Interpreter::core_str_binop(a, b, kind)
+                Interpreter::core_str_binop(a, b, kind).or_else(|| {
+                    // `s + t` of a `str` subclass's instance that keeps
+                    // `str`'s `+` and defines no `__radd__` (`s.upper() +
+                    // s`): the payloads' (an immutable `str`'s `+=` too).
+                    if !matches!(b, Object::Instance(_)) || !droppable(b) {
+                        return None;
+                    }
+                    Interpreter::seq_payload_binop(a, b, kind)?.ok()
+                })
             }
             // Complex arithmetic (an exact `complex` with a number).
             (Object::Complex(_), _) | (_, Object::Complex(_)) => {
@@ -10286,6 +10326,18 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             // (`IntEnum.A + 1`): the payloads' (an exact number).
             (Object::Instance(_), _) | (_, Object::Instance(_)) if droppable(a) && droppable(b) => {
                 number_payload_binop(a, b, kind, inplace).or_else(|| {
+                    // A `set`, `frozenset` or `dict` subclass that keeps
+                    // its base's operator: the payloads' as the exact
+                    // values' arms above, when their keys hash and compare
+                    // natively (`binop_method` runs the rest in place).
+                    if !inplace {
+                        if let Some((x, y)) = Interpreter::set_payload_operands(a, b, kind) {
+                            return match x {
+                                Object::Dict(_) => crate::dict_union_plain(x, y),
+                                _ => crate::set_algebra_fast(x, y, kind),
+                            };
+                        }
+                    }
                     // A `list` or `tuple` subclass that keeps its base's
                     // `+` and `*` (not `+=`, which extends a list in
                     // place): the payloads' (a plain list or tuple).
@@ -12768,6 +12820,44 @@ unsafe extern "C" fn h_load_method(
                                     }
                                     f
                                 }
+                                // A builtin base's native method the class
+                                // resolves the name to (`d.__setitem__(k,
+                                // v)` of a dict subclass's instance): bound
+                                // by the call, as CPython's method
+                                // descriptor is, and remembered for this
+                                // version where a cached native call may
+                                // take it (`__getitem__`'s `__missing__`
+                                // dispatch needs the full call). The
+                                // in-line cache serves the load alone (the
+                                // call goes its own way), as it serves a
+                                // function.
+                                Some(Object::Builtin(b))
+                                    if b.binds_instance
+                                        && (crate::native_call_ic_safe(b.name)
+                                            || b.name == "__getitem__")
+                                        && !std::ptr::eq(
+                                            cls,
+                                            Rc::as_ptr(
+                                                &crate::builtin_types::builtin_types().super_,
+                                            ),
+                                        ) =>
+                                {
+                                    if crate::native_call_ic_safe(b.name) {
+                                        ms.set_inst_builtin(ver, &b);
+                                    }
+                                    let b = Object::Builtin(b);
+                                    if !cache.is_null() && builtin_counted() {
+                                        fill_method_cache(
+                                            &mut *cache,
+                                            cls,
+                                            cls.bind_version.get(),
+                                            &b,
+                                            ext,
+                                            name,
+                                        );
+                                    }
+                                    b
+                                }
                                 // A value the class holds (a static method's
                                 // function): the value with an empty self
                                 // slot, as the core loop's arm loads it.
@@ -12819,9 +12909,48 @@ unsafe extern "C" fn h_load_method(
                 return 0;
             }
             recv => {
-                let Some(b) = crate::builtin_recv_tag(recv).and_then(|tag| ms.get_builtin(tag))
-                else {
-                    return 1;
+                let b = match crate::builtin_recv_tag(recv).and_then(|tag| ms.get_builtin(tag)) {
+                    Some(b) => b,
+                    // Any other native method of an exact builtin value's
+                    // type (`xs.__getitem__(i)`): the type's own, which no
+                    // value of it shadows (the site keeps it by the kind:
+                    // see `method_slow`).
+                    None => {
+                        let Some(attr) = code.names.get(name as usize) else {
+                            return 1;
+                        };
+                        if !matches!(
+                            recv,
+                            Object::Str(_)
+                                | Object::List(_)
+                                | Object::Dict(_)
+                                | Object::Tuple(_)
+                                | Object::Set(_)
+                                | Object::FrozenSet(_)
+                                | Object::Bytes(_)
+                                | Object::ByteArray(_)
+                                | Object::Int(_)
+                                | Object::Long(_)
+                                | Object::Bool(_)
+                                | Object::Float(_)
+                                | Object::Complex(_)
+                        ) {
+                            return 1;
+                        }
+                        // (Only a body the native call lanes take: one the
+                        // interpreter must call, `__reduce__`'s, goes the
+                        // full way.)
+                        match crate::builtins::lookup_method(recv, attr) {
+                            Some(Object::Builtin(b))
+                                if b.binds_instance
+                                    && (crate::native_call_ic_safe(b.name)
+                                        || b.name == "__getitem__") =>
+                            {
+                                b
+                            }
+                            _ => return 1,
+                        }
+                    }
                 };
                 let recv = top.read();
                 top.write(Object::Builtin(b));
@@ -13306,10 +13435,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // A native stream's method of the kind the site loaded it for, the
         // stream in the self slot. Likewise a builtin value's of a kind the
         // site's first cache doesn't hold (a big `int`'s `to_bytes`, a
-        // float's, a tuple's, a `bytes` object's): the kind and the site's
-        // name decide the method (a native iterator's `__next__`, too).
+        // float's, a tuple's, a `bytes` object's, a list's `__getitem__`):
+        // the kind and the site's name decide the method (a native
+        // iterator's `__next__`, too).
         let stream_tag = match &*top {
             Object::File(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::Str(_)
             | Object::Long(_)
             | Object::Int(_)
             | Object::Bool(_)
@@ -21669,6 +21803,78 @@ unsafe fn instance_iter_collect(st: &State, len: usize, start: usize) -> Option<
     crate::seqiter::builtin_ctor_arms(t, std::slice::from_ref(&it))
 }
 
+/// [`type_lane_direct`]'s drain of `list(g)` or `tuple(g)` (the operands
+/// from `start` up a `len`-deep stack) where `g` is a fresh generator only
+/// the stack holds whose body the fast steps run: `Ok` the finished
+/// container (the operands untouched, for the caller to release); `Err`
+/// with what the steps took when they stopped short (`Some`, the
+/// generator started), or `None` when nothing was tried or taken.
+///
+/// # Safety
+///
+/// As [`type_lane_direct`]'s.
+unsafe fn gen_arg_drain(
+    st: &mut State,
+    len: usize,
+    start: usize,
+) -> Result<Object, Option<Vec<Object>>> {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract.
+    unsafe {
+        if len != start + 3 {
+            return Err(None);
+        }
+        let (Object::Type(t), Object::Unbound, Object::Generator(g)) = (
+            &*st.stack.add(start),
+            &*st.stack.add(start + 1),
+            &*st.stack.add(start + 2),
+        ) else {
+            return Err(None);
+        };
+        let bt = crate::builtin_types::builtin_types();
+        let tuple = Rc::ptr_eq(t, &bt.tuple_);
+        let fresh = |g: &crate::object::PyGenerator| {
+            matches!(
+                g.state_raw().peek(),
+                Some(crate::object::GeneratorState::Created(_))
+            )
+        };
+        if !(tuple || Rc::ptr_eq(t, &bt.list_))
+            || Rc::strong_count(g) != 1
+            || !fresh(g)
+            || !crate::gen_fast::steps_body(g)
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+        {
+            return Err(None);
+        }
+        let mut out = Vec::new();
+        let interp = &mut *st.interp.cast_mut();
+        match interp.gen_fast_drain(
+            g,
+            crate::FoldSink::Collect(&raw mut out),
+            st.snap_gen,
+            st.maybe_dead,
+        ) {
+            GenNext::Exhausted(v) => {
+                drop(v);
+                Ok(if tuple {
+                    Object::new_tuple(out)
+                } else {
+                    Object::new_list(out)
+                })
+            }
+            GenNext::Yielded(v) => {
+                out.push(v);
+                Err(Some(out))
+            }
+            GenNext::Partial | GenNext::Declined => {
+                Err((!out.is_empty() || !fresh(g)).then_some(out))
+            }
+        }
+    }
+}
+
 /// The `CALL` at `pc` (its operands from `start` up a `len`-deep stack)
 /// of a builtin container type with one argument, which
 /// `Interpreter::core_type_lane` builds (see `core_type_lane_class`),
@@ -21699,6 +21905,23 @@ unsafe fn type_lane_direct(st: *mut State, pc: u64, len: usize, start: usize) ->
             }
             return Some(0);
         }
+        // `list(g)` or `tuple(g)` of a fresh generator only the call holds
+        // (an argument generator expression): its fast steps drain it
+        // here, ahead of the frame's registration, as `tuple(...)`'s
+        // inlined loop drains one (`for_iter_drain`); steps that stop short
+        // leave the rest to the lane, after what they took.
+        let prefix = match gen_arg_drain(st, len, start) {
+            Ok(r) => {
+                crate::release_operands(&*st.interp, st.stack.add(start), len - start);
+                st.stack.add(start).write(r);
+                st.len = start + 1;
+                if (*st.maybe_dead).get() {
+                    return Some(left_marked(st, pc as u32, start + 1));
+                }
+                return Some(0);
+            }
+            Err(prefix) => prefix,
+        };
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
         frame.pc = pc as u32;
@@ -21706,7 +21929,7 @@ unsafe fn type_lane_direct(st: *mut State, pc: u64, len: usize, start: usize) ->
         *(*st.sw).last = st.last;
         let sw = &mut *st.sw;
         let interp = &mut *st.interp.cast_mut();
-        if !interp.core_type_lane(sw) {
+        if !interp.core_type_lane_with(sw, prefix) {
             return None;
         }
         Some(if finished_in_place(st, start) {
@@ -25835,6 +26058,29 @@ unsafe extern "C" fn h_call_native(
                             s.pc = pcu + 1;
                             s.err = Some(e);
                             return RAISED;
+                        }
+                    }
+                }
+            }
+        }
+        // `xs.__getitem__(i)` of a list or tuple subclass's instance whose
+        // class keeps its base's method, the site's (`email`'s token
+        // lists): the payload's item, as `h_inline_builtin` reads an exact
+        // list's. (An index out of range raises through the body.)
+        if site.argc == 1 && (*site.f).name == "__getitem__" {
+            if let (Object::Builtin(_), Object::Instance(inst)) =
+                (&*base.add(start), &*base.add(start + 1))
+            {
+                if let Some(native @ (Object::List(_) | Object::Tuple(_))) = inst.native.get() {
+                    let ops = std::slice::from_raw_parts(base.add(start), 3);
+                    if Interpreter::payload_getitem_is(inst, site.f)
+                        && Interpreter::core_all_droppable(ops)
+                    {
+                        if let Some(Ok(v)) = crate::builtins::seq_item(native, &ops[2]) {
+                            crate::release_run(base.add(start), 3);
+                            base.add(start).write(v);
+                            s.len = start + 1;
+                            return 0;
                         }
                     }
                 }

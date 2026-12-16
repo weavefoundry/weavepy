@@ -360,6 +360,33 @@ pub(crate) fn deque_items(v: &Object) -> Option<Vec<Object>> {
     Some(d[h.min(d.len())..].to_vec())
 }
 
+/// [`deque_items`]'s items read in place by `f`, which must run no code
+/// (`sum(d)` of plain numbers, where the copy cost more than the sum).
+pub(crate) fn deque_with_items<R>(v: &Object, f: impl FnOnce(&[Object]) -> R) -> Option<R> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !iterates_natively(inst) {
+        return None;
+    }
+    // SAFETY: as `deque_items`'; `f` runs no code, so the views outlive
+    // nothing that could change the cells.
+    let ds = unsafe { inst.slots.peek() }?;
+    let n = names();
+    let [data, head, _, _] =
+        ds.leading_memo(&DEQUE_LAYOUT, [&n.data, &n.head, &n.maxlen, &n.state])?;
+    let Object::List(data) = data else {
+        return None;
+    };
+    let h = match *head {
+        Object::Int(h) if h >= 0 => h as usize,
+        _ => 0,
+    };
+    // SAFETY: as above.
+    let d = unsafe { data.peek() }?;
+    Some(f(&d[h.min(d.len())..]))
+}
+
 /// `iter(d)` of a deque whose class keeps the native `__iter__`, for a
 /// `for` loop's `GET_ITER` in compiled code: the iterator
 /// [`deque_make_iter`] builds, which runs no Python code. `None` for

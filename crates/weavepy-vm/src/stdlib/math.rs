@@ -294,7 +294,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 /// computed without the body's argument conversion and result checks. A
 /// domain or range error, or a NaN (which the body re-tags), declines to
 /// the full body.
-const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 21] = [
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 22] = [
+    ("gcd", gcd_fast),
     ("prod", prod_fast),
     ("dist", dist_fast),
     ("fsum", fsum_fast),
@@ -416,6 +417,19 @@ fn round_fast(args: &[Object], op: fn(f64) -> f64) -> FastResult {
         }
         _ => None,
     }
+}
+
+/// `gcd` of machine ints (`functools.reduce(math.gcd, xs)`): the binary
+/// GCD of their magnitudes, declining a result past `i64` (2**63).
+fn gcd_fast(args: &[Object]) -> FastResult {
+    let mut g = 0u64;
+    for a in args {
+        let Object::Int(i) = a else {
+            return None;
+        };
+        g = gcd_u64(g, i.unsigned_abs());
+    }
+    Some(Ok(Object::Int(i64::try_from(g).ok()?)))
 }
 
 fn floor_fast(args: &[Object]) -> FastResult {

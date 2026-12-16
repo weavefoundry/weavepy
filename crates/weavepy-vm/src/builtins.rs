@@ -532,7 +532,16 @@ fn iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// __getitem__, idx)`): the item. `None`, for the method itself, for a
 /// slice, another index or one out of range (it raises).
 fn seq_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let [seq, Object::Int(i)] = args else {
+    let [seq, i] = args else {
+        return None;
+    };
+    seq_item(seq, i)
+}
+
+/// [`seq_getitem_fast`]'s item of the list or tuple `seq` at the machine
+/// int `i` in range, also a subclass instance's payload's.
+pub(crate) fn seq_item(seq: &Object, i: &Object) -> Option<Result<Object, RuntimeError>> {
+    let Object::Int(i) = i else {
         return None;
     };
     let at = |len: usize| -> Option<usize> {
@@ -9393,6 +9402,96 @@ pub(crate) fn neumaier_sum(mut high: f64, values: impl IntoIterator<Item = f64>)
     high
 }
 
+/// [`sum_numeric_sequence`]'s sum of `items` (read in place) from
+/// `start`: `None` when it or an item isn't a plain number.
+pub(crate) fn sum_numeric_slice(
+    items: &[Object],
+    start: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    fn numeric(value: &Object) -> bool {
+        matches!(
+            value,
+            Object::Int(_) | Object::Long(_) | Object::Bool(_) | Object::Float(_)
+        )
+    }
+    // Reject callback-bearing values before arithmetic. Fallback must see
+    // the original start and the live input, with no borrowed Python calls.
+    if !numeric(start) || !items.iter().all(numeric) {
+        return None;
+    }
+    Some((|| {
+        let mut total = start.clone();
+        let mut remaining = items.iter();
+        if let Object::Int(mut integer) = total {
+            loop {
+                let Some(item) = remaining.next() else {
+                    return Ok(Object::Int(integer));
+                };
+                let small = match item {
+                    Object::Int(value) => Some(*value),
+                    Object::Bool(value) => Some(i64::from(*value)),
+                    _ => None,
+                };
+                if let Some(next) = small.and_then(|value| integer.checked_add(value)) {
+                    integer = next;
+                    continue;
+                }
+                // CPython leaves its integer loop permanently on overflow.
+                // If this addition yields a float, its float loop follows;
+                // later floats reached through generic arithmetic don't.
+                // (A float's is `float(integer) + item`, the machine
+                // int rounded to the nearest double.)
+                total = match item {
+                    Object::Float(value) => Object::Float(integer as f64 + *value),
+                    _ => crate::binary_op(
+                        &Object::Int(integer),
+                        item,
+                        weavepy_compiler::BinOpKind::Add,
+                    )?,
+                };
+                break;
+            }
+        }
+        if let Object::Float(mut high) = total {
+            let mut low = 0.0;
+            for item in remaining {
+                let value = match item {
+                    Object::Float(value) => *value,
+                    Object::Int(value) => *value as f64,
+                    Object::Bool(value) => f64::from(*value),
+                    Object::Long(value) => match value.to_f64() {
+                        Some(value) if value.is_finite() => value,
+                        _ => {
+                            return Err(crate::error::overflow_error(
+                                "int too large to convert to float",
+                            ));
+                        }
+                    },
+                    _ => unreachable!("validated numeric sequence"),
+                };
+                // Neumaier compensation, with the same operation order as
+                // CPython's sum. Don't fold nonfinite compensation into the
+                // result or turn a negative zero into positive zero.
+                let next = high + value;
+                low += if high.abs() >= value.abs() {
+                    (high - next) + value
+                } else {
+                    (value - next) + high
+                };
+                high = next;
+            }
+            if low != 0.0 && low.is_finite() {
+                high += low;
+            }
+            return Ok(crate::object::fresh_float(high));
+        }
+        for item in remaining {
+            total = crate::binary_op(&total, item, weavepy_compiler::BinOpKind::Add)?;
+        }
+        Ok(total)
+    })())
+}
+
 pub(crate) fn sum_numeric_sequence(
     iterable: &Object,
     start: &Object,
@@ -9406,84 +9505,7 @@ pub(crate) fn sum_numeric_sequence(
     if !numeric(start) {
         return None;
     }
-    let accumulate = |items: &[Object]| {
-        // Reject callback-bearing values before arithmetic. Fallback must see
-        // the original start and the live input, with no borrowed Python calls.
-        if !items.iter().all(numeric) {
-            return None;
-        }
-        Some((|| {
-            let mut total = start.clone();
-            let mut remaining = items.iter();
-            if let Object::Int(mut integer) = total {
-                loop {
-                    let Some(item) = remaining.next() else {
-                        return Ok(Object::Int(integer));
-                    };
-                    let small = match item {
-                        Object::Int(value) => Some(*value),
-                        Object::Bool(value) => Some(i64::from(*value)),
-                        _ => None,
-                    };
-                    if let Some(next) = small.and_then(|value| integer.checked_add(value)) {
-                        integer = next;
-                        continue;
-                    }
-                    // CPython leaves its integer loop permanently on overflow.
-                    // If this addition yields a float, its float loop follows;
-                    // later floats reached through generic arithmetic don't.
-                    // (A float's is `float(integer) + item`, the machine
-                    // int rounded to the nearest double.)
-                    total = match item {
-                        Object::Float(value) => Object::Float(integer as f64 + *value),
-                        _ => crate::binary_op(
-                            &Object::Int(integer),
-                            item,
-                            weavepy_compiler::BinOpKind::Add,
-                        )?,
-                    };
-                    break;
-                }
-            }
-            if let Object::Float(mut high) = total {
-                let mut low = 0.0;
-                for item in remaining {
-                    let value = match item {
-                        Object::Float(value) => *value,
-                        Object::Int(value) => *value as f64,
-                        Object::Bool(value) => f64::from(*value),
-                        Object::Long(value) => match value.to_f64() {
-                            Some(value) if value.is_finite() => value,
-                            _ => {
-                                return Err(crate::error::overflow_error(
-                                    "int too large to convert to float",
-                                ));
-                            }
-                        },
-                        _ => unreachable!("validated numeric sequence"),
-                    };
-                    // Neumaier compensation, with the same operation order as
-                    // CPython's sum. Don't fold nonfinite compensation into the
-                    // result or turn a negative zero into positive zero.
-                    let next = high + value;
-                    low += if high.abs() >= value.abs() {
-                        (high - next) + value
-                    } else {
-                        (value - next) + high
-                    };
-                    high = next;
-                }
-                if low != 0.0 && low.is_finite() {
-                    high += low;
-                }
-                return Ok(crate::object::fresh_float(high));
-            }
-            for item in remaining {
-                total = crate::binary_op(&total, item, weavepy_compiler::BinOpKind::Add)?;
-            }
-            Ok(total)
-        })())
-    };
+    let accumulate = |items: &[Object]| sum_numeric_slice(items, start);
     match iterable {
         Object::List(items) => accumulate(&items.borrow()),
         Object::Tuple(items) => accumulate(items),
@@ -18044,10 +18066,17 @@ fn set_native_items(o: &Object) -> Option<Vec<Object>> {
     }
 }
 
+/// `set.union`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_union(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
     if let Some(out) = set_pair_pure(args, crate::setalg::union) {
         return Ok(set_result_like(args.first(), out));
     }
+    crate::object::key_cmp_scope(|| set_union_body(args))?
+}
+
+fn set_union_body(args: &[Object]) -> Result<Object, RuntimeError> {
     // (`a.union(b, c)` of sets, or of a set and dicts: folded over their
     // tables, each key's hash read where it's stored.)
     if args.len() > 2 || matches!(args.get(1), Some(Object::Dict(_))) {
@@ -18069,10 +18098,17 @@ fn set_union(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(set_result_like(args.first(), out))
 }
 
+/// `set.intersection`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_intersection(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
     if let Some(out) = set_pair_pure(args, crate::setalg::intersection) {
         return Ok(set_result_like(args.first(), out));
     }
+    crate::object::key_cmp_scope(|| set_intersection_body(args))?
+}
+
+fn set_intersection_body(args: &[Object]) -> Result<Object, RuntimeError> {
     // An iterable of native values: its items that the set holds, in its
     // order (CPython's `set_intersection` adds the iterable's own item).
     if let [a, other] = args {
@@ -18111,10 +18147,17 @@ fn set_intersection(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(set_result_like(args.first(), acc))
 }
 
+/// `set.difference`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
     if let Some(out) = set_pair_pure(args, crate::setalg::difference) {
         return Ok(set_result_like(args.first(), out));
     }
+    crate::object::key_cmp_scope(|| set_difference_body(args))?
+}
+
+fn set_difference_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let mut acc = match args.first() {
         Some(first) => {
             let mut s = crate::object::SetData::default();
@@ -18132,10 +18175,17 @@ fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(set_result_like(args.first(), acc))
 }
 
+/// `set.symmetric_difference`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_symmetric_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
     if let Some(out) = set_pair_pure(args, crate::setalg::symmetric_difference) {
         return Ok(set_result_like(args.first(), out));
     }
+    crate::object::key_cmp_scope(|| set_symmetric_difference_body(args))?
+}
+
+fn set_symmetric_difference_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let a: crate::object::SetData = match args.first() {
         Some(first) => set_iter_items(first)?.into_iter().collect(),
         None => return Ok(Object::new_set()),
@@ -18164,7 +18214,13 @@ fn set_pair_test(
     crate::setalg::with_sets(a, b, |x, y| crate::setalg::pure(|| f(x, y)))?
 }
 
+/// `set.issubset`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_issubset(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_issubset_body(args))?
+}
+
+fn set_issubset_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let [a, b] = args {
         if let Some(r) = set_pair_test(a, b, crate::setalg::subset) {
             return Ok(Object::Bool(r));
@@ -18178,7 +18234,13 @@ fn set_issubset(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(a.iter().all(|k| b.contains(k))))
 }
 
+/// `set.issuperset`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_issuperset(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_issuperset_body(args))?
+}
+
+fn set_issuperset_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let [a, b] = args {
         if let Some(r) = set_pair_test(b, a, crate::setalg::subset) {
             return Ok(Object::Bool(r));
@@ -18201,7 +18263,13 @@ fn set_issuperset(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(b.iter().all(|k| a.contains(k))))
 }
 
+/// `set.isdisjoint`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_isdisjoint_body(args))?
+}
+
+fn set_isdisjoint_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let this = args.first().unwrap();
     let Some(other) = args.get(1) else {
         return Err(type_error("isdisjoint() expected 1 arg"));
@@ -18276,7 +18344,13 @@ fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(true))
 }
 
+/// `set.intersection_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_intersection_update_body(args))?
+}
+
+fn set_intersection_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Ok(receiver) = set_self(args) {
         settle_set_ops(&receiver);
     }
@@ -18299,7 +18373,13 @@ fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// `set.difference_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_difference_update_body(args))?
+}
+
+fn set_difference_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Ok(receiver) = set_self(args) {
         settle_set_ops(&receiver);
     }
@@ -18345,7 +18425,13 @@ fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// `set.symmetric_difference_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_symmetric_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_symmetric_difference_update_body(args))?
+}
+
+fn set_symmetric_difference_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Ok(receiver) = set_self(args) {
         settle_set_ops(&receiver);
     }

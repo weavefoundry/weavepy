@@ -8421,6 +8421,76 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 94 (2026-12-16) came from a 40-case sweep of class idioms, a
+    27-case sweep of small algorithms and a look at generator
+    expressions. A `str` subclass's concatenation with a `str`
+    (`st.upper() + st`) now takes the payload lane compiled code's
+    `h_binop` already had for lists and tuples, and a slice of a `str`,
+    `list` or `tuple` subclass whose `__getitem__` is the base's slices
+    the payload, where the slice read the class's dictionary first.
+    Instructions, before, after (CPython 3.14): `st.upper() + st` 4,012,
+    1,881 (1,417); a list subclass's slice 1,585, 1,132 (902); a `str`
+    subclass's 1,318, 871 (774); a tuple subclass's 1,310, 859 (796).
+    A list or tuple subclass's explicit `xs.__getitem__(i)`, left from
+    batch 93, now reads the payload's item in place when the class keeps
+    its base's method: 1,399, 799 (767).
+  - `math.gcd` gets a fast half for machine ints, so `reduce(math.gcd,
+    xs)` calls it in place: `math.gcd(a, b)` 698, 605 (818); over five
+    ints 3,805, 2,720 (2,514). `sum()` of a deque of ints or floats adds
+    its items where they are, as it adds a list's: a windowed sum over a
+    `deque(maxlen=...)` 210,732, 171,134 (154,082); five floats 2,154,
+    1,567 (1,767); twenty ints 2,315, 1,764 (2,405).
+  - A slice store with a step (`xs[::4] = [0] * 5`, a sieve's
+    `flags[i*i::i] = ...`) of a list or tuple of plain values replaces
+    the items in place, where it went through the general slice
+    assignment: 6,262, 2,057 (1,747); a sieve to 10,000 142,420, 107,680
+    (116,286).
+  - `list(x + 1 for x in t)` in compiled code registered the caller's
+    frame and called `list` through the general lane, where `tuple(...)`
+    of the same generator expression drained its fast steps in place.
+    Both now drain a fresh generator only the call holds before the
+    frame is registered; steps that stop short (a call in the body) hand
+    what they took to the lane, which resumes the rest: 4,897, 3,675
+    (3,914).
+  - Batch 93 (2026-12-16) came from a 43-case idiom sweep and a 66-case
+    sweep of explicit dunder calls and operators on built-in values and
+    their subclasses. A method load of a native dunder compiled code
+    didn't know left the native code at the load on every pass: a dict
+    subclass's `d.__setitem__(k, v)` or `d.__getitem__(k)` (the class
+    lookup found the base's binding builtin, which `h_load_method` had no
+    arm for), and an exact list's or tuple's `xs.__getitem__(i)` (the
+    builtin value arm read only the leaf method table, which holds no
+    dunders). Both now take the type's own method, the site keeping it
+    by class version or value kind (not a method only the interpreter
+    calls, such as an iterator's `__reduce__`, nor one a `super()` proxy
+    finds). Instructions, before, after (CPython
+    3.14): a dict subclass's `__setitem__` 5,036, 519 (1,069); its
+    `__getitem__` 5,362, 449 (585); a list's `__getitem__` 5,587, 500
+    (748); a tuple's 5,276, 498 (1,100).
+  - A set, frozenset or dict subclass's operator went through the generic
+    dunder call, and compiled code left at the `BINARY_OP`: a class that
+    keeps its base's `__iter__` and the operator's forward and reflected
+    methods (a verdict per class version and operator) now combines as
+    its payload does, a plain set, frozenset or dict, as CPython's
+    `set_or` (`make_new_set_basetype`) and `dict_or` (`PyDict_Copy`)
+    answer. `h_binop` takes it when the keys compare natively; otherwise
+    the frame settles and the operation runs in place, since a key's
+    `__eq__` may run. `S(xs) | ys` 6,088, 1,742 (1,351); `&` 5,924, 1,702
+    (1,311); `-` 5,581, 1,472 (1,111); a frozenset subclass's `|` 6,064,
+    1,688 (1,388); `D(m) | d` 4,839, 1,627 (1,248).
+  - Writing the tests turned up an older bug: a key whose `__eq__` raised
+    made 22 set and dict operations call it and then carry on, the error
+    left parked in the key-comparison state (`|`, `&`, `-`, `^` and their
+    in-place forms, `union` and the other set methods, set `==` and `<=`,
+    dict `|` and `{**a, **b}`), where CPython raises from all of them.
+    Each now runs under `key_cmp_scope`, after its pure attempt, as
+    `set.add` did. A symmetric difference still calls `__eq__` twice more
+    after the failing call before raising. Left: `{} | k` of a dict
+    subclass with its own `keys` and `__iter__` reads the payload, where
+    CPython's merge calls `keys()` (older, and rare); `sorted(words,
+    key=lambda w: (len(w), w))` at 1.22, spread
+    over the compiled leaf's entry (268 instructions of its own per key)
+    and the tuple build.
   - Batch 92 (2026-12-16) came from a sweep of 63 standard-library module
     operations and a survey of which instructions keep the stdlib's 741
     generators off fast steps (the generator's native body run without a
