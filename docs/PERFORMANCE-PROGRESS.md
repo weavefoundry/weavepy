@@ -8421,6 +8421,48 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 92 (2026-12-16) came from a sweep of 63 standard-library module
+    operations and a survey of which instructions keep the stdlib's 741
+    generators off fast steps (the generator's native body run without a
+    switch). A `raise` was one: a body with a check that raises (an
+    argument check before its loop, a bound inside it) took the lazy
+    resume on every item, and one whose check sits before the first
+    `yield` took it on every first resume. `RAISE_VARARGS` now joins the
+    instructions a fast step admits: without a running activation
+    `h_raise` leaves the raise untouched, so a step that reaches it stops
+    there and the general resume raises. Instructions, before, after
+    (CPython 3.14): `list()` of a ten-item generator whose loop checks
+    and raises 6,703, 5,563 (5,868); a `for` loop over it 10,245, 7,777
+    (4,410); `list()` of a three-item bit walk with an argument check
+    before its loop 4,712, 3,788 (3,427). The rest of the sweep reads
+    1.0 to 1.4 at steady state; its worst rows came from warm-up (a
+    dataclass with a `default_factory` field reads 1.74 over 3,000 calls
+    but 1.34 from 30,000, when its leaf plan has compiled) or from
+    costs already recorded as flat (a three-generator chain behind
+    `list(flag)` 2.21, `heapq.merge` 1.94, generator creation 2.0, and
+    frame registration behind `except ... as e` when `e` is used, 2.06).
+    Store instructions (`STORE_ATTR`, `STORE_SUBSCR`) admitted the same
+    way made no difference and were left out. The sweep's `groupby` row
+    led to `list(g)` of a group whose key reads one part of each item
+    (`key=itemgetter(0)`, `attrgetter("x")`, `lambda t: t[0]`): it missed
+    the whole-group drain, which took only groups without a key, and went
+    through `list()`'s general collection, the key resolved and called
+    for each item. The drain now scans the rest of such a group over a
+    list or tuple cursor, reading each key as the part it names and
+    comparing it natively, and takes the group at once, leaving the next
+    group's first item current as CPython's step does; a key read that
+    needs the full call, a key that compares by running code or an end
+    whose release could run code leaves the group, untouched, to the
+    general path. `[(k, list(g)) for k, g in groupby(pairs,
+    key=itemgetter(0))]` over six pairs in three groups went from 17,604
+    to 12,574 instructions (CPython 9,053), and with `key=lambda t: t[0]`
+    from 17,879 to 12,928 (CPython 11,810). A filtered `warnings.warn`
+    read the 3.14 `_warnings_context` variable on every call by loading
+    its `get` method and calling it through the general call, where C's
+    `_warnings` reads it with `PyContextVar_Get`; an exact `ContextVar`
+    is now read natively (`warn("x", DeprecationWarning)` under
+    `simplefilter("ignore")` 6,463 to 5,042 instructions, CPython 4,699;
+    with `stacklevel=2` 7,381 to 5,958, CPython 6,250).
   - Batch 90 (2026-12-16) came from the event loop's turn and a sweep of
     standard-library helpers. `select.poll` kept its registrations in a
     table hashed with SipHash and its handle in the instance's

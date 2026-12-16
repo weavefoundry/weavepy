@@ -121,6 +121,11 @@ fn op_native(code: &CodeObject, pc: usize) -> bool {
     match ins.op {
         OpCode::BuildTuple => (1..=3).contains(&ins.arg),
         OpCode::UnaryOp => ins.arg <= 3,
+        // (`h_raise` leaves a raise to the core loop untouched without a
+        // running activation: the step stops there, and the general
+        // resume raises. A cold check's `raise` kept whole bodies, or
+        // their first resumes, off fast steps.)
+        OpCode::RaiseVarargs => (1..=2).contains(&ins.arg),
         op => matches!(
             op,
             OpCode::LoadDeref
@@ -756,7 +761,7 @@ fn reach_supported(code: &CodeObject, starts: &[usize], native: bool, stop_at_yi
         }
         let arg = ins.arg as usize;
         match ins.op {
-            OpCode::ReturnValue | OpCode::Reraise => {}
+            OpCode::ReturnValue | OpCode::Reraise | OpCode::RaiseVarargs => {}
             OpCode::YieldValue if stop_at_yield => {}
             OpCode::JumpForward => work.push(p + 1 + arg),
             OpCode::JumpBackward => work.push((p + 1).saturating_sub(arg)),

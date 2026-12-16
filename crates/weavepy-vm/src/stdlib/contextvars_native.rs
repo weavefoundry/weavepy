@@ -505,6 +505,25 @@ fn not_applicable(method: &str, cls: &str, obj: &Object) -> RuntimeError {
     ))
 }
 
+/// `var.get(default)` of an exact `ContextVar`, read natively as C's
+/// `PyContextVar_Get` reads it: `None` for anything else (the caller's
+/// general call).
+pub(crate) fn get_exact(var: &Object, default: &Object) -> Option<Result<Object, RuntimeError>> {
+    let Object::Instance(i) = var else {
+        return None;
+    };
+    let exact = i
+        .cls_raw()
+        .native_ext
+        .get()
+        .and_then(|e| e.downcast_ref::<State>())
+        .is_some_and(|st| std::ptr::eq(i.cls_raw(), Rc::as_ptr(&st.var_cls)));
+    if !exact {
+        return None;
+    }
+    Some(var_get(&[var.clone(), default.clone()]))
+}
+
 /// `ContextVar.get([default])`.
 fn var_get(args: &[Object]) -> Result<Object, RuntimeError> {
     // (An exact `ContextVar`'s class state borrowed in place, as

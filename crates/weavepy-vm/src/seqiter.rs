@@ -5832,6 +5832,106 @@ fn grouper_drain(l: &Rc<PyLazyIter>, out: &mut Vec<Object>) -> bool {
     }
 }
 
+/// `list(g)` of a `groupby` group `l` whose key reads one part of each
+/// item (`itemgetter(0)`, `attrgetter("x")`, `lambda t: t[0]`, or no key
+/// function) over a plain list or tuple cursor: the rest of the group
+/// scanned first, each key read and compared natively, then taken at once,
+/// the next group's first item left as the groupby's current value and
+/// key, as `_grouper_next` leaves them one step at a time. `None`, nothing
+/// touched, when any step can't be taken so (a key read that needs the
+/// full call, a key that compares only by running code, an end whose
+/// release could run code).
+fn grouper_drain_parts(l: &Rc<PyLazyIter>) -> Option<Vec<Object>> {
+    // SAFETY: nothing below runs code (keys are read and compared
+    // natively, and what's released is held elsewhere); each view ends
+    // before return.
+    let Some(LazyIterKind::Grouper { parent, tgtkey }) = (unsafe { l.state.peek() }) else {
+        return None;
+    };
+    let (parent, tgtkey) = (parent.clone(), tgtkey.clone());
+    // SAFETY: as above (the parent's distinct cell).
+    let Some(LazyIterKind::GroupBy {
+        source,
+        keyfunc,
+        currkey,
+        currvalue,
+        currgrouper,
+        ..
+    }) = (unsafe { parent.state.peek_mut() })
+    else {
+        return None;
+    };
+    let Object::Iter(c) = &*source else {
+        return None;
+    };
+    if !currgrouper
+        .as_ref()
+        .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(l)))
+    {
+        return None;
+    }
+    let shape = match &*keyfunc {
+        Object::None => None,
+        Object::Instance(i) => Some(Interpreter::getter_part(i)?),
+        Object::Function(f) => Some(crate::lambda_part(f)?),
+        _ => return None,
+    };
+    // The value a step left current: the group's, or the next one's (the
+    // group already over).
+    let held = match (&*currvalue, &*currkey) {
+        (Some(v), Some(k)) => {
+            if !native_key_eq(&tgtkey, k)? {
+                return Some(Vec::new());
+            }
+            Some(crate::clone_hot(v))
+        }
+        (None, _) => None,
+        (Some(_), None) => return None,
+    };
+    let quiet_end = quiet_source(source);
+    // SAFETY: as above (the cursor's distinct cell).
+    let cur = unsafe { c.peek_mut() }?;
+    let (xs, i) = seq_cursor(cur)?;
+    let rest = xs.get(*i..)?;
+    let mut out = Vec::with_capacity(rest.len().min(16) + 1);
+    out.extend(held);
+    let mut next = None;
+    for (n, x) in rest.iter().enumerate() {
+        let key = match &shape {
+            None => crate::clone_hot(x),
+            Some(s) => crate::part_value(s, x)?,
+        };
+        if native_key_eq(&tgtkey, &key)? {
+            out.push(crate::clone_hot(x));
+        } else {
+            next = Some((crate::clone_hot(x), key, n + 1));
+            break;
+        }
+    }
+    // (The source's end lets the cursor go, as the general step's end
+    // does, which must run nothing.)
+    if next.is_none() && !quiet_end {
+        return None;
+    }
+    // Committed: the cursor past what was read, the held value and its key
+    // taken, the next group's first item made current.
+    *i += next.as_ref().map_or(rest.len(), |&(_, _, n)| n);
+    let old = if currvalue.is_some() {
+        (currvalue.take(), currkey.take())
+    } else {
+        (None, None)
+    };
+    match next {
+        Some((v, k, _)) => {
+            *currvalue = Some(v);
+            *currkey = Some(k);
+        }
+        None => exhaust_cursor(source),
+    }
+    drop(old);
+    Some(out)
+}
+
 /// `zip`'s items over sources that are all list or tuple iterators, or
 /// iterators of dicts, dict views and sets unchanged since they were made
 /// (not `strict`, nothing held back), drained in one pass: as many tuples
@@ -7445,6 +7545,11 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
             // (Unreachable by the check; what was taken is kept.)
             debug_assert!(false, "a checked group's drain stopped");
+        }
+        if Rc::ptr_eq(cls, &bt.list_) {
+            if let Some(out) = grouper_drain_parts(l) {
+                return Some(Object::new_list(out));
+            }
         }
     }
     // `list(map(T, xs))` and `tuple(map(T, xs))` of a builtin type whose
