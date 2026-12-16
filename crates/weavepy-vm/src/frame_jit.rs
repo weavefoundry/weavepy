@@ -20132,6 +20132,34 @@ unsafe extern "C" fn h_unary_dunder(
         }
         let (pc, slot) = (pc as usize, slot as usize);
         let kind = (&(&*code).instructions)[pc].arg;
+        // A native number (a big int, a complex: the site marks itself for
+        // these too, which the inline arms leave to the interpreter, and a
+        // small int or float when the site mixes them): the operation in
+        // place, its result at `slot`. A `~` of a bool warns, so it's left
+        // to the interpreter, as is anything the operation refuses.
+        let at = st.stack.add(slot);
+        if matches!(
+            &*at,
+            Object::Int(_)
+                | Object::Long(_)
+                | Object::Float(_)
+                | Object::Complex(_)
+                | Object::Bool(_)
+        ) {
+            let op = match kind {
+                0 => crate::UnaryKind::Pos,
+                1 => crate::UnaryKind::Neg,
+                3 if !matches!(&*at, Object::Bool(_)) => crate::UnaryKind::Invert,
+                _ => return CALL_DECLINED,
+            };
+            return match crate::unary_op(&*at, op) {
+                Ok(r) => {
+                    crate::drop_hot(std::mem::replace(&mut *at, r));
+                    0
+                }
+                Err(_) => CALL_DECLINED,
+            };
+        }
         // A native operator method's pure half (a `timedelta`'s, a
         // `Decimal`'s) in place, its result at `slot`.
         if droppable(&*st.stack.add(slot)) {

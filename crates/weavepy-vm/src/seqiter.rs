@@ -8782,6 +8782,12 @@ fn plain_elem_order(x: &Object, y: &Object) -> Option<std::cmp::Ordering> {
 pub(crate) fn abs_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(match args {
         [Object::Int(i)] => Object::Int(i.checked_abs()?),
+        // A big int: itself when it's already positive (CPython's
+        // `long_abs` hands back the same object), else its negation.
+        [Object::Long(b)] if b.sign() == num_bigint::Sign::Minus => {
+            Object::int_from_bigint(-(**b).clone())
+        }
+        [Object::Long(b)] => Object::Long(b.clone()),
         [Object::Float(f)] => Object::Float(f.abs()),
         [Object::Bool(b)] => Object::Int(i64::from(*b)),
         // A complex number's magnitude (its overflow is the full path's).

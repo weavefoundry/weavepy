@@ -3537,6 +3537,12 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     if let Object::Long(b) = &args[0] {
         long_str_limit_check(b)?;
+        // (Its digits are ASCII: no bridging scan.)
+        if args.len() == 1 {
+            return Ok(Object::Str(SharedStr::from_ascii(
+                &crate::object::bigint_decimal(b),
+            )));
+        }
     }
     // `str(object, encoding[, errors])` decodes a bytes-like object,
     // equivalent to `object.decode(encoding, errors)`. CPython's
@@ -3669,6 +3675,9 @@ fn b_repr(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     if let Object::Long(b) = v {
         long_str_limit_check(b)?;
+        return Ok(Object::Str(SharedStr::from_ascii(
+            &crate::object::bigint_decimal(b),
+        )));
     }
     Ok(Object::from_str(v.repr()))
 }
@@ -11238,6 +11247,71 @@ fn radix_str(i: i64, letter: u8, shift: u32) -> Object {
     Object::Str(SharedStr::from_ascii(text))
 }
 
+/// `hex()`, `oct()` or `bin()` of a big int (`shift` bits a digit): the
+/// magnitude's 64-bit limbs streamed from the top through a bit
+/// accumulator, each digit written straight into a buffer sized for them
+/// all, where the formatter made a byte for every digit and mapped them
+/// into a string after.
+fn big_radix_str(b: &num_bigint::BigInt, letter: u8, shift: u32) -> Object {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mag = b.magnitude();
+    let bits = mag.bits();
+    let shift64 = u64::from(shift);
+    let ndig = bits.div_ceil(shift64).max(1);
+    let mut out: Vec<u8> = Vec::with_capacity(ndig as usize + 3);
+    if b.is_negative() {
+        out.push(b'-');
+    }
+    out.push(b'0');
+    out.push(letter);
+    if bits == 0 {
+        out.push(b'0');
+    } else if 64 % shift == 0 {
+        // (Hex and binary: each limb holds whole digits, so each is
+        // written from its own limb into its place.)
+        let per = (64 / shift) as usize;
+        let mask = (1u64 << shift) - 1;
+        let nlimbs = mag.iter_u64_digits().len();
+        let top_digits = ndig as usize - per * (nlimbs - 1);
+        let start = out.len();
+        out.resize(start + ndig as usize, b'0');
+        let mut limbs = mag.iter_u64_digits().rev();
+        let top = limbs.next().unwrap_or(0);
+        let (head, rest) = out[start..].split_at_mut(top_digits);
+        for (k, c) in head.iter_mut().rev().enumerate() {
+            *c = DIGITS[((top >> (k as u32 * shift)) & mask) as usize];
+        }
+        for (chunk, limb) in rest.chunks_exact_mut(per).zip(limbs) {
+            for (k, c) in chunk.iter_mut().rev().enumerate() {
+                *c = DIGITS[((limb >> (k as u32 * shift)) & mask) as usize];
+            }
+        }
+    } else {
+        let mask = (1u128 << shift) - 1;
+        let mut limbs = mag.iter_u64_digits().rev();
+        let top = limbs.next().unwrap_or(0);
+        // The top limb's significant bits, with the leading zeros that
+        // round the whole up to a multiple of `shift` counted above them.
+        let top_bits = bits - 64 * (mag.iter_u64_digits().len() as u64 - 1);
+        let mut acc = u128::from(top);
+        let mut nacc = (top_bits + (ndig * shift64 - bits)) as u32;
+        loop {
+            while nacc >= shift {
+                nacc -= shift;
+                out.push(DIGITS[((acc >> nacc) & mask) as usize]);
+            }
+            let Some(limb) = limbs.next() else {
+                break;
+            };
+            acc = ((acc & ((1u128 << nacc) - 1)) << 64) | u128::from(limb);
+            nacc += 64;
+        }
+    }
+    // SAFETY: only ASCII digits, letters and signs were written.
+    let text = unsafe { std::str::from_utf8_unchecked(&out) };
+    Object::Str(SharedStr::from_ascii(text))
+}
+
 /// `hex(i)`, `oct(i)` and `bin(i)`'s leaf halves: an exact int, big int
 /// or bool, formatted in place. Anything else (`__index__` may run code)
 /// takes the full path.
@@ -11266,14 +11340,7 @@ pub(crate) fn bin_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
 fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
     match only(args, "hex")? {
         Object::Int(i) => Ok(radix_str(*i, b'x', 4)),
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0x{:x}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0x{inner:x}")))
-            }
-        }
+        Object::Long(b) => Ok(big_radix_str(b, b'x', 4)),
         Object::Bool(b) => Ok(Object::from_str(format!("0x{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`), full-width:
         // a `np.uint64` above `i64::MAX` still formats.
@@ -11284,14 +11351,7 @@ fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
 fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
     match only(args, "oct")? {
         Object::Int(i) => Ok(radix_str(*i, b'o', 3)),
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0o{:o}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0o{inner:o}")))
-            }
-        }
+        Object::Long(b) => Ok(big_radix_str(b, b'o', 3)),
         Object::Bool(b) => Ok(Object::from_str(format!("0o{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`).
         other => b_oct(&[coerce_index_object(other)?]),
@@ -11301,14 +11361,7 @@ fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
 fn b_bin(args: &[Object]) -> Result<Object, RuntimeError> {
     match only(args, "bin")? {
         Object::Int(i) => Ok(radix_str(*i, b'b', 1)),
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0b{:b}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0b{inner:b}")))
-            }
-        }
+        Object::Long(b) => Ok(big_radix_str(b, b'b', 1)),
         Object::Bool(b) => Ok(Object::from_str(format!("0b{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`), full-width.
         other => b_bin(&[coerce_index_object(other)?]),

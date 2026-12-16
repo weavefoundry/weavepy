@@ -17154,13 +17154,22 @@ pub(crate) fn bigint_decimal(b: &BigInt) -> String {
     };
     use std::fmt::Write as _;
     let _ = write!(s, "{top}");
+    // (Two digits a division, from a table of the pairs.)
+    const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
     let mut buf = [b'0'; 9];
     for &d in rest.iter().rev() {
         let mut v = d;
-        for slot in buf.iter_mut().rev() {
-            *slot = b'0' + (v % 10) as u8;
-            v /= 10;
+        for at in [7usize, 5, 3, 1] {
+            let p = (v % 100) as usize * 2;
+            buf[at] = PAIRS[p];
+            buf[at + 1] = PAIRS[p + 1];
+            v /= 100;
         }
+        buf[0] = b'0' + v as u8;
         // SAFETY: ASCII digits.
         s.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
     }

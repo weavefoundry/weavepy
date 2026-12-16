@@ -8421,6 +8421,29 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 88 (2026-12-16) came from the big-int operations in the
+    everyday battery's `bigint_ops` case. Compiled code left a unary
+    `-`, `+` or `~` of a big int to the interpreter, since its inline
+    arms take only small ints and floats; a site that has seen a big int
+    or a complex now computes the operation in a helper call, and takes
+    small ints and floats there too when the site mixes them. `abs()` of
+    a big int joins its leaf half, handing back the same object when the
+    value is already positive, as CPython's `long_abs` does. A big int's
+    floor division or modulo by a machine int of up to 32 bits divides
+    the magnitude's copy by the single digit in place, and finds the
+    remainder a 32-bit digit at a time, where promoting the divisor ran
+    the general signed division over two more copies. `hex()` and
+    `bin()` of a big int write each limb's digits straight into a
+    presized buffer, and `oct()` streams the limbs through a bit
+    accumulator, where the formatter made a byte for each digit and
+    mapped them into a string after. And `str()` and `repr()` of a big
+    int write its base-`10**9` digits in pairs from a table and skip the
+    scan for bridged surrogates, its text being ASCII. Instructions,
+    before, after (CPython 3.14), for a 634-bit value: `-n` 1,323, 516
+    (470); `~n` 1,388, 590 (662); `+n` 1,072, 207 (264); `abs(n)` 1,443,
+    621 (530); `n % 1000007` 1,063, 747 (646); `n // 7` 1,224, 927 (864);
+    `hex(n)` 4,112, 2,403 (2,737); `bin(n)` 11,152, 6,596 (5,830);
+    `oct(n)` 6,931, 5,169 (3,282); `str(n)` 9,563, 6,941 (7,479).
   - Batch 87 (2026-12-16) came from sweeps of regular expression shapes,
     hashing, serialization and numeric modules. In the regular
     expression engine, a case-insensitive set repeated (`[a-z]+` under

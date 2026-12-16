@@ -45235,6 +45235,19 @@ impl Interpreter {
                     let g = frame.globals.clone();
                     Object::Bool(!self.obj_truthy(&v, &g)?)
                 } else {
+                    // (Compiled code computes a big int's or a complex's
+                    // `-`, `+` and `~` itself at a site known to see one:
+                    // its inline arms take only small ints and floats.)
+                    if matches!(v, Object::Long(_) | Object::Complex(_))
+                        && !matches!(kind, UnaryKind::Not)
+                    {
+                        if let Some(ext) = code_vm_ext_existing(&frame.code) {
+                            let pc = cache_pc as usize;
+                            if !instance_site(ext, pc) {
+                                instance_site_note(ext, frame.code.instructions.len(), pc);
+                            }
+                        }
+                    }
                     unary_op(&v, kind)?
                 };
                 frame.push(r);
@@ -53998,6 +54011,13 @@ impl Interpreter {
         }
         if let Some(text) = crate::object::native_scalar_repr(v) {
             return Ok(text);
+        }
+        // (A big int's digits are ASCII: no bridging scan.)
+        if let Object::Long(b) = v {
+            crate::builtins::long_str_limit_check(b)?;
+            return Ok(Object::Str(SharedStr::from_ascii(
+                &crate::object::bigint_decimal(b),
+            )));
         }
         if let Object::Instance(inst) = v {
             if let Some(s) = Self::str_payload(inst) {
@@ -110897,6 +110917,41 @@ fn core_bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, Runti
     bignum_op(a, b, op)
 }
 
+/// `x // y` (`floor`) or `x % y` of a big int over a nonzero machine int
+/// of up to 32 bits, with Python's floor semantics. The remainder is the
+/// magnitude reduced a 32-bit digit at a time in machine arithmetic, and
+/// the quotient the magnitude's copy divided by the single digit in
+/// place, where promoting both sides copied the big value twice more and
+/// ran the general signed division.
+fn long_div_small(x: &num_bigint::BigInt, y: i64, floor: bool) -> Object {
+    use num_bigint::{BigInt, Sign};
+    let m = y.unsigned_abs();
+    debug_assert!(m != 0 && u32::try_from(m).is_ok());
+    // The signs differ: the quotient rounds down past zero, and the
+    // remainder takes the divisor's sign.
+    let differ = (x.sign() == Sign::Minus) != (y < 0);
+    let rem = || {
+        x.magnitude()
+            .iter_u32_digits()
+            .rev()
+            .fold(0u64, |r, d| ((r << 32) | u64::from(d)) % m)
+    };
+    if floor {
+        let mut mag = x.magnitude().clone() / m;
+        if differ && rem() != 0 {
+            mag += 1u32;
+        }
+        let sign = if differ { Sign::Minus } else { Sign::Plus };
+        return Object::int_from_bigint(BigInt::from_biguint(sign, mag));
+    }
+    let r = rem();
+    if r == 0 {
+        return Object::Int(0);
+    }
+    let t = (if differ { m - r } else { r }) as i64;
+    Object::Int(if y < 0 { -t } else { t })
+}
+
 fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeError> {
     use BinOpKind as B;
 
@@ -110935,6 +110990,13 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         (Object::Int(y), Object::Long(x), B::BitAnd) if *y >= 0 && !x.is_negative() => {
             let low = x.iter_u64_digits().next().unwrap_or(0);
             return Ok(Object::Int((low & *y as u64) as i64));
+        }
+        // (A big value over a divisor of up to 32 bits: `n % 1000007`,
+        // `n // 7`.)
+        (Object::Long(x), Object::Int(y), B::Mod | B::FloorDiv)
+            if *y != 0 && u32::try_from(y.unsigned_abs()).is_ok() =>
+        {
+            return Ok(long_div_small(x, *y, matches!(op, B::FloorDiv)));
         }
         _ => {}
     }
