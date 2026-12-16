@@ -5937,14 +5937,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn emit_int_bitop(&mut self, op: BitOp) {
-        let (b, _) = self.pop();
-        let (a, _) = self.pop();
+        let (b, tb) = self.pop();
+        let (a, ta) = self.pop();
         let r = match op {
             BitOp::And => self.b.ins().band(a, b),
             BitOp::Or => self.b.ins().bor(a, b),
             BitOp::Xor => self.b.ins().bxor(a, b),
         };
-        self.vstack.push((r, JitType::Int));
+        // (Two bools' lanes, 0 or 1, give a bool's: Python's `bool & bool`.)
+        let ty = if ta == JitType::Bool && tb == JitType::Bool {
+            JitType::Bool
+        } else {
+            JitType::Int
+        };
+        self.vstack.push((r, ty));
     }
 
     fn emit_float_arith(&mut self, kind: ArithKind, pc: u32) {

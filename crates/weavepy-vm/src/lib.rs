@@ -4786,6 +4786,8 @@ impl Interpreter {
                 RuntimeError::PyException(exc) => exc,
                 other => return Err(other),
             };
+            // (Older callers' shells first, as for any push.)
+            self.flush_pending_callers();
             let shell = self.push_frame_shell(frame);
             let handled = self.handle_exception(frame, exc);
             self.pop_frame_shell();
@@ -64042,7 +64044,13 @@ impl Interpreter {
             // inner generator sees `f_back` chain through it
             // (`check_stack_names` expects ['f', 'g']). A cheap shell
             // suffices — materialisation (and `back` linking) happens
-            // lazily if anything introspects the stack (RFC 0058).
+            // lazily if anything introspects the stack (RFC 0058). The
+            // callers still waiting on the pending list are older: their
+            // shells go on the spine first, or a walk during the throw
+            // would push them above this one, and the pop below would take
+            // a caller's (whose frame `traceback.clear_frames` then wiped
+            // as not executing).
+            self.flush_pending_callers();
             self.push_frame_shell(&mut frame);
             let inner_result = self.throw_into_subiter(&sub_iter, exc.clone());
             self.pop_frame_shell();
@@ -101976,8 +101984,9 @@ fn container_init_call(b: &crate::object::BuiltinFn, recv: &Object) -> bool {
 /// payload (a dict's routes through the dispatch) and not an exception
 /// (see [`exception_init_call`]), so its body runs directly.
 fn native_init_call(b: &crate::object::BuiltinFn, recv: &Object) -> bool {
+    // (One that takes keywords too, `socket.__init__` called unbound by
+    // `socket.socket`'s own, runs its positional body as the call would.)
     b.name == "__init__"
-        && b.call_kw.is_none()
         && matches!(recv, Object::Instance(i) if i.native.get().is_none()
             && i.c_body.get() == 0
             && !i.cls_raw().flags.is_exception)
@@ -102225,6 +102234,7 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "_ThreadHandle"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
+            | "is_finalizing"
             // struct
             | "pack" | "unpack" | "calcsize"
             // functools (whose callbacks run through reentrant calls)
@@ -102243,6 +102253,10 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // asyncio (`gather` reads the running loop's current task; the
             // running loop is a thread-local read)
             | "current_task" | "get_running_loop" | "_get_running_loop"
+            // an event loop's construction (its selector's `select.poll()`,
+            // its self-pipe's `socketpair`, its clock's resolution, its
+            // child watcher's pidfd probe)
+            | "poll" | "socketpair" | "get_clock_info" | "pidfd_open"
             // json's accelerators: a decoder's `scan_once` and an encoder's
             // `_iterencode` (which may call `object_hook`, `default` and the
             // like, through the interpreter's reentrant calls)

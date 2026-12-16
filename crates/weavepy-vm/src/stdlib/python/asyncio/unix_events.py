@@ -70,8 +70,10 @@ class _UnixSelectorEventLoop(selector_events.BaseSelectorEventLoop):
     def close(self):
         super().close()
         if not sys.is_finalizing():
-            for sig in list(self._signal_handlers):
-                self.remove_signal_handler(sig)
+            # WeavePy: the loop lives in a helper, so this body, called once
+            # per loop with the loop rarely run, compiles at once.
+            if self._signal_handlers:
+                self._remove_signal_handlers()
         else:
             if self._signal_handlers:
                 warnings.warn(f"Closing the loop {self!r} "
@@ -80,6 +82,10 @@ class _UnixSelectorEventLoop(selector_events.BaseSelectorEventLoop):
                               ResourceWarning,
                               source=self)
                 self._signal_handlers.clear()
+
+    def _remove_signal_handlers(self):
+        for sig in list(self._signal_handlers):
+            self.remove_signal_handler(sig)
 
     def _process_self_data(self, data):
         for signum in data:

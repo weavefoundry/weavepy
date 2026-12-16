@@ -8421,6 +8421,73 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 90 (2026-12-16) came from the event loop's turn and a sweep of
+    standard-library helpers. `select.poll` kept its registrations in a
+    table hashed with SipHash and its handle in the instance's
+    `__dict__`, which made the dict non-split, so each `p.poll` method
+    load missed its cache; the table now hashes with FxHash and the
+    handle sits in a hidden slot. A `poll()` with a zero timeout, which
+    an event loop makes on every turn with callbacks ready, runs its one
+    non-blocking call without releasing the GIL while no thread waits
+    for it, and skips the deadline arithmetic. Compiled code's `await`
+    of a native future or task takes its iterator directly, and the
+    `SEND` after it steps that iterator in place. A comparison's result
+    used as an operand (`a | (a*a*m != n)`, `statistics`' integer
+    square root) sent the frame JIT's code to the interpreter, since a
+    statically known `bool` operand always exited; it now counts as its
+    int value, and `bool & bool` and its kin compute a `bool` in line,
+    in the helper behind them and on tier 2's typed lanes, which had
+    run them as generic operations. And `for a, b in map(f, xs)` tried
+    every pair lane (`zip`, `enumerate`, `groupby`, generators) at each
+    step before the map's own step; a map or starmap now goes to it at
+    once. Making an event loop was 2.1 times CPython's cost. A poll
+    object's `__del__`, which only drops its registration, made each
+    `select.poll()` run a finalizer; its release now drops the
+    registration and skips it. `select.poll`, `socket.socketpair`,
+    `time.get_clock_info`, `os.pidfd_open` and `sys.is_finalizing` join
+    the natives compiled code calls in place,
+    as does a native `__init__` that takes keywords called unbound
+    (`socket.socket`'s own `__init__` calls `_socket.socket`'s). A
+    socket's attributes are stored and read under interned keys, its
+    methods check their receiver's class by pointer without cloning it,
+    and the socket registry hashes with FxHash. A closed socket whose
+    class keeps the native `__del__` dies without queueing it, as poll
+    objects now do; that finalizer did nothing for a closed socket but
+    cost about 1,500 instructions to run. And
+    `os.pidfd_open` exists on Linux, as in CPython, so asyncio's loops
+    there watch child processes through pidfds rather than a thread per
+    child. A Unix loop's `close()` moves its loop over signal handlers
+    into a helper: called once per loop, with no handlers to remove, its
+    body otherwise ran interpreted for thousands of calls, its loop
+    holding it back from the frame JIT. Three bugs surfaced along the
+    way. A zero timeout's single
+    pass retried on an error, so a kqueue applied its changes twice and
+    reported no error for a bad descriptor. And a `throw()` into a
+    delegating generator or coroutine (cancelling a task that awaits)
+    pushed the outer frame's shell without first giving shells to the
+    callers waiting on a native call (`Context.run`), so a stack walk
+    during the throw put theirs above it and the pop took a caller's;
+    `traceback.clear_frames` then wiped the running caller's locals.
+    And `os.fork()` could copy the allocator's arena lock while the
+    frame JIT's worker held it, mid-compile, so the child's first fresh
+    page waited forever (a forkserver's child hung in about one run of
+    `test_multiprocessing_forkserver.test_misc` in three); the batch only
+    moved which code compiled there, and when. Now `os.fork()` lets the
+    compiles already handed over finish, keeps the worker from its next
+    step until the fork is done, and gives up waiting after two seconds.
+    Instructions, before, after (CPython 3.14): `p.poll(0)` 3,131,
+    1,260 (1,162); `PollSelector.select(0)` 4,826, 2,954 (2,579);
+    `await asyncio.sleep(0)` 22,807, 20,996 (16,148); `create_task()`
+    and its await 46,760, 41,670 (35,390); `gather` of ten coroutines
+    149,190, 142,070 (119,720); `a | (a*a*m != n)` in a function 3,208,
+    1,701 (1,869); `t & u` of two bool locals 649, 216 (279) in the
+    frame JIT's code; `for a, b in map(f, xs)` over ten items 19,834,
+    16,984 (9,431); `statistics.stdev` of ten ints 156,260, 151,926
+    (130,376); `select.poll()` 8,358, 1,722 (974); a socket's creation
+    and close 17,668, 8,686 (4,096); `socketpair()` and closing both
+    18,416, 8,867 (4,239); `asyncio.new_event_loop().close()` 187,185,
+    123,427 (87,960); `asyncio.run()` of an empty coroutine 484,602,
+    414,573 (282,822).
   - Batch 89 (2026-12-16) came from `asyncio` sweeps. A compiled
     caller's await of a coroutine function runs the body on the frame
     JIT's code in place, but it refused a body with a loop that doesn't

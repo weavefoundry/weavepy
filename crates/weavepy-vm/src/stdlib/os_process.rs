@@ -103,6 +103,14 @@ pub(super) fn register(d: &mut DictData) {
         // `sched_yield` is `HAVE_SCHED_H` surface — absent on Windows.
         reg!("sched_yield", os_sched_yield);
 
+        // `pidfd_open` is Linux's (asyncio's child watcher polls the
+        // descriptor where the kernel has the call: `can_use_pidfd`).
+        #[cfg(target_os = "linux")]
+        {
+            reg_kw!("pidfd_open", os_pidfd_open);
+            con!("PIDFD_NONBLOCK", i64::from(libc::O_NONBLOCK));
+        }
+
         // --- W* / wait option constants ---
         con!("WUNTRACED", i64::from(WUNTRACED));
         con!("WCONTINUED", i64::from(WCONTINUED));
@@ -484,9 +492,15 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
     // partially initialized modules (test_fork1
     // test_threaded_import_lock_fork).
     crate::stdlib::imp_mod::import_lock_acquire();
+    // The frame JIT's worker stands still across the fork, holding no
+    // allocator lock for the child to inherit.
+    #[cfg(feature = "jit")]
+    crate::frame_jit::background::quiesce_for_fork();
     // SAFETY: `fork(2)`. In the child only this thread survives; we run the
     // registered after-in-child handlers (CPython's `PyOS_AfterFork_Child`).
     let pid = unsafe { libc::fork() };
+    #[cfg(feature = "jit")]
+    crate::frame_jit::background::fork_done();
     if pid < 0 {
         let _ = crate::stdlib::imp_mod::import_lock_release();
         run_atfork(AtForkPhase::Parent);
@@ -1402,6 +1416,54 @@ wmacro!(w_coredump, bool, WCOREDUMP);
 // ---------------------------------------------------------------------------
 // process groups / sessions
 // ---------------------------------------------------------------------------
+
+/// `os.pidfd_open(pid, flags=0)`: a file descriptor referring to the
+/// process `pid` (close-on-exec, as the kernel makes it), with CPython's
+/// argument errors.
+#[cfg(target_os = "linux")]
+fn os_pidfd_open(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let vals = crate::stdlib::asyncio_mod::clinic_args(
+        "pidfd_open",
+        args,
+        kwargs,
+        &["pid", "flags"],
+        2,
+        1,
+    )?;
+    let index = |o: &Object| match crate::builtins::try_coerce_index_i64(o) {
+        Some(r) => r,
+        None => Err(type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            o.type_name()
+        ))),
+    };
+    let pid = index(vals[0].as_ref().expect("required"))?;
+    let pid = libc::pid_t::try_from(pid).map_err(|_| {
+        crate::error::overflow_error(if pid < 0 {
+            "Python int too small to convert to C int"
+        } else {
+            "Python int too large to convert to C int"
+        })
+    })?;
+    let flags = match &vals[1] {
+        Some(o) => {
+            let v = index(o)?;
+            if v < 0 {
+                return Err(value_error("Cannot convert negative int"));
+            }
+            libc::c_uint::try_from(v).map_err(|_| {
+                crate::error::overflow_error("Python int too large to convert to C unsigned int")
+            })?
+        }
+        None => 0,
+    };
+    // SAFETY: a plain system call on two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
+    if fd < 0 {
+        return Err(last_os_err());
+    }
+    Ok(Object::Int(fd as i64))
+}
 
 #[cfg(unix)]
 fn os_setsid(_args: &[Object]) -> Result<Object, RuntimeError> {

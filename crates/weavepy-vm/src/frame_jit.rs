@@ -3281,7 +3281,7 @@ unsafe extern "C" fn h_binop_num(st: *mut State, site: *const BinopSite) -> u32 
         let s = &*site;
         if !matches!(
             &*(*st).stack.add(s.slot as usize),
-            Object::Int(_) | Object::Float(_)
+            Object::Int(_) | Object::Float(_) | Object::Bool(_)
         ) {
             return left(st, s.pc + 1, s.pc, s.slot as usize + 1);
         }
@@ -7002,6 +7002,18 @@ unsafe extern "C" fn h_for_iter_pair(
                         _ => {}
                     }
                 }
+                // A `map` or `starmap` (`for a, b in map(f, xs)`): no lane
+                // below takes one, so the general step's at once, where
+                // each step tried them all.
+                if matches!(
+                    l.state.peek(),
+                    Some(
+                        crate::object::LazyIterKind::Map { .. }
+                            | crate::object::LazyIterKind::StarMap { .. }
+                    )
+                ) {
+                    return 3;
+                }
                 // A `zip` of two lists' or tuples' cursors with an item
                 // left in each: both read in place.
                 if let Some(crate::object::LazyIterKind::Zip {
@@ -10040,8 +10052,8 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
         }
         let (a, b) = (&*at, &*at.add(1));
         // Two numbers (the core loop's in-line arm), a `bool` as its int
-        // value (but `bool & bool` and its kin stay a `bool`: the core
-        // loop's).
+        // value, but `bool & bool` and its kin a `bool`, as the core
+        // loop's.
         let num = |o: &Object| match *o {
             Object::Int(i) => Some(crate::leaf_plan::V::I(i)),
             Object::Bool(t) => Some(crate::leaf_plan::V::I(i64::from(t))),
@@ -10051,8 +10063,18 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
         let bitwise = matches!(kind as u8, k if k == BinOpKind::BitAnd as u8
             || k == BinOpKind::BitOr as u8
             || k == BinOpKind::BitXor as u8);
-        let two_bools = matches!((a, b), (Object::Bool(_), Object::Bool(_)));
-        if let (Some(x), Some(y), false) = (num(a), num(b), two_bools && bitwise) {
+        if let (true, Object::Bool(x), Object::Bool(y)) = (bitwise, a, b) {
+            let r = if kind as u8 == BinOpKind::BitAnd as u8 {
+                x & y
+            } else if kind as u8 == BinOpKind::BitOr as u8 {
+                x | y
+            } else {
+                x ^ y
+            };
+            at.write(Object::Bool(r));
+            return 0;
+        }
+        if let (Some(x), Some(y)) = (num(a), num(b)) {
             let r = match crate::leaf_plan::binary(x, y, kind as u8) {
                 Some(crate::leaf_plan::V::I(i)) => Object::Int(i),
                 Some(crate::leaf_plan::V::F(f)) => Object::Float(f),
@@ -27833,6 +27855,14 @@ unsafe extern "C" fn h_await_iter(st: *mut State, at: *mut Object, kind: u64) ->
                 return 0;
             }
         }
+        // `await fut` of a native asyncio future or task: its `FutureIter`,
+        // which holds the future (so the slot's reference isn't its last).
+        if kind == 0 {
+            if let Some(it) = crate::stdlib::asyncio_mod::native_future_await(top) {
+                crate::drop_hot(std::mem::replace(&mut *at, it));
+                return 0;
+            }
+        }
         if matches!(top, Object::Instance(_)) && Interpreter::core_droppable(top) {
             let name = if kind == 0 { "__await__" } else { "__iter__" };
             if let Some(gen) = (*st.interp).instance_gen_call(top, name) {
@@ -27945,6 +27975,24 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                     st.len = len;
                     return 0;
                 }
+            }
+        }
+        // `await fut` of a native asyncio future: its iterator's step, as
+        // the core loop's arm takes it (see `future_iter_send`): the future
+        // yielded in the sent `None`'s place for this code's `YIELD_VALUE`,
+        // or its result there as the `SEND` exits.
+        if len >= 2 && matches!(&*st.stack.add(len - 1), Object::None) {
+            if let Some(step) =
+                crate::stdlib::asyncio_mod::future_iter_send(&*st.stack.add(len - 2))
+            {
+                use crate::stdlib::asyncio_mod::FutureIterStep;
+                let (v, r) = match step {
+                    FutureIterStep::Yield(v) => (v, SEND_YIELDED),
+                    FutureIterStep::Return(v) => (v, 0),
+                };
+                st.stack.add(len - 1).write(v);
+                st.len = len;
+                return r;
             }
         }
         if len >= 2
@@ -29787,6 +29835,61 @@ pub(crate) mod background {
         FORK_GEN.fetch_add(1, Ordering::Relaxed);
         // (The parent's jobs never finish here.)
         IN_FLIGHT.store(0, Ordering::Relaxed);
+        // (Nor does its worker run here: a new one starts unhindered.)
+        FORK_PENDING.store(false, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    /// Set by a thread about to fork: the worker takes no step until it
+    /// clears (see [`quiesce_for_fork`]).
+    static FORK_PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// Whether the worker may be running anything but its blocking wait
+    /// for the next job (it's started, compiling, or idling).
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    /// The worker's check between steps: while a fork is pending it
+    /// stands still, holding no lock, until the fork is done.
+    fn hold_for_fork() {
+        while FORK_PENDING.load(Ordering::SeqCst) {
+            ACTIVE.store(false, Ordering::SeqCst);
+            while FORK_PENDING.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            ACTIVE.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Before `fork(2)`, with the GIL held (so nothing new is handed over):
+    /// let the compiles handed over finish, then keep the worker from its
+    /// next step until [`fork_done`]. A worker in the middle of an
+    /// allocation holds the allocator's arena lock, which the child
+    /// inherits locked: its first fresh page then waits forever (a
+    /// forkserver's child hung so in `test_multiprocessing_forkserver`).
+    /// Bounded: past two seconds the fork goes ahead regardless.
+    #[cfg(unix)]
+    pub(crate) fn quiesce_for_fork() {
+        if !ACTIVE.load(Ordering::SeqCst) && IN_FLIGHT.load(Ordering::Relaxed) == 0 {
+            // (Waiting for a job, none handed over: it can't wake.)
+            FORK_PENDING.store(true, Ordering::SeqCst);
+            if !ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while IN_FLIGHT.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        FORK_PENDING.store(true, Ordering::SeqCst);
+        while ACTIVE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+
+    /// After `fork(2)`, in the parent: the worker goes on.
+    #[cfg(unix)]
+    pub(crate) fn fork_done() {
+        FORK_PENDING.store(false, Ordering::SeqCst);
     }
 
     fn enabled() -> bool {
@@ -29840,20 +29943,34 @@ pub(crate) mod background {
                 });
             }
             let (tx, rx) = mpsc::channel::<(Vec<Unit>, Arc<Job>)>();
+            // (Active from before it starts: a thread's start allocates.)
+            ACTIVE.store(true, Ordering::SeqCst);
             let spawned = std::thread::Builder::new()
                 .name("weavepy-jit".into())
                 .stack_size(16 << 20)
                 .spawn(move || loop {
+                    hold_for_fork();
                     let (units, job) = match rx.try_recv() {
                         Ok(next) => next,
                         Err(mpsc::TryRecvError::Empty) => {
                             idle();
-                            match rx.recv() {
+                            // (Blocked on the queue it holds nothing.)
+                            ACTIVE.store(false, Ordering::SeqCst);
+                            let next = rx.recv();
+                            ACTIVE.store(true, Ordering::SeqCst);
+                            hold_for_fork();
+                            match next {
                                 Ok(next) => next,
-                                Err(_) => return,
+                                Err(_) => {
+                                    ACTIVE.store(false, Ordering::SeqCst);
+                                    return;
+                                }
                             }
                         }
-                        Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            ACTIVE.store(false, Ordering::SeqCst);
+                            return;
+                        }
                     };
                     // (A panic fails the one compile, not the worker.)
                     let codes =
@@ -29868,6 +29985,7 @@ pub(crate) mod background {
                     }
                 });
             if spawned.is_err() {
+                ACTIVE.store(false, Ordering::SeqCst);
                 return Err(units);
             }
             *worker = Some(Worker { gen, tx });
@@ -34399,13 +34517,35 @@ impl<'a> Lower<'a> {
         if matches!(ai, Item::Mem(_)) || matches!(bi, Item::Mem(_)) {
             return self.binary_on_stack(pc, kind, ai, bi);
         }
-        let (Some(a), Some(b)) = (self.operand(ai), self.operand(bi)) else {
+        let (Some(mut a), Some(mut b)) = (self.operand(ai), self.operand(bi)) else {
             // A string or other heap constant: the core loop's out-of-line
             // shapes, through the helper.
             return self.binary_helper(pc, kind, ai, bi);
         };
+        // A `bool` known here (a comparison's result, `a | (x != y)`):
+        // `bool & bool` and its kin a `bool`, in line; with an int or a
+        // float, or in arithmetic, its int value.
+        let bitwise = is(BinOpKind::BitAnd) || is(BinOpKind::BitOr) || is(BinOpKind::BitXor);
+        if matches!(a.kind, Kind::Bool) && matches!(b.kind, Kind::Bool) && bitwise {
+            let r = if is(BinOpKind::BitAnd) {
+                self.b.ins().band(a.word, b.word)
+            } else if is(BinOpKind::BitOr) {
+                self.b.ins().bor(a.word, b.word)
+            } else {
+                self.b.ins().bxor(a.word, b.word)
+            };
+            self.push(Item::Bool(r));
+            self.set_last(pc);
+            return true;
+        }
+        for o in [&mut a, &mut b] {
+            if matches!(o.kind, Kind::Bool) {
+                o.word = self.b.ins().uextend(types::I64, o.word);
+                o.kind = Kind::Int;
+            }
+        }
         let slow = self.exit_with(pc, &[ai, bi], INTERP);
-        if matches!(a.kind, Kind::Bool | Kind::None) || matches!(b.kind, Kind::Bool | Kind::None) {
+        if matches!(a.kind, Kind::None) || matches!(b.kind, Kind::None) {
             self.b.ins().jump(slow, &[]);
             return false;
         }
@@ -34466,9 +34606,11 @@ impl<'a> Lower<'a> {
         // shape through the helper.
         let other = self.b.create_block();
         let done = self.b.create_block();
-        for _ in 0..2 {
+        // (Its tag, word, and a `bool`'s byte: a fallback's `bool`.)
+        for _ in 0..3 {
             self.b.append_block_param(done, types::I64);
         }
+        let zero = self.b.ins().iconst(types::I64, 0);
         if let Err(both_int) = self.both(ia, ib) {
             let int_b = self.b.create_block();
             let not_int = if float_kind {
@@ -34482,7 +34624,7 @@ impl<'a> Lower<'a> {
                 match self.int_op(kind, a.word, b.word, other) {
                     Some(r) => {
                         let t = self.b.ins().iconst(types::I64, i64::from(self.tags.int));
-                        self.b.ins().jump(done, &[t.into(), r.into()]);
+                        self.b.ins().jump(done, &[t.into(), r.into(), zero.into()]);
                     }
                     None => {
                         self.b.ins().jump(other, &[]);
@@ -34492,7 +34634,9 @@ impl<'a> Lower<'a> {
                 let r = self.int_true_div(a.word, b.word, other);
                 let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
                 let t = self.b.ins().iconst(types::I64, i64::from(self.tags.float));
-                self.b.ins().jump(done, &[t.into(), bits.into()]);
+                self.b
+                    .ins()
+                    .jump(done, &[t.into(), bits.into(), zero.into()]);
             } else {
                 self.b.ins().jump(other, &[]);
             }
@@ -34507,13 +34651,14 @@ impl<'a> Lower<'a> {
             let r = self.float_op(kind, x, y, other);
             let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
             let t = self.b.ins().iconst(types::I64, i64::from(self.tags.float));
-            self.b.ins().jump(done, &[t.into(), bits.into()]);
+            self.b
+                .ins()
+                .jump(done, &[t.into(), bits.into(), zero.into()]);
         }
         self.binary_fallback(pc, kind, ai, bi, other, done);
         self.b.switch_to_block(done);
         let p = self.b.block_params(done);
-        let (t, w) = (p[0], p[1]);
-        let byte = self.b.ins().iconst(types::I64, 0);
+        let (t, w, byte) = (p[0], p[1], p[2]);
         self.push(Item::Dyn(t, w, byte));
         self.set_last(pc);
         true
@@ -34788,7 +34933,10 @@ impl<'a> Lower<'a> {
         let at = self.slot_addr(slot);
         let tag = self.tag_at(at);
         let w = self.b.ins().load(types::I64, FLAGS, at, 8);
-        self.b.ins().jump(done, &[tag.into(), w.into()]);
+        let byte = self.b.ins().uload8(types::I64, FLAGS, at, 1);
+        self.b
+            .ins()
+            .jump(done, &[tag.into(), w.into(), byte.into()]);
     }
 
     /// `BINARY_OP` through [`h_binop`]: the operands onto the stack, and

@@ -36,7 +36,6 @@
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::collections::HashMap;
 // Only the unix-gated interface/name lookups use `CStr` directly.
 #[cfg(unix)]
 use std::ffi::CStr;
@@ -146,11 +145,13 @@ fn release_socket(sock: Socket) {
 // result (`run_in_executor`, `call_soon_threadsafe`) deadlocked forever.
 // `Rc`/`RefCell` here alias `Arc`/`GilCell` (RFC 0025), so the stored
 // `SocketState` handles are already `Send + Sync`.
-fn registry() -> &'static parking_lot::Mutex<HashMap<i64, Rc<RefCell<SocketState>>>> {
-    static REGISTRY: std::sync::OnceLock<
-        parking_lot::Mutex<HashMap<i64, Rc<RefCell<SocketState>>>>,
-    > = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+/// The live sockets' states by handle (hashed with FxHash: every method
+/// call looks its socket up).
+type Registry = crate::fasthash::FxHashMap<i64, Rc<RefCell<SocketState>>>;
+
+fn registry() -> &'static parking_lot::Mutex<Registry> {
+    static REGISTRY: std::sync::OnceLock<parking_lot::Mutex<Registry>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::Mutex::new(Registry::default()))
 }
 
 fn next_handle(state: Rc<RefCell<SocketState>>) -> i64 {
@@ -822,12 +823,44 @@ fn herror_class() -> Rc<TypeObject> {
 
 // ---- socket class construction ----
 
+/// The `_socket.socket` class, once made (see [`socket_class`]).
+static SOCKET_CLASS: std::sync::OnceLock<Rc<TypeObject>> = std::sync::OnceLock::new();
+
+/// Whether a dying instance's finalizer would do nothing: a closed socket
+/// (its handle -1, or never set) whose class keeps the native `__del__`,
+/// which returns at once then, as CPython's `sock_finalize` does. Its
+/// release skips queueing the finalizer.
+pub(crate) fn finalizer_is_noop(inst: &PyInstance) -> bool {
+    use crate::types::Verdict;
+    let Some(sock_cls) = SOCKET_CLASS.get() else {
+        return false;
+    };
+    let native = inst.class.try_borrow().is_ok_and(|cls| {
+        Rc::ptr_eq(&cls, sock_cls)
+            || cls.memo_verdict(Verdict::NativeFinalizer, "socket", || {
+                cls.is_subclass_of(sock_cls)
+                    && sock_cls
+                        .dict
+                        .try_borrow()
+                        .ok()
+                        .and_then(|d| d.get(&DictKey(Object::from_static("__del__"))).cloned())
+                        .is_some_and(|own| {
+                            cls.lookup("__del__").is_some_and(|del| del.is_same(&own))
+                        })
+            })
+    });
+    native
+        && inst
+            .dict_cell()
+            .try_borrow()
+            .is_ok_and(|d| matches!(d.get(&sock_key(0)), None | Some(Object::Int(-1))))
+}
+
 fn socket_class() -> Rc<TypeObject> {
     // Process-global (shared across threads) so a socket built on a worker
     // thread is an instance of the *same* class object as `socket.socket`
     // exported from the module, keeping `isinstance` correct cross-thread.
     // Construction never re-enters `socket_class()`, so `get_or_init` is safe.
-    static SOCKET_CLASS: std::sync::OnceLock<Rc<TypeObject>> = std::sync::OnceLock::new();
     SOCKET_CLASS
         .get_or_init(|| {
             let bt = crate::builtin_types::builtin_types();
@@ -967,9 +1000,15 @@ fn extract_self(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {
     match args.first() {
         // Accept the native `socket` and any subclass of it (e.g. the public
         // `socket.socket` wrapper and `ssl.SSLSocket`) by checking the whole
-        // MRO, not just the instance's immediate class name.
+        // MRO, not just the instance's immediate class name. (The class
+        // borrowed, not cloned: every method call asks.)
         Some(Object::Instance(inst))
-            if inst.cls().mro.borrow().iter().any(|t| t.name == "socket") =>
+            if inst.class.try_borrow().is_ok_and(|cls| {
+                SOCKET_CLASS.get().is_some_and(|sc| {
+                    Rc::ptr_eq(&cls, sc) || cls.mro.borrow().iter().any(|t| Rc::ptr_eq(t, sc))
+                }) || cls.name == "socket"
+                    || cls.mro.borrow().iter().any(|t| t.name == "socket")
+            }) =>
         {
             Ok(inst.clone())
         }
@@ -977,9 +1016,30 @@ fn extract_self(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {
     }
 }
 
+/// The names of a socket's `_handle`, `family`, `type` and `proto`.
+const SOCK_KEY_NAMES: [&str; 4] = ["_handle", "family", "type", "proto"];
+
+/// The interned key of a socket's `_handle`, `family`, `type` or `proto`
+/// (`i` indexes [`SOCK_KEY_NAMES`]), its hash kept: each method call reads
+/// `_handle`. The keys are the thread's own, as `Object::from_static`
+/// keeps its table: interned strings come from the thread's pool, and
+/// one thread's shared with every other raced on their counts (a
+/// process-global table hung multiprocessing's manager tests).
+fn sock_key(i: usize) -> DictKey {
+    thread_local! {
+        // (Released under the GIL as the thread exits.)
+        static KEYS: crate::gil::ReleaseUnderGil<[DictKey; 4]> = crate::gil::ReleaseUnderGil::new(
+            SOCK_KEY_NAMES.map(|n| DictKey(crate::stdlib::sys::intern_name(n))),
+        );
+    }
+    KEYS.try_with(|k| k[i].clone())
+        // (A socket released after this thread's keys dropped.)
+        .unwrap_or_else(|_| DictKey(Object::from_static(SOCK_KEY_NAMES[i])))
+}
+
 fn extract_handle(inst: &PyInstance) -> Result<i64, RuntimeError> {
     let dict = inst.dict_cell().borrow();
-    match dict.get(&DictKey(Object::from_static("_handle"))) {
+    match dict.get(&sock_key(0)) {
         Some(Object::Int(h)) => Ok(*h),
         _ => Err(closed_socket_error()),
     }
@@ -1522,19 +1582,10 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         next_handle(state)
     };
     let mut dict = inst.dict_cell().borrow_mut();
-    dict.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-    dict.insert(
-        DictKey(Object::from_static("family")),
-        Object::Int(i64::from(family)),
-    );
-    dict.insert(
-        DictKey(Object::from_static("type")),
-        Object::Int(i64::from(kind)),
-    );
-    dict.insert(
-        DictKey(Object::from_static("proto")),
-        Object::Int(i64::from(proto)),
-    );
+    dict.insert(sock_key(0), Object::Int(handle));
+    dict.insert(sock_key(1), Object::Int(i64::from(family)));
+    dict.insert(sock_key(2), Object::Int(i64::from(kind)));
+    dict.insert(sock_key(3), Object::Int(i64::from(proto)));
     Ok(Object::None)
 }
 
@@ -1563,7 +1614,7 @@ fn sock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
         // object is a no-op even when the close itself errors).
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+            .insert(sock_key(0), Object::Int(-1));
         if let Some(state) = state {
             let (sock, owns) = {
                 let mut b = state.borrow_mut();
@@ -1585,7 +1636,7 @@ fn sock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     inst.dict_cell()
         .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+        .insert(sock_key(0), Object::Int(-1));
     Ok(Object::Bool(false))
 }
 
@@ -1661,19 +1712,10 @@ fn sock_accept(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = Rc::new(PyInstance::new(cls));
     {
         let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-        d.insert(
-            DictKey(Object::from_static("family")),
-            Object::Int(i64::from(family)),
-        );
-        d.insert(
-            DictKey(Object::from_static("type")),
-            Object::Int(i64::from(kind)),
-        );
-        d.insert(
-            DictKey(Object::from_static("proto")),
-            Object::Int(i64::from(proto)),
-        );
+        d.insert(sock_key(0), Object::Int(handle));
+        d.insert(sock_key(1), Object::Int(i64::from(family)));
+        d.insert(sock_key(2), Object::Int(i64::from(kind)));
+        d.insert(sock_key(3), Object::Int(i64::from(proto)));
     }
     let addr_tuple = sockaddr_to_tuple(&addr, family);
     Ok(Object::new_tuple_array([
@@ -3096,7 +3138,7 @@ fn sock_detach(args: &[Object]) -> Result<Object, RuntimeError> {
     remove_state(h);
     inst.dict_cell()
         .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+        .insert(sock_key(0), Object::Int(-1));
     Ok(Object::Int(fd))
 }
 
@@ -3177,19 +3219,10 @@ fn sock_dup(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = Rc::new(PyInstance::new(cls));
     {
         let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-        d.insert(
-            DictKey(Object::from_static("family")),
-            Object::Int(i64::from(family)),
-        );
-        d.insert(
-            DictKey(Object::from_static("type")),
-            Object::Int(i64::from(kind)),
-        );
-        d.insert(
-            DictKey(Object::from_static("proto")),
-            Object::Int(i64::from(proto)),
-        );
+        d.insert(sock_key(0), Object::Int(handle));
+        d.insert(sock_key(1), Object::Int(i64::from(family)));
+        d.insert(sock_key(2), Object::Int(i64::from(kind)));
+        d.insert(sock_key(3), Object::Int(i64::from(proto)));
     }
     Ok(Object::Instance(inst))
 }
@@ -4839,7 +4872,7 @@ fn unix_socketpair(family: i32, sock_type: i32, proto: i32) -> Result<Object, Ru
         let inst = Rc::new(PyInstance::new(socket_class()));
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(h));
+            .insert(sock_key(0), Object::Int(h));
         Object::Instance(inst)
     };
     Ok(Object::new_tuple_array([make(fds[0]), make(fds[1])]))
@@ -4877,7 +4910,7 @@ fn inet_socketpair_emulation() -> Result<Object, RuntimeError> {
         let inst = Rc::new(PyInstance::new(cls));
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(h));
+            .insert(sock_key(0), Object::Int(h));
         Object::Instance(inst)
     };
     Ok(Object::new_tuple_array([

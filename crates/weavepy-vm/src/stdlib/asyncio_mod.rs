@@ -1443,7 +1443,7 @@ fn py_eq(interp: &mut Interp, a: &Object, b: &Object) -> bool {
 /// them positional-or-keyword and the rest keyword-only, the first
 /// `minpos` required: each parameter's value, or the TypeError CPython
 /// raises for the call, with its wording and in its order of checks.
-fn clinic_args(
+pub(crate) fn clinic_args(
     fname: &str,
     pos: &[Object],
     kwargs: &[(String, Object)],

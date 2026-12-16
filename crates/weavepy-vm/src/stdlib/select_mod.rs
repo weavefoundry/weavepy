@@ -199,6 +199,29 @@ fn blocking_retry(
     mut poll_once: impl FnMut(Option<Duration>) -> std::io::Result<usize>,
 ) -> Result<usize, RuntimeError> {
     let on_main = crate::gil::is_main_thread();
+    // A zero timeout's one non-blocking pass (an event loop's every turn
+    // with callbacks ready), while no thread waits for the GIL: the call
+    // can't block, and releasing the GIL would hand it to nobody. Its
+    // outcome is the loop's below for a zero timeout: an error raised
+    // (never a second pass, which would find a kqueue's changes already
+    // applied), and `EINTR` no events once the signals have run.
+    if timeout.is_some_and(|t| t.is_zero()) && crate::gil::handoff_idle() {
+        return match poll_once(Some(Duration::ZERO)) {
+            Ok(n) => {
+                if n == 0 && on_main {
+                    service_pending_signals()?;
+                }
+                Ok(n)
+            }
+            Err(e) if is_eintr(&e) => {
+                if on_main {
+                    service_pending_signals()?;
+                }
+                Ok(0)
+            }
+            Err(e) => Err(poll_error(&e)),
+        };
+    }
     // `None` = wait forever (also the graceful degradation for an absurd
     // timeout that overflows `Instant`).
     let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
@@ -232,20 +255,25 @@ fn blocking_retry(
                     return Ok(0);
                 }
             }
-            // On Windows the raw code is a `WSAGetLastError()` value: route
-            // it through the WS1 error bridge so `.winerror`/`.errno`/
-            // `.strerror` carry the CPython shape (the Winsock 10000-range
-            // passes through `winerror_to_errno` untranslated).
-            #[cfg(windows)]
-            Err(e) => {
-                return Err(crate::stdlib::nt_support::win32_error_to_py(
-                    e.raw_os_error().unwrap_or(0),
-                    None,
-                ))
-            }
-            #[cfg(not(windows))]
-            Err(e) => return Err(crate::error::io_error_to_py(&e)),
+            Err(e) => return Err(poll_error(&e)),
         }
+    }
+}
+
+/// The Python error of a failed selector call.
+#[cfg(any(unix, windows))]
+fn poll_error(e: &std::io::Error) -> RuntimeError {
+    // On Windows the raw code is a `WSAGetLastError()` value: route it
+    // through the WS1 error bridge so `.winerror`/`.errno`/`.strerror`
+    // carry the CPython shape (the Winsock 10000-range passes through
+    // `winerror_to_errno` untranslated).
+    #[cfg(windows)]
+    {
+        crate::stdlib::nt_support::win32_error_to_py(e.raw_os_error().unwrap_or(0), None)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::error::io_error_to_py(e)
     }
 }
 
@@ -618,10 +646,13 @@ struct PollReg {
 /// `test_poll.test_threaded_poll`), keyed by an opaque handle stored on
 /// the instance.
 #[cfg(unix)]
-fn poll_registry() -> &'static std::sync::Mutex<std::collections::HashMap<i64, PollReg>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, PollReg>>> =
+/// The poll objects' registrations by handle. (Hashed with the fast
+/// hasher: an event loop's every turn looks its handle up twice, and
+/// SipHash cost more than the rest of the lookup.)
+fn poll_registry() -> &'static std::sync::Mutex<crate::fasthash::FxHashMap<i64, PollReg>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<crate::fasthash::FxHashMap<i64, PollReg>>> =
         std::sync::OnceLock::new();
-    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    R.get_or_init(|| std::sync::Mutex::new(crate::fasthash::FxHashMap::default()))
 }
 
 #[cfg(unix)]
@@ -685,26 +716,71 @@ fn poll_factory(_args: &[Object]) -> Result<Object, RuntimeError> {
             polling: false,
         },
     );
-    inst.dict_cell()
-        .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
+    // (The handle sits in a hidden slot laid out alone, as an asyncio
+    // future's does: the instance dict stays empty and split, so a
+    // `p.poll` load hits its site's cache, and `handle_of` reads the slot
+    // without comparing names.)
+    *inst.slots.borrow_mut() =
+        crate::types::SlotStorage::from_layout_array(poll_layout().clone(), [Object::Int(handle)]);
     Ok(Object::Instance(inst))
+}
+
+/// The hidden slot holding a poll object's registry handle.
+#[cfg(unix)]
+const POLL_HANDLE_KEY: &str = "__wp_poll__";
+
+/// The slot layout of a poll object: its handle alone.
+#[cfg(unix)]
+fn poll_layout() -> &'static crate::shared_value::SharedSlice<DictKey> {
+    static LAYOUT: std::sync::OnceLock<crate::shared_value::SharedSlice<DictKey>> =
+        std::sync::OnceLock::new();
+    LAYOUT.get_or_init(|| vec![DictKey(crate::stdlib::sys::intern_name(POLL_HANDLE_KEY))].into())
+}
+
+/// The registry handle in a poll object's hidden slot (`None` for any
+/// other instance of a class named `poll`).
+#[cfg(unix)]
+fn handle_in(i: &crate::types::PyInstance) -> Option<i64> {
+    let read = |slots: &crate::types::SlotStorage| match slots
+        .values_for_layout(poll_layout())
+        .and_then(|values| values.first())
+    {
+        Some(Object::Int(h)) => Some(*h),
+        _ => None,
+    };
+    // SAFETY: a read of one slot that runs no code.
+    match unsafe { i.slots.peek() } {
+        Some(slots) => read(slots),
+        None => i.slots.try_borrow().ok().and_then(|slots| read(&slots)),
+    }
 }
 
 #[cfg(unix)]
 fn poll_handle(args: &[Object]) -> Result<i64, RuntimeError> {
     match args.first() {
-        Some(Object::Instance(i)) if i.cls().name == "poll" => {
-            match i
-                .dict_cell()
-                .borrow()
-                .get(&DictKey(Object::from_static("_handle")))
-            {
-                Some(Object::Int(h)) => Ok(*h),
-                _ => Err(os_error("poll object is closed")),
-            }
+        Some(Object::Instance(i)) if i.cls_raw().name == "poll" => {
+            handle_in(i).ok_or_else(|| os_error("poll object is closed"))
         }
         _ => Err(type_error("descriptor requires a 'select.poll' object")),
+    }
+}
+
+/// Whether the dying `inst` is a poll object, its registration then
+/// dropped: the VM's release skips its `__del__`, which does only that,
+/// where queuing it cost every `select.poll()` a finalizer's run (and an
+/// event loop's every creation).
+#[cfg(unix)]
+pub(crate) fn poll_released(inst: &crate::types::PyInstance) -> bool {
+    // (Borrowed, not read raw: a release may run free-threaded.)
+    if !inst.class.try_borrow().is_ok_and(|cls| cls.name == "poll") {
+        return false;
+    }
+    match handle_in(inst) {
+        Some(h) => {
+            poll_registry().lock().unwrap().remove(&h);
+            true
+        }
+        None => false,
     }
 }
 

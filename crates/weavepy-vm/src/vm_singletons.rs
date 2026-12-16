@@ -112,6 +112,10 @@ pub fn try_push_pending_finalizer(obj: Object) {
 /// never awaited) is queued, still alive at its own address, for the next
 /// safe point; anything else is released.
 pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<T>) {
+    #[cfg(unix)]
+    use crate::stdlib::select_mod::poll_released;
+    #[cfg(not(unix))]
+    let poll_released = |_: &crate::types::PyInstance| false;
     use crate::object::{CoroutineKind, GeneratorState, PyGenerator};
     use crate::types::PyInstance;
     use std::any::TypeId;
@@ -143,8 +147,12 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
                     .try_borrow()
                     .is_ok_and(|cls| cls.instances_need_finalize())
             }
-            // An asyncio future with nothing to log needs no `__del__`.
-            && !crate::stdlib::asyncio_mod::finalizer_is_noop(&inst);
+            // An asyncio future with nothing to log needs no `__del__`, nor
+            // does a closed socket or a poll object (its registration
+            // dropped here).
+            && !crate::stdlib::asyncio_mod::finalizer_is_noop(&inst)
+            && !crate::stdlib::socket_mod::finalizer_is_noop(&inst)
+            && !poll_released(&inst);
         if owes {
             try_push_pending_finalizer(Object::Instance(Rc::from_arc(inst)));
         } else if Arc::weak_count(&inst) == 0

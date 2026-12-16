@@ -6760,10 +6760,10 @@ fn bin_result_type(kind: ArithKind, a: JitType, b: JitType) -> Result<JitType, J
             // `runtime::int_pow`.)
             ArithKind::TrueDiv => Ok(JitType::Float),
             ArithKind::And | ArithKind::Or | ArithKind::Xor => {
-                // bool∘bool stays bool in Python; we bail on that rare
-                // case to keep the lane unambiguous.
+                // bool∘bool stays a bool in Python (the lanes' 0 and 1
+                // combine to 0 or 1).
                 if a == JitType::Bool && b == JitType::Bool {
-                    Err(JitVerdict::UnsupportedOpcode("bitwise on bool"))
+                    Ok(JitType::Bool)
                 } else {
                     Ok(JitType::Int)
                 }
@@ -10068,7 +10068,7 @@ fn lower_bin(kind: ArithKind, a: JitType, b: JitType) -> Result<(TOp, JitType), 
             ArithKind::TrueDiv => Ok((TOp::IntTrueDiv, JitType::Float)),
             ArithKind::And | ArithKind::Or | ArithKind::Xor => {
                 if a == JitType::Bool && b == JitType::Bool {
-                    Err(JitVerdict::UnsupportedOpcode("bitwise on bool"))
+                    Ok((TOp::IntArith(kind), JitType::Bool))
                 } else {
                     Ok((TOp::IntArith(kind), JitType::Int))
                 }
