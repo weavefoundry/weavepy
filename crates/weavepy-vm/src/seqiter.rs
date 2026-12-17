@@ -418,6 +418,61 @@ impl Interpreter {
         }
     }
 
+    /// `list(map(f, xs, ys))` or `list(starmap(f, pairs))` of a leaf
+    /// builtin over plain cursors, drained ahead of the caller's frame
+    /// registration (nothing here runs code): `Some(true)` with every item
+    /// in `out` and the adapter left where its own steps leave it at the
+    /// end (the first cursor's item consumed when the second ends first,
+    /// each ended cursor exhausted); `Some(false)` when an item or the end
+    /// needs the general drain, which takes over after what `out` holds;
+    /// `None`, nothing taken, for any other shape.
+    pub(crate) fn pure_lazy_drain(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        out: &mut Vec<Object>,
+    ) -> Option<bool> {
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        // SAFETY: a read that runs no code, ending with the match.
+        match unsafe { l.state.peek() }? {
+            LazyIterKind::Map { strict, iters, .. } if iters.len() == 2 => {
+                let strict = *strict;
+                let (fast, a, b) = self.lazy_pair_leaf_hoist(l)?;
+                while let Some(x) = pair_leaf_step(fast, &a, &b) {
+                    out.push(x);
+                }
+                if strict {
+                    return Some(false);
+                }
+                let (ao, bo) = (Object::Iter(a.clone()), Object::Iter(b.clone()));
+                if cursor_at_end(&ao) && quiet_source(&ao) {
+                    exhaust_cursor(&ao);
+                    return Some(true);
+                }
+                if cursor_at_end(&bo) && quiet_source(&bo) {
+                    // (The first source's item, taken before the second's
+                    // end was found, is dropped, as the step drops it.)
+                    let x = cursor_peek(&a)?;
+                    cursor_advance(&a)?;
+                    self.release(x);
+                    exhaust_cursor(&bo);
+                    return Some(true);
+                }
+                Some(false)
+            }
+            LazyIterKind::StarMap {
+                func: Object::Builtin(b),
+                source: src @ Object::Iter(_),
+            } => {
+                let (b, src) = (b.clone(), src.clone());
+                let kind = self.leaf_call_kind(&b)?;
+                Some(self.starmap_leaf_cursor_drain(&b, kind, &src, out) == Some(true))
+            }
+            _ => None,
+        }
+    }
+
     /// [`Self::seq_drain`]'s `map(f, xs)` over the plain cursor or the
     /// adapter `src` for a callback settled once as `how` (see [`MapCall`]:
     /// `list(map(methodcaller("strip"), lines))`, `sorted(map(itemgetter(
@@ -1026,8 +1081,10 @@ impl Interpreter {
                     }
                 }
                 // (The first source's end, a plain cursor's, ends a map that
-                // isn't strict, as `zip`'s does: see `lazy_stops_quietly`.)
-                return Ok(!strict && cursor_at_end(&first));
+                // isn't strict, as `zip`'s does: see `lazy_stops_quietly`.
+                // The cursor is exhausted, as the step that finds its end
+                // leaves it, so it sees nothing appended later.)
+                return Ok(!strict && cursor_end_quietly(&first).is_some());
             }
             // `map(f, xs, ys)` of a Python leaf function over two plain cursors
             // (`map(lambda a, b: a * b, xs, ys)`), as the builtin's lane above
@@ -1080,7 +1137,7 @@ impl Interpreter {
                         Err(e) => return Err(e),
                     }
                 }
-                return Ok(!strict && cursor_at_end(&first));
+                return Ok(!strict && cursor_end_quietly(&first).is_some());
             }
         }
         let (func, source, filter) = match &*l.state.borrow() {
@@ -7565,6 +7622,54 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
         }
     }
+    // `list(reversed(xs))` and `tuple(reversed(xs))` of an exact list:
+    // its items up to the cursor's place, last first, and the cursor left
+    // exhausted, as its steps leave it (the list let go of at the end, so
+    // only when that runs nothing).
+    if let [Object::Iter(c)] = args {
+        let tuple = Rc::ptr_eq(cls, &bt.tuple_);
+        if (tuple || Rc::ptr_eq(cls, &bt.list_))
+            && !crate::stdlib::tracemalloc_real::is_tracking()
+            && !crate::gc_trace::auto_collect_due()
+        {
+            let shared = Rc::strong_count(c) > 1;
+            // SAFETY: reads and steps that run no code; the view ends
+            // before the list is let go of.
+            let taken = match unsafe { c.peek_mut() } {
+                Some(PyIterator::Reversed {
+                    items,
+                    index,
+                    owner: None,
+                }) => (|| {
+                    let xs = unsafe { items.peek() }?;
+                    let n = usize::try_from(*index + 1).ok()?;
+                    let quiet = shared || Rc::strong_count(items) > 1 || xs.iter().all(quiet_item);
+                    if n > xs.len() || !quiet {
+                        return None;
+                    }
+                    let out: Vec<Object> = xs[..n].iter().rev().map(crate::clone_hot).collect();
+                    *index = -1;
+                    Some(out)
+                })(),
+                _ => None,
+            };
+            if let Some(out) = taken {
+                // (The end, as the next step finds it: the list let go of.)
+                // SAFETY: as above.
+                if let Some(cur) = unsafe { c.peek_mut() } {
+                    let end = cur.next_value();
+                    debug_assert!(end.is_none());
+                }
+                return Some(if tuple {
+                    Object::new_tuple(out)
+                } else {
+                    let obj = Object::new_list(out);
+                    crate::gc_trace::track(&obj);
+                    obj
+                });
+            }
+        }
+    }
     // `list(it)` and `tuple(it)` of a list's, tuple's or range's own
     // cursor (`list(reversed(range(n)))`, `list(iter(xs))`).
     if let [src @ Object::Iter(c)] = args {
@@ -9454,6 +9559,17 @@ fn min_max_keyed(
 
 /// `sum(xs)` of plain ints that stays a machine int.
 pub(crate) fn sum_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    // `sum(xs, start)` of a machine-int start (`sum(xs, 10)`,
+    // `sum(xs, start=10)`): the total of the items, plus the start.
+    if let [xs, Object::Int(start)] = args {
+        // (A float total is summed again from the start, as the float
+        // loop's compensation depends on where it begins.)
+        return match sum_fast(std::slice::from_ref(xs))? {
+            Ok(Object::Int(t)) => t.checked_add(*start).map(|v| Ok(Object::Int(v))),
+            Ok(Object::Float(_)) => crate::builtins::sum_numeric_sequence(xs, &args[1]),
+            _ => None,
+        };
+    }
     let mut total: i64 = 0;
     let mut add = |x: &Object| -> Option<()> {
         let Object::Int(i) = x else {

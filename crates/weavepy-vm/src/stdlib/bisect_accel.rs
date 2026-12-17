@@ -284,12 +284,14 @@ const KW_PARAMS: &[&str] = &["a", "x", "?lo", "?hi", "*key"];
 
 /// `key(item)` for a key the search can apply without running code: the
 /// builtin `len` of a `str`, `list`, `tuple` or `bytes`, or a builtin's
-/// leaf half; `None` for any other key or item.
-fn leaf_key(key: &BuiltinFn, item: &Object) -> Option<Object> {
+/// leaf half that only reads its argument (`abs`, `str.lower`), whose
+/// call a search that declines later leaves unobserved; `None` for any
+/// other key or item.
+fn leaf_key(key: &Rc<BuiltinFn>, item: &Object) -> Option<Object> {
     // SAFETY: published by the enclosing VM frame on this thread; only
     // read here.
     let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
-    if interp.is_builtin_len_fn(key) {
+    if interp.is_builtin_len_fn(Rc::as_ptr(key)) {
         let n = match item {
             // SAFETY: a length read; nothing runs code.
             Object::List(l) => unsafe { l.peek() }?.len(),
@@ -300,7 +302,10 @@ fn leaf_key(key: &BuiltinFn, item: &Object) -> Option<Object> {
         };
         return i64::try_from(n).ok().map(Object::Int);
     }
-    None
+    let kind = interp.leaf_call_kind(key).filter(|k| k.is_pure_read())?;
+    interp
+        .leaf_builtin_call(kind, key, std::slice::from_ref(item))?
+        .ok()
 }
 
 /// The leaf halves' search for a keyword call (`f(a, x, lo=1)`,

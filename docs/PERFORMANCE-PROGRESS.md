@@ -8421,6 +8421,48 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 96 (2026-12-16) came from a scan of the sweeps' compiled-code
+    exits and a 46-case sweep of keyword and constructor calls. The
+    native `itertools` constructors declined any keyword that names a
+    positional parameter, so `combinations(xs, r=2)`, `permutations(xs,
+    r=2)`, `accumulate(xs, func=f)`, `count(step=2)`, `repeat(x,
+    times=3)` and `batched(xs, n=2)` ran the classes' Python `__new__`;
+    those keywords now move into their places first, as the argument
+    parser binds them, and `batched` takes `strict` (anything unusual
+    still goes to `__new__`). The pure constructor takes a short `range`
+    as a pool, where `product(range(3), ...)` registered the caller's
+    frame. `pow(b, e, mod=m)`, `sum(xs, start=s)`, `math.isclose(a, b,
+    rel_tol=t)` and `struct.unpack_from(fmt, buf, offset=k)` get keyword
+    fast halves (the last called its Python fallback for any keyword).
+    `list(map(f, xs, ys))` and `list(starmap(f, pairs))` of a native
+    callback drain ahead of the frame's registration, and `list(reversed(
+    xs))` of an exact list copies the items in reverse, where it stepped
+    the cursor through the general collection. A fix found on the way: a
+    two-source `map` whose first source ended in a bulk drain (`list(map(
+    f, it, ys))`) left that iterator unexhausted, so it saw items appended
+    later. `bisect` takes any builtin key whose leaf half only reads its
+    argument (`key=abs`, `key=str.lower`), where only `len` was taken.
+  - CI's scikit-learn row had failed since 2026-12-12 with "lru_cache has
+    inconsistent private recency data", raised in joblib's worker
+    threads by `inspect.getattr_static`'s cache of weak-reference
+    tuples. The `weakref.ref`, `ProxyType` and `CallableProxyType`
+    classes were built once per thread, so another thread's
+    `weakref.ref(x)` was a second reference of a class that wasn't
+    `weakref.ref` (`isinstance(r, weakref.ref)` was false there). The
+    classes are now the process's, and an `lru_cache` whose native table
+    meets two keys only Python's `==` can settle moves to its fallback
+    instead of raising.
+  - Instructions, before, after (CPython 3.14):
+    `combinations(xs, r=2)` 19,233, 2,881 (2,181); `accumulate(xs,
+    func=mul)` 18,684, 2,902 (2,112); `batched(xs, n=2)` 26,240, 5,158
+    (3,535); `product(r, repeat=2)` 7,976, 3,248 (3,320); `product(r, r)`
+    5,855, 3,743 (2,712); `pow(3, 4, mod=5)` 4,162, 1,059 (1,272);
+    `isclose(..., rel_tol=1e-6)` 2,335, 1,020 (992); `unpack_from(...,
+    offset=0)` 6,169, 1,533 (1,728); `sum(xs, start=10)` 2,355, 943
+    (1,368); `list(map(add, a, b))` 5,791, 4,049 (2,863);
+    `list(starmap(add, ps))` 6,043, 3,988 (2,731); `list(reversed(xs))`
+    3,797, 2,337 (2,264); `bisect_left(xs, 3, key=abs)` 4,088, 2,205
+    (1,904).
   - Batch 95 (2026-12-16) came from a 42-case sweep of idioms the earlier
     sweeps missed (`total_ordering`, `super()` chains, `enum.Flag`,
     `contextlib`, `heapq`, `copy`, `string.Template`) and a look at the

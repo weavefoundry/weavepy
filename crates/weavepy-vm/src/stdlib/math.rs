@@ -282,6 +282,14 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             crate::leaf_builtins::register_fast(b, fast);
         }
     }
+    // `isclose(a, b, rel_tol=1e-6)`, `isclose(a, b, abs_tol=1e-9)`.
+    if let Some(Object::Builtin(b)) = dict.borrow().get(&crate::object::StrKey("isclose")) {
+        crate::leaf_builtins::register_fast_kw(
+            b,
+            &["a", "b", "*rel_tol", "*abs_tol"],
+            isclose_kw_fast,
+        );
+    }
     Rc::new(PyModule {
         name: "math".to_owned(),
         filename: None,
@@ -1385,6 +1393,30 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         return Err(value_error("tolerances must be non-negative"));
     }
     Ok(Object::Bool(isclose_f64(a, b, rel_tol, abs_tol)))
+}
+
+/// `math.isclose(a, b, *, rel_tol, abs_tol)`'s keyword half: plain
+/// `float` and `int` operands and tolerances (an absent tolerance is
+/// `Unbound`), compared at once. A negative tolerance declines to the
+/// full call, which raises.
+fn isclose_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let plain = |o: &Object| match *o {
+        Object::Float(f) => Some(f),
+        // (Exactly as `float(i)` rounds it.)
+        Object::Int(i) => Some(i as f64),
+        _ => None,
+    };
+    let tol = |o: Option<&Object>, default: f64| match o {
+        None | Some(Object::Unbound) => Some(default),
+        Some(o) => plain(o).filter(|t| *t >= 0.0),
+    };
+    let (a, b) = (plain(args.first()?)?, plain(args.get(1)?)?);
+    if args.len() > 4 {
+        return None;
+    }
+    let rel_tol = tol(args.get(2), 1e-9)?;
+    let abs_tol = tol(args.get(3), 0.0)?;
+    Some(Ok(Object::Bool(isclose_f64(a, b, rel_tol, abs_tol))))
 }
 
 /// `math.isclose`'s comparison of `a` and `b` at non-negative tolerances.

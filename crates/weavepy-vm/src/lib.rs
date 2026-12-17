@@ -21154,6 +21154,23 @@ impl Interpreter {
                     }
                 })
             }
+            // (What a pure drain took ahead of the frame's registration,
+            // `lazy_arg_drain`'s: the rest drained after it.)
+            (Object::Type(ty), Object::LazyIter(l), Some(mut out)) => {
+                let tuple = Rc::ptr_eq(ty, &bt.tuple_);
+                let rest = match self.seq_drain(l, &mut out, &globals) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.collect_iterable(&arg, &globals).map(|v| out.extend(v)),
+                    Err(e) => Err(e),
+                };
+                rest.map(|()| {
+                    if tuple {
+                        Object::new_tuple(out)
+                    } else {
+                        Object::new_list(out)
+                    }
+                })
+            }
             (Object::Type(ty), _, _) => self
                 .container_ctor1(ty, &arg)
                 .unwrap_or_else(|| self.call(&callee, std::slice::from_ref(&arg), &[], &globals)),
@@ -38919,7 +38936,12 @@ impl Interpreter {
             // `round(x, ndigits=2)`, this interpreter's builtins.
             {
                 let builtins = self.builtins.borrow();
-                let kw_halves: [(&str, leaf_builtins::KwNames, leaf_builtins::Fast); 4] = [
+                let kw_halves: [(&str, leaf_builtins::KwNames, leaf_builtins::Fast); 6] = [
+                    // `pow(b, e, mod=m)` (an absent or `None` mod declines
+                    // to the full call, which takes it as two arguments).
+                    ("pow", &["base", "exp", "mod"], crate::seqiter::pow_fast),
+                    // `sum(xs, start=10)`.
+                    ("sum", &["/iterable", "start"], crate::seqiter::sum_fast),
                     (
                         "sorted",
                         &["/iterable", "*key", "*reverse"],
@@ -91685,7 +91707,7 @@ impl LeafKind {
     /// Operations that read their arguments and build a fresh result,
     /// with nothing else observable: a frameless leaf may run them and
     /// still decline afterwards (see `Interpreter::leaf_pure_builtin`).
-    fn is_pure_read(self) -> bool {
+    pub(crate) fn is_pure_read(self) -> bool {
         matches!(
             self,
             Self::Len

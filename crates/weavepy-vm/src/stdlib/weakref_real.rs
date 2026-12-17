@@ -41,11 +41,43 @@ use crate::weakref_registry::{
     self as reg, id_of, kind, register, ObjectId, WeakRefSlot, WrapperKey,
 };
 
+/// [`REF_TYPE`]'s address once built (`0` before): a type call's one
+/// compare (see [`is_ref_type`]). Process-wide, as the class is (see
+/// [`SHARED_TYPES`]).
+static REF_TYPE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The `ref`, `ProxyType` and `CallableProxyType` classes, built once for
+/// the process: every thread's `weakref.ref(x)` is an instance of the one
+/// `weakref.ref` (and finds the one cached reference), as CPython's are.
+/// Each thread keeps its handle in its own cell below.
+static SHARED_TYPES: parking_lot::Mutex<[Option<Rc<TypeObject>>; 3]> =
+    parking_lot::Mutex::new([None, None, None]);
+
+/// The process's class in `SHARED_TYPES[slot]`, adopted into the thread's
+/// `cell`, building it with `build` the first time any thread asks (a
+/// class another thread published meanwhile wins).
+fn shared_type(
+    slot: usize,
+    cell: &RefCell<Option<Rc<TypeObject>>>,
+    build: impl FnOnce() -> Rc<TypeObject>,
+) -> Rc<TypeObject> {
+    if let Some(t) = cell.borrow().clone() {
+        return t;
+    }
+    let published = SHARED_TYPES.lock()[slot].clone();
+    let t = match published {
+        Some(t) => t,
+        None => {
+            let built = build();
+            SHARED_TYPES.lock()[slot].get_or_insert(built).clone()
+        }
+    };
+    *cell.borrow_mut() = Some(t.clone());
+    t
+}
+
 thread_local! {
     static REF_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
-    /// [`REF_TYPE`]'s address once built (`0` before): a type call's one
-    /// compare (see [`is_ref_type`]).
-    static REF_TYPE_ADDR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROXY_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     static CALLABLE_PROXY_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
@@ -814,7 +846,7 @@ pub(crate) fn plain_refs_eq(a: &Object, b: &Object) -> Option<bool> {
     let (Object::Instance(x), Object::Instance(y)) = (a, b) else {
         return None;
     };
-    let ref_addr = REF_TYPE_ADDR.with(std::cell::Cell::get);
+    let ref_addr = REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed);
     if std::ptr::from_ref(x.cls_raw()) as usize != ref_addr
         || std::ptr::from_ref(y.cls_raw()) as usize != ref_addr
     {
@@ -1047,10 +1079,11 @@ fn ref_callback_get(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn ref_type() -> Rc<TypeObject> {
-    REF_TYPE.with(|cell| {
-        if let Some(t) = cell.borrow().clone() {
-            return t;
-        }
+    REF_TYPE.with(|cell| shared_type(0, cell, build_ref_type))
+}
+
+fn build_ref_type() -> Rc<TypeObject> {
+    {
         let mut type_dict = DictData::default();
         let call = m("__call__", ref_type_call);
         // `r()` runs no Python code (the referent, or `None` once it
@@ -1135,17 +1168,26 @@ fn ref_type() -> Rc<TypeObject> {
             },
         )
         .expect("ref type");
-        *cell.borrow_mut() = Some(t.clone());
-        REF_TYPE_ADDR.with(|a| a.set(Rc::as_ptr(&t) as usize));
+        // (The first class published is the process's: see `shared_type`.
+        // A losing build is dropped unused, its address never stored.)
+        let mut shared = SHARED_TYPES.lock();
+        if let Some(t) = &shared[0] {
+            return t.clone();
+        }
+        REF_TYPE_ADDR.store(
+            Rc::as_ptr(&t) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         t.pure_new.set(Some(crate::seqiter::builtin_ctor_arms));
+        shared[0] = Some(t.clone());
         t
-    })
+    }
 }
 
 /// Whether `cls` is this thread's `weakref.ref` type itself.
 #[inline]
 pub(crate) fn is_ref_type(cls: &Rc<TypeObject>) -> bool {
-    REF_TYPE_ADDR.with(|a| a.get() == Rc::as_ptr(cls) as usize)
+    REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed) == Rc::as_ptr(cls) as usize
 }
 
 /// The hash of `inst`, a plain `weakref.ref` (not a subclass's instance),
@@ -1153,7 +1195,9 @@ pub(crate) fn is_ref_type(cls: &Rc<TypeObject>) -> bool {
 /// before that, or for anything else.
 #[inline]
 pub(crate) fn ref_cached_hash(inst: &PyInstance) -> Option<i64> {
-    if REF_TYPE_ADDR.with(std::cell::Cell::get) != std::ptr::from_ref(inst.cls_raw()) as usize {
+    if REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed)
+        != std::ptr::from_ref(inst.cls_raw()) as usize
+    {
         return None;
     }
     inst.hash_cache.get()
@@ -1535,17 +1579,18 @@ fn install_callable_proxy_call(td: &mut DictData) {
 }
 
 fn proxy_type() -> Rc<TypeObject> {
-    PROXY_TYPE.with(|cell| {
-        if let Some(t) = cell.borrow().clone() {
-            return t;
-        }
+    PROXY_TYPE.with(|cell| shared_type(1, cell, build_proxy_type))
+}
+
+fn build_proxy_type() -> Rc<TypeObject> {
+    {
         let mut td = DictData::default();
         install_proxy_forwarding(&mut td);
         td.insert(
             DictKey(Object::from_static("__module__")),
             Object::from_static("weakref"),
         );
-        let t = TypeObject::new_with_flags(
+        TypeObject::new_with_flags(
             "ProxyType",
             vec![crate::builtin_types::builtin_types().object_.clone()],
             td,
@@ -1554,17 +1599,16 @@ fn proxy_type() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
-        .expect("proxy type");
-        *cell.borrow_mut() = Some(t.clone());
-        t
-    })
+        .expect("proxy type")
+    }
 }
 
 fn callable_proxy_type() -> Rc<TypeObject> {
-    CALLABLE_PROXY_TYPE.with(|cell| {
-        if let Some(t) = cell.borrow().clone() {
-            return t;
-        }
+    CALLABLE_PROXY_TYPE.with(|cell| shared_type(2, cell, build_callable_proxy_type))
+}
+
+fn build_callable_proxy_type() -> Rc<TypeObject> {
+    {
         let mut td = DictData::default();
         install_proxy_forwarding(&mut td);
         install_callable_proxy_call(&mut td);
@@ -1572,7 +1616,7 @@ fn callable_proxy_type() -> Rc<TypeObject> {
             DictKey(Object::from_static("__module__")),
             Object::from_static("weakref"),
         );
-        let t = TypeObject::new_with_flags(
+        TypeObject::new_with_flags(
             "CallableProxyType",
             vec![crate::builtin_types::builtin_types().object_.clone()],
             td,
@@ -1581,10 +1625,8 @@ fn callable_proxy_type() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
-        .expect("callable proxy type");
-        *cell.borrow_mut() = Some(t.clone());
-        t
-    })
+        .expect("callable proxy type")
+    }
 }
 
 fn extract_callback(arg: Option<&Object>) -> Option<Object> {
@@ -1708,7 +1750,7 @@ fn find_cached_wrapper(target_id: ObjectId, kind_tag: u8) -> Option<Object> {
     let base = match kind_tag {
         kind::PROXY => Rc::as_ptr(&proxy_type()) as usize,
         kind::CALLABLE_PROXY => Rc::as_ptr(&callable_proxy_type()) as usize,
-        _ => REF_TYPE_ADDR.with(std::cell::Cell::get),
+        _ => REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed),
     };
     reg::find_for(target_id, |slot| {
         if slot.kind != kind_tag || slot.is_dead() || slot.has_callback {

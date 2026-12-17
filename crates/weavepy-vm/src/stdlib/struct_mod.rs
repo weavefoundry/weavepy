@@ -3826,12 +3826,23 @@ fn native_with_fallback(
                     return r;
                 }
             }
+            // `unpack_from(fmt, buf, offset=4)`: the offset in its place.
+            if let ("unpack_from", [fmt, buf], [(k, offset)]) = (name, a, kw) {
+                if k == "offset" {
+                    if let Some(r) = fast(&[fmt.clone(), buf.clone(), offset.clone()]) {
+                        return r;
+                    }
+                }
+            }
             let interp = crate::builtins::reentrant_interp()?;
             let globals = interp.builtins_dict();
             interp.call(&keyed, a, kw, &globals)
         })),
     });
     crate::leaf_builtins::register_fast(&b, fast);
+    if name == "unpack_from" {
+        crate::leaf_builtins::register_fast_kw(&b, &["/format", "buffer", "offset"], fast);
+    }
     Object::Builtin(b)
 }
 

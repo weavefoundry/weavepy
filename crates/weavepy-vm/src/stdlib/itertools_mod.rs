@@ -1086,13 +1086,29 @@ pub(crate) fn native_new(
     iter_of: &mut dyn FnMut(&Object) -> Option<Result<Object, RuntimeError>>,
     pool_of: &mut dyn FnMut(&Object) -> Option<Result<Object, RuntimeError>>,
 ) -> Option<Result<Object, RuntimeError>> {
+    // A keyword that names a positional parameter (`combinations(xs,
+    // r=2)`, `accumulate(xs, func=f)`, `count(step=2)`): moved into its
+    // place, as the argument parser binds it.
+    if let Some(folded) = fold_positional_keywords(kind, args, kwargs) {
+        let (args, kwargs) = folded?;
+        return native_new(kind, &args, &kwargs, iter_of, pool_of);
+    }
     let n = args.len();
     // The keywords a kind understands; any other declines.
     let mut fillvalue = Object::None;
     let mut repeat = 1i64;
     let mut initial = Object::None;
     let mut key = Object::None;
+    let mut strict = false;
     match kind {
+        K_BATCHED => {
+            for (k, v) in kwargs {
+                match (k.as_str(), v) {
+                    ("strict", Object::Bool(b)) => strict = *b,
+                    _ => return None,
+                }
+            }
+        }
         K_GROUPBY => {
             for (k, v) in kwargs {
                 if k != "key" {
@@ -1313,11 +1329,71 @@ pub(crate) fn native_new(
             };
             let size = small_int(size).filter(|s| *s >= 1)?;
             let source = take!(iter_of(it));
-            batched_core(&[source, Object::Int(size), Object::Bool(false)])
+            batched_core(&[source, Object::Int(size), Object::Bool(strict)])
         }
         _ => return None,
     };
     Some(core)
+}
+
+/// [`native_new`]'s keywords that name a positional parameter of `kind`
+/// after its first (`r`, `func`, `times`, `start`, `step`), moved into
+/// their places: `None` when there are none (nothing to do), `Some(None)`
+/// to decline (a parameter given twice, or a gap with no default before
+/// it), or the arguments and the keywords left.
+#[allow(clippy::type_complexity)]
+fn fold_positional_keywords(
+    kind: u8,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Option<Option<(Vec<Object>, Vec<(String, Object)>)>> {
+    // Each parameter's name and default (`None`: required).
+    let params: &[(&str, Option<Object>)] = match kind {
+        K_ACCUMULATE => &[("iterable", None), ("func", Some(Object::None))],
+        K_COMBINATIONS | K_CWR | K_PERMUTATIONS => &[("iterable", None), ("r", None)],
+        K_COUNT => &[
+            ("start", Some(Object::Int(0))),
+            ("step", Some(Object::Int(1))),
+        ],
+        K_REPEAT => &[("object", None), ("times", None)],
+        K_BATCHED => &[("iterable", None), ("n", None)],
+        _ => return None,
+    };
+    // (Only the parameters after the first fold: a first one by keyword
+    // is rare, and the class's own `__new__` takes it.)
+    let foldable = |k: &str| {
+        params.iter().skip(1).any(|(name, _)| *name == k) || (kind == K_COUNT && k == "start")
+    };
+    if !kwargs.iter().any(|(k, _)| foldable(k)) {
+        return None;
+    }
+    let mut pos = args.to_vec();
+    for (i, (name, _)) in params.iter().enumerate() {
+        let Some((_, v)) = kwargs.iter().find(|(k, _)| k == name) else {
+            continue;
+        };
+        if i < args.len() || (i == 0 && kind != K_COUNT) {
+            return Some(None);
+        }
+        while pos.len() < i {
+            let Some(d) = params[pos.len()].1.clone() else {
+                return Some(None);
+            };
+            pos.push(d);
+        }
+        // (A later parameter given by keyword before an earlier one
+        // filled its place out of order: the class's `__new__` decides.)
+        if pos.len() != i {
+            return Some(None);
+        }
+        pos.push(v.clone());
+    }
+    let rest = kwargs
+        .iter()
+        .filter(|(k, _)| !params.iter().any(|(name, _)| name == k))
+        .cloned()
+        .collect();
+    Some(Some((pos, rest)))
 }
 
 /// `iter(x)` for the core loop: an iterator is its own, a native
@@ -1344,6 +1420,13 @@ fn pure_pool(o: &Object) -> Option<Result<Object, RuntimeError>> {
         Object::List(l) => Some(Ok(Object::new_tuple(l.try_borrow().ok()?.clone()))),
         // A short str's characters (`product("ab", repeat=2)`).
         Object::Str(t) if t.len() <= 256 => Some(Ok(Object::new_tuple(Object::str_chars(t)))),
+        // A short range's ints (`product(range(10), repeat=2)`).
+        Object::Range(r) if r.big.is_none() && crate::object::range_len_i128(r) <= 4096 => {
+            match crate::object::collect_small_int_range(o)? {
+                Ok(items) => Some(Ok(Object::new_tuple(items))),
+                Err(_) => None,
+            }
+        }
         _ => None,
     }
 }

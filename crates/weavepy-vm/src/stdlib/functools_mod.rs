@@ -1316,7 +1316,11 @@ fn scalar_lru_operation(
                     crate::object::key_cmp_deferred(|| data.get_index_of(&DictKey(key.clone())));
                 let found = found?;
                 if deferred {
-                    return Err(invalid_lru_order());
+                    // Two distinct keys that only Python's `==` can settle
+                    // (two references to one referent): the fallback's
+                    // lookup, outside these borrows, compares them.
+                    lru_demote(state, &mut data, &mut bytes)?;
+                    return Ok(ScalarLru::Slow);
                 }
                 found
             }

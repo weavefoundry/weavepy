@@ -21903,6 +21903,52 @@ unsafe fn gen_arg_drain(
     }
 }
 
+/// `list(it)` or `tuple(it)` of a `map` of two plain cursors or a
+/// `starmap` of one, with a leaf builtin for its callback
+/// (`list(map(operator.add, xs, ys))`): drained here, ahead of the
+/// frame's registration, by `Interpreter::pure_lazy_drain`. `Ok` is the
+/// container; `Err(Some(prefix))` hands what it took to the lane, which
+/// drains the rest; `Err(None)` took nothing.
+///
+/// # Safety
+///
+/// As [`gen_arg_drain`]'s.
+unsafe fn lazy_arg_drain(
+    st: &mut State,
+    len: usize,
+    start: usize,
+) -> Result<Object, Option<Vec<Object>>> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if len != start + 3 {
+            return Err(None);
+        }
+        let (Object::Type(t), Object::Unbound, Object::LazyIter(l)) = (
+            &*st.stack.add(start),
+            &*st.stack.add(start + 1),
+            &*st.stack.add(start + 2),
+        ) else {
+            return Err(None);
+        };
+        let bt = crate::builtin_types::builtin_types();
+        let tuple = Rc::ptr_eq(t, &bt.tuple_);
+        if !(tuple || Rc::ptr_eq(t, &bt.list_)) {
+            return Err(None);
+        }
+        let mut out = Vec::new();
+        let interp = &mut *st.interp.cast_mut();
+        match interp.pure_lazy_drain(l, &mut out) {
+            Some(true) => Ok(if tuple {
+                Object::new_tuple(out)
+            } else {
+                Object::new_list(out)
+            }),
+            Some(false) => Err((!out.is_empty()).then_some(out)),
+            None => Err(None),
+        }
+    }
+}
+
 /// The `CALL` at `pc` (its operands from `start` up a `len`-deep stack)
 /// of a builtin container type with one argument, which
 /// `Interpreter::core_type_lane` builds (see `core_type_lane_class`),
@@ -21949,6 +21995,21 @@ unsafe fn type_lane_direct(st: *mut State, pc: u64, len: usize, start: usize) ->
                 return Some(0);
             }
             Err(prefix) => prefix,
+        };
+        let prefix = match prefix {
+            Some(p) => Some(p),
+            None => match lazy_arg_drain(st, len, start) {
+                Ok(r) => {
+                    crate::release_operands(&*st.interp, st.stack.add(start), len - start);
+                    st.stack.add(start).write(r);
+                    st.len = start + 1;
+                    if (*st.maybe_dead).get() {
+                        return Some(left_marked(st, pc as u32, start + 1));
+                    }
+                    return Some(0);
+                }
+                Err(prefix) => prefix,
+            },
         };
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
