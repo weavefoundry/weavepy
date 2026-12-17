@@ -544,6 +544,28 @@ impl Interpreter {
                 }
                 return (out.len() > taken).then_some(false);
             }
+            // `list(g)` of a `groupby` group (`[(k, len(list(g))) for k, g
+            // in groupby(words, key=len)]`): the general drain's own bulk
+            // and pure-key steps, before the caller's frame is registered
+            // (they ran under the core loop, the frame registered for each
+            // group). A step they can't take is the general drain's.
+            LazyIterKind::Grouper { .. } => {
+                // (The bulk steps may take items before they stop.)
+                let taken = out.len();
+                if grouper_drain(l, out) || self.grouper_drain_keyed(l, out) {
+                    return Some(true);
+                }
+                loop {
+                    match self.grouper_peek(l) {
+                        Some(Some(v)) => {
+                            grouper_take(l);
+                            out.push(v);
+                        }
+                        Some(None) => return Some(true),
+                        None => return (out.len() > taken).then_some(false),
+                    }
+                }
+            }
             LazyIterKind::StarMap {
                 func: Object::Builtin(b),
                 source: src @ Object::Iter(_),
@@ -5346,11 +5368,14 @@ fn quiet_cursor_items(rc: &Rc<RefCell<PyIterator>>) -> bool {
     }
 }
 
-/// A source's item that dies quietly: a scalar, or a tuple of them (the
-/// records `starmap` and the unpacking loops walk).
+/// A source's item that dies quietly: a scalar, or a tuple or list of
+/// them (the records `starmap` and the unpacking loops walk, the rows of
+/// `chain.from_iterable([[1, 2], [3]])`).
 fn quiet_item(v: &Object) -> bool {
     match v {
         Object::Tuple(t) => t.iter().all(plain_value),
+        // SAFETY: a read that runs no code, ending with the test.
+        Object::List(l) => unsafe { l.peek() }.is_some_and(|xs| xs.iter().all(plain_value)),
         v => plain_value(v),
     }
 }
@@ -8942,6 +8967,19 @@ pub(crate) fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Obj
             return Some(keys);
         }
     }
+    // A pure-leaf Python key (`lambda kv: (-kv[1], kv[0])`): each item's
+    // key evaluated in place, with no effect (a later item that declines
+    // leaves every key to the full sort, which computes them again). The
+    // sort declined, and its keyword lane registered the caller's frame
+    // (`sorted(d.items(), key=...)` of four pairs 10,820 instructions
+    // against CPython's 7,270).
+    if matches!(key, Object::Function(_)) {
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            keys.push(interp.pure_callback_fn(key, std::slice::from_ref(item), false)?);
+        }
+        return Some(keys);
+    }
     let call_fast = if is_len {
         None
     } else {
@@ -9009,11 +9047,66 @@ fn plain_kind(v: &[Object]) -> Option<u8> {
         2
     } else if v.iter().all(|x| {
         matches!(x, Object::Tuple(t) if t.iter().all(|e| matches!(e, Object::Int(_) | Object::Bool(_) | Object::Str(_))))
-    }) {
+    }) || distinct_plain_column(v)
+    {
         3
     } else {
         return None;
     })
+}
+
+/// Whether `v` holds tuples whose first columns, up to one whose ints or
+/// strings are all distinct, are plain values (ints, bools, floats,
+/// strings) in every tuple: their order is settled within those columns,
+/// so kind 3's comparison never reaches the items after them, whatever
+/// they are (`heapq.nlargest`'s `(key, order, item)` records, whose
+/// `order` is unique).
+fn distinct_plain_column(v: &[Object]) -> bool {
+    let tuples = || {
+        v.iter().map(|x| match x {
+            Object::Tuple(t) => &t[..],
+            _ => &[],
+        })
+    };
+    if v.len() < 2 || !v.iter().all(|x| matches!(x, Object::Tuple(_))) {
+        return false;
+    }
+    let width = tuples().map(<[Object]>::len).min().unwrap_or(0);
+    for c in 0..width.min(4) {
+        let plain = |o: &Object| {
+            matches!(
+                o,
+                Object::Int(_) | Object::Bool(_) | Object::Float(_) | Object::Str(_)
+            )
+        };
+        if !tuples().all(|t| plain(&t[c])) {
+            return false;
+        }
+        if tuples().all(|t| matches!(t[c], Object::Int(_))) {
+            let mut col: Vec<i64> = tuples()
+                .map(|t| match t[c] {
+                    Object::Int(i) => i,
+                    _ => 0,
+                })
+                .collect();
+            col.sort_unstable();
+            if col.windows(2).all(|w| w[0] != w[1]) {
+                return true;
+            }
+        } else if tuples().all(|t| matches!(t[c], Object::Str(_))) {
+            let mut col: Vec<&[u8]> = tuples()
+                .map(|t| match &t[c] {
+                    Object::Str(s) => s.as_bytes(),
+                    _ => &[],
+                })
+                .collect();
+            col.sort_unstable();
+            if col.windows(2).all(|w| w[0] != w[1]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Sort `v` stably by the values `value` gives, all of [`plain_kind`]

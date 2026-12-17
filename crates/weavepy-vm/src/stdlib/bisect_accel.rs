@@ -283,14 +283,24 @@ fn leaf_search(args: &[Object], right: bool) -> Option<i64> {
 const KW_PARAMS: &[&str] = &["a", "x", "?lo", "?hi", "*key"];
 
 /// `key(item)` for a key the search can apply without running code: the
-/// builtin `len` of a `str`, `list`, `tuple` or `bytes`, or a builtin's
-/// leaf half that only reads its argument (`abs`, `str.lower`), whose
+/// builtin `len` of a `str`, `list`, `tuple` or `bytes`, a builtin's leaf
+/// half that only reads its argument (`abs`, `str.lower`), or a pure
+/// callback with no effect (`lambda p: p.x`, `attrgetter("x")`), whose
 /// call a search that declines later leaves unobserved; `None` for any
 /// other key or item.
-fn leaf_key(key: &Rc<BuiltinFn>, item: &Object) -> Option<Object> {
+fn leaf_key(key: &Object, item: &Object) -> Option<Object> {
     // SAFETY: published by the enclosing VM frame on this thread; only
     // read here.
     let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    let key = match key {
+        Object::Builtin(b) if !b.binds_instance => b,
+        // (The key with an effect is the full call's: a search that
+        // declines later would call it again.)
+        Object::Function(_) | Object::Instance(_) => {
+            return interp.pure_callback_fn(key, std::slice::from_ref(item), false);
+        }
+        _ => return None,
+    };
     if interp.is_builtin_len_fn(Rc::as_ptr(key)) {
         let n = match item {
             // SAFETY: a length read; nothing runs code.
@@ -338,7 +348,7 @@ fn kw_search(args: &[Object], right: bool) -> Option<i64> {
             let (l2, h2) = native_steps(a, x, lo, hi, right);
             return (l2 == h2).then_some(l2);
         }
-        Object::Builtin(b) if !b.binds_instance => b,
+        key @ (Object::Builtin(_) | Object::Function(_) | Object::Instance(_)) => key,
         _ => return None,
     };
     while lo < hi {
@@ -379,7 +389,7 @@ fn kw_insort(args: &[Object], right: bool) -> Option<Result<Object, RuntimeError
     // `insort` searches for `key(x)` (CPython's `insort_right`).
     let probe = match key {
         Object::Unbound | Object::None => x.clone(),
-        Object::Builtin(b) if !b.binds_instance => leaf_key(b, x)?,
+        key @ (Object::Builtin(_) | Object::Function(_) | Object::Instance(_)) => leaf_key(key, x)?,
         _ => return None,
     };
     let search = [args[0].clone(), probe, lo.clone(), hi.clone(), key.clone()];

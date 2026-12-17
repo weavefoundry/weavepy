@@ -8421,6 +8421,33 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 102 (2026-12-17) came from two idiom sweeps. A sort whose key is
+    a pure-leaf Python function (`sorted(d.items(), key=lambda kv:
+    (-kv[1], kv[0]))`, `xs.sort(key=lambda x: -x)`) computes its keys in
+    place, with no effect, where only getters, builtins and native halves
+    did and any computed key sent the sort to the core loop's keyword
+    lane, which registered the caller's frame; a key that declines on any
+    item leaves every key to the full sort. `bisect` and `insort` take
+    such a key, or a getter, the same way. A sort of tuples whose leading
+    columns are plain values, up to one whose ints or strings are all
+    distinct, compares natively whatever follows that column:
+    `heapq.nlargest(n, xs, key=f)` sorts `(key, order, item)` records
+    whose `order` is unique, which declined for any item that wasn't
+    plain. `list(g)` of a `groupby` group drains through the general
+    drain's own bulk and pure-key steps before the caller's frame is
+    registered, where each group registered it. A list of scalars counts
+    as an item that dies quietly, as a tuple of them did, so
+    `list(chain.from_iterable([[1, 2], [3]]))` and `list(chain([1, 2], (3,
+    4)))` over fresh literals copy their items in compiled code.
+  - Instructions, before, after (CPython 3.14): `sorted(d.items(),
+    key=lambda kv: (-kv[1], kv[0]))` of four pairs 10,824, 7,984 (7,267);
+    `sorted(pairs, key=lambda kv: -kv[1])` 6,969, 4,770 (4,705);
+    `bisect_left(objs, 2, key=lambda p: p.x)` 4,500, 2,732 (2,815);
+    `heapq.nlargest(2, objs, key=lambda p: p.x)` of five 20,174, 18,214
+    (14,222); `[(k, len(list(g))) for k, g in groupby(words, key=len)]` of
+    eight words 34,165, 26,838 (18,511); `list(chain.from_iterable([[1,
+    2], [3], [4, 5]]))` 8,722, 6,701 (4,495); `list(chain([1, 2], (3,
+    4)))` 6,120, 4,191 (3,130).
   - Batch 101 (2026-12-16) came from argparse, `shutil`, `glob` and an
     idiom sweep. A call naming more than eight keywords took the generic
     binder at every call, since a site's keyword permutation kept eight
