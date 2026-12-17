@@ -1262,7 +1262,10 @@ pub enum LeafAttrKind {
     Value(Object),
     /// A plain (non-descriptor) instance stored on the class, held
     /// weakly: the cache must not add an edge the collector cannot see.
-    ValueInstance(crate::sync::Weak<PyInstance>),
+    /// With its own class's attribute version when it was found to have
+    /// no `__get__`: the entry stands while that does (adding one moves
+    /// it, and reassigning the instance's `__class__` gives it another).
+    ValueInstance(crate::sync::Weak<PyInstance>, u64),
     /// A class stored on the class, likewise held weakly.
     ValueType(crate::sync::Weak<TypeObject>),
     /// A dict stored on the class (`Enum._member_map_`), likewise.

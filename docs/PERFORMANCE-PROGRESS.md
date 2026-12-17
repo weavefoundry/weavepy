@@ -8421,6 +8421,35 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 104 (2026-12-17) came from a class-pattern sweep (visitors,
+    registries, dispatch tables). An attribute read in an inlined callee
+    tries the site's per-class memo and its megamorphic lane as the
+    callee's own compiled read does, where any class value or method read
+    through instances of two or more classes took the whole miss chain
+    (`node._fields` over a syntax tree's node classes, some 2,300
+    instructions a read). The megamorphic lane binds a plain method of the
+    class to the instance (`f = o.m` over eight classes), from the method
+    loads' shared table, where it declined methods and retired. A read
+    answered by the method slot's lane also fills the site's per-class
+    memo, where a site reading two classes' methods kept walking the chain
+    for one of them. A class attribute holding an instance of another class
+    whose type has no `__get__` (a registry's `defaultdict`, a compiled
+    pattern, an `object()` sentinel) is memoized for the site with that
+    class's version, where only an instance of the reading class itself
+    was, so `cls.handlers` in a class method took the miss chain. The core
+    loop's class cache checks the same version for such a value, so a
+    value whose `__class__` is reassigned to a descriptor class is no
+    longer served raw by the frame JIT or that cache (tier 2 and one
+    interpreter lane still do: a known divergence).
+  - Instructions, before, after (CPython 3.14): `n._fields` over a
+    fifteen-node walk 37,466, 8,918 (5,543); `getattr(n, f, None)` over
+    its fields 55,252, 25,012 (19,115); an inlined read of a class value
+    over two classes 1,608, 365 (260) and over eight 2,470, 634 (329);
+    `f = o.m` over eight classes 2,987, 792 (470), inlined 2,871, 816
+    (488), and over two classes 939, 624; `cls.handlers` holding a
+    `defaultdict` 1,522, 979 (1,117); `Reg.handlers` through a global
+    1,646, 349 (499); a class method emitting to two handlers 4,090, 3,031
+    (2,867); an `ast.NodeVisitor` walk 99,428, 88,837 (70,418).
   - Batch 103 (2026-12-17) came from object-protocol and standard-library
     sweeps. `str(obj)`, `repr(obj)`, `format(obj)`, `f"{obj}"`, `f"{obj!r}"`
     and `"%s" % (obj,)` of an instance whose class keeps `object`'s own

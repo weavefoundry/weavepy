@@ -14440,7 +14440,10 @@ unsafe fn mega_read(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         let code = &*site.code;
         let arg = code.instructions[site.pc as usize].arg;
         let dst = (*st).stack.add(site.slot as usize);
-        let done = if let Some(v) = crate::inst_attr_mega(code, inst, arg) {
+        // (A plain function of the class comes back bound to the
+        // instance: `f = node.visit` over a dozen classes retired the
+        // lane, some 2,900 instructions a read.)
+        let done = if let Some(v) = crate::inst_attr_mega(code, inst, arg, &*at) {
             if local {
                 dst.write(v);
                 true
@@ -16748,6 +16751,13 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                     if let Some(v) =
                         crate::inst_class_attr_quick(code, ext, inst, &*at, site.pc as usize)
                     {
+                        // (The class's memo entry too: a site reading two
+                        // classes' methods kept answering one of them here,
+                        // through the whole chain, as the method slot
+                        // held it.)
+                        if !class_poly_known(site, inst) {
+                            class_poly_note(site, inst, &v);
+                        }
                         (*st).stack.add(slot).write(v);
                         return 0;
                     }
@@ -17275,7 +17285,8 @@ fn type_attr_memo(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
             && ver != 0
             && m.meta == meta_version(cls)
             && !matches!(*m.val, Object::Unbound)
-            && module_memo_stands(&m.val) =>
+            && module_memo_stands(&m.val)
+            && m.val_stands() =>
         {
             if m.from_class == MEMO_ENTRY {
                 return memo_entry(site, cls, &m.val);
@@ -17501,6 +17512,12 @@ pub(crate) struct TypeMemo {
     /// [`MEMO_ANNOTATIONS`], else `0`. (Holding the class's `__mro__`,
     /// which holds the class, would keep a dead class alive.)
     from_class: u8,
+    /// For a borrowed instance of another class (a `defaultdict` or a
+    /// compiled pattern a class keeps), that class's attribute version
+    /// when its type had no `__get__`: the memo stands while it does
+    /// (adding one moves it, as reassigning the value's `__class__` gives
+    /// it another); else `0`.
+    val_ver: u64,
 }
 
 /// [`TypeMemo::from_class`]: `cls.__mro__`, the class's links tuple.
@@ -17527,7 +17544,17 @@ impl TypeMemo {
             val: std::mem::ManuallyDrop::new(val),
             owned: true,
             from_class: 0,
+            val_ver: 0,
         }
+    }
+
+    /// Whether a borrowed instance of another class is still no
+    /// descriptor (see [`Self::val_ver`]).
+    #[inline]
+    fn val_stands(&self) -> bool {
+        self.val_ver == 0
+            || matches!(&*self.val, Object::Instance(i)
+                if self.val_ver == i.cls_raw().attr_version.peek())
     }
 
     /// The memo's read of `cls`, the class it was made for at its
@@ -17579,6 +17606,7 @@ fn type_attr_read(site: &AttrSite, cls: &Rc<crate::types::TypeObject>) -> Option
                 && ver != 0
                 && m.meta == meta
                 && module_memo_stands(&m.val)
+                && m.val_stands()
             {
                 // (`Unbound`: a read this path declined under that version.)
                 if matches!(*m.val, Object::Unbound) {
@@ -17783,6 +17811,7 @@ fn type_attr_resolve(
     }
     // (Every memo from here on may hold a plain value.)
     let ver = cls.attr_version.get();
+    let mut val_ver = 0;
     let v = match v {
         v if plain => {
             if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -17803,6 +17832,20 @@ fn type_attr_resolve(
         {
             Object::Instance(i)
         }
+        // An instance of another class whose type has no `__get__` (a
+        // registry's `defaultdict`, a compiled pattern, a lock, an
+        // `object()` sentinel): the memo stands while that class's
+        // version does (see `TypeMemo::val_ver`). Each such read took the
+        // whole miss chain (some 600 instructions, 1,100 through a
+        // global's class).
+        Object::Instance(i)
+            if !name.starts_with("__")
+                && i.cls_raw().attr_version.peek() != 0
+                && i.cls_raw().lookup("__get__").is_none() =>
+        {
+            val_ver = i.cls_raw().attr_version.peek().quiet();
+            Object::Instance(i)
+        }
         // A module (`cls.parser`, `pathlib`'s `posixpath`, read three times
         // a path parse), which `ModuleType` makes no descriptor of: while
         // no module has a class of its own (see `module_memo_stands`).
@@ -17819,6 +17862,7 @@ fn type_attr_resolve(
             val: std::mem::ManuallyDrop::new(borrowed),
             owned: false,
             from_class: 0,
+            val_ver,
         });
     }
     Some(v)
@@ -18238,10 +18282,16 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                 let v = class_poly_hit(site, inst, &*at)
                     .or_else(|| instance_class_read(site, inst))
                     .or_else(|| {
-                        site.class_attr.get().then(|| {
-                            let (code, ext) = (&*site.code, &*site.ext);
+                        let (code, ext) = (&*site.code, &*site.ext);
+                        let v = site.class_attr.get().then(|| {
                             crate::inst_class_attr_quick(code, ext, inst, &*at, site.pc as usize)
-                        })?
+                        })??;
+                        // (The class's memo entry too, as the local read
+                        // notes it.)
+                        if !class_poly_known(site, inst) {
+                            class_poly_note(site, inst, &v);
+                        }
+                        Some(v)
                     });
                 if let Some(v) = v {
                     if receiver_leaves(at, v) {

@@ -3306,14 +3306,26 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
     at: *mut Object,
 ) -> u32 {
     // SAFETY: the code passes its live state, its site (with no property's
-    // call to run) and a bound local's address. The read runs no code.
+    // call to run) and a bound local's address. The read runs no code but
+    // a pure leaf getter's (see `mega_read`).
     unsafe {
         let s = &*site;
         let slot = s.slot as usize;
+        let mut mega_tried = false;
         if let Object::Instance(inst) = &*at {
             if let Some(v) = field_hit(s, inst) {
                 (*st).stack.add(slot).write(crate::clone_hot(v));
                 return 0;
+            }
+            // A site past its entries' classes (a walk reading `_fields`
+            // over a dozen node classes), ahead of the lanes keyed by one
+            // class, as `h_attr_local` takes it: each such read took the
+            // whole miss chain here (some 2,300 instructions).
+            if super::mega_live(s) {
+                if super::mega_read(st, s, at, true) {
+                    return 0;
+                }
+                mega_tried = true;
             }
             if let Some(v) = tuple_stamp_hit(s, inst) {
                 (*st).stack.add(slot).write(v);
@@ -3324,9 +3336,18 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
             (*st).stack.add(slot).write(crate::clone_hot(v));
             return 0;
         }
-        // A polymorphic site's other classes, ahead of the miss chain: an
+        // A polymorphic site's other classes, ahead of the miss chain: a
+        // class attribute the site's memo holds for the class (`self.unit`
+        // over two subclasses, `f = o.m`), as `h_attr_local` answers it
+        // (such a read took the whole miss chain here, some 1,300
+        // instructions; it checks that the instance doesn't shadow the
+        // name, so the field lanes below can't answer it first); an
         // instance field the site's table places, or a `__slots__` member.
         if let Object::Instance(inst) = &*at {
+            if let Some(v) = super::class_poly_hit(s, inst, &*at) {
+                (*st).stack.add(slot).write(v);
+                return 0;
+            }
             if let Some(v) =
                 super::field_hit_slow(s, inst).or_else(|| super::slot_field_resolve(s, inst))
             {
@@ -3341,8 +3362,25 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
                 (*st).stack.add(slot).write(v);
                 return 0;
             }
+            if !mega_tried && super::mega_live(s) && super::mega_read(st, s, at, true) {
+                return 0;
+            }
         }
+        let outgrown = match &*at {
+            Object::Instance(inst) => super::mega_outgrown(s, inst),
+            _ => false,
+        };
         let r = attr_miss(st, s, at, true);
+        if r == 0 {
+            if let Object::Instance(inst) = &*at {
+                if outgrown {
+                    s.mega.set(super::MEGA_ON);
+                }
+                if !super::class_poly_known(s, inst) {
+                    super::class_poly_note(s, inst, &*(*st).stack.add(slot));
+                }
+            }
+        }
         if r != CALL_DECLINED {
             return r;
         }

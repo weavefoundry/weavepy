@@ -42825,26 +42825,67 @@ impl Interpreter {
         let name_key = crate::types::AttrKey::name(name_obj);
         let ver = cls.attr_version.peek();
         if let Some(k) = cls.leaf_attrs.get(name_key, ver.key()) {
-            return match k {
-                K::InstanceOnly => Some(LeafAttr::InstanceOnly),
-                K::Method(w) => Some(LeafAttr::Method(w.upgrade()?)),
-                K::StaticFn(w) => Some(LeafAttr::Value(Object::Function(w.upgrade()?))),
-                K::ClassFn(w) => Some(LeafAttr::ClassMethod(w.upgrade()?)),
-                K::BuiltinMethod(b) => Some(LeafAttr::BuiltinMethod(b.clone())),
-                K::Value(v) => Some(LeafAttr::Value(Self::clone_operand(v))),
-                K::ValueInstance(w) => Some(LeafAttr::Value(Object::Instance(w.upgrade()?))),
-                K::ValueType(w) => Some(LeafAttr::Value(Object::Type(w.upgrade()?))),
-                K::ValueDict(w) => Some(LeafAttr::Value(Object::Dict(w.upgrade()?))),
-                K::ValueList(w) => Some(LeafAttr::Value(Object::List(w.upgrade()?))),
-                K::ValueModule(w) => Some(LeafAttr::Value(Object::Module(w.upgrade()?))),
-                K::ValueAt { mro_idx, dict_idx } => {
-                    class_value_at(code, cls, name_idx, *mro_idx, *dict_idx).map(LeafAttr::Value)
+            // (An instance whose own class moved since, which may make it
+            // a descriptor now, is resolved again below.)
+            let stale = match k {
+                K::ValueInstance(w, vv) => {
+                    let i = w.upgrade()?;
+                    if *vv == i.cls_raw().attr_version.peek() {
+                        return Some(LeafAttr::Value(Object::Instance(i)));
+                    }
+                    true
                 }
-                K::Property(w) => Some(LeafAttr::Property(w.upgrade()?)),
-                K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
-                K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
+                _ => false,
             };
+            if !stale {
+                return Self::leaf_class_attr_hit(code, cls, name_idx, k);
+            }
         }
+        Self::leaf_class_attr_resolve(code, cls, name_idx, name_key, ver)
+    }
+
+    /// [`Self::leaf_class_attr`]'s answer from the class's cache entry `k`
+    /// (but a [`crate::types::LeafAttrKind::ValueInstance`], which it
+    /// answers itself).
+    #[inline]
+    fn leaf_class_attr_hit(
+        code: &CodeObject,
+        cls: &TypeObject,
+        name_idx: u32,
+        k: &crate::types::LeafAttrKind,
+    ) -> Option<LeafAttr> {
+        use crate::types::LeafAttrKind as K;
+        match k {
+            K::InstanceOnly => Some(LeafAttr::InstanceOnly),
+            K::Method(w) => Some(LeafAttr::Method(w.upgrade()?)),
+            K::StaticFn(w) => Some(LeafAttr::Value(Object::Function(w.upgrade()?))),
+            K::ClassFn(w) => Some(LeafAttr::ClassMethod(w.upgrade()?)),
+            K::BuiltinMethod(b) => Some(LeafAttr::BuiltinMethod(b.clone())),
+            K::Value(v) => Some(LeafAttr::Value(Self::clone_operand(v))),
+            K::ValueInstance(w, _) => Some(LeafAttr::Value(Object::Instance(w.upgrade()?))),
+            K::ValueType(w) => Some(LeafAttr::Value(Object::Type(w.upgrade()?))),
+            K::ValueDict(w) => Some(LeafAttr::Value(Object::Dict(w.upgrade()?))),
+            K::ValueList(w) => Some(LeafAttr::Value(Object::List(w.upgrade()?))),
+            K::ValueModule(w) => Some(LeafAttr::Value(Object::Module(w.upgrade()?))),
+            K::ValueAt { mro_idx, dict_idx } => {
+                class_value_at(code, cls, name_idx, *mro_idx, *dict_idx).map(LeafAttr::Value)
+            }
+            K::Property(w) => Some(LeafAttr::Property(w.upgrade()?)),
+            K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
+            K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
+        }
+    }
+
+    /// [`Self::leaf_class_attr`] past the class's cache: the resolution,
+    /// which the cache then holds under `name_key` at `ver`.
+    fn leaf_class_attr_resolve(
+        code: &CodeObject,
+        cls: &TypeObject,
+        name_idx: u32,
+        name_key: crate::types::AttrKey,
+        ver: crate::types::Peeked,
+    ) -> Option<LeafAttr> {
+        use crate::types::LeafAttrKind as K;
         if crate::object::exotic_str_keys_possible() {
             return None;
         }
@@ -42943,7 +42984,7 @@ impl Interpreter {
                     } else if i.cls_raw().lookup("__get__").is_some() {
                         Self::data_descr_kind(&i)
                     } else {
-                        K::ValueInstance(Rc::downgrade(&i))
+                        K::ValueInstance(Rc::downgrade(&i), i.cls_raw().attr_version.peek().quiet())
                     }
                 }
                 Some(_) => K::Other,
@@ -42956,7 +42997,7 @@ impl Interpreter {
             K::ClassFn(w) => w.upgrade().map(LeafAttr::ClassMethod),
             K::BuiltinMethod(b) => Some(LeafAttr::BuiltinMethod(b.clone())),
             K::Value(v) => Some(LeafAttr::Value(Self::clone_operand(v))),
-            K::ValueInstance(w) => w.upgrade().map(|i| LeafAttr::Value(Object::Instance(i))),
+            K::ValueInstance(w, _) => w.upgrade().map(|i| LeafAttr::Value(Object::Instance(i))),
             K::ValueType(w) => w.upgrade().map(|t| LeafAttr::Value(Object::Type(t))),
             K::ValueDict(w) => w.upgrade().map(|d| LeafAttr::Value(Object::Dict(d))),
             K::ValueList(w) => w.upgrade().map(|l| LeafAttr::Value(Object::List(l))),
@@ -106173,12 +106214,14 @@ pub(crate) fn inst_class_attr_quick(
 /// own value at the place the shared table holds for the class version
 /// and the name, else the class cache's resolution, when it's the
 /// instance's value (its place then goes into the table) or a class value
-/// no access binds. `None` for anything else (a method, a descriptor, a
-/// miss), which the site's other lanes answer.
+/// no access binds, or a plain function of the class bound to `recv` (the
+/// instance), as [`inst_method_mega`] resolves it. `None` for anything
+/// else (a descriptor, a miss), which the site's other lanes answer.
 pub(crate) fn inst_attr_mega(
     code: &CodeObject,
     inst: &PyInstance,
     name_idx: u32,
+    recv: &Object,
 ) -> Option<Object> {
     let cls = inst.cls_raw();
     let ver = cls.attr_version.peek();
@@ -106219,7 +106262,29 @@ pub(crate) fn inst_attr_mega(
             }
         }
     }
+    // A method the table holds for the class version, ahead of the full
+    // resolution (`f = node.visit` over a dozen classes).
+    let bind = |f: Object| Object::BoundMethod(Rc::new(BoundMethod::new(clone_hot(recv), f)));
+    let name = match code_name_obj(code, name_idx) {
+        Some(Object::Str(name)) => Some(name),
+        _ => None,
+    };
+    if let Some(f) = name.and_then(|n| MethodMega::find(ver.key(), n)) {
+        if !inst_may_shadow(inst, code, name_idx) {
+            return Some(bind(f));
+        }
+    }
     match Interpreter::leaf_resolve_instance_attr_ix(code, inst, name_idx)? {
+        (LeafAttr::Method(f), _) => {
+            let f = Object::Function(f);
+            // (Only the class's own entry, as `inst_method_mega` keeps.)
+            if let Some(name) = name {
+                if class_entry_at(cls, name.as_str(), &f).is_some() {
+                    MethodMega::put(ver.quiet(), name, &f);
+                }
+            }
+            Some(bind(f))
+        }
         (LeafAttr::Value(v), ix) => {
             match ix {
                 Some(ix) => AttrMega::record(code, ver.quiet(), name_idx, ix),
