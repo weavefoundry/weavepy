@@ -16814,8 +16814,36 @@ unsafe extern "C" fn h_attr_stack(st: *mut State, site: *const AttrSite) -> u32 
                 at.write(v);
                 return 0;
             }
-            drop(v);
+            return attr_stack_hit_last(st, site, at, v);
         }
+        attr_stack_slow(st, site)
+    }
+}
+
+/// [`h_attr_stack`]'s hit `v` on a receiver this read releases for the
+/// last time (`P(i).a` of a fresh instance): the receiver goes as the core
+/// loop's release takes it, a finalizer its death queued running before
+/// the next instruction, where the slow lanes ran first and found the
+/// same field.
+///
+/// # Safety
+///
+/// As [`h_attr_stack`]'s; `at` is the site's receiver slot.
+#[inline(never)]
+unsafe fn attr_stack_hit_last(
+    st: *mut State,
+    site: *const AttrSite,
+    at: *mut Object,
+    v: Object,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if droppable(&*at) {
+            crate::drop_hot(std::mem::replace(&mut *at, v));
+            let site = &*site;
+            return read_done(st, site, site.slot as usize);
+        }
+        drop(v);
         attr_stack_slow(st, site)
     }
 }

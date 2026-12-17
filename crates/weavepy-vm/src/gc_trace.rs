@@ -4415,6 +4415,8 @@ enum DeferredContainer {
     List(crate::sync::Weak<crate::RefCell<Vec<Object>>>),
     Dict(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
     Set(crate::sync::Weak<crate::RefCell<crate::object::SetData>>),
+    /// A `types.SimpleNamespace` (its dict is its payload).
+    Namespace(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
 }
 
 impl DeferredContainer {
@@ -4424,6 +4426,7 @@ impl DeferredContainer {
             Object::List(l) => Some(Self::List(crate::Rc::downgrade(l))),
             Object::Dict(d) => Some(Self::Dict(crate::Rc::downgrade(d))),
             Object::Set(s) => Some(Self::Set(crate::Rc::downgrade(s))),
+            Object::SimpleNamespace(d) => Some(Self::Namespace(crate::Rc::downgrade(d))),
             _ => None,
         }
     }
@@ -4435,6 +4438,7 @@ impl DeferredContainer {
             Self::List(w) => w.strong_count() == 0,
             Self::Dict(w) => w.strong_count() == 0,
             Self::Set(w) => w.strong_count() == 0,
+            Self::Namespace(w) => w.strong_count() == 0,
         }
     }
 
@@ -4444,6 +4448,7 @@ impl DeferredContainer {
             Self::List(w) => WeakObject::List(w),
             Self::Dict(w) => WeakObject::Dict(w),
             Self::Set(w) => WeakObject::Set(w),
+            Self::Namespace(w) => WeakObject::SimpleNamespace(w),
         }
     }
 
@@ -4460,6 +4465,7 @@ impl DeferredContainer {
                 Self::List(w) => Object::List(crate::Rc::from_raw(w.as_ptr())),
                 Self::Dict(w) => Object::Dict(crate::Rc::from_raw(w.as_ptr())),
                 Self::Set(w) => Object::Set(crate::Rc::from_raw(w.as_ptr())),
+                Self::Namespace(w) => Object::SimpleNamespace(crate::Rc::from_raw(w.as_ptr())),
             }
         });
         f(&obj)
@@ -4516,7 +4522,8 @@ fn container_can_cycle(obj: &Object) -> bool {
             m.len() > SCAN_CAP || m.iter().any(|k| !element_is_inert(&k.0))
         })
         .unwrap_or(true),
-        Object::Dict(d) => with_read::<true, _, _>(d, |m| {
+        // (A `types.SimpleNamespace` holds its attributes in its dict.)
+        Object::Dict(d) | Object::SimpleNamespace(d) => with_read::<true, _, _>(d, |m| {
             m.len() > SCAN_CAP
                 || m.iter()
                     .any(|(k, v)| !element_is_inert(&k.0) || !element_is_inert(v))

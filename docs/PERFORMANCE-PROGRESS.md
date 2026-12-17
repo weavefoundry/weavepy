@@ -8421,6 +8421,21 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 99 (2026-12-16) came from a 64-case idiom sweep. An
+    attribute read straight off a call's fresh result (`P(i).a`,
+    `Slots(1, 2).a`) holds the receiver's last reference, so compiled
+    code's in-place read gave up and took the general read; it now
+    keeps the field and releases the receiver itself (a `__del__` or
+    weak reference callback still runs before the next statement). A
+    `types.SimpleNamespace` holding only scalars defers its tracking
+    with the collector as a dict of scalars does, where each one was
+    registered at birth and removed at death (`gc.is_tracked` still
+    answers as CPython's).
+  - Instructions, before, after (CPython 3.14):
+    `types.SimpleNamespace(a=1).a` 2,673, 2,084 (2,213);
+    `Slots(1, 2).a` of a slotted class 2,135, 1,870 (1,489); a
+    subclass's `super().__init__` then a field read 2,501, 2,299
+    (2,158).
   - Batch 98 (2026-12-16) came from a 56-case stdlib sweep. A
     generator body with `yield from xs` never took a fast step, since
     the step had no `SEND`: a body that delegates to a list, tuple or
