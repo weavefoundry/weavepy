@@ -8421,6 +8421,45 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 105 (2026-12-17) came from the suite's slowest benchmark,
+    `generators_tree`. A recursive generator's walk (`yield from self.left`
+    at each node) runs from one loop in compiled code: a `yield from` of a
+    fresh generator leaves the running one waiting as the chain's innermost
+    level and starts the fresh one in the same native state, and a return
+    resumes the level below it past its `SEND`, where each level nested
+    another native call and each return left all of them. When a walk is
+    drained (`sum(tree)`, `list(tree)`), the consumer's sink takes the items
+    where they are yielded, and the walk goes on without a resume. A loop
+    that only passes items on (`for x in inner: yield x`), nested to any
+    depth, over a generator that makes calls rests while that generator runs
+    for the consumer, each item stored in the loops' names on its way out,
+    where every level was resumed inside the one above. The levels become
+    real activations only if something asks for them (`sys._getframe`, an
+    exception, a trace function). A truth test of an instance whose class
+    has neither `__bool__` nor `__len__` settles at its site for several
+    classes in turn. A walk over a parameter (`for f in fields: yield ...`)
+    steps natively from its first item, for tuples and ascending ranges too.
+  - A keyword call of a function made anew for each caller (a nested `def`
+    or closure called with keywords) is checked against the site's names
+    once per code object and then binds in place, where each fresh function
+    took the general binder. A method read through an instance whose class
+    has a `__getattr__` hook binds from the site's memo, and a class or
+    other type object is hashed in place as a dictionary key.
+  - Two fixes to wrong behavior, both older than this batch. A property
+    site's memo of a pure getter kept the getter's code by address without
+    checking that the function still had it, so after `getter.__code__ =
+    other` a warm compiled read went on running the old, by then freed,
+    code. And an item displaced from a relay loop's name had its `__del__`
+    run after the next item had already been handed out.
+  - Instructions, before, after (CPython 3.14): a recursive walk of a
+    1,023-node tree, per node, summed 3,807, 2,097 (2,479), listed 3,826,
+    2,112 (2,470), and looped over 3,776, 2,728 (2,407); a 63-node walk with
+    the loop in Python 254,011, 191,677 (118,136); three nested pass-on
+    loops over a calling generator 40,079, 23,752 (13,894); a tree whose
+    nodes call a method as they yield 383,930, 290,599 (162,969); a ten-item
+    generator over a tuple 6,546, 5,648 (3,364); a nested `def` called by
+    keyword 3,422, 1,856 (1,425); `d[type(o)]` over a list of objects 9,534,
+    8,657 (5,773).
   - Batch 104 (2026-12-17) came from a class-pattern sweep (visitors,
     registries, dispatch tables). An attribute read in an inlined callee
     tries the site's per-class memo and its megamorphic lane as the

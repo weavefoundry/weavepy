@@ -924,13 +924,22 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         };
         if ca as usize != n
             || names.len() != kwc
-            || crate::specialize::rc_id(f) != func_id
             || (*fp).defaults_maybe_overridden()
             || crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES != 0
-            // (The binding verified for this function and code.)
-            || crate::code_call_slot(code, pc)
+        {
+            return NOT_ENTERED;
+        }
+        // The binding verified for this function and code; another
+        // function (a fresh one from the same `def`) has the site's names
+        // verified against its own parameters first, as the slot's new
+        // owner (see `super::direct_call_kw`).
+        let own = crate::specialize::rc_id(f);
+        let verified = own == func_id
+            && crate::code_call_slot(code, pc)
                 .and_then(|slot| slot.hit(fp, Rc::as_ptr(code_rc)))
-                .is_none()
+                .is_some();
+        if !verified
+            && crate::Interpreter::kw_names_bind_cached(code, pc, f, perm, names, n).is_none()
         {
             return NOT_ENTERED;
         }

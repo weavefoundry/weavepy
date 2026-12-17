@@ -96,6 +96,12 @@ const REC_RET: u32 = 9;
 /// state synced to the `YIELD_VALUE` with the value atop its stack: the
 /// consumer finishes the yield.
 pub(crate) const DIRECT_YIELD: u32 = 8;
+/// A lazily running generator's `SEND` found a fresh generator below the
+/// sent `None` that can run in its place (see [`fresh_delegate`]), its
+/// state synced at the `SEND` with both atop its stack and the delegate's
+/// native code in `State::out`: the driver ([`chain_run`]) parks it as a
+/// `yield from` chain's level and runs the delegate.
+const DIRECT_DELEGATE: u32 = 10;
 /// A jump into another chunk of the same code (see [`chunk_ranges`]), the
 /// state synced at its target: [`Native::run`] goes on there.
 const CHAIN: u32 = 7;
@@ -641,7 +647,10 @@ impl Native {
         let (len, cap) = (st.len, st.cap);
         // SAFETY: the caller's contract.
         let status = unsafe { self.call(st) };
-        if (status != DIRECT_RET && status != DIRECT_YIELD && status as u8 != REC_RET as u8)
+        if (status != DIRECT_RET
+            && status != DIRECT_YIELD
+            && status != DIRECT_DELEGATE
+            && status as u8 != REC_RET as u8)
             || stats::enabled()
         {
             self.ran(st, from, len, cap, usize::MAX, status);
@@ -1992,6 +2001,7 @@ mod stats {
             (super::RAISED, _) => "<raised>".to_owned(),
             (super::DIRECT_RET, _) => "<direct return>".to_owned(),
             (super::DIRECT_YIELD, _) => "<direct yield>".to_owned(),
+            (super::DIRECT_DELEGATE, _) => "<direct delegate>".to_owned(),
             _ => "<marked>".to_owned(),
         };
         let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4101,6 +4111,11 @@ unsafe extern "C" fn h_for_iter_site(
 ) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
+        // (A generator's step straight away, without `h_for_iter`'s tests
+        // of the native iterators.)
+        if matches!(&*it, Object::Generator(_)) && !(*st).sw.is_null() {
+            return h_for_iter_gen(st, it, out, pc);
+        }
         if let Object::LazyIter(l) = &*it {
             if matches!(
                 l.state.peek(),
@@ -5069,9 +5084,23 @@ unsafe fn for_iter_gen_lazy(st: &mut State, it: *mut Object, out: *mut Object, p
         let first = declined == at;
         if declined != 0 {
             interp.relay_declined.set(0);
-            if first {
-                interp.relay_skip.set(interp.relay_stop.get());
+        }
+        // One resting over another generator may relay for it.
+        if g.chain.get() == 0
+            && matches!(
+                g.state_raw().peek(),
+                Some(crate::object::GeneratorState::Suspended(f))
+                    if matches!(f.stack.last(), Some(Object::Generator(_)))
+            )
+        {
+            let stopped = if first { interp.relay_stop.get() } else { 0 };
+            let ran = lazy_relay_resume(st, it, pc, arg, stopped);
+            if !matches!(ran, LazyGen::No) {
+                return for_iter_gen_ran(st, it, out, pc, ran);
             }
+        }
+        if first {
+            interp.relay_skip.set(interp.relay_stop.get());
         } else if interp.relay_skip.get() == at {
             // The generator that stopped the chain: what it iterates in
             // turn steps as usual.
@@ -5086,10 +5115,32 @@ unsafe fn for_iter_gen_lazy(st: &mut State, it: *mut Object, out: *mut Object, p
             arg,
             len,
             pc + 1,
+            None,
         );
         if first {
             interp.relay_skip.set(0);
         }
+        for_iter_gen_ran(st, it, out, pc, ran)
+    }
+}
+
+/// The end of a `FOR_ITER`'s lazy resume of the generator in `it`, `ran`
+/// (see [`for_iter_gen_lazy`]).
+///
+/// # Safety
+///
+/// As [`for_iter_gen_lazy`]'s.
+#[inline(always)]
+unsafe fn for_iter_gen_ran(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: usize,
+    ran: LazyGen,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let len = it.offset_from(st.stack) as usize + 1;
         match ran {
             LazyGen::Yielded(v) => {
                 out.write(v);
@@ -5314,6 +5365,7 @@ pub(crate) unsafe fn lazy_gen_resume(
     exhaust_arg: u32,
     caller_len: usize,
     caller_pc: usize,
+    aux: Option<&LazyAux>,
 ) -> LazyGen {
     use crate::object::GeneratorState;
     // SAFETY: the caller's contract.
@@ -5340,6 +5392,7 @@ pub(crate) unsafe fn lazy_gen_resume(
                 exhaust_arg,
                 caller_len,
                 caller_pc,
+                aux,
             );
         }
         // Validate and take the frame under one exclusive view; no Python
@@ -5382,23 +5435,27 @@ pub(crate) unsafe fn lazy_gen_resume(
         else {
             unreachable!("checked above");
         };
-        let held = g.clone();
+        // (A `next()` or `send()` call's operands held it.)
+        let keep = (!matches!(ops, LazyOps::None)).then(|| g.clone());
+        let gen = Rc::as_ptr(g);
         let sent = if sent.is_null() {
             Object::None
         } else {
             sent.read()
         };
         lazy_sync(st, ops, caller_len, caller_pc);
-        lazy_launch(
+        chain_run(
             st,
-            held,
+            gen,
             boxed,
             first,
-            sent,
+            Some(sent),
             native,
+            keep,
+            std::ptr::null_mut(),
             call_pc,
             exhaust_arg,
-            std::ptr::null_mut(),
+            aux,
         )
     }
 }
@@ -5430,6 +5487,20 @@ unsafe fn lazy_sync(st: &mut State, ops: LazyOps, caller_len: usize, caller_pc: 
     }
 }
 
+/// Whether a suspended generator's frame holds nothing the general
+/// machinery keeps extra: a frame object, saved exception state, a parked
+/// native activation.
+#[inline(always)]
+fn lazy_bare(gf: &crate::Frame) -> bool {
+    gf.py_frame.is_none()
+        && !gf.has_saved_exc_info()
+        && gf.parked_native.is_none()
+        && !gf.shell_cache.as_ref().is_some_and(|c| {
+            c.has_materialized
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+}
+
 /// Whether a suspended (or, `first`, fresh) generator's frame `gf` may run
 /// lazily (see [`lazy_gen_resume`]) with a value sent in (`sent_none`
 /// whether it's `None`): no state the general machinery keeps extra (a
@@ -5442,16 +5513,7 @@ unsafe fn lazy_sync(st: &mut State, ops: LazyOps, caller_len: usize, caller_pc: 
 #[inline(always)]
 unsafe fn lazy_ready(gf: &crate::Frame, first: bool, sent_none: bool) -> Option<&'static Native> {
     let pc = gf.pc as usize;
-    if gf.py_frame.is_some()
-        || gf.has_saved_exc_info()
-        || pc == 0
-        || gf.parked_native.is_some()
-        || gf.shell_cache.as_ref().is_some_and(|c| {
-            c.has_materialized
-                .load(std::sync::atomic::Ordering::Relaxed)
-        })
-        || (!sent_none && (first || gf.sent_consumed))
-    {
+    if !lazy_bare(gf) || pc == 0 || (!sent_none && (first || gf.sent_consumed)) {
         crate::burst_stats::note_decline("lazy gen: frame", &gf.code.qualname);
         return None;
     }
@@ -5479,77 +5541,357 @@ unsafe fn lazy_ready(gf: &crate::Frame, first: bool, sent_none: bool) -> Option<
     Some(unsafe { &*std::ptr::from_ref(native) })
 }
 
-/// Run `held`'s frame `boxed` (just taken out of its state, which is
+/// Run `gen`'s frame `boxed` (just taken out of its state, which is
 /// `Running`; `first` a fresh generator's) from where it stands by its
 /// native code `native`, lazily (see [`lazy_gen_resume`]), `sent` going
-/// in (unless a fast step that stopped partway already consumed one). Its
-/// activation's consumer-facing fields are `call_pc` and `exhaust_arg`; a
-/// running collapsed chain's record (`chain`, or null) goes with it.
+/// in (unless a fast step that stopped partway already consumed one;
+/// `None` for a level whose delegate's return is already on its stack).
+/// Its activation's consumer-facing fields are `call_pc` and
+/// `exhaust_arg`; a running collapsed chain's record (`chain`, or null)
+/// goes with it.
+///
+/// A `yield from` of a fresh generator in the body runs that generator
+/// next, from here, the body's own frame waiting as the chain's new
+/// innermost level ([`DIRECT_DELEGATE`]); a return resumes the innermost
+/// level, past its `SEND`, the same way. So a recursive generator's walk
+/// enters each frame's native code from this one loop, however deep it
+/// goes, until a yield goes to the consumer (the chain parking) or the
+/// outermost generator returns. `aux`'s `fold` is the sink of the draining consumer
+/// behind a consumer that only passes the yields on (a root generator's
+/// `yield from`, see [`send_fold_sink`]): what it takes resumes the body
+/// with no yield.
 ///
 /// # Safety
 ///
-/// As [`lazy_gen_resume`]'s, the consumer synced; `chain`, when not null,
-/// is a record no one else owns, whose levels' recursion depth is entered.
+/// As [`lazy_gen_resume`]'s, the consumer synced; `gen` is alive: held by
+/// `keep`, by the consumer's stack or by the innermost level's. `chain`,
+/// when not null, is a record no one else owns, whose levels' recursion
+/// depth is entered.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn lazy_launch(
+unsafe fn chain_run(
     st: &mut State,
-    held: Rc<crate::object::PyGenerator>,
-    mut boxed: Box<crate::Frame>,
+    gen: *const crate::object::PyGenerator,
+    boxed: Box<crate::Frame>,
     first: bool,
-    sent: Object,
-    native: &Native,
+    sent: Option<Object>,
+    mut native: &Native,
+    mut keep: Option<Rc<crate::object::PyGenerator>>,
+    chain: *mut crate::ChainRec,
     call_pc: usize,
     exhaust_arg: u32,
-    chain: *mut crate::ChainRec,
+    aux: Option<&LazyAux>,
 ) -> LazyGen {
-    // SAFETY: the caller's contract.
+    use crate::object::GeneratorState;
+    // SAFETY: the caller's contract; a level is alive (its holder is the
+    // level above, the consumer's stack or the record's `hold`), and
+    // nothing borrows a running or delegating generator's state.
     unsafe {
         let interp = &mut *st.interp.cast_mut();
         let dc = &*st.depth_cell;
         dc.set(dc.get() + 1);
         crate::burst_stats::note_call(crate::burst_stats::CALL_LAZY_GEN);
-        let gframe: &mut crate::Frame = &mut boxed;
-        gframe.gen_first_resume = first;
-        // (A fast step that stopped partway already consumed it.)
-        if !std::mem::take(&mut gframe.sent_consumed) {
-            gframe.stack.push(sent);
-        } else {
-            drop(sent);
+        let mut callee: *mut crate::Frame = Box::into_raw(boxed);
+        {
+            let gframe = &mut *callee;
+            gframe.gen_first_resume = first;
+            if let Some(sent) = sent {
+                // (A fast step that stopped partway already consumed it.)
+                if !std::mem::take(&mut gframe.sent_consumed) {
+                    gframe.stack.push(sent);
+                }
+            }
         }
-        let callee: *mut crate::Frame = gframe;
-        let pc = gframe.pc as usize;
         // The activation's record, bound into an `InlineAct` only if it
         // registers (see `LazyGenRec`).
         let mut rec = LazyGenRec {
-            gen: Some(held),
-            boxed: Box::into_raw(boxed),
+            gen,
+            boxed: callee,
             call_pc,
             exhaust_arg,
             exc_depth: interp.exc_info_len(),
             caller: st,
             chain,
+            relays: aux.map_or(std::ptr::null_mut(), |a| a.relays),
         };
-        let mut cst = lazy_state(st, callee, LazyGenRec::tagged(&mut rec), native.need());
+        let tag = LazyGenRec::tagged(&mut rec);
+        let mut cst = lazy_state(st, callee, tag, native.need());
         let nested = interp.recs.top();
-        interp.recs.set_top(nested.add(1));
         let outer = interp.lazy_top.get();
         cst.outer_lazy = outer;
-        interp.lazy_top.set(std::ptr::from_mut(&mut cst) as usize);
-        let status = native.run_direct(&mut cst, pc);
-        interp.lazy_top.set(outer);
-        interp.recs.set_top(nested);
-        lazy_gen_done(st, callee, status, &mut cst, &mut rec)
+        // The code `native` was compiled from.
+        let mut code: *const CodeObject = Rc::as_ptr(&(*callee).code);
+        loop {
+            let pc = cst.pc;
+            interp.recs.set_top(nested.add(1));
+            interp.lazy_top.set(std::ptr::from_mut(&mut cst) as usize);
+            let status = native.run_direct(&mut cst, pc);
+            interp.lazy_top.set(outer);
+            interp.recs.set_top(nested);
+            let frame = &mut *callee;
+            if status == DIRECT_DELEGATE {
+                // The generator waits just past its `SEND`, its delegate
+                // on top, as `Interpreter::collapse_walk` leaves a level.
+                frame.stack.set_len(cst.len - 1);
+                frame.pc = cst.pc as u32 + 1;
+                if rec.chain.is_null() {
+                    let mut new = interp.chain_rec();
+                    new.parked = false;
+                    new.hold = keep.take();
+                    rec.chain = Box::into_raw(new);
+                }
+                let level = &*rec.gen;
+                std::ptr::write(
+                    level.state_raw().as_ptr(),
+                    GeneratorState::Delegating(Box::from_raw(callee)),
+                );
+                level.chain.set(rec.chain as usize);
+                (*rec.chain).levels.push(crate::Delegate {
+                    gen: rec.gen,
+                    act: crate::LeanAct {
+                        frame: callee,
+                        shell: None,
+                    },
+                    send_pc: cst.pc,
+                });
+                let Some(Object::Generator(d)) = frame.stack.last() else {
+                    unreachable!("checked by `fresh_delegate`");
+                };
+                rec.gen = Rc::as_ptr(d);
+                let GeneratorState::Created(boxed) =
+                    std::mem::replace(&mut *d.state_raw().as_ptr(), GeneratorState::Running)
+                else {
+                    unreachable!("checked by `fresh_delegate`");
+                };
+                callee = Box::into_raw(boxed);
+                native = &*(cst.out as *const Native);
+                code = Rc::as_ptr(&(*callee).code);
+                (*callee).gen_first_resume = true;
+                (*callee).stack.push(Object::None);
+                dc.set(dc.get() + 1);
+            } else if !cst.lazy.is_null()
+                && (status == DIRECT_YIELD || status == DIRECT_RET)
+                && cst.len >= 1
+                && crate::hot_gates::loop_gen() == st.snap_gen
+            {
+                // A yield or return of a body that never registered: the
+                // consumer is still the running activation, and the switch
+                // and the pending list never saw the generator.
+                if let (
+                    Some(LazyAux {
+                        fold: Some(sink), ..
+                    }),
+                    DIRECT_YIELD,
+                ) = (aux, status)
+                {
+                    // A draining consumer's sink takes the yield, which
+                    // every level passes up: the body goes on at once.
+                    // (The resume's checkpoint still comes.)
+                    let top = cst.stack.add(cst.len - 1);
+                    if interp.gil_countdown > 1
+                        && native.enters_at(cst.pc + 1)
+                        && !(*st.maybe_dead).get()
+                        && sink.fold(top)
+                    {
+                        interp.gil_countdown -= 1;
+                        top.write(Object::None);
+                        frame.stack.set_len(cst.len);
+                        frame.pc = cst.pc as u32 + 1;
+                        cst.pc += 1;
+                        cst.last = usize::MAX;
+                        continue;
+                    }
+                }
+                frame.stack.set_len(cst.len - 1);
+                let v = cst.stack.add(cst.len - 1).read();
+                if interp.gil_countdown > 1 {
+                    interp.gil_countdown -= 1;
+                }
+                let held = std::mem::ManuallyDrop::new(Rc::from_raw(rec.gen));
+                let boxed = Box::from_raw(callee);
+                if status == DIRECT_YIELD {
+                    frame.agen_yielded_value = frame.code.instructions[cst.pc].arg == 0;
+                    frame.pc = cst.pc as u32 + 1;
+                    Interpreter::park_suspended_boxed(&held, boxed);
+                    if rec.chain.is_null() {
+                        dc.set(dc.get() - 1);
+                    } else {
+                        // The chain parks, its levels still delegating, off
+                        // the recursion depth.
+                        dc.set(dc.get() - 1 - (*rec.chain).levels.len());
+                        interp.chain_repark(Box::from_raw(rec.chain));
+                    }
+                    return LazyGen::Yielded(v);
+                }
+                interp.retire_gen(&held, boxed);
+                dc.set(dc.get() - 1);
+                if rec.chain.is_null() {
+                    return LazyGen::Returned(v);
+                }
+                // (The level's own count on the recursion depth is the
+                // running generator's from here.)
+                let (level, lframe, ready) =
+                    chain_pop(interp, &mut rec.chain, &mut keep, v, Some((code, native)));
+                rec.gen = level;
+                callee = lframe;
+                let Some(ready) = ready else {
+                    dc.set(dc.get() - 1);
+                    (*callee).sent_consumed = true;
+                    Rc::increment_strong_count(level);
+                    return lazy_register_now(
+                        st,
+                        Rc::from_raw(level),
+                        Box::from_raw(callee),
+                        false,
+                        call_pc,
+                        exhaust_arg,
+                        rec.chain,
+                        rec.relays,
+                    );
+                };
+                native = ready;
+                code = Rc::as_ptr(&(*callee).code);
+            } else {
+                return lazy_gen_left(st, callee, status, &mut cst);
+            }
+            // The next frame's turn, in the same state.
+            rec.boxed = callee;
+            let cframe = &mut *callee;
+            if cframe.stack.capacity() < native.need() {
+                cframe.stack.reserve(native.need() - cframe.stack.len());
+            }
+            cst.locals = cframe.locals.as_mut_ptr();
+            cst.stack = cframe.stack.as_mut_ptr();
+            cst.len = cframe.stack.len();
+            cst.cap = cframe.stack.capacity();
+            cst.pc = cframe.pc as usize;
+            cst.last = usize::MAX;
+            cst.frame = callee;
+            debug_assert!(cst.lazy == tag && cst.err.is_none() && cst.gen_lazy && cst.direct);
+            debug_assert!(cst.inl_call.is_null() && !cst.inl_gone && !cst.caught);
+            debug_assert!(cst.wait_pc == usize::MAX && cst.wait_pending.is_none());
+        }
+    }
+}
+
+/// The innermost level of the running chain `*chain`, whose delegate
+/// returned `r`, popped and running in its place: the generator, its frame
+/// and its native code, `known`'s when it runs the code that goes with it
+/// (`None` when it can't run lazily). The value is on its stack where its
+/// `SEND` exits, or gone with the delegate past the `END_SEND` and
+/// `POP_TOP` of a `yield from` statement. An emptied chain's record is
+/// recycled (`*chain` null), the generator it held (`keep`'s from here)
+/// with it.
+///
+/// # Safety
+///
+/// As [`chain_run`]'s, with a chain, whose levels are delegating.
+#[inline(always)]
+unsafe fn chain_pop<'n>(
+    interp: &mut Interpreter,
+    chain: &mut *mut crate::ChainRec,
+    keep: &mut Option<Rc<crate::object::PyGenerator>>,
+    r: Object,
+    known: Option<(*const CodeObject, &'n Native)>,
+) -> (
+    *const crate::object::PyGenerator,
+    *mut crate::Frame,
+    Option<&'n Native>,
+) {
+    use crate::object::GeneratorState;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let levels = &mut (**chain).levels;
+        let level = levels.pop().expect("a collapsed chain");
+        let last = levels.is_empty();
+        let gen = &*level.gen;
+        gen.chain.set(0);
+        let GeneratorState::Delegating(boxed) =
+            std::mem::replace(&mut *gen.state_raw().as_ptr(), GeneratorState::Running)
+        else {
+            unreachable!("a collapsed level is delegating");
+        };
+        let callee = Box::into_raw(boxed);
+        let frame = &mut *callee;
+        frame.gen_first_resume = false;
+        let instrs = &frame.code.instructions;
+        let exit = level.send_pc + 1 + instrs[level.send_pc].arg as usize;
+        let past = send_statement_exit(instrs, exit);
+        frame.pc = exit as u32;
+        let ready = match known {
+            Some((code, n)) if Rc::as_ptr(&frame.code) == code && lazy_bare(frame) => Some(n),
+            _ => lazy_ready(frame, false, true),
+        };
+        match (past, ready) {
+            (Some(to), Some(n)) if matches!(r, Object::None) && n.enters_at(to) => {
+                frame.pc = to as u32;
+                if let Some(Object::Generator(d)) = frame.stack.pop() {
+                    // (Finished: its last reference goes to the pool.)
+                    if Rc::strong_count(&d) == 1 {
+                        if let Err(d) = crate::object::recycle_generator(Rc::into_arc(d)) {
+                            drop(Rc::from_arc(d));
+                        }
+                    }
+                }
+            }
+            _ => frame.stack.push(r),
+        }
+        let ready = ready.filter(|n| n.enters_at(frame.pc as usize));
+        if last {
+            let mut rec = Box::from_raw(std::mem::replace(chain, std::ptr::null_mut()));
+            *keep = rec.hold.take();
+            interp.chain_recycle(rec);
+        }
+        (level.gen, callee, ready)
+    }
+}
+
+/// The native code of the fresh generator `d` that `st`'s generator, a
+/// lazily running one, delegates to in its `SEND` at `pc`, when the two
+/// can go on as a `yield from` chain's level and innermost generator (see
+/// [`DIRECT_DELEGATE`]).
+///
+/// # Safety
+///
+/// As [`h_send`]'s, `st` lazily running and unregistered, `d` below a
+/// sent `None` atop the stack.
+#[inline]
+unsafe fn fresh_delegate(
+    st: &State,
+    d: &crate::object::PyGenerator,
+    pc: usize,
+) -> Option<&'static Native> {
+    use crate::object::GeneratorState;
+    // SAFETY: the caller's contract; a read between instructions.
+    unsafe {
+        let Some(GeneratorState::Created(df)) = d.state_raw().peek() else {
+            return None;
+        };
+        let rec = &*LazyGenRec::untag(st.lazy)?;
+        let interp = &*st.interp;
+        if (&*st.frame).code.instructions[pc].arg & crate::GEN_SEND != 0
+            || !st.inl_call.is_null()
+            // (A handler's exception is saved with its frame.)
+            || interp.exc_info_len() != rec.exc_depth
+            || d.kind != crate::object::CoroutineKind::Generator
+            || !(*st.sw).calls_ok
+            || (*st.maybe_dead).get()
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.depth_cell).get() + 2 > crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        lazy_ready(df, true, true)
     }
 }
 
 /// A lazily running generator frame `callee`'s native state (see
-/// [`lazy_launch`]), its activation's (tagged) record `act`, its stack
+/// [`chain_run`]), its activation's (tagged) record `act`, its stack
 /// made room for `need` slots.
 ///
 /// # Safety
 ///
-/// As [`lazy_launch`]'s.
+/// As [`chain_run`]'s.
 #[inline(always)]
 unsafe fn lazy_state(
     st: &State,
@@ -5601,13 +5943,13 @@ unsafe fn lazy_state(
     }
 }
 
-/// [`lazy_launch`] for a frame whose body can't run lazily: its
+/// [`chain_run`] for a frame whose body can't run lazily: its
 /// activation registers at once (see [`register_lazy`]), the switch's
 /// running one from here, for the core loop to run (`Switched`).
 ///
 /// # Safety
 ///
-/// As [`lazy_launch`]'s.
+/// As [`chain_run`]'s.
 #[allow(clippy::too_many_arguments)]
 unsafe fn lazy_register_now(
     st: &mut State,
@@ -5617,6 +5959,7 @@ unsafe fn lazy_register_now(
     call_pc: usize,
     exhaust_arg: u32,
     chain: *mut crate::ChainRec,
+    relays: *mut Relays,
 ) -> LazyGen {
     // SAFETY: the caller's contract.
     unsafe {
@@ -5630,16 +5973,18 @@ unsafe fn lazy_register_now(
         }
         let callee: *mut crate::Frame = gframe;
         let mut rec = LazyGenRec {
-            gen: Some(held),
+            gen: Rc::as_ptr(&held),
             boxed: Box::into_raw(boxed),
             call_pc,
             exhaust_arg,
             exc_depth: interp.exc_info_len(),
             caller: st,
             chain,
+            relays,
         };
         let mut cst = lazy_state(st, callee, LazyGenRec::tagged(&mut rec), 0);
         register_lazy(&mut cst);
+        drop(held);
         LazyGen::Switched
     }
 }
@@ -5667,7 +6012,10 @@ unsafe fn lazy_chain_resume(
     exhaust_arg: u32,
     caller_len: usize,
     caller_pc: usize,
+    aux: Option<&LazyAux>,
 ) -> LazyGen {
+    use crate::gen_fast::GenNext;
+    use crate::object::GeneratorState;
     // SAFETY: the caller's contract; a parked record owns itself, and its
     // levels are alive and delegating (see `crate::ChainRec`).
     unsafe {
@@ -5711,8 +6059,10 @@ unsafe fn lazy_chain_resume(
         let levels = (*rec).levels.len();
         // It runs as it stands: by a fast step, or lazily.
         let dc = &*st.depth_cell;
-        if !((crate::gen_fast::may_step(&*inner)
-            || lazy_ready(&*inner_frame, false, true).is_some())
+        let ready = lazy_ready(&*inner_frame, false, true);
+        let steps = crate::gen_fast::may_step(&*inner);
+        let code = Rc::as_ptr(&(*inner_frame).code);
+        if !((steps || ready.is_some())
             && dc.get() + levels + 2 <= crate::recursion::recursion_limit())
         {
             for level in (*rec).levels.drain(base..).rev() {
@@ -5722,12 +6072,9 @@ unsafe fn lazy_chain_resume(
             crate::burst_stats::note_decline("lazy gen: chain inner", "-");
             return LazyGen::No;
         }
-        Rc::increment_strong_count(inner);
-        let inner = Rc::from_raw(inner);
         // Committed: the chain runs, its levels counting against the
         // recursion limit as when resumed.
         (*rec).parked = false;
-        let mut cur = inner;
         // A `next()` or `send()` call's operands held the outermost level.
         if !matches!(ops, LazyOps::None) {
             (*rec).hold = Some(g.clone());
@@ -5738,113 +6085,90 @@ unsafe fn lazy_chain_resume(
         lazy_sync(st, ops, caller_len, caller_pc);
         dc.set(dc.get() + levels);
         let mut chain = rec;
+        let mut keep = None;
         let interp = &mut *st.interp.cast_mut();
-        loop {
-            let levels = if chain.is_null() {
-                0
-            } else {
-                (*chain).levels.len()
-            };
-            let ran = lazy_step(st, &cur, call_pc, exhaust_arg, chain);
-            match ran {
-                LazyGen::Yielded(v) => {
-                    if !chain.is_null() {
-                        // The chain parks again, its levels still
-                        // delegating, off the recursion depth.
-                        dc.set(dc.get() - levels);
-                        interp.chain_repark(Box::from_raw(chain));
-                    }
-                    return LazyGen::Yielded(v);
+        let mut cur = inner;
+        let callee;
+        let mut ready = ready;
+        let mut sent = Some(Object::None);
+        // The innermost generator's fast step, when its body allows one.
+        let stepped = if steps {
+            let held = std::mem::ManuallyDrop::new(Rc::from_raw(cur));
+            interp.gen_native_next(&held, st.snap_gen, st.maybe_dead, st.depth_cell, 0)
+        } else {
+            GenNext::Declined
+        };
+        match stepped {
+            GenNext::Yielded(v) => {
+                // The chain parks again, its levels still delegating, off
+                // the recursion depth.
+                dc.set(dc.get() - levels);
+                interp.chain_repark(Box::from_raw(chain));
+                return LazyGen::Yielded(v);
+            }
+            // The innermost level goes on in the returned generator's
+            // place, past its `SEND`.
+            GenNext::Exhausted(r) => {
+                dc.set(dc.get() - 1);
+                let known = ready.map(|n| (code, n));
+                (cur, callee, ready) = chain_pop(interp, &mut chain, &mut keep, r, known);
+                sent = None;
+            }
+            GenNext::Declined | GenNext::Partial => {
+                let GeneratorState::Suspended(boxed) =
+                    std::mem::replace(&mut *(*cur).state_raw().as_ptr(), GeneratorState::Running)
+                else {
+                    unreachable!("checked above");
+                };
+                // (A step that stopped partway has moved the frame on.)
+                if matches!(stepped, GenNext::Partial) {
+                    ready = lazy_ready(&boxed, false, true);
                 }
-                LazyGen::Returned(r) => {
-                    if chain.is_null() {
-                        return LazyGen::Returned(r);
-                    }
-                    // The innermost level's `SEND` exits with the return
-                    // value, the level suspended there having taken it; it
-                    // runs on in the returned generator's place.
-                    let level = (*chain).levels.pop().expect("a collapsed chain");
-                    dc.set(dc.get() - 1);
-                    level.suspend();
-                    let frame = &mut *level.act.frame;
-                    let jump = frame.code.instructions[level.send_pc].arg;
-                    frame.pc = level.send_pc as u32 + 1 + jump;
-                    frame.stack.push(r);
-                    frame.sent_consumed = true;
-                    Rc::increment_strong_count(level.gen);
-                    cur = Rc::from_raw(level.gen);
-                    if (*chain).levels.is_empty() {
-                        interp.chain_recycle(Box::from_raw(chain));
-                        chain = std::ptr::null_mut();
-                    }
-                }
-                // Registered: the activation owns the chain's record.
-                LazyGen::Switched | LazyGen::No => return LazyGen::Switched,
+                callee = Box::into_raw(boxed);
             }
         }
-    }
-}
-
-/// One step of [`lazy_chain_resume`]: `gen` (suspended, resumed with
-/// `None` unless a step already gave it its value) runs to its next yield
-/// or return by a fast step when its body allows, else lazily, else
-/// registered (`Switched`), with the chain's record `chain` (or null).
-///
-/// # Safety
-///
-/// As [`lazy_chain_resume`]'s.
-unsafe fn lazy_step(
-    st: &mut State,
-    gen: &Rc<crate::object::PyGenerator>,
-    call_pc: usize,
-    exhaust_arg: u32,
-    chain: *mut crate::ChainRec,
-) -> LazyGen {
-    use crate::gen_fast::GenNext;
-    use crate::object::GeneratorState;
-    // SAFETY: the caller's contract.
-    unsafe {
-        let interp = &mut *st.interp.cast_mut();
-        if crate::gen_fast::may_step(gen) {
-            match interp.gen_native_next(gen, st.snap_gen, st.maybe_dead, st.depth_cell, 0) {
-                GenNext::Yielded(v) => return LazyGen::Yielded(v),
-                GenNext::Exhausted(r) => return LazyGen::Returned(r),
-                GenNext::Declined | GenNext::Partial => {}
-            }
-        }
-        let state = &mut *gen.state_raw().as_ptr();
-        let native = match &*state {
-            GeneratorState::Suspended(f) => lazy_ready(f, false, true),
-            _ => unreachable!("a chain's generator is suspended"),
-        };
-        let GeneratorState::Suspended(boxed) = std::mem::replace(state, GeneratorState::Running)
-        else {
-            unreachable!("checked above");
-        };
-        match native {
-            Some(native) => lazy_launch(
+        let boxed = Box::from_raw(callee);
+        match ready {
+            Some(native) => chain_run(
                 st,
-                gen.clone(),
+                cur,
                 boxed,
                 false,
-                Object::None,
+                sent,
                 native,
+                keep,
+                chain,
                 call_pc,
                 exhaust_arg,
-                chain,
+                aux,
             ),
-            None => lazy_register_now(st, gen.clone(), boxed, false, call_pc, exhaust_arg, chain),
+            None => {
+                (*callee).sent_consumed |= sent.is_none();
+                Rc::increment_strong_count(cur);
+                lazy_register_now(
+                    st,
+                    Rc::from_raw(cur),
+                    boxed,
+                    false,
+                    call_pc,
+                    exhaust_arg,
+                    chain,
+                    aux.map_or(std::ptr::null_mut(), |a| a.relays),
+                )
+            }
         }
     }
 }
 
 /// A lazily resumed generator's activation (see [`lazy_gen_resume`]) while
-/// it runs unregistered: the generator and its frame's box (owned), and
+/// it runs unregistered: the generator, its frame's box (owned), and
 /// what an `InlineAct` for it takes, should it register (see
 /// [`register_lazy`], which finds it through the low bit of
 /// [`State::lazy`]). The resume increments the recursion depth itself.
 pub(crate) struct LazyGenRec {
-    gen: Option<Rc<crate::object::PyGenerator>>,
+    /// The generator, held for the run (see [`chain_run`]); an activation
+    /// takes its own count.
+    gen: *const crate::object::PyGenerator,
     boxed: *mut crate::Frame,
     call_pc: usize,
     exhaust_arg: u32,
@@ -5853,6 +6177,219 @@ pub(crate) struct LazyGenRec {
     /// A running collapsed chain's record (see [`lazy_chain_resume`]), or
     /// null.
     chain: *mut crate::ChainRec,
+    /// The generators between the consumer and this one, resting in relay
+    /// loops (see [`Relays`]), or null.
+    relays: *mut Relays,
+}
+
+/// What few lazy resumes have (see [`lazy_gen_resume`]).
+pub(crate) struct LazyAux {
+    /// Where the generator's yields fold (see [`chain_run`]).
+    fold: Option<crate::FoldSink>,
+    /// The relay levels it runs under (see [`Relays`]), or null.
+    relays: *mut Relays,
+}
+
+impl LazyAux {
+    /// One with a sink to fold into, if there is one.
+    #[inline(always)]
+    fn folding(fold: Option<crate::FoldSink>) -> Option<Self> {
+        fold.is_some().then_some(Self {
+            fold,
+            relays: std::ptr::null_mut(),
+        })
+    }
+}
+
+/// The generators between a consumer and the one that runs for it, each
+/// resting in a relay loop (`for x in inner: yield x`) over the next (see
+/// [`lazy_relay_resume`]), outermost first.
+pub(crate) struct Relays {
+    n: usize,
+    levels: [std::mem::MaybeUninit<crate::gen_fast::RelayHeld>; RELAY_ROOM],
+    /// The levels' states, made if they register (see [`register_relays`]),
+    /// alive until the resume is over.
+    states: Vec<State>,
+}
+
+/// How many relay levels one resume holds.
+const RELAY_ROOM: usize = 24;
+
+/// The relay levels of the lazily running `rec` registered, each the
+/// consumer of the next, as if its own frame had resumed it: an activation
+/// resting at its loop's `FOR_ITER`, its state standing in for a native
+/// body's.
+///
+/// # Safety
+///
+/// As [`register_lazy`]'s, for the record of the activation registering.
+#[cold]
+#[inline(never)]
+unsafe fn register_relays(rec: &mut LazyGenRec) {
+    // SAFETY: the caller's contract; the levels are held, and each state
+    // stays where it is (the room is reserved).
+    unsafe {
+        let relays = &mut *std::mem::replace(&mut rec.relays, std::ptr::null_mut());
+        let n = std::mem::take(&mut relays.n);
+        relays.states.reserve_exact(n);
+        for i in 0..n {
+            let level = relays.levels[i].assume_init_read();
+            let k = crate::gen_fast::relay_for(&*level.frame);
+            let frame = &mut *level.frame;
+            frame.pc = k as u32 + 1;
+            frame.gen_first_resume = false;
+            let arg = frame.code.instructions[k].arg;
+            let mut own = LazyGenRec {
+                gen: Rc::as_ptr(&*level.g),
+                boxed: level.frame,
+                call_pc: rec.call_pc,
+                exhaust_arg: rec.exhaust_arg,
+                exc_depth: rec.exc_depth,
+                caller: rec.caller,
+                chain: std::ptr::null_mut(),
+                relays: std::ptr::null_mut(),
+            };
+            let mut state = lazy_state(&*rec.caller, level.frame, LazyGenRec::tagged(&mut own), 0);
+            state.last = k;
+            relays.states.push(state);
+            let state = std::ptr::from_mut(&mut relays.states[i]);
+            register_lazy(&mut *state);
+            rec.caller = state;
+            rec.call_pc = k;
+            rec.exhaust_arg = arg;
+        }
+    }
+}
+
+/// [`lazy_gen_resume`] of the generator in `it`, a `FOR_ITER`'s, when it
+/// rests in a relay loop over another generator (itself resting in one in
+/// turn, and so on): the innermost runs for the consumer, by a fast step
+/// (unless it's `stopped`, which just declined one) or lazily, the levels
+/// between only marked running, their frames held here. Its yield is
+/// stored in each level's loop name, as the level's own resume would, and
+/// goes to the consumer; its return goes on from the innermost level, past
+/// its loop. (Each level resumed one inside the other costs some 700
+/// instructions an item.) If anything asks for the activations, the levels
+/// register first (see [`register_relays`]). `No` with nothing run, or with
+/// a level left where its loop ended: whichever way the generator resumes
+/// next goes on from there.
+///
+/// # Safety
+///
+/// As [`for_iter_gen_lazy`]'s.
+#[inline(never)]
+unsafe fn lazy_relay_resume(
+    st: &mut State,
+    it: *mut Object,
+    pc: usize,
+    arg: u32,
+    stopped: usize,
+) -> LazyGen {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract; a level's generator is the one on the
+    // consumer's stack, or on the stack of the frame above, held here.
+    unsafe {
+        let Object::Generator(g) = &*it else {
+            unreachable!("checked by `h_for_iter`")
+        };
+        let len = it.offset_from(st.stack) as usize + 1;
+        let interp = &mut *st.interp.cast_mut();
+        let dc = &*st.depth_cell;
+        let mut relays = Relays {
+            n: 0,
+            levels: [const { std::mem::MaybeUninit::uninit() }; RELAY_ROOM],
+            states: Vec::new(),
+        };
+        let (n, mut cur) = Interpreter::relay_hold(g, &mut relays.levels);
+        if n == 0 {
+            return LazyGen::No;
+        }
+        relays.n = n;
+        dc.set(dc.get() + n);
+        interp.relay_lazy.set(Rc::as_ptr(g) as usize);
+        let out = if dc.get() + 2 > crate::recursion::recursion_limit() {
+            LazyGen::No
+        } else {
+            loop {
+                let aux = LazyAux {
+                    fold: None,
+                    relays: &raw mut relays,
+                };
+                let gen = Rc::as_ptr(&*cur);
+                let stepped = if gen as usize != stopped && crate::gen_fast::may_step(&*gen) {
+                    interp.gen_native_next(&*cur, st.snap_gen, st.maybe_dead, st.depth_cell, 0)
+                } else {
+                    GenNext::Declined
+                };
+                let ran = match stepped {
+                    GenNext::Yielded(v) => {
+                        interp.relay_lazy.set(0);
+                        LazyGen::Yielded(v)
+                    }
+                    GenNext::Exhausted(v) => LazyGen::Returned(v),
+                    GenNext::Declined | GenNext::Partial => lazy_gen_resume(
+                        st,
+                        &*cur,
+                        std::ptr::null_mut(),
+                        LazyOps::None,
+                        pc,
+                        arg,
+                        len,
+                        pc + 1,
+                        Some(&aux),
+                    ),
+                };
+                match ran {
+                    LazyGen::Returned(v) => {
+                        drop(v);
+                        let ended = loop {
+                            if relays.n == 0 {
+                                break true;
+                            }
+                            relays.n -= 1;
+                            dc.set(dc.get() - 1);
+                            let level = relays.levels[relays.n].assume_init_read();
+                            if !interp.relay_leave(&level) {
+                                cur = level.g;
+                                break false;
+                            }
+                        };
+                        if ended {
+                            break LazyGen::Returned(Object::None);
+                        }
+                    }
+                    other => break other,
+                }
+            }
+        };
+        if matches!(out, LazyGen::No) {
+            interp.relay_lazy.set(0);
+        }
+        let n = relays.n;
+        dc.set(dc.get() - n);
+        if let LazyGen::Yielded(v) = out {
+            // What the stores displace leaves once every level rests.
+            let mut olds: [std::mem::MaybeUninit<Object>; RELAY_ROOM] =
+                [const { std::mem::MaybeUninit::uninit() }; RELAY_ROOM];
+            for i in (0..n).rev() {
+                let level = relays.levels[i].assume_init_read();
+                olds[i].write(std::mem::replace(&mut *level.slot, crate::clone_hot(&v)));
+                Interpreter::relay_rest(&level);
+            }
+            for old in &olds[..n] {
+                crate::drop_hot(old.assume_init_read());
+            }
+            if n > 0 && (*st.maybe_dead).get() {
+                Interpreter::relay_unyield(g, v);
+                return LazyGen::No;
+            }
+            return LazyGen::Yielded(v);
+        }
+        for i in (0..n).rev() {
+            Interpreter::relay_rest(&relays.levels[i].assume_init_read());
+        }
+        out
+    }
 }
 
 impl LazyGenRec {
@@ -5872,7 +6409,7 @@ impl LazyGenRec {
     ///
     /// # Safety
     ///
-    /// The record holds its generator (it hasn't registered yet).
+    /// The record owns its frame's box (it hasn't registered yet).
     unsafe fn bind(
         &mut self,
         interp: &mut Interpreter,
@@ -5886,7 +6423,8 @@ impl LazyGenRec {
             let boxed = Box::from_raw(std::mem::replace(&mut self.boxed, std::ptr::null_mut()));
             let gen_frame: *mut crate::Frame =
                 std::ptr::from_ref::<crate::Frame>(&boxed).cast_mut();
-            std::ptr::write(&raw mut act.gen, self.gen.take());
+            Rc::increment_strong_count(self.gen);
+            std::ptr::write(&raw mut act.gen, Some(Rc::from_raw(self.gen)));
             std::ptr::write(&raw mut act.gen_box, Some(boxed));
             std::ptr::write(&raw mut act.guard, Some(crate::recursion::Guard::adopt(dc)));
             act.gen_frame = gen_frame;
@@ -5897,7 +6435,7 @@ impl LazyGenRec {
         act.exc_depth = self.exc_depth;
         act.lazy_caller = self.caller;
         if !self.chain.is_null() {
-            // SAFETY: the chain's record, no one else's (see `lazy_launch`).
+            // SAFETY: the chain's record, no one else's (see `chain_run`).
             act.chain = Some(unsafe {
                 Box::from_raw(std::mem::replace(&mut self.chain, std::ptr::null_mut()))
             });
@@ -5906,53 +6444,25 @@ impl LazyGenRec {
     }
 }
 
-/// The end of [`lazy_gen_resume`]'s run of the generator frame `callee`,
-/// whose native code returned `status` with its state `cst`.
+/// The end of [`chain_run`]'s run of the generator frame `callee`, whose
+/// native code returned `status` with its state `cst`, when it's neither a
+/// yield nor a return the driver takes: the core loop goes on with it.
 ///
 /// # Safety
 ///
-/// As [`lazy_gen_resume`]'s, with the body's native code just returned.
-#[inline(always)]
-unsafe fn lazy_gen_done(
+/// As [`chain_run`]'s, with the body's native code just returned.
+#[cold]
+#[inline(never)]
+unsafe fn lazy_gen_left(
     st: &mut State,
     callee: *mut crate::Frame,
     status: u32,
     cst: &mut State,
-    rec: &mut LazyGenRec,
 ) -> LazyGen {
     // SAFETY: the caller's contract.
     unsafe {
         let interp = &mut *st.interp.cast_mut();
         let cframe = &mut *callee;
-        if !cst.lazy.is_null()
-            && (status == DIRECT_YIELD || status == DIRECT_RET)
-            && cst.len >= 1
-            && crate::hot_gates::loop_gen() == st.snap_gen
-        {
-            // A yield or return of a body that never registered: the
-            // consumer is still the running activation, and the switch
-            // and the pending list never saw the generator.
-            cframe.stack.set_len(cst.len);
-            let v = cframe.stack.pop().unwrap_unchecked();
-            let dc = &*st.depth_cell;
-            dc.set(dc.get() - 1);
-            let gen = rec.gen.take().unwrap_unchecked();
-            let boxed = Box::from_raw(rec.boxed);
-            let out = if status == DIRECT_YIELD {
-                cframe.agen_yielded_value = cframe.code.instructions[cst.pc].arg == 0;
-                cframe.pc = cst.pc as u32 + 1;
-                Interpreter::park_suspended_boxed(&gen, boxed);
-                LazyGen::Yielded(v)
-            } else {
-                interp.retire_gen(&gen, boxed);
-                LazyGen::Returned(v)
-            };
-            drop(gen);
-            if interp.gil_countdown > 1 {
-                interp.gil_countdown -= 1;
-            }
-            return out;
-        }
         // Anything else is the core loop's: the generator registers first.
         register_lazy(cst);
         let sw = &mut *st.sw;
@@ -5963,7 +6473,7 @@ unsafe fn lazy_gen_done(
         cframe.pc = cst.pc as u32;
         *sw.last = cst.last;
         match status {
-            // A yield or return the clean path above didn't take: the core
+            // A yield or return the driver didn't take: the core
             // loop's arm's (as `h_gen_yield`'s and `h_gen_return`'s).
             DIRECT_YIELD => {
                 if !interp.core_gen_yield(sw, st.snap_gen) {
@@ -6028,7 +6538,7 @@ unsafe fn lazy_call_resume(
             )
         };
         let after = start + usize::from(default);
-        match lazy_gen_resume(st, g, sent, ops, pc, arg, after, pc + 1) {
+        match lazy_gen_resume(st, g, sent, ops, pc, arg, after, pc + 1, None) {
             LazyGen::No => None,
             LazyGen::Yielded(v) => {
                 if default {
@@ -6175,6 +6685,7 @@ pub(crate) unsafe fn core_lazy_resume(
                     arg,
                     len,
                     pc + 1,
+                    None,
                 ) {
                     LazyGen::No => CoreLazy::Declined,
                     LazyGen::Yielded(v) => {
@@ -10820,6 +11331,13 @@ unsafe fn truth_instance(st: *mut State, v: &Object, site: &TruthSite) -> Option
     // SAFETY: the code's contract for the helpers.
     unsafe {
         if let Object::Instance(inst) = v {
+            // (By the class's own verdict too: where instances of several
+            // classes are tested in turn, the interpreter's one remembered
+            // answer is mostly another class's.)
+            if crate::instance_always_true(inst) {
+                site.ver.set(inst.cls_raw().attr_version.get());
+                return Some(true);
+            }
             if let Some(ver) = (*(*st).interp).instance_always_true_version(inst) {
                 site.ver.set(ver);
             }
@@ -13167,6 +13685,10 @@ pub(crate) struct MethodSite {
     /// [`AttrSite::mega`], and the loads its caches missed before that.
     mega: u8,
     mega_misses: u8,
+    /// The class version at which the class's pure-leaf `__getattr__`
+    /// answered the load with the class itself missing the name (`0`:
+    /// never), as [`AttrSite::py_hook`].
+    py_hook: u64,
 }
 
 /// The loads a method site's caches miss before its megamorphic lane
@@ -13415,6 +13937,27 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
     unsafe {
         let s = &mut *site;
         let top = (*st).stack.add(s.len as usize - 1);
+        // A name the class's pure-leaf `__getattr__` answered at its
+        // version (`w.count(x)` of a wrapper delegating to its target),
+        // ahead of the lanes that can't answer it: only the instance's own
+        // half of the default lookup's miss is probed (see
+        // `leaf_getattr_hook_known`), where every load proved the class's
+        // again behind them (some 400 instructions).
+        if s.py_hook != 0 {
+            if let Object::Instance(inst) = &*top {
+                if inst.cls_raw().attr_version.peek() == s.py_hook && droppable(&*top) {
+                    let code = &*s.code;
+                    let arg = code.instructions[s.pc as usize].arg;
+                    if let Some(v) = code.names.get(arg as usize).and_then(|name| {
+                        (*(*st).interp).leaf_getattr_hook_known(&*top, name, code, arg)
+                    }) {
+                        crate::drop_hot(std::mem::replace(&mut *top, v));
+                        (*st).stack.add(s.len as usize).write(Object::Unbound);
+                        return 0;
+                    }
+                }
+            }
+        }
         // `self.__class__(...)` (a call, so a method-style load), where
         // `object`'s descriptor answers: the class and an empty self slot,
         // the receiver released (see `instance_class_read`).
@@ -13616,11 +14159,22 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 {
                     let code = &*s.code;
                     let arg = code.instructions[s.pc as usize].arg;
+                    // (Whether the class's half of the miss is settled by
+                    // its version, for the site's memo; asked before the
+                    // hook runs.)
+                    let settled = code
+                        .names
+                        .get(arg as usize)
+                        .is_some_and(|name| Interpreter::getattr_hook_class_misses(inst, name));
+                    let ver = inst.cls_raw().attr_version.get();
                     if let Some(v) = code
                         .names
                         .get(arg as usize)
                         .and_then(|name| (*(*st).interp).leaf_getattr_hook(&*top, name, code, arg))
                     {
+                        if settled {
+                            s.py_hook = ver;
+                        }
                         crate::drop_hot(std::mem::replace(&mut *top, v));
                         (*st).stack.add(s.len as usize).write(Object::Unbound);
                         return 0;
@@ -21709,7 +22263,8 @@ unsafe fn property_leaf_here(
 /// site last ran in place for the receiver's class version (see
 /// [`site_property_note`]): `true` with the value written, `false` with
 /// nothing done. The class holds the property while its version stands,
-/// and the property its getter while the getter cell still holds it.
+/// and the property its getter while the getter cell still holds it, whose
+/// code it must still have.
 ///
 /// # Safety
 ///
@@ -21741,7 +22296,10 @@ unsafe fn site_property_leaf(
         if ver == 0 {
             return false;
         }
-        if !matches!(&*(cell as *const Object), Object::Function(g) if Rc::as_ptr(g) as usize == f)
+        // (The function may have been given other code since, which frees
+        // the code noted here.)
+        if !matches!(&*(cell as *const Object), Object::Function(g)
+            if Rc::as_ptr(g) as usize == f && Rc::as_ptr(&*g.code.as_ptr()) as usize == code)
             || (!local && !droppable(&*at))
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
@@ -22758,9 +23316,15 @@ pub(crate) unsafe fn register_lazy(st: &mut State) {
             register_lazy(&mut *outer);
         }
         let interp = &mut *st.interp.cast_mut();
-        // A lazily resumed generator's record gets its activation now.
+        // A lazily resumed generator's record gets its activation now, the
+        // relay levels above it first.
         let act = match LazyGenRec::untag(act) {
-            Some(rec) => (*rec).bind(interp, st.depth_cell),
+            Some(rec) => {
+                if !(*rec).relays.is_null() {
+                    register_relays(&mut *rec);
+                }
+                (*rec).bind(interp, st.depth_cell)
+            }
             None => act,
         };
         // A record's callee does what its call put off.
@@ -26648,18 +27212,25 @@ unsafe fn direct_call_kw(
         let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
         // The binding the site verified for this function and code (see
         // `Interpreter::kw_names_bind_cached`, whose slow half fills it).
-        if crate::specialize::rc_id(f) != func_id || f.defaults_maybe_overridden() {
+        // Another function (a fresh one from the same `def`, made on each
+        // run of its enclosing body) has the site's names verified
+        // against its own parameters and defaults as the slot's new
+        // owner: the check is by name, so the site's permutation binds
+        // any function it passes, where each such call took the general
+        // keyword binder (some 2,000 instructions).
+        let own = crate::specialize::rc_id(f);
+        if own == func_id && f.defaults_maybe_overridden() {
             return None;
         }
         // (A site whose calls the general loop bound has the binding
         // verified, and the slot filled, here.)
         let covered = match crate::code_call_slot(code, pc)?.hit(fp, Rc::as_ptr(code_rc)) {
-            Some((covered, _)) => covered,
-            None => {
+            Some((covered, _)) if own == func_id => covered,
+            _ => {
                 let Object::Tuple(names) = &*st.stack.add(len - 1) else {
                     return None;
                 };
-                Interpreter::kw_names_bind_cached(code, pc, f, func_id, perm, names, eff_argc)?.1
+                Interpreter::kw_names_bind_cached(code, pc, f, perm, names, eff_argc)?.1
             }
         };
         let callee: &CodeObject = code_rc;
@@ -28510,6 +29081,20 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 }
             }
         }
+        // A fresh generator a lazily running one delegates to runs from
+        // that one's driver.
+        if st.gen_lazy && len >= 2 && !st.lazy.is_null() {
+            if let (Object::Generator(d), Object::None) =
+                (&*st.stack.add(len - 2), &*st.stack.add(len - 1))
+            {
+                if let Some(native) = fresh_delegate(st, d, pc as usize) {
+                    st.out = std::ptr::from_ref(native) as u64;
+                    st.len = len;
+                    st.pc = pc as usize;
+                    return DIRECT_DELEGATE;
+                }
+            }
+        }
         // `await fut` of a native asyncio future: its iterator's step, as
         // the core loop's arm takes it (see `future_iter_send`): the future
         // yielded in the sent `None`'s place for this code's `YIELD_VALUE`,
@@ -28742,6 +29327,7 @@ unsafe fn h_send_lazy(st: &mut State, pc: usize, len: usize) -> Option<u32> {
             arg | crate::GEN_SEND,
             len - 1,
             pc + 1,
+            LazyAux::folding(send_fold_sink(st)).as_ref(),
         ) {
             LazyGen::No => None,
             LazyGen::Yielded(v) => {
@@ -31444,6 +32030,18 @@ const FLAGS: MemFlags = MemFlags::trusted();
 /// block starts at. (`ROUTE_NONE`: no entry; no stack is this deep.)
 const ROUTE_NONE: u32 = u32::MAX;
 
+/// Where a `yield from` statement whose `SEND` exits at `exit` goes on once
+/// its `END_SEND` and `POP_TOP` are done, if it's one (an expression keeps
+/// the delegate's return).
+#[inline(always)]
+fn send_statement_exit(instrs: &[weavepy_compiler::Instruction], exit: usize) -> Option<usize> {
+    let at = |pc: usize| instrs.get(pc).map(|i| i.op);
+    (at(exit) == Some(OpCode::EndSend)
+        && at(exit + 1) == Some(OpCode::PopTop)
+        && exit + 2 < instrs.len())
+    .then_some(exit + 2)
+}
+
 /// Which instructions of `code` start blocks: the entry, jump targets, and
 /// every instruction after one that ends a block or that the core loop
 /// runs.
@@ -31467,6 +32065,13 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         // resumes the activation.
         if ins.op == OpCode::Send && next + (ins.arg as usize) < n {
             starts[next + ins.arg as usize] = true;
+            // (Or past the `END_SEND` and `POP_TOP` of a `yield from`
+            // statement, done with the return itself: see `chain_pop`.)
+            if code.is_generator && !code.is_coroutine && !code.is_async_generator {
+                if let Some(to) = send_statement_exit(&code.instructions, next + ins.arg as usize) {
+                    starts[to] = true;
+                }
+            }
         }
         // And its `YIELD_VALUE`, where a delegate's yield goes on (the
         // `SEND`'s lowering jumps there).
@@ -34090,7 +34695,11 @@ impl<'a> Lower<'a> {
                 let returned = self.b.create_block();
                 let rest = self.b.create_block();
                 let yielded = self.b.create_block();
-                let reload = self.b.ins().icmp_imm(IntCC::Equal, r, i64::from(RELOAD));
+                // (`RELOAD` or `DIRECT_DELEGATE`: past the helper's own.)
+                let reload =
+                    self.b
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, r, i64::from(RELOAD));
                 self.b.ins().brif(reload, switched, &[], other, &[]);
                 self.b.switch_to_block(switched);
                 self.b.ins().return_(&[r]);
@@ -38530,6 +39139,7 @@ impl<'a> Lower<'a> {
             stream: None,
             direct,
             descr_ver: 0,
+            py_hook: 0,
         });
         let c = self
             .b

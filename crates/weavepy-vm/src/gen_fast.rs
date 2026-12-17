@@ -443,7 +443,17 @@ fn for_walk_scan(code: &CodeObject, ext: &crate::CodeConstObjects) -> Option<u32
         && (v as usize) < code.varnames.len()
         && at + 1 < 0xfff0;
     let none = matches!(ext.objects.get(w[6].arg as usize), Some(Object::None));
-    (shape && none).then_some(((at + 1) as u32 + 2) | WALK_FOR)
+    // A body whose walk starts at once over a parameter (`RETURN_GENERATOR;
+    // POP_TOP; RESUME; LOAD_FAST t; GET_ITER` up to the loop), whose first
+    // step `Interpreter::gen_for_walk_first` takes.
+    let first = k >= 5
+        && ins[k - 5].op == OpCode::ReturnGenerator
+        && ins[k - 4].op == OpCode::PopTop
+        && ins[k - 3].op == OpCode::Resume
+        && matches!(ins[k - 2].op, OpCode::LoadFast | OpCode::LoadFastBorrow)
+        && (ins[k - 2].arg as usize) < (code.arg_count as usize)
+        && ins[k - 1].op == OpCode::GetIter;
+    (shape && none).then_some(((at + 1) as u32 + 2) | WALK_FOR | if first { WALK_FIRST } else { 0 })
 }
 
 /// [`CodeConstObjects::gen_relay`] of a body with no relay loop.
@@ -575,7 +585,8 @@ fn relay_pc(relay: u64, pc: usize) -> bool {
             || relay >> 48 == p)
 }
 
-/// [`walk_scan`]'s flags, above the walk's pc.
+/// [`walk_scan`]'s flags, above the walk's pc. (`WALK_FIRST` of a `for`
+/// walk: its body's prologue only makes a parameter's iterator.)
 #[cfg(feature = "jit")]
 const WALK_FIRST: u32 = 1 << 16;
 #[cfg(feature = "jit")]
@@ -1045,6 +1056,26 @@ pub(crate) fn send_iter_drain(
 #[cfg(feature = "jit")]
 const CHAIN_LEVELS: u8 = 8;
 
+/// A generator resting in a relay loop, held running while the generator
+/// the loop iterates runs (see [`Interpreter::relay_hold`]): its frame's
+/// box (owned), the loop's name in its locals, and whether the inner
+/// generator's end is its own.
+#[cfg(feature = "jit")]
+pub(crate) struct RelayHeld {
+    pub(crate) g: *const Rc<PyGenerator>,
+    pub(crate) frame: *mut Frame,
+    pub(crate) slot: *mut Object,
+    ends: bool,
+}
+
+/// The `FOR_ITER` of the relay loop that `frame` rests in (see
+/// [`relay_at`]: the pc after its `YIELD_VALUE`).
+#[cfg(feature = "jit")]
+pub(crate) fn relay_for(frame: &Frame) -> usize {
+    let r = frame.pc as usize;
+    r + 3 - frame.code.instructions[r + 2].arg as usize
+}
+
 /// What [`Interpreter::relay_level`] finds of a generator.
 #[cfg(feature = "jit")]
 enum Relay<'a> {
@@ -1330,6 +1361,12 @@ impl Interpreter {
                         }
                         len -= 1;
                         unsafe { crate::drop_hot(std::ptr::replace(slot, base.add(len).read())) };
+                        // A finalizer it queued runs before the body goes
+                        // on.
+                        if unsafe { (*dead).get() } {
+                            pc += 1;
+                            break None;
+                        }
                     }
                     pc += 1;
                 }
@@ -2016,6 +2053,12 @@ impl Interpreter {
                 if let Some(next) = self.gen_for_walk_next(g, walk) {
                     return next;
                 }
+                // (A fresh one's first step, where the body has one.)
+                if walk & WALK_FIRST != 0 {
+                    if let Some(next) = self.gen_for_walk_start(g, walk) {
+                        return next;
+                    }
+                }
             }
             if (walk & WALK_FOR != 0 || verdict & RELAYS != 0) && level < CHAIN_LEVELS {
                 if let Some(next) = self.gen_relay_chain(g, snap_gen, dead, depth_cell, level) {
@@ -2056,7 +2099,7 @@ impl Interpreter {
             // A fresh sequence walk's first step, on its frame.
             if first {
                 let walk = ext.gen_walk.load(Ordering::Relaxed);
-                // (A `for` walk has no first step.)
+                // (A `for` walk's first step is taken above.)
                 if walk != 1 && walk & WALK_FOR == 0 {
                     if let Some(next) = self.gen_walk_apply(g, state, code, ext, walk) {
                         return next;
@@ -2410,6 +2453,114 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::gen_for_walk_next`] of `g` while fresh (`state`, not yet
+    /// started): its first step by [`Self::gen_for_walk_first`], `g` left
+    /// suspended at the walk's `yield` or finished. `None` with nothing
+    /// touched for anything else. (Out of line: the suspended walk's
+    /// steps keep their registers.)
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn gen_for_walk_start(&self, g: &Rc<PyGenerator>, walk: u32) -> Option<GenNext> {
+        if g.chain.get() != 0 {
+            return None;
+        }
+        // SAFETY: nothing below reaches the cell again until `state`'s
+        // last use (`peek_mut` rejects a live guard or shared cells).
+        let state = unsafe { g.state_raw().peek_mut() }?;
+        let GeneratorState::Created(boxed) = &mut *state else {
+            return None;
+        };
+        // SAFETY: the frame's code outlives the step.
+        let code: &CodeObject = unsafe { &*Rc::as_ptr(&boxed.code) };
+        let step = self.gen_for_walk_first(boxed, code, walk);
+        if matches!(step, Walk::No) {
+            return None;
+        }
+        let GeneratorState::Created(boxed) = std::mem::replace(state, GeneratorState::Running)
+        else {
+            unreachable!("checked above");
+        };
+        Some(match step {
+            Walk::Item(v) => {
+                Self::park_stepped(g, boxed);
+                GenNext::Yielded(v)
+            }
+            _ => {
+                self.retire_gen(g, boxed);
+                GenNext::Exhausted(Object::None)
+            }
+        })
+    }
+
+    /// [`Self::gen_for_walk_step`] for a fresh generator whose body starts
+    /// its walk at once over a parameter (`def gen(t): for x in t: yield
+    /// x`, its prologue `POP_TOP; RESUME; LOAD_FAST t; GET_ITER` up to the
+    /// walk's `FOR_ITER`) holding a list, tuple or range: the parameter's
+    /// native iterator made as `GET_ITER` makes it and left on the frame's
+    /// stack, the frame at the walk's `yield`, then the walk's step taken
+    /// from there, where the first resume ran the body's native code.
+    /// [`Walk::No`] with nothing touched for anything else.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn gen_for_walk_first(&self, frame: &mut Frame, code: &CodeObject, walk: u32) -> Walk {
+        use std::sync::atomic::Ordering;
+        let r = (walk & 0xffff) as usize - 2;
+        let ins = &code.instructions;
+        // (The loop's `FOR_ITER`, ahead of the named store, fused or not.)
+        let k = if ins[r - 2].op == OpCode::StoreFastLoadFast {
+            r - 3
+        } else {
+            r - 4
+        };
+        // (The prologue's shape is the walk's verdict: see `for_walk_scan`.)
+        let pc = frame.pc as usize;
+        if pc + 4 != k
+            || frame.sent_consumed
+            || !frame.stack.is_empty()
+            || frame.py_frame.is_some()
+            || frame.has_saved_exc_info()
+            || frame.parked_native.is_some()
+            || frame
+                .shell_cache
+                .as_ref()
+                .is_some_and(|c| c.has_materialized.load(Ordering::Relaxed))
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+        {
+            return Walk::No;
+        }
+        let a = ins[pc + 2].arg as usize;
+        let it = {
+            // SAFETY: a fresh generator's frame, which nothing else holds;
+            // the read only counts a reference.
+            let Some(locals) = (unsafe { frame.locals.peek_mut() }) else {
+                return Walk::No;
+            };
+            match locals.get(a) {
+                Some(v @ (Object::List(_) | Object::Tuple(_) | Object::Range(_))) => {
+                    match v.make_iter() {
+                        Ok(it) => it,
+                        Err(_) => return Walk::No,
+                    }
+                }
+                _ => return Walk::No,
+            }
+        };
+        frame
+            .stack
+            .push(Object::Iter(Rc::new(crate::sync::RefCell::new(it))));
+        frame.pc = r as u32;
+        match self.gen_for_walk_step(frame, code, walk) {
+            Walk::No => {
+                // (Back as it was: the fresh iterator frees nothing.)
+                drop(frame.stack.pop());
+                frame.pc = pc as u32;
+                Walk::No
+            }
+            done => done,
+        }
+    }
+
     /// One step of a generator suspended in a `for` walk (`walk`, see
     /// [`for_walk_scan`]) taken on its frame, with no resume: what its
     /// resume would do up to the next `yield` (`v = next(it); yield v`)
@@ -2481,6 +2632,28 @@ impl Interpreter {
                     *index += 1;
                 }
                 Some(item)
+            }
+            // (A tuple's and an ascending range's likewise, ends included:
+            // neither frees anything.)
+            Some(PyIterator::Tuple { items, index }) => {
+                let item = items.get(*index).cloned();
+                if item.is_some() {
+                    *index += 1;
+                }
+                Some(item)
+            }
+            Some(PyIterator::Range {
+                current,
+                stop,
+                step,
+            }) if *step > 0 => {
+                if *current < *stop {
+                    let v = *current;
+                    *current += *step;
+                    Some(Some(Object::Int(v)))
+                } else {
+                    Some(None)
+                }
             }
             Some(_) => None,
             None => return Walk::No,
@@ -2688,14 +2861,31 @@ impl Interpreter {
         }
     }
 
+    /// Whether `gf`, a suspended generator's frame, holds no state but its
+    /// stack and names (see [`Self::relay_level`]).
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn relay_bare(gf: &Frame) -> bool {
+        !(gf.sent_consumed
+            || gf.py_frame.is_some()
+            || gf.has_saved_exc_info()
+            || gf.has_step_err()
+            || gf.parked_native.is_some()
+            || gf.shell_cache.as_ref().is_some_and(|c| {
+                c.has_materialized
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }))
+    }
+
     /// Where `g` rests in a relay loop over another generator (`for x in
     /// inner: yield x`, the whole body, see [`for_walk_scan`], or a loop
     /// anywhere in it, see [`relay_scan`]), suspended with its inner
     /// generator on top of its stack and no state of its own (see
-    /// [`Relay`]); nothing is touched.
+    /// [`Relay`]); nothing is touched. `LAZY` doesn't mind a generator no
+    /// fast step runs, here or inside (see [`Self::relay_hold`]).
     #[cfg(feature = "jit")]
     #[inline(always)]
-    fn relay_level(g: &Rc<PyGenerator>, first: bool) -> Relay<'_> {
+    fn relay_level<const LAZY: bool>(g: &Rc<PyGenerator>, first: bool) -> Relay<'_> {
         use std::sync::atomic::Ordering;
         if g.chain.get() != 0 {
             return Relay::No;
@@ -2721,7 +2911,7 @@ impl Interpreter {
         let Some(ext) = crate::code_vm_ext_existing(code) else {
             return Relay::No;
         };
-        if ext.gen_fast.load(Ordering::Relaxed) & NEVER_STEPS != 0 {
+        if !LAZY && ext.gen_fast.load(Ordering::Relaxed) & NEVER_STEPS != 0 {
             return Relay::No;
         }
         let r = gf.pc as usize;
@@ -2749,19 +2939,10 @@ impl Interpreter {
             }
             return Relay::No;
         };
-        if never_steps(d) {
+        if !LAZY && never_steps(d) {
             return Relay::Never(std::ptr::from_ref(d));
         }
-        if gf.sent_consumed
-            || gf.py_frame.is_some()
-            || gf.has_saved_exc_info()
-            || gf.has_step_err()
-            || gf.parked_native.is_some()
-            || gf
-                .shell_cache
-                .as_ref()
-                .is_some_and(|c| c.has_materialized.load(Ordering::Relaxed))
-        {
+        if !Self::relay_bare(gf) {
             return Relay::No;
         }
         // (The fused store-and-load's two names are the same.)
@@ -2828,7 +3009,12 @@ impl Interpreter {
         if self.relay_skip.get() != 0 {
             return Some(GenNext::Declined);
         }
-        let (state, d, slot, ends) = match Self::relay_level(g, true) {
+        // One whose innermost generator last ran lazily: its consumer
+        // relays for it again.
+        if self.relay_lazy.get() == Rc::as_ptr(g) as usize {
+            return Some(GenNext::Declined);
+        }
+        let (state, d, slot, ends) = match Self::relay_level::<false>(g, true) {
             Relay::Level {
                 state,
                 inner,
@@ -2880,6 +3066,11 @@ impl Interpreter {
                 let old = unsafe { std::mem::replace(&mut *slot, crate::clone_hot(&item)) };
                 Self::park_stepped(g, frame);
                 crate::drop_hot(old);
+                // SAFETY: the running thread's own flag; `g` rests.
+                if unsafe { (*dead).get() } {
+                    unsafe { Self::relay_unyield(g, item) };
+                    return Some(GenNext::Partial);
+                }
                 Some(GenNext::Yielded(item))
             }
             GenNext::Declined | GenNext::Partial => {
@@ -2901,6 +3092,156 @@ impl Interpreter {
                 None
             }
         }
+    }
+
+    /// Hold the levels of the chain of relay loops that `g` rests in, from
+    /// `g` down (as [`Self::gen_relay_chain`] walks them, whatever their
+    /// bodies), in `levels`, each marked running: how many, and the
+    /// generator the last one iterates. A chain deeper than the room goes
+    /// on from that one's own resume.
+    ///
+    /// # Safety
+    ///
+    /// `g` stays alive and its levels untouched until they're let go.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) unsafe fn relay_hold(
+        g: *const Rc<PyGenerator>,
+        levels: &mut [std::mem::MaybeUninit<RelayHeld>],
+    ) -> (usize, *const Rc<PyGenerator>) {
+        let mut cur = g;
+        let mut n = 0;
+        // The last level's code and resting pc, its loop's name and
+        // whether the loop's end is its own: a recursive generator's
+        // levels mostly share them.
+        let mut last: (*const CodeObject, u32, usize, bool) = (std::ptr::null(), 0, 0, false);
+        while n < levels.len() {
+            // SAFETY: `g`, or on the stack of a frame `levels` holds, its
+            // state touched by nothing else until it's let go.
+            unsafe {
+                if n > 0 {
+                    let cg: &Rc<PyGenerator> = &*cur;
+                    let s = &mut *cg.state_raw().as_ptr();
+                    if let GeneratorState::Suspended(gf) = s {
+                        if (Rc::as_ptr(&gf.code), gf.pc) == (last.0, last.1)
+                            && cg.chain.get() == 0
+                            && Self::relay_bare(gf)
+                            && last.2 < gf.locals.len()
+                        {
+                            if let Some(Object::Generator(d)) = gf.stack.last() {
+                                let inner = std::ptr::from_ref(d);
+                                let slot = gf.locals.as_mut_ptr().add(last.2);
+                                let GeneratorState::Suspended(frame) =
+                                    std::mem::replace(s, GeneratorState::Running)
+                                else {
+                                    unreachable!("matched above");
+                                };
+                                levels[n].write(RelayHeld {
+                                    g: cur,
+                                    frame: Box::into_raw(frame),
+                                    slot,
+                                    ends: last.3,
+                                });
+                                n += 1;
+                                cur = inner;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let Relay::Level {
+                    state,
+                    inner,
+                    slot,
+                    ends,
+                } = Self::relay_level::<true>(&*cur, false)
+                else {
+                    break;
+                };
+                let GeneratorState::Suspended(frame) =
+                    std::mem::replace(state, GeneratorState::Running)
+                else {
+                    unreachable!("checked by `relay_level`");
+                };
+                last = (
+                    Rc::as_ptr(&frame.code),
+                    frame.pc,
+                    slot.offset_from(frame.locals.as_mut_ptr()) as usize,
+                    ends,
+                );
+                levels[n].write(RelayHeld {
+                    g: cur,
+                    frame: Box::into_raw(frame),
+                    slot,
+                    ends,
+                });
+                n += 1;
+                cur = inner;
+            }
+        }
+        (n, cur)
+    }
+
+    /// A held level let go, resting as it did (see [`Self::relay_hold`]).
+    ///
+    /// # Safety
+    ///
+    /// `l` is held, and let go once.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) unsafe fn relay_rest(l: &RelayHeld) {
+        // SAFETY: the caller's contract.
+        unsafe { Self::park_stepped(&*l.g, Box::from_raw(l.frame)) }
+    }
+
+    /// `g`, resting in a relay loop whose `yield` just gave `item`, put
+    /// back before that `yield`: storing the item displaced something that
+    /// queued a finalizer, which runs before the body goes on. (A step
+    /// stopped partway, for the general resume to continue.)
+    ///
+    /// # Safety
+    ///
+    /// `g` rests as [`Self::relay_rest`] leaves it, nothing looking at it.
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn relay_unyield(g: &Rc<PyGenerator>, item: Object) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let GeneratorState::Suspended(frame) = &mut *g.state_raw().as_ptr() else {
+                unreachable!("a relay level at rest");
+            };
+            frame.stack.push(item);
+            frame.pc -= 1;
+            frame.sent_consumed = true;
+        }
+    }
+
+    /// The end of the generator a held level iterates (see
+    /// [`Self::relay_hold`]): `true` when it's the level's own, which
+    /// finishes, its body returning `None`; otherwise the level rests past
+    /// its loop, its iterator gone, to be resumed with nothing sent.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::relay_rest`]'s.
+    #[cfg(feature = "jit")]
+    pub(crate) unsafe fn relay_leave(&mut self, l: &RelayHeld) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let mut frame = Box::from_raw(l.frame);
+            if l.ends {
+                self.retire_gen(&*l.g, frame);
+                return true;
+            }
+            let k = relay_for(&frame);
+            let done = frame.stack.pop();
+            frame.pc = crate::frame_jit::for_iter_exit(&frame.code, k) as u32;
+            frame.sent_consumed = true;
+            Self::park_stepped(&*l.g, frame);
+            drop(done);
+        }
+        false
     }
 
     /// [`Self::gen_relay_chain`] past its first level (`g`, marked
@@ -2942,7 +3283,7 @@ impl Interpreter {
         while (level as usize) + n < CHAIN_LEVELS as usize {
             // SAFETY: a generator on the stack of a frame `levels` holds
             // (untouched while its generator is running).
-            let (state, d, slot, ends) = match Self::relay_level(unsafe { &*cur }, false) {
+            let (state, d, slot, ends) = match Self::relay_level::<false>(unsafe { &*cur }, false) {
                 Relay::Level {
                     state,
                     inner,
@@ -3016,6 +3357,11 @@ impl Interpreter {
                     for old in &olds[..n] {
                         // SAFETY: written above, read once.
                         crate::drop_hot(unsafe { old.assume_init_read() });
+                    }
+                    // SAFETY: the running thread's own flag; `g` rests.
+                    if unsafe { (*dead).get() } {
+                        unsafe { Self::relay_unyield(g, item) };
+                        return Some(GenNext::Partial);
                     }
                     return Some(GenNext::Yielded(item));
                 }

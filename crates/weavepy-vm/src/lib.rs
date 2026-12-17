@@ -1120,6 +1120,11 @@ pub struct Interpreter {
     /// decline their own chains at once (see
     /// `frame_jit::for_iter_gen_lazy`). `0` otherwise.
     pub(crate) relay_skip: std::cell::Cell<usize>,
+    /// The generator whose relay levels a `FOR_ITER` last ran the
+    /// innermost generator lazily under (see
+    /// `frame_jit::lazy_relay_resume`), by address: its chain isn't
+    /// stepped again, which would only decline.
+    pub(crate) relay_lazy: std::cell::Cell<usize>,
     /// The records direct calls between compiled functions run on (see
     /// `frame_jit::DirectRecs`).
     pub(crate) recs: frame_jit::DirectRecs,
@@ -1448,6 +1453,7 @@ impl Default for Interpreter {
             relay_declined: std::cell::Cell::new(0),
             relay_stop: std::cell::Cell::new(0),
             relay_skip: std::cell::Cell::new(0),
+            relay_lazy: std::cell::Cell::new(0),
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             leaf_fns: std::cell::OnceCell::new(),
@@ -1623,6 +1629,7 @@ impl Interpreter {
             relay_declined: std::cell::Cell::new(0),
             relay_stop: std::cell::Cell::new(0),
             relay_skip: std::cell::Cell::new(0),
+            relay_lazy: std::cell::Cell::new(0),
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             // (The same builtins, so the same function objects: the
@@ -8455,7 +8462,9 @@ impl Interpreter {
                 lazy: std::ptr::null_mut(),
                 lazy_depth: 0,
                 lazy_last: std::ptr::null_mut(),
-                gen_lazy: true,
+                // (Its yields fold into a draining consumer's sink in place,
+                // see `frame_jit::h_gen_yield`.)
+                gen_lazy: !self.sum_fold.is_some_and(|(f, _)| f == roots.root as usize),
                 inl_call: std::ptr::null(),
                 inl_gone: false,
                 no_direct: false,
@@ -10569,15 +10578,18 @@ impl Interpreter {
 
     /// [`Self::kw_names_bind_check`] for the `CALL_KW` at `pc` of
     /// `caller`, remembered in the site's call slot: the names tuple is the
-    /// site's constant, so a function and code already verified there
-    /// (under the site's `func_id`) bind the same way again, unless their
-    /// defaults may have been replaced since.
-    #[allow(clippy::too_many_arguments)]
+    /// site's constant, so a function and code already verified there bind
+    /// the same way again, unless their defaults may have been replaced
+    /// since. The check is by name, so any function it passes takes the
+    /// site's permutation, not only the one the site was specialized for:
+    /// a fresh function from the same `def` (made on each run of its
+    /// enclosing body) is verified against its own parameters and
+    /// becomes the slot's owner, where each such call took the general
+    /// keyword binder.
     fn kw_names_bind_cached(
         caller: &CodeObject,
         pc: usize,
         f: &Rc<PyFunction>,
-        func_id: u64,
         perm: u64,
         name_items: &[Object],
         eff_argc: usize,
@@ -10586,8 +10598,15 @@ impl Interpreter {
         // only compared, then cloned.
         let live: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
         let slot = code_call_slot(caller, pc);
-        if specialize::rc_id(f) == func_id && !f.defaults_maybe_overridden() {
-            if let Some((covered, _)) = slot.and_then(|s| s.hit(Rc::as_ptr(f), Rc::as_ptr(live))) {
+        let func_id = specialize::rc_id(f);
+        if !f.defaults_maybe_overridden() {
+            // (The slot matches by code: the function's own defaults still
+            // cover what the names leave, as for one built from the code
+            // with none, `types.FunctionType(code, globals)`.)
+            if let Some((covered, _)) = slot
+                .and_then(|s| s.hit(Rc::as_ptr(f), Rc::as_ptr(live)))
+                .filter(|&(covered, _)| specialize::kw_uncovered_have_defaults(f, live, covered))
+            {
                 return Some((live.clone(), covered));
             }
         }
@@ -10756,7 +10775,7 @@ impl Interpreter {
     /// see [`Self::inline_bind`]).
     #[inline]
     fn lean_call_kw_shape(frame: &Frame, pc: usize, fresh_cells: bool) -> Option<LeanKwShape> {
-        let (ca, ck, perm, func_id) = frame.code.caches.get(pc as u32).kw_names()?;
+        let (ca, ck, perm, _) = frame.code.caches.get(pc as u32).kw_names()?;
         let argc = frame.code.instructions.get(pc)?.arg as usize;
         let len = frame.stack.len();
         let Some(Object::Tuple(name_items)) = frame.stack.last() else {
@@ -10778,7 +10797,7 @@ impl Interpreter {
             return None;
         };
         let (code, covered) =
-            Self::kw_names_bind_cached(&frame.code, pc, f, func_id, perm, name_items, eff_argc)?;
+            Self::kw_names_bind_cached(&frame.code, pc, f, perm, name_items, eff_argc)?;
         if !Self::lean_code_ok(&code) {
             return None;
         }
@@ -13212,8 +13231,17 @@ impl Interpreter {
     /// native resume, and the native resume protocol costs more than
     /// interpreting that iteration — such code stays the interpreter's
     /// even when the JIT could take it.
-    #[inline]
+    #[inline(always)]
     fn lean_gen_code_ok(code: &CodeObject) -> bool {
+        // (The second time on, mostly.)
+        (code.jit_hint.is_not_jitable()
+            && code.wire.as_ref().is_none_or(|w| w.exec_error.is_none()))
+            || Self::lean_gen_code_ok_first(code)
+    }
+
+    /// [`Self::lean_gen_code_ok`] worked out.
+    #[inline(never)]
+    fn lean_gen_code_ok_first(code: &CodeObject) -> bool {
         if code.wire.as_ref().is_some_and(|w| w.exec_error.is_some()) {
             return false;
         }
@@ -28823,7 +28851,13 @@ impl Interpreter {
         if !code_is_pure_leaf(code_rc) || !Self::leaf_code_ok(code_rc) {
             return None;
         }
-        let (_, covered) = Self::kw_names_bind_cached(code, pc, f, func_id, perm, names, eff_argc)?;
+        // (Only the function the site was specialized for: a fresh one from
+        // the same `def` runs faster through the direct call, which binds
+        // it by the site's permutation too.)
+        if specialize::rc_id(f) != func_id {
+            return None;
+        }
+        let (_, covered) = Self::kw_names_bind_cached(code, pc, f, perm, names, eff_argc)?;
         // The ordinary call's `RecursionError` check.
         // SAFETY: this thread's own depth cell.
         if unsafe { (*depth_cell).get() } >= crate::recursion::recursion_limit() {
@@ -28948,8 +28982,12 @@ impl Interpreter {
         if !code_is_pure_leaf(code_rc) || !Self::leaf_code_ok(code_rc) {
             return None;
         }
-        let (_, covered) =
-            Self::kw_names_bind_cached(caller, pc, f, func_id, perm, names, eff_argc)?;
+        // (Only the function the site was specialized for, as in
+        // `Self::core_pure_kw_call`.)
+        if specialize::rc_id(f) != func_id {
+            return None;
+        }
+        let (_, covered) = Self::kw_names_bind_cached(caller, pc, f, perm, names, eff_argc)?;
         // The ordinary call's `RecursionError` check.
         // SAFETY: this thread's own depth cell.
         if unsafe { (*depth_cell).get() } >= crate::recursion::recursion_limit() {
@@ -65416,7 +65454,7 @@ impl Interpreter {
                 };
                 let mut prev_pc: Option<usize> = None;
                 #[cfg(feature = "jit")]
-                let native = self.gen_step_native(frame, fold.is_some());
+                let native = self.gen_step_native(frame);
                 #[cfg(not(feature = "jit"))]
                 let native = None;
                 let run = if let Some(err) = frame.take_step_err() {
@@ -65515,12 +65553,11 @@ impl Interpreter {
 
     /// The native code a native caller's step of `frame`, a generator's,
     /// enters (see [`Self::quiet_native_step`]), if it has any that enters
-    /// where it stands. A draining consumer (`folding`) stays with the core
-    /// loop, whose yields fold. A body without any warms, as a native
-    /// caller's callee does.
+    /// where it stands. A body without any warms, as a native caller's
+    /// callee does.
     #[cfg(feature = "jit")]
     #[inline]
-    fn gen_step_native(&self, frame: &Frame, folding: bool) -> Option<&'static frame_jit::Native> {
+    fn gen_step_native(&self, frame: &Frame) -> Option<&'static frame_jit::Native> {
         let ext = code_vm_ext(&frame.code)?;
         let nlocals = frame.locals.len();
         let Some(native) = ext.frame_jit.get(nlocals) else {
@@ -65528,10 +65565,7 @@ impl Interpreter {
             return None;
         };
         let pc = frame.pc as usize;
-        (!folding
-            && pc < ext.dispatch_len
-            && native.enters_at(pc)
-            && !self.recs.full())
+        (pc < ext.dispatch_len && native.enters_at(pc) && !self.recs.full())
         // SAFETY: the frame, which the step holds while the body runs, holds
         // the code and with it its native code.
         .then(|| unsafe { &*std::ptr::from_ref(native) })

@@ -4642,6 +4642,10 @@ impl<'a> LeafProbe<'a> {
         let hash = match key {
             Object::Str(s) => SharedStr::hash_cached(s),
             Object::Int(i) => py_hash_long_i64(*i),
+            // A class under a metaclass that keeps `type`'s hash (a
+            // dispatch table's `d[type(x)]`): its address's, as
+            // `identity_hash` hashes it, without `other_hash`'s ladder.
+            Object::Type(t) if type_hash_is_identity(t) => pointer_hash(Rc::as_ptr(t).cast()),
             _ => Self::other_hash(key)?,
         };
         Some(Self {
