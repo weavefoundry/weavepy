@@ -2933,8 +2933,33 @@ unsafe extern "C" fn h_store(st: *mut State, site: SlotWord) -> u32 {
             local.write((*st).stack.add(site.slot()).read());
             return 0;
         }
+        // Likewise a list of scalars and strings (`acc = []` each
+        // iteration): its items die by plain releases, running nothing.
+        if let Object::List(l) = &*local {
+            if crate::sync::release_gates() == 0
+                && l.peek().is_some_and(|xs| xs.iter().all(dies_plainly))
+            {
+                crate::drop_hot_at(local);
+                local.write((*st).stack.add(site.slot()).read());
+                return 0;
+            }
+        }
         h_store_slow(st, site)
     }
+}
+
+/// Whether `v`'s death runs nothing: a scalar, a string or bytes.
+#[inline(always)]
+fn dies_plainly(v: &Object) -> bool {
+    matches!(
+        v,
+        Object::Int(_)
+            | Object::Float(_)
+            | Object::Bool(_)
+            | Object::None
+            | Object::Str(_)
+            | Object::Bytes(_)
+    )
 }
 
 /// [`h_store`] of a value over one this may free.
@@ -18808,9 +18833,11 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
                 return 1;
             }
             let mut items = Vec::<Object>::with_capacity(n);
-            // (Moved whole, not through the stack one by one.)
-            std::ptr::copy_nonoverlapping(at, items.as_mut_ptr(), n);
-            items.set_len(n);
+            if n != 0 {
+                // (Moved whole, not through the stack one by one.)
+                std::ptr::copy_nonoverlapping(at, items.as_mut_ptr(), n);
+                items.set_len(n);
+            }
             // (Deferred as a built list is, a collection promoting it once
             // it can anchor a cycle; a call's spread arguments, which only
             // the stack holds until they become a tuple, aren't.)
@@ -20178,6 +20205,15 @@ unsafe extern "C" fn h_format_dunder(
             if spec != 0 {
                 return CALL_DECLINED;
             }
+            // (A class that keeps `object`'s own text: its default.)
+            if let Some(v) = Interpreter::default_format_text(inst) {
+                crate::release_operands(&*st.interp, at, 1);
+                at.write(v);
+                if (*st.maybe_dead).get() {
+                    return left_marked(st, pc as u32, slot + 1);
+                }
+                return 0;
+            }
             let Some(f) = Interpreter::instance_format_str_function(inst) else {
                 return CALL_DECLINED;
             };
@@ -20256,7 +20292,9 @@ unsafe extern "C" fn h_convert_dunder(
         let Object::Instance(inst) = &*at else {
             return CALL_DECLINED;
         };
-        if let Some(v) = Interpreter::native_text(inst, repr) {
+        if let Some(v) = Interpreter::native_text(inst, repr)
+            .or_else(|| Interpreter::default_object_text(inst, repr))
+        {
             crate::release_operands(&*st.interp, at, 1);
             at.write(v);
             if (*st.maybe_dead).get() {
@@ -21879,6 +21917,31 @@ unsafe fn gen_arg_drain(
     unsafe {
         if len != start + 3 {
             return Err(None);
+        }
+        // `list(obj)` of an instance whose `__iter__` is a generator
+        // function of `self` alone (`def __iter__(self): yield self.x`):
+        // the generator, made in its place as `h_iter_dunder` makes it,
+        // drained below (the list or tuple call iterated it under the core
+        // loop, the caller's frame registered for it). Only for a class
+        // with no `__len__` or `__length_hint__`, which the call asks first.
+        let arg = st.stack.add(start + 2);
+        if matches!(&*arg, Object::Instance(i) if {
+            use crate::types::{vm_key, AttrKey};
+            let cls = i.cls_raw();
+            Interpreter::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__")
+                && Interpreter::class_lacks(
+                    cls,
+                    AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
+                    "__length_hint__",
+                )
+        }) && matches!(&*st.stack.add(start), Object::Type(t)
+                if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().list_)
+                    || Rc::ptr_eq(t, &crate::builtin_types::builtin_types().tuple_))
+            && Interpreter::core_droppable(&*arg)
+        {
+            if let Some(gen) = (*st.interp).instance_gen_call(&*arg, "__iter__") {
+                crate::drop_hot(std::mem::replace(&mut *arg, gen));
+            }
         }
         let (Object::Type(t), Object::Unbound, Object::Generator(g)) = (
             &*st.stack.add(start),
@@ -25259,7 +25322,15 @@ unsafe fn len_call(
             return None;
         };
         if which == OneArgDunder::Repr {
-            if let Some(v) = Interpreter::native_text(inst, true) {
+            if let Some(v) = Interpreter::native_text(inst, true)
+                .or_else(|| Interpreter::default_object_text(inst, true))
+            {
+                return Some(text_in_place(s, pc, start, v));
+            }
+        }
+        // (`format(obj)` of a class that keeps `object`'s own text.)
+        if which == OneArgDunder::Format {
+            if let Some(v) = Interpreter::default_format_text(inst) {
                 return Some(text_in_place(s, pc, start, v));
             }
         }
@@ -25992,6 +26063,11 @@ unsafe fn str_call(
         if let Some(v) =
             Interpreter::str_payload(inst).or_else(|| Interpreter::native_text(inst, false))
         {
+            return Some(text_in_place(s, pc, start, v));
+        }
+        // (A class that keeps `object`'s own: its default text, where the
+        // general call registered the caller's frame.)
+        if let Some(v) = Interpreter::default_object_text(inst, false) {
             return Some(text_in_place(s, pc, start, v));
         }
         // (Or the `__repr__` that `object.__str__` calls.)

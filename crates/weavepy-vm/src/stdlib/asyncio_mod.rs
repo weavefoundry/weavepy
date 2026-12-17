@@ -2105,16 +2105,23 @@ pub(crate) fn future_iter_send(it: &Object) -> Option<FutureIterStep> {
 /// [`fut_await`] makes it); `None` for anything else.
 pub(crate) fn native_future_await(obj: &Object) -> Option<Object> {
     thread_local! {
-        /// The last class found to resolve `__await__` natively, and its
-        /// attribute version then.
-        static NATIVE_AWAIT: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+        /// The last class asked about, its attribute version then, and
+        /// whether it resolved `__await__` natively (a coroutine awaiting
+        /// its own awaitable class asks about that class every time).
+        static NATIVE_AWAIT: std::cell::Cell<(usize, u64, bool)> =
+            const { std::cell::Cell::new((0, 0, false)) };
     }
     let Object::Instance(inst) = obj else {
         return None;
     };
     let cls = inst.cls_raw();
     let key = (std::ptr::from_ref(cls) as usize, cls.attr_version.get());
-    if NATIVE_AWAIT.with(std::cell::Cell::get) != key {
+    let (c, v, native_hit) = NATIVE_AWAIT.with(std::cell::Cell::get);
+    if (c, v) == key {
+        if !native_hit {
+            return None;
+        }
+    } else {
         let native = |c: &Rc<TypeObject>| {
             c.dict
                 .try_borrow()
@@ -2125,10 +2132,10 @@ pub(crate) fn native_future_await(obj: &Object) -> Option<Object> {
         let ok = matches!(&found, Some(Object::Builtin(b)) if [future_class_ref(), task_class_ref()]
             .into_iter()
             .any(|c| matches!(native(c), Some(Object::Builtin(n)) if Rc::ptr_eq(&n, b))));
+        NATIVE_AWAIT.with(|c| c.set((key.0, key.1, ok)));
         if !ok {
             return None;
         }
-        NATIVE_AWAIT.with(|c| c.set(key));
     }
     Some(future_iter_new(obj))
 }

@@ -37126,6 +37126,53 @@ impl Interpreter {
         )
     }
 
+    /// `str(obj)` (or with `repr`, `repr(obj)`) of a plain instance whose
+    /// class keeps `object`'s own `__repr__` (and for `str`, its own
+    /// `__str__`: nothing on its MRO defines either):
+    /// `object.__repr__`'s `<module.Class object at 0x...>`, with the
+    /// address `id(obj)` gives. `None` for anything else.
+    pub(crate) fn default_object_text(inst: &Rc<PyInstance>, repr: bool) -> Option<Object> {
+        use crate::types::{vm_key, AttrKey};
+        let cls = inst.cls_raw();
+        // (Only classes whose bases are all Python's, but `object`: a
+        // built-in class can serve its text outside its dictionary, as
+        // `Ellipsis` does.)
+        let object = &crate::builtin_types::builtin_types().object_;
+        if inst.native.get().is_some()
+            || cls.flags.is_builtin
+            || !cls.mro.try_borrow().is_ok_and(|m| {
+                m.iter()
+                    .all(|c| !c.flags.is_builtin || Rc::ptr_eq(c, object))
+            })
+            || cls.flags.is_exception
+            || cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+            || (!repr && !Self::class_lacks(cls, AttrKey::vm(vm_key::STR_ABSENT), "__str__"))
+            || !Self::class_lacks(cls, AttrKey::vm(vm_key::REPR_ABSENT), "__repr__")
+        {
+            return None;
+        }
+        Some(Object::from_str(format!(
+            "<{} object at 0x{:x}>",
+            cls.qualified_display_name(),
+            Rc::as_ptr(inst) as usize
+        )))
+    }
+
+    /// [`Self::default_object_text`]'s `str(obj)` for an instance whose
+    /// class also keeps `object.__format__` (`format(obj)`, `f"{obj}"`).
+    pub(crate) fn default_format_text(inst: &Rc<PyInstance>) -> Option<Object> {
+        use crate::types::{vm_key, AttrKey};
+        if !Self::class_lacks(
+            inst.cls_raw(),
+            AttrKey::vm(vm_key::FORMAT_LACKS),
+            "__format__",
+        ) {
+            return None;
+        }
+        Self::default_object_text(inst, false)
+    }
+
     /// [`Self::instance_str_function`] for an instance whose class keeps
     /// `object.__format__`, which formats with an empty spec as `str(obj)`.
     /// `None` for anything else.
@@ -100613,6 +100660,41 @@ fn format_int_base(i: i64, base: u32, p: &ParsedSpec) -> String {
 
 fn format_int_hex(i: i64, upper: bool, p: &ParsedSpec) -> String {
     let mag = i.unsigned_abs();
+    // The plain forms (`x`, `#x`, `X`, `#X`, a `-` sign at most): the
+    // digits written once, where each step below built a string.
+    if p.width.is_none()
+        && p.grouping.is_none()
+        && p.precision.is_none()
+        && matches!(p.sign, None | Some('-'))
+    {
+        let digits: &[u8; 16] = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        let mut buf = [0u8; 19];
+        let mut at = buf.len();
+        let mut m = mag;
+        loop {
+            at -= 1;
+            buf[at] = digits[(m & 15) as usize];
+            m >>= 4;
+            if m == 0 {
+                break;
+            }
+        }
+        if p.alt {
+            at -= 2;
+            buf[at] = b'0';
+            buf[at + 1] = if upper { b'X' } else { b'x' };
+        }
+        if i < 0 {
+            at -= 1;
+            buf[at] = b'-';
+        }
+        // SAFETY: ASCII digits, prefix and sign.
+        return unsafe { std::str::from_utf8_unchecked(&buf[at..]) }.to_owned();
+    }
     let body_core = if upper {
         format!("{mag:X}")
     } else {

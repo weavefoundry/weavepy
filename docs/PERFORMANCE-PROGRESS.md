@@ -8421,6 +8421,38 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 103 (2026-12-17) came from object-protocol and standard-library
+    sweeps. `str(obj)`, `repr(obj)`, `format(obj)`, `f"{obj}"`, `f"{obj!r}"`
+    and `"%s" % (obj,)` of an instance whose class keeps `object`'s own
+    `__str__` and `__repr__` answer `object.__repr__`'s `<module.Class
+    object at 0x...>` in compiled code, from the class's remembered absence
+    verdicts, where each took the general call and `str(obj)` registered the
+    caller's frame (a class with a built-in base other than `object` is left
+    out: `Ellipsis` serves its text outside its class's dictionary).
+    `list(obj)` and `tuple(obj)` of an instance whose `__iter__` is a
+    generator function of `self` alone, and whose class has no `__len__` or
+    `__length_hint__` for the call to ask first, make the generator in place
+    and drain it through its fast steps before the frame is registered. A
+    compiled caller's construction of a class whose `__init__` has no native
+    body yet counts the call toward one as a switched call counts its
+    callee: the core loop's construction counted a tenth of the code's
+    length, so `threading.Thread.__init__`, `Event.__init__` and
+    `Condition.__init__` ran interpreted for some 2,000 constructions. An
+    int's plain hexadecimal forms (`x`, `#x`, `X`, `#X`, with at most a `-`
+    sign) write their digits into one buffer, where each step of the general
+    formatter built a string. A local store over a list of scalars and
+    strings (`acc = []` each iteration) frees the old list in place, as a
+    store over a string does, where it took the general release. `await obj`
+    remembers that `obj`'s class isn't a native `Future`'s, where only a
+    positive answer was kept and every other awaitable class looked up
+    `__await__` along its MRO at each `await`.
+  - Instructions, before, after (CPython 3.14): `str(obj)` of a plain
+    instance 7,640, 3,335 (3,607); `repr(obj)` 4,421, 2,224 (2,661);
+    `f"{obj}"` 7,266, 2,234 (2,915); `format(obj)` 5,083, 2,313 (3,046);
+    `"%s" % (obj,)` 6,717, 2,162 (2,609); `list(v)` of a two-field class
+    whose `__iter__` yields its fields 7,497, 3,915 (3,115); `f"{n:#x}"`
+    2,105, 1,090 (1,501); `x = []` over nine items 4,367, 3,654 (2,609);
+    `await Awaitable()` in a coroutine's loop 4,517, 4,318 (2,735).
   - Batch 102 (2026-12-17) came from two idiom sweeps. A sort whose key is
     a pure-leaf Python function (`sorted(d.items(), key=lambda kv:
     (-kv[1], kv[0]))`, `xs.sort(key=lambda x: -x)`) computes its keys in

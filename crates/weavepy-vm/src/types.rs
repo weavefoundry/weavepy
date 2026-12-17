@@ -1233,6 +1233,9 @@ pub(crate) mod vm_key {
     /// Whether nothing on the MRO supplies `__next__` (`iter(obj)`'s
     /// result check).
     pub(crate) const NEXT_ABSENT: u32 = 209;
+    /// Whether nothing on the MRO supplies `__repr__` (`str(obj)`'s and
+    /// `repr(obj)`'s default text, see `Interpreter::default_object_text`).
+    pub(crate) const REPR_ABSENT: u32 = 210;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).

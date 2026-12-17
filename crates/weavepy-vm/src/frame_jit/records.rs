@@ -1507,7 +1507,7 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
             return None;
         }
         let ext = crate::code_vm_ext(code)?;
-        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        let native: &super::Native = init_native(ext, code)?;
         if !native.enters_at(0) {
             return None;
         }
@@ -1573,6 +1573,24 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
         rec.st.clean = false;
         Some(run(st, rec_at, native, None))
     }
+}
+
+/// The native body of a constructor's `__init__` (or `__new__`) `code`,
+/// for a compiled caller's direct construction; with none yet, the call
+/// counted toward one as a compiled caller's switched call counts its
+/// callee (the core loop's construction counts a tenth of the code's
+/// length, and `threading.Thread.__init__`, which no loop runs, stayed
+/// interpreted for some 2,000 constructions).
+#[inline]
+fn init_native<'a>(
+    ext: &'a crate::CodeConstObjects,
+    code: &CodeObject,
+) -> Option<&'a super::Native> {
+    let native = ext.frame_jit.get(code.varnames.len());
+    if native.is_none() {
+        ext.frame_jit.warm_switched(code, ext, code.varnames.len());
+    }
+    native
 }
 
 /// [`crate::specialize::kw_perm`] for a constructor's `__init__`, through
@@ -1691,7 +1709,7 @@ pub(super) unsafe fn ctor_direct_kw(
         // (The cheap checks first: an `__init__` with no native code yet
         // takes the full path, the permutation unfound.)
         let ext = crate::code_vm_ext(code)?;
-        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        let native: &super::Native = init_native(ext, code)?;
         if !native.enters_at(0) {
             return None;
         }
@@ -1834,7 +1852,7 @@ pub(super) unsafe fn ctor_ex_direct(
             return None;
         }
         let ext = crate::code_vm_ext(code)?;
-        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        let native: &super::Native = init_native(ext, code)?;
         if !native.enters_at(0) {
             return None;
         }
@@ -1981,7 +1999,7 @@ unsafe fn new_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
             return None;
         }
         let ext = crate::code_vm_ext(code)?;
-        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        let native: &super::Native = init_native(ext, code)?;
         if !native.enters_at(0) {
             return None;
         }
@@ -2733,7 +2751,7 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
             return None;
         }
         let ext = crate::code_vm_ext(code)?;
-        let native: &super::Native = ext.frame_jit.get(code.varnames.len())?;
+        let native: &super::Native = init_native(ext, code)?;
         if !native.enters_at(0) {
             return None;
         }
