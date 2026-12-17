@@ -8465,11 +8465,12 @@ impl Interpreter {
                 // (Its yields fold into a draining consumer's sink in place,
                 // see `frame_jit::h_gen_yield`.)
                 gen_lazy: !self.sum_fold.is_some_and(|(f, _)| f == roots.root as usize),
+                gen_step: false,
                 inl_call: std::ptr::null(),
                 inl_gone: false,
                 no_direct: false,
                 in_rec: false,
-                at_start: false,
+                at_start: 0,
                 clean: false,
                 wait_pc: usize::MAX,
                 wait_pending: None,
@@ -14483,11 +14484,12 @@ impl Interpreter {
                             lazy_depth: 0,
                             lazy_last: std::ptr::null_mut(),
                             gen_lazy: false,
+                            gen_step: false,
                             inl_call: std::ptr::null(),
                             inl_gone: false,
                             no_direct: !sw.calls_ok,
                             in_rec: false,
-                            at_start: false,
+                            at_start: 0,
                             clean: false,
                             wait_pc: usize::MAX,
                             wait_pending: None,
@@ -29790,7 +29792,7 @@ impl Interpreter {
         let sent_none = matches!(frame.stack[n - 1], Object::None);
         // SAFETY: nothing below reaches the cell again until `state`'s last
         // use (`peek_mut` rejects a live guard or shared cells).
-        let Some(state) = (unsafe { g.state_raw().peek_mut() }) else {
+        let Some(state) = (unsafe { g.state_run().peek_mut() }) else {
             return SendHop::Declined;
         };
         let GeneratorState::Suspended(boxed) = &*state else {
@@ -29956,7 +29958,7 @@ impl Interpreter {
         // SAFETY: the caller's contract; a parked record owns itself.
         unsafe {
             let rec = &mut *(addr as *mut ChainRec);
-            let st = (*g).state_raw().as_ptr();
+            let st = (*g).state_run().as_ptr();
             let GeneratorState::Suspended(boxed) = std::ptr::read(st) else {
                 unreachable!("checked by the caller");
             };
@@ -29994,7 +29996,7 @@ impl Interpreter {
             return None;
         }
         // SAFETY: a read between instructions; the view ends here.
-        let GeneratorState::Suspended(boxed) = (unsafe { g.state_raw().peek_mut() })? else {
+        let GeneratorState::Suspended(boxed) = (unsafe { g.state_run().peek_mut() })? else {
             return None;
         };
         let gf: &mut Frame = boxed;
@@ -30359,7 +30361,7 @@ impl Interpreter {
             // borrow of its state live; the box moves between variants
             // without drop glue.
             unsafe {
-                let st = (*g).state_raw().as_ptr();
+                let st = (*g).state_run().as_ptr();
                 let GeneratorState::Suspended(boxed) = std::ptr::read(st) else {
                     unreachable!("checked by `collapse_frame`");
                 };
@@ -30431,7 +30433,7 @@ impl Interpreter {
         };
         // SAFETY: suspended (checked), no borrow of its state live.
         let GeneratorState::Suspended(mut boxed) = std::mem::replace(
-            unsafe { &mut *inner.state_raw().as_ptr() },
+            unsafe { &mut *inner.state_run().as_ptr() },
             GeneratorState::Running,
         ) else {
             unreachable!("checked by `collapse_frame`");
@@ -30702,7 +30704,7 @@ impl Interpreter {
         };
         // SAFETY: delegating (see `Delegate`); nothing borrows the state.
         let GeneratorState::Delegating(boxed) = std::mem::replace(
-            unsafe { &mut *gen.state_raw().as_ptr() },
+            unsafe { &mut *gen.state_run().as_ptr() },
             GeneratorState::Running,
         ) else {
             unreachable!("a collapsed level is delegating");
@@ -50431,7 +50433,11 @@ impl Interpreter {
                         "frame" => {
                             // A collapsed chain's generator gets its spine
                             // entry first, as an executing frame has one.
-                            if matches!(&*g.state().borrow(), GeneratorState::Delegating(_)) {
+                            // (So does a running one resumed without one.)
+                            if matches!(&*g.state().borrow(), GeneratorState::Delegating(_))
+                                || (matches!(&*g.state().borrow(), GeneratorState::Running)
+                                    && self.running_gen_py_frame(g).is_none())
+                            {
                                 self.flush_pending_callers();
                             }
                             return Ok(self.gen_py_frame(g));
@@ -82229,7 +82235,7 @@ impl Interpreter {
         };
         // SAFETY: only the call's operands hold a pending generator, so
         // nothing has borrowed its state.
-        let GeneratorState::Created(frame) = (unsafe { &mut *g.state_raw().as_ptr() }) else {
+        let GeneratorState::Created(frame) = (unsafe { &mut *g.state_run().as_ptr() }) else {
             unreachable!("a pending generator expression is unstarted");
         };
         g.genexp_pending.set(false);
@@ -92587,7 +92593,7 @@ impl Delegate {
         // SAFETY: the caller's contract; the box moves between variants
         // without drop glue.
         unsafe {
-            let st = (*self.gen).state_raw().as_ptr();
+            let st = (*self.gen).state_run().as_ptr();
             let GeneratorState::Delegating(boxed) = std::ptr::read(st) else {
                 unreachable!("a collapsed level is delegating");
             };

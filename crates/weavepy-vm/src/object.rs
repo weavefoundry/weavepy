@@ -7172,6 +7172,13 @@ pub struct PyGenerator {
     /// `CALL 0` hasn't yet handed it its iterator (its `.0`): only that
     /// call's operand stack holds it (see `Interpreter::make_genexp`).
     pub(crate) genexp_pending: crate::sync::Cell<bool>,
+    /// How the generator's next resume may go with none of the checks a
+    /// resume makes, its last one having made them and nothing having
+    /// looked at its state since (see `Interpreter::gen_armed_next`): `0`
+    /// it may not, `1` by its body's native code, `2 + v` by its `for`
+    /// walk's step on local `v`. [`Self::state`] and [`Self::state_run`],
+    /// the ways to the state for everything that can change it, clear it.
+    pub(crate) armed: crate::sync::Cell<u8>,
 }
 
 // Four words of fields and a word of flags: with the reference counts, the
@@ -7319,6 +7326,7 @@ impl PyGenerator {
             track_deferred: crate::sync::Cell::new(false),
             chain: crate::sync::Cell::new(0),
             genexp_pending: crate::sync::Cell::new(false),
+            armed: crate::sync::Cell::new(0),
         }
     }
 
@@ -7327,6 +7335,7 @@ impl PyGenerator {
     /// rest of the chain, as resuming the chain level by level leaves it.
     #[inline(always)]
     pub fn state(&self) -> &RefCell<GeneratorState> {
+        self.armed.set(0);
         let chain = self.chain.get();
         if chain != 0 {
             crate::settle_parked_chain(chain);
@@ -7339,6 +7348,14 @@ impl PyGenerator {
     /// as a suspended one (the collector's traversal).
     #[inline(always)]
     pub(crate) fn state_raw(&self) -> &RefCell<GeneratorState> {
+        &self.gen_state
+    }
+
+    /// [`Self::state_raw`] for the resumes and for whatever else moves the
+    /// generator on: the next resume makes its checks anew.
+    #[inline(always)]
+    pub(crate) fn state_run(&self) -> &RefCell<GeneratorState> {
+        self.armed.set(0);
         &self.gen_state
     }
 
@@ -7475,6 +7492,7 @@ pub(crate) fn pooled_generator(
     m.finalize_ran.set(false);
     m.track_deferred.set(false);
     m.genexp_pending.set(false);
+    m.armed.set(0);
     Ok(g)
 }
 

@@ -8421,6 +8421,31 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 106 (2026-12-17) makes resuming a generator cheaper. A suspended
+    generator whose last step ended in compiled code, with nothing about it
+    that a resume has to check, is left armed: the next `for` step,
+    `next()`, or `send()` goes straight to the native code it stopped in,
+    where each resume first tested the generator's state, its frame, its
+    exception state, and whether the code still fit. Anything that looks at
+    the generator or changes it (`close`, `throw`, `gi_frame`, a collector's
+    visit, a trace function) disarms it first, and the next resume makes
+    every check again. Items two at a time (`yield a, b` into
+    `for a, b in`), `zip` and `enumerate` over a generator, `yield from`,
+    and generator expressions inside `sum` and `list` take the same step.
+  - The linker's order file was refreshed for code added since the last
+    one, which puts what start-up runs on fewer pages: an empty program
+    takes 1.3 percent fewer cycles and 4.2 percent less resident memory on
+    macOS, and one that imports a dozen modules 1.5 and 3.5 percent.
+  - One fix to wrong behavior, older than this batch: `gi_frame` of a
+    generator read while it ran was `None` with the second tier off.
+  - Instructions per item, before, after (CPython 3.14): a loop over a
+    counting generator 332, 189 (224); two nested 550, 354 (392); a
+    `yield from` 350, 254 (309); a generator that calls a function 931, 567
+    (611); one that walks a linked list 610, 418 (335); a Fibonacci
+    generator 636, 444 (653); two values passed on 1,025, 651 (530);
+    `next(g)` 943, 726 (932); `g.send(x)` 908, 648 (618); a generator
+    expression 568, 377 (334); a `try` in the body 357, 222 (230); pairs
+    unpacked by the loop 996, 792 (625); `zip` of two 1,090, 933 (899).
   - Batch 105 (2026-12-17) came from the suite's slowest benchmark,
     `generators_tree`. A recursive generator's walk (`yield from self.left`
     at each node) runs from one loop in compiled code: a `yield from` of a

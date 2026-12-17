@@ -323,6 +323,11 @@ pub(crate) struct State {
     /// the consumer to finish, as its `RETURN_VALUE` does its return
     /// (`direct` is set too). Cleared when it registers.
     pub(crate) gen_lazy: bool,
+    /// A generator's step its consumer runs with no switch and reads the
+    /// yield of straight from here (see `for_iter_gen_run`): its
+    /// `YIELD_VALUE` hands the value over as a lazily resumed body's does.
+    /// (Next to `gen_lazy`: the yield tests the two together.)
+    pub(crate) gen_step: bool,
     /// A direct call's callee that runs *lazily* (see [`register_lazy`]):
     /// its activation, bound but not yet the switch's running one or on
     /// the spine. Null for any other.
@@ -344,7 +349,7 @@ pub(crate) struct State {
     pub(crate) in_rec: bool,
     /// The native code starts at its first instruction, the stack checked
     /// (a record's callee: see the entry in `Lower::lower`).
-    pub(crate) at_start: bool,
+    pub(crate) at_start: u8,
     /// A return hands back [`REC_RET`]: a record's callee, not registered,
     /// and with nothing more for its return to do.
     pub(crate) clean: bool,
@@ -388,6 +393,7 @@ const S_AT_START: i32 = std::mem::offset_of!(State, at_start) as i32;
 const S_CLEAN: i32 = std::mem::offset_of!(State, clean) as i32;
 const S_FOLD: i32 = std::mem::offset_of!(State, fold) as i32;
 const _: () = {
+    assert!(S_GEN_LAZY % 2 == 0 && std::mem::offset_of!(State, gen_step) as i32 == S_GEN_LAZY + 1);
     assert!(std::mem::offset_of!(State, locals) == S_LOCALS as usize);
     assert!(std::mem::offset_of!(State, stack) == S_STACK as usize);
     assert!(std::mem::offset_of!(State, len) == S_LEN as usize);
@@ -431,7 +437,7 @@ pub(crate) struct Native {
     /// The caches the code addresses.
     _caches: Caches,
     /// Where each pc enters (see [`ROUTE_NONE`]): the code addresses it.
-    _route: Box<[u32]>,
+    route: Box<[u32]>,
     /// By pc: the instructions of the blocks left to the core loop for
     /// never having run before the compile, while the code may compile
     /// again once they are hot (see [`Slot::rewarm`]). Empty otherwise.
@@ -538,7 +544,7 @@ impl Native {
     #[inline(never)]
     unsafe fn call_chunks(&self, st: &mut State) -> u32 {
         // (A jump into another chunk re-enters where the state says.)
-        let at_start = std::mem::replace(&mut st.at_start, false);
+        let at_start = std::mem::replace(&mut st.at_start, 0);
         let status = loop {
             let at = self.chunk_at.get(st.pc).copied().unwrap_or(0);
             // SAFETY: the caller's contract; every chunk is compiled from
@@ -550,6 +556,37 @@ impl Native {
         };
         st.at_start = at_start;
         status
+    }
+
+    /// The `State::at_start` that enters a generator's body at `pc` with
+    /// its stack `len` deep and `cap` its capacity, the dispatch's checks
+    /// made here: `0` (the dispatch's own to make) where they fail, past
+    /// the byte, or for a body compiled in chunks.
+    #[inline(always)]
+    pub(crate) fn entry_at(&self, pc: usize, len: usize, cap: usize) -> u8 {
+        match self.route.get(pc) {
+            Some(&r)
+                if (r & 0xffff) as usize == len
+                    && r < (u32::from(u8::MAX) - 1) << 16
+                    && cap >= self.need
+                    && self.chunks.is_empty() =>
+            {
+                (r >> 16) as u8 + 2
+            }
+            _ => 0,
+        }
+    }
+
+    /// Enter a generator's body where `State::at_start` says (see
+    /// [`Self::entry_at`]), with no bookkeeping.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::run`]'s, with a nonzero [`Self::entry_at`] for the state.
+    #[inline(always)]
+    pub(crate) unsafe fn enter(&self, st: &mut State) -> u32 {
+        // SAFETY: the caller's contract; not compiled in chunks.
+        unsafe { (self.func)(st) }
     }
 
     /// The stack capacity the code needs.
@@ -4113,9 +4150,107 @@ unsafe extern "C" fn h_for_iter_site(
     unsafe {
         // (A generator's step straight away, without `h_for_iter`'s tests
         // of the native iterators.)
-        if matches!(&*it, Object::Generator(_)) && !(*st).sw.is_null() {
-            return h_for_iter_gen(st, it, out, pc);
+        if let Object::Generator(g) = &*it {
+            if !(*st).sw.is_null() {
+                return match g.armed.get() {
+                    0 => h_for_iter_gen(st, it, out, pc),
+                    crate::gen_fast::ARMED_RUN => for_iter_gen_run(st, it, out, pc),
+                    crate::gen_fast::ARMED_LAZY => for_iter_gen_rest(st, it, out, pc),
+                    _ => for_iter_gen_walk(st, it, out, pc),
+                };
+            }
         }
+        for_iter_site_rest(st, it, out, pc, site)
+    }
+}
+
+/// [`h_for_iter_gen`] of a generator its last step left armed in a `for`
+/// walk: the walk's step on its frame (see `Interpreter::gen_armed_walk`).
+///
+/// # Safety
+///
+/// As [`h_for_iter_gen`]'s.
+#[inline(never)]
+unsafe extern "C" fn for_iter_gen_walk(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if let Object::Generator(g) = &*it {
+            if let Some(v) = Interpreter::gen_armed_walk(g, g.armed.get()) {
+                if let Object::Int(i) = v {
+                    (*st).out = i as u64;
+                    return 0;
+                }
+                out.write(v);
+                return 1;
+            }
+        }
+        h_for_iter_gen(st, it, out, pc)
+    }
+}
+
+/// [`h_for_iter_gen`] of a generator its last step left armed to run its
+/// body's native code (see `Interpreter::gen_armed_run`), straight to its
+/// next `yield`.
+///
+/// # Safety
+///
+/// As [`h_for_iter_gen`]'s.
+#[inline(never)]
+unsafe extern "C" fn for_iter_gen_run(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: the caller's contract; the stack slot keeps the generator
+    // alive.
+    unsafe {
+        if let Object::Generator(g) = &*it {
+            let s = &mut *st;
+            let interp = &mut *s.interp.cast_mut();
+            match interp.gen_armed_run(
+                g,
+                std::ptr::null_mut(),
+                s.snap_gen,
+                s.maybe_dead,
+                s.depth_cell,
+            ) {
+                Some(Ok(v)) => {
+                    if let Object::Int(i) = v {
+                        s.out = i as u64;
+                        return 0;
+                    }
+                    out.write(v);
+                    return 1;
+                }
+                Some(Err(next)) => return for_iter_gen_next(s, it, out, pc, next),
+                None => {}
+            }
+        }
+        h_for_iter_gen(st, it, out, pc)
+    }
+}
+
+/// [`h_for_iter_site`] of anything but a generator.
+///
+/// # Safety
+///
+/// As [`h_for_iter_site`]'s.
+#[inline(never)]
+unsafe extern "C" fn for_iter_site_rest(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
         if let Object::LazyIter(l) = &*it {
             if matches!(
                 l.state.peek(),
@@ -4664,7 +4799,25 @@ unsafe extern "C" fn h_for_iter_gen(
     // SAFETY: the running thread's interpreter, dormant while the helper
     // runs; the stack slot keeps `g` alive.
     let interp = unsafe { &mut *st.interp.cast_mut() };
-    match interp.gen_native_next(g, st.snap_gen, st.maybe_dead, st.depth_cell, 0) {
+    let next = interp.gen_native_next(g, st.snap_gen, st.maybe_dead, st.depth_cell, 0);
+    // SAFETY: the caller's contract.
+    unsafe { for_iter_gen_next(st, it, out, pc, next) }
+}
+
+/// What [`h_for_iter_gen`]'s step came to, as the instruction's result.
+///
+/// # Safety
+///
+/// As [`h_for_iter_gen`]'s.
+#[inline]
+unsafe fn for_iter_gen_next(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+    next: crate::gen_fast::GenNext,
+) -> u32 {
+    match next {
         crate::gen_fast::GenNext::Yielded(v) => {
             // SAFETY: the slot above the iterator is free.
             unsafe { out.write(v) };
@@ -5120,7 +5273,270 @@ unsafe fn for_iter_gen_lazy(st: &mut State, it: *mut Object, out: *mut Object, p
         if first {
             interp.relay_skip.set(0);
         }
+        if matches!(ran, LazyGen::Yielded(_)) {
+            arm_lazy(g);
+        }
         for_iter_gen_ran(st, it, out, pc, ran)
+    }
+}
+
+/// Arm `g`, which a lazy resume left suspended, for the next one (see
+/// [`lazy_armed_resume`]), unless it rests over another generator (a
+/// `yield from`, or a relay loop), whose resumes have chains to try.
+///
+/// # Safety
+///
+/// `g` is suspended, nothing borrowing its state.
+#[inline]
+unsafe fn arm_lazy(g: &crate::object::PyGenerator) {
+    use crate::object::GeneratorState;
+    // SAFETY: read between instructions; the view ends here.
+    unsafe {
+        if g.chain.get() != 0 {
+            return;
+        }
+        let GeneratorState::Suspended(f) = &*g.state_raw().as_ptr() else {
+            return;
+        };
+        if !matches!(f.stack.last(), Some(Object::Generator(_)))
+            && crate::yield_from_resend(&f.code.instructions, f.pc as usize).is_none()
+            && crate::code_vm_ext_existing(&f.code).is_some_and(crate::gen_fast::runs_lazily)
+            && lazy_bare(f)
+        {
+            Interpreter::gen_arm(g, f, crate::gen_fast::ARMED_LAZY);
+        }
+    }
+}
+
+/// [`h_for_iter_gen`] of a generator its last step left armed to run
+/// lazily ([`lazy_armed_resume`]).
+///
+/// # Safety
+///
+/// As [`h_for_iter_gen`]'s.
+#[inline(never)]
+unsafe extern "C" fn for_iter_gen_rest(
+    st: *mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: u64,
+) -> u32 {
+    // SAFETY: the caller's contract; the stack slot keeps the generator
+    // alive until it's dropped.
+    unsafe {
+        let s = &mut *st;
+        if let Object::Generator(g) = &*it {
+            let pc = pc as usize;
+            let len = it.offset_from(s.stack) as usize + 1;
+            let arg = (&*s.frame).code.instructions[pc].arg;
+            match lazy_armed_resume(s, g, pc, arg, len, pc + 1) {
+                Some(Ok(v)) => {
+                    if let Object::Int(i) = v {
+                        s.out = i as u64;
+                        return 0;
+                    }
+                    out.write(v);
+                    return 1;
+                }
+                Some(Err(ran)) => return for_iter_gen_ran(s, it, out, pc, ran),
+                None => {}
+            }
+            g.armed.set(0);
+        }
+        h_for_iter_gen(st, it, out, pc)
+    }
+}
+
+/// [`lazy_gen_resume`] of a generator whose last one left it armed (see
+/// `PyGenerator::armed`): suspended at a `yield` of its own, its frame
+/// bare and only its own, nothing having looked at it since. The checks
+/// left are the thread's, and that the native code enters there. The
+/// yielded value, or how else the run went; `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`lazy_gen_resume`]'s, `None` sent and no operands to release, with
+/// `g` armed as `ARMED_LAZY`.
+#[inline(always)]
+unsafe fn lazy_armed_resume(
+    st: &mut State,
+    g: &Rc<crate::object::PyGenerator>,
+    call_pc: usize,
+    exhaust_arg: u32,
+    caller_len: usize,
+    caller_pc: usize,
+) -> Option<Result<Object, LazyGen>> {
+    use crate::object::GeneratorState;
+    // SAFETY: the caller's contract; nothing borrows an armed generator's
+    // state (whatever does disarms it), and its box moves between the
+    // variants without drop glue.
+    unsafe {
+        let interp = &mut *st.interp.cast_mut();
+        let dc = &*st.depth_cell;
+        let depth = dc.get();
+        if interp.recs.full()
+            || !(*st.sw).calls_ok
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.maybe_dead).get()
+            || interp.relay_declined.get() | interp.relay_skip.get() != 0
+            || depth + 1 > crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let state = g.state_raw().as_ptr();
+        let GeneratorState::Suspended(boxed) = &mut *state else {
+            return None;
+        };
+        let callee: *mut crate::Frame = &raw mut **boxed;
+        let ext = crate::code_vm_ext_existing(&(*callee).code)?;
+        let native = ext.frame_jit.get((*callee).locals.len())?;
+        let pc = (*callee).pc;
+        let (len, cap) = ((*callee).stack.len(), (*callee).stack.capacity());
+        let at_start = native.entry_at(pc as usize, len + 1, cap);
+        if at_start == 0 || (*callee).sent_consumed {
+            return None;
+        }
+        // Committed: the generator runs, its consumer synced as the core
+        // loop's resume leaves it.
+        let GeneratorState::Suspended(boxed) = std::ptr::read(state) else {
+            unreachable!("checked above");
+        };
+        let boxed = std::mem::ManuallyDrop::new(boxed);
+        std::ptr::write(state, GeneratorState::Running);
+        let caller = &mut *st.frame;
+        caller.stack.set_len(caller_len);
+        caller.pc = caller_pc as u32;
+        dc.set(depth + 1);
+        let stack = (*callee).stack.as_mut_ptr();
+        stack.add(len).write(Object::None);
+        (*callee).stack.set_len(len + 1);
+        let mut rec = LazyGenRec {
+            gen: Rc::as_ptr(g),
+            boxed: callee,
+            call_pc,
+            exhaust_arg,
+            exc_depth: interp.exc_info_len(),
+            caller: st,
+            chain: std::ptr::null_mut(),
+            relays: std::ptr::null_mut(),
+        };
+        let outer = interp.lazy_top.get();
+        let mut cst = std::mem::ManuallyDrop::new(State {
+            locals: (*callee).locals.as_mut_ptr(),
+            stack,
+            len: len + 1,
+            cap,
+            pc: pc as usize,
+            last: usize::MAX,
+            countdown: st.countdown,
+            snap_gen: st.snap_gen,
+            maybe_dead: st.maybe_dead,
+            interp: st.interp,
+            out: 0,
+            depth_cell: st.depth_cell,
+            err: None,
+            frame: callee,
+            sw: st.sw,
+            gen_depth: 0,
+            direct: true,
+            gen_lazy: true,
+            gen_step: false,
+            lazy: LazyGenRec::tagged(&mut rec),
+            lazy_depth: 0,
+            lazy_last: std::ptr::null_mut(),
+            inl_call: std::ptr::null(),
+            inl_gone: false,
+            no_direct: false,
+            in_rec: false,
+            at_start,
+            clean: false,
+            wait_pc: usize::MAX,
+            wait_pending: None,
+            outer_lazy: outer,
+            fold: std::ptr::null(),
+            caught: false,
+        });
+        let nested = interp.recs.top();
+        interp.recs.set_top(nested.add(1));
+        interp.lazy_top.set(std::ptr::from_mut(&mut *cst) as usize);
+        let status = native.enter(&mut cst);
+        interp.lazy_top.set(outer);
+        interp.recs.set_top(nested);
+        // (Still armed: nothing looked at the generator as it ran.)
+        if status == DIRECT_YIELD
+            && !cst.lazy.is_null()
+            && g.armed.get() == crate::gen_fast::ARMED_LAZY
+            && crate::hot_gates::loop_gen() == st.snap_gen
+        {
+            let (len, next) = (cst.len - 1, cst.pc as u32 + 1);
+            let v = cst.stack.add(len).read();
+            (*callee).stack.set_len(len);
+            (*callee).pc = next;
+            if interp.gil_countdown > 1 {
+                interp.gil_countdown -= 1;
+            }
+            dc.set(dc.get() - 1);
+            std::ptr::write(
+                state,
+                GeneratorState::Suspended(std::mem::ManuallyDrop::into_inner(boxed)),
+            );
+            if next != pc {
+                // (At another `yield`: the checks there are to make.)
+                g.armed.set(0);
+                arm_lazy(g);
+            }
+            return Some(Ok(v));
+        }
+        Some(Err(lazy_armed_ran(st, g, callee, status, &mut cst)))
+    }
+}
+
+/// The end of [`lazy_armed_resume`]'s run of `g`'s frame `callee`, which
+/// left its native code with `status` and the state `cst` in any other way
+/// than a plain `yield`: as [`chain_run`] ends it.
+///
+/// # Safety
+///
+/// As [`chain_run`]'s, with the body's native code just returned, and
+/// `cst` not used again.
+#[inline(never)]
+unsafe fn lazy_armed_ran(
+    st: &mut State,
+    g: &Rc<crate::object::PyGenerator>,
+    callee: *mut crate::Frame,
+    status: u32,
+    cst: &mut State,
+) -> LazyGen {
+    g.armed.set(0);
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *st.interp.cast_mut();
+        if cst.lazy.is_null()
+            || !(status == DIRECT_YIELD || status == DIRECT_RET)
+            || cst.len == 0
+            || crate::hot_gates::loop_gen() != st.snap_gen
+        {
+            let left = lazy_gen_left(st, callee, status, cst);
+            // (Whatever the state still holds goes with it.)
+            std::ptr::drop_in_place(cst);
+            return left;
+        }
+        let frame = &mut *callee;
+        frame.stack.set_len(cst.len - 1);
+        let v = cst.stack.add(cst.len - 1).read();
+        if interp.gil_countdown > 1 {
+            interp.gil_countdown -= 1;
+        }
+        let dc = &*st.depth_cell;
+        dc.set(dc.get() - 1);
+        let boxed = Box::from_raw(callee);
+        if status == DIRECT_YIELD {
+            frame.pc = cst.pc as u32 + 1;
+            Interpreter::park_suspended_boxed(g, boxed);
+            return LazyGen::Yielded(v);
+        }
+        interp.retire_gen(g, boxed);
+        LazyGen::Returned(v)
     }
 }
 
@@ -5397,7 +5813,7 @@ pub(crate) unsafe fn lazy_gen_resume(
         }
         // Validate and take the frame under one exclusive view; no Python
         // runs while it's held.
-        let Some(state) = g.state_raw().peek_mut() else {
+        let Some(state) = g.state_run().peek_mut() else {
             return LazyGen::No;
         };
         let (GeneratorState::Suspended(gf) | GeneratorState::Created(gf)) = &*state else {
@@ -5642,7 +6058,7 @@ unsafe fn chain_run(
                 }
                 let level = &*rec.gen;
                 std::ptr::write(
-                    level.state_raw().as_ptr(),
+                    level.state_run().as_ptr(),
                     GeneratorState::Delegating(Box::from_raw(callee)),
                 );
                 level.chain.set(rec.chain as usize);
@@ -5659,7 +6075,7 @@ unsafe fn chain_run(
                 };
                 rec.gen = Rc::as_ptr(d);
                 let GeneratorState::Created(boxed) =
-                    std::mem::replace(&mut *d.state_raw().as_ptr(), GeneratorState::Running)
+                    std::mem::replace(&mut *d.state_run().as_ptr(), GeneratorState::Running)
                 else {
                     unreachable!("checked by `fresh_delegate`");
                 };
@@ -5807,7 +6223,7 @@ unsafe fn chain_pop<'n>(
         let gen = &*level.gen;
         gen.chain.set(0);
         let GeneratorState::Delegating(boxed) =
-            std::mem::replace(&mut *gen.state_raw().as_ptr(), GeneratorState::Running)
+            std::mem::replace(&mut *gen.state_run().as_ptr(), GeneratorState::Running)
         else {
             unreachable!("a collapsed level is delegating");
         };
@@ -5928,11 +6344,12 @@ unsafe fn lazy_state(
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: true,
+            gen_step: false,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: false,
             in_rec: false,
-            at_start: false,
+            at_start: 0,
             clean: false,
             wait_pc: usize::MAX,
             wait_pending: None,
@@ -6116,7 +6533,7 @@ unsafe fn lazy_chain_resume(
             }
             GenNext::Declined | GenNext::Partial => {
                 let GeneratorState::Suspended(boxed) =
-                    std::mem::replace(&mut *(*cur).state_raw().as_ptr(), GeneratorState::Running)
+                    std::mem::replace(&mut *(*cur).state_run().as_ptr(), GeneratorState::Running)
                 else {
                     unreachable!("checked above");
                 };
@@ -6656,11 +7073,12 @@ pub(crate) unsafe fn core_lazy_resume(
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: false,
+            gen_step: false,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: !sw.calls_ok,
             in_rec: false,
-            at_start: false,
+            at_start: 0,
             clean: false,
             wait_pc: usize::MAX,
             wait_pending: None,
@@ -19868,11 +20286,12 @@ unsafe fn run_switched_directly(st: &mut State) -> bool {
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: false,
+            gen_step: false,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: false,
             in_rec: false,
-            at_start: false,
+            at_start: 0,
             clean: false,
             wait_pc: usize::MAX,
             wait_pending: None,
@@ -20057,11 +20476,12 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: false,
+            gen_step: false,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: false,
             in_rec: false,
-            at_start: false,
+            at_start: 0,
             clean: false,
             wait_pc: usize::MAX,
             wait_pending: None,
@@ -23138,8 +23558,79 @@ unsafe extern "C" fn h_call_site(
                     return r;
                 }
             }
+            let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+            if let Some(r) = gen_step_here(st, pc, len as usize - 3) {
+                return r;
+            }
+        } else if let (Object::BoundMethod(bm), 1) = (callee, argc) {
+            if matches!(&bm.receiver, Object::Generator(g) if g.armed.get() != 0) {
+                let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+                if let Some(r) = gen_step_here(st, pc, len as usize - 3) {
+                    return r;
+                }
+            }
         }
         h_call(st, code, ext, pc_argc & u64::from(u32::MAX), len)
+    }
+}
+
+/// `next(g)` or `g.send(v)`, bound or unpacked, at a `CALL` with its
+/// operands from `start`, of a generator the last step left armed for its
+/// next one: that step, ahead of the general helper's lanes
+/// (which step it the same way). `None` touched nothing.
+#[inline(always)]
+unsafe fn gen_step_here(st: *mut State, pc: usize, start: usize) -> Option<u32> {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract: three operand slots from `start`.
+    unsafe {
+        let s = &mut *st;
+        let base = s.stack.add(start);
+        let interp = &mut *s.interp.cast_mut();
+        let next = match (&*base, &*base.add(1), &*base.add(2)) {
+            (Object::Builtin(b), Object::Unbound, Object::Generator(g))
+                if g.armed.get() != 0
+                    && Rc::as_ptr(b) as usize == interp.leaf_fns().next_ptr
+                    && Interpreter::core_drops_plain() =>
+            {
+                interp.gen_native_next(g, s.snap_gen, s.maybe_dead, s.depth_cell, 0)
+            }
+            (Object::Builtin(b), Object::Generator(g), v)
+                if g.armed.get() != 0
+                    && !matches!(v, Object::None)
+                    && b.name == ".u.gen_send"
+                    && Interpreter::core_drops_plain() =>
+            {
+                interp.gen_native_send(g, v, s.snap_gen, s.maybe_dead, s.depth_cell)
+            }
+            (Object::BoundMethod(bm), Object::Unbound, v)
+                if !matches!(v, Object::None)
+                    && matches!(&bm.function, Object::Builtin(b) if b.name == ".gen_send")
+                    && Interpreter::core_drops_plain() =>
+            {
+                let Object::Generator(g) = &bm.receiver else {
+                    return None;
+                };
+                interp.gen_native_send(g, v, s.snap_gen, s.maybe_dead, s.depth_cell)
+            }
+            _ => return None,
+        };
+        match next {
+            GenNext::Yielded(v) => {
+                crate::release_run(base, 3);
+                base.write(v);
+                s.len = start + 1;
+                Some(0)
+            }
+            // `StopIteration(value)`.
+            GenNext::Exhausted(v) => {
+                crate::release_run(base, 3);
+                s.len = start;
+                s.pc = pc + 1;
+                s.err = Some(crate::error::stop_iteration_with(v));
+                Some(RAISED)
+            }
+            GenNext::Declined | GenNext::Partial => None,
+        }
     }
 }
 
@@ -23819,11 +24310,12 @@ unsafe fn direct_run_pushed(
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: false,
+            gen_step: false,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: false,
             in_rec: false,
-            at_start: false,
+            at_start: 0,
             clean: false,
             wait_pc: usize::MAX,
             wait_pending: None,
@@ -24661,8 +25153,8 @@ unsafe extern "C" fn h_call(
                 Interpreter::core_drops_plain(),
             ) {
                 let interp = &mut *st.interp.cast_mut();
-                let sent = crate::clone_hot(&*base.add(start + 2));
-                match interp.gen_fast_send(g, sent, st.snap_gen, 0, st.maybe_dead) {
+                let sent = &*base.add(start + 2);
+                match interp.gen_native_send(g, sent, st.snap_gen, st.maybe_dead, st.depth_cell) {
                     crate::gen_fast::GenNext::Yielded(v) => {
                         crate::release_run(base.add(start), 3);
                         base.add(start).write(v);
@@ -31921,7 +32413,7 @@ impl Parts {
             depths: self.depths,
             need: self.need,
             _caches: self.caches,
-            _route: self.route,
+            route: self.route,
             seen: self.cold.iter().map(|_| AtomicBool::new(false)).collect(),
             cold: self.cold,
             newer: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
@@ -33588,7 +34080,12 @@ impl<'a> Lower<'a> {
         // without that instruction finds it there too.)
         let fresh = self.b.create_block();
         let at_start = self.b.ins().uload8(types::I32, FLAGS, self.st, S_AT_START);
-        self.b.ins().brif(at_start, fresh, &[], self.dispatch, &[]);
+        // (A generator's body also enters at a block its consumer has
+        // checked: see `Native::entry_at`.)
+        let direct = (self.is_gen() && self.range.len() == n).then(|| self.b.create_block());
+        self.b
+            .ins()
+            .brif(at_start, direct.unwrap_or(fresh), &[], self.dispatch, &[]);
         self.b.switch_to_block(fresh);
         let params = code.arg_count as usize
             + code.kwonly_count as usize
@@ -33681,6 +34178,14 @@ impl<'a> Lower<'a> {
         let def = self.b.func.dfg.block_call(out, &[]);
         let jt = self.b.create_jump_table(JumpTableData::new(def, &calls));
         self.b.ins().br_table(index, jt);
+        if let Some(direct) = direct {
+            self.b.switch_to_block(direct);
+            calls.insert(0, self.b.func.dfg.block_call(fresh, &[]));
+            let index = self.b.ins().iadd_imm(at_start, -1);
+            let def = self.b.func.dfg.block_call(out, &[]);
+            let jt = self.b.create_jump_table(JumpTableData::new(def, &calls));
+            self.b.ins().br_table(index, jt);
+        }
         self.b.switch_to_block(out);
         let s = self.b.ins().iconst(types::I32, i64::from(INTERP));
         self.b.ins().return_(&[s]);
@@ -34741,6 +35246,24 @@ impl<'a> Lower<'a> {
             OpCode::ReturnValue if self.inlining() => return self.inline_return(pc),
             OpCode::YieldValue | OpCode::ReturnValue if self.is_gen() && self.depth > 0 => {
                 self.flush();
+                let pcv = self.b.ins().iconst(types::I64, pc as i64);
+                let len = self.b.ins().iconst(types::I64, self.depth as i64);
+                // A lazily resumed generator (see `lazy_gen_resume`), or
+                // one its consumer steps (see `for_iter_gen_run`), hands
+                // its yield over as it stands.
+                if ins.op == OpCode::YieldValue {
+                    let handing = self.b.ins().uload16(types::I32, FLAGS, self.st, S_GEN_LAZY);
+                    let handed = self.b.create_block();
+                    let other = self.b.create_block();
+                    self.b.ins().brif(handing, handed, &[], other, &[]);
+                    self.b.switch_to_block(handed);
+                    self.store_last();
+                    self.b.ins().store(FLAGS, len, self.st, S_LEN);
+                    self.b.ins().store(FLAGS, pcv, self.st, S_PC);
+                    let r = self.b.ins().iconst(types::I32, i64::from(DIRECT_YIELD));
+                    self.b.ins().return_(&[r]);
+                    self.b.switch_to_block(other);
+                }
                 let sw = self.b.ins().load(self.ptr, FLAGS, self.st, S_SW);
                 let out = self.exit_with(pc, &[], INTERP);
                 let none = self.b.ins().icmp_imm(IntCC::Equal, sw, 0);
@@ -34768,22 +35291,6 @@ impl<'a> Lower<'a> {
                     self.branch_out(none, out);
                 }
                 self.store_last();
-                let pcv = self.b.ins().iconst(types::I64, pc as i64);
-                let len = self.b.ins().iconst(types::I64, self.depth as i64);
-                // A lazily resumed generator (see `lazy_gen_resume`) hands
-                // its yield to the consumer as it stands.
-                if ins.op == OpCode::YieldValue {
-                    let lazy = self.b.ins().uload8(types::I32, FLAGS, self.st, S_GEN_LAZY);
-                    let handed = self.b.create_block();
-                    let other = self.b.create_block();
-                    self.b.ins().brif(lazy, handed, &[], other, &[]);
-                    self.b.switch_to_block(handed);
-                    self.b.ins().store(FLAGS, len, self.st, S_LEN);
-                    self.b.ins().store(FLAGS, pcv, self.st, S_PC);
-                    let r = self.b.ins().iconst(types::I32, i64::from(DIRECT_YIELD));
-                    self.b.ins().return_(&[r]);
-                    self.b.switch_to_block(other);
-                }
                 if ins.op == OpCode::ReturnValue {
                     // A lazily awaited body (see `lazy_await`) hands its
                     // return to the awaiting caller as it stands.
