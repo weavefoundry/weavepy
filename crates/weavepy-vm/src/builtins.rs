@@ -5990,6 +5990,14 @@ pub(crate) fn b_int_compat(args: &[Object]) -> Result<Object, RuntimeError> {
     }
 }
 
+/// `int(text)` of a `str`, base 10 (no code runs).
+pub(crate) fn int_from_text(text: &Object) -> Result<Object, RuntimeError> {
+    match text {
+        Object::Str(s) => parse_int_string(text, s, &[]),
+        _ => Err(type_error("int() argument must be a string".to_owned())),
+    }
+}
+
 /// Parse the text of an `int(x, base)` call. `original` is the *original*
 /// argument object; its `repr()` is computed lazily and only when an
 /// `invalid literal` error is actually raised (so surrounding whitespace and

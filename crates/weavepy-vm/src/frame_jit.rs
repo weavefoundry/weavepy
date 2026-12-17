@@ -21933,8 +21933,9 @@ unsafe fn gen_arg_drain(
 
 /// `list(it)` or `tuple(it)` of a `map` of two plain cursors or a
 /// `starmap` of one, with a leaf builtin for its callback
-/// (`list(map(operator.add, xs, ys))`): drained here, ahead of the
-/// frame's registration, by `Interpreter::pure_lazy_drain`. `Ok` is the
+/// (`list(map(operator.add, xs, ys))`), or of a `csv.reader`: drained
+/// here, ahead of the frame's registration, by
+/// `Interpreter::pure_lazy_drain` or the reader's own step. `Ok` is the
 /// container; `Err(Some(prefix))` hands what it took to the lane, which
 /// drains the rest; `Err(None)` took nothing.
 ///
@@ -21951,7 +21952,7 @@ unsafe fn lazy_arg_drain(
         if len != start + 3 {
             return Err(None);
         }
-        let (Object::Type(t), Object::Unbound, Object::LazyIter(l)) = (
+        let (Object::Type(t), Object::Unbound, arg) = (
             &*st.stack.add(start),
             &*st.stack.add(start + 1),
             &*st.stack.add(start + 2),
@@ -21964,6 +21965,26 @@ unsafe fn lazy_arg_drain(
             return Err(None);
         }
         let mut out = Vec::new();
+        let l = match arg {
+            Object::LazyIter(l) => l,
+            // A `csv.reader`'s records (`list(csv.reader(lines))`), each
+            // read as its `__next__`'s leaf half reads it; a record the
+            // full parser must read hands the rest to the lane.
+            Object::Instance(inst) => loop {
+                match crate::stdlib::csv_mod::reader_for_step(inst) {
+                    Some(Some(row)) => out.push(row),
+                    Some(None) => {
+                        return Ok(if tuple {
+                            Object::new_tuple(out)
+                        } else {
+                            Object::new_list(out)
+                        });
+                    }
+                    None => return Err((!out.is_empty()).then_some(out)),
+                }
+            },
+            _ => return Err(None),
+        };
         let interp = &mut *st.interp.cast_mut();
         match interp.pure_lazy_drain(l, &mut out) {
             Some(true) => Ok(if tuple {
@@ -22117,6 +22138,32 @@ unsafe extern "C" fn h_call_ctor(
                         return left_marked(st, pc as u32, start + 1);
                     }
                     return 0;
+                }
+                // `int(text)` of a `str` the pure constructor didn't take
+                // (a literal that doesn't parse, `int("x1")`, or one with
+                // signs, spaces or underscores): parsed here, which runs
+                // no code, its `ValueError` raised in place.
+                if let [arg @ Object::Str(_)] = args {
+                    if first == start + 2
+                        && Rc::ptr_eq(t, &crate::builtin_types::builtin_types().int_)
+                    {
+                        let r = crate::builtins::int_from_text(arg);
+                        crate::release_run(s.stack.add(start), len as usize - start);
+                        s.len = start;
+                        match r {
+                            Ok(v) => {
+                                s.stack.add(start).write(v);
+                                s.len = start + 1;
+                                return 0;
+                            }
+                            Err(e) => {
+                                s.pc = pc as usize + 1;
+                                s.last = pc as usize;
+                                s.err = Some(e);
+                                return RAISED;
+                            }
+                        }
+                    }
                 }
                 // `list(it)`, `tuple(it)` ... of anything else: straight to
                 // the core loop's lane, as `h_call` would take it after
@@ -22680,6 +22727,9 @@ pub(crate) unsafe fn register_lazy(st: &mut State) {
         st.lazy_depth = (*sw.inl).len();
         if (*act).back_for.is_some() {
             interp.resolve_back_for(&mut *act);
+        }
+        if (*act).pending_tb.is_some() {
+            interp.resolve_pending_tb(&mut *act);
         }
         // A native body running from here: the activation waits on the
         // pending list, as if it had registered first.
@@ -29364,6 +29414,22 @@ unsafe extern "C" fn h_reraise(st: *mut State, pc: u64, len: u64, k: u64) -> u32
         let carried = frame.exc.as_mut().and_then(|e| e.cleanup_lasti.take());
         if let Some(orig) = orig.or(carried) {
             frame.exc_mut().pending_lasti = Some(orig);
+            // A record's callee that runs lazily keeps the offset on its
+            // frame: a handler here takes it, and so does the shell its
+            // unwinding or registration gives it (`records::raise_unseen`,
+            // `Interpreter::resolve_pending_tb`).
+            let lazy = !st.lazy.is_null()
+                && st.in_rec
+                && !st.gen_lazy
+                && st.inl_call.is_null()
+                && st.wait_pc == usize::MAX
+                && st.fold.is_null();
+            if lazy {
+                st.err = Some(crate::RuntimeError::PyException(pe));
+                st.len = len - 1;
+                st.pc = pc as usize + 1;
+                return RAISED;
+            }
             frame.stack.set_len(len - 1);
             frame.pc = pc as u32 + 1;
             settle(st);
@@ -29512,9 +29578,23 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
                 return r;
             }
         }
-        let Some(err) = st.err.take() else {
+        let Some(mut err) = st.err.take() else {
             return RAISED;
         };
+        // A record's callee that runs lazily catches without registering.
+        if !st.lazy.is_null()
+            && st.in_rec
+            && !st.gen_lazy
+            && st.inl_call.is_null()
+            && st.wait_pc == usize::MAX
+            && st.fold.is_null()
+            && st.pc != 0
+        {
+            match catch_pending(st, err) {
+                Ok(r) => return r,
+                Err(e) => err = e,
+            }
+        }
         let frame = &mut *st.frame;
         frame.stack.set_len(st.len);
         frame.pc = st.pc as u32;
@@ -29546,6 +29626,90 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
                 RAISED
             }
         }
+    }
+}
+
+/// [`h_catch`] of `err` in a record's callee that runs lazily, while
+/// nothing observes frames: the catch without registering the activation.
+/// Its traceback entry waits on the activation (see
+/// `object::PyTraceback::new_pending`), which registers only if the entry
+/// still lives as it returns or something asks for the entry's frame
+/// (`Interpreter::resolve_pending_tb`), and the jump into the handler is
+/// `handle_exception_with`'s. `Err` gives back an error it declined.
+///
+/// # Safety
+///
+/// As [`h_catch`]'s, `st` a record's callee's state, running lazily.
+#[inline(never)]
+unsafe fn catch_pending(
+    st: &mut State,
+    err: crate::RuntimeError,
+) -> Result<u32, crate::RuntimeError> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let frame = &mut *st.frame;
+        let act = &mut *st.lazy;
+        if act.lazy_coro
+            || act.chain.is_some()
+            || frame.py_frame.is_some()
+            || crate::trace::any_observers_active()
+        {
+            return Err(err);
+        }
+        let crate::RuntimeError::PyException(mut exc) = err else {
+            return Err(err);
+        };
+        let raise_pc = st.pc as u32 - 1;
+        let Some(handler) = crate::find_handler(&frame.code.exception_table, raise_pc).copied()
+        else {
+            return Err(crate::RuntimeError::PyException(exc));
+        };
+        let interp = &mut *st.interp.cast_mut();
+        interp.chain_fresh_exception(&mut exc);
+        frame.stack.set_len(st.len);
+        frame.pc = st.pc as u32;
+        if exc.suppress_tb_once {
+            exc.suppress_tb_once = false;
+        } else {
+            exc.traced = true;
+            let line = frame
+                .code
+                .linetable
+                .get(raise_pc as usize)
+                .copied()
+                .unwrap_or(0);
+            let pending = match &act.pending_tb {
+                Some(p) if crate::object::PendingTb::is_for(p, &frame.code) => p.clone(),
+                _ => {
+                    // (One the activation recorded before stays with its
+                    // entries: none outlives the record's return.)
+                    let p = crate::object::PendingTb::new(frame.code.clone());
+                    if let Some(old) = act.pending_tb.replace(p.clone()) {
+                        debug_assert!(!crate::object::PendingTb::is_held(&old));
+                    }
+                    p
+                }
+            };
+            crate::Interpreter::link_traceback(
+                &exc,
+                crate::object::PyTraceback::new_pending(pending, line, raise_pc),
+            );
+            // The record's return goes through its rare fields from here
+            // (see `records::DirectRec::extra_allows_clean`).
+            records::mark_rare(st);
+        }
+        crate::Interpreter::enter_handler(frame, exc, handler, raise_pc);
+        st.pc = frame.pc as usize;
+        st.len = frame.stack.len();
+        st.last = raise_pc as usize;
+        if interp.quiet_caught_yields(st.snap_gen) {
+            // The core loop goes on with the handler.
+            settle(st);
+            let sw = &mut *st.sw;
+            *sw.last = raise_pc as usize;
+            return Ok(RELOAD);
+        }
+        Ok(if (*st.maybe_dead).get() { MARKED } else { 0 })
     }
 }
 

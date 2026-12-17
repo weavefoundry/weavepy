@@ -8421,6 +8421,33 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 100 (2026-12-16) took on the cost of catching an exception in a
+    compiled callee. A non-blind `except` clause registered the callee and
+    every caller waiting on it with the core loop, since the traceback
+    entry needed the activation's spine shell, and each registered
+    activation then returned through the general path: a clause with one
+    call in it ran 2.3x CPython. The catch now records a pending entry
+    that waits on the activation. The activation registers, and the entry
+    gets its shell, only if something asks for the entry's frame
+    (`tb_frame`, `sys._getframe`, `traceback.format_exc()` in the handler)
+    or the entry outlives the activation's return; otherwise it returns
+    cleanly. pathlib's `try: return self._tail_cached` / `except
+    AttributeError:` is this shape, as is `contextlib.suppress`. A callee
+    whose handler raises anew (`raise KeyError(key) from None`) leaves
+    through the unseen unwinding, its departed shell taking the pending
+    entries, and a caller waiting on such a shell returns cleanly once
+    nothing else holds it. A failing `int(text)` raises in place, where it
+    left compiled code, and `list(csv.reader(rows))` reads its records
+    before the caller's frame is registered.
+  - Instructions, before, after (CPython 3.14): `try: d["a"]` / `except
+    KeyError: h()` 5,972, 3,507 (2,563); the same two calls down 9,098,
+    3,726 (3,097); `except KeyError as e` 6,035, 3,574 (2,422);
+    `contextlib.suppress(KeyError)` 9,218, 6,747 (5,180); a property's
+    miss-then-fill 9,590, 6,081 (5,423); a mapping's `get` over a
+    `__getitem__` that raises anew in its handler 13,233, 9,992 (5,284);
+    `PurePosixPath(p).suffixes` 25,546, 20,358 (19,777); `int("x1")`
+    caught 10,750, 5,314 (7,557); `list(csv.reader(rows))` of two rows
+    9,166, 7,741 (7,514).
   - Batch 99 (2026-12-16) came from a 64-case idiom sweep. An
     attribute read straight off a call's fresh result (`P(i).a`,
     `Slots(1, 2).a`) holds the receiver's last reference, so compiled

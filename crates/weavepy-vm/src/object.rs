@@ -2059,10 +2059,94 @@ pub struct PyTraceback {
 /// frame either way); when the activation leaves the spine with lazy
 /// entries still alive, `pop_frame_shell` materializes it on the way
 /// out, so the object exists exactly as CPython's would.
+///
+/// An entry recorded while its activation ran without registering (a
+/// frame-JIT callee that caught an exception, see
+/// `frame_jit::catch_pending`) has no shell yet: it waits on the
+/// activation's [`PendingTb`], which the activation's registration
+/// gives its shell. The activation registers before it returns while
+/// such an entry lives, and anything that asks for the frame object
+/// first registers it (see [`PyTraceback::frame`]).
 #[derive(Debug)]
 enum TbFrame {
     Ready(Rc<PyFrame>),
     Lazy(LazyShellRef),
+    Pending(PendingRef),
+}
+
+/// The activation that pending traceback entries (see [`TbFrame`])
+/// record: its code, and its spine shell once it registered. The
+/// activation holds one reference until then; each entry holds one.
+#[derive(Debug)]
+pub(crate) struct PendingTb {
+    code: Rc<CodeObject>,
+    shell: RefCell<Option<Rc<FrameShell>>>,
+}
+
+impl PendingTb {
+    pub(crate) fn new(code: Rc<CodeObject>) -> Rc<Self> {
+        Rc::new(Self {
+            code,
+            shell: RefCell::new(None),
+        })
+    }
+
+    /// Whether `this` is the activation's for `code`.
+    pub(crate) fn is_for(this: &Rc<Self>, code: &Rc<CodeObject>) -> bool {
+        Rc::ptr_eq(&this.code, code)
+    }
+
+    /// Whether some entry still records the activation (`this` being the
+    /// activation's own reference).
+    #[inline]
+    pub(crate) fn is_held(this: &Rc<Self>) -> bool {
+        Rc::strong_count(this) > 1
+    }
+
+    /// The activation, registered, has `shell`: every live entry holds
+    /// it as a lazy entry would (counted in its `tb_refs`, so the shell's
+    /// pop builds the frame object they need). `this` is the activation's
+    /// own reference, given up.
+    pub(crate) fn adopt(this: Rc<Self>, shell: &Rc<FrameShell>) {
+        let entries = Rc::strong_count(&this) - 1;
+        if entries > 0 {
+            for _ in 0..entries {
+                LazyShellRef::count(shell, 1);
+            }
+            *this.shell.borrow_mut() = Some(shell.clone());
+        }
+    }
+}
+
+/// A pending entry's hold on its [`PendingTb`] (see [`TbFrame`]).
+#[derive(Debug)]
+struct PendingRef(Rc<PendingTb>);
+
+impl PendingRef {
+    /// The entry as a lazy one on the shell its activation got, the
+    /// count taken on its behalf carried over.
+    fn into_lazy(self) -> Option<LazyShellRef> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: read once; the wrapper is never dropped.
+        let p = unsafe { std::ptr::read(&raw const this.0) };
+        let shell = p.shell.borrow().clone();
+        match shell {
+            Some(shell) => Some(LazyShellRef(shell)),
+            None => {
+                // (Not adopted: no count was taken.)
+                drop(p);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PendingRef {
+    fn drop(&mut self) {
+        if let Some(shell) = self.0.shell.borrow().as_ref() {
+            LazyShellRef::count(shell, -1);
+        }
+    }
 }
 
 /// A hold on a live activation's shell standing for its frame object
@@ -2128,11 +2212,76 @@ impl PyTraceback {
         }
     }
 
+    /// An entry for the activation `pending` stands for, which runs
+    /// without registering (see [`TbFrame`]).
+    pub(crate) fn new_pending(pending: Rc<PendingTb>, lineno: u32, lasti: u32) -> Self {
+        Self {
+            frame: std::mem::ManuallyDrop::new(RefCell::new(TbFrame::Pending(PendingRef(pending)))),
+            lineno,
+            lasti,
+            raw_lasti: None,
+            next: RefCell::new(None),
+        }
+    }
+
+    /// A pending entry's shell: its activation registers first if it
+    /// hasn't (anything running now is a newer activation that it waits
+    /// on), and the entry becomes a lazy one. `None` for an entry that
+    /// isn't pending.
+    fn settle_pending(&self) -> Option<Rc<FrameShell>> {
+        let unadopted = match &*self.frame.borrow() {
+            TbFrame::Pending(p) => p.0.shell.borrow().is_none(),
+            _ => return None,
+        };
+        if unadopted {
+            if let Some(interp) = crate::vm_singletons::current_interpreter_ptr() {
+                // SAFETY: this thread's interpreter, under the GIL;
+                // registering runs no Python code.
+                unsafe { (*interp).settle_lazy() };
+            }
+        }
+        let mut slot = self.frame.borrow_mut();
+        let TbFrame::Pending(_) = &*slot else {
+            return None;
+        };
+        let code = match &*slot {
+            TbFrame::Pending(p) => p.0.code.clone(),
+            _ => unreachable!(),
+        };
+        // (A placeholder while the entry changes kind.)
+        let old = std::mem::replace(
+            &mut *slot,
+            TbFrame::Lazy(LazyShellRef::new(orphan_shell(code))),
+        );
+        let TbFrame::Pending(p) = old else {
+            unreachable!()
+        };
+        match p.into_lazy() {
+            Some(lazy) => {
+                let shell = lazy.0.clone();
+                *slot = TbFrame::Lazy(lazy);
+                Some(shell)
+            }
+            None => {
+                // Another thread's activation, which this thread can't
+                // register (it still runs the handler that made the
+                // entry): the entry keeps a frame object with its code
+                // alone, its line the entry's own.
+                match &*slot {
+                    TbFrame::Lazy(lazy) => Some(lazy.0.clone()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     /// `tb_frame`: the frame object, materialized on first use.
     pub fn frame(&self) -> Rc<PyFrame> {
+        let pending = self.settle_pending();
         let shell = match &*self.frame.borrow() {
             TbFrame::Ready(py) => return py.clone(),
             TbFrame::Lazy(lazy) => lazy.0.clone(),
+            TbFrame::Pending(_) => pending.expect("a settled entry"),
         };
         let py = materialize_shell(&shell);
         *self.frame.borrow_mut() = TbFrame::Ready(py.clone());
@@ -2151,6 +2300,12 @@ impl PyTraceback {
                 let existing = shell.materialized.borrow().clone();
                 existing.or_else(|| shell.has_departed().then(|| shell.materialize_departed()))
             }
+            // (A running activation's, as a live lazy entry's.)
+            TbFrame::Pending(p) => {
+                let shell = p.0.shell.borrow().clone()?;
+                let existing = shell.materialized.borrow().clone();
+                existing.or_else(|| shell.has_departed().then(|| shell.materialize_departed()))
+            }
         }
     }
 
@@ -2159,8 +2314,33 @@ impl PyTraceback {
         match &*self.frame.borrow() {
             TbFrame::Ready(py) => py.code.clone(),
             TbFrame::Lazy(lazy) => (*lazy.0.code).clone(),
+            TbFrame::Pending(p) => p.0.code.clone(),
         }
     }
+}
+
+/// A shell standing for an activation nothing else records: its code,
+/// with empty namespaces (see [`PyTraceback::settle_pending`]).
+#[cold]
+fn orphan_shell(code: Rc<CodeObject>) -> Rc<FrameShell> {
+    let empty = || Rc::new(RefCell::new(DictData::default()));
+    Rc::new(FrameShell {
+        code: FrameSlot::new(code),
+        locals: FrameSlot::new(Rc::new(RefCell::new(Vec::new()))),
+        cells: FrameSlot::new(Rc::new(Vec::new())),
+        globals: FrameSlot::new(empty()),
+        builtins: FrameSlot::new(empty()),
+        builtins_obj: None,
+        class_namespace: None,
+        class_namespace_obj: None,
+        is_gen: false,
+        gen_owner: RefCell::new(None),
+        lasti: std::sync::atomic::AtomicU32::new(0),
+        has_materialized: std::sync::atomic::AtomicBool::new(false),
+        materialized: RefCell::new(None),
+        tb_refs: std::sync::atomic::AtomicU32::new(0),
+        departed: Departed::default(),
+    })
 }
 
 /// The frame object for `shell`, a lazy traceback entry's activation:

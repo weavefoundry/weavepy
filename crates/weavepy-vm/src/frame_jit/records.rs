@@ -2554,6 +2554,10 @@ unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
         if act.init_inst.is_none()
             || !matches!(&*rec.st.stack, Object::None)
             || act.back_for.is_some()
+            || act
+                .pending_tb
+                .as_ref()
+                .is_some_and(crate::object::PendingTb::is_held)
             || act.new_init.is_some()
             || act.lru.is_some()
             || (*rec.frame).locals.is_shared()
@@ -2682,7 +2686,14 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
     // SAFETY: the caller's contract.
     unsafe {
         let act = &mut *rec.st.lazy;
-        if act.init_inst.is_some() || act.lru.is_some() || act.back_for.is_some() {
+        if act.init_inst.is_some()
+            || act.lru.is_some()
+            || act.back_for.is_some()
+            || act
+                .pending_tb
+                .as_ref()
+                .is_some_and(crate::object::PendingTb::is_held)
+        {
             return None;
         }
         let ni: &crate::NewInit = act.new_init.as_deref()?;
@@ -2847,6 +2858,7 @@ impl DirectRec {
             // A `__new__` whose instance needs no `__init__` (see
             // `extra_allows_clean`): its result is the call's.
             drop(act.new_init.take());
+            drop(act.back_for.take());
             // A `functools.lru_cache` miss's function returned: its result
             // is stored before the caller takes it.
             if act.lru.is_some() {
@@ -2874,7 +2886,14 @@ impl DirectRec {
         unsafe {
             let act = &*self.st.lazy;
             let made = &*self.st.stack;
-            act.back_for.is_none()
+            // (A departed callee's shell waiting for this activation's
+            // that nothing else holds anymore can't be asked for its
+            // `f_back`: the return drops it.)
+            act.back_for
+                .as_ref()
+                .is_none_or(|(departed, _)| Rc::strong_count(departed) == 1)
+                // (No traceback entry it recorded catching still lives.)
+                && !act.pending_tb.as_ref().is_some_and(crate::object::PendingTb::is_held)
                 && (act.init_inst.is_none() || matches!(made, Object::None))
                 && act.new_init.as_ref().is_none_or(|ni| {
                     // An instance of the class itself whose `__init__` is
@@ -2937,6 +2956,14 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         if act.new_init.is_some() || act.lru.is_some() || act.owns_cells || act.lazy_coro {
             return None;
         }
+        // Traceback entries the activation recorded catching (see
+        // `super::catch_pending`) take its departed shell below. A
+        // re-raise (`suppress_tb_once`) leaves with one of them already
+        // its entry for this frame.
+        let pending_held = act
+            .pending_tb
+            .as_ref()
+            .is_some_and(crate::object::PendingTb::is_held);
         let fr = &mut *rec.frame;
         let interp = &mut *st.interp.cast_mut();
         let raise_pc = rec.st.pc as u32 - 1;
@@ -2944,7 +2971,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             || interp.exc_info_len() != rec.exc_depth
             || !matches!(
                 &rec.st.err,
-                Some(crate::RuntimeError::PyException(e)) if !e.suppress_tb_once
+                Some(crate::RuntimeError::PyException(e)) if !e.suppress_tb_once || pending_held
             )
             || crate::find_handler(&fr.code.exception_table, raise_pc).is_some()
         {
@@ -3019,8 +3046,15 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             }
             Some(interp.spine_top_for(caller_frame)?)
         } else {
-            if !st.in_rec || st.gen_lazy || (*st.lazy).back_for.is_some() {
+            if !st.in_rec || st.gen_lazy {
                 return None;
+            }
+            // (A departed callee's shell it waits on that nothing else
+            // holds goes now: see `DirectRec::extra_allows_clean`.)
+            match &(*st.lazy).back_for {
+                Some((departed, _)) if Rc::strong_count(departed) > 1 => return None,
+                Some(_) => drop((*st.lazy).back_for.take()),
+                None => {}
             }
             None
         };
@@ -3031,6 +3065,18 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         let shell = interp.unwind_unseen(fr, &mut exc, raise_pc);
         if let Some((departed, _)) = act.back_for.take() {
             departed.depart(Some(&shell));
+        }
+        if let Some(pending) = act.pending_tb.take() {
+            if pending_held {
+                crate::object::PendingTb::adopt(pending, &shell);
+            }
+        }
+        // A re-raise's original raise offset is the frame's line (PEP 626;
+        // see `super::h_reraise`).
+        if let Some(orig) = fr.exc.as_mut().and_then(|e| e.pending_lasti.take()) {
+            shell
+                .lasti
+                .store(orig, std::sync::atomic::Ordering::Relaxed);
         }
         match &caller_shell {
             Some(caller) => {
@@ -3157,6 +3203,21 @@ unsafe fn blind_swallow(st: &mut State, rec: &mut DirectRec) -> Option<u32> {
         st.last = end as usize;
         st.caught = true;
         Some(super::RAISED)
+    }
+}
+
+/// Send the return of the record whose callee's state is `st` through
+/// its rare fields (see [`DirectRec::extra`]).
+///
+/// # Safety
+///
+/// `st` is a record's callee's state (`in_rec`).
+pub(super) unsafe fn mark_rare(st: &mut State) {
+    // SAFETY: a record's state is its first field (see `DirectRec`).
+    unsafe {
+        let rec = &mut *std::ptr::from_mut(st).cast::<DirectRec>();
+        rec.extra = true;
+        rec.st.clean = false;
     }
 }
 

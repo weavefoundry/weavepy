@@ -9114,6 +9114,7 @@ impl Interpreter {
         act.lru = None;
         act.new_init = None;
         act.back_for = None;
+        act.pending_tb = None;
         if self.inline_pool.len() < INLINE_POOL_CAP {
             push_fast(&mut self.inline_pool, act);
         }
@@ -21164,6 +21165,19 @@ impl Interpreter {
                     Err(e) => Err(e),
                 };
                 rest.map(|()| {
+                    if tuple {
+                        Object::new_tuple(out)
+                    } else {
+                        Object::new_list(out)
+                    }
+                })
+            }
+            // (Any other iterator's records taken ahead, a `csv.reader`'s:
+            // the rest through the general collection.)
+            (Object::Type(ty), _, Some(mut out)) => {
+                let tuple = Rc::ptr_eq(ty, &bt.tuple_);
+                self.collect_iterable(&arg, &globals).map(|rest| {
+                    out.extend(rest);
                     if tuple {
                         Object::new_tuple(out)
                     } else {
@@ -48972,8 +48986,13 @@ impl Interpreter {
                 departed: crate::object::Departed::default(),
             }),
         };
-        exc.traced = true;
-        Self::link_traceback(exc, PyTraceback::new_lazy(shell.clone(), lineno, raise_pc));
+        // (A re-raise leaves with the entry it has for this frame.)
+        if exc.suppress_tb_once {
+            exc.suppress_tb_once = false;
+        } else {
+            exc.traced = true;
+            Self::link_traceback(exc, PyTraceback::new_lazy(shell.clone(), lineno, raise_pc));
+        }
         shell
     }
 
@@ -49011,6 +49030,39 @@ impl Interpreter {
                 .lasti
                 .store(call_pc, std::sync::atomic::Ordering::Relaxed);
             departed.depart(Some(shell));
+        }
+    }
+
+    /// The activation `act`, just registered, gets its shell for the
+    /// traceback entries it recorded while it ran lazily, when some still
+    /// live (see [`InlineAct::pending_tb`]).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resolve_pending_tb(&mut self, act: &mut InlineAct) {
+        let Some(pending) = act.pending_tb.take() else {
+            return;
+        };
+        if !crate::object::PendingTb::is_held(&pending) {
+            return;
+        }
+        if act.act.shell.is_none() {
+            // SAFETY: the activation's own frame, which nothing else
+            // touches while its helper runs.
+            let frame = unsafe { &mut *act.act.frame };
+            self.settle_lazy();
+            self.flush_lean_cold(frame, &mut act.act);
+        }
+        if let Some(shell) = act.act.shell.as_ref() {
+            crate::object::PendingTb::adopt(pending, shell);
+            // A re-raise's original raise offset is the frame's line (see
+            // `frame_jit::h_reraise`).
+            // SAFETY: as above.
+            let frame = unsafe { &*act.act.frame };
+            if let Some(orig) = frame.exc.as_ref().and_then(|e| e.pending_lasti) {
+                shell
+                    .lasti
+                    .store(orig, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -49114,6 +49166,18 @@ impl Interpreter {
             self.append_traceback(&mut exc, frame, raise_pc, line);
         }
         if let Some(handler) = handler {
+            Self::enter_handler(frame, exc, handler, raise_pc);
+            return Ok(Some(()));
+        }
+        Err(RuntimeError::PyException(exc))
+    }
+
+    /// The jump to `handler` for `exc`, raised at `raise_pc`, its
+    /// traceback entry already made: the stack cut to the handler's depth,
+    /// any `lasti` slot and the exception pushed.
+    #[inline]
+    fn enter_handler(frame: &mut Frame, exc: PyException, handler: ExcHandler, raise_pc: u32) {
+        {
             // Drop entries above the recorded stack depth.
             while frame.stack.len() > handler.depth as usize {
                 frame.stack.pop();
@@ -49162,9 +49226,7 @@ impl Interpreter {
             // CHECK_EXC_MATCH to inspect.
             frame.stack.push(exc.instance);
             frame.pc = handler.handler;
-            return Ok(Some(()));
         }
-        Err(RuntimeError::PyException(exc))
     }
 
     /// Push one frame's worth of `tb_*` info onto the exception's
@@ -92292,6 +92354,11 @@ struct InlineAct {
     /// registration (`Interpreter::resolve_back_for`); a record with one
     /// pending never returns cleanly.
     back_for: Option<(Rc<crate::object::FrameShell>, u32)>,
+    /// The traceback entries this activation recorded catching exceptions
+    /// while it ran lazily (see `frame_jit::catch_pending`): its shell
+    /// once it registers (`Interpreter::resolve_pending_tb`). A record
+    /// whose entries live never returns cleanly.
+    pending_tb: Option<Rc<crate::object::PendingTb>>,
 }
 
 /// The rest of a constructor call whose Python `__new__` an inline
@@ -92431,6 +92498,7 @@ impl InlineAct {
             lru: None,
             new_init: None,
             back_for: None,
+            pending_tb: None,
         });
         act.act.frame = std::ptr::from_mut::<Frame>(&mut act.frame);
         act
