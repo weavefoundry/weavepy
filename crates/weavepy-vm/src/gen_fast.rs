@@ -108,6 +108,9 @@ fn op_supported(op: OpCode) -> bool {
             | OpCode::StopIterationError
             | OpCode::CallIntrinsic1
             | OpCode::Reraise
+            | OpCode::GetYieldFromIter
+            | OpCode::Send
+            | OpCode::EndSend
     )
 }
 
@@ -214,6 +217,20 @@ fn note_call_stall(code: &CodeObject, ext: &crate::CodeConstObjects, pc: u32) {
         ext.gen_fast
             .store(CODE_NO | (CODE_NO << PROLOGUE_SHIFT) | NEVER_STEPS, Relaxed);
     }
+}
+
+/// A fast step of a body with `yield from` stopped at a `SEND` whose
+/// delegate isn't a sequence's or range's cursor (a generator, a
+/// coroutine): the body's verdicts turn [`CODE_NO`], as they were before
+/// fast steps took `SEND`, its other bits kept, so its resumes stop
+/// trying steps its delegate's own paths serve.
+#[cold]
+fn no_send_steps(ext: &crate::CodeConstObjects) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = ext.gen_fast.load(Relaxed);
+    let flags = v & (NEVER_STEPS | PLAIN_BODY | RELAYS);
+    ext.gen_fast
+        .store(CODE_NO | (CODE_NO << PROLOGUE_SHIFT) | flags, Relaxed);
 }
 
 /// Whether nothing here ever steps `g`'s body (see [`NEVER_STEPS`]).
@@ -759,6 +776,18 @@ fn reach_supported(code: &CodeObject, starts: &[usize], native: bool, stop_at_yi
         if !op_supported(ins.op) && !(native && op_native(code, p)) {
             return false;
         }
+        // (`yield from f()` delegates to what a call made, a generator
+        // nearly always, whose steps are the general loop's: only a
+        // loaded operand's delegation, `yield from xs`, steps here.)
+        if ins.op == OpCode::GetYieldFromIter
+            && p > 0
+            && matches!(
+                instrs[p - 1].op,
+                OpCode::Call | OpCode::CallKw | OpCode::CallEx
+            )
+        {
+            return false;
+        }
         let arg = ins.arg as usize;
         match ins.op {
             OpCode::ReturnValue | OpCode::Reraise | OpCode::RaiseVarargs => {}
@@ -769,7 +798,8 @@ fn reach_supported(code: &CodeObject, starts: &[usize], native: bool, stop_at_yi
             | OpCode::PopJumpIfTrue
             | OpCode::PopJumpIfNone
             | OpCode::PopJumpIfNotNone
-            | OpCode::ForIter => {
+            | OpCode::ForIter
+            | OpCode::Send => {
                 work.push(p + 1);
                 work.push(p + 1 + arg);
             }
@@ -802,7 +832,8 @@ fn in_bounds(code: &CodeObject, nconsts: usize) -> bool {
             | OpCode::PopJumpIfNone
             | OpCode::PopJumpIfNotNone
             | OpCode::JumpForward
-            | OpCode::ForIter => p + 1 + arg < n,
+            | OpCode::ForIter
+            | OpCode::Send => p + 1 + arg < n,
             OpCode::LoadFast
             | OpCode::LoadFastBorrow
             | OpCode::LoadFastCheck
@@ -1470,6 +1501,72 @@ impl Interpreter {
                         }
                         ForNext::Bail => break None,
                     }
+                }
+                // `yield from xs` of a list, tuple or range: its iterator
+                // (an iterator is its own).
+                OpCode::GetYieldFromIter => {
+                    if len == 0 {
+                        break None;
+                    }
+                    let top = unsafe { &mut *base.add(len - 1) };
+                    match top {
+                        Object::Iter(_) => {}
+                        Object::List(_) | Object::Tuple(_) | Object::Range(_) => {
+                            let Ok(it) = top.make_iter() else {
+                                break None;
+                            };
+                            // (The iterator holds the sequence: the release
+                            // frees nothing.)
+                            let it = Object::Iter(Rc::new(crate::sync::RefCell::new(it)));
+                            crate::drop_hot(std::mem::replace(top, it));
+                        }
+                        // (A generator, a coroutine, an instance: the
+                        // general loop's and the delegate's own paths.)
+                        _ => {
+                            no_send_steps(ext);
+                            break None;
+                        }
+                    }
+                    pc += 1;
+                }
+                // The delegate's next item in the sent `None`'s place for
+                // the `YIELD_VALUE` after it, or at its end the `None` left
+                // as the result for the `END_SEND`, as `SEND` steps an
+                // iterator (a generator delegate's is the general loop's).
+                OpCode::Send => {
+                    if len < 2 || !matches!(unsafe { &*base.add(len - 1) }, Object::None) {
+                        break None;
+                    }
+                    // (A body delegating to a generator or anything else
+                    // is the general loop's and its delegate steps': it
+                    // takes no fast steps from here on.)
+                    if !matches!(unsafe { &*base.add(len - 2) }, Object::Iter(_)) {
+                        no_send_steps(ext);
+                        break None;
+                    }
+                    let recv = unsafe { &*base.add(len - 2) };
+                    match self.gen_fast_for_iter(recv, snap_gen, depth, dead) {
+                        ForNext::Value(v) => {
+                            // (Over the `None`, which holds nothing.)
+                            unsafe { base.add(len - 1).write(v) };
+                            pc += 1;
+                        }
+                        ForNext::Exhausted => pc += 1 + ins.arg as usize,
+                        ForNext::Bail => break None,
+                    }
+                }
+                // The delegate leaves from under the result.
+                OpCode::EndSend => {
+                    if len < 2 || !Self::core_droppable(unsafe { &*base.add(len - 2) }) {
+                        break None;
+                    }
+                    unsafe {
+                        let v = base.add(len - 1).read();
+                        crate::drop_hot(base.add(len - 2).read());
+                        base.add(len - 2).write(v);
+                    }
+                    len -= 1;
+                    pc += 1;
                 }
                 OpCode::YieldValue => {
                     if len == 0 {

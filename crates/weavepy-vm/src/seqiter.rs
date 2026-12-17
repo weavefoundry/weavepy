@@ -423,7 +423,8 @@ impl Interpreter {
     /// registration (nothing here runs code): `Some(true)` with every item
     /// in `out` and the adapter left where its own steps leave it at the
     /// end (the first cursor's item consumed when the second ends first,
-    /// each ended cursor exhausted); `Some(false)` when an item or the end
+    /// each ended cursor exhausted), and any other `itertools` object
+    /// through its own native steps; `Some(false)` when an item or the end
     /// needs the general drain, which takes over after what `out` holds;
     /// `None`, nothing taken, for any other shape.
     pub(crate) fn pure_lazy_drain(
@@ -459,7 +460,7 @@ impl Interpreter {
                     exhaust_cursor(&bo);
                     return Some(true);
                 }
-                Some(false)
+                return Some(false);
             }
             LazyIterKind::StarMap {
                 func: Object::Builtin(b),
@@ -467,9 +468,25 @@ impl Interpreter {
             } => {
                 let (b, src) = (b.clone(), src.clone());
                 let kind = self.leaf_call_kind(&b)?;
-                Some(self.starmap_leaf_cursor_drain(&b, kind, &src, out) == Some(true))
+                return Some(self.starmap_leaf_cursor_drain(&b, kind, &src, out) == Some(true));
             }
-            _ => None,
+            // (A `chain`'s bulk copy is `seq_drain`'s.)
+            LazyIterKind::Map { .. }
+            | LazyIterKind::StarMap { .. }
+            | LazyIterKind::Chain { .. } => return None,
+            _ => {}
+        }
+        // Any other kind through its own native step, item by item
+        // (`list(compress(xs, flags))`, `list(chain.from_iterable(rows))`,
+        // `list(pairwise(xs))`): what it took before a step that would run
+        // code stays in `out`, the rest the general drain's.
+        let taken = out.len();
+        loop {
+            match itertools_pure_next(l) {
+                Some(Some(v)) => out.push(v),
+                Some(None) => return Some(true),
+                None => return (out.len() > taken).then_some(false),
+            }
         }
     }
 

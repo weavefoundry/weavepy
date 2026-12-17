@@ -963,7 +963,7 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let (fallback, left) = (fallback.clone(), left.is_truthy());
     let name = if left { "extendleft" } else { "extend" };
-    Ok(Object::Builtin(Rc::new(BuiltinFn {
+    let b = Rc::new(BuiltinFn {
         name,
         binds_instance: true,
         call: Box::new(move |a: &[Object]| {
@@ -1027,7 +1027,34 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
             interp.call(&fallback, a, &[], &globals)
         }),
         call_kw: None,
-    })))
+    });
+    // A list's or tuple's items over the deque's unguarded parts run no
+    // code: compiled callers take that half in place.
+    let leaf: crate::leaf_builtins::Fast = if left {
+        deque_extendleft_leaf
+    } else {
+        deque_extend_leaf
+    };
+    crate::leaf_builtins::register_fast(&b, leaf);
+    Ok(Object::Builtin(b))
+}
+
+/// `d.extend(xs)` of a list or tuple, [`deque_extend_fast`]'s.
+fn deque_extend_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    deque_extend_half(args, false)
+}
+
+/// `d.extendleft(xs)` of a list or tuple, [`deque_extend_fast`]'s.
+fn deque_extendleft_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    deque_extend_half(args, true)
+}
+
+fn deque_extend_half(args: &[Object], left: bool) -> Option<Result<Object, RuntimeError>> {
+    let [recv, src @ (Object::List(_) | Object::Tuple(_))] = args else {
+        return None;
+    };
+    drop(deque_extend_fast(recv, src, left)?);
+    Some(Ok(Object::None))
 }
 
 pub(crate) fn deque_append(args: &[Object]) -> Result<Object, RuntimeError> {

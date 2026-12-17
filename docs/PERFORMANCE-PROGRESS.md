@@ -8421,6 +8421,23 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 98 (2026-12-16) came from a 56-case stdlib sweep. A
+    generator body with `yield from xs` never took a fast step, since
+    the step had no `SEND`: a body that delegates to a list, tuple or
+    range now steps its cursor in place, and a body whose delegate
+    turns out to be a generator or anything else goes back to the
+    general loop for good. (A delegation to a call's result, `yield
+    from k.walk()`, stays there from the start, as it did.)
+    `list(compress(xs, sel))` and the other itertools objects without
+    a bulk drain of their own collect through their pure steps before
+    the caller's frame is registered, where they went through the
+    general collection. `d.extend(xs)` of a deque gets a fast half for
+    lists and tuples, which compiled code calls in place.
+  - Instructions, before, after (CPython 3.14): `list(g)` of a
+    generator that runs `yield from xs; return` over a three-item list
+    6,314, 4,421 (3,297); `list(compress(xs, sel))` of six items 6,777,
+    4,817 (3,434); `d.extend(xs)` of a three-item list 2,141, 1,539
+    (1,429).
   - Batch 97 (2026-12-16) came from the rest of the keyword sweep.
     `defaultdict(int, a=1)` took the general construction, where its
     positional form built in place: the class's pure constructor now
