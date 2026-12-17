@@ -880,7 +880,6 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
     call: CallAt,
     code: *const CodeObject,
 ) -> Entered {
-    use weavepy_compiler::InlineCache as IC;
     // SAFETY: the caller's contract.
     unsafe {
         let s = &*st;
@@ -910,13 +909,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         }
         let pc = call.pc() as usize;
         let code: &CodeObject = &*code;
-        let IC::CallPyKwNames {
-            func_id,
-            perm,
-            argc: ca,
-            kwc: ck,
-        } = code.caches.get(pc as u32)
-        else {
+        let Some((ca, ck, perm, func_id)) = code.caches.get(pc as u32).kw_names() else {
             return NOT_ENTERED;
         };
         let kwc = ck as usize;
@@ -954,7 +947,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         // the dictionary; the parameters left take defaults.
         let (mut named, mut collected) = (0u32, 0usize);
         for j in 0..kwc {
-            let nibble = (perm >> (4 * j)) & 0xF;
+            let nibble = ((perm >> (4 * j)) & 0xF) as u32;
             if nibble == crate::specialize::KW_TO_VARKW {
                 if !varkw {
                     return NOT_ENTERED;
@@ -1038,7 +1031,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             // probe.)
             let data = &mut *d.as_ptr();
             for j in 0..kwc {
-                let nibble = (perm >> (4 * j)) & 0xF;
+                let nibble = ((perm >> (4 * j)) & 0xF) as u32;
                 let v = values.add(j).read();
                 if nibble == crate::specialize::KW_TO_VARKW {
                     let key = crate::object::DictKey(names[j].clone());
@@ -1051,7 +1044,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             dst.add(at).write(dict);
         } else {
             for j in 0..kwc {
-                let nibble = (perm >> (4 * j)) & 0xF;
+                let nibble = ((perm >> (4 * j)) & 0xF) as u32;
                 std::ptr::copy_nonoverlapping(values.add(j), dst.add(nibble as usize), 1);
             }
         }
@@ -1594,11 +1587,11 @@ fn ctor_kw_perm(
     code: &CodeObject,
     argc: usize,
     names: &crate::tuple_storage::TupleStorage,
-) -> Option<(u32, u32)> {
+) -> Option<(u64, u32)> {
     type Key = (usize, usize, usize, usize, usize);
     const WAYS: usize = 32;
     thread_local! {
-        static MEMO: [std::cell::Cell<(Key, (u32, u32))>; WAYS] =
+        static MEMO: [std::cell::Cell<(Key, (u64, u32))>; WAYS] =
             const { [const { std::cell::Cell::new(((0, 0, 0, 0, 0), (0, 0))) }; WAYS] };
     }
     let memo_ok = !init.defaults_maybe_overridden();
@@ -2054,7 +2047,7 @@ pub(super) enum BindArgs {
     /// permutation (see [`super::direct_call_kw`]): `argc` positionals and
     /// `kwc` keyword values, the names tuple atop the stack.
     Keywords {
-        perm: u32,
+        perm: u64,
         covered: u32,
         kwc: usize,
         argc: usize,

@@ -462,6 +462,88 @@ impl Interpreter {
                 }
                 return Some(false);
             }
+            // `map(f, xs)` over a list's, tuple's or range's cursor with a
+            // callback that runs no code (a leaf builtin, a getter, a
+            // partial over either, a pure-leaf function): each item
+            // through the call settled once, or through `pure_callback`,
+            // before the caller's frame is registered. The general drain
+            // ran under the core loop, the frame registered for it
+            // (`list(map(abs, xs))` of six items 5,650 instructions
+            // against CPython's 3,050). The first item it declines and the
+            // rest are the general drain's.
+            LazyIterKind::Map {
+                func,
+                iters,
+                strict,
+            } if iters.len() == 1 && matches!(iters[0], Object::Iter(_)) => {
+                let (func, strict) = (func.clone(), *strict);
+                let Object::Iter(c) = iters[0].clone() else {
+                    return None;
+                };
+                // (Settled once: nothing between the items runs code that
+                // could store to a getter's or partial's fields.)
+                enum Step {
+                    Fast(crate::leaf_builtins::Fast),
+                    How(MapCall),
+                    Partial(Rc<BuiltinFn>, LeafKind, Vec<Object>),
+                    PyPartial(Object, Vec<Object>),
+                    Pure,
+                }
+                let step = match self.map_call_of(&func) {
+                    Some(MapCall::Leaf(LeafKind::Fast(f), _)) => Step::Fast(f),
+                    Some(how) => Step::How(how),
+                    None => match &func {
+                        Object::Instance(inst) if Self::is_plain_partial(inst) => {
+                            crate::stdlib::functools_mod::with_partial_call(inst, |f, args, kw| {
+                                (kw.is_empty() && args.len() < 8)
+                                    .then(|| (f.clone(), args.to_vec()))
+                            })
+                            .and_then(|(f, args)| match f {
+                                Object::Builtin(b) => {
+                                    Some(Step::Partial(b.clone(), self.leaf_call_kind(&b)?, args))
+                                }
+                                f @ Object::Function(_) => Some(Step::PyPartial(f, args)),
+                                _ => None,
+                            })
+                            .unwrap_or(Step::Pure)
+                        }
+                        _ => Step::Pure,
+                    },
+                };
+                let mut step = step;
+                let taken = out.len();
+                while let Some(v) = cursor_peek(&c) {
+                    let r = match &mut step {
+                        Step::Fast(f) => f(std::slice::from_ref(&v)).and_then(Result::ok),
+                        Step::How(how) => self.map_call_apply(how, &v),
+                        Step::Partial(b, kind, all) => {
+                            all.push(v.clone());
+                            let r = self.leaf_builtin_call(*kind, b, all).and_then(Result::ok);
+                            drop(all.pop());
+                            r
+                        }
+                        Step::PyPartial(f, all) => {
+                            all.push(v.clone());
+                            let r = self.pure_callback_fn(f, all, true);
+                            drop(all.pop());
+                            r
+                        }
+                        Step::Pure => self.pure_callback_fn(&func, std::slice::from_ref(&v), true),
+                    };
+                    let Some(r) = r else {
+                        break;
+                    };
+                    cursor_advance(&c)?;
+                    drop(v);
+                    out.push(r);
+                }
+                let src = Object::Iter(c);
+                if !strict && cursor_at_end(&src) && quiet_source(&src) {
+                    exhaust_cursor(&src);
+                    return Some(true);
+                }
+                return (out.len() > taken).then_some(false);
+            }
             LazyIterKind::StarMap {
                 func: Object::Builtin(b),
                 source: src @ Object::Iter(_),
@@ -10457,6 +10539,7 @@ impl Interpreter {
                     // (A `partial` takes any number: `reduce`'s pair.)
                     return if Self::is_plain_partial(inst) {
                         self.call_partial_leaf(inst, args)
+                            .or_else(|| self.partial_native_pos(inst, args, admit))
                     } else {
                         None
                     };
@@ -10469,8 +10552,11 @@ impl Interpreter {
                 // A placeholder-free `functools.partial` of a pure-leaf
                 // Python function: evaluated in place over its stored
                 // arguments, its stored keywords and the item.
+                // (Or of a native leaf builtin: `map(partial(add, 1), xs)`.)
                 if Self::is_plain_partial(inst) {
-                    return self.call_partial_leaf(inst, args);
+                    return self
+                        .call_partial_leaf(inst, args)
+                        .or_else(|| self.partial_native_pos(inst, args, admit));
                 }
                 // An `operator.methodcaller` whose method is a pure-leaf
                 // Python function of the item's plain class: evaluated in

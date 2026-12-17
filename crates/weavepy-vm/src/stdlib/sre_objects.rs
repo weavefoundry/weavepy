@@ -740,6 +740,34 @@ fn pattern_eq(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::Bool(eq)))
 }
 
+/// [`pattern_exec`] at a call whose result only meets a truth or `None`
+/// test (see `leaf_builtins::register_truth_twin`): `True` where it finds
+/// a match, `None` where it doesn't, with no match object built.
+fn pattern_test(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeError>> {
+    let a = exec_args(args)?;
+    let units = sliced_subject(a.string);
+    with_pattern(a.recv, units, |_, cc, _| {
+        let subject = Subject::new(units)?;
+        let (p, e) = clamp(a.pos, a.endpos, subject.len());
+        Ok(match subject.exec(cc, p, e, mode, false, |_| ())? {
+            Some(()) => Object::Bool(true),
+            None => Object::None,
+        })
+    })
+}
+
+fn pattern_match_test(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    pattern_test(args, 1)
+}
+
+fn pattern_fullmatch_test(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    pattern_test(args, 2)
+}
+
+fn pattern_search_test(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    pattern_test(args, 0)
+}
+
 fn pattern_match(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     pattern_exec(args, 1)
 }
@@ -1796,6 +1824,15 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             call_kw,
         });
         crate::leaf_builtins::register_fast(&b, spec.fast);
+        let twin: Option<Fast> = match spec.key {
+            "Pattern.match" => Some(pattern_match_test),
+            "Pattern.fullmatch" => Some(pattern_fullmatch_test),
+            "Pattern.search" => Some(pattern_search_test),
+            _ => None,
+        };
+        if let Some(twin) = twin {
+            crate::leaf_builtins::register_truth_twin(&b, twin);
+        }
         if spec.key == "Pattern.__hash__" {
             let _ = state.hash_fn.set(Rc::as_ptr(&b) as usize);
         }

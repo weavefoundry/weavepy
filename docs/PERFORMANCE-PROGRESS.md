@@ -8421,6 +8421,48 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 101 (2026-12-16) came from argparse, `shutil`, `glob` and an
+    idiom sweep. A call naming more than eight keywords took the generic
+    binder at every call, since a site's keyword permutation kept eight
+    4-bit slots: argparse's actions pass eleven keywords to
+    `Action.__init__` through `super()`, and a ten-field dataclass built
+    by keyword paid the same. The permutation now keeps twelve slots in 48
+    bits of the site's 16-byte cache entry, its top 16 bits stored above
+    the function's 48-bit fingerprint (every user-space address; a wider
+    one leaves the site generic). A struct sequence built from a tuple or
+    list (`os.terminal_size((80, 24))`, `time.struct_time(t)`) gets a pure
+    constructor, so compiled code makes it in place where it registered
+    the caller's frame and took the general construction:
+    `shutil.get_terminal_size()` builds one on every call. A regular
+    expression's `match`, `search` or `fullmatch` whose result only meets
+    a truth or `None` test (`if pat.match(s):`, `if pat.search(s) is
+    None:`) runs a twin in compiled code that answers `True` or `None`
+    without building the match object, which the test dropped at once; the
+    frame JIT settles the twin at the call site when the next instruction
+    is such a test. `fnmatch.filter` is this shape. `list(map(f, xs))`
+    over one list, tuple or range took the general drain under the core
+    loop, which registered the caller's frame; compiled code now drains it
+    first, the callback settled once (a leaf builtin's half, a getter, a
+    partial over a native leaf or a pure-leaf function, or any pure
+    callback), and leaves the first item it declines and the rest to the
+    general drain. A partial over a native leaf builtin with no stored
+    keywords (`partial(operator.add, 1)(2)`) runs that builtin's leaf call
+    in place, where the call went through the instance's native `__call__`
+    and the general call.
+  - Instructions, before, after (CPython 3.14): a ten-keyword call 4,009,
+    512 (1,975); a ten-field dataclass by keyword 7,562, 4,260 (9,435);
+    `argparse._StoreAction(...)`, whose initializer passes eleven keywords
+    on, 9,724, 7,650 (7,199); `add_argument("--count", type=int,
+    default=1)` 41,975, 38,764 (36,560); `os.terminal_size((80, 24))`
+    4,294, 2,569 (2,012); `shutil.get_terminal_size()` 44,595, 39,316
+    (24,680); `fnmatch.filter(names, "*.py")` over 180 names 400,319,
+    262,651 (313,179); `if pat.match(w):` over seven words 12,770, 10,514
+    (10,536); `if pat.search(w) is None:` 15,816, 13,132 (11,770);
+    `partial(add, 1)(2)` of a fresh partial 4,614, 3,032 (2,123);
+    `list(map(abs, xs))` of six items 5,622, 4,402 (3,051); `list(map(f,
+    xs))` of a Python function 7,203, 5,780 (5,303);
+    `list(map(partial(add, 1), xs))` 7,742, 5,563 (4,127); a map over a
+    partial of a Python function 8,985, 6,878 (6,101).
   - Batch 100 (2026-12-16) took on the cost of catching an exception in a
     compiled callee. A non-blind `except` clause registered the callee and
     every caller waiting on it with the core loop, since the traceback

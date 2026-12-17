@@ -2611,6 +2611,14 @@ impl<'a> Lower<'a> {
         if kernel.is_none() && !kind.runs_in_core() {
             return self.inline_python_call(pc, argc);
         }
+        // (A result that only meets a truth or `None` test takes the
+        // builtin's twin, as `builtin_site` settles it.)
+        let kind = match kind {
+            LeafKind::Fast(_) if kernel.is_none() && self.result_only_tested(pc) => {
+                crate::leaf_builtins::truth_twin(&f).map_or(kind, LeafKind::Fast)
+            }
+            _ => kind,
+        };
         self.flush();
         let site = Box::new(BuiltinSite {
             f: Rc::as_ptr(&f),

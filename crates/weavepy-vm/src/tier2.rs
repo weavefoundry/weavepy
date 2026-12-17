@@ -13624,19 +13624,10 @@ unsafe fn dyn_kw_site_bind(
     kwc: u32,
     names: u32,
 ) -> Option<(Rc<crate::object::PyFunction>, Vec<Object>)> {
-    use weavepy_compiler::InlineCache as IC;
     // SAFETY: per the function contract, the activation keeps its code
     // object alive.
     let code = unsafe { &*ctx.code_ptr };
-    let IC::CallPyKwNames {
-        func_id,
-        perm,
-        argc: ca,
-        kwc: ck,
-    } = code.caches.get(jf.deopt_pc)
-    else {
-        return None;
-    };
+    let (ca, ck, perm, func_id) = code.caches.get(jf.deopt_pc).kw_names()?;
     let Some(Object::Tuple(name_items)) = crate::code_const_objects(code).get(names as usize)
     else {
         return None;

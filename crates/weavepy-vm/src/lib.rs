@@ -10505,7 +10505,7 @@ impl Interpreter {
     fn kw_names_bind_check(
         f: &Rc<PyFunction>,
         func_id: u64,
-        perm: u32,
+        perm: u64,
         name_items: &[Object],
         eff_argc: usize,
     ) -> Option<(Rc<CodeObject>, u32)> {
@@ -10532,7 +10532,7 @@ impl Interpreter {
         }
         let mut covered: u32 = (1u32 << eff_argc.min(npos)) - 1;
         for (j, name) in name_items.iter().enumerate() {
-            let nibble = (perm >> (4 * j)) & 0xF;
+            let nibble = ((perm >> (4 * j)) & 0xF) as u32;
             if nibble == specialize::KW_TO_VARKW {
                 // Collected by `**kwargs`: the callee has one, and still
                 // has no keyword-bindable parameter of that name.
@@ -10578,7 +10578,7 @@ impl Interpreter {
         pc: usize,
         f: &Rc<PyFunction>,
         func_id: u64,
-        perm: u32,
+        perm: u64,
         name_items: &[Object],
         eff_argc: usize,
     ) -> Option<(Rc<CodeObject>, u32)> {
@@ -10617,7 +10617,7 @@ impl Interpreter {
         names: &[Object],
         f: &PyFunction,
         code: &CodeObject,
-        perm: u32,
+        perm: u64,
         covered: u32,
         kwc: usize,
         eff_argc: usize,
@@ -10634,7 +10634,7 @@ impl Interpreter {
             // One slot per keyword that actually lands in `**kwargs`, so
             // the table never rehashes while the call fills it.
             let collected = (0..kwc)
-                .filter(|j| (perm >> (4 * j)) & 0xF == specialize::KW_TO_VARKW)
+                .filter(|j| ((perm >> (4 * j)) & 0xF) as u32 == specialize::KW_TO_VARKW)
                 .count();
             match spare {
                 Some(mut d) => {
@@ -10654,7 +10654,7 @@ impl Interpreter {
         let mut filling: Option<&mut DictData> =
             varkw.as_mut().and_then(Rc::get_mut).map(RefCell::get_mut);
         for (j, v) in stack.take_from(len - kwc).enumerate() {
-            let nibble = (perm >> (4 * j)) & 0xF;
+            let nibble = ((perm >> (4 * j)) & 0xF) as u32;
             if nibble == specialize::KW_TO_VARKW {
                 // (Distinct names, appended without a probe: see
                 // `core_pure_kw_call`.)
@@ -10756,16 +10756,7 @@ impl Interpreter {
     /// see [`Self::inline_bind`]).
     #[inline]
     fn lean_call_kw_shape(frame: &Frame, pc: usize, fresh_cells: bool) -> Option<LeanKwShape> {
-        use weavepy_compiler::InlineCache as IC;
-        let IC::CallPyKwNames {
-            func_id,
-            perm,
-            argc: ca,
-            kwc: ck,
-        } = frame.code.caches.get(pc as u32)
-        else {
-            return None;
-        };
+        let (ca, ck, perm, func_id) = frame.code.caches.get(pc as u32).kw_names()?;
         let argc = frame.code.instructions.get(pc)?.arg as usize;
         let len = frame.stack.len();
         let Some(Object::Tuple(name_items)) = frame.stack.last() else {
@@ -21444,12 +21435,10 @@ impl Interpreter {
                     },
                 );
             }
-            IC::CallPyKwNames {
-                func_id,
-                perm,
-                argc,
-                kwc,
-            } => {
+            c @ IC::CallPyKwNames { .. } => {
+                let Some((argc, kwc, perm, func_id)) = c.kw_names() else {
+                    unreachable!("a CallPyKwNames entry")
+                };
                 let binds = argc as usize == eff_argc
                     && kwc as usize == names.len()
                     && Self::kw_names_bind_check(f, func_id, perm, names, eff_argc).is_some();
@@ -28814,16 +28803,7 @@ impl Interpreter {
         argc: usize,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<Object> {
-        use weavepy_compiler::InlineCache as IC;
-        let IC::CallPyKwNames {
-            func_id,
-            perm,
-            argc: ca,
-            kwc: ck,
-        } = code.caches.get(pc as u32)
-        else {
-            return None;
-        };
+        let (ca, ck, perm, func_id) = code.caches.get(pc as u32).kw_names()?;
         let (Object::Function(f), Object::Tuple(names)) = (ops.first()?, ops.last()?) else {
             return None;
         };
@@ -28885,7 +28865,7 @@ impl Interpreter {
         let mut last_slot = 0;
         let mut out_of_order = false;
         for (j, _) in kw_vals.iter().enumerate() {
-            let slot = (perm >> (4 * j)) & 0xF;
+            let slot = ((perm >> (4 * j)) & 0xF) as u32;
             out_of_order |= slot != specialize::KW_TO_VARKW && slot < last_slot;
             last_slot = slot;
         }
@@ -28949,16 +28929,7 @@ impl Interpreter {
         eff_argc: usize,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<Object> {
-        use weavepy_compiler::InlineCache as IC;
-        let IC::CallPyKwNames {
-            func_id,
-            perm,
-            argc: ca,
-            kwc: ck,
-        } = caller.caches.get(pc as u32)
-        else {
-            return None;
-        };
+        let (ca, ck, perm, func_id) = caller.caches.get(pc as u32).kw_names()?;
         let kwc = names.len();
         if ca as usize != eff_argc
             || ck as usize != kwc
@@ -45795,12 +45766,8 @@ impl Interpreter {
                 // moves, skipping the name conversion, the pair zip, and
                 // the generic binder's per-name matching.
                 if !mon_call {
-                    if let IC::CallPyKwNames {
-                        func_id,
-                        perm,
-                        argc: ca,
-                        kwc: ck,
-                    } = frame.code.caches.get(cache_pc)
+                    if let Some((ca, ck, perm, func_id)) =
+                        frame.code.caches.get(cache_pc).kw_names()
                     {
                         let len = frame.stack.len();
                         let mut fast: Option<(Rc<PyFunction>, Rc<CodeObject>, u32)> = None;
@@ -80498,6 +80465,46 @@ impl Interpreter {
         })
     }
 
+    /// A positional call of the placeholder-free `functools.partial`
+    /// `inst` over `extra` whose function is a native leaf builtin with no
+    /// stored keywords (`partial(operator.add, 1)`, `partial(max, 0)`):
+    /// the builtin's leaf call over the stored positionals and the call's,
+    /// where they are. The native `__call__` concatenated the arguments
+    /// and made the general call (4,600 instructions for
+    /// `partial(add, 1)(2)` against CPython's 2,100). `None`, nothing
+    /// done, for anything the leaf call declines (errors included: the
+    /// full call raises them) or `admit` refuses (an adapter that allows
+    /// no effects, see `pure_callback`).
+    pub(crate) fn partial_native_pos(
+        &self,
+        inst: &crate::types::PyInstance,
+        extra: &[Object],
+        admit: impl FnOnce(LeafKind) -> Option<LeafKind>,
+    ) -> Option<Object> {
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+            let Object::Builtin(b) = func else {
+                return None;
+            };
+            let n = stored.len() + extra.len();
+            if !kw.is_empty() || n > 8 {
+                return None;
+            }
+            let kind = admit(self.leaf_call_kind(b)?)?;
+            let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+            for (slot, a) in args.iter_mut().zip(stored.iter().chain(extra)) {
+                // SAFETY: a borrowed copy of a live argument, never
+                // dropped (the partial and the caller's stack hold them).
+                slot.write(unsafe { std::ptr::read(a) });
+            }
+            // SAFETY: the first `n` entries were written.
+            let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Object>(), n) };
+            self.leaf_builtin_call(kind, b, args)?.ok()
+        })
+    }
+
     /// A partial's call (its function `func`, stored positionals `stored`
     /// and stored keywords `kw`, the call's positionals `extra`) of a
     /// native function or bound native method registered with a keyword
@@ -93212,7 +93219,7 @@ impl SumState {
 /// `Interpreter::lean_call_kw_shape`).
 struct LeanKwShape {
     code: Rc<CodeObject>,
-    perm: u32,
+    perm: u64,
     covered: u32,
     kwc: usize,
     eff_argc: usize,
@@ -94002,6 +94009,31 @@ pub(crate) mod leaf_builtins {
     /// A keyword-taking builtin's parameter names (after the receiver),
     /// for binding a keyword call to its leaf half by position.
     pub(crate) type KwNames = &'static [&'static str];
+
+    /// Builtins with a twin for calls whose result only meets a truth or
+    /// `None` test (see [`register_truth_twin`]).
+    static TRUTH_TWINS: parking_lot::Mutex<Vec<(Weak<crate::object::BuiltinFn>, Fast)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    /// Vouch for `twin` as `b`'s leaf half at a call whose result only
+    /// meets a truth or `None` test (`if pat.match(s):`): it declines
+    /// where the leaf half would, and answers `True` for a result that is
+    /// true and not `None`, the result itself for any other.
+    pub(crate) fn register_truth_twin(b: &Rc<crate::object::BuiltinFn>, twin: Fast) {
+        let mut reg = TRUTH_TWINS.lock();
+        reg.retain(|(w, _)| w.strong_count() > 0);
+        reg.push((Rc::downgrade(b), twin));
+    }
+
+    /// `b`'s twin for tested results, if registered (by identity).
+    pub(crate) fn truth_twin(b: &Rc<crate::object::BuiltinFn>) -> Option<Fast> {
+        let at = Rc::as_ptr(b);
+        TRUTH_TWINS
+            .lock()
+            .iter()
+            .find(|(w, _)| std::ptr::eq(w.as_ptr(), at) && w.strong_count() > 0)
+            .map(|&(_, twin)| twin)
+    }
 
     /// Builtins whose leaf half also serves keyword calls (see
     /// [`register_fast_kw`]).

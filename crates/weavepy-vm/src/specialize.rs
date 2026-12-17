@@ -586,12 +586,8 @@ fn specialize_call_kw_by<'a>(
     }
     let kwc = names.len();
     match kw_perm(f, &code, argc, names) {
-        Some((perm, _)) => InlineCache::CallPyKwNames {
-            func_id: rc_id(f),
-            perm,
-            argc: argc as u8,
-            kwc: kwc as u8,
-        },
+        Some((perm, _)) => InlineCache::call_py_kw_names(argc as u8, kwc as u8, perm, rc_id(f))
+            .unwrap_or(InlineCache::Cooldown(COOLDOWN)),
         None => InlineCache::Cooldown(COOLDOWN),
     }
 }
@@ -602,8 +598,8 @@ fn specialize_call_kw_by<'a>(
 /// 4 bits (`KW_TO_VARKW` for one a `**kwargs` callee collects); surplus
 /// positionals go to a `*args` callee's tuple. Each name is tried first at
 /// the parameter its position gives it. `None` for any call the generic
-/// binder must take: surplus positionals without `*args`, more than 8
-/// keywords or 15 parameter slots, replaced defaults, a keyword without a
+/// binder must take: surplus positionals without `*args`, more than 12
+/// keywords (see `weavepy_compiler::KW_PERM_MASK`) or 15 parameter slots, replaced defaults, a keyword without a
 /// distinct keyword-bindable parameter (or `**kwargs`), a parameter left
 /// without a default.
 pub fn kw_perm<'a>(
@@ -611,7 +607,7 @@ pub fn kw_perm<'a>(
     code: &weavepy_compiler::CodeObject,
     argc: usize,
     names: impl ExactSizeIterator<Item = &'a str>,
-) -> Option<(u32, u32)> {
+) -> Option<(u64, u32)> {
     // Positional parameters, then the keyword-only ones.
     let npos = code.arg_count as usize;
     let total = npos + code.kwonly_count as usize;
@@ -626,12 +622,12 @@ pub fn kw_perm<'a>(
         || code.varnames.len()
             < total + usize::from(code.has_varargs) + usize::from(code.has_varkeywords)
         || kwc == 0
-        || kwc > 8
+        || kwc > 12
         || (argc > npos && !code.has_varargs)
     {
         return None;
     }
-    let mut perm: u32 = 0;
+    let mut perm: u64 = 0;
     let direct = argc.min(npos);
     let mut covered: u32 = (1u32 << direct) - 1;
     for (j, name) in names.enumerate() {
@@ -648,7 +644,7 @@ pub fn kw_perm<'a>(
             // positional-only one's name included): the `**kwargs` dict
             // collects it.
             None if code.has_varkeywords => {
-                perm |= KW_TO_VARKW << (4 * j);
+                perm |= u64::from(KW_TO_VARKW) << (4 * j);
                 continue;
             }
             None => return None,
@@ -658,7 +654,7 @@ pub fn kw_perm<'a>(
         if covered & (1 << slot) != 0 || slot as u32 == KW_TO_VARKW {
             return None;
         }
-        perm |= (slot as u32) << (4 * j);
+        perm |= (slot as u64) << (4 * j);
         covered |= 1 << slot;
     }
     kw_uncovered_have_defaults(f, code, covered).then_some((perm, covered))

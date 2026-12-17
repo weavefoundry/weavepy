@@ -22498,7 +22498,10 @@ unsafe fn partial_here(st: *mut State, start: usize, argc: usize) -> Option<u32>
         // `Interpreter::partial_native_kw`.)
         let r = match (*s.interp).call_partial_leaf(inst, &ops[2..]) {
             Some(r) => r,
-            None => Interpreter::partial_native_kw(inst, &ops[2..])?,
+            None => match Interpreter::partial_native_kw(inst, &ops[2..]) {
+                Some(r) => r,
+                None => (*s.interp).partial_native_pos(inst, &ops[2..], Some)?,
+            },
         };
         crate::release_run(base.add(start), argc + 2);
         base.add(start).write(r);
@@ -26504,21 +26507,12 @@ unsafe fn direct_call_kw(
     argc: usize,
     kwc: usize,
 ) -> Option<u32> {
-    use weavepy_compiler::InlineCache as IC;
     // SAFETY: the caller's contract.
     unsafe {
         let Object::Function(f) = &*st.stack.add(start) else {
             return None;
         };
-        let IC::CallPyKwNames {
-            func_id,
-            perm,
-            argc: ca,
-            kwc: ck,
-        } = code.caches.get(pc as u32)
-        else {
-            return None;
-        };
+        let (ca, ck, perm, func_id) = code.caches.get(pc as u32).kw_names()?;
         let has_self = !matches!(&*st.stack.add(start + 1), Object::Unbound);
         let eff_argc = argc + usize::from(has_self);
         if ca as usize != eff_argc || ck as usize != kwc {
@@ -39503,6 +39497,23 @@ impl<'a> Lower<'a> {
     /// with a kernel through [`h_call_kernel`], one run in place through
     /// [`h_call_leaf`], a body through the core loop's lane through
     /// [`h_call_native`]; `None` for anything else (`h_call` alone).
+    /// Whether the value the instruction at `pc` pushes only meets a
+    /// truth or `None` test: the next instruction converts it to a bool
+    /// or pops it on such a test.
+    fn result_only_tested(&self, pc: usize) -> bool {
+        use weavepy_compiler::OpCode;
+        matches!(
+            self.code.instructions.get(pc + 1).map(|i| i.op),
+            Some(
+                OpCode::ToBool
+                    | OpCode::PopJumpIfFalse
+                    | OpCode::PopJumpIfTrue
+                    | OpCode::PopJumpIfNone
+                    | OpCode::PopJumpIfNotNone
+            )
+        )
+    }
+
     fn builtin_site(&mut self, pc: usize, argc: usize) -> Option<(usize, *mut std::ffi::c_void)> {
         use crate::LeafKind;
         let Some((f, kind, via_call)) = crate::call_site_builtin(self.ext, pc) else {
@@ -39616,6 +39627,18 @@ impl<'a> Lower<'a> {
             at
         } else {
             0
+        };
+        // A call whose result only meets a truth or `None` test (`if
+        // pat.match(s):`, `if pat.search(s) is None:`) takes the builtin's
+        // twin for it, which builds no result object (see
+        // `leaf_builtins::register_truth_twin`).
+        let kind = match kind {
+            Some(LeafKind::Fast(_)) if kernel.is_none() && self.result_only_tested(pc) => {
+                crate::leaf_builtins::truth_twin(&f)
+                    .map(LeafKind::Fast)
+                    .or(kind)
+            }
+            _ => kind,
         };
         let site = Box::new(BuiltinSite {
             f: Rc::as_ptr(&f),

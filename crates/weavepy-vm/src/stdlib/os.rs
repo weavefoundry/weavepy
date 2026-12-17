@@ -7907,6 +7907,12 @@ pub(crate) fn struct_seq_type_layout(
             );
             cls.dict.borrow_mut().insert(key, prop);
         }
+        // `T(seq)` from a tuple or list runs no code (see
+        // `struct_seq_from_sequence`), so compiled code makes it in place.
+        cls.pure_new.set(Some(|ty, args| match args {
+            [arg] => struct_seq_from_sequence(ty, arg),
+            _ => None,
+        }));
         reg.borrow_mut().insert(name, (cls.clone(), layout));
         STRUCT_SEQ_TYPES.with(|t| t.borrow_mut().push((Rc::as_ptr(&cls) as usize, layout)));
         cls
