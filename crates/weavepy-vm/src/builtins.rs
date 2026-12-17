@@ -19457,6 +19457,19 @@ fn bytes_split_args(
     Ok((data.into_owned(), sep, maxsplit))
 }
 
+/// `b.split(sep, limit)` of bytes by non-empty bytes: at most `limit`
+/// cuts, each piece made from its slice once.
+fn bytes_split_bounded(data: &[u8], sep: &[u8], limit: usize) -> Object {
+    let mut parts = Vec::with_capacity(limit.min(16) + 1);
+    let mut start = 0;
+    for_each_match(data, sep, limit, |at| {
+        parts.push(Object::new_bytes(&data[start..at]));
+        start = at + sep.len();
+    });
+    parts.push(Object::new_bytes(&data[start..]));
+    Object::new_list(parts)
+}
+
 /// `b.split()` or `b.split(sep)` of bytes by bytes, no `maxsplit`: each
 /// piece made from its slice once.
 fn bytes_split_plain(data: &[u8], sep: Option<&[u8]>) -> Object {
@@ -19510,6 +19523,16 @@ fn bytes_split_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
         }
         ([Object::Bytes(b), Object::Bytes(sep)], []) if !sep.is_empty() => {
             return Ok(bytes_split_plain(b, Some(sep)));
+        }
+        // `b.split(b",", 1)`: a bytes separator and a small int bound.
+        ([Object::Bytes(b), Object::Bytes(sep), Object::Int(n)], [])
+            if !sep.is_empty() && *n >= 0 =>
+        {
+            return Ok(bytes_split_bounded(
+                b,
+                sep,
+                usize::try_from(*n).unwrap_or(usize::MAX),
+            ));
         }
         _ => {}
     }

@@ -282,6 +282,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             crate::leaf_builtins::register_fast(b, fast);
         }
     }
+    // `prod(xs, start=2)`.
+    if let Some(Object::Builtin(b)) = dict.borrow().get(&crate::object::StrKey("prod")) {
+        crate::leaf_builtins::register_fast_kw(b, &["/iterable", "*start"], prod_kw_fast);
+    }
     // `isclose(a, b, rel_tol=1e-6)`, `isclose(a, b, abs_tol=1e-9)`.
     if let Some(Object::Builtin(b)) = dict.borrow().get(&crate::object::StrKey("isclose")) {
         crate::leaf_builtins::register_fast_kw(
@@ -302,9 +306,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 /// computed without the body's argument conversion and result checks. A
 /// domain or range error, or a NaN (which the body re-tags), declines to
 /// the full body.
-const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 22] = [
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 23] = [
     ("gcd", gcd_fast),
     ("prod", prod_fast),
+    ("sumprod", sumprod_fast),
     ("dist", dist_fast),
     ("fsum", fsum_fast),
     ("floor", floor_fast),
@@ -360,9 +365,28 @@ fn prod_fast(args: &[Object]) -> FastResult {
     let [seq] = args else {
         return None;
     };
+    prod_from(seq, &Object::Int(1))
+}
+
+/// `prod(xs, start=s)` with `start` a plain int or float (or not given):
+/// [`prod_fast`] from that start.
+fn prod_kw_fast(args: &[Object]) -> FastResult {
+    match args {
+        [seq] | [seq, Object::Unbound] => prod_from(seq, &Object::Int(1)),
+        [seq, start @ (Object::Int(_) | Object::Float(_))] => prod_from(seq, start),
+        _ => None,
+    }
+}
+
+fn prod_from(seq: &Object, start: &Object) -> FastResult {
+    let (int_start, flt_start) = match start {
+        Object::Int(i) => (*i, None),
+        Object::Float(f) => (1, Some(*f)),
+        _ => return None,
+    };
     plain_numbers(seq, |xs| {
-        let mut int_acc: i64 = 1;
-        let mut flt: Option<f64> = None;
+        let mut int_acc: i64 = int_start;
+        let mut flt: Option<f64> = flt_start;
         for x in xs {
             match (flt, x) {
                 (None, Object::Int(i)) => int_acc = int_acc.checked_mul(*i)?,
@@ -385,7 +409,19 @@ fn fsum_fast(args: &[Object]) -> FastResult {
     let [seq] = args else {
         return None;
     };
-    plain_numbers(seq, |_| Some(math_fsum(args)))
+    plain_numbers(seq, |xs| {
+        // Ints each exact as a double (a weight vector, counts): the
+        // exact sum rounded once, which is what the partials compute.
+        const EXACT: i64 = 1 << 53;
+        let mut total: i128 = 0;
+        for x in xs {
+            match x {
+                Object::Int(i) if (-EXACT..=EXACT).contains(i) => total += i128::from(*i),
+                _ => return Some(math_fsum(args)),
+            }
+        }
+        Some(Ok(Object::Float(total as f64)))
+    })
 }
 
 /// A plain `float` or `int` argument's value.
@@ -1673,6 +1709,50 @@ fn math_prod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 /// like `sumprod((-5,-5,10), (1.5, 2**62, 2**61))` — the exact answer is
 /// `-7.5`, which test_math's `test_sumprod_stress` checks against a
 /// `Fraction` oracle.
+/// `math.sumprod(p, q)` of two lists or tuples of one length holding
+/// plain ints and floats: the full body's sums over the items where they
+/// lie (machine ints with no overflow, or the float path from a first
+/// pair that isn't two ints), with no code run. Anything else declines.
+fn sumprod_fast(args: &[Object]) -> FastResult {
+    let [p, q] = args else {
+        return None;
+    };
+    plain_numbers(p, |a| {
+        plain_numbers(q, |b| {
+            if a.len() != b.len() || a.is_empty() {
+                return None;
+            }
+            let ints = a.iter().zip(b).try_fold(0_i64, |t, pair| match pair {
+                (Object::Int(x), Object::Int(y)) => t.checked_add(x.checked_mul(*y)?),
+                _ => None,
+            });
+            if let Some(t) = ints {
+                return Some(Ok(Object::Int(t)));
+            }
+            if matches!((&a[0], &b[0]), (Object::Int(_), Object::Int(_))) {
+                return None;
+            }
+            let f = |o: &Object| match o {
+                Object::Float(f) => *f,
+                Object::Int(i) => *i as f64,
+                _ => f64::NAN,
+            };
+            let mut t = TripleLength::ZERO;
+            for (x, y) in a.iter().zip(b) {
+                // (Two ints mid-way go through the full body's int path.)
+                if matches!((x, y), (Object::Int(_), Object::Int(_))) {
+                    return None;
+                }
+                t = t.fma(f(x), f(y));
+                if !t.hi.is_finite() {
+                    return None;
+                }
+            }
+            Some(Ok(Object::Float(0.0 + t.to_f64())))
+        })
+    })
+}
+
 fn math_sumprod(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error(format!(

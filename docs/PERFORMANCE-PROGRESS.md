@@ -8421,6 +8421,29 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 97 (2026-12-16) came from the rest of the keyword sweep.
+    `defaultdict(int, a=1)` took the general construction, where its
+    positional form built in place: the class's pure constructor now
+    takes keywords, stored after any mapping's items as
+    `dict.__init__` stores them. `math.prod(xs, start=2)` gets a
+    keyword fast half; `math.sumprod` gets a fast half for lists and
+    tuples of plain numbers (it had none, so `statistics.fmean(xs,
+    weights)` paid a general call for it); and `math.fsum` of ints that
+    are each exact as a double sums them exactly and rounds once. The
+    frame JIT's in-line keyword entry declined a callee with cells of
+    its own (a parameter a nested function reads, as in
+    `Template.safe_substitute` and `celled(a, b=1)`), which the
+    positional entry makes fresh; it now makes them too. `b.split(sep,
+    n)` of bytes cuts the pieces straight from the slice, where it went
+    through the general argument parse and copied each piece twice.
+  - Instructions, before, after (CPython 3.14):
+    `defaultdict(int, a=1)` 9,007, 2,314 (2,380); `prod(xs, start=2)`
+    6,305, 1,059 (1,473); `sumprod(xs, w)` 2,514, 721 (1,745);
+    `fsum([1, 1, 1, 1])` 914, 602 (1,257); `fmean(xs, w)` 4,833, 2,329
+    (3,899); `fmean(xs, weights=w)` 5,399, 3,730 (4,075); a keyword
+    call of a function with a cell 2,318, 1,558 (1,190); `b.split(b"
+    ", 1)` 1,869, 1,163 (1,286); `b.split(sep=b" ", maxsplit=1)`
+    2,441, 1,730 (1,525).
   - Batch 96 (2026-12-16) came from a scan of the sweeps' compiled-code
     exits and a 46-case sweep of keyword and constructor calls. The
     native `itertools` constructors declined any keyword that names a

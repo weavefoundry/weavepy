@@ -2302,6 +2302,8 @@ fn install_defaultdict(args: &[Object]) -> Result<Object, RuntimeError> {
     // (The exact class's plain calls build in place; a subclass has its
     // own, empty, constructor hook.)
     cls.pure_new.set(Some(dd_pure_new));
+    cls.pure_new_kw
+        .set(Some(&crate::stdlib::functools_mod::VAR_KEYWORDS));
     Ok(Object::None)
 }
 
@@ -2412,6 +2414,37 @@ fn deque_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
 /// `default_factory` set, as `__new__` and `__init__` leave it. `None`
 /// for any other call.
 fn dd_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    dd_pure_build(cls, args, &[], &[])
+}
+
+/// `defaultdict(factory, mapping, **kwds)` of the exact class (the
+/// core loop's `CALL_KW` operands: `all` holds `argc` positional
+/// arguments, then a value for each of `names`), as [`dd_pure_new`]
+/// builds it with the keywords stored last, as `dict.__init__` stores
+/// them: `defaultdict(int, a=1)`. `None` for anything else.
+pub(crate) fn dd_pure_new_kw(
+    cls: &Rc<crate::types::TypeObject>,
+    all: &[Object],
+    argc: usize,
+    names: &[Object],
+) -> Option<Object> {
+    if argc > 2 || all.len() != argc + names.len() {
+        return None;
+    }
+    dd_pure_build(cls, &all[..argc], names, &all[argc..])
+}
+
+/// Whether `pure` is defaultdict's constructor hook.
+pub(crate) fn is_dd_pure_new(pure: crate::types::PureNew) -> bool {
+    std::ptr::fn_addr_eq(pure, dd_pure_new as crate::types::PureNew)
+}
+
+fn dd_pure_build(
+    cls: &Rc<crate::types::TypeObject>,
+    args: &[Object],
+    names: &[Object],
+    values: &[Object],
+) -> Option<Object> {
     let (factory, source) = match args {
         [] => (Object::None, None),
         [f @ (Object::None | Object::Type(_) | Object::Builtin(_) | Object::Function(_))] => {
@@ -2434,6 +2467,20 @@ fn dd_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Ob
         // SAFETY: a read that runs no code; the view ends with the copy.
         let table = crate::object::DictMap::clone(unsafe { src.peek() }?);
         **new.try_borrow_mut().ok()? = table;
+    }
+    if !names.is_empty() {
+        let Object::Dict(new) = &payload else {
+            return None;
+        };
+        let mut t = new.try_borrow_mut().ok()?;
+        for (name, v) in names.iter().zip(values) {
+            // (A keyword's name is an exact str: its hash and equality
+            // run no code.)
+            let Object::Str(_) = name else {
+                return None;
+            };
+            t.insert(DictKey(name.clone()), v.clone());
+        }
     }
     let inst = Rc::new(crate::types::PyInstance::with_native(cls.clone(), payload));
     inst.slot_set("default_factory", factory);

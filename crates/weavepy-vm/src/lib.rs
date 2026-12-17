@@ -32023,6 +32023,9 @@ impl Interpreter {
             if cls.collections_kind.get() == crate::stdlib::collections_odict::KIND_ODICT {
                 return crate::stdlib::collections_odict::od_pure_new_kw(cls, all, argc, names);
             }
+            if crate::stdlib::collections_native::is_dd_pure_new(pure) {
+                return crate::stdlib::collections_native::dd_pure_new_kw(cls, all, argc, names);
+            }
             return crate::stdlib::functools_mod::partial_pure_new_kw(cls, all, argc, names);
         }
         if all.len() != argc + names.len() || all.len() > params.len() {
