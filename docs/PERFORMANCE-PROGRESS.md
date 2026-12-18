@@ -8421,6 +8421,54 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 111 (2026-12-18) follows `unittest.mock` down, whose `Mock`
+    is a class with a `__getattr__`, a `__setattr__`, properties that
+    take defaults, a real `__dict__` and a tuple subclass built with
+    keywords, each of which left compiled code. A property read on a
+    class with a `__getattr__` hook runs its getter in place and hands
+    the hook an `AttributeError` the getter raises, where every such
+    read took the full handler; a getter with defaults beside its
+    receiver (`def _get(self, name=name)`) is evaluated as a leaf with
+    them filled in. It also fixes a read: with the second tier on, a
+    warm read of such a property whose getter raised `AttributeError`
+    raised it past the hook, because the site's remembered getter ran
+    as a call of its own; a hooked class's getters are no longer
+    remembered there. Instructions in the container: a leaf property
+    on a hooked class 7,030 to 423, CPython 864; a getter that calls
+    7,178 to 661, CPython 983; a getter with a default 7,113 to 1,067,
+    CPython 1,135.
+  - `object.__setattr__(self, name, value)`, which a class's own
+    `__setattr__` ends in, is called in place as an unbound builtin
+    method (only bound ones were), stores into a real `__dict__`
+    without its body, and calls a property's Python setter directly
+    with the call's result made `None`, where the builtin's body ran
+    the setter as a nested call. A store into an instance whose class
+    has its own `__setattr__` skips the plain store's lanes, which each
+    proved again that they don't apply; a store into one whose class
+    has its own `__getattribute__` (which has no part in a store) takes
+    them, where each left compiled code. Instructions: a hooked store
+    into a real `__dict__` 9,241 to 2,155, CPython 1,755; a hooked
+    store through a property's setter 12,250 to 5,256, CPython 3,678.
+  - A keyword call of a class with a Python `__new__`
+    (`Call((args, kwargs), two=True)`) binds `__new__` and then
+    `__init__` in place, in the interpreter's loop and in compiled
+    code, where both went through the generic binder. The memo of a
+    constructor's keyword binding, keyed by addresses, takes a count
+    of dropped code objects into its key, so that no entry is read for
+    code allocated where dropped code was. Instructions:
+    `NW(v, two=True)` 10,707 to 4,806, CPython 4,182; of a tuple
+    subclass 8,647 to 4,114, CPython 3,313; `m(i)` of a `Mock` 9,764
+    to 4,355, CPython 2,770; `m.method(i)` 14,065 to 6,631, CPython
+    4,272; `m.assert_called_with(1)` 4,501 to 2,400, CPython 1,406.
+  - The store into a real `__dict__` unmasked an older fault. A value
+    that died inside a builtin's call run in place (the one
+    `object.__setattr__(h, "held", None)` displaces, the temporary of
+    `id(D())` or `isinstance(D(), C)`) had its `__del__` run at the
+    next call or back edge instead of before the next instruction, for
+    the few hundred runs a site takes to settle; the test of it passed
+    only because another call in its loop kept the fast path off. The
+    interpreter's loop now runs what the call queued as soon as the
+    call ends.
   - Batch 110 (2026-12-18) starts with a fix. A bundled test failed in
     about one gate run in fifty, which looked like load and was the hash
     seed: with `PYTHONHASHSEED=96` it failed every time. A class

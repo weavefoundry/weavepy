@@ -91,6 +91,9 @@ pub(super) enum MethodOp<'a> {
     /// A `FOR_ITER`'s `map` callback: a `StopIteration` it raises ends the
     /// loop.
     ForIter,
+    /// A property's setter called for `object.__setattr__(obj, name,
+    /// value)`: the call's result is `None` whatever the setter returns.
+    Nothing,
 }
 
 impl MethodOp<'_> {
@@ -115,6 +118,7 @@ impl MethodOp<'_> {
             MethodOp::GetAttrOr(d) => crate::MethodOp::GetAttrOr(d.clone()),
             MethodOp::Method => crate::MethodOp::Method,
             MethodOp::ForIter => crate::MethodOp::ForIter,
+            MethodOp::Nothing => crate::MethodOp::Nothing,
         }
     }
 }
@@ -1627,7 +1631,10 @@ fn ctor_kw_perm(
         Rc::as_ptr(init) as usize,
         std::ptr::from_ref(code) as usize,
         std::ptr::from_ref(names).cast::<u8>() as usize,
-        argc,
+        // (The key is addresses: code made anew where dropped code was,
+        // or a names tuple in it, could take them. No entry outlives a
+        // code object's drop.)
+        argc | (crate::code_drops() as usize) << 8,
         (init.defaults.len() << 16) | init.kw_defaults.len(),
     );
     let way = (key.0 >> 4 ^ key.2 >> 4) % WAYS;
@@ -1701,8 +1708,11 @@ pub(super) unsafe fn ctor_direct_kw(
         }
         // SAFETY: a guard-free read of the memoized plan.
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
-        if *ver != ty.attr_version.peek() || plan.user_new.is_some() {
+        if *ver != ty.attr_version.peek() {
             return None;
+        }
+        if plan.user_new.is_some() {
+            return new_direct_kw(st, pc, start, len, argc, kwc);
         }
         let (init, code) = plan.lean_init.as_ref()?;
         // SAFETY: GIL-serialized raw read of the function's code cell; only
@@ -1963,6 +1973,143 @@ pub(super) unsafe fn ctor_ex_direct(
     }
 }
 
+/// [`ctor_direct_kw`] of a class with a plain Python `__new__` that has
+/// native code (`Call((args, kwargs), two=True)` of a tuple subclass):
+/// `__new__` entered as a keyword call of the class and the arguments, its
+/// activation carrying the rest of the construction, the keywords
+/// included (see [`new_direct`] and [`chain_init`]). The caller checked
+/// the class and the plan. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`ctor_direct_kw`]'s.
+#[inline(never)]
+unsafe fn new_direct_kw(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    len: usize,
+    argc: usize,
+    kwc: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let slot = st.stack.add(start);
+        let Object::Type(ty) = &*slot else {
+            return None;
+        };
+        let (_, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
+        let Some(Object::Function(new_f)) = &plan.user_new else {
+            return None;
+        };
+        if st.sw.is_null()
+            || plan.abstract_error.is_some()
+            || !matches!(
+                plan.native,
+                crate::types::NativeKind::Plain | crate::types::NativeKind::Value { .. }
+            )
+            || plan.seeds_exception_args
+            || plan.tuple_new.is_some()
+            || ty.is_type_subclass()
+            || ty.lazy_ctor.get() != 0
+            || ty.native_ext.get().is_some()
+        {
+            return None;
+        }
+        let code_rc: &Rc<CodeObject> = &*new_f.code.as_ptr();
+        let code: &CodeObject = code_rc;
+        if code.is_generator
+            || code.is_coroutine
+            || code.is_async_generator
+            || !Interpreter::lean_code_ok(code)
+        {
+            return None;
+        }
+        let cells = !code.cellvars.is_empty() || !code.freevars.is_empty();
+        if cells && (!code.cellvars.is_empty() || new_f.lean_cells_ref(code).is_none()) {
+            return None;
+        }
+        let ext = crate::code_vm_ext(code)?;
+        let native: &super::Native = init_native(ext, code)?;
+        if !native.enters_at(0) {
+            return None;
+        }
+        let Object::Tuple(names) = &*st.stack.add(len - 1) else {
+            return None;
+        };
+        if names.len() != kwc || !names.iter().all(|n| matches!(n, Object::Str(_))) {
+            return None;
+        }
+        let (perm, covered) = ctor_kw_perm(new_f, code, argc + 1, names)?;
+        let dc = &*st.depth_cell;
+        if dc.get() + 1 > crate::recursion::recursion_limit() {
+            return None;
+        }
+        // Committed: the frame as the core loop's arm has it at the call.
+        let native: *const super::Native = native;
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        frame.pc = pc as u32;
+        let interp = &mut *st.interp.cast_mut();
+        let (ty, plan, new_f) = (ty.clone(), plan.clone(), new_f.clone());
+        // The class, the arguments and the keywords, for the `__init__`.
+        let mut ops = Vec::with_capacity(argc + 1);
+        ops.push(Object::Type(ty.clone()));
+        for k in 0..argc {
+            ops.push(crate::clone_hot(&*slot.add(2 + k)));
+        }
+        let mut kw = Vec::with_capacity(kwc);
+        for (k, n) in names.iter().enumerate() {
+            kw.push((n.clone(), crate::clone_hot(&*slot.add(2 + argc + k))));
+        }
+        let names = (*st.stack.add(len - 1)).clone();
+        // The function takes the class's slot, and the class the empty
+        // self slot (`__new__`'s first argument).
+        let cls = slot.replace(Object::Function(new_f));
+        slot.add(1).write(cls);
+        let Object::Function(f) = &*slot else {
+            std::hint::unreachable_unchecked()
+        };
+        let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+        let native = &*native;
+        let bound = enter(
+            st,
+            pc,
+            start,
+            len,
+            Rc::as_ptr(f),
+            code_rc,
+            true,
+            BindArgs::Keywords {
+                perm,
+                covered,
+                kwc,
+                argc,
+            },
+            cells,
+            native.need(),
+            interp.recs.top(),
+            None,
+        );
+        assert!(bound, "the depth was checked above");
+        let rec_at = interp.recs.top();
+        let rec = &mut *rec_at;
+        std::ptr::write(
+            &raw mut (*rec.st.lazy).new_init,
+            Some(Box::new(crate::NewInit {
+                ty,
+                plan,
+                ops,
+                kw,
+                names,
+            })),
+        );
+        rec.extra = true;
+        rec.st.clean = false;
+        Some(run(st, rec_at, native, None))
+    }
+}
+
 /// [`ctor_direct`] of a class with a plain Python `__new__` and `object`'s
 /// `__init__` (`fractions`' values) that has native code: `__new__` entered as a
 /// direct call of the class and the arguments, its activation carrying the
@@ -2068,7 +2215,13 @@ unsafe fn new_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
         let rec = &mut *rec_at;
         std::ptr::write(
             &raw mut (*rec.st.lazy).new_init,
-            Some(Box::new(crate::NewInit { ty, plan, ops })),
+            Some(Box::new(crate::NewInit {
+                ty,
+                plan,
+                ops,
+                kw: Vec::new(),
+                names: Object::None,
+            })),
         );
         rec.extra = true;
         rec.st.clean = false;
@@ -2766,8 +2919,30 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
             return None;
         }
         let argc = ni.ops.len() - 1;
-        let extended = Interpreter::has_extended_params(code);
-        let missing = Interpreter::lean_init_missing(init, code, argc + 1)?;
+        let kwc = ni.kw.len();
+        // A call with keywords binds `__init__` through the permutation of
+        // its names tuple (one the call itself carried: any other is the
+        // core loop's, see `Interpreter::core_push_init_kw`).
+        let args = if kwc == 0 {
+            BindArgs::Positional {
+                missing: Interpreter::lean_init_missing(init, code, argc + 1)?,
+                extended: Interpreter::has_extended_params(code),
+            }
+        } else {
+            let Object::Tuple(names) = &ni.names else {
+                return None;
+            };
+            if !code.cellvars.is_empty() {
+                return None;
+            }
+            let (perm, covered) = ctor_kw_perm(init, code, argc + 1, names)?;
+            BindArgs::Keywords {
+                perm,
+                covered,
+                kwc,
+                argc,
+            }
+        };
         let cells = !code.cellvars.is_empty() || !code.freevars.is_empty();
         if cells && code.cellvars.is_empty() && init.lean_cells_ref(code).is_none() {
             return None;
@@ -2781,7 +2956,7 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
         let native: *const super::Native = native;
         let init = Rc::clone(init);
         let (start, pc) = (rec.call.start(), rec.call.pc());
-        let len = start + 2 + argc;
+        let len = start + 2 + argc + if kwc == 0 { 0 } else { kwc + 1 };
         if len > st.cap {
             return None;
         }
@@ -2808,11 +2983,23 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
         let inst = slot.read();
         slot.write(Object::Function(init));
         slot.add(1).write(inst.clone());
-        let crate::NewInit { mut ops, .. } = *ni;
+        let crate::NewInit {
+            mut ops,
+            mut kw,
+            names,
+            ..
+        } = *ni;
         for (k, v) in ops.drain(1..).enumerate() {
             slot.add(2 + k).write(v);
         }
         drop(ops);
+        if kwc != 0 {
+            for (k, (_, v)) in kw.drain(..).enumerate() {
+                slot.add(2 + argc + k).write(v);
+            }
+            slot.add(2 + argc + kwc).write(names);
+        }
+        drop(kw);
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
         frame.pc = pc;
@@ -2834,7 +3021,7 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
             Rc::as_ptr(f),
             code_rc,
             true,
-            BindArgs::Positional { missing, extended },
+            args,
             cells,
             native.need(),
             interp.recs.top(),

@@ -3788,6 +3788,10 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
             records::MethodOp::Hash => interp.normalize_hash_result(v),
+            records::MethodOp::Nothing => {
+                interp.release(v);
+                Ok(Object::None)
+            }
             // (Unbound: the hook's swallowed `AttributeError`, see
             // `records::raise_unseen`.)
             records::MethodOp::HasAttr => {
@@ -12275,6 +12279,10 @@ unsafe extern "C" fn h_store_attr(
                 crate::drop_hot_at(slot);
                 0
             }
+            // A class with a `__setattr__` of its own: the setter store's
+            // (the plain lanes below each proved again that they don't
+            // apply, some 180 instructions a store).
+            Object::Instance(inst) if inst.cls_raw().setattr_known_overridden() => 1,
             Object::Instance(inst) => u32::from(!Interpreter::leaf_attr_store_any(
                 code,
                 inst,
@@ -15447,6 +15455,10 @@ pub(crate) struct AttrSite {
     /// read for, the getter function and its code, and the property's
     /// getter cell.
     prop_leaf: [Cell<(u64, usize, usize, usize)>; PROP_LEAVES],
+    /// The class versions under which [`property_resolved`] last found
+    /// nothing to do at the site (two: a site reading two classes in turn
+    /// keeps both answers).
+    no_prop: [Cell<u64>; 2],
     /// The tags of the classes [`Self::prop_leaf`]'s entries are for (see
     /// `crate::class_tag`; `0`, none).
     prop_tag: [Cell<u32>; PROP_LEAVES],
@@ -16411,6 +16423,9 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                         }
                     }
                 }
+            }
+            if let Some(r) = property_resolved(st, site, at, local) {
+                return r;
             }
         }
         if let Some(v) = attr_miss_quick(site, &*at, local, running)
@@ -22989,7 +23004,7 @@ unsafe fn property_leaf_here(
             return None;
         }
         let interp = &*st.interp;
-        let v = interp.pure_leaf_eval::<false, false>(&gcode, &getter, &[recv])?;
+        let v = interp.leaf_getter_eval(&gcode, &getter, recv)?;
         let at = st.stack.add(slot);
         if local == 0 {
             crate::drop_hot_at(at);
@@ -23047,10 +23062,10 @@ unsafe fn site_property_leaf(
             return false;
         }
         let interp = &*st.interp;
-        let Some(v) = interp.pure_leaf_eval::<false, false>(
+        let Some(v) = interp.leaf_getter_eval(
             &*(code as *const CodeObject),
             &*(f as *const crate::object::PyFunction),
-            &[at.cast_const()],
+            at.cast_const(),
         ) else {
             return false;
         };
@@ -23079,21 +23094,117 @@ fn site_property_note(site: &AttrSite, ver: u64, tag: u32) {
     let ext = unsafe { &*site.ext };
     if let Some((f, cell)) = crate::property_site_getter_at(ext, site.pc as usize, ver) {
         let code = Rc::as_ptr(&f.code()) as usize;
-        let new = (ver, Rc::as_ptr(&f) as usize, code, cell as usize);
-        // (The fast helpers then go straight to the getter's lane, past
-        // the field memos that can't answer a property.)
-        site.descr_live.set(true);
-        // (A site reading two classes in turn keeps both; an older
-        // version of the class, which is dead, yields its own place.)
-        if site.prop_tag[1].get() == tag && site.prop_tag[0].get() != tag {
-            site.prop_leaf[1].set(new);
-            return;
+        site_property_keep(
+            site,
+            tag,
+            (ver, Rc::as_ptr(&f) as usize, code, cell as usize),
+        );
+    }
+}
+
+/// [`site_property_note`]'s record `new` (the class version, the getter,
+/// its code and the property's getter cell) for the class tagged `tag`.
+fn site_property_keep(site: &AttrSite, tag: u32, new: (u64, usize, usize, usize)) {
+    // (The fast helpers then go straight to the getter's lane, past
+    // the field memos that can't answer a property.)
+    site.descr_live.set(true);
+    // (A site reading two classes in turn keeps both; an older
+    // version of the class, which is dead, yields its own place.)
+    if site.prop_tag[1].get() == tag && site.prop_tag[0].get() != tag {
+        site.prop_leaf[1].set(new);
+        return;
+    }
+    let old = site.prop_leaf[0].replace(new);
+    let old_tag = site.prop_tag[0].replace(tag);
+    if old.0 != new.0 && old_tag != tag {
+        site.prop_leaf[1].set(old);
+        site.prop_tag[1].set(old_tag);
+    }
+}
+
+/// [`attr_miss`] for an instance whose class answers the site's name with
+/// a `property` that no method slot holds for it: one whose getter takes
+/// defaults beside its receiver, or one of a class with a `__getattr__`
+/// hook (the hook answers a getter's `AttributeError`, so the lanes that
+/// run a getter as an activation of its own decline the class). A getter
+/// that is a warm pure leaf is evaluated in place, hook or none (it
+/// finishes without raising or does nothing), and remembered for the site
+/// ([`site_property_leaf`]); any other getter of a hooked class is called
+/// by the full handler's arm for one, reached at once
+/// (`Interpreter::core_hooked_property`). Such a read took the whole miss
+/// chain, some 7,000 instructions. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`attr_miss`]'s.
+#[inline(never)]
+unsafe fn property_resolved(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Object::Instance(inst) = &*at else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.peek();
+        if ver == 0
+            || site.no_prop[0].get() == ver
+            || site.no_prop[1].get() == ver
+            || inst.c_body.get() != 0
+            || cls.native_kind.get() != 0
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
         }
-        let old = site.prop_leaf[0].replace(new);
-        let old_tag = site.prop_tag[0].replace(tag);
-        if old.0 != ver && old_tag != tag {
-            site.prop_leaf[1].set(old);
-            site.prop_tag[1].set(old_tag);
+        let code = &*site.code;
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        let name_idx = code.instructions[pc].arg;
+        let getter = match Interpreter::leaf_resolve_instance_attr(code, inst, name_idx) {
+            Some(crate::LeafAttr::Property(prop)) => match &*prop.fget.as_ptr() {
+                Object::Function(f) => Some((Rc::as_ptr(f), prop.fget.as_ptr().cast_const())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((f, cell)) = getter else {
+            site.no_prop[1].set(site.no_prop[0].replace(cls.attr_version.stamp()));
+            return None;
+        };
+        let fcode = Rc::as_ptr(&*(*f).code.as_ptr());
+        if crate::code_is_pure_leaf(&*fcode)
+            && crate::pure_leaf_warm(&*fcode)
+            && crate::recursion::current_depth() < crate::recursion::recursion_limit()
+            && (local || droppable(&*at))
+        {
+            let tag = crate::class_tag(cls);
+            let interp = &*(*st).interp;
+            if let Some(v) = interp.leaf_getter_eval(&*fcode, &*f, at.cast_const()) {
+                site_property_keep(
+                    site,
+                    tag,
+                    (ver.quiet(), f as usize, fcode as usize, cell as usize),
+                );
+                let dst = (*st).stack.add(slot);
+                if !local {
+                    crate::drop_hot_at(dst);
+                }
+                dst.write(v);
+                return Some(0);
+            }
+        }
+        if site.direct.is_null()
+            || (*st).sw.is_null()
+            || !cls.dunder(crate::types::Dunder::GetAttr).present()
+        {
+            return None;
+        }
+        match attr_lane(&mut *st, pc, slot, at, u64::from(local)) {
+            CALL_DECLINED => None,
+            r => Some(r),
         }
     }
 }
@@ -26612,7 +26723,13 @@ unsafe extern "C" fn h_call_leaf(
                 recv_tag: 0,
                 via_call,
                 lane: None,
-                direct: 0,
+                // (`object.__setattr__`'s setter lane: see
+                // `setattr_direct`.)
+                direct: if (*(*site).f).name == "__setattr__" {
+                    (*site).direct
+                } else {
+                    0
+                },
             };
             return h_call_native(st, code, ext, pc, len, &raw const whole);
         }
@@ -26744,10 +26861,16 @@ unsafe fn call_leaf_in_place(
             {
                 return check_hook_call(s, site, pc as usize, start, lenu, b.name == "issubclass");
             }
-            if r.is_none() && site.direct != 0 && hit && site.argc != 1 {
+            // (`object.__setattr__`'s direct-call cache is its setter
+            // lane's, which `h_call_native` takes: see `setattr_direct`.
+            // A declined store read here as a probe called the class's
+            // `__getattr__` and gave the value back as the default, with
+            // nothing stored.)
+            let setter = b.binds_instance && b.name == "__setattr__";
+            if r.is_none() && site.direct != 0 && hit && site.argc != 1 && !setter {
                 return attr_probe_call(s, site, pc as usize, start, lenu);
             }
-            if r.is_none() && site.direct != 0 && hit && bound_args.is_none() {
+            if r.is_none() && site.direct != 0 && hit && bound_args.is_none() && !setter {
                 let which = match site.kind {
                     Some(LeafKind::Len) => OneArgDunder::Len,
                     _ if b.name == "abs" => OneArgDunder::Abs,
@@ -27934,8 +28057,14 @@ unsafe extern "C" fn h_call_native(
             }
         }
         let hit = match (&*base.add(start), &*base.add(start + 1)) {
+            // (A native method called unbound, `object.__setattr__(self,
+            // name, value)` in a class's own `__setattr__`: its receiver is
+            // the first argument, as `h_call` admits it.)
             (Object::Builtin(b), Object::Unbound) => {
-                std::ptr::eq(Rc::as_ptr(b), site.f) && !b.binds_instance
+                std::ptr::eq(Rc::as_ptr(b), site.f)
+                    && (!b.binds_instance
+                        || (site.argc >= 1
+                            && crate::lane_recv_ok(b, &*base.add(start + 2), site.via_call)))
             }
             (Object::Builtin(b), Object::Instance(_)) if rewritten => {
                 std::ptr::eq(Rc::as_ptr(b), site.f)
@@ -28023,7 +28152,134 @@ unsafe extern "C" fn h_call_native(
                 }
             }
         }
+        // `object.__setattr__(obj, name, value)` of a property with a
+        // Python setter (what the fast half left).
+        if site.direct != 0 && (*site.f).name == "__setattr__" {
+            if let Some(r) = setattr_direct(s, site, pcu, start, lenu) {
+                return r;
+            }
+        }
         native_body_here(s, pcu, start, lenu, site.f, site.via_call)
+    }
+}
+
+/// [`h_call_native`]'s `object.__setattr__(obj, name, value)` (the `CALL`
+/// at `pc`, the builtin at `start` on a `lenu`-deep stack, `obj` in the
+/// self slot for a `super().__setattr__(name, value)`) where `obj`'s class
+/// holds a property for the name whose setter is a Python function: the
+/// setter called directly ([`direct_call`]) as `fset(obj, value)`, laid
+/// over the call's slots, and the call's result `None` (see
+/// `records::MethodOp::Nothing`). A class's own `__setattr__` ends in this
+/// call, and through the builtin's body every such store ran its setter as
+/// a nested call (three per call of a `unittest.mock.Mock`). `None`
+/// touched nothing; otherwise as [`call_leaf_in_place`]'s, `Some(RELOAD)`
+/// too.
+///
+/// # Safety
+///
+/// As [`h_call_native`]'s, the site's direct-call cache its own.
+#[inline(never)]
+unsafe fn setattr_direct(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: usize,
+    start: usize,
+    lenu: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = s.stack.add(start);
+        let Object::Builtin(b) = &*at else {
+            return None;
+        };
+        // `[b, NULL, obj, name, value]`, or `[b, obj, name, value]`.
+        let null = matches!(&*at.add(1), Object::Unbound);
+        let r = 1 + usize::from(null);
+        if !std::ptr::eq(Rc::as_ptr(b), site.f) || lenu != start + r + 3 {
+            return None;
+        }
+        let (Object::Instance(inst), Object::Str(name)) = (&*at.add(r), &*at.add(r + 1)) else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.c_body.get() != 0
+            || cls.is_super_proxy_type()
+            || crate::object::exotic_str_keys_possible()
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let Some(Object::Property(prop)) = cls.lookup(name) else {
+            return None;
+        };
+        // SAFETY: GIL-serialized raw read of the setter cell; the clone is
+        // taken before anything else runs.
+        let Object::Function(f) = &*prop.fset.as_ptr() else {
+            return None;
+        };
+        let f = f.clone();
+        drop(prop);
+        {
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let fc = &*f.code.as_ptr();
+            if fc.arg_count < 2 || fc.is_generator || fc.is_coroutine || fc.is_async_generator {
+                return None;
+            }
+        }
+        // The call becomes `[f, obj, value]`.
+        let bobj = at.read();
+        let obj = at.add(r).read();
+        let nobj = at.add(r + 1).read();
+        let value = at.add(r + 2).read();
+        at.write(Object::Function(f));
+        at.add(1).write(obj);
+        at.add(2).write(value);
+        let dsite = &mut *(site.direct as *mut DirectSite);
+        match direct_call_out(
+            s,
+            pc,
+            start,
+            start + 3,
+            dsite,
+            Some(records::MethodOp::Nothing),
+        ) {
+            None => {
+                // Back as they were.
+                let f = at.read();
+                let obj = at.add(1).read();
+                let value = at.add(2).read();
+                at.write(bobj);
+                if null {
+                    at.add(1).write(Object::Unbound);
+                }
+                at.add(r).write(obj);
+                at.add(r + 1).write(nobj);
+                at.add(r + 2).write(value);
+                if let Object::Function(f) = &f {
+                    let fc = f.code();
+                    if let Some(ext) = crate::code_vm_ext(&fc) {
+                        ext.frame_jit
+                            .warm_switched(&fc, ext, fc.varnames.len().max(2));
+                    }
+                }
+                drop(f);
+                None
+            }
+            Some(0) => {
+                drop(bobj);
+                drop(nobj);
+                // (The setter's result, which the call doesn't give.)
+                let v = at.replace(Object::None);
+                (*s.interp).release(v);
+                s.len = start + 1;
+                Some(0)
+            }
+            Some(r) => {
+                drop(bobj);
+                drop(nobj);
+                Some(r)
+            }
+        }
     }
 }
 
@@ -39939,6 +40195,7 @@ impl<'a> Lower<'a> {
             class_poly_next: Cell::new(0),
             builtin_attr: std::cell::RefCell::new(None),
             prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
+            no_prop: [const { Cell::new(0) }; 2],
             prop_tag: [const { Cell::new(0) }; PROP_LEAVES],
             enum_memo: Cell::new((0, 0, std::ptr::null(), std::ptr::null(), 0)),
             descr_memo: Cell::new((
@@ -41647,6 +41904,12 @@ impl<'a> Lower<'a> {
                         && !f.binds_instance
                         && matches!(f.name, "repr" | "abs" | "iter" | "format" | "hash" | "next"))
                     || f.name == METHODCALLER_CALL)
+            // `object.__setattr__(obj, name, value)` calls a property's
+            // Python setter directly (see `setattr_direct`).
+            || (f.binds_instance
+                && f.name == "__setattr__"
+                && matches!(argc, 2 | 3)
+                && crate::builtin_types::is_object_setattr(&f))
         {
             let d: Box<DirectSite> = Box::default();
             let at = std::ptr::from_ref::<DirectSite>(&d) as usize;

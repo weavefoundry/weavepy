@@ -3156,6 +3156,14 @@ impl TypeObject {
         default
     }
 
+    /// [`Self::setattr_is_default`] already answered `false` for this
+    /// type: one load, for a store that only wants to skip its plain
+    /// lanes.
+    #[inline(always)]
+    pub(crate) fn setattr_known_overridden(&self) -> bool {
+        self.setattr_kind.get() == 2
+    }
+
     /// Do instances of this type carry a `__del__` finalizer anywhere in
     /// their MRO? Cached (see [`TypeObject::has_del`]) so the per-instance
     /// `Drop` safety net pays an MRO walk at most once per type, then a

@@ -3207,8 +3207,9 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
     /// `object.__setattr__(obj, name, value)`'s leaf half (see
     /// `leaf_builtins::register_fast`), for the stores the default
     /// `__setattr__` makes without running any code: a plain instance's
-    /// own attribute in its split dict (where the class holds nothing that
-    /// would intercept the name) or a writable `__slots__` member. What a
+    /// own attribute in its split dict or its real dictionary (where the
+    /// class holds nothing that would intercept the name) or a writable
+    /// `__slots__` member. What a
     /// frozen dataclass's `__init__` pays per field. `None` leaves the
     /// rest to the full store.
     fn object_setattr_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -3257,6 +3258,27 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                         drop(old);
                         Some(Ok(Object::None))
                     }
+                    // An instance with a real dictionary (its `__dict__`
+                    // was taken, as a `Mock`'s `__init__` takes it): the
+                    // store is that dictionary's, as the full store makes
+                    // it.
+                    Err(value)
+                        if inst.dict.published().is_some()
+                            && !crate::gil::free_threading_enabled() =>
+                    {
+                        let old = {
+                            let mut dict = inst.dict_cell().try_borrow_mut().ok()?;
+                            let dict = &mut *dict;
+                            let dict = if value.is_gc_atomic() {
+                                dict.map_mut_atomic_store()
+                            } else {
+                                &mut **dict
+                            };
+                            dict.insert(DictKey(Object::Str(key)), value)
+                        };
+                        drop(old);
+                        Some(Ok(Object::None))
+                    }
                     Err(_) => None,
                 }
             }
@@ -3270,6 +3292,10 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         call_kw: None,
     });
     crate::leaf_builtins::register_fast(&setattr, object_setattr_fast);
+    OBJECT_SETATTR.store(
+        Rc::as_ptr(&setattr) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__setattr__")),
         Object::Builtin(setattr),
@@ -4821,6 +4847,16 @@ fn syntax_basename(filename: &Object) -> String {
 /// The address of `BaseException.__init__`'s builtin (see [`exc_init`]),
 /// for compiled code's lane (`frame_jit::h_call_native`).
 static EXC_INIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The address of `object.__setattr__`'s builtin, for compiled code's
+/// lane (`frame_jit::setattr_direct`).
+static OBJECT_SETATTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `f` is `object.__setattr__`'s builtin.
+#[inline]
+pub(crate) fn is_object_setattr(f: &Rc<crate::BuiltinFn>) -> bool {
+    Rc::as_ptr(f) as usize == OBJECT_SETATTR.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether `f` is `BaseException.__init__`'s builtin.
 #[inline]

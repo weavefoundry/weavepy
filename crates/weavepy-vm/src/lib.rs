@@ -9660,9 +9660,20 @@ impl Interpreter {
         // as an activation instead).
         let result = match (done.new_init.take(), result) {
             (Some(ni), Ok(made)) => {
-                let NewInit { ty, plan, mut ops } = *ni;
-                let r = self.init_constructed(&ty, &plan, made, &ops[1..], &[]);
+                let NewInit {
+                    ty,
+                    plan,
+                    mut ops,
+                    mut kw,
+                    names: _,
+                } = *ni;
+                let kwargs = new_init_kwargs(&kw);
+                let r = self.init_constructed(&ty, &plan, made, &ops[1..], &kwargs);
+                drop(kwargs);
                 for v in ops.drain(..) {
+                    self.release(v);
+                }
+                for (_, v) in kw.drain(..) {
                     self.release(v);
                 }
                 r
@@ -9702,6 +9713,10 @@ impl Interpreter {
             (Some(MethodOp::Str), Ok(v)) => str_result(v),
             (Some(MethodOp::Repr), Ok(v)) => repr_result(v),
             (Some(MethodOp::Hash), Ok(v)) => self.normalize_hash_result(v),
+            (Some(MethodOp::Nothing), Ok(v)) => {
+                self.release(v);
+                Ok(Object::None)
+            }
             (Some(MethodOp::HasAttr), Ok(v)) => {
                 self.release(v);
                 Ok(Object::Bool(true))
@@ -17268,6 +17283,14 @@ impl Interpreter {
                                             len = callee_at + 1;
                                             last = pc;
                                             pc += 1;
+                                            // (A value the call displaced or
+                                            // an operand that died with it
+                                            // is finalized before the next
+                                            // instruction: `object.__setattr__(
+                                            // h, "held", None)` ran the old
+                                            // value's `__del__` at the next
+                                            // call or back edge.)
+                                            after_release!();
                                             continue;
                                         }
                                         Some(Err(e)) => {
@@ -17308,6 +17331,7 @@ impl Interpreter {
                             len = callee_at + 1;
                             last = pc;
                             pc += 1;
+                            after_release!();
                             continue;
                         }
                         // `next(gen)`: the generator resumes inline, as for
@@ -23524,6 +23548,11 @@ impl Interpreter {
             return false;
         }
         let plan = self.instance_plan(&ty);
+        // A class with a plain Python `__new__`.
+        if let Some(Object::Function(new_f)) = &plan.user_new {
+            let new_f = new_f.clone();
+            return self.core_new_user_kw(sw, pc, callee_slot, &ty, &plan, &new_f, positional, kw);
+        }
         let Some((init, code)) = plan.lean_init.as_ref() else {
             return false;
         };
@@ -24254,6 +24283,8 @@ impl Interpreter {
             ty: ty.clone(),
             plan: plan.clone(),
             ops,
+            kw: Vec::new(),
+            names: Object::None,
         }));
         let callee: *mut Frame = &raw mut *act.frame;
         // SAFETY: as above.
@@ -24276,20 +24307,245 @@ impl Interpreter {
         ni: NewInit,
         made: Object,
     ) -> Option<Result<Object, RuntimeError>> {
-        let NewInit { ty, plan, mut ops } = ni;
+        let NewInit {
+            ty,
+            plan,
+            mut ops,
+            mut kw,
+            names: _,
+        } = ni;
         let result = match made {
             inst @ Object::Instance(_)
                 if !plan.init_from_object
                     && matches!(&inst, Object::Instance(i) if std::ptr::eq(i.cls_raw(), Rc::as_ptr(&ty))) =>
             {
-                self.core_push_init(sw, pc, &plan, inst, &mut ops)
+                if kw.is_empty() {
+                    self.core_push_init(sw, pc, &plan, inst, &mut ops)
+                } else {
+                    self.core_push_init_kw(sw, pc, &plan, inst, &ops, &kw)
+                }
             }
-            made => Some(self.init_constructed(&ty, &plan, made, &ops[1..], &[])),
+            made => {
+                let kwargs = new_init_kwargs(&kw);
+                Some(self.init_constructed(&ty, &plan, made, &ops[1..], &kwargs))
+            }
         };
         for v in ops.drain(..) {
             self.release(v);
         }
+        for (_, v) in kw.drain(..) {
+            self.release(v);
+        }
         result
+    }
+
+    /// [`Self::core_push_init`] for a constructor call with keywords
+    /// (`ops[0]` the class, then the positional arguments; `kw` the
+    /// keywords): bound as the generic binder would
+    /// ([`Self::lean_bind_keywords`]), the arguments staying the caller's.
+    fn core_push_init_kw(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+        plan: &Rc<crate::types::InstancePlan>,
+        inst: Object,
+        ops: &[Object],
+        kw: &[(Object, Object)],
+    ) -> Option<Result<Object, RuntimeError>> {
+        let lean = match &plan.init_fn {
+            Some(Object::Function(init)) => {
+                let code = init.code();
+                (!code.is_generator
+                    && !code.is_coroutine
+                    && !code.is_async_generator
+                    && code.cellvars.is_empty()
+                    && code.arg_count != 0
+                    && Self::lean_code_ok(&code)
+                    && init.lean_cells_ref(&code).is_some()
+                    && !(init.defaults_maybe_overridden()
+                        && (init.slot("__defaults__").is_some()
+                            || init.slot("__kwdefaults__").is_some())))
+                .then(|| (init.clone(), code))
+            }
+            _ => None,
+        };
+        let bound = lean.and_then(|(init, code)| {
+            let act = self.inline_slot();
+            // SAFETY: a parked slot's locals storage is its own, and empty.
+            let locals = unsafe { act.frame.locals.storage() };
+            let bound = Self::lean_bind_keywords(
+                &init,
+                &code,
+                std::slice::from_ref(&inst),
+                &ops[1..],
+                kw.iter().map(|(k, v)| (k, v)),
+                locals,
+            );
+            match (bound, crate::recursion::enter_with(sw.depth_cell)) {
+                (Some(()), crate::recursion::Enter::Ok(guard)) => Some((init, code, act, guard)),
+                _ => {
+                    locals.clear();
+                    self.inline_unslot(act);
+                    None
+                }
+            }
+        });
+        let Some((init, code, act, guard)) = bound else {
+            let cls = match &inst {
+                Object::Instance(i) => i.cls(),
+                _ => unreachable!("an instance of the class"),
+            };
+            let kwargs = new_init_kwargs(kw);
+            return Some(self.init_constructed(&cls, plan, inst, &ops[1..], &kwargs));
+        };
+        let Some(cells) = init.lean_cells_ref(&code) else {
+            unreachable!("checked above");
+        };
+        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+        // SAFETY: as above.
+        let locals = unsafe { act.frame.locals.storage() };
+        fill_unbound(locals, code.varnames.len());
+        let mut tmp = None;
+        // SAFETY: see `CoreSwitch`; the caller's frame is synced, past the
+        // call (its operands gone).
+        let mut act = unsafe {
+            let depth = (*sw.inl).len();
+            let (frame, _, shell) = sw.activation(depth, &mut tmp);
+            self.inline_bind_cells(
+                &mut *frame,
+                &mut *shell.cast::<QuietShell<'_>>(),
+                pc,
+                act,
+                code,
+                Object::Function(init),
+                guard,
+                cells,
+            )
+        };
+        act.init_inst = Some(inst);
+        let callee: *mut Frame = &raw mut *act.frame;
+        // SAFETY: as above.
+        unsafe { push_fast(&mut *sw.inl, act) };
+        sw.cur = callee;
+        sw.scratch = usize::MAX;
+        sw.last = &raw mut sw.scratch;
+        None
+    }
+
+    /// [`Self::core_new_bind_class`] for a class `ty` whose `__new__` is
+    /// the plain Python function `new_f` (`Call((args, kwargs), two=True)`
+    /// of a tuple subclass, a path class called with keywords):
+    /// `new_f(ty, *positional, **kw)` as an inline activation made the
+    /// running one, bound as the generic binder would, its result going
+    /// on to the class's `__init__` with the same arguments (see
+    /// [`Self::core_new_finish`]). Such a call left for the full handler,
+    /// which bound both functions through the generic binder: 10,700
+    /// instructions against CPython's 4,200. `false` touches nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn core_new_user_kw<'a>(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+        callee_slot: usize,
+        ty: &Rc<TypeObject>,
+        plan: &Rc<crate::types::InstancePlan>,
+        new_f: &Rc<crate::object::PyFunction>,
+        positional: &'a [Object],
+        kw: &mut dyn Iterator<Item = (&'a Object, &'a Object)>,
+    ) -> bool {
+        // (The shapes `instantiate` treats before or around `__new__`: see
+        // `core_new_user`.)
+        if plan.abstract_error.is_some()
+            || !matches!(
+                plan.native,
+                crate::types::NativeKind::Plain | crate::types::NativeKind::Value { .. }
+            )
+            || plan.seeds_exception_args
+            || ty.is_type_subclass()
+            || ty.native_kind.get() != 0
+            || ty.lazy_ctor.get() != 0
+            || ty.native_ext.get().is_some()
+        {
+            return false;
+        }
+        let code = new_f.code();
+        if code.is_generator
+            || code.is_coroutine
+            || code.is_async_generator
+            || !Self::lean_code_ok(&code)
+            || (new_f.defaults_maybe_overridden()
+                && (new_f.slot("__defaults__").is_some() || new_f.slot("__kwdefaults__").is_some()))
+            || !Self::call_cells_ok(new_f, &code)
+        {
+            return false;
+        }
+        let kws: Vec<(Object, Object)> = kw.map(|(k, v)| (k.clone(), v.clone())).collect();
+        if kws.iter().any(|(k, _)| !matches!(k, Object::Str(_))) {
+            return false;
+        }
+        let cls_obj = Object::Type(ty.clone());
+        let act = self.inline_slot();
+        // SAFETY: a parked slot's locals storage is its own, and empty.
+        let locals = unsafe { act.frame.locals.storage() };
+        let bound = Self::lean_bind_keywords(
+            new_f,
+            &code,
+            std::slice::from_ref(&cls_obj),
+            positional,
+            kws.iter().map(|(k, v)| (k, v)),
+            locals,
+        );
+        let guard = match (bound, crate::recursion::enter_with(sw.depth_cell)) {
+            (Some(()), crate::recursion::Enter::Ok(guard)) => guard,
+            _ => {
+                locals.clear();
+                self.inline_unslot(act);
+                return false;
+            }
+        };
+        // Committed: the class and the arguments stay in the record
+        // `__init__` takes them from; the call's operands leave the stack,
+        // as the full call handler releases them once the parameters are
+        // bound.
+        fill_unbound(locals, code.varnames.len());
+        let mut ops: Vec<Object> = Vec::with_capacity(positional.len() + 1);
+        ops.push(cls_obj);
+        ops.extend(positional.iter().cloned());
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here (`positional` isn't read again).
+        let frame = unsafe { &mut *sw.cur };
+        self.release_call_operands(&mut frame.stack, callee_slot);
+        frame.pc = pc as u32 + 1;
+        let mut tmp = None;
+        // SAFETY: see `CoreSwitch`; the caller's frame is synced, past the
+        // call (its operands gone).
+        let mut act = unsafe {
+            let depth = (*sw.inl).len();
+            let (frame, _, shell) = sw.activation(depth, &mut tmp);
+            self.inline_bind(
+                &mut *frame,
+                &mut *shell.cast::<QuietShell<'_>>(),
+                pc,
+                act,
+                code,
+                Object::Function(new_f.clone()),
+                guard,
+            )
+        };
+        act.new_init = Some(Box::new(NewInit {
+            ty: ty.clone(),
+            plan: plan.clone(),
+            ops,
+            kw: kws,
+            names: Object::None,
+        }));
+        let callee: *mut Frame = &raw mut *act.frame;
+        // SAFETY: as above.
+        unsafe { push_fast(&mut *sw.inl, act) };
+        sw.cur = callee;
+        sw.scratch = usize::MAX;
+        sw.last = &raw mut sw.scratch;
+        true
     }
 
     /// [`Self::core_new_user`]'s `__init__` of `inst`, a fresh instance of
@@ -29459,6 +29715,44 @@ impl Interpreter {
         r
     }
 
+    /// A property getter's body evaluated as a pure leaf over its receiver
+    /// (see [`Self::pure_leaf_eval`]), its other positional parameters
+    /// taking the function's defaults (`def _get(self, name=name,
+    /// _the_name=_the_name)`, the closure-free spelling of
+    /// `unittest.mock`'s delegating properties). `None` has done nothing.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn leaf_getter_eval(
+        &self,
+        code: &CodeObject,
+        f: &crate::object::PyFunction,
+        recv: *const Object,
+    ) -> Option<Object> {
+        let nargs = code.arg_count as usize;
+        if nargs == 1 {
+            return self.pure_leaf_eval::<false, false>(code, f, &[recv]);
+        }
+        let defs = &f.defaults;
+        if nargs == 0
+            || nargs > 6
+            || code.kwonly_count != 0
+            || code.has_varkeywords
+            || defs.len() < nargs - 1
+            || f.defaults_maybe_overridden()
+        {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null::<Object>(); 6];
+        ptrs[0] = recv;
+        for (p, d) in ptrs[1..nargs]
+            .iter_mut()
+            .zip(&defs[defs.len() - (nargs - 1)..])
+        {
+            *p = d;
+        }
+        self.pure_leaf_eval::<false, false>(code, f, &ptrs[..nargs])
+    }
+
     /// [`Self::pure_leaf_eval`] (with `effect`, of an effect leaf) at
     /// recursion depth `depth`: a warm callee's compiled plan is entered
     /// directly (see [`Self::leaf_site_native`]). The one copy every
@@ -33822,9 +34116,11 @@ impl Interpreter {
     /// The class's part of [`Self::plain_store_class`], settled per class
     /// version.
     fn plain_store_verdict(cls: &TypeObject, name: &str) -> bool {
+        // (A class's own `__getattribute__` has no part in a store:
+        // `unittest.mock`'s `_Call` has one, and each store of its
+        // `__init__` left compiled code.)
         cls.memo_verdict(crate::types::Verdict::PlainStore, name, || {
-            Self::default_getattribute(cls)
-                && !cls.flags.is_builtin
+            !cls.flags.is_builtin
                 && cls.setattr_is_default()
                 && !cls.forbids_dict
                 && !(name.starts_with("__") && name != "__doc__")
@@ -42736,9 +43032,14 @@ impl Interpreter {
             return None;
         }
         // The site remembers a property's getter for the next read (see
-        // `leaf_site_getter`).
+        // `leaf_site_getter`). (Not for a class with a `__getattr__` hook:
+        // the lanes that run the slot's getter as an activation of its
+        // own can't hand the hook the getter's `AttributeError`, and such
+        // a read raised it past the hook.)
         if let (Some(p), Some(slot)) = (&property, code_method_slot(code, cache_pc)) {
-            slot.set_getter(cls.attr_version.get(), p, &f, &fcode);
+            if !cls.dunder(crate::types::Dunder::GetAttr).present() {
+                slot.set_getter(cls.attr_version.get(), p, &f, &fcode);
+            }
         }
         // Warm the existing tiny-return classification. A cold error branch
         // may prevent whole-body leaf admission, but the evaluator can still
@@ -69783,6 +70084,80 @@ impl Interpreter {
         }
     }
 
+    /// The `LOAD_ATTR` at `pc` of `sw`'s synced running activation when it
+    /// reads a `property` with a Python getter off an instance whose class
+    /// has a `__getattr__` hook: the getter is called here, and the hook
+    /// answers its `AttributeError` (which is why it can't run as an
+    /// inline activation), where the read went through every lane of the
+    /// full handler to reach the same call. `None` touched nothing.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn core_hooked_property(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+    ) -> Option<Result<(), RuntimeError>> {
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here.
+        let frame = unsafe { &mut *sw.cur };
+        let name_idx = frame.code.instructions[pc].arg;
+        let Some(Object::Instance(inst)) = frame.stack.last() else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.c_body.get() != 0
+            || cls.native_kind.get() != 0
+            || crate::object::exotic_str_keys_possible()
+            || !cls.dunder(crate::types::Dunder::GetAttr).present()
+        {
+            return None;
+        }
+        let LeafAttr::Property(prop) =
+            Self::leaf_resolve_instance_attr(&frame.code, inst, name_idx)?
+        else {
+            return None;
+        };
+        // SAFETY: GIL-serialized raw read of the getter cell; the clone is
+        // taken before anything else runs.
+        let Object::Function(f) = (unsafe { &*prop.fget.as_ptr() }) else {
+            return None;
+        };
+        let f = f.clone();
+        // Committed.
+        let recv = frame.stack.pop()?;
+        frame.pc = pc as u32 + 1;
+        let pending = self.core_pending_enter(sw, frame, pc);
+        let r = match self.call_pure_leaf_with(&f, Some(&recv), &[]) {
+            Some(v) => Ok(v),
+            None => self.call_python(&f, std::slice::from_ref(&recv), &[]),
+        };
+        let r = match r {
+            Err(e) if self.is_attribute_error(&e) => {
+                // SAFETY: as above (the frame stays put while it waits).
+                let frame = unsafe { &*sw.cur };
+                let hook = match &recv {
+                    Object::Instance(inst) => inst.cls().lookup("__getattr__"),
+                    _ => None,
+                };
+                match (hook, frame.code.names.get(name_idx as usize)) {
+                    (Some(hook), Some(name)) => {
+                        let name = name.clone();
+                        self.call_getattr_hook(&recv, hook, &name)
+                    }
+                    _ => Err(e),
+                }
+            }
+            other => other,
+        };
+        self.core_pending_exit(sw, pending);
+        self.release(recv);
+        Some(r.map(|v| {
+            // SAFETY: as above.
+            let frame = unsafe { &mut *sw.cur };
+            frame.stack.push(v);
+        }))
+    }
+
     /// [`Self::load_attr_step`] of the `LOAD_ATTR` at `pc` of `sw`'s synced
     /// running activation, which waits on the pending list meanwhile (the
     /// load may run Python code: a property, a descriptor, `__getattr__`).
@@ -69834,6 +70209,13 @@ impl Interpreter {
             && self.core_attr_hook(sw)
         {
             return Ok(());
+        }
+        // A property of a class with a `__getattr__` hook, which no inline
+        // activation can serve: its getter called now.
+        if frame.code.instructions[pc].op == OpCode::LoadAttr && !frame_field {
+            if let Some(r) = self.core_hooked_property(sw, pc) {
+                return r;
+            }
         }
         // A property's or a Python data descriptor's getter runs as an
         // inline activation, as the core loop's own arm runs it.
@@ -92721,6 +93103,10 @@ pub(crate) enum MethodOp {
     /// its result is the loop's next item, and a `StopIteration` it raises
     /// ends the loop, as the adapter's exhaustion does.
     ForIter,
+    /// A property's Python setter called for `object.__setattr__(obj,
+    /// name, value)` (see `frame_jit::setattr_direct`): the call's result
+    /// is `None`.
+    Nothing,
 }
 
 /// A `__str__` result `r` as `str(obj)` takes it: a string (a `str`
@@ -92966,6 +93352,23 @@ struct NewInit {
     ty: Rc<TypeObject>,
     plan: Rc<crate::types::InstancePlan>,
     ops: Vec<Object>,
+    /// The call's keywords (names, all strings, and values), which
+    /// `__init__` takes too (see `Interpreter::core_new_user_kw`).
+    kw: Vec<(Object, Object)>,
+    /// The `CALL_KW`'s names tuple when the keywords are its own, in its
+    /// order (compiled code binds `__init__` through the permutation it
+    /// finds for the tuple); `None` otherwise.
+    names: Object,
+}
+
+/// A [`NewInit`]'s keywords as the full call takes them.
+fn new_init_kwargs(kw: &[(Object, Object)]) -> Vec<(String, Object)> {
+    kw.iter()
+        .filter_map(|(k, v)| match k {
+            Object::Str(s) => Some((s.to_string(), v.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The levels of a collapsed `yield from` chain (see
@@ -103551,12 +103954,36 @@ fn fusion_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_NO_FUSE").is_none())
 }
 
+/// How many code objects' VM extensions have been dropped (see
+/// [`code_drops`]).
+static CODE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A count that moves whenever a code object that has run is dropped: a
+/// memo keyed by the address of a code object, or of a constant in one,
+/// takes it into its key, so that no entry is read for whatever was
+/// allocated at that address afterwards.
+#[inline(always)]
+pub(crate) fn code_drops() -> u64 {
+    CODE_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Moves [`code_drops`] as the extension that holds it drops.
+struct CodeDropMark;
+
+impl Drop for CodeDropMark {
+    fn drop(&mut self) {
+        CODE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// RFC 0061 (WS2a): the per-code-object materialized constant table,
 /// living in the code object's [`weavepy_compiler::VmExt`] slot. Built
 /// once on first access; `LOAD_CONST` becomes an indexed `Object` clone
 /// instead of a per-execution `Constant` deep-clone (string constants
 /// allocated twice per execution before this).
 struct CodeConstObjects {
+    /// (First, so that it drops before the constants do.)
+    _drop: CodeDropMark,
     objects: Box<[Object]>,
     /// The local slot of each `co_cellvars` entry that is an argument, whose
     /// value moves into its cell as a call starts, `u32::MAX` for the others
@@ -109864,6 +110291,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 })
                 .collect();
             CodeConstObjects {
+                _drop: CodeDropMark,
                 objects: code
                     .constants
                     .iter()
