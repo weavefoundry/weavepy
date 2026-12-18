@@ -1415,13 +1415,26 @@ impl Slot {
         self.published(code, compiled);
         if let Some(t0) = t0 {
             eprintln!(
-                "frame jit: {} compiled: {} ({} instructions, {:?})",
+                "frame jit: {} compiled: {} ({} instructions, {:?}) at {:#x}",
                 code.qualname,
                 compiled,
                 code.instructions.len(),
-                t0.elapsed()
+                t0.elapsed(),
+                self.cur_addr()
             );
         }
+    }
+
+    /// Where the newest native code starts (`0`, none), for the
+    /// statistics' compile lines: a profiler that names compiled code by
+    /// its address can be read against them.
+    fn cur_addr(&self) -> usize {
+        let p = self.cur.load(Ordering::Acquire);
+        if p.is_null() {
+            return 0;
+        }
+        // SAFETY: a published `Native` lives as long as the slot does.
+        unsafe { (*p).func as usize }
     }
 
     /// The compile a worker took (see [`background::submit`]): published
@@ -1447,11 +1460,12 @@ impl Slot {
         self.published(code, compiled);
         if let Some(t0) = t0 {
             eprintln!(
-                "frame jit: {} compiled: {} ({} instructions, {:?})",
+                "frame jit: {} compiled: {} ({} instructions, {:?}) at {:#x}",
                 code.qualname,
                 compiled,
                 code.instructions.len(),
-                t0.elapsed()
+                t0.elapsed(),
+                self.cur_addr()
             );
         }
     }
@@ -2965,13 +2979,31 @@ unsafe extern "C" fn h_kernel_done(st: *mut State, site: *const CallSite, from: 
     0
 }
 
-unsafe extern "C" fn h_pop(slot: *mut Object) -> u32 {
-    // SAFETY: the code passes an initialized stack slot.
+/// A `POP_JUMP_IF_NONE`'s or `POP_JUMP_IF_NOT_NONE`'s release of the heap
+/// value it tested, at the site's slot (the site's local field is the pc
+/// the jump goes on at for a value that isn't `None`): `0` released, or a
+/// status (see [`LEFT_INTERP`]): the value still on the stack at the
+/// jump, or released with a finalizer queued (`if make() is None` of a
+/// temporary only the test held), which runs before the instruction the
+/// jump goes on at.
+unsafe extern "C" fn h_pop_jump(st: *mut State, site: SlotWord) -> u32 {
+    // SAFETY: the code passes its live state and a site whose stack slot is
+    // initialized.
     unsafe {
-        if !droppable(&*slot) {
-            return 1;
+        let at = (*st).stack.add(site.slot());
+        if plain_release(&*at) {
+            return 0;
         }
-        crate::drop_hot_at(slot);
+        if !droppable(&*at) {
+            return left(st, site.pc(), site.last(), site.slot() + 1);
+        }
+        crate::drop_hot_at(at);
+        if (*(*st).maybe_dead).get() {
+            (*st).len = site.slot();
+            (*st).pc = site.local();
+            (*st).last = site.pc() as usize;
+            return LEFT_MARKED;
+        }
     }
     0
 }
@@ -18146,7 +18178,10 @@ fn class_poly_put(site: &AttrSite, ver: u64, val: [u64; 2], tag: u32) {
     let binds = val != UNMEMOIZED
         && matches!(
             unsafe { &*std::ptr::from_ref(&val).cast::<Object>() },
-            Object::Function(_) | Object::StaticMethod(_) | Object::ClassMethod(_)
+            Object::Function(_)
+                | Object::StaticMethod(_)
+                | Object::ClassMethod(_)
+                | Object::Builtin(_)
         );
     let entry = ClassPolyEntry {
         ver,
@@ -18244,6 +18279,13 @@ unsafe fn class_poly_hit(
         Object::ClassMethod(w) => Object::BoundMethod(Rc::new(
             crate::object::BoundMethod::py_method(Object::Type(inst.cls()), w.func()),
         )),
+        // (A native class's method, as its descriptor binds it: a lock's
+        // `__exit__` read through `self._lock`, which holds a `Lock` in
+        // one `Condition` and an `RLock` in the next.)
+        Object::Builtin(_) => Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(
+            recv.clone(),
+            crate::clone_hot(&v),
+        ))),
         _ => crate::clone_hot(&v),
     })
 }
@@ -18350,6 +18392,19 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
             }
             (Some(w @ Object::StaticMethod(sm)), _) if sm.func().is_same(v) => w,
             (Some(w @ Object::ClassMethod(_)), Object::BoundMethod(_)) => w,
+            // A native method the class's own descriptor bound to this
+            // instance (see `inst_builtin_bound`, which remembers one
+            // class's for the site).
+            (Some(w @ Object::Builtin(b)), Object::BoundMethod(bm))
+                if b.binds_instance
+                    && crate::native_call_ic_safe(b.name)
+                    && !bm.redispatch_descriptor
+                    && matches!(&bm.function, Object::Builtin(g) if Rc::ptr_eq(b, g))
+                    && matches!(&bm.receiver, Object::Instance(r)
+                        if std::ptr::eq(Rc::as_ptr(r), inst)) =>
+            {
+                w
+            }
             _ => return,
         };
         // SAFETY: as below.
@@ -23469,7 +23524,11 @@ unsafe extern "C" fn h_call_ctor(
                 }
             }
         }
-        if ctor_store_init(s, &*code, pc as usize, argc, len as usize) {
+        let seen = !matches!(
+            (&*code).caches.get(pc as u32),
+            weavepy_compiler::InlineCache::Empty
+        );
+        if ctor_store_init(s, seen, argc, len as usize) {
             return 0;
         }
         // (The site's first execution specializes it.)
@@ -23524,17 +23583,11 @@ unsafe fn type_of_call(st: &mut State, start: usize) -> bool {
 ///
 /// # Safety
 ///
-/// As `h_call`'s, for the `CALL` at `pc` of `argc` arguments atop a
-/// `len`-deep stack.
+/// As `h_call`'s, for a `CALL` of `argc` arguments atop a `len`-deep
+/// stack; `seen` says the site has run before (its first execution
+/// specializes it).
 #[inline(always)]
-unsafe fn ctor_store_init(
-    st: &mut State,
-    code: &CodeObject,
-    pc: usize,
-    argc: usize,
-    len: usize,
-) -> bool {
-    use weavepy_compiler::InlineCache as IC;
+unsafe fn ctor_store_init(st: &mut State, seen: bool, argc: usize, len: usize) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         let start = len - argc - 2;
@@ -23560,7 +23613,7 @@ unsafe fn ctor_store_init(
             return false;
         }
         // (The rest of the checks `core_new_n` makes first.)
-        if matches!(code.caches.get(pc as u32), IC::Empty)
+        if !seen
             || interp.lean_snapshot() != Some(st.snap_gen)
             || !interp.inline_calls_ok()
             || crate::stdlib::tracemalloc_real::is_tracking()
@@ -23752,7 +23805,8 @@ unsafe extern "C" fn h_call_site(
         } else if crate::stdlib::functools_mod::is_lru_wrapper(callee) {
             return h_call_instance(st, code, ext, pc_argc, len, site);
         } else if crate::stdlib::functools_mod::is_partial_exact(callee) {
-            if let Some(r) = partial_here(st, len as usize - argc - 2, argc) {
+            let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+            if let Some(r) = partial_here(st, pc, len as usize - argc - 2, argc, site) {
                 return r;
             }
         } else if let (Object::Builtin(b), 1) = (callee, argc) {
@@ -23837,17 +23891,34 @@ unsafe fn gen_step_here(st: *mut State, pc: usize, start: usize) -> Option<u32> 
     }
 }
 
-/// `p(args)` of a placeholder-free `functools.partial` (the callee at
-/// `start`, its self slot empty) whose function is a warm pure leaf: its
-/// evaluation over the stored arguments and the call's, where they stand,
-/// the result in the callee's slot (see `Interpreter::call_partial_leaf`).
-/// The call otherwise went through the general helper's lanes, the
-/// instance's unwrapping and the core loop's call before reaching the
-/// same evaluation (1,400 instructions against CPython's 860 for
-/// `partial(f, 1, 2)(3)`). `None` touched nothing.
+/// `p(args)` at the `CALL` at `pc` of a placeholder-free
+/// `functools.partial` (the callee at `start`, its self slot empty, `argc`
+/// arguments), from one read of its fields. A function that is a warm
+/// pure leaf (or a method bound to one) is evaluated over the stored
+/// arguments and the call's, where they stand, the result in the callee's
+/// slot (see `Interpreter::partial_leaf_with`); a native function runs
+/// its keyword half over stored keywords (`partial(round, ndigits=2)`,
+/// see `Interpreter::partial_native_kw_with`) or its leaf call. The call
+/// otherwise went through the general helper's lanes, the instance's
+/// unwrapping and the core loop's call before reaching the same
+/// evaluation (1,400 instructions against CPython's 860 for
+/// `partial(f, 1, 2)(3)`). Any other Python target with no stored
+/// keywords runs as a `CALL` of it would ([`partial_run`]). `None`
+/// touched nothing.
+///
+/// # Safety
+///
+/// `argc + 2` operand slots from `start`, with room up to `st.cap`;
+/// `site` is the instruction's own cache.
 #[inline(never)]
-unsafe fn partial_here(st: *mut State, start: usize, argc: usize) -> Option<u32> {
-    // SAFETY: the caller's contract: `argc + 2` operand slots from `start`.
+unsafe fn partial_here(
+    st: *mut State,
+    pc: usize,
+    start: usize,
+    argc: usize,
+    site: *mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
     unsafe {
         let s = &mut *st;
         let base = s.stack;
@@ -23855,23 +23926,248 @@ unsafe fn partial_here(st: *mut State, start: usize, argc: usize) -> Option<u32>
         let (Object::Instance(inst), Object::Unbound) = (&ops[0], &ops[1]) else {
             return None;
         };
-        if !Interpreter::instance_calls_partial(inst) || !Interpreter::core_all_droppable(ops) {
+        if !Interpreter::instance_calls_partial(inst) || crate::trace::any_observers_active() {
             return None;
         }
-        // (Else a native function's keyword half over stored keywords:
-        // `partial(round, ndigits=2)`, see
-        // `Interpreter::partial_native_kw`.)
-        let r = match (*s.interp).call_partial_leaf(inst, &ops[2..]) {
-            Some(r) => r,
-            None => match Interpreter::partial_native_kw(inst, &ops[2..]) {
-                Some(r) => r,
-                None => (*s.interp).partial_native_pos(inst, &ops[2..], Some)?,
-            },
+        // (The fields stay where they are while nothing runs: the lanes
+        // below read them in place.)
+        let (func, stored, kw) =
+            crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+                Some((
+                    std::ptr::from_ref(func),
+                    std::ptr::from_ref(stored),
+                    std::ptr::from_ref(kw),
+                ))
+            })?;
+        let (func, stored, kw) = (&*func, &*stored, &*kw);
+        let interp = &*s.interp;
+        let droppable = Interpreter::core_all_droppable(ops);
+        let r = match func {
+            Object::Function(_) | Object::BoundMethod(_) => {
+                let depth = (*s.depth_cell).get();
+                let leaf = if droppable
+                    && interp.inline_calls_ok()
+                    && depth < crate::recursion::recursion_limit()
+                {
+                    interp.partial_leaf_with(func, stored, kw, &ops[2..], depth)
+                } else {
+                    None
+                };
+                match leaf {
+                    Some(r) => r,
+                    None => return partial_run(s, pc, start, argc, inst, &mut *site),
+                }
+            }
+            Object::Type(_) => return partial_run(s, pc, start, argc, inst, &mut *site),
+            _ if droppable => {
+                match Interpreter::partial_native_kw_with(func, stored, kw, &ops[2..]) {
+                    Some(r) => r,
+                    None => interp.partial_native_pos_with(func, stored, kw, &ops[2..], Some)?,
+                }
+            }
+            _ => return None,
         };
         crate::release_run(base.add(start), argc + 2);
         base.add(start).write(r);
         s.len = start + 1;
         Some(0)
+    }
+}
+
+/// What a `functools.partial` with no placeholders and no stored keywords
+/// calls, for the lanes that run its call as its function's
+/// ([`partial_run`], [`spread_partial_pos`]): a plain function, a
+/// method bound to one, or a Python class.
+fn partial_target_ok(func: &Object) -> bool {
+    match func {
+        Object::Function(_) => true,
+        Object::BoundMethod(bm) => {
+            !bm.redispatch_descriptor && matches!(&bm.function, Object::Function(_))
+        }
+        Object::Type(t) => !t.flags.is_builtin,
+        _ => false,
+    }
+}
+
+/// [`partial_here`]'s call of the `functools.partial` `inst` (at `start`,
+/// its self slot empty, `argc` arguments) that stores positional
+/// arguments alone over a plain function, a method bound to one, or a
+/// Python class: the call its `__call__` makes, run as a `CALL` of the
+/// function over the stored arguments and the call's would run (the
+/// stored ones copied in below the call's, a bound method unpacked as a
+/// `CALL` unpacks one): a compiled body entered directly
+/// ([`direct_call`]), a frameless leaf evaluated in place, a class's
+/// `__init__` likewise ([`records::ctor_direct`]). The native `__call__`
+/// built an argument list and made the general call, the function's
+/// frame run by a nested loop (`partial(f, 1)(2)` of a function with a
+/// loop 2,825 instructions against CPython's 1,579, of a bound method
+/// 5,286 against 983, of a class 4,978 against 1,921). A partial this
+/// call holds the last reference to is the general call's (it must
+/// outlive its function's call). `None` left the call as it was.
+///
+/// # Safety
+///
+/// As [`partial_here`]'s; `inst` is the partial in the callee's slot.
+#[inline(never)]
+unsafe fn partial_run(
+    s: &mut State,
+    pc: usize,
+    start: usize,
+    argc: usize,
+    inst: &crate::types::PyInstance,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = s.stack;
+        let (cap, len) = (s.cap, start + 2 + argc);
+        if s.sw.is_null()
+            || !matches!(&*base.add(start), Object::Instance(i) if Rc::strong_count(i) >= 2)
+        {
+            return None;
+        }
+        let (func, k) =
+            crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+                if !kw.is_empty() || len + stored.len() > cap || !partial_target_ok(func) {
+                    return None;
+                }
+                // The stored arguments go in below the call's.
+                let k = stored.len();
+                std::ptr::copy(base.add(start + 2), base.add(start + 2 + k), argc);
+                for (i, v) in stored.iter().enumerate() {
+                    base.add(start + 2 + i).write(v.clone());
+                }
+                Some((func.clone(), k))
+            })?;
+        let new_len = len + k;
+        let (func, recv) = match func {
+            Object::BoundMethod(bm) => (bm.function.clone(), Some(bm.receiver.clone())),
+            f => (f, None),
+        };
+        let had_recv = recv.is_some();
+        let partial = base.add(start).replace(func);
+        if let Some(r) = recv {
+            base.add(start + 1).write(r);
+        }
+        let r = match &*base.add(start) {
+            Object::Type(_) => {
+                if ctor_store_init(s, true, argc + k, new_len) {
+                    Some(0)
+                } else {
+                    let call = records::CallAt::new(pc, start, argc + k, None);
+                    records::ctor_direct(s, call, new_len)
+                }
+            }
+            Object::Function(f) => {
+                let f: *const crate::object::PyFunction = Rc::as_ptr(f);
+                match direct_call_out(s, pc, start, new_len, site, None) {
+                    Some(r) => Some(r),
+                    None => {
+                        let code: &Rc<CodeObject> = &*(*f).code.as_ptr();
+                        let nargs = argc + k + usize::from(had_recv);
+                        match site_leaf_fits(&*f, code, nargs) {
+                            Some(missing) if leaf_site_call(s, start, new_len, missing) => Some(0),
+                            _ => None,
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+        match r {
+            Some(r) => {
+                // (Not its last reference: a plain decrement.)
+                drop(partial);
+                Some(r)
+            }
+            None => {
+                // The call as it was.
+                drop(base.add(start).replace(partial));
+                if had_recv {
+                    drop(base.add(start + 1).replace(Object::Unbound));
+                }
+                for i in 0..k {
+                    drop(base.add(start + 2 + i).read());
+                }
+                std::ptr::copy(base.add(start + 2 + k), base.add(start + 2), argc);
+                None
+            }
+        }
+    }
+}
+
+/// [`h_call_ex`]'s call of a `functools.partial` that stores positional
+/// arguments alone (see [`partial_run`]) over an exact tuple with no
+/// keywords (`cb(*args)` over an event's callbacks): its function's call
+/// over the stored arguments and the tuple's, as [`spread_leaf`] and
+/// [`spread_direct`] run one (5,083 instructions against CPython's 890
+/// for a leaf, 5,571 against 1,592 for a function with a loop). `None`
+/// touched nothing.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with the four operands from `start`.
+#[inline(never)]
+unsafe fn spread_partial_pos(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let (Object::Instance(inst), Object::Unbound, Object::Tuple(items), Object::Unbound) = (
+            &*base.add(start),
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+            &*base.add(start + 3),
+        ) else {
+            return None;
+        };
+        if st.sw.is_null()
+            || Rc::strong_count(inst) < 2
+            || !Interpreter::instance_calls_partial(inst)
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let (func, all) =
+            crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+                if !kw.is_empty() || !partial_target_ok(func) {
+                    return None;
+                }
+                let all = (!stored.is_empty()).then(|| {
+                    let mut v = Vec::with_capacity(stored.len() + items.len());
+                    v.extend(stored.iter().cloned());
+                    v.extend(items.iter().cloned());
+                    Object::new_tuple(v)
+                });
+                Some((func.clone(), all))
+            })?;
+        let partial = base.add(start).replace(func);
+        let spread = all.map(|all| base.add(start + 2).replace(all));
+        let r = match spread_leaf(st, start) {
+            Some(r) => Some(r),
+            None => spread_direct(st, pc, start, site),
+        };
+        match r {
+            Some(r) => {
+                // (Not its last reference: a plain decrement.)
+                drop(partial);
+                if let Some(spread) = spread {
+                    (*st.interp.cast_mut()).release_hot(spread);
+                }
+                Some(r)
+            }
+            None => {
+                drop(base.add(start).replace(partial));
+                if let Some(spread) = spread {
+                    drop(base.add(start + 2).replace(spread));
+                }
+                None
+            }
+        }
     }
 }
 
@@ -27713,7 +28009,28 @@ unsafe fn native_body_here(
                 std::ptr::null_mut()
             },
         );
+        native_body_done(s, pcu, start, r)
+    }
+}
+
+/// How a native body's call at `pcu` (its operands from `start`) that
+/// ended with `r` (see `Interpreter::core_native_body`) lands in compiled
+/// code: [`h_call_native`]'s results.
+///
+/// # Safety
+///
+/// As [`native_body_here`]'s, after the body's run.
+#[inline(always)]
+unsafe fn native_body_done(
+    s: &mut State,
+    pcu: usize,
+    start: usize,
+    r: Option<RuntimeError>,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
         if !s.lazy.is_null() {
+            let sw = &mut *s.sw;
             if sw.pending.is_none() && crate::hot_gates::loop_gen() == s.snap_gen {
                 return match r {
                     None => {
@@ -28835,9 +29152,16 @@ unsafe fn spread_native(st: &mut State, pc: usize, start: usize) -> Option<u32> 
                 Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty()) => {}
                 _ => return None,
             }
+            // (Or a builtin exception class's instance: `ValueError(*a)`,
+            // which left for the dispatch at 3,300 instructions against
+            // CPython's 780.)
+            let build = |items: &[Object]| {
+                crate::seqiter::builtin_ctor_pure(t, items)
+                    .or_else(|| (*st.interp).plain_exception_call(t, items))
+            };
             let v = match &*base.add(start + 2) {
-                Object::Tuple(items) => crate::seqiter::builtin_ctor_pure(t, items)?,
-                Object::List(l) => crate::seqiter::builtin_ctor_pure(t, &l.try_borrow().ok()?)?,
+                Object::Tuple(items) => build(items)?,
+                Object::List(l) => build(&l.try_borrow().ok()?)?,
                 _ => return None,
             };
             crate::release_run(base.add(start), 4);
@@ -29022,6 +29346,19 @@ unsafe extern "C" fn h_call_ex(
                 return r;
             }
         }
+        // A builtin's, ahead of the lanes for Python callees, none of
+        // which is its: as a `CALL` of the items runs it.
+        if native_callee(&*st.stack.add(start)) {
+            if let Some(r) = spread_native(st, pc, start) {
+                return r;
+            }
+        }
+        // A `functools.partial` over stored positionals: its function's.
+        if crate::stdlib::functools_mod::is_partial_exact(&*st.stack.add(start)) {
+            if let Some(r) = spread_partial_pos(st, pc, start, &mut *site) {
+                return r;
+            }
+        }
         // A warm leaf function's call over a tuple that fills its
         // parameters (`fn(*args)` in a decorator's forwarder): evaluated in
         // place.
@@ -29062,6 +29399,10 @@ unsafe extern "C" fn h_call_ex(
                 ex_kw_direct(st, pc, start, start + 2, kw, true)
             };
             if let Some(r) = r {
+                return r;
+            }
+            // A native callee with keywords: its keyword call's lane.
+            if let Some(r) = spread_native_kw(st, pc, start, kw, true) {
                 return r;
             }
         }
@@ -29438,6 +29779,123 @@ unsafe fn forward_deref_call(
     }
 }
 
+/// Whether a star call's callee is a builtin function or a native method
+/// bound to its receiver (see [`spread_native`]).
+#[inline(always)]
+fn native_callee(callee: &Object) -> bool {
+    match callee {
+        Object::Builtin(_) => true,
+        Object::BoundMethod(bm) => matches!(bm.function, Object::Builtin(_)),
+        _ => false,
+    }
+}
+
+/// The `CALL_FUNCTION_EX` at `pc` (its callee at `start`, an empty self
+/// slot and an exact tuple above it) of a native callee (a builtin
+/// function, a native method bound to its receiver, a builtin class or
+/// one natively constructed: see `Interpreter::kw_lane_callee`) with
+/// keywords from the plain dictionary at `kw`, all its keys strings
+/// (`sorted(*args, **kwargs)`, `d.update(*args, **kwargs)`,
+/// `print(*args, file=out)`, `super().__init__(*args, **kwargs)` of a
+/// builtin base): the items spread over the call's operands, the keywords
+/// in a pooled vector, and the callee's body run where they are
+/// (`Interpreter::core_native_kw_body`), a lazily running activation
+/// staying so, as [`native_body_here`] runs a positional call's.
+/// `on_stack` says `kw` is the call's own fourth operand (released with
+/// the tuple after the call); otherwise it's a local the call only reads.
+/// [`native_body_here`]'s results; `None` left the operands as they were.
+/// Every such call left compiled code and ran its instructions one by
+/// one through the general handler (some 9,500 instructions against
+/// CPython's 3,000).
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, the operands from `start` initialized (three of
+/// them, or four with `on_stack`) and `kw` a live object.
+#[inline(never)]
+unsafe fn spread_native_kw(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    kw: *const Object,
+    on_stack: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract. Nothing runs between the checks and
+    // the body's own run.
+    unsafe {
+        if st.sw.is_null() {
+            return None;
+        }
+        let base = st.stack;
+        let interp = &mut *st.interp.cast_mut();
+        let (callee, slot) = (&*base.add(start), &*base.add(start + 1));
+        if !matches!(slot, Object::Unbound)
+            || !(Interpreter::kw_lane_callee(callee, slot)
+                || interp.native_ctor_kw_callee(callee, slot))
+        {
+            return None;
+        }
+        // (A bound method whose name the dispatch knows goes the general
+        // way: the generator family's `.`-names, a dict subclass's
+        // `__getitem__`.)
+        if let Object::BoundMethod(bm) = callee {
+            if matches!(&bm.function, Object::Builtin(b)
+                if b.name.starts_with('.') || b.name == "__getitem__")
+            {
+                return None;
+            }
+        }
+        let (Object::Tuple(items), Object::Dict(d)) = (&*base.add(start + 2), &*kw) else {
+            return None;
+        };
+        let map = d.peek()?;
+        let n = items.len();
+        let len = start + 2 + n;
+        if map.is_empty() || len > st.cap || !map.keys().all(|k| matches!(k.0, Object::Str(_))) {
+            return None;
+        }
+        // Committed: the keywords, then the items over the operands.
+        let kwargs = interp.kw_pairs_of(map);
+        let mapping = on_stack.then(|| base.add(start + 3).read());
+        let spread = base.add(start + 2).read();
+        if let Object::Tuple(items) = &spread {
+            for (k, v) in items.iter().enumerate() {
+                base.add(start + 2 + k).write(crate::clone_hot(v));
+            }
+        }
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
+        if !lazy {
+            settle(st);
+            *(*st.sw).last = st.last;
+        }
+        let sw = &mut *st.sw;
+        let interp = &mut *st.interp.cast_mut();
+        let r = interp.core_native_kw_body(
+            sw,
+            frame,
+            pc,
+            start,
+            &kwargs,
+            if lazy {
+                std::ptr::from_mut(st)
+            } else {
+                std::ptr::null_mut()
+            },
+        );
+        // The keywords, the tuple and the mapping leave after the call, as
+        // CPython's handler releases them.
+        let interp = &mut *st.interp.cast_mut();
+        interp.kw_pairs_done(kwargs);
+        interp.release(spread);
+        if let Some(mapping) = mapping {
+            interp.release(mapping);
+        }
+        Some(native_body_done(st, pc, start, r))
+    }
+}
+
 /// `f(*args, **kwargs)`'s forwarding run (see `forward_call_shape`)
 /// opening at the `BUILD_MAP` at `pc` on a stack `len` deep, as the core
 /// loop's arm runs it (`Interpreter::core_call_forward`), the frame synced
@@ -29478,6 +29936,12 @@ unsafe extern "C" fn h_call_forward(
             })
         {
             st.stack.add(len).write(Object::Unbound);
+            // (A builtin's first, as `h_call_ex` takes it.)
+            if native_callee(&*st.stack.add(start)) {
+                if let Some(r) = spread_native(st, pc + 3, start) {
+                    return r;
+                }
+            }
             if let Some(r) = spread_lru_hit(st, start) {
                 return r;
             }
@@ -29488,6 +29952,21 @@ unsafe extern "C" fn h_call_forward(
             }
             if let Some(r) = spread_direct(st, pc + 3, start, &mut *site) {
                 return r;
+            }
+            // A compiled callee the spread's direct call doesn't bind (one
+            // that collects `**kwargs` itself, a decorated function's
+            // usual shape): bound from the empty `kwargs` as the branch
+            // below binds it from a filled one. Each such call otherwise
+            // went through the core loop's forwarding call and left its
+            // caller's native state (4,100 instructions against CPython's
+            // 1,700).
+            if let (Some(k), Object::Function(_) | Object::BoundMethod(_)) =
+                (kw, &*st.stack.add(start))
+            {
+                let at = st.locals.add(k);
+                if let Some(r) = ex_kw_direct(st, pc + 3, start, start + 2, at, false) {
+                    return r;
+                }
             }
             if let Some(r) = spread_partial(st, pc + 3, start) {
                 return r;
@@ -29517,6 +29996,10 @@ unsafe extern "C" fn h_call_forward(
                     ex_kw_direct(st, pc + 3, start, start + 2, at, false)
                 };
                 if let Some(r) = r {
+                    return r;
+                }
+                // A native callee: its keyword call's lane.
+                if let Some(r) = spread_native_kw(st, pc + 3, start, at, false) {
                     return r;
                 }
                 st.stack.add(len).write(Object::Dict(d.clone()));
@@ -34595,12 +35078,20 @@ impl<'a> Lower<'a> {
                         let done = self.b.create_block();
                         self.b.ins().brif(scalar, done, &[], heap, &[]);
                         self.b.switch_to_block(heap);
+                        // (A heap value isn't `None`: where the jump goes
+                        // on is settled, for a release that queues a
+                        // finalizer.)
+                        let on = if ins.op == OpCode::PopJumpIfNotNone {
+                            next + ins.arg as usize
+                        } else {
+                            next
+                        };
+                        let site = SlotWord::new(on as u32, s, pc, self.last_pc);
+                        let w = self.b.ins().iconst(types::I64, site.0 as i64);
                         let r = self
-                            .call(h_pop as *const () as usize, &[at], true)
+                            .call(h_pop_jump as *const () as usize, &[self.st, w], true)
                             .expect("returns");
-                        let out = self.exit_with(pc, &[Item::Mem(s)], INTERP);
-                        self.branch_out(r, out);
-                        self.b.ins().jump(done, &[]);
+                        self.after_helper_to(r, done);
                         self.b.switch_to_block(done);
                         none
                     }

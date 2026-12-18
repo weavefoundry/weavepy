@@ -1239,8 +1239,8 @@ impl InstDict {
     #[inline(never)]
     #[track_caller]
     fn materialize(&self) -> &RefCell<DictData> {
-        note_materialize(std::panic::Location::caller());
         let owner = self.owner();
+        note_materialize(std::panic::Location::caller(), owner);
         let (keys, values) = match self.split.try_borrow_mut() {
             Ok(mut s) => {
                 let keys = s.keys_rc();
@@ -1298,10 +1298,11 @@ impl InstDict {
     }
 }
 
-/// `WEAVEPY_SPLIT_TRACE=1`: count materializations by call site and
-/// report them at exit (to find hot paths that should read the split
-/// layout directly).
-fn note_materialize(at: &'static std::panic::Location<'static>) {
+/// `WEAVEPY_SPLIT_TRACE=1`: count materializations by call site and the
+/// instance's class, and report them at exit (to find hot paths that
+/// should read the split layout directly, and classes whose instances
+/// lose it).
+fn note_materialize(at: &'static std::panic::Location<'static>, owner: &crate::types::PyInstance) {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1328,7 +1329,12 @@ fn note_materialize(at: &'static std::panic::Location<'static>) {
     }
     if let Ok(mut g) = COUNTS.lock() {
         *g.get_or_insert_with(HashMap::new)
-            .entry(format!("{}:{}", at.file(), at.line()))
+            .entry(format!(
+                "{}:{} {}",
+                at.file(),
+                at.line(),
+                owner.cls_raw().name
+            ))
             .or_default() += 1;
     }
 }

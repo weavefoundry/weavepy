@@ -5862,6 +5862,7 @@ impl PyInstance {
     /// native-backed objects are never deferred, so a record-free
     /// dictionary is the right answer for them.)
     #[inline]
+    #[track_caller]
     pub fn dict_cell(&self) -> &RefCell<DictData> {
         self.dict.get_or_init(|| {
             // Class ownership and its allocation hint matter only when the

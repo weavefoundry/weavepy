@@ -8421,6 +8421,55 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 109 (2026-12-18) came from a per-function profile of a thread
+    pool's worker and submitter, and from sweeps of call shapes against
+    CPython. Every `threading.Condition` over an `RLock` (the default)
+    kept its attributes in a real dictionary: `__init__` stored three
+    attributes only when the lock has them, ahead of `_waiters`, and an
+    instance whose stores don't follow the class's shared order gives up
+    the shared layout. `_waiters` is now stored first (`Condition()`
+    15,260 to 10,483 instructions in the container, CPython 8,462;
+    `Future()` 15,775 to 13,054, CPython 10,182; `pool.submit(f).result()`
+    99,478 to 76,957, CPython 48,208).
+  - A call that spreads keywords into a builtin (`sorted(*a, **kw)`, a
+    wrapper's `fn(*args, **kwargs)` around `print`, `int`, `dict`,
+    `d.update`, or `str.split`) left compiled code for the dispatch, some
+    9,500 instructions against CPython's 3,000. It now runs in place:
+    the keywords are bound from the dictionary to a pooled list, and the
+    builtin is called without a registered activation unless it asks for
+    one (`sorted` 10,082 to 3,080, CPython 3,433; `int` 9,309 to 3,406,
+    CPython 3,353; `print` 10,401 to 3,550, CPython 4,066; `d.update`
+    9,279 to 3,063, CPython 2,501; `print(*a, file=f)` 8,639 to 4,399,
+    CPython 5,478). A forwarding call whose `**kwargs` is empty binds a
+    Python callee that takes `**kw` in place too (4,127 to 2,452,
+    CPython 1,691), a star call of a builtin tries the native lane
+    before the Python ones (`f(*a)` of a builtin 1,941 to 1,783), and
+    `ValueError(*args)` builds the instance in place (3,347 to 1,399,
+    CPython 783).
+  - An exception class with a Python `__init__` called with keywords
+    (`raise ApiError("not found", code=404)`) took the general
+    constructor: the direct paths declined every class under
+    `BaseException`, whose `__new__` seeds `args`. They now seed `args`
+    from the positional arguments and enter `__init__` as for any class
+    (`E("x", code=2)` 9,297 to 4,051, CPython 3,895; raised and caught
+    9,826 to 4,491, CPython 4,749).
+  - A `functools.partial` over anything but a pure leaf function or a
+    builtin ran its target under the native `__call__`, in a nested
+    loop. With positional arguments stored, its call now runs as a call
+    of the target over the stored arguments and the call's: a compiled
+    function is entered directly, a method bound to a leaf is evaluated
+    in place, and a class is constructed as a plain call constructs it.
+    The same holds for `cb(*args)` (instructions per call:
+    `partial(obj.method, 1)(2)` 5,286 to 853, CPython 983; over a
+    function with a loop 2,827 to 2,007, CPython 1,579; over a class
+    4,978 to 2,096, CPython 1,921; `p(*args)` over a leaf 5,081 to
+    1,466, CPython 890; a list of four partial callbacks called with
+    `cb(*args)` 5,476 to 2,065, CPython 1,210).
+  - A fix the new tests found: a temporary with a `__del__` that died at
+    a test (`if make() is None`, `if x in make()`, `if not make()`) was
+    finalized late, at the next instruction that polls, in both the
+    interpreter and compiled code. The tests' releases now run a queued
+    finalizer before the instruction the branch goes on at.
   - Batch 108 (2026-12-17) came from a sweep of sockets, HTTP, and thread
     pools against CPython. A buffered stream over a raw stream written in
     Python (every `socket.makefile`, so `http.client`, `urllib`,

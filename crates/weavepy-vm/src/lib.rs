@@ -15003,6 +15003,15 @@ impl Interpreter {
                         }
                         let same = a.is_same(b);
                         let r = if ins.arg == 1 { !same } else { same };
+                        // (A temporary the test alone held dies here: its
+                        // finalizer runs before the next instruction.)
+                        let heap = !matches!(
+                            (a, b),
+                            (
+                                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None,
+                                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+                            )
+                        );
                         // SAFETY: both operands leave the stack (checked
                         // droppable above); the result takes the lower slot.
                         unsafe {
@@ -15013,6 +15022,9 @@ impl Interpreter {
                         len -= 1;
                         last = pc;
                         pc += 1;
+                        if heap {
+                            after_release!();
+                        }
                     }
                     OpCode::ContainsOp => {
                         if len < 2 {
@@ -15037,6 +15049,8 @@ impl Interpreter {
                         len -= 1;
                         last = pc;
                         pc += 1;
+                        // (A container or an item only the test held.)
+                        after_release!();
                     }
                     OpCode::ToBool => {
                         if len == 0 {
@@ -15085,9 +15099,17 @@ impl Interpreter {
                         let old = unsafe { std::mem::replace(&mut *top, bool_hot(b)) };
                         last = pc;
                         pc += 1;
-                        // (The test may hold an instance's last reference:
-                        // its finalizer runs before the next instruction.)
-                        if matches!(old, Object::Instance(_)) {
+                        // (The test may hold an instance's last reference,
+                        // or a container's that holds one: its finalizer
+                        // runs before the next instruction.)
+                        if matches!(
+                            old,
+                            Object::Instance(_)
+                                | Object::List(_)
+                                | Object::Tuple(_)
+                                | Object::Dict(_)
+                                | Object::Set(_)
+                        ) {
                             drop(old);
                             after_release!();
                         } else {
@@ -15145,6 +15167,12 @@ impl Interpreter {
                         // `code_dispatch_len`).
                         unsafe { (*instrs.add(pc)).op } == OpCode::NotTaken {
                             pc += 1;
+                        }
+                        // (A temporary the test alone held, `if make() is
+                        // None`, dies here: its finalizer runs before the
+                        // branch's first instruction.)
+                        if !is_none {
+                            after_release!();
                         }
                     }
                     OpCode::BinaryOp => {
@@ -19717,6 +19745,190 @@ impl Interpreter {
         }
     }
 
+    /// The keywords of the plain dictionary `map` (its keys all strings)
+    /// as a native callee takes them, in a pooled vector whose name
+    /// strings a site's next call finds already written (as
+    /// [`Self::core_builtin_kw_lane`] keeps its).
+    pub(crate) fn kw_pairs_of(&self, map: &crate::object::DictMap) -> Vec<(String, Object)> {
+        let mut kwargs: Vec<(String, Object)> =
+            self.kw_scratch_pool.borrow_mut().pop().unwrap_or_default();
+        kwargs.truncate(map.len());
+        for (j, (k, v)) in map.iter().enumerate() {
+            let name: &str = match &k.0 {
+                Object::Str(name) => name,
+                _ => "",
+            };
+            match kwargs.get_mut(j) {
+                Some(pair) => {
+                    if pair.0 != name {
+                        pair.0.clear();
+                        pair.0.push_str(name);
+                    }
+                    pair.1 = v.clone();
+                }
+                None => kwargs.push((name.to_owned(), v.clone())),
+            }
+        }
+        kwargs
+    }
+
+    /// Release [`Self::kw_pairs_of`]'s values and keep the vector for the
+    /// next call.
+    pub(crate) fn kw_pairs_done(&self, mut kwargs: Vec<(String, Object)>) {
+        const POOL_CAP: usize = 8;
+        const KEPT_PAIRS: usize = 8;
+        for pair in &mut kwargs {
+            let v = std::mem::replace(&mut pair.1, Object::None);
+            self.release(v);
+        }
+        if kwargs.len() <= KEPT_PAIRS {
+            let mut pool = self.kw_scratch_pool.borrow_mut();
+            if pool.len() < POOL_CAP {
+                pool.push(kwargs);
+            }
+        }
+    }
+
+    /// [`Self::core_native_body`] for a call with the keywords `kwargs`
+    /// (a `CALL_FUNCTION_EX` compiled code spread: `sorted(*args,
+    /// **kwargs)`): the callee at `start` is a builtin function, a native
+    /// method bound to its receiver (which fills the empty self slot
+    /// here), or a class whose construction [`Self::call`] runs, with the
+    /// positional arguments above the self slot to the top of the stack.
+    /// The body runs directly when the interpreter's dispatch would only
+    /// end up calling it (as [`Self::core_builtin_kw_in_place`] decides),
+    /// otherwise through [`Self::call`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_body`]'s.
+    #[inline(never)]
+    pub(crate) unsafe fn core_native_kw_body(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        start: usize,
+        kwargs: &[(String, Object)],
+        lazy: *mut frame_jit::State,
+    ) -> Option<RuntimeError> {
+        let len = frame.stack.len();
+        // SAFETY: the caller's contract: `start + 2 <= len`; the stack
+        // isn't resized while the body runs (nested code runs activations
+        // of its own).
+        unsafe {
+            let base = frame.stack.as_mut_ptr();
+            if matches!(&*base.add(start + 1), Object::Unbound) {
+                if let Object::BoundMethod(bm) = &*base.add(start) {
+                    // (The empty self slot needs no release.)
+                    base.add(start + 1).write(bm.receiver.clone());
+                }
+            }
+            let first = if matches!(&*base.add(start + 1), Object::Unbound) {
+                start + 2
+            } else {
+                start + 1
+            };
+            frame.pc = pc as u32 + 1;
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let args = std::slice::from_raw_parts(base.add(first), len - first);
+            let b = match &*base.add(start) {
+                Object::Builtin(b) => Some(b),
+                Object::BoundMethod(bm) => match &bm.function {
+                    Object::Builtin(b) => Some(b),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // (The names the dispatch takes before reaching the body, or
+            // whose arguments it converts first.)
+            let direct = b.and_then(|b| {
+                b.call_kw.as_ref().filter(|_| {
+                    !burst_stats::enabled()
+                        && !builtin_needs_interp(b.name)
+                        && !matches!(
+                            b.name,
+                            "len"
+                                | "hash"
+                                | "isinstance"
+                                | "issubclass"
+                                | "repr"
+                                | "str"
+                                | "__new__"
+                                | "open"
+                                | "fspath"
+                                | "fsdecode"
+                                | "fsencode"
+                        )
+                })
+            });
+            let result = match direct {
+                Some(call_kw) => call_kw(args, kwargs),
+                None => {
+                    let globals = frame.globals.clone();
+                    match &*base.add(start) {
+                        callable @ (Object::Builtin(_) | Object::Type(_)) => {
+                            self.call(callable, args, kwargs, &globals)
+                        }
+                        callable => self.call(&bm_builtin(callable), args, kwargs, &globals),
+                    }
+                }
+            };
+            // A signal the body tripped runs its handler as the call
+            // returns (see `core_native_body`).
+            let result = match result {
+                Ok(v)
+                    if crate::stdlib::signal_mod::signals_pending()
+                        && crate::gil::is_main_thread() =>
+                {
+                    let ran = if lazy.is_null() {
+                        self.flush_pending_callers();
+                        match self.materialize_top_py_frame() {
+                            Some(py) => self.run_pending_signals(&py),
+                            None => self.run_pending_signals_public(),
+                        }
+                    } else {
+                        self.run_pending_signals_public()
+                    };
+                    match ran {
+                        Ok(()) => Ok(v),
+                        Err(e) => {
+                            self.release(v);
+                            Err(e)
+                        }
+                    }
+                }
+                r => r,
+            };
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            // The operands leave the stack, then are released: the
+            // arguments, the receiver, the callable.
+            frame.stack.set_len(start);
+            release_operands(self, base.add(start + 2), len - start - 2);
+            release_operands(self, base.add(start + 1), 1);
+            release_operands(self, base.add(start), 1);
+            match result {
+                Ok(v) => {
+                    base.add(start).write(v);
+                    frame.stack.set_len(start + 1);
+                    None
+                }
+                Err(e) => Some(e),
+            }
+        }
+    }
+
     /// A compiled consumer's inlined drain of the fresh generator `g` (an
     /// inlined `list(...)` or `any(...)` loop's first `FOR_ITER`, at `pc`
     /// of `sw`'s running activation `frame`, synced with the generator on
@@ -23312,9 +23524,6 @@ impl Interpreter {
             return false;
         }
         let plan = self.instance_plan(&ty);
-        if plan.seeds_exception_args {
-            return false;
-        }
         let Some((init, code)) = plan.lean_init.as_ref() else {
             return false;
         };
@@ -23360,6 +23569,11 @@ impl Interpreter {
         // Committed.
         let (init, code) = (init.clone(), code.clone());
         let (inst, tracked) = self.alloc_lean_instance_obj(&ty, &plan.native);
+        // (An exception's `args` are the call's positionals, as
+        // `BaseException.__new__` seeds them.)
+        if plan.seeds_exception_args {
+            Self::seed_exception_args(&inst, positional.iter().cloned());
+        }
         drop(plan);
         locals[0] = inst.clone();
         if tracked && gc_trace::maybe_auto_collect() {
@@ -39544,6 +39758,25 @@ impl Interpreter {
         self.store_init_call(ty, args.len(), crate::recursion::depth_cell(), |j| {
             args[j - 1].clone()
         })
+    }
+
+    /// `ty(*args)` of a builtin exception class whose construction is the
+    /// instance alone (see [`Self::leaf_type_call`]): `ValueError(*a)`.
+    /// `None` for any other class.
+    pub(crate) fn plain_exception_call(
+        &self,
+        ty: &Rc<TypeObject>,
+        args: &[Object],
+    ) -> Option<Object> {
+        if !ty.flags.is_builtin
+            || !ty.flags.is_exception
+            || exc_family_flags(ty) & EXC_FAM_GROUP != 0
+            || lookup_exception_init(ty)
+                .is_some_and(|init| !crate::builtin_types::is_os_error_init(&init))
+        {
+            return None;
+        }
+        Some(self.build_exception_instance(ty.clone(), args))
     }
 
     fn leaf_type_call(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
@@ -80573,36 +80806,98 @@ impl Interpreter {
             return None;
         }
         crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
-            let Object::Function(f) = func else {
-                return None;
-            };
-            // SAFETY: GIL-serialized raw read of the function's code cell;
-            // the partial holds the function.
-            let code = unsafe { &*f.code.as_ptr() };
-            if !code_is_pure_leaf(code) || !pure_leaf_warm(code) {
-                return None;
-            }
-            let mut ptrs = [std::ptr::null::<Object>(); 8];
-            let kws = kw.iter().map(|(k, v)| (&k.0, v));
-            let arity = Self::leaf_bind_keywords(f, code, stored, extra, kws, &mut ptrs)?;
-            self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
+            self.partial_leaf_with(func, stored, kw, extra, depth)
         })
     }
 
-    /// A call of the placeholder-free `functools.partial` `inst` over
-    /// `extra` whose function is a native one with a registered keyword
-    /// half (`partial(round, ndigits=2)`, `partial(sorted, key=len)`,
-    /// `partial(s.split, sep=",")`): see [`Self::partial_native_kw_with`].
-    pub(crate) fn partial_native_kw(
-        inst: &crate::types::PyInstance,
+    /// [`Self::call_partial_leaf`]'s evaluation over the partial's fields:
+    /// its function `func` a warm pure leaf, called over `stored`, `extra`
+    /// and the stored keywords `kw`, or a method bound to one (see
+    /// [`Self::partial_leaf_bound`]). The caller checked that nothing
+    /// watches calls and that the depth allows one more.
+    #[inline(always)]
+    pub(crate) fn partial_leaf_with(
+        &self,
+        func: &Object,
+        stored: &[Object],
+        kw: &crate::object::DictData,
         extra: &[Object],
+        depth: usize,
     ) -> Option<Object> {
-        if crate::trace::any_observers_active() {
+        let f = match func {
+            Object::Function(f) => f,
+            Object::BoundMethod(_) => {
+                return self.partial_leaf_bound(func, stored, kw, extra, depth)
+            }
+            _ => return None,
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell; the
+        // partial holds the function.
+        let code = unsafe { &*f.code.as_ptr() };
+        if !code_is_pure_leaf(code) || !pure_leaf_warm(code) {
             return None;
         }
-        crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
-            Self::partial_native_kw_with(func, stored, kw, extra)
-        })
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
+        let kws = kw.iter().map(|(k, v)| (&k.0, v));
+        let arity = Self::leaf_bind_keywords(f, code, stored, extra, kws, &mut ptrs)?;
+        self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
+    }
+
+    /// [`Self::partial_leaf_with`] of a method bound to a warm pure leaf
+    /// function, with no stored keywords (`partial(obj.scale, 2)`): the
+    /// receiver, the stored arguments and the call's fill the parameters,
+    /// the last ones taking their defaults.
+    #[inline(never)]
+    fn partial_leaf_bound(
+        &self,
+        func: &Object,
+        stored: &[Object],
+        kw: &crate::object::DictData,
+        extra: &[Object],
+        depth: usize,
+    ) -> Option<Object> {
+        let Object::BoundMethod(bm) = func else {
+            return None;
+        };
+        let Object::Function(f) = &bm.function else {
+            return None;
+        };
+        if bm.redispatch_descriptor || !kw.is_empty() {
+            return None;
+        }
+        // SAFETY: GIL-serialized raw read of the function's code cell; the
+        // partial holds the method.
+        let code = unsafe { &*f.code.as_ptr() };
+        if !code_is_pure_leaf(code) || !pure_leaf_warm(code) {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
+        let npos = code.arg_count as usize;
+        let nargs = 1 + stored.len() + extra.len();
+        if code.has_varargs
+            || code.has_varkeywords
+            || code.kwonly_count != 0
+            || npos > ptrs.len()
+            || nargs > npos
+        {
+            return None;
+        }
+        let given = std::iter::once(&bm.receiver).chain(stored).chain(extra);
+        for (p, v) in ptrs.iter_mut().zip(given) {
+            *p = v;
+        }
+        if nargs < npos {
+            let first_default = npos.checked_sub(f.defaults.len())?;
+            if nargs < first_default
+                || (f.defaults_maybe_overridden() && f.slot("__defaults__").is_some())
+            {
+                return None;
+            }
+            for (i, p) in ptrs.iter_mut().enumerate().take(npos).skip(nargs) {
+                *p = std::ptr::from_ref(&f.defaults[i - first_default]);
+            }
+        }
+        self.pure_leaf_call(code, f, &ptrs[..npos], false, depth)
     }
 
     /// A positional call of the placeholder-free `functools.partial`
@@ -80625,24 +80920,37 @@ impl Interpreter {
             return None;
         }
         crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
-            let Object::Builtin(b) = func else {
-                return None;
-            };
-            let n = stored.len() + extra.len();
-            if !kw.is_empty() || n > 8 {
-                return None;
-            }
-            let kind = admit(self.leaf_call_kind(b)?)?;
-            let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
-            for (slot, a) in args.iter_mut().zip(stored.iter().chain(extra)) {
-                // SAFETY: a borrowed copy of a live argument, never
-                // dropped (the partial and the caller's stack hold them).
-                slot.write(unsafe { std::ptr::read(a) });
-            }
-            // SAFETY: the first `n` entries were written.
-            let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Object>(), n) };
-            self.leaf_builtin_call(kind, b, args)?.ok()
+            self.partial_native_pos_with(func, stored, kw, extra, admit)
         })
+    }
+
+    /// [`Self::partial_native_pos`] over the partial's fields. The caller
+    /// checks for observers.
+    pub(crate) fn partial_native_pos_with(
+        &self,
+        func: &Object,
+        stored: &[Object],
+        kw: &DictData,
+        extra: &[Object],
+        admit: impl FnOnce(LeafKind) -> Option<LeafKind>,
+    ) -> Option<Object> {
+        let Object::Builtin(b) = func else {
+            return None;
+        };
+        let n = stored.len() + extra.len();
+        if !kw.is_empty() || n > 8 {
+            return None;
+        }
+        let kind = admit(self.leaf_call_kind(b)?)?;
+        let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        for (slot, a) in args.iter_mut().zip(stored.iter().chain(extra)) {
+            // SAFETY: a borrowed copy of a live argument, never
+            // dropped (the partial and the caller's stack hold them).
+            slot.write(unsafe { std::ptr::read(a) });
+        }
+        // SAFETY: the first `n` entries were written.
+        let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Object>(), n) };
+        self.leaf_builtin_call(kind, b, args)?.ok()
     }
 
     /// A partial's call (its function `func`, stored positionals `stored`

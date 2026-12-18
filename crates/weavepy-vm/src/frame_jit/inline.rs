@@ -2794,7 +2794,11 @@ unsafe extern "C" fn h_inline_call(
                     return 0;
                 }
                 dc.set(depth + (*call).levels);
-                let done = ctor_store_init(s, &*code, pc, argc, len);
+                let seen = !matches!(
+                    (&*code).caches.get(pc as u32),
+                    weavepy_compiler::InlineCache::Empty
+                );
+                let done = ctor_store_init(s, seen, argc, len);
                 dc.set(depth);
                 return if done { 0 } else { CALL_DECLINED };
             }
