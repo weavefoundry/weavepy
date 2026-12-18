@@ -21523,6 +21523,16 @@ impl Interpreter {
             {
                 it.clone()
             }
+            // A native `__next__` that may run code (a buffered stream's
+            // line over a Python raw stream, `for line in sock_file`),
+            // likewise: each step left compiled code for the general
+            // instruction.
+            Some(it @ Object::Instance(inst))
+                if !crate::trace::any_observers_active()
+                    && Self::instance_native_next(inst).is_some() =>
+            {
+                it.clone()
+            }
             _ => return false,
         };
         if ins.op != OpCode::ForIter {
@@ -24756,10 +24766,12 @@ impl Interpreter {
                 Some(Object::new_bytes(slice_seq(&b[..], sl).ok()?))
             }
             // A live view's sub-view, when another owner holds the view (its
-            // release here then frees nothing) and tracking the sub-view
-            // starts no collection.
+            // release here then frees nothing) or it is a plain view over
+            // `bytes` or a `bytearray` (`memoryview(data)[n:]`, the view a
+            // temporary: its release gives back an export and runs
+            // nothing), and tracking the sub-view starts no collection.
             Object::MemoryView(mv)
-                if Rc::strong_count(mv) > 1
+                if (Rc::strong_count(mv) > 1 || mv_dies_plainly(mv))
                     && !mv.released.get()
                     && !mv.restricted.get()
                     && !mv.zero_dim.get()
@@ -90537,6 +90549,22 @@ pub(crate) fn slice_indices(len: usize, s: &PySlice) -> Result<Vec<usize>, Runti
     Ok(out)
 }
 
+/// Whether the last release of `mv` runs nothing and frees nothing but
+/// the view: one over `bytes` or a `bytearray`, exported by one of those
+/// (or by nothing), with no `__release_buffer__` to call and no hash in
+/// progress.
+fn mv_dies_plainly(mv: &crate::object::PyMemoryView) -> bool {
+    use crate::object::MemoryViewBuffer;
+    // SAFETY: guard-free reads, each ending at once.
+    matches!(
+        mv.buffer,
+        MemoryViewBuffer::Bytes(_) | MemoryViewBuffer::ByteArray(_)
+    ) && mv.exports.get() == 0
+        && unsafe { mv.release_inner.peek() }.is_some_and(Option::is_none)
+        && unsafe { mv.exporter.peek() }
+            .is_some_and(|e| matches!(e, None | Some(Object::Bytes(_) | Object::ByteArray(_))))
+}
+
 /// CPython's `PySlice_Unpack` + `PySlice_AdjustIndices`: resolve a slice
 /// against a sequence of length `len`, returning
 /// `(start, stop, step, slicelength)` with the same clamping rules.
@@ -102962,9 +102990,16 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // asyncio (`gather` reads the running loop's current task; the
             // running loop is a thread-local read)
             | "current_task" | "get_running_loop" | "_get_running_loop"
+            // (`get_event_loop`: the running loop, or the policy's method
+            // through a reentrant call; `ensure_future` left compiled code
+            // at it for every coroutine it wrapped)
+            | "get_event_loop"
             // (a stock loop's turn, whose callbacks and signal handlers
             // run through reentrant calls, as its handles' do)
             | "loop_turn" | "loop_ready"
+            // `logging`'s caller lookup (it reads the stack's activations
+            // through the pending list, as `warnings.warn` does)
+            | "_find_caller"
             // an event loop's construction (its selector's `select.poll()`,
             // its self-pipe's `socketpair`, its clock's resolution, its
             // child watcher's pidfd probe)

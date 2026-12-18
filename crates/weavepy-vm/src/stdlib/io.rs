@@ -1116,6 +1116,9 @@ fn bw_closed(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     match target {
         Ok(RawTarget::Native(raw)) => Ok(Object::Bool(*raw.closed.borrow())),
+        // (`IOBase`'s own flag: see `py_closed`. Any other `closed` gives
+        // its own value back, a bool or not.)
+        Ok(RawTarget::Py(raw)) if py_closed_is_plain(&raw) => Ok(Object::Bool(py_closed(&raw)?)),
         Ok(RawTarget::Py(raw)) => py_get_attr(&raw, "closed"),
         Err(_) => Ok(Object::Bool(true)),
     }
@@ -2097,6 +2100,39 @@ fn install_iobase_mixins(dict: &mut DictData) {
     iobase_method(dict, "_checkSeekable", iobase_check_seekable);
 }
 
+/// The address of `IOBase.closed`'s property object once
+/// [`install_closed_property`] made it (`0` before).
+static IOBASE_CLOSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether [`py_closed`] reads `obj`'s flag itself.
+fn py_closed_is_plain(obj: &Object) -> bool {
+    let Object::Instance(i) = obj else {
+        return false;
+    };
+    let cls = i.cls();
+    let own = IOBASE_CLOSED.load(std::sync::atomic::Ordering::Relaxed);
+    own != 0
+        && crate::Interpreter::default_getattribute(&cls)
+        && matches!(cls.lookup("closed"), Some(Object::Property(p)) if Rc::as_ptr(&p) as usize == own)
+}
+
+/// `obj.closed` as the stream delegations test it: an instance whose class
+/// answers `closed` with `IOBase`'s own property under the default lookup
+/// (a `RawIOBase` subclass that doesn't define its own, as `SocketIO`)
+/// reads its flag here; anything else is read through the interpreter. A
+/// buffered wrapper asks its raw stream this on every call.
+fn py_closed(obj: &Object) -> Result<bool, RuntimeError> {
+    if let Object::Instance(i) = obj {
+        if py_closed_is_plain(obj) {
+            return Ok(matches!(
+                tw_get(i, "_iobase_closed"),
+                Some(Object::Bool(true))
+            ));
+        }
+    }
+    Ok(py_get_attr(obj, "closed")?.is_truthy())
+}
+
 /// `IOBase.closed` — reads the `_iobase_closed` flag set by `close()`
 /// (subclasses with their own `closed` property override this via MRO).
 fn install_closed_property(ty: &Rc<crate::types::TypeObject>) {
@@ -2121,6 +2157,9 @@ fn install_closed_property(ty: &Rc<crate::types::TypeObject>) {
         Object::None,
         Object::from_static("True if the stream is closed"),
     )));
+    if let Object::Property(p) = &prop {
+        IOBASE_CLOSED.store(Rc::as_ptr(p) as usize, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::descr_registry::register(
         &prop,
         crate::descr_registry::DescrKind::GetSet,
@@ -2542,8 +2581,8 @@ fn iobase_unsupported(_args: &[Object]) -> Result<Object, RuntimeError> {
 fn iobase_check_closed(args: &[Object]) -> Result<Object, RuntimeError> {
     let me = iobase_self(args)?;
     // `closed` is usually a property — read (don't call) it.
-    let is_closed = match py_get_attr(&me, "closed") {
-        Ok(v) => v.is_truthy(),
+    let is_closed = match py_closed(&me) {
+        Ok(v) => v,
         Err(_) => match &me {
             Object::Instance(i) => matches!(tw_get(i, "_iobase_closed"), Some(Object::Bool(true))),
             _ => false,
@@ -2646,15 +2685,107 @@ fn bw_raw_target(obj: &Object) -> Result<RawTarget, RuntimeError> {
     }
 }
 
-fn rdbuf_get(inst: &crate::types::PyInstance) -> Vec<u8> {
+/// How many bytes head a buffered wrapper's read-ahead (see [`rd_cell`]).
+const RD_HEAD: usize = 8;
+
+/// A buffered wrapper's read-ahead: the bytes its raw stream gave that no
+/// read has taken yet. It lives in the instance as one `bytearray`
+/// (`_rdbuf`) whose first [`RD_HEAD`] bytes hold the offset of the first
+/// unread byte, so a read takes its bytes by moving that offset and a fill
+/// appends, where the buffer was a `bytes` copied out whole and stored back
+/// whole by every call (a `readline` from a full buffer copied it three
+/// times).
+fn rd_cell(inst: &crate::types::PyInstance) -> Option<Rc<RefCell<Vec<u8>>>> {
     match tw_get(inst, "_rdbuf") {
-        Some(o) => o.as_bytes_view().unwrap_or_default(),
-        None => Vec::new(),
+        Some(Object::ByteArray(b)) => Some(b),
+        _ => None,
     }
 }
 
-fn rdbuf_set(inst: &crate::types::PyInstance, v: Vec<u8>) {
-    tw_set(inst, "_rdbuf", Object::new_bytes(v));
+/// The offset of the first unread byte of the read-ahead `v`.
+#[inline]
+fn rd_start(v: &[u8]) -> usize {
+    match v.first_chunk::<RD_HEAD>() {
+        Some(head) => (u64::from_le_bytes(*head) as usize).clamp(RD_HEAD, v.len()),
+        None => v.len(),
+    }
+}
+
+/// The unread bytes of the read-ahead `v`.
+#[inline]
+fn rd_unread(v: &[u8]) -> &[u8] {
+    &v[rd_start(v)..]
+}
+
+/// Empty the read-ahead `v`.
+fn rd_clear(v: &mut Vec<u8>) {
+    v.clear();
+    v.extend_from_slice(&(RD_HEAD as u64).to_le_bytes());
+}
+
+/// Take the first `n` unread bytes off the read-ahead `v`.
+#[inline]
+fn rd_take(v: &mut Vec<u8>, n: usize) {
+    let at = rd_start(v) + n;
+    if at >= v.len() {
+        rd_clear(v);
+    } else {
+        v[..RD_HEAD].copy_from_slice(&(at as u64).to_le_bytes());
+    }
+}
+
+/// Append `data` to the read-ahead `v`, the taken bytes dropped first once
+/// they outweigh the unread ones.
+fn rd_push(v: &mut Vec<u8>, data: &[u8]) {
+    if v.len() < RD_HEAD {
+        rd_clear(v);
+    }
+    let at = rd_start(v);
+    if at > RD_HEAD && at - RD_HEAD >= v.len() - at {
+        v.drain(RD_HEAD..at);
+        v[..RD_HEAD].copy_from_slice(&(RD_HEAD as u64).to_le_bytes());
+    }
+    v.extend_from_slice(data);
+}
+
+/// How many bytes of read-ahead `inst` holds.
+fn rdbuf_len(inst: &crate::types::PyInstance) -> usize {
+    rd_cell(inst).map_or(0, |b| rd_unread(&b.borrow()).len())
+}
+
+/// A copy of `inst`'s read-ahead.
+fn rdbuf_get(inst: &crate::types::PyInstance) -> Vec<u8> {
+    rd_cell(inst).map_or_else(Vec::new, |b| rd_unread(&b.borrow()).to_vec())
+}
+
+/// Replace `inst`'s read-ahead with `data`.
+fn rdbuf_set(inst: &crate::types::PyInstance, data: &[u8]) {
+    match rd_cell(inst) {
+        Some(b) => {
+            let mut v = b.borrow_mut();
+            rd_clear(&mut v);
+            v.extend_from_slice(data);
+        }
+        None => {
+            let mut v = Vec::with_capacity(RD_HEAD + data.len());
+            rd_clear(&mut v);
+            v.extend_from_slice(data);
+            tw_set(inst, "_rdbuf", Object::new_bytearray(v));
+        }
+    }
+}
+
+/// `inst`'s read-ahead, taken whole.
+fn rdbuf_take_all(inst: &crate::types::PyInstance) -> Vec<u8> {
+    match rd_cell(inst) {
+        Some(b) => {
+            let mut v = b.borrow_mut();
+            let out = rd_unread(&v).to_vec();
+            rd_clear(&mut v);
+            out
+        }
+        None => Vec::new(),
+    }
 }
 
 /// The configured buffer size (`DEFAULT_BUFFER_SIZE` when not stored), used by
@@ -2667,15 +2798,36 @@ fn bw_buffer_size(inst: &crate::types::PyInstance) -> usize {
 }
 
 /// Pending write-buffer bytes for `BufferedWriter`/`BufferedRandom`.
-fn wrbuf_get(inst: &crate::types::PyInstance) -> Vec<u8> {
+/// (They live in the instance as one `bytearray`, `_wrbuf`, that a write
+/// appends to in place: as a `bytes` copied out and stored back, each small
+/// write copied everything pending several times.)
+fn wr_cell(inst: &crate::types::PyInstance) -> Option<Rc<RefCell<Vec<u8>>>> {
     match tw_get(inst, "_wrbuf") {
-        Some(o) => o.as_bytes_view().unwrap_or_default(),
-        None => Vec::new(),
+        Some(Object::ByteArray(b)) => Some(b),
+        _ => None,
     }
 }
 
-fn wrbuf_set(inst: &crate::types::PyInstance, v: Vec<u8>) {
-    tw_set(inst, "_wrbuf", Object::new_bytes(v));
+/// How many bytes `inst` holds for its raw stream.
+fn wrbuf_len(inst: &crate::types::PyInstance) -> usize {
+    wr_cell(inst).map_or(0, |b| b.borrow().len())
+}
+
+/// A copy of `inst`'s pending bytes.
+fn wrbuf_get(inst: &crate::types::PyInstance) -> Vec<u8> {
+    wr_cell(inst).map_or_else(Vec::new, |b| b.borrow().clone())
+}
+
+/// Replace `inst`'s pending bytes with `data`.
+fn wrbuf_set(inst: &crate::types::PyInstance, data: &[u8]) {
+    match wr_cell(inst) {
+        Some(b) => {
+            let mut v = b.borrow_mut();
+            v.clear();
+            v.extend_from_slice(data);
+        }
+        None => tw_set(inst, "_wrbuf", Object::new_bytearray(data.to_vec())),
+    }
 }
 
 /// One read from the underlying raw stream.
@@ -2713,51 +2865,69 @@ fn raw_read(target: &RawTarget, n: Option<usize>) -> Result<Option<Vec<u8>>, Run
     }
 }
 
-/// One `readinto` into `dst`, returning the number of bytes read, or `None`
-/// for "would block". Prefers the raw's native `readinto` (CPython parity);
-/// falls back to `read` for Py raws lacking `readinto`.
-fn raw_readinto(target: &RawTarget, dst: &mut [u8]) -> Result<Option<usize>, RuntimeError> {
-    match target {
-        RawTarget::Native(raw) => {
-            let data = raw.read_bytes(Some(dst.len()))?;
-            let n = data.len().min(dst.len());
-            dst[..n].copy_from_slice(&data[..n]);
-            Ok(Some(n))
+/// How long a raw read's buffer a buffered wrapper keeps for the next one
+/// (see [`bw_fill_raw`]).
+const RD_SCRATCH_KEEP: usize = 1 << 20;
+
+/// One `readinto` of up to `to_read` bytes from a Python raw stream `raw`
+/// for the wrapper `inst`, returning the bytes read, or `None` for "would
+/// block". The `bytearray` the raw fills is kept in the instance
+/// (`_rdscratch`) and handed out again while nothing else holds it, where
+/// each read zero-filled two fresh ones of the whole buffer size (128 KiB
+/// each for a line read from a socket's file).
+fn py_raw_readinto(
+    inst: &crate::types::PyInstance,
+    raw: &Object,
+    to_read: usize,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let kept = match tw_get(inst, "_rdscratch") {
+        // (The instance's count and this one: a raw that kept the last
+        // buffer, or a view of it, gets a fresh one.)
+        Some(Object::ByteArray(b)) if Rc::strong_count(&b) == 2 && b.try_borrow_mut().is_ok() => {
+            b.borrow_mut().resize(to_read, 0);
+            Some(Object::ByteArray(b))
         }
-        RawTarget::Py(raw) => {
-            let mv = Object::new_bytearray(vec![0u8; dst.len()]);
-            let res = py_call(raw, "readinto", &[mv.clone()])?;
-            if matches!(res, Object::None) {
-                return Ok(None);
+        _ => None,
+    };
+    let buf = match kept {
+        Some(buf) => buf,
+        None => {
+            let buf = Object::new_bytearray(vec![0u8; to_read]);
+            if to_read <= RD_SCRATCH_KEEP {
+                tw_set(inst, "_rdscratch", buf.clone());
             }
-            // CPython's `_bufferedreader_raw_read` coerces the result via
-            // `__index__`; a non-integer return (`test_bad_readinto_type`)
-            // surfaces as `OSError` chained (`__cause__`) from the `TypeError`.
-            let n = match crate::builtins::coerce_index_i64(&res) {
-                Ok(v) => v,
-                Err(te) => {
-                    return Err(chain_cause(
-                        crate::error::os_error("raw readinto() failed"),
-                        te,
-                    ));
-                }
-            };
-            // A negative or over-long count (`test_bad_readinto_value`,
-            // `test_misbehaved_io_read`) is `OSError` with no `__cause__`.
-            if n < 0 || n as usize > dst.len() {
-                return Err(crate::error::os_error(format!(
-                    "raw readinto() returned invalid length {} (should have been between 0 and {})",
-                    n,
-                    dst.len()
-                )));
-            }
-            let n = n as usize;
-            if let Object::ByteArray(b) = &mv {
-                dst[..n].copy_from_slice(&b.borrow()[..n]);
-            }
-            Ok(Some(n))
+            buf
         }
+    };
+    let res = py_call(raw, "readinto", std::slice::from_ref(&buf))?;
+    if matches!(res, Object::None) {
+        return Ok(None);
     }
+    // CPython's `_bufferedreader_raw_read` coerces the result via
+    // `__index__`; a non-integer return (`test_bad_readinto_type`)
+    // surfaces as `OSError` chained (`__cause__`) from the `TypeError`.
+    let n = match crate::builtins::coerce_index_i64(&res) {
+        Ok(v) => v,
+        Err(te) => {
+            return Err(chain_cause(
+                crate::error::os_error("raw readinto() failed"),
+                te,
+            ));
+        }
+    };
+    // A negative or over-long count (`test_bad_readinto_value`,
+    // `test_misbehaved_io_read`) is `OSError` with no `__cause__`.
+    if n < 0 || n as usize > to_read {
+        return Err(crate::error::os_error(format!(
+            "raw readinto() returned invalid length {n} (should have been between 0 and {to_read})"
+        )));
+    }
+    let Object::ByteArray(b) = &buf else {
+        return Ok(Some(Vec::new()));
+    };
+    let b = b.borrow();
+    // (A raw that resized the buffer gave what is left of it.)
+    Ok(Some(b[..(n as usize).min(b.len())].to_vec()))
 }
 
 /// Chain `cause` as the explicit `__cause__` of `primary` (CPython's
@@ -2782,17 +2952,21 @@ fn chain_cause(primary: RuntimeError, cause: RuntimeError) -> RuntimeError {
 /// actually read (`None` ⇒ the raw read would block). CPython's C buffered
 /// reader *always* refills via `raw.readinto` (never `raw.read`), so misbehaving
 /// raw streams are caught here (`test_misbehaved_io_read`, `test_bad_readinto_*`).
-fn bw_fill_raw(target: &RawTarget, to_read: usize) -> Result<Option<Vec<u8>>, RuntimeError> {
+fn bw_fill_raw(
+    inst: &crate::types::PyInstance,
+    target: &RawTarget,
+    to_read: usize,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
     if to_read == 0 {
         return Ok(Some(Vec::new()));
     }
-    let mut tmp = vec![0u8; to_read];
-    match raw_readinto(target, &mut tmp)? {
-        None => Ok(None),
-        Some(k) => {
-            tmp.truncate(k);
-            Ok(Some(tmp))
+    match target {
+        RawTarget::Native(raw) => {
+            let mut data = raw.read_bytes(Some(to_read))?;
+            data.truncate(to_read);
+            Ok(Some(data))
         }
+        RawTarget::Py(raw) => py_raw_readinto(inst, raw, to_read),
     }
 }
 
@@ -4656,25 +4830,29 @@ fn bw_self(args: &[Object]) -> Result<Rc<crate::types::PyInstance>, RuntimeError
 /// class name, so the reader/writer flavour is resolved by walking the MRO for
 /// the built-in buffered base — otherwise `readable()`/`read()` on a subclass
 /// instance would wrongly report write-only (`test_tarfile` extractfile path).
-fn bw_typename(inst: &crate::types::PyInstance) -> String {
+/// (`""` for a class with none of the four in its MRO.)
+fn bw_typename(inst: &crate::types::PyInstance) -> &'static str {
     let cls = inst.cls();
-    if is_buffered_flavour(&cls.name) {
-        return cls.name.clone();
+    if let Some(name) = buffered_flavour(&cls.name) {
+        return name;
     }
-    for base in cls.mro.borrow().iter() {
-        if is_buffered_flavour(&base.name) {
-            return base.name.clone();
-        }
-    }
-    cls.name.clone()
+    let found = cls
+        .mro
+        .borrow()
+        .iter()
+        .find_map(|base| buffered_flavour(&base.name));
+    found.unwrap_or("")
 }
 
-/// Whether `name` is one of the four built-in buffered type names.
-fn is_buffered_flavour(name: &str) -> bool {
-    matches!(
-        name,
-        "BufferedReader" | "BufferedWriter" | "BufferedRandom" | "BufferedRWPair"
-    )
+/// `name` as one of the four built-in buffered type names, if it is one.
+fn buffered_flavour(name: &str) -> Option<&'static str> {
+    match name {
+        "BufferedReader" => Some("BufferedReader"),
+        "BufferedWriter" => Some("BufferedWriter"),
+        "BufferedRandom" => Some("BufferedRandom"),
+        "BufferedRWPair" => Some("BufferedRWPair"),
+        _ => None,
+    }
 }
 
 fn bw_is_reader(name: &str) -> bool {
@@ -4700,9 +4878,7 @@ fn bw_check_init(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
 fn bw_raw_closed(target: &RawTarget) -> bool {
     match target {
         RawTarget::Native(raw) => *raw.closed.borrow(),
-        RawTarget::Py(raw) => py_get_attr(raw, "closed")
-            .map(|c| c.is_truthy())
-            .unwrap_or(false),
+        RawTarget::Py(raw) => py_closed(raw).unwrap_or(false),
     }
 }
 
@@ -4712,6 +4888,18 @@ fn bw_target(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError>
     bw_check_init(inst)?;
     let raw = tw_get(inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
     bw_raw_target(&raw)
+}
+
+/// [`bw_check_open`] for a wrapper already checked for initialization,
+/// giving the raw stream it resolved (the read methods looked the wrapper's
+/// fields up three times over for the two checks and the stream).
+fn bw_open_raw(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError> {
+    let raw = tw_get(inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+    let target = bw_raw_target(&raw)?;
+    if bw_raw_closed(&target) {
+        return Err(value_error("I/O operation on closed file."));
+    }
+    Ok(target)
 }
 
 /// CHECK_INITIALIZED + CHECK_CLOSED: the common guard for I/O methods. Mirrors
@@ -4911,16 +5099,16 @@ fn bw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         }
         tw_set(&inst, "_writer", writer.unwrap());
     } else {
-        if bw_is_reader(&clsname) && !bw_raw_capable(&raw, "readable") {
+        if bw_is_reader(clsname) && !bw_raw_capable(&raw, "readable") {
             return Err(crate::error::os_error("\"raw\" argument must be readable."));
         }
-        if bw_is_writer(&clsname) && !bw_raw_capable(&raw, "writable") {
+        if bw_is_writer(clsname) && !bw_raw_capable(&raw, "writable") {
             return Err(crate::error::os_error("\"raw\" argument must be writable."));
         }
     }
     tw_set(&inst, "raw", raw);
-    rdbuf_set(&inst, Vec::new());
-    wrbuf_set(&inst, Vec::new());
+    rdbuf_set(&inst, &[]);
+    wrbuf_set(&inst, &[]);
     // Install a fresh per-instance lock (CPython's `self->lock`). Done last so
     // a re-`__init__` of a live wrapper resets the lock to a clean state.
     bw_install_write_lock(&inst);
@@ -4959,6 +5147,9 @@ fn bw_flush_unlocked(
     inst: &crate::types::PyInstance,
     target: &RawTarget,
 ) -> Result<(), RuntimeError> {
+    if wrbuf_len(inst) == 0 {
+        return Ok(());
+    }
     let mut wbuf = wrbuf_get(inst);
     while !wbuf.is_empty() {
         match raw_write(target, &wbuf)? {
@@ -4968,7 +5159,7 @@ fn bw_flush_unlocked(
                 // canonical `BlockingIOError(EAGAIN, …, 0)`; `bw_write` may
                 // catch it and re-raise with the real `characters_written`
                 // (`_pyio.BufferedWriter._flush_unlocked`).
-                wrbuf_set(inst, wbuf);
+                wrbuf_set(inst, &wbuf);
                 return Err(crate::error::blocking_io_error_written(
                     eagain(),
                     "write could not complete without blocking",
@@ -4976,7 +5167,7 @@ fn bw_flush_unlocked(
                 ));
             }
             Some(n) if n > wbuf.len() => {
-                wrbuf_set(inst, wbuf);
+                wrbuf_set(inst, &wbuf);
                 return Err(crate::error::os_error(
                     "write() returned incorrect number of bytes",
                 ));
@@ -4986,7 +5177,7 @@ fn bw_flush_unlocked(
             }
         }
     }
-    wrbuf_set(inst, Vec::new());
+    wrbuf_set(inst, &[]);
     Ok(())
 }
 
@@ -5041,25 +5232,25 @@ fn blocking_errno_strerror(err: &RuntimeError) -> (i32, String) {
 /// `BufferedRandom.write` first undoes any read-ahead so the raw position
 /// reflects the logical cursor before switching to write mode.
 fn bw_random_undo_readahead(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
-    let buffered = rdbuf_get(inst);
-    if buffered.is_empty() {
+    let buffered = rdbuf_len(inst);
+    if buffered == 0 {
         return Ok(());
     }
     if let Ok(target) = bw_target(inst) {
         match &target {
             RawTarget::Native(raw) => {
-                raw.seek(-(buffered.len() as isize), 1)?;
+                raw.seek(-(buffered as isize), 1)?;
             }
             RawTarget::Py(raw) => {
                 py_call(
                     raw,
                     "seek",
-                    &[Object::Int(-(buffered.len() as i64)), Object::Int(1)],
+                    &[Object::Int(-(buffered as i64)), Object::Int(1)],
                 )?;
             }
         }
     }
-    rdbuf_set(inst, Vec::new());
+    rdbuf_set(inst, &[]);
     Ok(())
 }
 
@@ -5067,7 +5258,7 @@ fn bw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_writer(&clsname) {
+    if !bw_is_writer(clsname) {
         return Err(unsupported_op("write"));
     }
     if matches!(args.get(1), Some(Object::Str(_))) {
@@ -5083,23 +5274,39 @@ fn bw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     if clsname == "BufferedRandom" {
         bw_random_undo_readahead(&inst)?;
     }
-    let target = bw_writer_target(&inst)?;
+    let target = if clsname == "BufferedRWPair" {
+        bw_writer_target(&inst)?
+    } else {
+        // (Initialization was checked above.)
+        let raw =
+            tw_get(&inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+        bw_raw_target(&raw)?
+    };
     if bw_raw_closed(&target) {
         return Err(value_error("write to closed file"));
     }
     let bufsize = bw_buffer_size(&inst);
+    let mut cell = wr_cell(&inst);
     // `_pyio.BufferedWriter.write`: a pre-flush when already over the buffer
     // size may raise `BlockingIOError` with `characters_written == 0` — that
     // propagates unchanged (nothing of `b` has been accepted yet).
-    if wrbuf_get(&inst).len() > bufsize {
+    if cell.as_ref().is_some_and(|b| b.borrow().len() > bufsize) {
         bw_flush_unlocked(&inst, &target)?;
+        cell = wr_cell(&inst);
     }
-    let before = wrbuf_get(&inst).len();
-    let mut wbuf = wrbuf_get(&inst);
-    wbuf.extend_from_slice(&data);
-    wrbuf_set(&inst, wbuf);
-    let mut written = (wrbuf_get(&inst).len() - before) as i64;
-    if wrbuf_get(&inst).len() > bufsize {
+    let pending = match cell {
+        Some(b) => {
+            let mut v = b.borrow_mut();
+            v.extend_from_slice(&data);
+            v.len()
+        }
+        None => {
+            wrbuf_set(&inst, &data);
+            data.len()
+        }
+    };
+    let mut written = data.len() as i64;
+    if pending > bufsize {
         if let Err(e) = bw_flush_unlocked(&inst, &target) {
             if is_blocking_io_error(&e) {
                 // Partial non-blocking write: accept what fits in the buffer,
@@ -5109,7 +5316,7 @@ fn bw_write(args: &[Object]) -> Result<Object, RuntimeError> {
                 if cur.len() > bufsize {
                     let overage = (cur.len() - bufsize) as i64;
                     written -= overage;
-                    wrbuf_set(&inst, cur[..bufsize].to_vec());
+                    wrbuf_set(&inst, &cur[..bufsize]);
                     let (errno, strerror) = blocking_errno_strerror(&e);
                     return Err(crate::error::blocking_io_error_written(
                         errno, &strerror, written,
@@ -5150,22 +5357,38 @@ fn bw_peek_unlocked(
     target: &RawTarget,
     n: usize,
 ) -> Result<Vec<u8>, RuntimeError> {
+    bw_peek_fill(inst, target, n)?;
+    Ok(rdbuf_get(inst))
+}
+
+/// [`bw_peek_unlocked`]'s fill, returning how many bytes are buffered: one
+/// raw read when fewer than `n` (capped by the buffer size) are, or none.
+fn bw_peek_fill(
+    inst: &crate::types::PyInstance,
+    target: &RawTarget,
+    n: usize,
+) -> Result<usize, RuntimeError> {
+    let have = rdbuf_len(inst);
+    if have != 0 && have >= n {
+        return Ok(have);
+    }
     let bufsize = bw_buffer_size(inst);
-    let mut buf = rdbuf_get(inst);
     let want = n.min(bufsize);
-    let have = buf.len();
     if have < want || have == 0 {
         let to_read = bufsize.saturating_sub(have);
         if to_read > 0 {
-            if let Some(current) = bw_fill_raw(target, to_read)? {
+            if let Some(current) = bw_fill_raw(inst, target, to_read)? {
                 if !current.is_empty() {
-                    buf.extend_from_slice(&current);
-                    rdbuf_set(inst, buf.clone());
+                    match rd_cell(inst) {
+                        Some(b) => rd_push(&mut b.borrow_mut(), &current),
+                        None => rdbuf_set(inst, &current),
+                    }
+                    return Ok(rdbuf_len(inst));
                 }
             }
         }
     }
-    Ok(buf)
+    Ok(have)
 }
 
 /// `_pyio.BufferedReader._read_unlocked`: return up to `n` bytes (or all, when
@@ -5176,13 +5399,9 @@ fn bw_read_unlocked(
     target: &RawTarget,
     n: Option<usize>,
 ) -> Result<Option<Vec<u8>>, RuntimeError> {
-    let bufsize = bw_buffer_size(inst);
-    let buf = rdbuf_get(inst);
-
     // Read-all path.
     let Some(n) = n else {
-        rdbuf_set(inst, Vec::new());
-        let mut chunks = buf;
+        let mut chunks = rdbuf_take_all(inst);
         let mut last_none = false;
         loop {
             match raw_read(target, None)? {
@@ -5200,19 +5419,22 @@ fn bw_read_unlocked(
         return Ok(Some(chunks));
     };
 
-    let avail = buf.len();
-    if n <= avail {
-        let out = buf[..n].to_vec();
-        rdbuf_set(inst, buf[n..].to_vec());
-        return Ok(Some(out));
+    if let Some(b) = rd_cell(inst) {
+        let mut v = b.borrow_mut();
+        let unread = rd_unread(&v);
+        if n <= unread.len() {
+            let out = unread[..n].to_vec();
+            rd_take(&mut v, n);
+            return Ok(Some(out));
+        }
     }
-    rdbuf_set(inst, Vec::new());
-    let mut chunks = buf;
+    let bufsize = bw_buffer_size(inst);
+    let mut chunks = rdbuf_take_all(inst);
     let mut got = chunks.len();
     let wanted = bufsize.max(n);
     let mut last_none = false;
     while got < n {
-        match bw_fill_raw(target, wanted)? {
+        match bw_fill_raw(inst, target, wanted)? {
             None => {
                 last_none = true;
                 break;
@@ -5226,7 +5448,7 @@ fn bw_read_unlocked(
     }
     let take = n.min(chunks.len());
     let out = chunks[..take].to_vec();
-    rdbuf_set(inst, chunks[take..].to_vec());
+    rdbuf_set(inst, &chunks[take..]);
     if chunks.is_empty() {
         return Ok(if last_none { None } else { Some(Vec::new()) });
     }
@@ -5239,7 +5461,7 @@ fn bw_read(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_reader(&clsname) {
+    if !bw_is_reader(clsname) {
         return Err(unsupported_op("read"));
     }
     let size_opt = bw_size_arg(args.get(1))?;
@@ -5248,12 +5470,10 @@ fn bw_read(args: &[Object]) -> Result<Object, RuntimeError> {
             return Err(value_error("invalid number of bytes to read"));
         }
     }
-    bw_check_open(&inst)?;
+    let target = bw_open_raw(&inst)?;
     if clsname == "BufferedRandom" {
-        let wt = bw_writer_target(&inst)?;
-        bw_flush_unlocked(&inst, &wt)?;
+        bw_flush_unlocked(&inst, &target)?;
     }
-    let target = bw_target(&inst)?;
     let n = size_opt.filter(|n| *n >= 0).map(|n| n as usize);
     match bw_read_unlocked(&inst, &target, n)? {
         Some(v) => Ok(Object::new_bytes(v)),
@@ -5266,10 +5486,10 @@ fn bw_read1(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_reader(&clsname) {
+    if !bw_is_reader(clsname) {
         return Err(unsupported_op("read1"));
     }
-    bw_check_open(&inst)?;
+    let target = bw_open_raw(&inst)?;
     let mut size = match bw_size_arg(args.get(1))? {
         Some(n) if n >= 0 => n as usize,
         _ => bw_buffer_size(&inst),
@@ -5278,12 +5498,9 @@ fn bw_read1(args: &[Object]) -> Result<Object, RuntimeError> {
         return Ok(Object::new_bytes(Vec::new()));
     }
     if clsname == "BufferedRandom" {
-        let wt = bw_writer_target(&inst)?;
-        bw_flush_unlocked(&inst, &wt)?;
+        bw_flush_unlocked(&inst, &target)?;
     }
-    let target = bw_target(&inst)?;
-    bw_peek_unlocked(&inst, &target, 1)?;
-    let buffered = rdbuf_get(&inst).len();
+    let buffered = bw_peek_fill(&inst, &target, 1)?;
     size = size.min(buffered);
     match bw_read_unlocked(&inst, &target, Some(size))? {
         Some(v) => Ok(Object::new_bytes(v)),
@@ -5295,19 +5512,17 @@ fn bw_peek(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_reader(&clsname) {
+    if !bw_is_reader(clsname) {
         return Err(unsupported_op("peek"));
     }
-    bw_check_open(&inst)?;
+    let target = bw_open_raw(&inst)?;
     let n = match bw_size_arg(args.get(1))? {
         Some(n) if n >= 0 => n as usize,
         _ => 0,
     };
     if clsname == "BufferedRandom" {
-        let wt = bw_writer_target(&inst)?;
-        bw_flush_unlocked(&inst, &wt)?;
+        bw_flush_unlocked(&inst, &target)?;
     }
-    let target = bw_target(&inst)?;
     let buf = bw_peek_unlocked(&inst, &target, n)?;
     Ok(Object::new_bytes(buf))
 }
@@ -5418,29 +5633,34 @@ fn bw_readinto_impl(args: &[Object], read1: bool) -> Result<Object, RuntimeError
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_reader(&clsname) {
+    if !bw_is_reader(clsname) {
         return Err(unsupported_op("readinto"));
     }
-    bw_check_open(&inst)?;
+    let target = bw_open_raw(&inst)?;
     let arg = args.get(1).cloned();
     let (dst, start, cap) = bw_writable_dst(arg.as_ref())?;
     if cap == 0 {
         return Ok(Object::Int(0));
     }
     if clsname == "BufferedRandom" {
-        let wt = bw_writer_target(&inst)?;
-        bw_flush_unlocked(&inst, &wt)?;
+        bw_flush_unlocked(&inst, &target)?;
     }
-    let target = bw_target(&inst)?;
     let mut written = 0usize;
     while written < cap {
         // Drain the read buffer first.
-        let buf = rdbuf_get(&inst);
-        let avail = buf.len().min(cap - written);
-        if avail > 0 {
-            dst.borrow_mut()[start + written..start + written + avail]
-                .copy_from_slice(&buf[..avail]);
-            rdbuf_set(&inst, buf[avail..].to_vec());
+        // (Copied out first: the destination may be any `bytearray`.)
+        let head = rd_cell(&inst).and_then(|b| {
+            let mut v = b.borrow_mut();
+            let avail = rd_unread(&v).len().min(cap - written);
+            (avail > 0).then(|| {
+                let head = rd_unread(&v)[..avail].to_vec();
+                rd_take(&mut v, avail);
+                head
+            })
+        });
+        if let Some(head) = head {
+            let avail = head.len();
+            dst.borrow_mut()[start + written..start + written + avail].copy_from_slice(&head);
             written += avail;
             if written == cap {
                 break;
@@ -5449,17 +5669,17 @@ fn bw_readinto_impl(args: &[Object], read1: bool) -> Result<Object, RuntimeError
         let bufsize = bw_buffer_size(&inst);
         if cap - written > bufsize {
             // Read directly into the caller's buffer.
-            let mut tmp = vec![0u8; cap - written];
-            match raw_readinto(&target, &mut tmp)? {
-                None | Some(0) => break,
-                Some(k) => {
-                    dst.borrow_mut()[start + written..start + written + k]
-                        .copy_from_slice(&tmp[..k]);
+            match bw_fill_raw(&inst, &target, cap - written)? {
+                None => break,
+                Some(tmp) if tmp.is_empty() => break,
+                Some(tmp) => {
+                    let k = tmp.len();
+                    dst.borrow_mut()[start + written..start + written + k].copy_from_slice(&tmp);
                     written += k;
                 }
             }
         } else if !(read1 && written > 0) {
-            if bw_peek_unlocked(&inst, &target, 1)?.is_empty() {
+            if bw_peek_fill(&inst, &target, 1)? == 0 {
                 break;
             }
         }
@@ -5482,19 +5702,17 @@ fn bw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if !bw_is_reader(&clsname) {
+    if !bw_is_reader(clsname) {
         return Err(unsupported_op("readline"));
     }
-    bw_check_open(&inst)?;
+    let target = bw_open_raw(&inst)?;
     let limit = match args.get(1) {
         Some(Object::Int(n)) if *n >= 0 => Some(*n as usize),
         _ => None,
     };
     if clsname == "BufferedRandom" {
-        let wt = bw_writer_target(&inst)?;
-        bw_flush_unlocked(&inst, &wt)?;
+        bw_flush_unlocked(&inst, &target)?;
     }
-    let target = bw_target(&inst)?;
     // `_pyio.IOBase.readline`: use `peek(1)` to find the next newline, then
     // read exactly that many bytes from the buffer.
     let mut res: Vec<u8> = Vec::new();
@@ -5504,24 +5722,42 @@ fn bw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
                 break;
             }
         }
-        let readahead = bw_peek_unlocked(&inst, &target, 1)?;
-        let mut n = if readahead.is_empty() {
-            1
-        } else {
-            readahead
-                .iter()
-                .position(|&c| c == b'\n')
-                .map(|i| i + 1)
-                .unwrap_or(readahead.len())
+        let Some(cell) = rd_cell(&inst) else {
+            break;
         };
+        if rd_unread(&cell.borrow()).is_empty() {
+            if bw_peek_fill(&inst, &target, 1)? == 0 {
+                // Nothing buffered and the raw gave nothing: one more
+                // read, as `_pyio`'s `read(1)` after an empty `peek(1)`
+                // makes.
+                let b = bw_read_unlocked(&inst, &target, Some(1))?.unwrap_or_default();
+                if b.is_empty() {
+                    break;
+                }
+                res.extend_from_slice(&b);
+                if res.ends_with(b"\n") {
+                    break;
+                }
+            }
+            continue;
+        }
+        // The line's bytes straight out of the read-ahead, which stays in
+        // place.
+        let mut v = cell.borrow_mut();
+        let unread = rd_unread(&v);
+        let mut n = memchr::memchr(b'\n', unread).map_or(unread.len(), |i| i + 1);
         if let Some(l) = limit {
             n = n.min(l - res.len());
         }
-        let b = bw_read_unlocked(&inst, &target, Some(n))?.unwrap_or_default();
-        if b.is_empty() {
+        if n == 0 {
             break;
         }
-        res.extend_from_slice(&b);
+        if res.is_empty() {
+            res = unread[..n].to_vec();
+        } else {
+            res.extend_from_slice(&unread[..n]);
+        }
+        rd_take(&mut v, n);
         if res.ends_with(b"\n") {
             break;
         }
@@ -5586,7 +5822,7 @@ fn bw_flush(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
-    if bw_is_writer(&clsname) {
+    if bw_is_writer(clsname) {
         // `_pyio.BufferedWriter.flush`: `with self._write_lock: _flush_unlocked()`.
         // CPython's `BufferedWriter.flush` drains its own buffer into the raw via
         // `raw.write` and deliberately does *not* call `raw.flush()` — doing so
@@ -5667,7 +5903,7 @@ fn bw_close_writer_side(inst: &crate::types::PyInstance) -> Result<(), RuntimeEr
 /// and close the reader raw.
 fn bw_close_reader_side(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
     let rt = bw_target(inst)?;
-    rdbuf_set(inst, Vec::new());
+    rdbuf_set(inst, &[]);
     if bw_raw_closed(&rt) {
         return Ok(());
     }
@@ -5717,7 +5953,7 @@ fn bw_close(args: &[Object]) -> Result<Object, RuntimeError> {
     let close_err = {
         let _wlock = bw_acquire_write_lock(&inst);
         let e = bw_raw_close(&reader).err();
-        rdbuf_set(&inst, Vec::new());
+        rdbuf_set(&inst, &[]);
         e
     };
     bw_remove_write_lock(&inst);
@@ -5759,13 +5995,13 @@ fn bw_seek(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
     // Flush pending writes before repositioning.
-    if bw_is_writer(&clsname) {
+    if bw_is_writer(clsname) {
         let wt = bw_writer_target(&inst)?;
         bw_flush_unlocked(&inst, &wt)?;
     }
     let target = bw_target(&inst)?;
-    let buffered = rdbuf_get(&inst).len() as i64;
-    rdbuf_set(&inst, Vec::new());
+    let buffered = rdbuf_len(&inst) as i64;
+    rdbuf_set(&inst, &[]);
     let pos = if whence == 1 {
         let cur = bw_raw_tell(&target)?;
         bw_raw_seek(&target, cur - buffered + offset, 0)?
@@ -5780,8 +6016,8 @@ fn bw_tell(args: &[Object]) -> Result<Object, RuntimeError> {
     bw_check_open(&inst)?;
     let target = bw_target(&inst)?;
     let cur = bw_raw_tell(&target)?;
-    let rd = rdbuf_get(&inst).len() as i64;
-    let wr = wrbuf_get(&inst).len() as i64;
+    let rd = rdbuf_len(&inst) as i64;
+    let wr = wrbuf_len(&inst) as i64;
     // Reader: subtract unconsumed read-ahead. Writer: add pending writes.
     Ok(Object::Int((cur - rd + wr).max(0)))
 }
@@ -5796,10 +6032,10 @@ fn bw_truncate(args: &[Object]) -> Result<Object, RuntimeError> {
     // `_BufferedIOMixin.truncate` calls `_checkWritable()`; a read-only
     // `BufferedReader` therefore raises `UnsupportedOperation`
     // (`test_truncate_on_read_only`).
-    if !bw_is_writer(&clsname) {
+    if !bw_is_writer(clsname) {
         return Err(unsupported_op("truncate"));
     }
-    if bw_is_writer(&clsname) {
+    if bw_is_writer(clsname) {
         let wt = bw_writer_target(&inst)?;
         bw_flush_unlocked(&inst, &wt)?;
     }
@@ -5814,8 +6050,8 @@ fn bw_truncate(args: &[Object]) -> Result<Object, RuntimeError> {
     let pos: i64 = match size.as_ref() {
         None | Some(Object::None) => {
             let cur = bw_raw_tell(&target)?;
-            let rd = rdbuf_get(&inst).len() as i64;
-            let wr = wrbuf_get(&inst).len() as i64;
+            let rd = rdbuf_len(&inst) as i64;
+            let wr = wrbuf_len(&inst) as i64;
             (cur - rd + wr).max(0)
         }
         Some(o) => crate::builtins::coerce_index_i64(o)?.max(0),
@@ -5853,7 +6089,7 @@ fn bw_delegate_cap(target: &RawTarget, name: &str) -> Result<bool, RuntimeError>
 /// `BufferedWriter` inherits `IOBase.readable() == False`).
 fn bw_readable(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
-    if !bw_is_reader(&bw_typename(&inst)) {
+    if !bw_is_reader(bw_typename(&inst)) {
         return Ok(Object::Bool(false));
     }
     match bw_target(&inst) {
@@ -5866,7 +6102,7 @@ fn bw_readable(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (`BufferedReader.writable() == False`, `test_truncate_on_read_only`).
 fn bw_writable(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
-    if !bw_is_writer(&bw_typename(&inst)) {
+    if !bw_is_writer(bw_typename(&inst)) {
         return Ok(Object::Bool(false));
     }
     match bw_writer_target(&inst) {
@@ -5935,7 +6171,7 @@ fn bw_detach(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let raw = tw_get(&inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
     // `_BufferedIOMixin.detach` flushes the pending write buffer first.
-    if bw_is_writer(&bw_typename(&inst)) {
+    if bw_is_writer(bw_typename(&inst)) {
         if let Ok(wt) = bw_writer_target(&inst) {
             bw_flush_unlocked(&inst, &wt)?;
         }

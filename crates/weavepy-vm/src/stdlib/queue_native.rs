@@ -48,9 +48,10 @@ fn field(
 enum Field {
     Queue,
     Locked,
+    Lock,
 }
 
-const FIELD_NAMES: [&str; 2] = ["_queue", "_locked"];
+const FIELD_NAMES: [&str; 3] = ["_queue", "_locked", "_lock"];
 
 /// A [`Field`]'s hash and remembered position.
 struct FieldName {
@@ -60,8 +61,8 @@ struct FieldName {
 
 /// The [`FieldName`]s, in [`Field`] order.
 #[inline]
-fn field_names() -> &'static [FieldName; 2] {
-    static NAMES: std::sync::OnceLock<[FieldName; 2]> = std::sync::OnceLock::new();
+fn field_names() -> &'static [FieldName; 3] {
+    static NAMES: std::sync::OnceLock<[FieldName; 3]> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         FIELD_NAMES.map(|n| FieldName {
             hash: crate::object::py_str_hash(n),
@@ -131,6 +132,34 @@ fn simplequeue_get_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
     Some(Ok(deque::fast_op(deque::OP_POPLEFT, &dq, None)?))
 }
 
+/// `get_nowait()`'s fast half: [`simplequeue_get_fast`]'s item, or, for an
+/// empty queue under the shim's own slow path, its `Empty` raised here
+/// (what an idle pool worker's every turn asks for), whether or not a
+/// getter is parked on the gate.
+fn simplequeue_get_nowait_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Instance(inst)] = args else {
+        return None;
+    };
+    let dq = field_here(inst, Field::Queue)?;
+    if matches!(
+        deque::fast_op(deque::OP_LEN, &dq, None),
+        Some(Object::Int(0))
+    ) {
+        return Some(Err(empty_error(shim_empty(recv)?)));
+    }
+    if !matches!(field_here(inst, Field::Locked)?, Object::Bool(false)) {
+        return None;
+    }
+    Some(Ok(deque::fast_op(deque::OP_POPLEFT, &dq, None)?))
+}
+
+/// An instance of the shim's `Empty`, raised.
+fn empty_error(empty: Rc<crate::types::TypeObject>) -> RuntimeError {
+    RuntimeError::PyException(crate::error::PyException::new(
+        crate::builtin_types::make_exception_with_class(empty, ""),
+    ))
+}
+
 /// The oldest item of the queue's deque: `IndexError` when it's empty.
 fn pop_item(interp: &mut crate::Interpreter, recv: &Object) -> Result<Object, RuntimeError> {
     let dq = field(interp, recv, Field::Queue)?;
@@ -174,10 +203,103 @@ fn simplequeue_get(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
             open_gate(interp, recv)?;
             return Ok(item);
         }
+        // An empty queue under the shim's own `_get_slow`, as it answers
+        // one: `Empty` for a caller that won't block, the wait on the
+        // gate for one that will (a pool's idle worker does both for
+        // every job: `get_nowait()`, then `get(block=True)`).
+        if let Some(empty) = shim_empty(recv) {
+            let block = args
+                .get(1)
+                .or_else(|| kwargs.first().map(|(_, v)| v))
+                .is_none_or(Object::is_truthy);
+            if !block {
+                return Err(empty_error(empty));
+            }
+            return get_waiting(interp, recv);
+        }
     }
     let g = interp.builtins_dict();
     let slow = interp.load_attr_public(recv, "_get_slow")?;
     interp.call(&slow, &args[1..], kwargs, &g)
+}
+
+/// The shim's `Empty` class when `recv` is a queue that answers
+/// `_get_slow` with the shim's own function and keeps its attributes in
+/// its own entries (a subclass that overrides the slow path, or a queue
+/// with other state, takes its own).
+fn shim_empty(recv: &Object) -> Option<Rc<crate::types::TypeObject>> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    field_here(inst, Field::Queue)?;
+    field_here(inst, Field::Locked)?;
+    let Some(Object::Function(f)) = inst.cls().lookup("_get_slow") else {
+        return None;
+    };
+    if &*f.code.borrow().qualname != "SimpleQueue._get_slow" {
+        return None;
+    }
+    let g = f.globals.try_borrow().ok()?;
+    let name = g.get(&crate::object::StrKey("__name__"))?;
+    if !matches!(name, Object::Str(n) if &**n == "_queue") {
+        return None;
+    }
+    match g.get(&crate::object::StrKey("Empty"))? {
+        Object::Type(t)
+            if t.is_subclass_of(&crate::builtin_types::builtin_types().exception)
+                && t.lookup("__init__")
+                    .is_some_and(|i| matches!(i, Object::Builtin(_))) =>
+        {
+            Some(t.clone())
+        }
+        _ => None,
+    }
+}
+
+/// `_get_slow(block=True, timeout=None)` of an empty queue: the wait on
+/// the wake gate until an item can be popped, step for step as the shim
+/// makes it (a non-blocking try of the gate, then the wait a `put`
+/// releases; the flag set once the gate is held; the pop passing the
+/// gate on). The gate's methods are the lock's own, so the wait releases
+/// the interpreter and runs signal handlers as any `lock.acquire()` does.
+fn get_waiting(interp: &mut crate::Interpreter, recv: &Object) -> Result<Object, RuntimeError> {
+    let g = interp.builtins_dict();
+    loop {
+        let dq = field(interp, recv, Field::Queue)?;
+        if let Some(item) = deque::fast_op(deque::OP_POPLEFT, &dq, None) {
+            open_gate(interp, recv)?;
+            return Ok(item);
+        }
+        // (Anything but a deque with no item ready: the shim's loop.)
+        if !matches!(
+            deque::fast_op(deque::OP_LEN, &dq, None),
+            Some(Object::Int(0))
+        ) {
+            let slow = interp.load_attr_public(recv, "_get_slow")?;
+            return interp.call(&slow, &[], &[], &g);
+        }
+        let lock = field(interp, recv, Field::Lock)?;
+        // (A plain lock taken in place; anything else through its
+        // method.)
+        match crate::stdlib::thread_real::plain_lock_acquire(&lock, false) {
+            Some(got) => {
+                if !got? {
+                    crate::stdlib::thread_real::plain_lock_acquire(&lock, true)
+                        .expect("a plain lock, checked above")?;
+                }
+            }
+            None => {
+                let acquire = interp.load_attr_public(&lock, "acquire")?;
+                if !interp
+                    .call(&acquire, &[Object::Bool(false)], &[], &g)?
+                    .is_truthy()
+                {
+                    interp.call(&acquire, &[], &[], &g)?;
+                }
+            }
+        }
+        set_locked(interp, recv, true)?;
+    }
 }
 
 /// `SimpleQueue.get_nowait(self)` — `get(block=False)`.
@@ -214,16 +336,45 @@ fn open_gate(interp: &mut crate::Interpreter, recv: &Object) -> Result<(), Runti
     let _held = GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if interp.load_attr_public(recv, "_locked")?.is_truthy() {
+    if field(interp, recv, Field::Locked)?.is_truthy() {
         // Clear the flag before releasing: the woken getter sets it again
         // itself.
-        interp.store_attr_public(recv, "_locked", Object::Bool(false))?;
-        let g = interp.builtins_dict();
-        let lock = interp.load_attr_public(recv, "_lock")?;
-        let release = interp.load_attr_public(&lock, "release")?;
-        interp.call(&release, &[], &[], &g)?;
+        set_locked(interp, recv, false)?;
+        let lock = field(interp, recv, Field::Lock)?;
+        // (A plain lock released in place; anything else through its
+        // method.)
+        match crate::stdlib::thread_real::plain_lock_release(&lock) {
+            Some(done) => done?,
+            None => {
+                let g = interp.builtins_dict();
+                let release = interp.load_attr_public(&lock, "release")?;
+                interp.call(&release, &[], &[], &g)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// `self._locked = value`: the instance's entry replaced in place, or,
+/// for a queue that keeps it some other way, the full store.
+fn set_locked(
+    interp: &mut crate::Interpreter,
+    recv: &Object,
+    value: bool,
+) -> Result<(), RuntimeError> {
+    if let Object::Instance(inst) = recv {
+        let n = &field_names()[Field::Locked as usize];
+        let name = FIELD_NAMES[Field::Locked as usize];
+        if let Some(i) = inst.attr_position_hashed(name, n.hash) {
+            if inst
+                .attr_replace_index(i as usize, Object::Bool(value))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    interp.store_attr_public(recv, "_locked", Object::Bool(value))
 }
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
@@ -258,27 +409,31 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("simplequeue_get")),
             Object::Builtin(get),
         );
-        for (key, name, body) in [
+        for (key, name, body, fast) in [
             (
                 "simplequeue_get_nowait",
                 "get_nowait",
                 simplequeue_get_nowait as fn(&[Object]) -> Result<Object, RuntimeError>,
+                simplequeue_get_nowait_fast
+                    as fn(&[Object]) -> Option<Result<Object, RuntimeError>>,
             ),
             (
                 "simplequeue_put_nowait",
                 "put_nowait",
                 simplequeue_put_nowait,
+                simplequeue_put_fast,
             ),
         ] {
-            d.insert(
-                DictKey(Object::from_static(key)),
-                Object::Builtin(Rc::new(BuiltinFn {
-                    name,
-                    binds_instance: true,
-                    call: Box::new(body),
-                    call_kw: None,
-                })),
-            );
+            let f = Rc::new(BuiltinFn {
+                name,
+                binds_instance: true,
+                call: Box::new(body),
+                call_kw: None,
+            });
+            // (The item already waiting, or appended with no getter
+            // parked: `get`'s and `put`'s own fast halves.)
+            crate::leaf_builtins::register_fast(&f, fast);
+            d.insert(DictKey(Object::from_static(key)), Object::Builtin(f));
         }
         d.insert(
             DictKey(Object::from_static("simplequeue_pop")),

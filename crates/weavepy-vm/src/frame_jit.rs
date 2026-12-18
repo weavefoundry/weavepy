@@ -120,6 +120,10 @@ const LEFT_TO_TIER2: u32 = 16;
 /// `Slot::try_compile`).
 const CALL_WAITS: u32 = 128;
 
+/// [`CALL_WAITS`] for code that enters a `with` block before its first
+/// loop (see `crate::tier2::with_before_loops`).
+const WITH_WAITS: u32 = 2;
+
 /// The heat per instruction of a code object at which it compiles (see
 /// `Slot::warm`; `WEAVEPY_FRAME_JIT_HOT` overrides it, a tuning aid). With
 /// the code generator a quarter of Cranelift's cost, 500 took 8% off the
@@ -1293,8 +1297,14 @@ impl Slot {
             let looped = code.jit_hint.backedges_seen();
             let no_call_entry = code.is_generator || code.is_coroutine || code.is_async_generator;
             let large = left == 0 && crate::tier2::waits_for_size(code);
+            // (Nor does a body under a `with` block wait long once tier
+            // 2 has missed its call entry: the miss is the block's, which
+            // tier 2 never compiles through. A pool's worker ran
+            // `Future.set_result` interpreted for its first 8,000 jobs.)
             let waits = if looped || no_call_entry || large {
                 LEFT_TO_TIER2
+            } else if crate::tier2::with_before_loops(code) {
+                WITH_WAITS
             } else {
                 CALL_WAITS
             };
@@ -14201,6 +14211,31 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
             (*st).stack.add(s.len as usize).write(recv);
             return 0;
         }
+        // An instance whose own names sit in a real dictionary (one a
+        // native type filled: a socket's, a buffered stream's, a loop's),
+        // which the check above can't read: the cached method again once a
+        // probe of the dictionary misses the name. Every such call took
+        // the full load, which found the same method and filled the same
+        // cache (some 1,000 instructions).
+        if let Object::Instance(inst) = &*top {
+            let c = &s.cache;
+            if c.ver != 0
+                && c.ver == inst.cls_raw().bind_version.get()
+                && inst.dict.published().is_some()
+            {
+                let code = &*s.code;
+                if !crate::inst_may_shadow(inst, code, code.instructions[s.pc as usize].arg) {
+                    let words = [c.head, c.func];
+                    let f =
+                        std::mem::ManuallyDrop::new(std::mem::transmute::<[u64; 2], Object>(words));
+                    let f = crate::clone_hot(&f);
+                    let recv = top.read();
+                    top.write(f);
+                    (*st).stack.add(s.len as usize).write(recv);
+                    return 0;
+                }
+            }
+        }
         // A class's static or class method (as `method_slow` finds it,
         // without its other lanes' checks).
         if let Object::Instance(inst) = &*top {
@@ -15294,6 +15329,9 @@ pub(crate) struct AttrSite {
     /// A receiver's class's native `__getattribute__` hook, for the
     /// class's version (see [`native_hook`]).
     hook: std::cell::RefCell<Option<(u64, Rc<crate::object::BuiltinFn>)>>,
+    /// The native getter of the property a receiver's class answers the
+    /// site's name with, for the class's version (see [`native_getter`]).
+    getter: std::cell::RefCell<Option<(u64, Rc<crate::object::BuiltinFn>)>>,
     /// A class receiver's attribute the site read last (see
     /// [`type_attr_read`]).
     type_attr: std::cell::RefCell<Option<TypeMemo>>,
@@ -16075,6 +16113,14 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 }
                 return 0;
             }
+            // A property whose getter is native (`raw.closed`): called
+            // here, and from the slow paths' first lanes from now on.
+            if let Some(g) = native_getter(site, inst.cls_raw(), true) {
+                let r = native_getter_call(st, site, at, local, g);
+                if r != CALL_DECLINED {
+                    return r;
+                }
+            }
         }
         // (A live frame's line with the running activation's own
         // instruction, as `h_property`'s frame read has it.)
@@ -16351,6 +16397,95 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             }
         }
         h_property(st, site.code, pc, slot, at, u64::from(local), site.direct)
+    }
+}
+
+/// The native getter of the `property` that `cls` answers the site's name
+/// with (`f.closed` of a stream class written in Python, which `IOBase`
+/// answers; a buffered stream's `name`), under the default lookup with no
+/// `__getattr__` behind it: from the site's memo for the class's version,
+/// else, with `learn`, looked up and remembered. (A property is a data
+/// descriptor: nothing of the instance's own shadows it.)
+fn native_getter(
+    site: &AttrSite,
+    cls: &crate::types::TypeObject,
+    learn: bool,
+) -> Option<Rc<crate::object::BuiltinFn>> {
+    let ver = cls.attr_version.peek();
+    if ver == 0 {
+        return None;
+    }
+    if let Ok(memo) = site.getter.try_borrow() {
+        match memo.as_ref() {
+            Some((v, b)) if ver == *v => return Some(b.clone()),
+            Some(_) => {}
+            None if !learn => return None,
+            None => {}
+        }
+    }
+    if !learn
+        || crate::object::exotic_str_keys_possible()
+        || !Interpreter::default_getattribute(cls)
+        || cls.dunder(crate::types::Dunder::GetAttr).present()
+    {
+        return None;
+    }
+    let Some(Object::Property(p)) = cls.lookup(site_name(site)?) else {
+        return None;
+    };
+    let b = match &*p.fget.try_borrow().ok()? {
+        Object::Builtin(b) => b.clone(),
+        _ => return None,
+    };
+    if let Ok(mut memo) = site.getter.try_borrow_mut() {
+        *memo = Some((ver.quiet(), b.clone()));
+    }
+    Some(b)
+}
+
+/// [`native_getter`]'s getter called as `getter(receiver)` on operands
+/// written from the site's slot, with the activation published as a
+/// builtin's call publishes it ([`native_body_here`]: a getter may run
+/// Python code, as a buffered stream's `closed` reads its raw stream's).
+/// The read took the whole miss chain and the general call before (some
+/// 6,500 instructions for `raw.closed` of a socket's file). `0` the result
+/// at the site's slot, `CALL_DECLINED` untouched, a status otherwise.
+///
+/// # Safety
+///
+/// As [`native_hook_call`]'s.
+#[inline(never)]
+unsafe fn native_getter_call(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    getter: Rc<crate::object::BuiltinFn>,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let st = &mut *st;
+        // (An inlined body's site numbers its pc and slots its own way; a
+        // profiler sees the general path's call.)
+        if st.sw.is_null()
+            || !std::ptr::eq(Rc::as_ptr(&(*st.frame).code), site.code)
+            || crate::trace::any_observers_active()
+        {
+            return CALL_DECLINED;
+        }
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        let base = st.stack.add(slot);
+        // The call's operands from the site's slot: the getter and the
+        // receiver in its self slot (a local's copied, the stack's moved
+        // up).
+        if local {
+            base.add(1).write(crate::clone_hot(&*at));
+        } else {
+            base.add(1).write(base.read());
+        }
+        let f = Rc::as_ptr(&getter);
+        base.write(Object::Builtin(getter));
+        native_body_here(st, pc, slot, slot + 2, f, false)
     }
 }
 
@@ -17535,6 +17670,13 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                     if let Some(v) = property_lru_read(site, inst, &*at) {
                         (*st).stack.add(slot).write(v);
                         return 0;
+                    }
+                }
+                // A property's native getter the site called before.
+                if let Some(g) = native_getter(site, inst.cls_raw(), false) {
+                    let r = native_getter_call(st, site, at, true, g);
+                    if r != CALL_DECLINED {
+                        return r;
                     }
                 }
                 // A natively served value's public field (`td.days`), read
@@ -19072,6 +19214,13 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                         if receiver_leaves(at, v) {
                             return read_done(st, site, slot);
                         }
+                    }
+                }
+                // A property's native getter the site called before.
+                if let Some(g) = native_getter(site, inst.cls_raw(), false) {
+                    let r = native_getter_call(st, site, at, false, g);
+                    if r != CALL_DECLINED {
+                        return r;
                     }
                 }
                 // A named tuple's field, as `attr_local_slow` takes it
@@ -39207,6 +39356,7 @@ impl<'a> Lower<'a> {
             py_hook: Cell::new(0),
             py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),
+            getter: std::cell::RefCell::new(None),
             type_attr: std::cell::RefCell::new(None),
             meta_ok: Cell::new(0),
             class_poly: Default::default(),

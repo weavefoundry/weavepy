@@ -5077,6 +5077,9 @@ struct CallCtx {
     /// objects reuses their pins instead of growing the table. Advisory;
     /// every hit is checked against the pin it names.
     pin_memo: PinMemo,
+    /// The pin last handed out for a list's element at each index (by
+    /// its low bits; see [`elem_memo_hit`]).
+    elem_memo: [u32; ELEM_MEMO],
     /// Python code inspected this activation's frame (its `f_locals`):
     /// the frame's locals were synced from the native buffers then, and
     /// the activation leaves native code after the call that did it,
@@ -5263,6 +5266,26 @@ impl BoundLane {
 
 /// The most deferred method loads an activation records.
 const BOUND_SITES_MAX: usize = 16;
+
+/// The size of [`CallCtx::elem_memo`].
+const ELEM_MEMO: usize = 16;
+
+/// The pin that holds `v`, a list's element at `idx`, when the pin last
+/// handed out for an element at that index (by its low bits) holds this
+/// very object: a loop over the same list finds each element's pin where
+/// its place in the list says, with no hashing of its address, whose
+/// sets a few objects a fixed stride apart can share and thrash. A hit
+/// is checked against the pin it names, as [`pin_memo_hit`]'s is.
+#[inline(always)]
+fn elem_memo_hit(v: &Object, idx: usize, pins: &PinTable, memo: &[u32; ELEM_MEMO]) -> Option<u64> {
+    let hint = memo[idx % ELEM_MEMO] as usize;
+    match (pins.get(hint), v) {
+        (Some(Pin::Obj(Object::Instance(p))), Object::Instance(i)) if Rc::ptr_eq(p, i) => {
+            Some(hint as u64)
+        }
+        _ => None,
+    }
+}
 
 /// The size of [`CallCtx::pin_memo`]: sets of [`PIN_MEMO_WAYS`] slots.
 const PIN_MEMO: usize = 64;
@@ -7057,6 +7080,7 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         frameless_code: Some(nc.code.clone()),
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
         bound: BoundLane::new(),
@@ -9494,9 +9518,20 @@ unsafe extern "C" fn wpjit_list_get(frame: *mut JitFrame, pin: i64, idx: i64) ->
             // RFC 0073 WS3 — exact-`str` elements pin on the object
             // lane (indexing into a `split` result).
             (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj) => {
+                let at = i as usize;
+                if let Some(bits) = elem_memo_hit(v, at, &ctx.pins, &ctx.elem_memo) {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
                 match pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
-                    Some(bits) => Ok(bits),
-                    None => Err(Pin::Obj(v.clone())),
+                    Some(bits) => {
+                        ctx.elem_memo[at % ELEM_MEMO] = bits as u32;
+                        Ok(bits)
+                    }
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::Obj(v.clone()))
+                    }
                 }
             }
             // The nested lanes: a list element pins on the float-list or
@@ -10480,9 +10515,22 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
             // lane (a `split` result's `ForList` consumer).
             // A loop over the same few objects reuses their pins.
             (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj) => {
+                let at = idx as usize;
+                if let Some(bits) = elem_memo_hit(v, at, &ctx.pins, &ctx.elem_memo) {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
                 match pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
-                    Some(bits) => Ok(bits),
-                    None => Err(Pin::Obj(v.clone())),
+                    Some(bits) => {
+                        ctx.elem_memo[at % ELEM_MEMO] = bits as u32;
+                        Ok(bits)
+                    }
+                    // (The pin it gets below, if the table has room: a
+                    // wrong guess is only a miss.)
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::Obj(v.clone()))
+                    }
                 }
             }
             // The nested lanes (see `wpjit_list_get`).
@@ -15947,6 +15995,7 @@ pub(crate) fn try_call_native_direct(
         frameless_code: Some(code.clone()),
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
         bound: BoundLane::new(),
@@ -17039,6 +17088,7 @@ fn enter_compiled(
         frameless_code: None,
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
         bound: BoundLane::new(),
@@ -18004,6 +18054,7 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         frameless_code: None,
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
         bound: BoundLane::new(),
@@ -18335,6 +18386,21 @@ pub(crate) fn loop_stays_interpreted(code: &CodeObject, head: usize, back: usize
                 })
         })
     })
+}
+
+/// Whether `code` enters a `with` block before its first loop
+/// (`with self._condition:` around a method's whole body): tier 2 has no
+/// lane for the block's `LOAD_SPECIAL`, so a call entry of its would
+/// leave at the block's first instruction, and a missed one says only
+/// that.
+pub(crate) fn with_before_loops(code: &CodeObject) -> bool {
+    let first = loop_headers(code)
+        .min()
+        .map_or(usize::MAX, |pc| pc as usize);
+    code.instructions
+        .iter()
+        .take(first)
+        .any(|ins| ins.op == weavepy_compiler::OpCode::LoadSpecial)
 }
 
 /// Whether `code` is a large body tier 2 hasn't analyzed and won't until

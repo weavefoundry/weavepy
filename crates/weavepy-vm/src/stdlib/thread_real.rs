@@ -494,6 +494,27 @@ fn lock_release(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// `lock.acquire(blocking)` of a plain `_thread.lock` (`None` for any
+/// other object), for native code that holds one: the body of
+/// [`lock_acquire`], without the method's lookup and call.
+pub(crate) fn plain_lock_acquire(
+    lock: &Object,
+    blocking: bool,
+) -> Option<Result<bool, RuntimeError>> {
+    let l = held::<RealLock>(lock, LOCK_KEEPER)?;
+    let me = crate::gil::current_thread_id();
+    if !blocking {
+        return Some(Ok(l.try_acquire(me)));
+    }
+    Some(lock_acquire_interruptible(l, me, None))
+}
+
+/// `lock.release()` of a plain `_thread.lock`, as [`plain_lock_acquire`].
+pub(crate) fn plain_lock_release(lock: &Object) -> Option<Result<(), RuntimeError>> {
+    let l = held::<RealLock>(lock, LOCK_KEEPER)?;
+    Some(l.release().map_err(runtime_error))
+}
+
 fn lock_locked(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(lock_of(args, "locked")?.is_locked()))
 }

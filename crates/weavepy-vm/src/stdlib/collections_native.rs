@@ -3221,6 +3221,62 @@ fn most_common_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(list)
 }
 
+/// `_find_caller(stacklevel, srcfile)`: `Logger.findCaller`'s walk for a
+/// call with no stack text wanted, as `(co_filename, f_lineno, co_name,
+/// None)` read off the running stack with no frame object made (the
+/// Python walk's `sys._getframe` registers every activation up the chain,
+/// which then leave the slow way). Called by `findCaller` itself, whose
+/// activation is the walk's start: each step back that isn't a frame of
+/// the logging module (`srcfile`) or of the import machinery counts one
+/// level down, and the walk stops early at the outermost frame, as the
+/// Python loop does. `None`, the walk left to the Python loop, for a level
+/// below one (the answer is `findCaller`'s own line), another thread's or
+/// a finalizer's stack, and where `os.path.normcase` isn't the identity.
+fn find_caller(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Int(level), Object::Str(src)] = args else {
+        return Ok(Object::None);
+    };
+    if *level < 1 || cfg!(not(unix)) {
+        return Ok(Object::None);
+    }
+    let Ok(ip) = crate::builtins::reentrant_interp() else {
+        return Ok(Object::None);
+    };
+    match crate::vm_singletons::current_frame_stack() {
+        Some(fs) if Rc::ptr_eq(&ip.frame_stack, &fs) => {}
+        _ => return Ok(Object::None),
+    }
+    let total = ip.stack_depth();
+    let mut level = *level;
+    let mut d = 0usize;
+    let mut at = None;
+    while level > 0 && d + 1 < total {
+        d += 1;
+        let Some((code, line, _)) = ip.frame_context_at(d) else {
+            return Ok(Object::None);
+        };
+        let name: &str = &code.filename;
+        let internal =
+            name == src.as_ref() || (name.contains("importlib") && name.contains("_bootstrap"));
+        if !internal {
+            level -= 1;
+        }
+        at = Some((code, line));
+    }
+    let Some((code, line)) = at else {
+        return Ok(Object::None);
+    };
+    let ident = |name: &str, plain: &str| {
+        crate::builtins::code_synthetic_attr(&code, name).unwrap_or_else(|| Object::from_str(plain))
+    };
+    Ok(Object::new_tuple(vec![
+        ident("co_filename", &code.filename),
+        Object::Int(i64::from(line)),
+        ident("co_name", &code.name),
+        Object::None,
+    ]))
+}
+
 /// The original `Logger.isEnabledFor` the native log methods require of a
 /// logger's class (see [`log_methods`]).
 static LOG_IS_ENABLED_FOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3424,6 +3480,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ("_asdict_plain", asdict_plain),
             ("_astuple_plain", astuple_plain),
             ("_log_methods", log_methods),
+            ("_find_caller", find_caller),
         ] {
             let b = Rc::new(BuiltinFn {
                 name,
@@ -3434,7 +3491,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             // The copy and the count ranking read plain values and decline
             // anything else: their bodies run no code, so compiled callers
             // call them in place (`copy.deepcopy`, `most_common(n)`).
-            if name != "_log_methods" {
+            if name != "_log_methods" && name != "_find_caller" {
                 crate::leaf_builtins::register(&b);
             }
             d.insert(DictKey(Object::from_static(name)), Object::Builtin(b));

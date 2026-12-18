@@ -8421,6 +8421,54 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 108 (2026-12-17) came from a sweep of sockets, HTTP, and thread
+    pools against CPython. A buffered stream over a raw stream written in
+    Python (every `socket.makefile`, so `http.client`, `urllib`,
+    `http.server`, and `socketserver`) copied its whole read-ahead out and
+    back on each call and zero-filled two 128 KB buffers per fill, which
+    made a line written to a socket file and read back twenty times
+    CPython's cost. The read-ahead is now one `bytearray` that carries the
+    offset of its first unread byte, pending writes are appended in
+    place, a fill reads into a scratch buffer the stream keeps, and each
+    call finds the raw stream and checks that it is open in one pass.
+    `closed` of a stream whose class keeps `IOBase`'s property is read
+    from its flag.
+  - Three exits from compiled code that the socket code showed are general.
+    A property whose getter is a builtin (`raw.closed`, a stream's `name`)
+    is remembered for the site with the class's version and called in
+    place, where each read walked the whole miss chain. A method call on
+    an instance whose attributes sit in a real dictionary (one a native
+    type filled, or one given by `obj.__dict__ = d`) takes the site's
+    cached method after one probe of that dictionary, where it refilled
+    the cache on every call. A `for` loop over an instance whose
+    `__next__` is native (`for line in sock_file`) steps it in place.
+  - Thread pools: a function that enters a `with` block before its first
+    loop is compiled after two heat triggers, where it waited for the
+    second tier through some 8,000 calls (`Future.set_result` ran
+    interpreted for a pool's first 8,000 jobs). `SimpleQueue.get` on an
+    empty queue raises `Empty` or waits on the queue's gate natively,
+    and `get_nowait` and `put_nowait` have halves that compiled code
+    calls in place.
+  - Smaller ones: `Logger.findCaller`'s walk up the frames is native;
+    `memoryview(data)[a:b]` of a view no name holds builds the slice
+    without the whole view; the second tier remembers the pin of a list's
+    element by its index, so a loop over the same list finds each without
+    hashing its address (the `richards` fixture runs 6 percent fewer
+    instructions); `asyncio.get_event_loop` stays in compiled code.
+  - Instructions, before, after (CPython 3.14): a line written, flushed,
+    and read back through a socket file 319,700, 32,400 (15,700);
+    `readline` of a socket file 126,477, 2,533 (1,106); `read(5)` 95,641,
+    2,436 (1,167); `for line in f`, per line, 127,465, 2,997 (828); `write`
+    of a byte 11,631, 2,772 (1,107); a write and a flush 31,968, 17,356
+    (9,371); `readline` over a Python `readinto` 274,133, 9,333 (3,532);
+    `raw.closed` 6,501, 815 (709); `raw._checkReadable()` 9,985, 3,698
+    (2,159); `SimpleQueue.get_nowait` on an empty queue 9,313, 3,578
+    (1,699), with an item 1,483, 1,053 (668); `pool.submit(f).result()`
+    137,165, 99,693 (48,201); `logger.findCaller()` 8,404, 3,128 (5,324);
+    `logger.warning(...)` to a stream 75,988, 63,336 (64,603);
+    `memoryview(data)[4:]` 3,554, 1,985 (2,006). On macOS the battery's
+    `logging_ops` runs 11 percent fewer instructions and its
+    `subprocess_ops` 10 percent fewer.
   - Batch 107 (2026-12-17) came from the suite's `async_tree` benchmark
     and takes the event loop's own work out of Python. A turn of a stock
     loop (`_run_once` of a selector loop whose class keeps the stock
