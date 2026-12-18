@@ -346,6 +346,10 @@ fn heappush_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError
     }
 }
 
+pub(super) fn heappush_native(args: &[Object]) -> Result<Object, RuntimeError> {
+    heappush(args)
+}
+
 fn heappush(args: &[Object]) -> Result<Object, RuntimeError> {
     heappush_impl(args, false)
 }

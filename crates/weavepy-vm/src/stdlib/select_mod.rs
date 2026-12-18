@@ -909,7 +909,59 @@ fn poll_timeout(arg: Option<&Object>) -> Result<Option<Duration>, RuntimeError> 
 fn poll_poll(args: &[Object]) -> Result<Object, RuntimeError> {
     let handle = poll_handle(args)?;
     let timeout = poll_timeout(args.get(1))?;
+    let out: Vec<Object> = poll_ready(handle, timeout)?
+        .into_iter()
+        .map(|(fd, revents)| {
+            Object::new_tuple_array([Object::Int(i64::from(fd)), Object::Int(i64::from(revents))])
+        })
+        .collect();
+    Ok(Object::new_list(out))
+}
 
+/// What an event loop's poll of `poller` reports, as `(fd, read, write)`,
+/// each flag whether the selector counts the event as one: a poll object
+/// (`select.poll()`) waited on for `timeout` (`None` forever), whole
+/// milliseconds rounded up. `None` for anything else.
+#[cfg(unix)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn poll_events(
+    poller: &Object,
+    timeout: Option<f64>,
+    masks: (i64, i64),
+) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+    let Object::Instance(i) = poller else {
+        return None;
+    };
+    if i.cls_raw().name != "poll" {
+        return None;
+    }
+    let handle = handle_in(i)?;
+    let timeout = timeout.map(|t| {
+        if t <= 0.0 {
+            Duration::ZERO
+        } else {
+            // (The caller bounds it.)
+            Duration::from_millis((t * 1e3).ceil() as u64)
+        }
+    });
+    Some(poll_ready(handle, timeout).map(|found| {
+        found
+            .into_iter()
+            .map(|(fd, revents)| {
+                let ev = i64::from(revents);
+                (i64::from(fd), ev & !masks.1 != 0, ev & !masks.0 != 0)
+            })
+            .collect()
+    }))
+}
+
+/// `poll(2)` over the registrations of the poll object with `handle`: the
+/// descriptors with events, and those.
+#[cfg(unix)]
+fn poll_ready(
+    handle: i64,
+    timeout: Option<Duration>,
+) -> Result<Vec<(i32, libc::c_short)>, RuntimeError> {
     // Snapshot the registrations and claim the poll under the lock; an
     // in-flight poll keeps its own snapshot, so a concurrent
     // register/unregister from another thread doesn't disturb it.
@@ -950,17 +1002,11 @@ fn poll_poll(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     result?;
 
-    let out: Vec<Object> = pollfds
+    Ok(pollfds
         .iter()
         .filter(|p| p.revents != 0)
-        .map(|p| {
-            Object::new_tuple_array([
-                Object::Int(i64::from(p.fd)),
-                Object::Int(i64::from(p.revents)),
-            ])
-        })
-        .collect();
-    Ok(Object::new_list(out))
+        .map(|p| (p.fd, p.revents))
+        .collect())
 }
 
 #[cfg(unix)]
@@ -1391,6 +1437,66 @@ mod kqueue_impl {
         Ok(Object::None)
     }
 
+    /// What an event loop's poll of the kqueue `queue` reports, as
+    /// `(ident, read, write)`: up to `max` events, waited for `timeout`
+    /// seconds (`None` forever). `None` for anything else, or a closed one.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kqueue_events(
+        queue: &Object,
+        max: usize,
+        timeout: Option<f64>,
+    ) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+        let Object::Instance(i) = queue else {
+            return None;
+        };
+        if i.cls_raw().name != "kqueue" {
+            return None;
+        }
+        let (_, kq, closed) = kqueue_state(std::slice::from_ref(queue)).ok()?;
+        if closed || max == 0 {
+            return None;
+        }
+        // (The caller bounds it.)
+        let timeout = timeout.map(|t| Duration::from_secs_f64(t.max(0.0)));
+        // SAFETY: (each) plain data, all zeros a valid value.
+        let mut events: Vec<libc::kevent> =
+            (0..max).map(|_| unsafe { std::mem::zeroed() }).collect();
+        let n = blocking_retry(timeout, |slice| {
+            let ts = slice.map(dur_to_timespec);
+            let tsp = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+            // SAFETY: the list has room for `max` events.
+            let r = unsafe {
+                libc::kevent(
+                    kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    max as libc::c_int,
+                    tsp,
+                )
+            };
+            if r < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(r as usize)
+            }
+        });
+        Some(n.map(|n| {
+            events
+                .iter()
+                .take(n)
+                .map(|e| {
+                    let filter = e.filter;
+                    (
+                        e.ident as i64,
+                        filter == libc::EVFILT_READ,
+                        filter == libc::EVFILT_WRITE,
+                    )
+                })
+                .collect()
+        }))
+    }
+
     /// `kqueue.control(changelist, max_events, timeout=None)`.
     fn kqueue_control(args: &[Object]) -> Result<Object, RuntimeError> {
         let (_inst, kq, closed) = kqueue_state(args)?;
@@ -1492,7 +1598,19 @@ mod kqueue_impl {
     use crate::object::DictData;
     pub(super) fn install(_d: &mut DictData) {}
     pub(super) fn close_all_in_child() {}
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kqueue_events(
+        _queue: &crate::object::Object,
+        _max: usize,
+        _timeout: Option<f64>,
+    ) -> Option<Result<Vec<(i64, bool, bool)>, crate::error::RuntimeError>> {
+        None
+    }
 }
+
+#[cfg(unix)]
+pub(crate) use kqueue_impl::kqueue_events;
 
 /// Close every live `select.kqueue` in the current process — the
 /// after-`fork(2)`-in-child hook. A kqueue control descriptor is not

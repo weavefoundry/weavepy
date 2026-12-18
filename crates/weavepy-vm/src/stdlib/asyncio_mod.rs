@@ -270,6 +270,8 @@ struct FutState {
     this: crate::sync::Weak<PyInstance>,
     scheduled: bool,
     eager: bool,
+    /// Its place in the registry (see [`Registry`]).
+    place: u32,
 }
 
 /// A done callback's context: the one it was added with, or a copy of
@@ -398,12 +400,14 @@ impl Default for FutState {
             this: crate::sync::Weak::new(),
             scheduled: false,
             eager: false,
+            place: 0,
         }
     }
 }
 
-/// Every live Future/Task state, indexed by handle - 1 (a slab with a
-/// free list, so attaching, finding and releasing a state are O(1)).
+/// Every live Future/Task state (a slab with a free list, so attaching
+/// and releasing a state are O(1)). An instance's hidden slot holds its
+/// state's address, which the entry keeps alive until the instance dies.
 #[derive(Default)]
 struct Registry {
     entries: Vec<Option<Rc<RefCell<FutState>>>>,
@@ -411,8 +415,8 @@ struct Registry {
 }
 
 impl Registry {
-    fn insert(&mut self, st: Rc<RefCell<FutState>>) -> i64 {
-        let index = match self.free.pop() {
+    fn insert(&mut self, st: Rc<RefCell<FutState>>) -> usize {
+        match self.free.pop() {
             Some(i) => {
                 self.entries[i] = Some(st);
                 i
@@ -421,17 +425,10 @@ impl Registry {
                 self.entries.push(Some(st));
                 self.entries.len() - 1
             }
-        };
-        index as i64 + 1
+        }
     }
 
-    fn get(&self, handle: i64) -> Option<&Rc<RefCell<FutState>>> {
-        let index = usize::try_from(handle - 1).ok()?;
-        self.entries.get(index)?.as_ref()
-    }
-
-    fn remove(&mut self, handle: i64) -> Option<Rc<RefCell<FutState>>> {
-        let index = usize::try_from(handle - 1).ok()?;
+    fn remove(&mut self, index: usize) -> Option<Rc<RefCell<FutState>>> {
         let st = self.entries.get_mut(index)?.take()?;
         self.free.push(index);
         Some(st)
@@ -447,7 +444,7 @@ fn registry() -> &'static RefCell<Registry> {
     REGISTRY.get_or_init(|| RefCell::new(Registry::default()))
 }
 
-/// The hidden slot holding an instance's registry handle. Slot storage
+/// The hidden slot holding the address of an instance's state. Slot storage
 /// (rather than the instance dict) keeps a future dict-less, and no
 /// slot descriptor exposes the name to Python code.
 const HANDLE_KEY: &str = "__wp_fut__";
@@ -457,11 +454,14 @@ fn attach_state(inst: &Rc<PyInstance>) -> Rc<RefCell<FutState>> {
         this: Rc::downgrade(inst),
         ..FutState::default()
     }));
-    let handle = registry().borrow_mut().insert(st.clone());
+    let place = registry().borrow_mut().insert(st.clone());
+    st.borrow_mut().place = u32::try_from(place).expect("fewer futures than that");
+    // (The word's bits, as an integer the slot can hold.)
+    let handle = Rc::as_ptr(&st) as usize as i64;
     let mut slots = inst.slots.borrow_mut();
     if slots.is_empty_default() {
         // (The usual case: laid out alone, the handle needs no key of its
-        // own, and `handle_of` reads it without comparing names.)
+        // own, and `state_cell` reads it without comparing names.)
         *slots = crate::types::SlotStorage::from_layout_array(
             handle_layout().clone(),
             [Object::Int(handle)],
@@ -489,36 +489,61 @@ fn handle_key() -> &'static str {
     })
 }
 
-/// The registry handle stored on `inst`, if a state is attached.
-#[inline]
-fn handle_of(inst: &PyInstance) -> Option<i64> {
-    let read = |slots: &crate::types::SlotStorage| {
-        let slot = match slots.values_for_layout(handle_layout()) {
-            Some(values) => values.first(),
-            None => slots.get_hinted(0, handle_key()),
-        };
-        match slot {
-            Some(Object::Int(h)) => Some(*h),
-            _ => None,
-        }
-    };
+/// [`handle_layout`]'s [`SharedSlice::word`], once made.
+///
+/// [`SharedSlice::word`]: crate::shared_value::SharedSlice::word
+static HANDLE_LAYOUT_WORD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The state of `inst`, if one is attached.
+#[inline(always)]
+fn state_cell(inst: &PyInstance) -> Option<&RefCell<FutState>> {
     // SAFETY: a read of one slot that runs no code.
-    if let Some(slots) = unsafe { inst.slots.peek() } {
-        return read(slots);
-    }
+    let found = match unsafe { inst.slots.peek() } {
+        Some(slots) => {
+            let word = HANDLE_LAYOUT_WORD.load(std::sync::atomic::Ordering::Relaxed);
+            match slots.first_for_layout(word) {
+                Some(Object::Int(h)) if word != 0 => *h,
+                _ => state_word_slow(inst)?,
+            }
+        }
+        None => state_word_slow(inst)?,
+    };
+    // SAFETY: the hidden slot only ever holds the address of the state the
+    // registry keeps for this instance (`attach_state`), and nothing once
+    // it's released (`release_state`, as the instance dies).
+    Some(unsafe { &*(found as usize as *const RefCell<FutState>) })
+}
+
+/// [`state_cell`]'s word for an instance with other slots too.
+#[inline(never)]
+fn state_word_slow(inst: &PyInstance) -> Option<i64> {
     let slots = inst.slots.try_borrow().ok()?;
-    read(&slots)
+    let slot = match slots.values_for_layout(handle_layout()) {
+        Some(values) => {
+            HANDLE_LAYOUT_WORD.store(
+                crate::shared_value::SharedSlice::word(handle_layout()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            values.first()
+        }
+        None => slots.get_hinted(0, handle_key()),
+    };
+    match slot {
+        Some(Object::Int(h)) => Some(*h),
+        _ => None,
+    }
 }
 
 /// The already-attached state cell of a Future/Task instance, without
 /// creating one. Safe to call from GC callbacks.
+#[inline]
 fn existing_state_of(inst: &PyInstance) -> Option<Rc<RefCell<FutState>>> {
-    let h = handle_of(inst)?;
-    let reg = registry();
-    // SAFETY: a read that runs no code.
-    match unsafe { reg.peek() } {
-        Some(r) => r.get(h).cloned(),
-        None => reg.borrow().get(h).cloned(),
+    let cell: *const RefCell<FutState> = state_cell(inst)?;
+    // SAFETY: the registry's count keeps it alive (see `state_cell`); this
+    // is another.
+    unsafe {
+        Rc::increment_strong_count(cell);
+        Some(Rc::from_raw(cell))
     }
 }
 
@@ -526,6 +551,7 @@ fn existing_state_of(inst: &PyInstance) -> Option<Rc<RefCell<FutState>>> {
 /// (uninitialized) one on first touch — `Future.__new__(Future)` without
 /// `__init__` still supports `repr()`, `done()`, `_loop`, … (CPython's
 /// "not initialized" surface).
+#[inline]
 fn state_of_instance(inst: &Rc<PyInstance>) -> Rc<RefCell<FutState>> {
     if let Some(st) = existing_state_of(inst) {
         return st;
@@ -572,10 +598,20 @@ fn is_native_future(obj: &Object) -> bool {
 fn is_exact_native(obj: &Object) -> bool {
     match obj {
         Object::Instance(inst) => {
-            let cls = inst.class.borrow();
-            Rc::ptr_eq(&cls, future_class_ref()) || Rc::ptr_eq(&cls, task_class_ref())
+            let cls = class_addr(inst);
+            cls == future_class_addr() || cls == task_class_addr()
         }
         _ => false,
+    }
+}
+
+/// The address of `inst`'s class.
+#[inline(always)]
+fn class_addr(inst: &PyInstance) -> usize {
+    // SAFETY: a read that runs no code.
+    match unsafe { inst.class.peek() } {
+        Some(cls) => Rc::as_ptr(cls) as usize,
+        None => Rc::as_ptr(&inst.class.borrow()) as usize,
     }
 }
 
@@ -652,7 +688,12 @@ fn awaited_by_discard(fut: &Object, waiter: &Object) {
 /// drop hook we accept the state living until process exit for leaked
 /// futures — bounded by the same lifetime CPython gives them.
 fn release_state(inst: &PyInstance) {
-    let Some(h) = handle_of(inst) else { return };
+    let Some(cell) = state_cell(inst) else {
+        return;
+    };
+    // SAFETY: the field is written once, before the instance holds the
+    // state.
+    let place = unsafe { std::ptr::addr_of!((*cell.as_ptr()).place).read() };
     // Unhook the handle first: a resurrected instance must attach a fresh
     // state rather than find whatever later reuses this slab entry.
     if let Ok(mut slots) = inst.slots.try_borrow_mut() {
@@ -660,7 +701,7 @@ fn release_state(inst: &PyInstance) {
             *slot = Object::None;
         }
     }
-    let released = registry().borrow_mut().remove(h);
+    let released = registry().borrow_mut().remove(place as usize);
     drop(released);
 }
 
@@ -749,7 +790,7 @@ fn native_finalizer_kind(
 
 fn fut_gc_matches(obj: &Object) -> bool {
     match obj {
-        Object::Instance(i) => handle_of(i).is_some(),
+        Object::Instance(i) => state_cell(i).is_some(),
         _ => false,
     }
 }

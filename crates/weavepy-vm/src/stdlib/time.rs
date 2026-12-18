@@ -33,6 +33,16 @@ fn monotonic_elapsed() -> Duration {
     EPOCH.get_or_init(Instant::now).elapsed()
 }
 
+/// `time.monotonic()`'s value.
+pub(crate) fn monotonic_secs() -> f64 {
+    monotonic_elapsed().as_secs_f64()
+}
+
+/// Whether `f` is `time.monotonic` itself.
+pub(crate) fn is_monotonic(f: &Object) -> bool {
+    matches!(f, Object::Builtin(b) if b.name == "monotonic" && !b.binds_instance)
+}
+
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
     {

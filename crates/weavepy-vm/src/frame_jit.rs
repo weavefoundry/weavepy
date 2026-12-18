@@ -102,6 +102,11 @@ pub(crate) const DIRECT_YIELD: u32 = 8;
 /// native code in `State::out`: the driver ([`chain_run`]) parks it as a
 /// `yield from` chain's level and runs the delegate.
 const DIRECT_DELEGATE: u32 = 10;
+/// A `CALL` of a coroutine function followed by an `await` of its result
+/// ran the coroutine to a yield, which left it suspended (see
+/// [`lazy_await_suspend`]): the `YIELD_VALUE` past the await's `SEND` goes
+/// on, `[coroutine, value]` atop the stack.
+const AWAIT_YIELDED: u32 = 11;
 /// A jump into another chunk of the same code (see [`chunk_ranges`]), the
 /// state synced at its target: [`Native::run`] goes on there.
 const CHAIN: u32 = 7;
@@ -20476,7 +20481,7 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             lazy_depth: 0,
             lazy_last: std::ptr::null_mut(),
             gen_lazy: false,
-            gen_step: false,
+            gen_step: true,
             inl_call: std::ptr::null(),
             inl_gone: false,
             no_direct: false,
@@ -20563,6 +20568,15 @@ unsafe fn lazy_await_done(
                 st.len = start + 2;
                 return AWAITED;
             }
+            if status == DIRECT_YIELD
+                && cst.len >= 1
+                && interp.exc_info_len() == (*cst.lazy).exc_depth
+                && !interp.countdown_out(2)
+                && !(*(*st.sw).maybe_dead).get()
+                && crate::hot_gates::loop_gen() == st.snap_gen
+            {
+                return lazy_await_suspend(st, start, send_pc, cst);
+            }
             // Anything else is the core loop's to finish: the body
             // registers first, its coroutine made.
             register_lazy(cst);
@@ -20597,12 +20611,52 @@ unsafe fn lazy_await_done(
         cframe.stack.set_len(cst.len);
         cframe.pc = cst.pc as u32;
         *sw.last = cst.last;
-        if status == MARKED {
+        if status == DIRECT_YIELD {
+            // A yield that wasn't clean: the core loop's arm's (as
+            // `h_gen_yield`'s).
+            if !interp.core_gen_yield(sw, st.snap_gen) {
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Step));
+            }
+        } else if status == MARKED {
             sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
         } else if let Some(e) = cst.err.take() {
             sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
         }
         RELOAD
+    }
+}
+
+/// A clean yield of a lazily awaited body that never registered (see
+/// [`lazy_await_done`]): its coroutine is made suspended, in the state the
+/// core loop's yield parks it in, and the value goes on to the awaiting
+/// caller's own `YIELD_VALUE`, past the `SEND` (`AWAIT_YIELDED`). So a
+/// chain of awaits suspends level by level with no activation registered,
+/// and each caller resumes as a compiled body resting in an await does.
+///
+/// # Safety
+///
+/// As [`lazy_await_done`]'s, for a `DIRECT_YIELD` of the body in `cst`.
+#[inline(never)]
+unsafe fn lazy_await_suspend(st: &mut State, start: usize, send_pc: usize, cst: &mut State) -> u32 {
+    // SAFETY: the caller's contract; the box is the one `lazy_await_to`
+    // leaked, and the caller's stack has room for what the code pushes.
+    unsafe {
+        let interp = &mut *st.interp.cast_mut();
+        let caller = &mut *st.frame;
+        let cframe = &mut *cst.frame;
+        let v = cst.stack.add(cst.len - 1).read();
+        cframe.stack.set_len(cst.len - 1);
+        cframe.agen_yielded_value = cframe.code.instructions[cst.pc].arg == 0;
+        cframe.pc = cst.pc as u32 + 1;
+        let act = Box::from_raw(std::mem::replace(&mut cst.lazy, std::ptr::null_mut()));
+        let coro = interp.lazy_coro_suspend(act);
+        st.stack.add(start).write(coro);
+        st.stack.add(start + 1).write(v);
+        caller.stack.set_len(start + 2);
+        caller.pc = send_pc as u32 + 1;
+        interp.gil_countdown -= 1;
+        st.len = start + 2;
+        AWAIT_YIELDED
     }
 }
 
@@ -23877,6 +23931,7 @@ pub(crate) unsafe fn register_lazy(st: &mut State) {
         if (*act).lazy_coro {
             interp.lazy_coro_materialize(&mut *act, &mut *caller.frame);
             st.direct = false;
+            st.gen_step = false;
         }
         let sw = &mut *st.sw;
         *sw.last = caller.last;
@@ -30024,6 +30079,7 @@ unsafe fn anext_method(st: &mut State, pc: usize, len: usize) -> u32 {
         base.add(len + 1)
             .write(crate::clone_hot(&*base.add(len - 1)));
         match lazy_await_to(st, pc + 2, len, len + 2) {
+            Some(AWAIT_YIELDED) => ANEXT_PASSED,
             Some(r) => r,
             None => {
                 drop(base.add(len + 1).read());
@@ -40924,6 +40980,23 @@ impl<'a> Lower<'a> {
                 let depth = std::mem::replace(&mut self.depth, start + 2);
                 self.set_last(send_pc);
                 self.goto(exit);
+                self.depth = depth;
+                self.b.switch_to_block(rest);
+            }
+            // One that suspended goes on at the code's own `YIELD_VALUE`
+            // (see `lazy_await_suspend`).
+            if self.depths.get(send_pc + 1).copied() == Some(start as i64 + 2) {
+                let yielded = self.b.create_block();
+                let rest = self.b.create_block();
+                let is = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, r, i64::from(AWAIT_YIELDED));
+                self.b.ins().brif(is, yielded, &[], rest, &[]);
+                self.b.switch_to_block(yielded);
+                let depth = std::mem::replace(&mut self.depth, start + 2);
+                self.set_last(send_pc);
+                self.goto(send_pc + 1);
                 self.depth = depth;
                 self.b.switch_to_block(rest);
             }

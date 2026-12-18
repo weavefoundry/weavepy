@@ -4469,6 +4469,19 @@ impl SlotStorage {
         }
     }
 
+    /// The first slot of storage laid out over the layout whose
+    /// [`SharedSlice::word`] is `word` (not `0`, at least one name), read
+    /// with no more than compiled code's own test.
+    #[inline(always)]
+    pub(crate) fn first_for_layout(&self, word: usize) -> Option<&Object> {
+        let w = self.word;
+        // SAFETY: as `values_for_layout`.
+        unsafe {
+            (w & TAG_MASK == 0 && (w as *const usize).read() == word)
+                .then(|| &*((w + SLOT_VALUES_AT) as *const Object))
+        }
+    }
+
     /// Access native fields only when the shared layout is the same
     /// allocation. Equal user-defined slot names aren't sufficient.
     #[inline(always)]
@@ -4635,6 +4648,13 @@ impl SlotStorage {
 #[cfg(not(target_pointer_width = "64"))]
 impl SlotStorage {
     pub(crate) fn values_for_layout(&self, _expected: &SharedSlice<DictKey>) -> Option<&[Object]> {
+        None
+    }
+
+    /// The first slot of storage laid out over the layout `word` names
+    /// (the 64-bit variant's; none here).
+    #[inline(always)]
+    pub(crate) fn first_for_layout(&self, _word: usize) -> Option<&Object> {
         None
     }
 

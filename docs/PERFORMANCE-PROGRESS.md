@@ -8421,6 +8421,38 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 107 (2026-12-17) came from the suite's `async_tree` benchmark
+    and takes the event loop's own work out of Python. A turn of a stock
+    loop (`_run_once` of a selector loop whose class keeps the stock
+    methods) runs natively: the timers that are due move to the ready
+    queue, the selector is polled (`poll` on Linux, `kqueue` on macOS)
+    with the timeout the next timer gives, and the ready handles are
+    popped and run, each a native call of its callback in its context. The
+    turn hands back to the Python loop, at the handle it reached, when a
+    signal, a finalizer, or a trace function is pending, when the loop is
+    in debug mode, or when a handle or the selector isn't a stock one.
+    `call_later`, `call_at`, and `TimerHandle.cancel` are native over the
+    same heap, and `run_forever`'s loop is compiled from its first turns,
+    where it ran interpreted for some 9,000 of them while the second tier
+    waited on an analysis it had already given up.
+  - A coroutine awaited by a compiled caller, which runs in the caller's
+    native state, now suspends in place when it awaits something that
+    isn't done (`await fut`, `await asyncio.sleep(0)`, a lock that is
+    held): the caller's activation is kept as it stands and resumed where
+    it stopped, where the first such await made every level a registered
+    activation and resumed each through the core loop. A native future or
+    task finds its state through a word in its instance (the address of
+    the state, checked against the class's layout), where each call looked
+    it up in a registry by key.
+  - Instructions, before, after (CPython 3.14): a turn with one handle
+    13,655, 7,517 (12,839); with five 38,346, 27,090 (39,793);
+    `call_later` and a cancel 17,090, 7,115 (14,126); `await
+    asyncio.sleep(0)` 21,115, 13,069 (16,144); a task made, awaited, and
+    done 41,727, 27,662 (35,387); a future set from a callback and awaited
+    37,472, 23,918 (30,863); `gather` of ten 236,205, 201,265 (200,921); a
+    tree of tasks, per task, 49,918, 41,953 (41,500); the `async_tree`
+    benchmark 579.4M, 507.4M (548.5M); the battery's `asyncio_ops` 8
+    percent fewer on macOS.
   - Batch 106 (2026-12-17) makes resuming a generator cheaper. A suspended
     generator whose last step ended in compiled code, with nothing about it
     that a resume has to check, is left armed: the next `for` step,

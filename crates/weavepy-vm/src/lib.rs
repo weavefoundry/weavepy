@@ -82776,6 +82776,66 @@ impl Interpreter {
         self.release(callable);
     }
 
+    /// The coroutine of `done`, a lazily running awaited body (see
+    /// [`Self::lazy_coro_bind`]) that yielded cleanly without registering
+    /// (its frame synced past the yield, the value taken): suspended, its
+    /// frame owning its handles, tracked for the collector. The activation
+    /// is parked again and the function it held released.
+    #[inline(always)]
+    pub(crate) unsafe fn lazy_coro_suspend(&mut self, mut done: Box<InlineAct>) -> Object {
+        crate::burst_stats::note_call(crate::burst_stats::CALL_LAZY_MADE);
+        drop(done.guard.take());
+        let mut boxed = done.gen_box.take().expect("a lazy coroutine's frame");
+        {
+            let fr: &mut Frame = &mut boxed;
+            // SAFETY: the borrowed handles become owned ones (overwritten
+            // without a drop by their counted clones).
+            unsafe {
+                std::ptr::write(&raw mut fr.globals, Rc::clone(&fr.globals));
+                std::ptr::write(&raw mut fr.builtins, Rc::clone(&fr.builtins));
+                std::ptr::write(&raw mut fr.cells, Rc::clone(&fr.cells));
+            }
+        }
+        // SAFETY: moved out once; the parked slot treats the field as
+        // stale.
+        let callable = unsafe { std::ptr::read(&raw const done.callable) };
+        done.gen_frame = std::ptr::null_mut();
+        done.act.frame = std::ptr::from_mut::<Frame>(&mut done.frame);
+        done.direct = false;
+        done.lazy_coro = false;
+        if self.inline_pool.len() < INLINE_POOL_CAP {
+            push_fast(&mut self.inline_pool, done);
+        }
+        let kind = crate::object::CoroutineKind::Coroutine;
+        let code = Object::Code(boxed.code.clone());
+        let gen = match crate::object::pooled_generator(kind, code, boxed) {
+            Ok(gen) => gen,
+            Err((code, frame)) => {
+                let gen = Rc::new(PyGenerator::new(kind, code, frame));
+                Self::set_frame_gen_owner(&gen);
+                gen
+            }
+        };
+        // SAFETY: just made; nothing else reaches its state yet.
+        let state = unsafe { &mut *gen.state_run().as_ptr() };
+        let GeneratorState::Created(boxed) = std::mem::replace(state, GeneratorState::Running)
+        else {
+            unreachable!("a fresh coroutine");
+        };
+        // SAFETY: the displaced `Running` owns nothing.
+        unsafe { std::ptr::write(state, GeneratorState::Suspended(boxed)) };
+        let coro = Object::Coroutine(gen);
+        gc_trace::track_generator(&coro);
+        match callable {
+            // SAFETY: the function is alive (held here).
+            Object::Function(f) if unsafe { crate::rc::try_release_shared(Rc::as_ptr(&f)) } => {
+                std::mem::forget(f);
+            }
+            callable => self.release(callable),
+        }
+        coro
+    }
+
     /// Finish `done`, a lazily running awaited body (see
     /// [`Self::lazy_coro_bind`]) that returned cleanly without registering,
     /// its result taken, its operand stack empty and its locals its own:
@@ -102902,6 +102962,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // asyncio (`gather` reads the running loop's current task; the
             // running loop is a thread-local read)
             | "current_task" | "get_running_loop" | "_get_running_loop"
+            // (a stock loop's turn, whose callbacks and signal handlers
+            // run through reentrant calls, as its handles' do)
+            | "loop_turn" | "loop_ready"
             // an event loop's construction (its selector's `select.poll()`,
             // its self-pipe's `socketpair`, its clock's resolution, its
             // child watcher's pidfd probe)

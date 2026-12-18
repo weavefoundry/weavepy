@@ -18243,6 +18243,31 @@ pub(crate) fn carved_loop_for_code(code: &CodeObject, head: usize) -> bool {
     })
 }
 
+/// Whether the loop of `code` from `head` to its back edge at `back` calls
+/// something and computes nothing itself: no arithmetic, comparison,
+/// subscript or iteration.
+fn only_calls(code: &CodeObject, head: usize, back: usize) -> bool {
+    use weavepy_compiler::OpCode as Op;
+    let Some(body) = code.instructions.get(head..=back) else {
+        return false;
+    };
+    let mut calls = false;
+    for ins in body {
+        match ins.op {
+            Op::Call | Op::CallKw => calls = true,
+            Op::BinaryOp
+            | Op::CompareOp
+            | Op::UnaryOp
+            | Op::BinarySubscr
+            | Op::StoreSubscr
+            | Op::GetIter
+            | Op::ForIter => return false,
+            _ => {}
+        }
+    }
+    calls
+}
+
 /// Whether tier 2 leaves the loop of `code` headed at `head` (its back
 /// edge at `back`) interpreted for good: it holds compiled code with no
 /// entry at the header, at a loop nested in it or at one around it, and
@@ -18266,8 +18291,16 @@ pub(crate) fn loop_stays_interpreted(code: &CodeObject, head: usize, back: usize
                         // (Cold code whose attempt from this header missed
                         // its probes: the header asks for nothing again,
                         // see `try_enter_osr`.)
+                        // (Or code whose analysis ran out of budget, at a
+                        // loop that only makes calls and tests what they
+                        // left, an event loop's `while True`: compiling it
+                        // here gains nothing over the frame JIT's code,
+                        // and it would wait interpreted until its work
+                        // pays for another analysis.)
                         Tier::Cold => {
-                            return entry.counter >= st.threshold && entry.probe_misses.contains(&h)
+                            return entry.counter >= st.threshold
+                                && (entry.probe_misses.contains(&h)
+                                    || (entry.analysis_spent > 0 && only_calls(code, head, back)))
                         }
                         Tier::NotJitable => return false,
                     };
