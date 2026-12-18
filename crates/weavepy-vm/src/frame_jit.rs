@@ -14149,6 +14149,10 @@ pub(crate) struct MethodSite {
     /// classes than its caches hold (see [`method_mega`]), as
     /// [`AttrSite::mega`], and the loads its caches missed before that.
     mega: u8,
+    /// The site's name as the megamorphic table keys it (see
+    /// `method_mega_key`; `0`: not asked for yet).
+    mega_name: usize,
+    mega_hash: u64,
     mega_misses: u8,
     /// The class version at which the class's pure-leaf `__getattr__`
     /// answered the load with the class itself missing the name (`0`:
@@ -14178,9 +14182,25 @@ unsafe fn method_mega(s: &mut MethodSite, inst: &crate::types::PyInstance) -> Op
     if score == MEGA_OFF || score == MEGA_RETIRED {
         return None;
     }
+    // The shared table's entry, with its proof that the instance's layout
+    // doesn't shadow the name.
+    if s.mega_name != 0 {
+        if let Some(f) = crate::method_mega_proved(inst, s.mega_name, s.mega_hash) {
+            if score > MEGA_ON {
+                s.mega = score - 1;
+            }
+            return Some(f);
+        }
+    }
     // SAFETY: the caller's contract.
     let code = unsafe { &*s.code };
-    let f = crate::inst_method_mega(code, inst, code.instructions[s.pc as usize].arg);
+    let name_idx = code.instructions[s.pc as usize].arg;
+    if s.mega_name == 0 {
+        if let Some((name, hash)) = crate::method_mega_key(code, name_idx) {
+            (s.mega_name, s.mega_hash) = (name, hash);
+        }
+    }
+    let f = crate::inst_method_mega(code, inst, name_idx);
     s.mega = match &f {
         Some(_) => score.saturating_sub(1).max(MEGA_ON),
         None if score + 4 >= MEGA_LIMIT => MEGA_RETIRED,
@@ -14242,6 +14262,15 @@ unsafe extern "C" fn h_method(st: *mut State, site: *mut MethodSite) -> u32 {
             top.write(f);
             (*st).stack.add(s.len as usize).write(recv);
             return 0;
+        }
+        // A value the instance holds itself, which the site found last
+        // (`self.fn(a, b)` of a callback kept in an attribute), ahead of
+        // the slow lanes' checks: each such load ran them all first (some
+        // 230 instructions).
+        if let Object::Instance(inst) = &*top {
+            if s.own.0 != 0 && method_own_hit(st, s, top, inst) {
+                return 0;
+            }
         }
         // An instance whose own names sit in a real dictionary (one a
         // native type filled: a socket's, a buffered stream's, a loop's),
@@ -14420,6 +14449,62 @@ unsafe fn method_desc_hit(
     }
 }
 
+/// The instance's own value a method site found last (`self.fn(...)` of
+/// a function the instance holds), at its position among the instance's
+/// names while the class version holds (no data descriptor of the name
+/// has come since): it in the receiver's slot under an empty self slot,
+/// the receiver released. `false` touched nothing.
+///
+/// # Safety
+///
+/// As [`h_method`]'s; `top` is the receiver's slot and `inst` the
+/// instance in it.
+#[inline(always)]
+unsafe fn method_own_hit(
+    st: *mut State,
+    s: &MethodSite,
+    top: *mut Object,
+    inst: &crate::types::PyInstance,
+) -> bool {
+    let (ver, keys, idx) = s.own;
+    if ver == 0 || ver != inst.cls_raw().attr_version.peek() {
+        return false;
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !droppable(&*top) {
+            return false;
+        }
+        let v = if keys == OWN_SLOT {
+            // (The class's version settles its layout.)
+            inst.laid_out_slot(idx as usize)
+        } else if keys == OWN_PUBLISHED {
+            // (Its entry at the position, by the site's name.)
+            let code = &*s.code;
+            inst.attr_peek_index(idx as usize)
+                .filter(|(k, _)| {
+                    crate::slot_name_matches(code, code.instructions[s.pc as usize].arg, k)
+                })
+                .map(|(_, v)| v)
+        } else if inst.dict.published().is_none() {
+            inst.dict
+                .split_peek()
+                .and_then(|split| split.get_over(keys as *const _, idx as usize))
+        } else {
+            None
+        };
+        match v {
+            Some(v) if !matches!(v, Object::Unbound) => {
+                let v = crate::clone_hot(v);
+                crate::drop_hot(std::mem::replace(&mut *top, v));
+                (*st).stack.add(s.len as usize).write(Object::Unbound);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// [`h_method`] for a receiver the site's first cache doesn't know.
 #[inline(never)]
 unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
@@ -14567,38 +14652,8 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // self slot, the receiver released.
         let recv = match &*top {
             Object::Instance(inst) => {
-                let (ver, keys, idx) = s.own;
-                if ver != 0 && ver == inst.cls_raw().attr_version.peek() && droppable(&*top) {
-                    let v = if keys == OWN_SLOT {
-                        // (The class's version settles its layout.)
-                        inst.laid_out_slot(idx as usize)
-                    } else if keys == OWN_PUBLISHED {
-                        // (Its entry at the position, by the site's name.)
-                        let code = &*s.code;
-                        inst.attr_peek_index(idx as usize)
-                            .filter(|(k, _)| {
-                                crate::slot_name_matches(
-                                    code,
-                                    code.instructions[s.pc as usize].arg,
-                                    k,
-                                )
-                            })
-                            .map(|(_, v)| v)
-                    } else if inst.dict.published().is_none() {
-                        inst.dict
-                            .split_peek()
-                            .and_then(|split| split.get_over(keys as *const _, idx as usize))
-                    } else {
-                        None
-                    };
-                    if let Some(v) = v {
-                        if !matches!(v, Object::Unbound) {
-                            let v = crate::clone_hot(v);
-                            crate::drop_hot(std::mem::replace(&mut *top, v));
-                            (*st).stack.add(s.len as usize).write(Object::Unbound);
-                            return 0;
-                        }
-                    }
+                if method_own_hit(st, s, top, inst) {
+                    return 0;
                 }
                 if method_desc_hit(st, s, top, inst) {
                     return 0;
@@ -14793,7 +14848,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 }
             } else if let (Some(name), Some(split)) = (name, inst.dict.split_peek()) {
                 let (keys, _) = split.keys_and_len();
-                if let Some(idx) = split.position_str(name) {
+                // (Only the class's own names, which live as long as its
+                // version does: an instance's names after a deletion can
+                // die and leave their address to another such table.)
+                let class_names = inst
+                    .cls_raw()
+                    .shared_keys
+                    .get()
+                    .is_some_and(|k| std::ptr::from_ref(k) as usize == keys);
+                if let Some(idx) = split.position_str(name).filter(|_| class_names) {
                     if split.get_over(keys as *const _, idx).is_some_and(same) {
                         s.own = (inst.cls_raw().attr_version.get(), keys as u64, idx as u32);
                     }
@@ -23955,10 +24018,15 @@ unsafe fn partial_here(
                 };
                 match leaf {
                     Some(r) => r,
-                    None => return partial_run(s, pc, start, argc, inst, &mut *site),
+                    None if kw.is_empty() => {
+                        return partial_run(s, pc, start, argc, func, stored, &mut *site);
+                    }
+                    None => return None,
                 }
             }
-            Object::Type(_) => return partial_run(s, pc, start, argc, inst, &mut *site),
+            Object::Type(_) if kw.is_empty() => {
+                return partial_run(s, pc, start, argc, func, stored, &mut *site);
+            }
             _ if droppable => {
                 match Interpreter::partial_native_kw_with(func, stored, kw, &ops[2..]) {
                     Some(r) => r,
@@ -23989,10 +24057,11 @@ fn partial_target_ok(func: &Object) -> bool {
     }
 }
 
-/// [`partial_here`]'s call of the `functools.partial` `inst` (at `start`,
-/// its self slot empty, `argc` arguments) that stores positional
-/// arguments alone over a plain function, a method bound to one, or a
-/// Python class: the call its `__call__` makes, run as a `CALL` of the
+/// [`partial_here`]'s call of the `functools.partial` at `start` (its
+/// self slot empty, `argc` arguments) that stores the positional
+/// arguments `stored` alone over `func`, a plain function, a method bound
+/// to one, or a Python class: the call its `__call__` makes, run as a
+/// `CALL` of the
 /// function over the stored arguments and the call's would run (the
 /// stored ones copied in below the call's, a bound method unpacked as a
 /// `CALL` unpacks one): a compiled body entered directly
@@ -24007,38 +24076,36 @@ fn partial_target_ok(func: &Object) -> bool {
 ///
 /// # Safety
 ///
-/// As [`partial_here`]'s; `inst` is the partial in the callee's slot.
+/// As [`partial_here`]'s; `func` and `stored` are the fields of the
+/// partial in the callee's slot.
 #[inline(never)]
 unsafe fn partial_run(
     s: &mut State,
     pc: usize,
     start: usize,
     argc: usize,
-    inst: &crate::types::PyInstance,
+    func: &Object,
+    stored: &[Object],
     site: &mut DirectSite,
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
         let base = s.stack;
-        let (cap, len) = (s.cap, start + 2 + argc);
+        let len = start + 2 + argc;
+        let k = stored.len();
         if s.sw.is_null()
             || !matches!(&*base.add(start), Object::Instance(i) if Rc::strong_count(i) >= 2)
+            || len + k > s.cap
+            || !partial_target_ok(func)
         {
             return None;
         }
-        let (func, k) =
-            crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
-                if !kw.is_empty() || len + stored.len() > cap || !partial_target_ok(func) {
-                    return None;
-                }
-                // The stored arguments go in below the call's.
-                let k = stored.len();
-                std::ptr::copy(base.add(start + 2), base.add(start + 2 + k), argc);
-                for (i, v) in stored.iter().enumerate() {
-                    base.add(start + 2 + i).write(v.clone());
-                }
-                Some((func.clone(), k))
-            })?;
+        // The stored arguments go in below the call's.
+        std::ptr::copy(base.add(start + 2), base.add(start + 2 + k), argc);
+        for (i, v) in stored.iter().enumerate() {
+            base.add(start + 2 + i).write(v.clone());
+        }
+        let func = func.clone();
         let new_len = len + k;
         let (func, recv) = match func {
             Object::BoundMethod(bm) => (bm.function.clone(), Some(bm.receiver.clone())),
@@ -28581,7 +28648,7 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
                 return 0;
             }
         }
-        Interpreter::core_instance_callee(base.add(start));
+        Interpreter::core_kw_callee(base.add(start));
         // A pure constructor's parameters named (`deque(xs, maxlen=5)`).
         if matches!(&*base.add(start), Object::Type(ty) if ty.pure_new_kw.get().is_some()) {
             let ops = std::slice::from_raw_parts(base.add(start), len - start);
@@ -32314,6 +32381,23 @@ pub(crate) mod background {
         })
     }
 
+    /// Hold a compile back for `WEAVEPY_FRAME_JIT_LAG` milliseconds (a
+    /// debugging aid): what a starved worker does to a loaded machine's
+    /// programs, whose code then installs many iterations after it was
+    /// lowered, made repeatable.
+    fn lag() {
+        static LAG: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let ms = *LAG.get_or_init(|| {
+            std::env::var("WEAVEPY_FRAME_JIT_LAG")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        });
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+
     /// Whether compiles go to a worker at all (see [`enabled`]).
     pub(super) fn available() -> bool {
         enabled()
@@ -32385,6 +32469,7 @@ pub(crate) mod background {
                             return;
                         }
                     };
+                    lag();
                     // (A panic fails the one compile, not the worker.)
                     let codes =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(units)))
@@ -40336,6 +40421,8 @@ impl<'a> Lower<'a> {
             own: (0, 0, 0),
             desc: None,
             mega: MEGA_OFF,
+            mega_name: 0,
+            mega_hash: 0,
             mega_misses: 0,
             desc_miss: 0,
             type_attr: None,

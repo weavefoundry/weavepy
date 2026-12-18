@@ -3341,6 +3341,12 @@ impl Interpreter {
                 match unsafe { Self::leaf_cached_instance_field(ext, code, inst, pc, name) } {
                     Some(v) => Some(norm(v)),
                     None => {
+                        // A method of the class the site bound before.
+                        if let Some(v) =
+                            Self::leaf_bound_method_via(ext, code, inst, recv, pc, name)
+                        {
+                            return owned.own(v);
+                        }
                         // A class value the site read for this class
                         // version (`self.version` of an `ipaddress`
                         // network).

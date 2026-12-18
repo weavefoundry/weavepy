@@ -45,6 +45,21 @@ pub struct SharedKeys {
     /// [`Self::without`]): `(n, i, table)` for the first `n` names less
     /// the `i`th. Touched only under the GIL.
     derived: UnsafeCell<Vec<(u32, u32, Rc<SharedKeys>)>>,
+    /// What tells this table from every other the process makes, and from
+    /// itself before a name was last taken out of it (see
+    /// [`Self::remove_at`]): never `0`. A memo with no class version to
+    /// hold its table alive names the table by this, where its address
+    /// would be the next table's once it died (a class made and dropped
+    /// in a loop left the address of its names to a later class's, and a
+    /// memo of "no such name among the first one" answered for names it
+    /// had never seen).
+    id: u64,
+}
+
+/// The next [`SharedKeys::id`].
+fn next_keys_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 // SAFETY: names are published with release/acquire ordering and are
@@ -69,6 +84,7 @@ impl Default for SharedKeys {
             keys: [const { UnsafeCell::new(MaybeUninit::uninit()) }; SHARED_KEYS_CAP],
             hashes: [const { UnsafeCell::new(0) }; SHARED_KEYS_CAP],
             derived: UnsafeCell::new(Vec::new()),
+            id: next_keys_id(),
         }
     }
 }
@@ -156,6 +172,8 @@ impl SharedKeys {
         *self.filter.get_mut() = filter;
         // The tables derived from the old names no longer derive from these.
         self.derived.get_mut().clear();
+        // (Nor does what was remembered of the old names hold.)
+        self.id = next_keys_id();
     }
 
     /// The first `n` names less the `i`th (`i + 1 < n <= len`), as a table
@@ -253,10 +271,10 @@ fn key_names_str(key: &DictKey, name: &str) -> bool {
 }
 
 /// A name's last position among a class's shared names (see
-/// [`SplitValues::holds_memo`]): the names table's address and the
-/// position. Touched only under the GIL.
+/// [`SplitValues::holds_memo`]): the names table's id (`0`, none yet) and
+/// the position. Touched only under the GIL.
 #[derive(Default, Debug)]
-pub struct NameMemo(std::cell::UnsafeCell<(usize, u32)>);
+pub struct NameMemo(std::cell::UnsafeCell<(u64, u32)>);
 
 // SAFETY: read and written only under the GIL (never in free-threaded
 // mode, whose paths don't consult it).
@@ -381,6 +399,18 @@ impl SplitValues {
         // SAFETY: a non-null `keys` is a live strong reference owned by
         // the block, which outlives `&self`.
         unsafe { (*h).keys.as_ref() }
+    }
+
+    /// The shared names' address and how many of them come before `name`
+    /// (Python hash `hash`; all of them when it isn't one): values laid
+    /// out over those names that hold no more than that many don't hold
+    /// the name. `None` with no names.
+    pub(crate) fn names_before(&self, name: &str, hash: i64) -> Option<(usize, usize)> {
+        let keys = self.keys()?;
+        Some((
+            std::ptr::from_ref(keys) as usize,
+            keys.names_before(name, hash),
+        ))
     }
 
     /// The shared names' address (`0` none) and how many values are set.
@@ -735,10 +765,11 @@ impl SplitValues {
     }
 
     /// Whether these values hold `name` (Python hash `hash`), with `memo`
-    /// remembering the names table it last searched and the name's
-    /// position there (all of them when absent). The table only grows,
-    /// so values no longer than that position can't hold the name, and
-    /// only longer ones search again.
+    /// remembering the names table it last searched (by its id, see
+    /// [`SharedKeys::id`]) and the name's position there (all of them when
+    /// absent). A table under one id only grows, so values no longer than
+    /// that position can't hold the name, and only longer ones search
+    /// again.
     #[inline]
     pub fn holds_memo(&self, name: &str, hash: i64, memo: &NameMemo) -> bool {
         let Some(keys) = self.keys() else {
@@ -749,7 +780,9 @@ impl SplitValues {
             return false;
         }
         let n = self.len();
-        let at = std::ptr::from_ref(keys) as usize;
+        // (The table's id, not its address: a table that died leaves its
+        // address to the next one made, whose names are its own.)
+        let at = keys.id;
         // SAFETY: GIL-serialized (see `NameMemo`).
         let (k, before) = unsafe { *memo.0.get() };
         if k == at && n <= before as usize {

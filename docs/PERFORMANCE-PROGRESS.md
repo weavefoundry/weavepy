@@ -8421,6 +8421,54 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 110 (2026-12-18) starts with a fix. A bundled test failed in
+    about one gate run in fifty, which looked like load and was the hash
+    seed: with `PYTHONHASHSEED=96` it failed every time. A class
+    summarizes its instances' attribute names by six bits of their
+    hashes, and when a name may be among them, a reading site remembers
+    the search (the table of names and how many of them precede the
+    name) so that the next instance over the same table answers without
+    one. The memo named the table by its address, with no class version
+    beside it, so the table of a class made and dropped in a loop left
+    its memo to whichever later table took its address. When two
+    attribute names shared a summary bit (one seed in sixty-four for a
+    given pair), a read through an instance that held the name itself
+    gave the class's value, and a call of a callable the instance held
+    called the class's method. Each table now carries an id no other
+    table gets (a private table takes a new one when a name is removed
+    from it in place), and the memo holds that. Two newer memos that
+    took an instance's table by address beside a class version now take
+    only the class's own table, which lives as long as the version: an
+    instance's table after a deletion can die first.
+    `WEAVEPY_FRAME_JIT_LAG=ms` holds each background compile back, a
+    debugging aid for failures that do depend on the worker's timing.
+  - A sweep of 134 library idioms against CPython (geometric mean 0.97
+    of its instructions) put `unittest` and `unittest.mock` at the top.
+    `assertEqual(a, b)` calls `assertion_func(first, second, msg=msg)`,
+    a keyword call of a bound method kept in a name, which left compiled
+    code at every call: only a method the call alone holds was expanded
+    into its function and receiver. A method something else holds is
+    expanded too, as CPython's `CALL_KW` does. The helper that picks the
+    function is evaluated without a frame, where `type(x)` went through
+    the constructor arms (now the argument's class, directly) and
+    `return self._baseAssertEqual` resolved the method again at every
+    read (now bound from the site's memo of the class's function).
+    Instructions in the container: `assertEqual(i, i)` 9,869 to 4,233,
+    CPython 2,625; of two lists 3,161 to 2,005, CPython 1,320.
+  - A call of a callable an instance holds (`self.fn(x)`, a strategy or
+    callback object) checked the site's memo of where the instance keeps
+    it only after the method lanes had missed; it's now the second check
+    (`o.fn(i, 1)` 384 to 273, CPython 654; through a method 483 to 372,
+    CPython 938; a `__slots__` member 390 to 280, CPython 651; a builtin
+    held 501 to 390, CPython 586). A site that calls one method name
+    over more classes than it has entries for found the class's function
+    in the shared table and then searched the instance's names for a
+    shadowing value at every call; the table's entry now keeps the proof
+    (the class's names and how many precede the method's), so the next
+    instance compares two words (`x.eval()` over eight classes 559 to
+    458, CPython 652; a recursive walk of a tree of three node classes
+    548 to 506 a node, CPython 675). A `functools.partial`'s direct call
+    reads the partial's fields once.
   - Batch 109 (2026-12-18) came from a per-function profile of a thread
     pool's worker and submitter, and from sweeps of call shapes against
     CPython. Every `threading.Condition` over an `RLock` (the default)

@@ -675,10 +675,30 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         }
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
+        let pc = pc_name & 0xffff;
+        // A method of the class the site bound before (`return
+        // self._baseAssertEqual`), ahead of the general read and the field
+        // lookup after it, which found no field at every read.
+        // SAFETY: as `norm`; the receiver is rooted.
+        if let Some(v) = Interpreter::leaf_bound_method_via(
+            ext,
+            code,
+            inst,
+            unsafe { &*(p as *const Object) },
+            pc,
+            pc_name >> 16,
+        ) {
+            return match c.owned.own(v) {
+                Some(v) => {
+                    c.put(v);
+                    0
+                }
+                None => 1,
+            };
+        }
         // A property whose getter the site remembers for this class
         // version (pathlib's `self._str_normcase`): the getter's answer,
         // ahead of the class-value and field lookups, which miss for it.
-        let pc = pc_name & 0xffff;
         // SAFETY: GIL-serialized; the references don't outlive the check.
         if ext
             .method_slot(pc as usize)
@@ -1395,6 +1415,29 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                     }
                 }
             }
+        }
+    }
+    // `type(x)`: the argument's class, ahead of the argument copies and
+    // the constructor arms (`type(first) == type(second)`).
+    if let (Some(t), 1) = (ctor, n) {
+        let bt = crate::builtin_types();
+        if Rc::ptr_eq(t, &bt.type_) {
+            let cls = match reg(first) {
+                // SAFETY: as `norm`: the register names a live object.
+                V::R(p) => crate::builtins::class_of(unsafe { &*p }),
+                V::I(_) => bt.int_.clone(),
+                V::F(_) => bt.float_.clone(),
+                V::B(_) => bt.bool_.clone(),
+                V::N => bt.none_type.clone(),
+                V::Fn(_) | V::Bi(_) | V::Null => return 1,
+            };
+            return match c.owned.own(Object::Type(cls)) {
+                Some(v) => {
+                    c.put(v);
+                    0
+                }
+                None => 1,
+            };
         }
     }
     if native.is_some() || ctor.is_some() {
