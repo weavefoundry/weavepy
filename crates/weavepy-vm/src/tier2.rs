@@ -12586,13 +12586,19 @@ fn pin_owned(v: Object, pins: &mut PinTable) -> Result<u64, Object> {
 }
 
 /// Whether releasing `v` runs a finalizer (an instance of a class with
-/// `__del__`): a pin keeps its object alive until the activation retires
-/// its table, so such a value (a call's fresh result above all, `D(i)`)
-/// never rides one: its holder pays the deopt, and the interpreter
-/// releases it when its last reference goes, as CPython does.
+/// `__del__`, or a generator, whose release closes it: a suspended one's
+/// `finally` blocks and `with` exits run then): a pin keeps its object
+/// alive until the activation retires its table, so such a value (a
+/// call's fresh result above all, `D(i)` or `gen(i)`) never rides one:
+/// its holder pays the deopt, and the interpreter releases it when its
+/// last reference goes, as CPython does.
 #[inline]
 fn finalizes_on_release(v: &Object) -> bool {
-    matches!(v, Object::Instance(i) if i.cls_raw().instances_need_finalize())
+    match v {
+        Object::Instance(i) => i.cls_raw().instances_need_finalize(),
+        Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_) => true,
+        _ => false,
+    }
 }
 
 /// Whether a pin holding `last` can stand for `v`: the same object (or an

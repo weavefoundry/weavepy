@@ -655,6 +655,17 @@ pub(crate) const ARMED_WALK: u8 = 2;
 /// lazily (see `frame_jit::lazy_armed_resume`).
 #[cfg(feature = "jit")]
 pub(crate) const ARMED_LAZY: u8 = u8::MAX;
+/// [`ARMED_RUN`] for a generator not yet started, armed as it was made
+/// (see `Interpreter::arm_fresh`): its frame is as its call left it, and
+/// its body's first resume has run clean from there before (the code's
+/// `gen_fresh` note), so this one's is [`Interpreter::gen_armed_run`]'s.
+#[cfg(feature = "jit")]
+pub(crate) const ARMED_FRESH: u8 = u8::MAX - 1;
+/// Resting in a `yield from` over a native iterator (a list's, a tuple's,
+/// a range's): the next resume is the iterator's next item, the frame
+/// untouched (see [`Interpreter::gen_armed_yf`]), or, at the iterator's
+/// end, the body's native code as [`ARMED_RUN`]'s.
+pub(crate) const ARMED_YF: u8 = u8::MAX - 2;
 
 /// The local a loop of `code` whose body is `yield x` alone, suspended at
 /// `r`, stores its items in. (The fused store-and-load's two names are the
@@ -2001,7 +2012,15 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
     ) -> GenNext {
         let armed = g.armed.get();
-        if armed == ARMED_RUN && !crate::trace::eval_frame_record_active() {
+        if armed == ARMED_YF {
+            // SAFETY: an armed generator's flag is its own.
+            if let Some(v) = unsafe { Self::gen_armed_yf(g) } {
+                return GenNext::Yielded(v);
+            }
+        }
+        if (armed == ARMED_RUN || armed == ARMED_FRESH || armed == ARMED_YF)
+            && !crate::trace::eval_frame_record_active()
+        {
             // SAFETY: an armed generator's flag is its own; no depth cell
             // (the depth is counted through `depth`).
             let ran = unsafe {
@@ -2012,6 +2031,7 @@ impl Interpreter {
                     dead,
                     std::ptr::null(),
                     depth.max(1),
+                    armed == ARMED_FRESH,
                 )
             };
             match ran {
@@ -2030,7 +2050,7 @@ impl Interpreter {
             }
         }
         let next = self.gen_fast_next(g, snap_gen, depth, dead);
-        if armed == 0 && matches!(next, GenNext::Yielded(_)) {
+        if (armed == 0 || armed == ARMED_FRESH) && matches!(next, GenNext::Yielded(_)) {
             // SAFETY: the step left `g` suspended, nothing borrowing it.
             unsafe { Self::gen_arm_sent(g) };
         }
@@ -2235,6 +2255,8 @@ impl Interpreter {
                     // other iterator, take the general resume.
                     Some(Object::Iter(it)) => {
                         if let Some(v) = Self::yield_from_iter_item(frame, code, pc, it) {
+                            // (The next one without the checks above.)
+                            Self::gen_arm_yf(g, frame);
                             return GenNext::Yielded(v);
                         }
                     }
@@ -2321,10 +2343,20 @@ impl Interpreter {
                             note_lean_pc(ext, start as usize, true);
                         }
                     }
+                    // A fresh body's: the next fresh generator of it is
+                    // armed as it is made (see `ARMED_FRESH`).
+                    if first
+                        && !resend
+                        && ext.gen_fresh.load(Ordering::Relaxed) == 0
+                        && ext.gen_fast.load(Ordering::Relaxed) & RELAYS == 0
+                    {
+                        ext.gen_fresh.store(1, Ordering::Relaxed);
+                    }
                     if done {
                         self.retire_gen(g, boxed);
                         GenNext::Exhausted(v)
                     } else {
+                        Self::gen_arm_yf(g, &boxed);
                         Self::park_stepped(g, boxed);
                         GenNext::Yielded(v)
                     }
@@ -2332,6 +2364,9 @@ impl Interpreter {
                 Err(at) => {
                     if stalls < STALL_LIMIT {
                         ext.gen_stalls.store(stalls + 1, Ordering::Relaxed);
+                    }
+                    if first {
+                        ext.gen_fresh.store(0, Ordering::Relaxed);
                     }
                     self.gen_resume_rest(g, boxed, ext, start, false, at, snap_gen, 0, None, dead)
                 }
@@ -2364,14 +2399,27 @@ impl Interpreter {
         if crate::trace::eval_frame_record_active() {
             return None;
         }
-        if armed >= ARMED_WALK {
+        if armed == ARMED_YF {
+            // SAFETY: the caller's contract.
+            if let Some(v) = unsafe { Self::gen_armed_yf(g) } {
+                return Some(GenNext::Yielded(v));
+            }
+        } else if armed >= ARMED_WALK && armed != ARMED_FRESH {
             // SAFETY: the caller's contract.
             return unsafe { Self::gen_armed_walk(g, armed) }.map(GenNext::Yielded);
         }
         // SAFETY: the caller's contract.
         Some(
             match unsafe {
-                self.gen_armed_run(g, std::ptr::null_mut(), snap_gen, dead, depth_cell, 0)
+                self.gen_armed_run(
+                    g,
+                    std::ptr::null_mut(),
+                    snap_gen,
+                    dead,
+                    depth_cell,
+                    0,
+                    armed == ARMED_FRESH,
+                )
             }? {
                 Ok(v) => GenNext::Yielded(v),
                 Err(next) => next,
@@ -2403,7 +2451,7 @@ impl Interpreter {
                 ARMED_LAZY => return GenNext::Declined,
                 ARMED_RUN if !crate::trace::eval_frame_record_active() => {
                     let mut v = std::mem::ManuallyDrop::new(crate::clone_hot(sent));
-                    match self.gen_armed_run(g, &raw mut *v, snap_gen, dead, depth_cell, 0) {
+                    match self.gen_armed_run(g, &raw mut *v, snap_gen, dead, depth_cell, 0, false) {
                         Some(Ok(v)) => return GenNext::Yielded(v),
                         Some(Err(next)) => return next,
                         // (Untouched: the value is still here.)
@@ -2465,7 +2513,9 @@ impl Interpreter {
     /// [`Self::gen_armed_next`] of a generator armed to run its body's
     /// native code: the yielded value, or what else the run came to.
     /// `None` touched nothing. The value at `sent` goes in (`None` when
-    /// null), moved out of there once the run is under way.
+    /// null), moved out of there once the run is under way. `fresh` is a
+    /// generator armed as [`ARMED_FRESH`]: its first resume, from where
+    /// its call left its frame.
     ///
     /// # Safety
     ///
@@ -2480,6 +2530,7 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
         depth: u8,
+        fresh: bool,
     ) -> Option<Result<Object, GenNext>> {
         // SAFETY: an armed generator is suspended, its frame its own, and
         // nothing borrows its state (whatever does disarms it); the box
@@ -2499,9 +2550,15 @@ impl Interpreter {
             {
                 return None;
             }
-            let state = g.state_raw().as_ptr();
-            let GeneratorState::Suspended(boxed) = &mut *state else {
+            // (A fresh one's first resume is an observer's to see.)
+            if fresh && crate::trace::any_observers_active() {
                 return None;
+            }
+            let state = g.state_raw().as_ptr();
+            let boxed = match &mut *state {
+                GeneratorState::Suspended(boxed) if !fresh => boxed,
+                GeneratorState::Created(boxed) if fresh => boxed,
+                _ => return None,
             };
             let frame: *mut Frame = &raw mut **boxed;
             let code: *const CodeObject = Rc::as_ptr(&(*frame).code);
@@ -2515,10 +2572,15 @@ impl Interpreter {
             }
             // Committed: the generator runs. (The sent value goes in the
             // slot past the stack's top, which `entry_at` found room for.)
-            let GeneratorState::Suspended(boxed) = std::ptr::read(state) else {
+            let (GeneratorState::Suspended(boxed) | GeneratorState::Created(boxed)) =
+                std::ptr::read(state)
+            else {
                 unreachable!("checked above");
             };
             std::ptr::write(state, GeneratorState::Running);
+            if fresh {
+                (*frame).gen_first_resume = true;
+            }
             let stack = (*frame).stack.as_mut_ptr();
             stack.add(len).write(if sent.is_null() {
                 Object::None
@@ -2568,16 +2630,45 @@ impl Interpreter {
                 let v = stack.add(len).read();
                 (*frame).stack.set_len(len);
                 (*frame).pc = next;
-                // (At a `yield` no resume has come clean from yet, the
-                // checks are to make.)
-                if next != pc && !lean_pc(ext, next as usize) {
-                    g.armed.set(0);
+                if fresh {
+                    // (Armed for the next resume where one has come clean
+                    // from this `yield`, unless something looked at the
+                    // generator meanwhile.)
+                    (*frame).gen_first_resume = false;
+                    if g.armed.get() == ARMED_FRESH {
+                        // (A `for` walk's next step is the walk's own,
+                        // which arms it in turn.)
+                        let on = lean_pc(ext, next as usize)
+                            && ext.gen_walk.load(std::sync::atomic::Ordering::Relaxed) & WALK_FOR
+                                == 0;
+                        g.armed.set(if on { ARMED_RUN } else { 0 });
+                        if !on {
+                            Self::gen_arm_yf(g, &*frame);
+                        }
+                    }
+                } else {
+                    // (At a `yield` no resume has come clean from yet, the
+                    // checks are to make; one in a `yield from` over a
+                    // sequence has its own step, and a walk that ran on
+                    // to a plain `yield` is armed to run from there.)
+                    let yf = g.armed.get() == ARMED_YF;
+                    if yf || next != pc {
+                        if !lean_pc(ext, next as usize) {
+                            g.armed.set(0);
+                            Self::gen_arm_yf(g, &*frame);
+                        } else if yf {
+                            g.armed.set(ARMED_RUN);
+                        }
+                    }
                 }
                 std::ptr::write(state, GeneratorState::Suspended(boxed));
                 return Some(Ok(v));
             }
-            let st = std::mem::ManuallyDrop::into_inner(st);
-            Some(Err(self.gen_armed_ran(g, boxed, st, status, ext, pc, depth)))
+            // (The state stays where it is: its error, if it has one, is
+            // taken there, and what is left of it drops here.)
+            let next = self.gen_armed_ran(g, boxed, &mut st, status, ext, pc, depth);
+            std::mem::ManuallyDrop::drop(&mut st);
+            Some(Err(next))
         }
     }
 
@@ -2590,7 +2681,7 @@ impl Interpreter {
         &mut self,
         g: &Rc<PyGenerator>,
         mut boxed: Box<Frame>,
-        mut st: crate::frame_jit::State,
+        st: &mut crate::frame_jit::State,
         status: u32,
         ext: &crate::CodeConstObjects,
         pc: u32,
@@ -2600,7 +2691,7 @@ impl Interpreter {
         let (snap_gen, dead) = (st.snap_gen, st.maybe_dead);
         let code: *const CodeObject = Rc::as_ptr(&boxed.code);
         // SAFETY: the frame holds its code.
-        match unsafe { Self::gen_native_ran(&mut boxed, &*code, &mut st, status) } {
+        match unsafe { Self::gen_native_ran(&mut boxed, &*code, st, status) } {
             Ok((v, false)) => {
                 Self::park_stepped(g, boxed);
                 GenNext::Yielded(v)
@@ -2609,7 +2700,14 @@ impl Interpreter {
                 self.retire_gen(g, boxed);
                 GenNext::Exhausted(v)
             }
-            Err(at) => self.gen_lean_stopped(g, boxed, ext, pc, at, snap_gen, depth, dead),
+            Err(at) => {
+                // (A first resume that stopped partway: the next fresh
+                // generator of the body takes the long path's checks.)
+                if boxed.gen_first_resume {
+                    ext.gen_fresh.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.gen_lean_stopped(g, boxed, ext, pc, at, snap_gen, depth, dead)
+            }
         }
     }
 
@@ -2663,6 +2761,55 @@ impl Interpreter {
             let old = std::ptr::replace(slot, crate::clone_hot(&item));
             crate::drop_hot(old);
             Some(item)
+        }
+    }
+
+    /// Arm `g`, whose `frame` just came to rest, as [`ARMED_YF`] if it
+    /// rests in a `yield from` over a native iterator.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn gen_arm_yf(g: &PyGenerator, frame: &Frame) {
+        // (What a run of the body's native code from here takes: see
+        // `gen_arm_sent`.)
+        if matches!(frame.stack.last(), Some(Object::Iter(_)))
+            && g.chain.get() == 0
+            && !frame.sent_consumed
+            && !frame.has_saved_exc_info()
+            && frame.parked_native.is_none()
+            && crate::yield_from_resend(&frame.code.instructions, frame.pc as usize).is_some()
+        {
+            Self::gen_arm(g, frame, ARMED_YF);
+        }
+    }
+
+    /// The step of `g`, armed as [`ARMED_YF`]: its delegate's next item
+    /// (see [`Self::yield_from_iter_item`]), the frame untouched, as a
+    /// `SEND` of `None` to the iterator and the `YIELD_VALUE` after it
+    /// leave things. `None` touched nothing: the iterator's end, which the
+    /// body's native code takes from here ([`Self::gen_armed_run`]), or
+    /// anything else the item's step leaves to the resume.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::gen_armed_next`]'s.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) unsafe fn gen_armed_yf(g: &Rc<PyGenerator>) -> Option<Object> {
+        // SAFETY: an armed generator is suspended and nothing borrows its
+        // state; the step runs no code.
+        unsafe {
+            match &*g.state_raw().as_ptr() {
+                GeneratorState::Suspended(frame) if !crate::trace::any_observers_active() => {
+                    match frame.stack.last() {
+                        Some(Object::Iter(it)) => {
+                            let code: &CodeObject = &*Rc::as_ptr(&frame.code);
+                            Self::yield_from_iter_item(frame, code, frame.pc as usize, it)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
         }
     }
 
@@ -2934,7 +3081,7 @@ impl Interpreter {
             unsafe { it.peek() },
             Some(PyIterator::List { .. } | PyIterator::Tuple { .. } | PyIterator::Range { .. })
         );
-        if steps && v < usize::from(u8::MAX - ARMED_WALK) {
+        if steps && v < usize::from(ARMED_YF - ARMED_WALK) {
             Self::gen_arm(g, frame, ARMED_WALK + v as u8);
         }
     }
@@ -2968,6 +3115,17 @@ impl Interpreter {
         };
         Some(match step {
             Walk::Item(v) => {
+                // (The next fresh generator of the body is made armed for
+                // its native code, which makes the same first step: see
+                // `ARMED_FRESH`.)
+                if let Some(ext) = crate::code_vm_ext_existing(code) {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if ext.gen_fresh.load(Relaxed) == 0
+                        && ext.frame_jit.get(boxed.locals.len()).is_some()
+                    {
+                        ext.gen_fresh.store(1, Relaxed);
+                    }
+                }
                 Self::gen_arm_walk(g, &boxed, code, walk);
                 Self::park_stepped(g, boxed);
                 GenNext::Yielded(v)
@@ -4069,6 +4227,16 @@ impl Interpreter {
                             ext.gen_stalls
                                 .store(next, std::sync::atomic::Ordering::Relaxed);
                         }
+                        // (A fresh body's clean first step, as
+                        // `gen_native_next` notes it: see `ARMED_FRESH`.)
+                        if first_resume
+                            && !partial
+                            && ext.gen_fresh.load(std::sync::atomic::Ordering::Relaxed) == 0
+                            && ext.gen_fast.load(std::sync::atomic::Ordering::Relaxed) & RELAYS == 0
+                        {
+                            ext.gen_fresh.store(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Self::gen_arm_yf(g, &boxed);
                         Self::park_stepped(g, boxed);
                         return GenNext::Yielded(v);
                     }
@@ -4077,7 +4245,12 @@ impl Interpreter {
                         self.retire_gen(g, boxed);
                         return GenNext::Exhausted(v);
                     }
-                    Err(pc) => pc,
+                    Err(pc) => {
+                        if first_resume {
+                            ext.gen_fresh.store(0, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        pc
+                    }
                 },
                 None => usize::MAX,
             }

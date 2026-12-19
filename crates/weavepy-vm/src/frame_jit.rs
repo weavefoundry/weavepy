@@ -4329,8 +4329,9 @@ unsafe extern "C" fn h_for_iter_site(
             if !(*st).sw.is_null() {
                 return match g.armed.get() {
                     0 => h_for_iter_gen(st, it, out, pc),
-                    crate::gen_fast::ARMED_RUN => for_iter_gen_run(st, it, out, pc),
+                    crate::gen_fast::ARMED_RUN => for_iter_gen_run::<false>(st, it, out, pc),
                     crate::gen_fast::ARMED_LAZY => for_iter_gen_rest(st, it, out, pc),
+                    crate::gen_fast::ARMED_FRESH => for_iter_gen_run::<true>(st, it, out, pc),
                     _ => for_iter_gen_walk(st, it, out, pc),
                 };
             }
@@ -4355,13 +4356,23 @@ unsafe extern "C" fn for_iter_gen_walk(
     // SAFETY: the caller's contract.
     unsafe {
         if let Object::Generator(g) = &*it {
-            if let Some(v) = Interpreter::gen_armed_walk(g, g.armed.get()) {
+            let armed = g.armed.get();
+            let item = if armed == crate::gen_fast::ARMED_YF {
+                Interpreter::gen_armed_yf(g)
+            } else {
+                Interpreter::gen_armed_walk(g, armed)
+            };
+            if let Some(v) = item {
                 if let Object::Int(i) = v {
                     (*st).out = i as u64;
                     return 0;
                 }
                 out.write(v);
                 return 1;
+            }
+            // (A `yield from`'s delegate at its end: the body goes on.)
+            if armed == crate::gen_fast::ARMED_YF {
+                return for_iter_gen_run::<false>(st, it, out, pc);
             }
         }
         h_for_iter_gen(st, it, out, pc)
@@ -4370,13 +4381,13 @@ unsafe extern "C" fn for_iter_gen_walk(
 
 /// [`h_for_iter_gen`] of a generator its last step left armed to run its
 /// body's native code (see `Interpreter::gen_armed_run`), straight to its
-/// next `yield`.
+/// next `yield`; `FRESH` for one armed as it was made.
 ///
 /// # Safety
 ///
 /// As [`h_for_iter_gen`]'s.
 #[inline(never)]
-unsafe extern "C" fn for_iter_gen_run(
+unsafe extern "C" fn for_iter_gen_run<const FRESH: bool>(
     st: *mut State,
     it: *mut Object,
     out: *mut Object,
@@ -4395,6 +4406,7 @@ unsafe extern "C" fn for_iter_gen_run(
                 s.maybe_dead,
                 s.depth_cell,
                 0,
+                FRESH,
             ) {
                 Some(Ok(v)) => {
                     if let Object::Int(i) = v {
@@ -21384,7 +21396,17 @@ unsafe fn gen_call(st: &mut State, pc: usize, start: usize, len: usize) -> u32 {
         // stays lazy.
         if let Object::Function(f) = &*st.stack.add(start) {
             if !(&*f.code.as_ptr()).is_coroutine {
-                if interp.core_gen_make(frame, pc, false).is_none() {
+                // (The commonest call by `gen_make_plain`, which leaves the
+                // frame as `core_gen_make` does once its stack and pc say
+                // so.)
+                let made = if interp.gen_make_plain(st.stack.add(start), len - start - 2) {
+                    frame.stack.set_len(start + 1);
+                    frame.pc = pc as u32 + 1;
+                    true
+                } else {
+                    interp.core_gen_make(frame, pc, false).is_some()
+                };
+                if !made {
                     // (Untouched: the general path below.)
                 } else if (*st.maybe_dead).get() {
                     // A release queued a finalizer, which runs before the
@@ -22535,7 +22557,10 @@ unsafe extern "C" fn h_contains_dunder(
         // A list or tuple whose items the native tests left (one with a
         // Python `__eq__`): the full test in place, not a JIT exit.
         if matches!(&*at.add(1), Object::List(_) | Object::Tuple(_)) {
-            return contains_seq(st, pc, slot, invert != 0);
+            return contains_seq(st, pc, slot, invert != 0, None);
+        }
+        if matches!(&*at.add(1), Object::Generator(_)) {
+            return contains_gen(st, pc, slot, invert != 0);
         }
         let Object::Instance(inst) = &*at.add(1) else {
             return CALL_DECLINED;
@@ -22557,7 +22582,7 @@ unsafe extern "C" fn h_contains_dunder(
                     st.len = slot;
                     return r;
                 }
-                return contains_seq(st, pc, slot, invert != 0);
+                return contains_seq(st, pc, slot, invert != 0, None);
             }
             return CALL_DECLINED;
         }
@@ -22602,14 +22627,22 @@ unsafe extern "C" fn h_contains_dunder(
 /// caller's frame is synced and its shell built first, as
 /// [`contains_rest`] does. `0` or `1` as [`h_contains_dunder`]'s (before
 /// `invert`), the operands gone; `RAISED`, or `RELOAD` with the operator's
-/// `bool` on the frame's stack.
+/// `bool` on the frame's stack. `first` is an item already taken from the
+/// container (a generator's, see [`contains_gen`]), compared before the
+/// rest.
 #[inline(never)]
-unsafe fn contains_seq(st: &mut State, pc: usize, slot: usize, invert: bool) -> u32 {
+unsafe fn contains_seq(
+    st: &mut State,
+    pc: usize,
+    slot: usize,
+    invert: bool,
+    first: Option<Object>,
+) -> u32 {
     // SAFETY: as `h_contains_dunder`'s, the operands in the two slots.
     unsafe {
         // Items whose `__eq__` is a warm pure leaf: compared in place,
         // ahead of the frame's registration.
-        {
+        if first.is_none() {
             let ops = std::slice::from_raw_parts(st.stack.add(slot), 2);
             if Interpreter::core_all_droppable(ops) {
                 if let Some(b) = (*st.interp).seq_contains_leaf(&ops[1], &ops[0]) {
@@ -22631,7 +22664,17 @@ unsafe fn contains_seq(st: &mut State, pc: usize, slot: usize, invert: bool) -> 
         let cont = frame.stack.pop().expect("the container");
         let item = frame.stack.pop().expect("the item");
         let globals = frame.globals.clone();
-        let r = interp.contains_full(&cont, &item, &globals);
+        let r = match first {
+            Some(x) => {
+                let hit = interp.seq_member_eq(&x, &item, &globals);
+                drop(x);
+                match hit {
+                    Ok(false) => interp.contains_full(&cont, &item, &globals),
+                    hit => hit,
+                }
+            }
+            None => interp.contains_full(&cont, &item, &globals),
+        };
         drop(cont);
         drop(item);
         *sw.last = pc;
@@ -22662,6 +22705,103 @@ unsafe fn contains_seq(st: &mut State, pc: usize, slot: usize, invert: bool) -> 
         }
         st.len = slot;
         u32::from(b)
+    }
+}
+
+/// Whether `x == needle` for two values whose comparison runs no code and
+/// has one answer whatever their order: `int`s, `bool`s, `str`s and
+/// `None`. `None` for any other pair.
+#[inline(always)]
+fn known_eq(x: &Object, needle: &Object) -> Option<bool> {
+    Some(match (x, needle) {
+        (Object::Int(a), Object::Int(b)) => a == b,
+        (Object::Str(a), Object::Str(b)) => a.as_bytes() == b.as_bytes(),
+        (Object::Bool(a), Object::Bool(b)) => a == b,
+        (Object::None, Object::None) => true,
+        (Object::Int(a), Object::Bool(b)) | (Object::Bool(b), Object::Int(a)) => {
+            *a == i64::from(*b)
+        }
+        (
+            Object::Int(_) | Object::Bool(_) | Object::Str(_) | Object::None,
+            Object::Int(_) | Object::Bool(_) | Object::Str(_) | Object::None,
+        ) => false,
+        _ => return None,
+    })
+}
+
+/// [`h_contains_dunder`]'s lane for `item in gen` of a plain item (an
+/// `int`, `bool`, `str` or `None`) and a generator in the two slots from
+/// `slot`: the generator is stepped in place (`Interpreter::
+/// gen_native_next`) and each value it yields compared here, where the
+/// general test made an iterator of it and resumed it through the full
+/// machinery for every item. The first value that needs Python's `==` is
+/// compared by [`contains_seq`], which goes on with the rest; so does a
+/// step the generator's body declines partway. `0` or `1` as
+/// [`h_contains_dunder`]'s, the operands gone; `CALL_DECLINED` with
+/// nothing touched; `RAISED` or `RELOAD` as [`contains_seq`]'s.
+#[inline(never)]
+unsafe fn contains_gen(st: &mut State, pc: usize, slot: usize, invert: bool) -> u32 {
+    use crate::gen_fast::GenNext;
+    // SAFETY: as `h_contains_dunder`'s, the operands in the two slots; the
+    // stack holds the generator while it is stepped.
+    unsafe {
+        let at = st.stack.add(slot);
+        if !matches!(
+            &*at,
+            Object::Int(_) | Object::Bool(_) | Object::Str(_) | Object::None
+        ) || !Interpreter::core_drops_plain()
+            || st.depth_cell.is_null()
+        {
+            return CALL_DECLINED;
+        }
+        let Object::Generator(g) = &*at.add(1) else {
+            return CALL_DECLINED;
+        };
+        let interp = &mut *st.interp.cast_mut();
+        let mut stepped = false;
+        let found = loop {
+            match interp.gen_native_next(g, st.snap_gen, st.maybe_dead, st.depth_cell, 0) {
+                GenNext::Yielded(x) => match known_eq(&x, &*at) {
+                    Some(true) => break true,
+                    Some(false) => stepped = true,
+                    None => return contains_seq(st, pc, slot, invert, Some(x)),
+                },
+                GenNext::Exhausted(r) => {
+                    if plain_release(&r) {
+                        std::mem::forget(r);
+                    } else {
+                        interp.release(r);
+                    }
+                    break false;
+                }
+                // (Nothing ran, and nothing was taken: the general test
+                // goes on from where the generator stands.)
+                GenNext::Declined if !stepped => return CALL_DECLINED,
+                GenNext::Declined | GenNext::Partial => {
+                    return contains_seq(st, pc, slot, invert, None)
+                }
+            }
+        };
+        // The operands leave (the generator by a plain decrement: what its
+        // death runs is queued). A finalizer queued here or by a step runs
+        // before the next instruction: the core loop takes over past this
+        // one, the operator's answer on the frame's stack.
+        crate::release_run(at, 2);
+        st.len = slot;
+        if (*st.maybe_dead).get() {
+            let frame = &mut *st.frame;
+            frame.stack.set_len(slot);
+            frame.stack.push(Object::Bool(found != invert));
+            frame.pc = pc as u32 + 1;
+            settle(st);
+            let sw = &mut *st.sw;
+            *sw.last = pc;
+            if sw.pending.is_none() {
+                sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+            }
+            return RELOAD;
+        }
+        u32::from(found)
     }
 }
 
@@ -24405,12 +24545,21 @@ unsafe extern "C" fn h_call_site(
             h_unpack_bound(at);
         }
         let callee = &*at;
-        if matches!(callee, Object::Function(_)) {
+        if let Object::Function(f) = callee {
             let site = &mut *site;
             if site.hot != 0 || site.retry == 0 {
                 return h_call_direct(st, code, ext, pc_argc, len, site);
             }
             site.retry -= 1;
+            // A plain generator function's call makes its generator in
+            // place, without the general helper's other shapes (some 80
+            // instructions of every such call).
+            let c = &*f.code.as_ptr();
+            if c.is_generator && !c.is_coroutine && !c.is_async_generator {
+                let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+                let lenu = len as usize;
+                return gen_call(&mut *st, pc, lenu - argc - 2, lenu);
+            }
         } else if matches!(callee, Object::Type(_)) {
             if argc == 1
                 && matches!(callee, Object::Type(t) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().str_))
@@ -27455,6 +27604,21 @@ unsafe fn step_call(
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
         frame.pc = pc as u32 + 1;
+        // A plain generator function's call makes its generator and runs
+        // nothing (a stage of a pipeline starts the stage before it in its
+        // first step, which stopped here for the general loop every time).
+        if matches!(&*base.add(start), Object::Function(f) if (&*f.code.as_ptr()).is_generator) {
+            if !interp.gen_make_plain(base.add(start), argc) {
+                return CALL_DECLINED;
+            }
+            frame.stack.set_len(start + 1);
+            st.len = start + 1;
+            return if (*st.maybe_dead).get() {
+                left_marked(st, pc as u32, start + 1)
+            } else {
+                0
+            };
+        }
         let mut act = crate::LeanAct {
             frame: st.frame,
             shell: None,

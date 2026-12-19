@@ -83140,6 +83140,24 @@ impl Interpreter {
         obj
     }
 
+    /// [`Self::wrap_started_generator`] of a frame just built for the call
+    /// (its locals and stack its own, nothing else of it set), armed for
+    /// its first resume where the body's has run clean before (see
+    /// `gen_fast::ARMED_FRESH`).
+    #[inline(always)]
+    fn wrap_fresh_generator(f: &PyFunction, code: &CodeObject, frame: Box<Frame>) -> Object {
+        let obj = Self::wrap_started_generator(f, code, frame);
+        #[cfg(feature = "jit")]
+        if let Object::Generator(g) = &obj {
+            if code_vm_ext_existing(code)
+                .is_some_and(|ext| ext.gen_fresh.load(std::sync::atomic::Ordering::Relaxed) != 0)
+            {
+                g.armed.set(crate::gen_fast::ARMED_FRESH);
+            }
+        }
+        obj
+    }
+
     /// [`Self::wrap_started_generator`] without tracking the generator.
     fn make_started_generator(f: &PyFunction, code: &CodeObject, frame: Box<Frame>) -> Object {
         let kind = if code.is_coroutine {
@@ -83252,7 +83270,7 @@ impl Interpreter {
                 l.resize(nlocals, Object::Unbound);
             }
             let frame = Self::gen_frame_lean(&f, code.clone(), locals, stack, cells.clone(), start);
-            return Some(Self::wrap_started_generator(
+            return Some(Self::wrap_fresh_generator(
                 &f,
                 &code,
                 Box::write(boxed, frame),
@@ -83386,7 +83404,7 @@ impl Interpreter {
                 self.recycle_scratch(positional);
                 let frame =
                     Self::gen_frame_lean(f, code.clone(), locals, stack, cells.clone(), start);
-                return Self::wrap_started_generator(f, code, Box::write(boxed, frame));
+                return Self::wrap_fresh_generator(f, code, Box::write(boxed, frame));
             }
             None => {
                 let mut frame = self.make_frame(
@@ -83732,6 +83750,135 @@ impl Interpreter {
         true
     }
 
+    /// [`Self::core_gen_make`] for the call compiled code makes most, with
+    /// less of the general one's work around it: a plain generator
+    /// function (its receiver, if it has one, in the self slot) called
+    /// with exactly its parameters, whose body has native code and no
+    /// cells of its own and reports its code's names. Where a first resume
+    /// of the body has run clean in that code (its `gen_fresh` note), the
+    /// generator is made armed for it (see `gen_fast::ARMED_FRESH`). The
+    /// operands at `ops`
+    /// (the callee, its self slot and `argc` arguments) are consumed and
+    /// the generator left at `ops`; `false` touched nothing.
+    ///
+    /// # Safety
+    ///
+    /// `ops` addresses `argc + 2` initialized operand slots of the running
+    /// frame's stack, which nothing else reads before the caller takes the
+    /// slots past the first for free.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    pub(crate) unsafe fn gen_make_plain(&mut self, ops: *mut Object, argc: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: the caller's contract; each operand is moved out once,
+        // after the last check.
+        unsafe {
+            let Object::Function(f) = &*ops else {
+                return false;
+            };
+            // (GIL-serialized raw read of the function's code cell: the
+            // callee on the stack holds the function.)
+            let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+            let code: &CodeObject = code_rc;
+            let bound = !matches!(&*ops.add(1), Object::Unbound);
+            let given = argc + usize::from(bound);
+            let Some(ext) = code_vm_ext_existing(code) else {
+                return false;
+            };
+            let nlocals = code.varnames.len();
+            // (A body with no native code yet is the general path's to
+            // make, which counts toward compiling it.)
+            let fresh = ext.gen_fresh.load(Relaxed) != 0;
+            if given != code.arg_count as usize
+                || !code.is_generator
+                || code.is_coroutine
+                || code.is_async_generator
+                || !(fresh || ext.frame_jit.get(nlocals).is_some())
+            {
+                return false;
+            }
+            // (`generator_start`'s answer for a call that gives every
+            // parameter: the start its scan remembered, with nothing
+            // watching and no collection due. A body not yet scanned is the
+            // general path's.)
+            let start = match ext.gen_start.load(Relaxed) {
+                0 | u32::MAX => return false,
+                at => (at & !(GEN_DELEGATES | GEN_VARARGS)) as usize - 1,
+            };
+            if code.has_varargs
+                || crate::trace::eval_frame_record_active()
+                || crate::trace::any_observers_active()
+                || gc_trace::auto_collect_due()
+            {
+                return false;
+            }
+            let Some(cells) = f.lean_cells_ref(code) else {
+                return false;
+            };
+            if !f.code_names_kept(|| code_gen_names(code)) {
+                return false;
+            }
+            // Committed. The receiver and the arguments move into the
+            // locals as they lie (the parameters come first), the rest
+            // unbound.
+            let GenParts {
+                locals,
+                stack,
+                boxed,
+            } = self.gen_parts(code, nlocals);
+            {
+                // (Sole owner, empty, with room for `nlocals`: see
+                // `gen_parts`.)
+                let v = &mut *locals.as_ptr();
+                debug_assert!(v.is_empty() && v.capacity() >= nlocals && given <= nlocals);
+                let at = v.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(ops.add(2 - usize::from(bound)), at, given);
+                for n in given..nlocals {
+                    at.add(n).write(Object::Unbound);
+                }
+                v.set_len(nlocals);
+            }
+            let callee = ops.read();
+            let Object::Function(f) = &callee else {
+                unreachable!("checked above");
+            };
+            let frame = Self::gen_frame_in(
+                &f.globals,
+                &f.builtins,
+                code_rc.clone(),
+                locals,
+                stack,
+                cells.clone(),
+                start,
+            );
+            let boxed = Box::write(boxed, frame);
+            let gen_code = Object::Code(boxed.code.clone());
+            let kind = crate::object::CoroutineKind::Generator;
+            let obj = match crate::object::pooled_generator(kind, gen_code, boxed) {
+                Ok(gen) => Object::Generator(gen),
+                Err((_, boxed)) => {
+                    // SAFETY: the frame, which the generator made here
+                    // owns, holds the code.
+                    let code: &CodeObject = &*Rc::as_ptr(&boxed.code);
+                    Self::make_started_generator(f, code, boxed)
+                }
+            };
+            gc_trace::track_generator(&obj);
+            if fresh {
+                if let Object::Generator(g) = &obj {
+                    g.armed.set(crate::gen_fast::ARMED_FRESH);
+                }
+            }
+            ops.write(obj);
+            match callee {
+                // (As `core_gen_make` lets the callee go.)
+                Object::Function(f) if Rc::strong_count(&f) > 1 => drop(f),
+                callee => self.release(callee),
+            }
+            true
+        }
+    }
+
     /// [`Self::core_gen_call`]'s making of the generator, the call at `pc`
     /// of `frame` (synced at it) replaced by its result, `frame.pc` past
     /// it: `None` touched nothing. With `await_ok` (inline calls allowed),
@@ -83810,19 +83957,38 @@ impl Interpreter {
                 stack,
                 boxed,
             } = self.gen_parts(&code, nlocals);
-            {
-                // SAFETY: sole owner (see `gen_parts`).
-                let v = unsafe { &mut *locals.as_ptr() };
-                v.extend(callee_receiver);
+            // SAFETY: sole owner, empty, with room for `nlocals` (see
+            // `gen_parts`); the receiver, the arguments and the defaults
+            // are no more than the code's parameters (`generator_start`),
+            // which its locals begin with. Each slot is written once.
+            unsafe {
+                let v = &mut *locals.as_ptr();
+                debug_assert!(v.is_empty() && v.capacity() >= nlocals);
+                let at = v.as_mut_ptr();
+                let mut n = 0;
+                if let Some(recv) = callee_receiver {
+                    at.write(recv);
+                    n = 1;
+                }
                 if !matches!(slot, Object::Unbound) {
-                    v.push(slot);
+                    at.add(n).write(slot);
+                    n += 1;
                 }
-                take_args(v);
-                let missing = (code.arg_count as usize).saturating_sub(v.len());
+                std::ptr::copy_nonoverlapping(args, at.add(n), nargs);
+                n += nargs;
+                let missing = (code.arg_count as usize).saturating_sub(n);
                 if missing > 0 {
-                    v.extend(f.defaults[f.defaults.len() - missing..].iter().cloned());
+                    for d in &f.defaults[f.defaults.len() - missing..] {
+                        at.add(n).write(d.clone());
+                        n += 1;
+                    }
                 }
-                v.resize(nlocals, Object::Unbound);
+                debug_assert!(n <= nlocals);
+                while n < nlocals {
+                    at.add(n).write(Object::Unbound);
+                    n += 1;
+                }
+                v.set_len(n);
             }
             let gen_frame = Self::gen_frame_lean(f, code, locals, stack, cells, start);
             let boxed = Box::write(boxed, gen_frame);
@@ -83838,7 +84004,7 @@ impl Interpreter {
                 }
                 obj
             } else {
-                Self::wrap_started_generator(f, code, boxed)
+                Self::wrap_fresh_generator(f, code, boxed)
             }
         } else {
             let mut positional = self.pooled_scratch();
@@ -104684,6 +104850,10 @@ struct CodeConstObjects {
     /// of this body resumes at by the short path (see
     /// `gen_fast::lean_pc`).
     pub(crate) gen_lean: std::sync::atomic::AtomicU64,
+    /// Nonzero once a fresh generator of this body has run its first
+    /// resume clean in its native code: the next one is armed for that
+    /// as it is made (see `gen_fast::ARMED_FRESH`).
+    pub(crate) gen_fresh: std::sync::atomic::AtomicU8,
     /// The pcs (up to four, 16 bits each) a suspended generator of this
     /// body rests at in a relay loop, `for x in inner: yield x` anywhere
     /// in the body (see `gen_fast::relay_scan`): `0` not yet scanned,
@@ -111115,6 +111285,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 gen_fast: std::sync::atomic::AtomicU8::new(0),
                 gen_stalls: std::sync::atomic::AtomicU32::new(0),
                 gen_lean: std::sync::atomic::AtomicU64::new(0),
+                gen_fresh: std::sync::atomic::AtomicU8::new(0),
                 gen_relay: std::sync::atomic::AtomicU64::new(0),
                 gen_relay_miss: std::sync::atomic::AtomicU32::new(0),
                 gen_walk: std::sync::atomic::AtomicU32::new(0),

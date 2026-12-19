@@ -8421,6 +8421,62 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 114 (2026-12-19) is about generators that live for a few items:
+    made, resumed once or twice, and dropped, alone or as the stages of
+    a pipeline. A generator function called from compiled code with
+    exactly its positional parameters makes its generator in one helper,
+    the arguments moved into a pooled frame with no binder in between,
+    and a body whose first resume has been seen to run in its native
+    code is born armed for it, so `for v in gen(x)`, `next(gen(x))`,
+    `a, b = pair(x, y)` and the builtins that drain a generator enter
+    that code on the first resume, where the first resume of every
+    generator took the full path and only the second was direct. A call
+    of a generator function inside another generator's native step (a
+    stage that starts the stage before it, `for x in scaled(xs, 2):
+    yield x + 1`) makes the generator in place; the step used to stop at
+    the call and finish in the interpreter each time the pipeline
+    started. `x in gen` with an int, bool, str or `None` on the left
+    steps the generator in place and compares each item without a call,
+    and an item it can't compare that way goes to the general
+    comparison with the generator where it stood. A generator resting
+    in `yield from` over a list, tuple or range hands out the iterator's
+    next item without entering its body, and at the iterator's end goes
+    on in the body's native code. Instructions in the container, with
+    CPython 3.14's beside them: `for v in one(i)` 2,443 to 1,776,
+    CPython 1,153; a loop over a two-item generator 2,872 to 2,070,
+    CPython 1,344; over an empty one 1,976 to 1,471, CPython 951;
+    `next(gen(xs))` 2,696 to 2,161, CPython 1,510; `next(empty(),
+    None)` 2,208 to 1,764, CPython 1,170; `a, b = pair(i, i)` 2,915 to
+    2,233, CPython 1,544; a first `send` to a new accumulator 4,124 to
+    3,045, CPython 2,287; `next(g); g.close()` 3,148 to 2,613, CPython
+    1,628; `3 in gen(xs)` 4,453 to 2,873, CPython 2,271; `yield from a;
+    yield from b` drained by a loop 5,606 to 4,464, CPython 2,625;
+    `yield from xs` over three lists 7,532 to 6,191, CPython 3,571; a
+    two-stage pipeline over three items 9,597 to 5,517, CPython 3,762;
+    a method generator, `for v in r.items()`, 5,671 to 3,051, CPython
+    1,606; a filter stage 3,060 to 2,406, CPython 2,312; a scaling
+    stage 3,720 to 2,935, CPython 2,176; a loop over `zip(scaled(xs,
+    2), xs)` 6,589 to 5,963, CPython 4,263; over `enumerate(scaled(xs,
+    2))` 5,601 to 4,937, CPython 3,612; `list(gen(xs))` of five 4,093
+    to 3,781, CPython 3,326; and `sum(gen(xs))` 4,030 to 3,722, CPython
+    3,027.
+  - One fix came out of the tests: the second tier kept a generator
+    that a call returned in its pin table, so a suspended generator
+    dropped in a loop the tier had just compiled ran its `finally`
+    block late. Generators take no pin now, as instances with `__del__`
+    take none.
+  - Measured and left out: a lane that evaluated a small Python
+    function called in a generator's step. It helped
+    `tuple(r.items())` 9 percent and cost loops over such generators 20
+    to 30 percent, because it kept them off the lazy resume that runs
+    the callee in line.
+  - Left over, in instructions against CPython's: a generator's life
+    (made, started and retired) still costs about 500 instructions more
+    than CPython's, which keeps one- and two-item loops at 1.5; a
+    recursive tree walk runs at 2.0 with `yield from` (23,622 to
+    21,321, CPython 10,549) and 2.3 with a nested loop; delegation to
+    another generator at 1.6; and a generator whose body calls a Python
+    function, drained by a builtin, at 1.9.
   - Batch 113 (2026-12-19) comes from a sweep of what classes written in
     Python cost where the language calls them for the program: an
     operator's method, a call of an instance, an instance handed to a
