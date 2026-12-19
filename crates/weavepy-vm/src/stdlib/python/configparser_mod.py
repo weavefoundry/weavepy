@@ -1213,11 +1213,21 @@ class RawConfigParser(MutableMapping):
         # Update with the entry specific variables
         vardict = {}
         if vars:
-            for key, value in vars.items():
-                if value is not None:
-                    value = str(value)
-                vardict[self.optionxform(key)] = value
+            # WeavePy: the loop in a helper (see `_vars_dict`).
+            vardict = self._vars_dict(vars)
         return _ChainMap(vardict, sectiondict, self._defaults)
+
+    def _vars_dict(self, vars):
+        # WeavePy: `_unify_values`'s loop, on its own: a loop that never
+        # runs in a body (`get()` passes no `vars`) leaves the body
+        # interpreted for thousands of calls while the loop optimizer
+        # waits for it.
+        vardict = {}
+        for key, value in vars.items():
+            if value is not None:
+                value = str(value)
+            vardict[self.optionxform(key)] = value
+        return vardict
 
     def _convert_to_boolean(self, value):
         """Return a boolean value translating from other types if necessary.

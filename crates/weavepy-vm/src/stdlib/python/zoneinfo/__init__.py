@@ -1169,6 +1169,18 @@ def _parse_tz_delta(tz_delta):
     return total
 
 
+# WeavePy: let the `datetime` natives read a zone's data in place (the
+# role CPython's C `_zoneinfo` plays for an aware `datetime`). The classes
+# above stay as they are; anything unusual about a zone, its class or its
+# data runs their code.
+try:
+    from _weave_zoneinfo import install as _install_native
+except ImportError:
+    pass
+else:
+    _install_native(globals())
+    del _install_native
+
 # CPython's `zoneinfo/__init__.py` prefers the C accelerator when it
 # imports (`from _zoneinfo import ZoneInfo`), keeping the pure class as
 # the fallback. `test.support.import_fresh_module("zoneinfo",

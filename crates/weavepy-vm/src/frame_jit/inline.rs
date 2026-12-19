@@ -49,13 +49,13 @@
 
 use super::{
     attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place, ctor_store_init,
-    direct_call, droppable, field_hit, h_call_kw, h_for_iter, h_stack_store_attr, kernel_for, left,
+    direct_call, droppable, field_hit, h_for_iter, h_stack_store_attr, kernel_for, left,
     left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats, truth_at,
-    type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects, CodeObject,
-    DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object, OpCode,
-    PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP, EXIT_LAST_SHIFT,
-    EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD, S_LAST, S_SNAP,
-    S_SW,
+    tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects,
+    CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object,
+    OpCode, PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP,
+    EXIT_LAST_SHIFT, EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD,
+    S_LAST, S_SNAP, S_SW,
 };
 use super::{fill_method_cache, MethodCache, MC_VER};
 use weavepy_codegen::types;
@@ -132,6 +132,22 @@ pub(crate) struct InlineSite {
     /// and a body changes no class (see [`h_inline_store_attr`]) but through
     /// a Python call, around which [`h_inline_call`] holds it.
     method: Option<(std::mem::ManuallyDrop<Object>, Option<u32>)>,
+    /// Whether the operator's method is the reflected one, its operands
+    /// swapped.
+    reflected: bool,
+    /// A `STORE_ATTR`'s setter or a `STORE_SUBSCR`'s `__setitem__`: an
+    /// activation built for it drops its result (see
+    /// `crate::MethodOp::Store`).
+    store: bool,
+    /// A `COMPARE_OP`'s method, the instruction's argument: an activation
+    /// built for it finds copies of its two operands under the call on its
+    /// caller's stack, and its result is settled as the comparison's (see
+    /// `crate::MethodOp::Compare`).
+    cmp: Option<u32>,
+    /// A `CONTAINS_OP`'s `__contains__` (`true` for `not in`): an
+    /// activation built for it gives its result's truth (see
+    /// `crate::MethodOp::Contains`).
+    contains: Option<bool>,
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
@@ -210,16 +226,58 @@ pub(super) struct Plan {
     /// A `LOAD_ATTR` site's `property` getter: the class version it was
     /// resolved under, and where the property holds it.
     getter: Option<(u64, i64)>,
+    /// A `STORE_ATTR` site's `property` setter (its guards the getter's,
+    /// over the property's setter cell): the body takes the receiver and
+    /// the value, and its result is dropped.
+    store: bool,
     /// How many receiver classes the site recorded for it.
     classes: usize,
+    /// Whether the method load feeding the call resolved it for a receiver
+    /// it passes as `self` (a plain function on the class), so the call
+    /// can fuse with the load: a class method's call fills its self slot
+    /// with the class, which the fused call's guards don't take.
+    bound_to_receiver: bool,
 }
 
-/// A `BINARY_OP` site's guard on the operands (see `dunder_note`).
+/// The instruction an operator method's site is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DunderOp {
+    /// `BINARY_OP`: `f(a, b)`, whose `NotImplemented` is the operator's.
+    Binary,
+    /// `BINARY_OP` of a plain number and an instance: the reflected
+    /// method, `f(b, a)`, likewise.
+    Reflected,
+    /// `BINARY_SUBSCR`: `f(container, key)`, its result as it is.
+    Subscr,
+    /// `COMPARE_OP`: `f(a, b)`, whose answer is a `bool` or the
+    /// comparison's to settle.
+    Compare,
+    /// `CONTAINS_OP`: `f(container, item)`, whose answer is a `bool` or
+    /// the test's to settle.
+    Contains,
+    /// `STORE_SUBSCR`: `f(container, key, value)`, its result dropped.
+    SetItem,
+    /// `UNARY_OP`: `f(operand)`, its result as it is.
+    Unary,
+}
+
+/// A `BINARY_OP` or `COMPARE_OP` site's guard on the operands (see
+/// `dunder_note`), or another operator's on the operand whose class
+/// decides the method (see `getitem_note`).
 #[derive(Clone, Copy)]
 struct Dunder {
     ver: u64,
     right: Option<u8>,
     arg: u32,
+    op: DunderOp,
+}
+
+impl Dunder {
+    /// Whether the guard is the method's class's alone (a subscript's
+    /// container, any key).
+    fn any_right(self) -> bool {
+        self.right == Some(crate::DUNDER_ANY_KEY)
+    }
 }
 
 /// The `property` getter of the `LOAD_ATTR` at `pc`, to lower in line.
@@ -241,6 +299,26 @@ fn getter_plan(
     Ok(p)
 }
 
+/// The `property` setter of the `STORE_ATTR` at `pc`, to lower in line.
+fn setter_plan(
+    ext: &CodeConstObjects,
+    pc: usize,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Result<Plan, &'static str> {
+    let Some((f, ver, cell)) = crate::property_site_setter(ext, pc) else {
+        return Err("no setter known");
+    };
+    let callee = f.code();
+    let mut p = admit(&f, &callee, false, 2, None, false, path, budget)?;
+    if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
+        return Err("defaults");
+    }
+    p.getter = Some((ver, cell as i64));
+    p.store = true;
+    Ok(p)
+}
+
 /// The method of the `BINARY_OP` at `pc`, to lower in line.
 fn dunder_plan(
     code: &CodeObject,
@@ -249,18 +327,51 @@ fn dunder_plan(
     path: &mut Vec<usize>,
     budget: &mut usize,
 ) -> Result<Plan, &'static str> {
-    let Some((f, ver, right)) = crate::dunder_seen(ext, pc) else {
+    let Some((f, ver, right, reflected)) = crate::dunder_seen(ext, pc) else {
         return Err("no method known");
     };
     let callee = f.code();
-    let mut p = admit(&f, &callee, false, 2, None, false, path, budget)?;
-    if p.missing != 0 || p.kwonly != 0 {
+    let op = match code.instructions[pc].op {
+        OpCode::BinaryOp if reflected => DunderOp::Reflected,
+        OpCode::BinaryOp => DunderOp::Binary,
+        OpCode::BinarySubscr => DunderOp::Subscr,
+        OpCode::CompareOp => DunderOp::Compare,
+        OpCode::ContainsOp => DunderOp::Contains,
+        OpCode::StoreSubscr => DunderOp::SetItem,
+        OpCode::UnaryOp => DunderOp::Unary,
+        _ => return Err("no operator"),
+    };
+    let argc = match op {
+        DunderOp::SetItem => 3,
+        DunderOp::Unary => 1,
+        _ => 2,
+    };
+    // (Only the two-operand operators guard their right operand.)
+    let any = right == Some(crate::DUNDER_ANY_KEY);
+    if any
+        == matches!(
+            op,
+            DunderOp::Binary | DunderOp::Reflected | DunderOp::Compare
+        )
+        || (reflected && op != DunderOp::Reflected)
+    {
+        return Err("another operator's method");
+    }
+    let mut p = admit(&f, &callee, false, argc, None, false, path, budget)?;
+    if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
         return Err("defaults");
     }
+    // (A comparison's operands wait for what its answer leaves to do: an
+    // exit copies them from the method's parameters.)
+    if op == DunderOp::Compare && (p.stored[0] || p.stored[1]) {
+        return Err("rebinds an operand");
+    }
+    p.store = op == DunderOp::SetItem;
     p.dunder = Some(Dunder {
         ver,
         right,
         arg: code.instructions[pc].arg,
+        op,
     });
     Ok(p)
 }
@@ -542,24 +653,36 @@ fn callees_at(
     depths: &[i64],
     pc: usize,
 ) -> Vec<(Rc<crate::object::PyFunction>, bool, usize)> {
-    let mut found = crate::call_site_callees(ext, pc);
+    // (A method the call site recorded too is one of the method site's
+    // classes, not one more.)
+    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
+    for (f, has_self) in crate::call_site_callees(ext, pc) {
+        let c = f.code();
+        if !seen
+            .iter()
+            .any(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
+        {
+            seen.push((f, has_self, 0));
+        }
+    }
     let start = call_start(code, ext, pc, depths[pc]);
     if let Some(attr) = call_method_pc(code, depths, pc, start) {
-        found.extend(
-            crate::method_site_callees(ext, attr)
-                .into_iter()
-                .map(|f| (f, true)),
-        );
+        for (f, classes) in crate::method_site_callees(ext, attr) {
+            let c = f.code();
+            match seen
+                .iter_mut()
+                .find(|(g, s, _)| *s && Rc::ptr_eq(&g.code(), &c))
+            {
+                Some(entry) => entry.2 += classes,
+                None => seen.push((f, true, classes)),
+            }
+        }
     }
-    let mut seen: Vec<(Rc<crate::object::PyFunction>, bool, usize)> = Vec::new();
-    for (f, has_self) in found {
-        let c = f.code();
-        match seen
-            .iter_mut()
-            .find(|(g, s, _)| *s == has_self && Rc::ptr_eq(&g.code(), &c))
-        {
-            Some(entry) => entry.2 += 1,
-            None => seen.push((f, has_self, 1)),
+    // A call of an instance records its class's `__call__` (see
+    // `crate::instance_call_note`): the callee, the instance its self.
+    if seen.is_empty() && code.instructions[pc].op == OpCode::Call {
+        if let Some((f, _, _, _)) = crate::dunder_seen(ext, pc) {
+            seen.push((f, true, 0));
         }
     }
     seen
@@ -591,11 +714,26 @@ pub(super) fn plan(
             // (A generator's body takes its calls in line, not a property's
             // getter or an operator's method.)
             let plain = !code.is_generator;
-            (plain && i.op == OpCode::BinaryOp && depths[pc] >= 2 && crate::dunder_known(ext, pc))
+            (plain
+                && matches!(
+                    i.op,
+                    OpCode::BinaryOp
+                        | OpCode::BinarySubscr
+                        | OpCode::CompareOp
+                        | OpCode::ContainsOp
+                        | OpCode::StoreSubscr
+                        | OpCode::UnaryOp
+                )
+                && depths[pc] >= operator_operands(i.op)
+                && crate::dunder_known(ext, pc))
                 || (plain
                     && i.op == OpCode::LoadAttr
                     && depths[pc] >= 1
                     && crate::property_site(ext, pc))
+                || (plain
+                    && i.op == OpCode::StoreAttr
+                    && depths[pc] >= 2
+                    && crate::property_site_setter(ext, pc).is_some())
                 || (matches!(i.op, OpCode::Call | OpCode::CallKw)
                     && call_start(code, ext, pc, depths[pc]) >= 0
                     && crate::await_send_after(code, pc).is_none())
@@ -627,11 +765,31 @@ pub(super) fn plan(
             }
             continue;
         }
-        if i.op == OpCode::BinaryOp {
-            match dunder_plan(code, ext, pc, &mut path, &mut left) {
+        if i.op == OpCode::StoreAttr {
+            match setter_plan(ext, pc, &mut path, &mut left) {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
                     plans.need = plans.need.max(depths[pc] as usize - 2 + p.need);
+                    plans.calls.push((pc, vec![p]));
+                }
+                Err(why) => note(code, pc, why, "setter"),
+            }
+            continue;
+        }
+        if matches!(
+            i.op,
+            OpCode::BinaryOp
+                | OpCode::BinarySubscr
+                | OpCode::CompareOp
+                | OpCode::ContainsOp
+                | OpCode::StoreSubscr
+                | OpCode::UnaryOp
+        ) {
+            match dunder_plan(code, ext, pc, &mut path, &mut left) {
+                Ok(p) => {
+                    note(code, pc, "inlined", &p.code.qualname);
+                    let under = operator_operands(i.op) as usize;
+                    plans.need = plans.need.max(depths[pc] as usize - under + p.need);
                     plans.calls.push((pc, vec![p]));
                 }
                 Err(why) => note(code, pc, why, "operator"),
@@ -661,7 +819,8 @@ pub(super) fn plan(
                 &mut left,
             ) {
                 Ok(mut p) => {
-                    p.classes = classes;
+                    p.classes = classes.max(1);
+                    p.bound_to_receiver = classes > 0;
                     note(code, pc, "inlined", &callee.qualname);
                     let start = call_start(code, ext, pc, depths[pc]) as usize;
                     plans.need = plans.need.max(start + 2 + p.need);
@@ -676,6 +835,15 @@ pub(super) fn plan(
     }
     plans.total = budget - left;
     plans
+}
+
+/// How many operands the operator instruction `op` takes from the stack.
+fn operator_operands(op: OpCode) -> i64 {
+    match op {
+        OpCode::StoreSubscr => 3,
+        OpCode::UnaryOp => 1,
+        _ => 2,
+    }
 }
 
 fn note(code: &CodeObject, pc: usize, what: &str, callee: &str) {
@@ -845,8 +1013,11 @@ fn admit(
         return Err("no dispatch");
     }
     // A callee that has barely run doesn't pay for its compile time here, and
-    // shows little of what it does.
-    if !crate::callee_warm(code, ext) {
+    // shows little of what it does. (A callee of a callee lowered in line,
+    // `path` holding the root and that caller, counts once the frameless
+    // evaluator has run it: a warm helper's own helper runs there, nested
+    // in its caller's evaluation, and leaves no other count.)
+    if !crate::callee_warm(code, ext) && !(path.len() > 1 && crate::leaf_plan_built(ext)) {
         return Err("not warm");
     }
     // A callee whose loops tier 2 compiled and runs better than this
@@ -897,7 +1068,7 @@ fn admit(
                     Err(_) => leaves = true,
                 }
             }
-            OpCode::BinaryOp if crate::instance_site(ext, pc) => {
+            OpCode::BinaryOp | OpCode::CompareOp if crate::instance_site(ext, pc) => {
                 match dunder_plan(code, ext, pc, path, budget) {
                     Ok(p) => {
                         let start = nlocals + depths[pc] as usize - 2;
@@ -907,8 +1078,20 @@ fn admit(
                     Err(_) => leaves = true,
                 }
             }
-            OpCode::CompareOp | OpCode::BinarySubscr if crate::instance_site(ext, pc) => {
+            OpCode::BinarySubscr if crate::instance_site(ext, pc) => {
                 leaves = true;
+            }
+            // (Another operator's method, where its site recorded one: it
+            // leaves, as before, when the method can't run in line.)
+            OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
+                if depths[pc] >= operator_operands(ins.op) && crate::dunder_known(ext, pc) =>
+            {
+                if let Ok(p) = dunder_plan(code, ext, pc, path, budget) {
+                    let under = operator_operands(ins.op) as usize;
+                    let start = nlocals + depths[pc] as usize - under;
+                    inner_need = inner_need.max(start + p.need);
+                    inner.push((pc, vec![p]));
+                }
             }
             // (`FOR_ITER` takes the loop's exit past it.)
             OpCode::EndFor => leaves = false,
@@ -926,7 +1109,8 @@ fn admit(
                         }
                         let n = call_argc(code, ext, pc);
                         if let Ok(mut p) = admit(&g, &c, self_slot, n, names, poly, path, budget) {
-                            p.classes = classes;
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
                             let start = nlocals + call_start(code, ext, pc, depths[pc]) as usize;
                             inner_need = inner_need.max(start + 2 + p.need);
                             chosen.push(p);
@@ -969,7 +1153,8 @@ fn admit(
                             path,
                             budget,
                         ) {
-                            p.classes = classes;
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
                             let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
                             inner_need = inner_need.max(start + 2 + p.need);
                             chosen.push(p);
@@ -1016,7 +1201,9 @@ fn admit(
         func: f.clone(),
         dunder: None,
         getter: None,
+        store: false,
         classes: 1,
+        bound_to_receiver: false,
     })
 }
 
@@ -1361,12 +1548,28 @@ impl<'a> Lower<'a> {
         let next = self.code.instructions.get(pc + 1).map(|i| i.op);
         let fused = matches!(op, OpCode::LoadFast | OpCode::LoadFastBorrow)
             && matches!(next, Some(OpCode::StoreAttr | OpCode::LoadMethodAttr));
-        let in_line =
-            matches!(op, OpCode::BinaryOp | OpCode::LoadAttr) && self.plan_at(pc).is_some();
+        let in_line = self.plan_at(pc).is_some();
         if !pure_op(op) || fused || in_line {
             self.inline_settle_fields();
         }
         None
+    }
+
+    /// In a generator's code, ahead of a call's bodies lowered in line: a
+    /// fast step (no switch: see `gen_fast`) runs none of them, and goes to
+    /// the block returned, which the call's ordinary lowering starts (the
+    /// caller jumps there too once the bodies' guards are laid). `None`,
+    /// emitting nothing, for any other code, and for a body being lowered
+    /// in line (its outermost call was checked).
+    fn step_guard(&mut self, nested: bool) -> Option<Block> {
+        if nested || !self.is_gen() {
+            return None;
+        }
+        let step = self.b.create_block();
+        let sw = self.b.ins().load(self.ptr, FLAGS, self.st, S_SW);
+        let none = self.b.ins().icmp_imm(IntCC::Equal, sw, 0);
+        self.branch_out(none, step);
+        Some(step)
     }
 
     /// `CALL` at `pc` of the callees `plans` lower in line: each one's guards
@@ -1394,6 +1597,7 @@ impl<'a> Lower<'a> {
         self.flush();
         let call_last = self.last_pc;
         let join = self.b.create_block();
+        let step = self.step_guard(nested);
         let mut slow = None;
         for plan in plans
             .iter()
@@ -1411,6 +1615,10 @@ impl<'a> Lower<'a> {
         if let Some(slow) = slow {
             self.b.set_cold_block(slow);
         }
+        if let Some(step) = step {
+            self.b.ins().jump(step, &[]);
+            self.b.switch_to_block(step);
+        }
         self.vs = args;
         self.depth = start + 2 + argc;
         self.last_pc = call_last;
@@ -1419,7 +1627,10 @@ impl<'a> Lower<'a> {
             if nested {
                 self.exit(INTERP, pc);
             } else {
-                self.call_with(pc, h_call_kw as *const () as usize, false);
+                // (A function with a direct entry is entered straight from
+                // here, its keywords bound in line, as an ordinary site
+                // enters it.)
+                self.call_kw_site(pc);
                 self.b.ins().jump(join, &[]);
             }
         } else {
@@ -1469,7 +1680,10 @@ impl<'a> Lower<'a> {
             return None;
         }
         let plans = self.plan_at(call_pc)?;
-        if !plans.iter().all(|p| p.has_self && p.dunder.is_none()) {
+        if !plans
+            .iter()
+            .all(|p| p.has_self && p.dunder.is_none() && p.bound_to_receiver)
+        {
             return None;
         }
         for i in &ins[attr_pc + 1..last_arg] {
@@ -1511,11 +1725,15 @@ impl<'a> Lower<'a> {
             ext: std::ptr::from_ref(self.ext),
             name: ins[attr_pc].arg,
         });
+        let step = self.step_guard(nested);
         let mut slow = None;
         for plan in plans.iter().filter(|p| binds_in_place(p, &items, 0)) {
             let next = self.b.create_block();
             let mut caches = Vec::new();
-            for _ in 0..plan.classes.min(2) {
+            // (One to spare at a site that has seen a single class: a
+            // second class arriving later then costs one miss, not one
+            // per call.)
+            for _ in 0..plan.classes.clamp(2, METHOD_GUARD_CLASSES) {
                 let mut cache: Box<MethodCache> = Box::default();
                 caches.push(std::ptr::from_mut::<MethodCache>(&mut cache));
                 self.method_caches.push(cache);
@@ -1531,6 +1749,10 @@ impl<'a> Lower<'a> {
         }
         if let Some(slow) = slow {
             self.b.set_cold_block(slow);
+        }
+        if let Some(step) = step {
+            self.b.ins().jump(step, &[]);
+            self.b.switch_to_block(step);
         }
         // Anything else: the method's load, what the guards need for next
         // time, and the call.
@@ -1556,7 +1778,7 @@ impl<'a> Lower<'a> {
             if nested {
                 self.exit(INTERP, call_pc);
             } else {
-                self.call_with(call_pc, h_call_kw as *const () as usize, false);
+                self.call_kw_site(call_pc);
                 self.b.ins().jump(join, &[]);
             }
         } else {
@@ -1577,7 +1799,11 @@ impl<'a> Lower<'a> {
     /// The guards of a fused method call: the receiver an instance of a class
     /// one of the caches read, which holds no dictionary and no value that
     /// could shadow the method (a mismatch of either kind goes to `slow`).
-    /// The values to test: the site's being off, and a value false.
+    /// The values to test: the site's being off, and a value false. (A body
+    /// has a cache for each class its site recorded, up to
+    /// [`METHOD_GUARD_CLASSES`]: with fewer than the site's classes, the
+    /// last cache changes hands on every miss, and each miss is a method
+    /// load and an ordinary call.)
     fn method_guards(
         &mut self,
         recv: Item,
@@ -1601,7 +1827,7 @@ impl<'a> Lower<'a> {
         let ver = self
             .b
             .ins()
-            .load(types::I64, FLAGS, cls, l.type_attr_version);
+            .load(types::I64, FLAGS, cls, type_bind_version(&l));
         let c = self.b.ins().iconst(ptr, caches[0]);
         let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
         let lazy = self.b.ins().load(ptr, FLAGS, inst, l.inst_dict_lazy);
@@ -1613,17 +1839,30 @@ impl<'a> Lower<'a> {
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, other, 0);
         let ckeys = self.b.ins().load(types::I64, FLAGS, c, MC_KEYS);
         let before = self.b.ins().uload32(FLAGS, c, MC_BEFORE);
-        let (stale, ckeys, before) = if let Some(&second) = caches.get(1) {
-            let c2 = self.b.ins().iconst(ptr, second);
+        let (stale, ckeys, before) = if caches.len() > 1 {
+            // (The first cache that reads the version decides: the walk
+            // runs from the last to the first.)
+            let (&last, rest) = caches[1..].split_last().expect("more than one");
+            let c2 = self.b.ins().iconst(ptr, last);
             let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
-            let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
-            let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            let mut hit = self.b.ins().icmp(IntCC::Equal, ver, want2);
+            let mut keys_at = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+            let mut before_at = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+            for &other in rest.iter().rev() {
+                let c2 = self.b.ins().iconst(ptr, other);
+                let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
+                let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
+                let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+                let same = self.b.ins().icmp(IntCC::Equal, ver, want2);
+                keys_at = self.b.ins().select(same, keys2, keys_at);
+                before_at = self.b.ins().select(same, before2, before_at);
+                hit = self.b.ins().bor(hit, same);
+            }
             let first = self.b.ins().icmp(IntCC::Equal, ver, want);
-            let second = self.b.ins().icmp(IntCC::Equal, ver, want2);
-            let hit = self.b.ins().bor(first, second);
+            let hit = self.b.ins().bor(hit, first);
             let stale = self.b.ins().bxor_imm(hit, 1);
-            let ckeys = self.b.ins().select(first, ckeys, keys2);
-            let before = self.b.ins().select(first, before, before2);
+            let ckeys = self.b.ins().select(first, ckeys, keys_at);
+            let before = self.b.ins().select(first, before, before_at);
             (stale, ckeys, before)
         } else {
             (self.b.ins().icmp(IntCC::NotEqual, ver, want), ckeys, before)
@@ -1707,8 +1946,24 @@ impl<'a> Lower<'a> {
             base,
             nlocals,
             borrowed: Vec::new(),
-            method: no_callable
-                .then(|| (borrowed_function(&plan.func), plan.dunder.map(|d| d.arg))),
+            method: no_callable.then(|| {
+                (
+                    borrowed_function(&plan.func),
+                    plan.dunder
+                        .filter(|d| matches!(d.op, DunderOp::Binary | DunderOp::Reflected))
+                        .map(|d| d.arg),
+                )
+            }),
+            reflected: plan.dunder.is_some_and(|d| d.op == DunderOp::Reflected),
+            store: plan.store,
+            cmp: plan
+                .dunder
+                .filter(|d| d.op == DunderOp::Compare)
+                .map(|d| d.arg),
+            contains: plan
+                .dunder
+                .filter(|d| d.op == DunderOp::Contains)
+                .map(|d| d.arg == 1),
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -1746,17 +2001,23 @@ impl<'a> Lower<'a> {
                 let at = self.slot_addr(start);
                 // A method cached in a local (`get = source.get`): its bound
                 // method unpacked first, as the call's own path unpacks it.
+                // So is an instance called through its class's `__call__`.
                 if plan.has_self {
                     let tag = self.tag_at(at);
                     let is_bound =
                         self.b
                             .ins()
                             .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.bound));
+                    let is_inst =
+                        self.b
+                            .ins()
+                            .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.instance));
+                    let packed = self.b.ins().bor(is_bound, is_inst);
                     let unpack = self.b.create_block();
                     let unpacked = self.b.create_block();
-                    self.b.ins().brif(is_bound, unpack, &[], unpacked, &[]);
+                    self.b.ins().brif(packed, unpack, &[], unpacked, &[]);
                     self.b.switch_to_block(unpack);
-                    self.call(super::h_unpack_bound as *const () as usize, &[at], true);
+                    self.call(super::h_unpack_callee as *const () as usize, &[at], true);
                     self.b.ins().jump(unpacked, &[]);
                     self.b.switch_to_block(unpacked);
                 }
@@ -2057,9 +2318,15 @@ impl<'a> Lower<'a> {
             self.release_slot(at);
         }
         let src = self.slot_addr(base);
-        self.copy16(at, src);
         self.vs.clear();
-        self.depth = start + 1;
+        if plan.store {
+            // (A store leaves nothing: the setter's result goes.)
+            self.release_slot(src);
+            self.depth = start;
+        } else {
+            self.copy16(at, src);
+            self.depth = start + 1;
+        }
         self.set_last(pc);
         self.check_released(pc + 1);
         self.b.ins().jump(join, &[]);
@@ -2154,6 +2421,81 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// The operands of a `STORE_ATTR` lowered in line, the ones on the
+    /// stack moved to its setter's locals' slots (the receiver's at
+    /// `start`, the value's above it), or with `back`, to where they were.
+    fn setter_slots(&mut self, start: usize, recv: Item, value: Item, back: bool) {
+        match (recv, value) {
+            (Item::Mem(r), Item::Mem(v)) if r != start || v != start + 1 => {
+                let (a, b) = (self.slot_addr(r), self.slot_addr(v));
+                let (a0, a1) = (
+                    self.b.ins().load(types::I64, FLAGS, a, 0),
+                    self.b.ins().load(types::I64, FLAGS, a, 8),
+                );
+                self.copy16(a, b);
+                self.b.ins().store(FLAGS, a0, b, 0);
+                self.b.ins().store(FLAGS, a1, b, 8);
+            }
+            (Item::Mem(r), _) if r != start => {
+                let (from, to) = if back { (start, r) } else { (r, start) };
+                let (src, dst) = (self.slot_addr(from), self.slot_addr(to));
+                self.copy16(dst, src);
+            }
+            (_, Item::Mem(v)) if v != start + 1 && !matches!(recv, Item::Mem(_)) => {
+                let (from, to) = if back { (start + 1, v) } else { (v, start + 1) };
+                let (src, dst) = (self.slot_addr(from), self.slot_addr(to));
+                self.copy16(dst, src);
+            }
+            _ => {}
+        }
+    }
+
+    /// `STORE_ATTR` at `pc` (with `fused`, of the local the `LOAD_FAST`
+    /// before it loads) through the `property` setter `plans` lowers in
+    /// line: its guards and body, with the instruction's other shapes for
+    /// anything the guards don't take. Nothing is left on the stack.
+    pub(super) fn inline_setter(&mut self, pc: usize, fused: bool, plans: &'a [Plan]) {
+        let before = self.b.func.dfg.num_insts();
+        let recv = if fused {
+            Item::Local(self.code.instructions[pc - 1].arg)
+        } else {
+            self.pop()
+        };
+        let value = self.pop();
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        self.setter_slots(start, recv, value, false);
+        let at_home = |item: Item, home: usize| match item {
+            Item::Mem(_) => Item::Mem(home),
+            other => other,
+        };
+        let args = [at_home(recv, start), at_home(value, start + 1)];
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, join, None);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.setter_slots(start, recv, value, true);
+        self.last_pc = call_last;
+        if fused {
+            self.vs = vec![value];
+            self.depth = start + 1;
+            self.store_attr_plain(pc - 1);
+        } else {
+            self.vs = vec![value, recv];
+            self.depth = start + 2;
+            self.stack_store_attr_plain(pc);
+        }
+        self.flush();
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start;
+        self.set_last(pc);
+        self.inline_ir += self.b.func.dfg.num_insts() - before;
+    }
+
     /// The guards of a `BINARY_OP`'s method: the left operand an instance of
     /// a class at the site's version, the right as the site saw it (a
     /// mismatch of either kind goes to `slow`). The values to test: the
@@ -2188,7 +2530,16 @@ impl<'a> Lower<'a> {
             .load(types::I64, FLAGS, cls, l.type_attr_version);
         let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
         let other = self.b.ins().icmp(IntCC::NotEqual, ver, key);
+        // (A subscript's key, an item or a stored value: anything.)
+        if d.any_right() {
+            let no = self.b.ins().iconst(types::I8, 0);
+            return (other, no);
+        }
         let wrong = match (d.right, args[1]) {
+            (Some(t), Item::Bool(_)) => self
+                .b
+                .ins()
+                .iconst(types::I8, i64::from(t != self.tags.boolean)),
             (Some(t), Item::Int(_)) => self
                 .b
                 .ins()
@@ -2243,6 +2594,10 @@ impl<'a> Lower<'a> {
     /// the guards don't take. The result on the stack where the left
     /// operand was.
     pub(super) fn inline_binop(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        // (A reflected method takes the operands the other way around.)
+        if plans[0].dunder.is_some_and(|d| d.op == DunderOp::Reflected) {
+            return self.inline_operator(pc, plans, &[1, 0], 1, false, |s| s.binary_plain(pc, arg));
+        }
         let before = self.b.func.dfg.num_insts();
         let nested = self.inlining();
         let bi = self.pop();
@@ -2262,6 +2617,173 @@ impl<'a> Lower<'a> {
         if nested {
             self.exit(INTERP, pc);
         } else if self.binary_plain(pc, arg) {
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start + 1;
+        self.set_last(pc);
+        if !nested {
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+        }
+        true
+    }
+
+    /// Move stack slots to other slots, all at once (each pair a source
+    /// and its destination; with `back`, the other way).
+    fn move_slots(&mut self, moves: &[(usize, usize)], back: bool) {
+        let loaded: Vec<(Value, Value, usize)> = moves
+            .iter()
+            .map(|&(from, to)| {
+                let (from, to) = if back { (to, from) } else { (from, to) };
+                let at = self.slot_addr(from);
+                (
+                    self.b.ins().load(types::I64, FLAGS, at, 0),
+                    self.b.ins().load(types::I64, FLAGS, at, 8),
+                    to,
+                )
+            })
+            .collect();
+        for (w0, w1, to) in loaded {
+            let at = self.slot_addr(to);
+            self.b.ins().store(FLAGS, w0, at, 0);
+            self.b.ins().store(FLAGS, w1, at, 8);
+        }
+    }
+
+    /// The operator instruction at `pc`, whose `n` operands are on the
+    /// stack, through the Python method `plans` lowers in line (as
+    /// [`Self::inline_binop`] lowers a `BINARY_OP`'s): the method's `k`th
+    /// argument is the operand `order[k]` slots above the lowest, its
+    /// guards and body come first, and `plain` lowers the instruction's
+    /// other shapes for anything the guards don't take. The instruction
+    /// leaves `left` values (a result, which with `flip` is a `bool` to
+    /// invert: `not in`).
+    fn inline_operator(
+        &mut self,
+        pc: usize,
+        plans: &'a [Plan],
+        order: &[usize],
+        left: usize,
+        flip: bool,
+        plain: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let before = self.b.func.dfg.num_insts();
+        let nested = self.inlining();
+        let n = order.len();
+        let mut items: Vec<Item> = (0..n).map(|_| self.pop()).collect();
+        items.reverse();
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        // The operands on the stack go to their parameters' slots.
+        let moves: Vec<(usize, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| match items[i] {
+                Item::Mem(at) if at != start + k => Some((at, start + k)),
+                _ => None,
+            })
+            .collect();
+        self.move_slots(&moves, false);
+        let args: Vec<Item> = order
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| match items[i] {
+                Item::Mem(_) => Item::Mem(start + k),
+                other => other,
+            })
+            .collect();
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, done, None);
+        self.b.switch_to_block(done);
+        if flip {
+            // (The body's answer is a `bool`: see `Self::inline_return`.)
+            let at = self.slot_addr(start);
+            let v = self.b.ins().uload8(types::I32, FLAGS, at, 1);
+            let v = self.b.ins().bxor_imm(v, 1);
+            self.b.ins().istore8(FLAGS, v, at, 1);
+        }
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.move_slots(&moves, true);
+        self.vs = items;
+        self.depth = start + n;
+        self.last_pc = call_last;
+        if nested {
+            self.exit(INTERP, pc);
+        } else if plain(self) {
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start + left;
+        self.set_last(pc);
+        if !nested {
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+        }
+        true
+    }
+
+    /// `COMPARE_OP` at `pc` through the comparison method `plans` lowers
+    /// in line: its answer, a `bool`, on the stack.
+    pub(super) fn inline_compare(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[0, 1], 1, false, |s| s.compare_plain(pc, arg))
+    }
+
+    /// `CONTAINS_OP` at `pc` through the `__contains__` `plans` lowers in
+    /// line, called as `f(container, item)`.
+    pub(super) fn inline_contains(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[1, 0], 1, arg == 1, |s| {
+            s.contains_plain(pc, arg)
+        })
+    }
+
+    /// `STORE_SUBSCR` at `pc` through the `__setitem__` `plans` lowers in
+    /// line, called as `f(container, key, value)`: nothing is left.
+    pub(super) fn inline_setitem(&mut self, pc: usize, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[1, 2, 0], 0, false, |s| {
+            s.store_subscr_ref(pc) || s.container(pc)
+        })
+    }
+
+    /// `UNARY_OP` at `pc` through the operator method `plans` lowers in
+    /// line.
+    pub(super) fn inline_unary(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[0], 1, false, |s| s.unary_plain(pc, arg))
+    }
+
+    /// `BINARY_SUBSCR` at `pc` of the Python `__getitem__` `plans` lowers
+    /// in line, as [`Self::inline_binop`] lowers an operator method: the
+    /// container's guard and the body, with the instruction's other shapes
+    /// for anything the guard doesn't take.
+    pub(super) fn inline_subscr(&mut self, pc: usize, plans: &'a [Plan]) -> bool {
+        let before = self.b.func.dfg.num_insts();
+        let nested = self.inlining();
+        let ki = self.pop();
+        let ci = self.pop();
+        let args = [ci, ki];
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, join, None);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.vs = args.to_vec();
+        self.depth = start + 2;
+        self.last_pc = call_last;
+        // (The method called directly, as the site's ordinary lowering
+        // calls it, when the guard fails: a class whose version moves.)
+        if nested {
+            self.exit(INTERP, pc);
+        } else if self.subscr_ref(pc) || self.container(pc) {
             self.flush();
             self.b.ins().jump(join, &[]);
         }
@@ -2333,15 +2855,31 @@ impl<'a> Lower<'a> {
     /// on to its return.
     pub(super) fn inline_return(&mut self, pc: usize) -> bool {
         let f = self.inl.last().expect("in an inlined body");
-        let (base, ret, dunder) = (f.base, f.ret, f.plan.dunder.is_some());
+        let (base, ret, dunder) = (f.base, f.ret, f.plan.dunder.map(|d| d.op));
         if self.depth != base + 1 {
             self.exit(INTERP, pc);
             return false;
         }
         self.flush();
+        // A comparison's or a membership test's answer that isn't a `bool`
+        // (`NotImplemented` among them) is the core loop's to settle: the
+        // activation's return runs the rest of the protocol.
+        if matches!(dunder, Some(DunderOp::Compare | DunderOp::Contains)) {
+            let at = self.slot_addr(base);
+            let tag = self.tag_at(at);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.boolean));
+            let out = self.exit_with(pc, &[], INTERP);
+            self.branch_out(other, out);
+        }
         // An operator method's `NotImplemented` is the core loop's: the
         // activation's return runs the operator's protocol.
-        if dunder {
+        if matches!(
+            dunder,
+            Some(DunderOp::Binary | DunderOp::Reflected | DunderOp::Subscr)
+        ) {
             let ni = crate::vm_singletons::not_implemented();
             // SAFETY: an `Object` is 16 bytes, its second word the payload.
             let word = unsafe { std::ptr::from_ref(&ni).cast::<[u64; 2]>().read() }[1];
@@ -2368,6 +2906,7 @@ impl<'a> Lower<'a> {
         let slot = self.depth;
         let cache: Box<GlobalCache> = Box::new(GlobalCache {
             code: std::ptr::from_ref(self.code) as u64,
+            ext: std::ptr::from_ref(self.ext) as u64,
             pc: pc as u32,
             len: slot as u64,
             last: self.last_pc.map_or(NO_LAST, |l| l as u32),
@@ -2379,6 +2918,50 @@ impl<'a> Lower<'a> {
             .iconst(self.ptr, std::ptr::from_ref::<GlobalCache>(&cache) as i64);
         self.global_caches.push(cache);
         let callee = self.inline_callable();
+        // `Cls.CONST`: the constant the attribute site's stamp holds, in one
+        // call; the global's value, and the attribute read below, when the
+        // stamp doesn't hold for it.
+        let attr = pc + 1;
+        if self.code.instructions.get(attr).map(|i| i.op) == Some(OpCode::LoadAttr)
+            && !self.starts.get(attr).copied().unwrap_or(true)
+            && self.ext.stamp_slot(attr).is_some()
+            && !crate::property_site(self.ext, attr)
+            && self.plan_at(attr).is_none()
+        {
+            // (The code's site table never moves once allocated.)
+            if let (Some(cache), Some(s)) =
+                (self.global_caches.last_mut(), self.ext.stamp_slot(attr))
+            {
+                cache.attr_slot = std::ptr::from_ref(s) as u64;
+            }
+            let r = self
+                .call(
+                    h_inline_global_attr as *const () as usize,
+                    &[self.st, callee, c],
+                    true,
+                )
+                .expect("returns");
+            let pending = self.b.ins().icmp_imm(IntCC::Equal, r, 1);
+            let read = self.b.create_block();
+            let fused = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.ins().brif(pending, read, &[], fused, &[]);
+            self.b.set_cold_block(read);
+            self.b.switch_to_block(fused);
+            let (vs, depth) = (self.vs.clone(), self.depth);
+            self.after_helper(r);
+            self.push(Item::Mem(slot));
+            self.set_last(attr);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(read);
+            self.vs = vs;
+            self.depth = depth;
+            self.load_attr_shared(attr, Item::Mem(slot));
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.skip_to = Some(attr);
+            return true;
+        }
         let r = self
             .call(
                 h_inline_global as *const () as usize,
@@ -2439,6 +3022,14 @@ impl<'a> Lower<'a> {
         if kernel.is_none() && !kind.runs_in_core() {
             return self.inline_python_call(pc, argc);
         }
+        // (A result that only meets a truth or `None` test takes the
+        // builtin's twin, as `builtin_site` settles it.)
+        let kind = match kind {
+            LeafKind::Fast(_) if kernel.is_none() && self.result_only_tested(pc) => {
+                crate::leaf_builtins::truth_twin(&f).map_or(kind, LeafKind::Fast)
+            }
+            _ => kind,
+        };
         self.flush();
         let site = Box::new(BuiltinSite {
             f: Rc::as_ptr(&f),
@@ -2450,6 +3041,7 @@ impl<'a> Lower<'a> {
             // (An inlined body's declined call leaves through its caller's
             // paths.)
             lane: None,
+            direct: 0,
         });
         self.held.push(f);
         let at = self
@@ -2491,6 +3083,16 @@ impl<'a> Lower<'a> {
         self.check_released(pc + 1);
         true
     }
+}
+
+/// Where a class keeps [`crate::types::TypeObject::bind_version`], from
+/// its pointer (measured as `layout`'s `type_attr_version` is): what a
+/// [`MethodCache`] is keyed by.
+pub(super) fn type_bind_version(l: &weavepy_jit::ObjLayout) -> i32 {
+    use crate::types::TypeObject;
+    let base =
+        l.type_attr_version as isize - std::mem::offset_of!(TypeObject, attr_version) as isize;
+    (base + std::mem::offset_of!(TypeObject, bind_version) as isize) as i32
 }
 
 /// Where a class keeps [`crate::types::TypeObject::slot_layout_word`],
@@ -2603,7 +3205,11 @@ unsafe extern "C" fn h_inline_call(
                     return 0;
                 }
                 dc.set(depth + (*call).levels);
-                let done = ctor_store_init(s, &*code, pc, argc, len);
+                let seen = !matches!(
+                    (&*code).caches.get(pc as u32),
+                    weavepy_compiler::InlineCache::Empty
+                );
+                let done = ctor_store_init(s, seen, argc, len);
                 dc.set(depth);
                 return if done { 0 } else { CALL_DECLINED };
             }
@@ -2862,6 +3468,10 @@ pub(super) unsafe extern "C" fn h_inline_store_attr(
     }
 }
 
+/// The receiver classes a fused method call's body guards in line (see
+/// `Lower::method_guards`): as many as a method site records.
+const METHOD_GUARD_CLASSES: usize = 4;
+
 /// A fused method call's slow path loaded the method at `callee`, its
 /// receiver above it: if it's one of the bodies' functions, called on an
 /// instance, the guards take the receiver's class from now on.
@@ -2878,7 +3488,7 @@ unsafe extern "C" fn h_inline_method_note(callee: *const Object, notes: *const M
             return;
         };
         let cls = inst.cls_raw();
-        let ver = cls.attr_version.get();
+        let ver = cls.bind_version.get();
         let target = caches
             .iter()
             .find(|&&c| (*c).ver == 0 || (*c).ver == ver)
@@ -2922,7 +3532,7 @@ unsafe extern "C" fn h_inline_global(
                 && (c.builtins == 0
                     || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
                         && stamp(c.bdata) == c.bstamp
-                        && !(*(*st).interp).globals_missing_any.get()))
+                        && !(*(*st).interp).globals_missing_gate()))
             {
                 let v = &*(c.value as *const Object);
                 (*st).stack.add(c.len as usize).write(crate::clone_hot(v));
@@ -2930,6 +3540,66 @@ unsafe extern "C" fn h_inline_global(
             }
             if inline_global_miss(st, f, site) {
                 return 0;
+            }
+        }
+        let c = &*site;
+        left(st, c.pc, c.last, c.len as usize)
+    }
+}
+
+/// [`h_inline_global`] at a `LOAD_GLOBAL` its `LOAD_ATTR` follows: `0` the
+/// constant the attribute site's stamp holds for the global, a class, at
+/// its version (see `global_cls_attr`), past both; `1` the global's value
+/// pushed, for the attribute read to follow; anything else a status, as
+/// [`h_inline_global`]'s.
+///
+/// # Safety
+///
+/// As [`h_inline_global`]'s; the site's `attr_slot` is its `LOAD_ATTR`'s
+/// stamp slot, in its code's site table.
+#[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
+unsafe extern "C" fn h_inline_global_attr(
+    st: *mut State,
+    callee: *const Object,
+    site: *mut GlobalCache,
+) -> u32 {
+    // SAFETY: as `h_inline_global`'s.
+    unsafe {
+        let c = &*site;
+        if let Object::Function(f) = &*callee {
+            let stamp = |data: u64| {
+                (data as *const u8)
+                    .add(DICT_STAMP as usize)
+                    .cast::<u64>()
+                    .read()
+            };
+            let hit = std::ptr::from_ref(&f.globals).cast::<u64>().read() == c.globals
+                && stamp(c.gdata) == c.gstamp
+                && (c.builtins == 0
+                    || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
+                        && stamp(c.bdata) == c.bstamp
+                        && !(*(*st).interp).globals_missing_gate()));
+            if hit || inline_global_miss(st, f, site) {
+                let c = &*site;
+                let at = (*st).stack.add(c.len as usize);
+                let v = &*(c.value as *const Object);
+                if let Object::Type(cls) = v {
+                    debug_assert!(c.attr_slot != 0, "a fused global site without its slot");
+                    if let Some(r) =
+                        crate::class_attr_hit(&*(c.attr_slot as *const crate::StampSlot), cls)
+                    {
+                        if !hit {
+                            // (The miss pushed the class.)
+                            std::ptr::drop_in_place(at);
+                        }
+                        at.write(r);
+                        return 0;
+                    }
+                }
+                if hit {
+                    at.write(crate::clone_hot(v));
+                }
+                return 1;
             }
         }
         let c = &*site;
@@ -2967,7 +3637,7 @@ unsafe fn inline_global_miss(
         let b_stamp = (*bdict).mutation_stamp();
         let (v, builtin) = match g.get_full(&probe) {
             Some((_, _, v)) => (v, false),
-            None if interp.globals_missing_any.get() => return false,
+            None if interp.globals_missing_gate() => return false,
             None => match b.get_full(&probe) {
                 Some((_, _, v)) => (v, true),
                 None => return false,
@@ -3051,13 +3721,29 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
     at: *mut Object,
 ) -> u32 {
     // SAFETY: the code passes its live state, its site (with no property's
-    // call to run) and a bound local's address. The read runs no code.
+    // call to run) and a bound local's address. The read runs no code but
+    // a pure leaf getter's (see `mega_read`).
     unsafe {
         let s = &*site;
         let slot = s.slot as usize;
+        let mut mega_tried = false;
         if let Object::Instance(inst) = &*at {
             if let Some(v) = field_hit(s, inst) {
                 (*st).stack.add(slot).write(crate::clone_hot(v));
+                return 0;
+            }
+            // A site past its entries' classes (a walk reading `_fields`
+            // over a dozen node classes), ahead of the lanes keyed by one
+            // class, as `h_attr_local` takes it: each such read took the
+            // whole miss chain here (some 2,300 instructions).
+            if super::mega_live(s) {
+                if super::mega_read(st, s, at, true) {
+                    return 0;
+                }
+                mega_tried = true;
+            }
+            if let Some(v) = tuple_stamp_hit(s, inst) {
+                (*st).stack.add(slot).write(v);
                 return 0;
             }
         }
@@ -3065,12 +3751,84 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
             (*st).stack.add(slot).write(crate::clone_hot(v));
             return 0;
         }
+        // A polymorphic site's other classes, ahead of the miss chain: a
+        // class attribute the site's memo holds for the class (`self.unit`
+        // over two subclasses, `f = o.m`), as `h_attr_local` answers it
+        // (such a read took the whole miss chain here, some 1,300
+        // instructions; it checks that the instance doesn't shadow the
+        // name, so the field lanes below can't answer it first); an
+        // instance field the site's table places, or a `__slots__` member.
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = super::class_poly_hit(s, inst, &*at) {
+                (*st).stack.add(slot).write(v);
+                return 0;
+            }
+            if let Some(v) =
+                super::field_hit_slow(s, inst).or_else(|| super::slot_field_resolve(s, inst))
+            {
+                (*st).stack.add(slot).write(crate::clone_hot(v));
+                return 0;
+            }
+            // A native method of the class bound to the instance
+            // (`random = self.random` in `Random.gauss`), as the site last
+            // resolved it, ahead of the miss chain, as `h_attr_local`
+            // answers it.
+            if let Some(v) = super::inst_builtin_bound(s, inst, &*at) {
+                (*st).stack.add(slot).write(v);
+                return 0;
+            }
+            if !mega_tried && super::mega_live(s) && super::mega_read(st, s, at, true) {
+                return 0;
+            }
+        }
+        let outgrown = match &*at {
+            Object::Instance(inst) => super::mega_outgrown(s, inst),
+            _ => false,
+        };
         let r = attr_miss(st, s, at, true);
+        if r == 0 {
+            if let Object::Instance(inst) = &*at {
+                if outgrown {
+                    s.mega.set(super::MEGA_ON);
+                }
+                if !super::class_poly_known(s, inst) {
+                    super::class_poly_note(s, inst, &*(*st).stack.add(slot));
+                }
+            }
+        }
         if r != CALL_DECLINED {
             return r;
         }
         (*st).stack.add(slot).write(crate::clone_hot(&*at));
         left(st, s.pc, s.last, slot + 1)
+    }
+}
+
+/// [`h_inline_attr_local`] at a polymorphic site: an instance's split
+/// field at the position one of the site's entries (its own, then the
+/// code's shared slot) names for its class, straight off its split values
+/// (none while its dict is published); anything else through
+/// [`h_inline_attr_local`].
+///
+/// # Safety
+///
+/// As [`h_inline_attr_local`]'s.
+pub(super) unsafe extern "C" fn h_inline_attr_poly(
+    st: *mut State,
+    site: *const AttrSite,
+    at: *mut Object,
+) -> u32 {
+    // SAFETY: as `h_inline_attr_local`'s; the site's field slot, when set,
+    // lives as long as its code.
+    unsafe {
+        let s = &*site;
+        if let Object::Instance(inst) = &*at {
+            if let Some(v) = super::poly_split_hit(s, inst) {
+                (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
+                return 0;
+            }
+        }
+        h_inline_attr_local(st, site, at)
     }
 }
 
@@ -3089,8 +3847,32 @@ unsafe extern "C" fn h_inline_builtin(
     unsafe {
         let s = &mut *st;
         let site = &*site;
-        if site.kernel.is_some() && call_kernel_in_place(s, site, len as usize) {
-            return 0;
+        // `len(x)` of a container whose length runs no code (a loop's
+        // `len(w)`), ahead of the general leaf call's checks and lanes.
+        if matches!(site.kind, Some(crate::LeafKind::Len)) && site.argc == 1 && !s.sw.is_null() {
+            let start = len as usize - 3;
+            let base = s.stack;
+            if matches!(&*base.add(start), Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), site.f))
+                && matches!(&*base.add(start + 1), Object::Unbound)
+            {
+                if let Some(Ok(v)) = super::len_fast(std::slice::from_ref(&*base.add(start + 2))) {
+                    crate::release_operands(&*s.interp, base.add(start), 3);
+                    base.add(start).write(v);
+                    s.len = start + 1;
+                    return 0;
+                }
+            }
+        }
+        if site.kernel.is_some() {
+            match call_kernel_in_place(s, site, len as usize) {
+                0 => return 0,
+                super::KERNEL_RAISED => {
+                    if let Some(r) = super::kernel_raise_in_place(s, site, pc, len as usize) {
+                        return r;
+                    }
+                }
+                _ => {}
+            }
         }
         if site.kind.is_some_and(crate::LeafKind::runs_in_core) {
             if let Some(r) = call_leaf_in_place(s, site, pc, len as usize) {
@@ -3149,20 +3931,15 @@ unsafe extern "C" fn h_inline_left(st: *mut State, site: *const InlineSite, r: u
     }
 }
 
-/// An inlined body stops at `pc` with `depth` operands, its last instruction
-/// `last` and the status `status`: its and its callers' activations built.
-/// `RELOAD`, always.
-unsafe fn leave_body(
-    st: &mut State,
-    site: *const InlineSite,
-    depth: usize,
-    pc: usize,
-    last: usize,
-    status: u32,
-) -> u32 {
-    // SAFETY: the callers' contract.
+/// The body at `site` leaves for the core loop: a site that keeps leaving
+/// takes the ordinary call from now on.
+///
+/// # Safety
+///
+/// `site` is a live site.
+unsafe fn note_exit(site: *const InlineSite) {
+    // SAFETY: the caller's contract.
     unsafe {
-        // A site that keeps leaving takes the ordinary call from now on.
         let root = root_site(site);
         let exits = root.exits.get().saturating_add(1);
         root.exits.set(exits);
@@ -3176,6 +3953,23 @@ unsafe fn leave_body(
                 );
             }
         }
+    }
+}
+
+/// An inlined body stops at `pc` with `depth` operands, its last instruction
+/// `last` and the status `status`: its and its callers' activations built.
+/// `RELOAD`, always.
+unsafe fn leave_body(
+    st: &mut State,
+    site: *const InlineSite,
+    depth: usize,
+    pc: usize,
+    last: usize,
+    status: u32,
+) -> u32 {
+    // SAFETY: the callers' contract.
+    unsafe {
+        note_exit(site);
         crate::burst_stats::note_call(crate::burst_stats::CALL_INLINE_EXIT);
         bind_levels(st, site, depth, pc, false);
         let sw = &mut *st.sw;
@@ -3236,6 +4030,13 @@ unsafe fn bind_levels(
                 base.add(home).write(crate::clone_hot(&*src));
             }
         }
+        // Older activations still running lazily register first (a caller
+        // whose builtin's native body called into this code: `isinstance`
+        // of an `abc` class, whose `__subclasscheck__` runs under the
+        // native check): the entries pushed below belong above theirs, and
+        // one that registered later would sit above its own callees, where
+        // a frame walk finds the callers in the wrong order.
+        interp.settle_lazy();
         // (The spine's own registration hook stays out of the way: the
         // levels link in order here, as `register_lazy` links its callees.)
         let outer = interp.lazy_top.replace(0);
@@ -3287,6 +4088,25 @@ unsafe fn bind_levels(
                 ),
             );
             act.owns_cells = false;
+            // A setter's result is dropped when it returns.
+            if s.store {
+                act.op = Some(crate::MethodOp::Store);
+            }
+            if let Some(invert) = s.contains {
+                act.op = Some(crate::MethodOp::Contains(invert));
+            }
+            // A comparison's operands wait under the call for what its
+            // answer leaves to do (`crate::Interpreter::compare_finish`
+            // takes them): copies of the method's two parameters, which
+            // its body doesn't rebind.
+            let under = match s.cmp {
+                Some(arg) => {
+                    act.op = Some(crate::MethodOp::Compare(arg));
+                    let locals = fr.locals.storage();
+                    Some((crate::clone_hot(&locals[0]), crate::clone_hot(&locals[1])))
+                }
+                None => None,
+            };
             // An operator method's `NotImplemented` becomes the operator's
             // `TypeError` (see `InlineAct::op`).
             if let Some((_, Some(arg))) = &s.method {
@@ -3299,7 +4119,13 @@ unsafe fn bind_levels(
                     };
                     let op: BinOpKind = std::mem::transmute(*arg as u8);
                     let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
-                    act.op = Some(crate::MethodOp::Binary(op, inplace, cls, right));
+                    // (The classes in the operands' written order.)
+                    let (left, right) = if s.reflected {
+                        (right, cls)
+                    } else {
+                        (cls, right)
+                    };
+                    act.op = Some(crate::MethodOp::Binary(op, inplace, left, right));
                 }
             }
             // Its operands: up to its callee's callable, or its depth.
@@ -3324,6 +4150,10 @@ unsafe fn bind_levels(
             act.guard = Some(crate::recursion::Guard::adopt(dc));
             if k == 0 {
                 caller_frame.stack.set_len(s.start);
+            }
+            if let Some((a, b)) = under {
+                caller_frame.stack.push(a);
+                caller_frame.stack.push(b);
             }
             *sw.last = caller_last;
             act.caller_pending = interp.core_pending_enter_fast(sw, caller_frame, s.call_pc);
@@ -3352,6 +4182,10 @@ pub(super) unsafe fn spill(st: &mut State) -> *mut crate::Frame {
     unsafe {
         let call = &*std::mem::replace(&mut st.inl_call, std::ptr::null());
         st.inl_gone = true;
+        // (The body goes on in the core loop from here, as after any other
+        // exit: a callee that registers call after call, one that raises
+        // or catches, costs the site its place.)
+        note_exit(call.site);
         let count = call.start - (*call.site).base;
         bind_levels(st, call.site, count, call.pc + 1, true)
     }

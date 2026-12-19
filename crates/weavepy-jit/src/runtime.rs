@@ -196,6 +196,10 @@ pub struct ObjLayout {
     pub guard_ver: i32,
     pub guard_split_idx: i32,
     pub guard_slot_layout: i32,
+    /// A guard's hint (a word): the pin that held the value its site last
+    /// read into the object, `str` or `bytes` lane. A read that finds the
+    /// same value in the field takes that pin again in line.
+    pub guard_last_pin: i32,
     /// Object tags (the first byte of a value); a word payload is at 8, a
     /// `bool`'s at 1.
     pub tag_instance: u8,
@@ -203,6 +207,8 @@ pub struct ObjLayout {
     pub tag_float: u8,
     pub tag_bool: u8,
     pub tag_none: u8,
+    pub tag_str: u8,
+    pub tag_bytes: u8,
     /// A class value's tag (its payload pointer is the class pointer).
     pub tag_type: u8,
     /// An instance value's payload pointer → the instance's class pointer,
@@ -260,6 +266,10 @@ pub struct ObjLayout {
     pub method_upd_inc: i32,
     pub method_upd_code_at: i32,
     pub method_upd_code: i32,
+    /// The slot layout's word (a word) of an update whose field is a
+    /// `__slots__` member: its index then carries [`SLOT_FIELD`] and is
+    /// the member's position in that layout, as an attribute guard's.
+    pub method_upd_layout: i32,
     /// Words (or a byte, for `dict_watchers`) that are nonzero while a
     /// call can't be skipped: an observer may be active, a dict watcher
     /// is, or a class may hold an exotic key.
@@ -302,6 +312,14 @@ pub fn set_obj_layout(layout: ObjLayout) {
 #[must_use]
 pub(crate) fn obj_layout() -> Option<&'static ObjLayout> {
     OBJ_LAYOUT.get()
+}
+
+/// Whether an object layout is published, and if so whether it covers
+/// member slots (see [`ObjLayout::slots_ok`]): what an embedder needs to
+/// tell which attribute sites compiled code handles in line.
+#[must_use]
+pub fn obj_layout_published() -> Option<bool> {
+    OBJ_LAYOUT.get().map(|l| l.slots_ok)
 }
 
 /// The exchange buffer the VM passes to a compiled frame.
@@ -1338,6 +1356,16 @@ static FLOAT_FLOORDIV_HELPER: std::sync::atomic::AtomicUsize =
 static FLOAT_MOD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FLOAT_POW_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `a ** b` of two machine integers, for native code: [`i64::MIN`] when
+/// the answer is the interpreter's to compute (a negative exponent's
+/// float, a result wider than the machine word, or `i64::MIN` itself).
+pub(crate) extern "C" fn int_pow(a: i64, b: i64) -> i64 {
+    u32::try_from(b)
+        .ok()
+        .and_then(|e| a.checked_pow(e))
+        .unwrap_or(i64::MIN)
+}
+
 /// Register the float `**` helper (libm `pow`, as the interpreter's
 /// `float_pow`). Must precede the first compile of a frame containing
 /// float `**` ops.
@@ -1481,6 +1509,24 @@ pub(crate) fn dyn_attr_get_helper_addr() -> usize {
 #[must_use]
 pub(crate) fn dyn_attr_set_helper_addr() -> usize {
     DYN_ATTR_SET_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static RELEASE_FRESH_HELPER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide release helper ([`crate::ir::TOp::ReleaseFresh`]).
+/// Shape: `(frame, pin, reserved) -> status` (the [`ListGetHelper`]
+/// signature; `reserved` is unused, and so is the status). It gives the
+/// pin back when the call just before pinned it fresh and releasing the
+/// object runs no code; otherwise it leaves the pin. Must precede the
+/// first compile of a frame containing `ReleaseFresh` ops.
+pub fn register_release_fresh_helper(f: DynAttrHelper) {
+    RELEASE_FRESH_HELPER.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn release_fresh_helper_addr() -> usize {
+    RELEASE_FRESH_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 static TRUTH_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

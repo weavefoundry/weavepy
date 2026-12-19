@@ -399,8 +399,13 @@ pub(crate) fn forwarded_check(
     // The last positive verdict per check, keyed by the function, its code,
     // its globals' mutation stamp and the in-place rebinding epoch (any
     // rebinding of the native name advances one of them).
+    // (And the last negative one: a metaclass's own `__instancecheck__`,
+    // asked on every `isinstance`, would otherwise be inspected each time.)
     thread_local! {
         static LAST: [std::cell::Cell<(usize, usize, u64, u64)>; 2] = const {
+            [std::cell::Cell::new((0, 0, 0, 0)), std::cell::Cell::new((0, 0, 0, 0))]
+        };
+        static LAST_NOT: [std::cell::Cell<(usize, usize, u64, u64)>; 2] = const {
             [std::cell::Cell::new((0, 0, 0, 0)), std::cell::Cell::new((0, 0, 0, 0))]
         };
     }
@@ -415,6 +420,13 @@ pub(crate) fn forwarded_check(
     if LAST.with(|l| l[usize::from(subclass)].get() == key) {
         return Some(body);
     }
+    if LAST_NOT.with(|l| l[usize::from(subclass)].get() == key) {
+        return None;
+    }
+    let not = || {
+        LAST_NOT.with(|l| l[usize::from(subclass)].set(key));
+        None
+    };
     let code = f.code();
     if code.arg_count != 2
         || code.has_varargs
@@ -424,7 +436,7 @@ pub(crate) fn forwarded_check(
         || code.names[0] != native
         || code.qualname.strip_prefix("ABCMeta.") != Some(method)
     {
-        return None;
+        return not();
     }
     let globals = f.globals.try_borrow().ok()?;
     let module_ok = matches!(
@@ -436,7 +448,8 @@ pub(crate) fn forwarded_check(
         Some(Object::Builtin(b)) if b.name == native && !b.binds_instance
     );
     if !(module_ok && native_ok) {
-        return None;
+        drop(globals);
+        return not();
     }
     LAST.with(|l| l[usize::from(subclass)].set(key));
     Some(body)
@@ -488,12 +501,20 @@ fn instancecheck_hook(meta: &TypeObject) -> Option<Object> {
         Some(_) => None,
         None => {
             let hook = meta.lookup("__instancecheck__");
+            // (Only `abc`'s own can forward: any other hook is remembered
+            // as none, so a user metaclass's costs nothing here.)
             let kind = match &hook {
-                Some(h @ Object::Function(_)) => K::Value(h.clone()),
+                Some(h @ Object::Function(f)) if f.qualname_starts_with("ABCMeta.") => {
+                    K::Value(h.clone())
+                }
                 _ => K::Other,
             };
+            let found = match &kind {
+                K::Value(h) => Some(h.clone()),
+                _ => None,
+            };
             meta.leaf_attrs.set(key, ver, kind);
-            hook.filter(|h| matches!(h, Object::Function(_)))
+            found
         }
     }
 }

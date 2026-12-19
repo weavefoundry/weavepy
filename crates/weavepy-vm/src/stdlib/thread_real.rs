@@ -32,7 +32,7 @@
 use crate::sync::Rc;
 use crate::sync::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,14 +46,14 @@ use crate::types::{PyInstance, TypeFlags, TypeObject};
 thread_local! {
     /// Cached "lock" type built once per interpreter so
     /// `type(lock).__name__` returns `"lock"` consistently.
-    static LOCK_TYPE: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static LOCK_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     /// Cached "RLock" type.
-    static RLOCK_TYPE: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static RLOCK_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     /// Per-thread "sentinel" lock returned by `_set_sentinel`.
     /// Auto-released on thread exit so `Thread.join` works.
-    static SENTINEL_LOCK: RefCell<Option<Rc<RealLock>>> = const { RefCell::new(None) };
+    static SENTINEL_LOCK: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<RealLock>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     /// Cached `_ThreadHandle` type (RFC 0039).
-    static THREAD_HANDLE_TYPE: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static THREAD_HANDLE_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 /// Process-wide counter for synthesised thread idents (used by
@@ -381,12 +381,22 @@ fn held<'a, T: 'static>(obj: &'a Object, name: &'static str) -> Option<&'a T> {
     let Object::Instance(inst) = obj else {
         return None;
     };
-    let addr = |s: &crate::types::SlotStorage| match s.get_hinted(0, LOCK_SLOT) {
-        Some(Object::Builtin(b)) if std::ptr::eq(b.name, name) => match (b.call)(&[]) {
+    // The first slot's value, its key unread: a builtin named by the
+    // keeper's static is a keeper wherever it sits (only `keeper` builds
+    // one, and only a lock's hidden slot holds it), and a lock lays its
+    // slot out first.
+    let addr = |s: &crate::types::SlotStorage| {
+        let b = match s.get_index(0) {
+            Some((_, Object::Builtin(b))) if std::ptr::eq(b.name, name) => b,
+            _ => match s.get(LOCK_SLOT) {
+                Some(Object::Builtin(b)) if std::ptr::eq(b.name, name) => b,
+                _ => return None,
+            },
+        };
+        match (b.call)(&[]) {
             Ok(Object::Int(addr)) => Some(addr as usize),
             _ => None,
-        },
-        _ => None,
+        }
     };
     // SAFETY: a read of one slot that runs no code (the keeper's call
     // only answers an address).
@@ -484,6 +494,27 @@ fn lock_release(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// `lock.acquire(blocking)` of a plain `_thread.lock` (`None` for any
+/// other object), for native code that holds one: the body of
+/// [`lock_acquire`], without the method's lookup and call.
+pub(crate) fn plain_lock_acquire(
+    lock: &Object,
+    blocking: bool,
+) -> Option<Result<bool, RuntimeError>> {
+    let l = held::<RealLock>(lock, LOCK_KEEPER)?;
+    let me = crate::gil::current_thread_id();
+    if !blocking {
+        return Some(Ok(l.try_acquire(me)));
+    }
+    Some(lock_acquire_interruptible(l, me, None))
+}
+
+/// `lock.release()` of a plain `_thread.lock`, as [`plain_lock_acquire`].
+pub(crate) fn plain_lock_release(lock: &Object) -> Option<Result<(), RuntimeError>> {
+    let l = held::<RealLock>(lock, LOCK_KEEPER)?;
+    Some(l.release().map_err(runtime_error))
+}
+
 fn lock_locked(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(lock_of(args, "locked")?.is_locked()))
 }
@@ -499,8 +530,11 @@ fn lock_enter(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn lock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
-    let _ = lock_of(args, "__exit__")?.release();
-    Ok(Object::Bool(false))
+    // As CPython's: `release()`, an unheld lock's error included, and `None`.
+    lock_of(args, "__exit__")?
+        .release()
+        .map_err(runtime_error)?;
+    Ok(Object::None)
 }
 
 fn lock_at_fork_reinit(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -582,6 +616,8 @@ fn lock_type() -> Rc<TypeObject> {
             },
         )
         .expect("lock type");
+        t.pure_new
+            .set(Some(|_, args| args.is_empty().then(new_lock_object)));
         *cell.borrow_mut() = Some(t.clone());
         t
     })
@@ -698,8 +734,9 @@ fn rlock_enter(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn rlock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
     let lock = rlock_of(args, "__exit__")?;
-    let _ = lock.release(crate::gil::current_thread_id());
-    Ok(Object::Bool(false))
+    lock.release(crate::gil::current_thread_id())
+        .map_err(runtime_error)?;
+    Ok(Object::None)
 }
 
 fn rlock_at_fork_reinit(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -787,6 +824,8 @@ fn rlock_type() -> Rc<TypeObject> {
             },
         )
         .expect("rlock type");
+        t.pure_new
+            .set(Some(|_, args| args.is_empty().then(new_rlock_object)));
         *cell.borrow_mut() = Some(t.clone());
         t
     })
@@ -881,7 +920,108 @@ fn lock_acquire_blocking(lock: &RealLock, me: u64) {
     if lock.try_acquire(me) {
         return;
     }
-    crate::gil::allow_threads_then(|| lock.acquire(me));
+    let _ = acquire_contended(
+        || lock.try_acquire(me),
+        |w| lock.wait_free(w),
+        |w| take_lock(lock, me, w),
+        None,
+        false,
+    );
+}
+
+/// A contended acquire, as CPython's lock takes it: the GIL is released
+/// only to wait for the lock to come free, and the lock is taken once the
+/// GIL is back. A waiter that took the lock while the GIL holder ran on
+/// would make that holder block at its next acquire of the same lock (a
+/// `queue.Queue`'s mutex between a producer and a consumer), handing the
+/// GIL over at every operation. With the GIL back first, the running
+/// thread retakes a lock it released, and a woken waiter that finds it
+/// taken waits again. A waiter that has waited [`HANDOFF_AFTER`] takes the
+/// lock as soon as it comes free instead (`take_waiting`, with the GIL
+/// released), as CPython's lock hands itself to a waiter of over a
+/// millisecond: a holder that always has the lock when it yields the GIL
+/// can't starve it, because a release with such a waiter keeps the lock
+/// for it (see `RealLock::release`). `deadline` bounds the whole acquire (`false` when it
+/// passes); `signals` waits in slices on the main thread, running pending
+/// signal handlers between them (CPython's `EINTR` retry loop), and a
+/// handler that raises abandons the acquire.
+fn acquire_contended(
+    try_take: impl Fn() -> bool,
+    wait_free: impl Fn(Option<Duration>),
+    take_waiting: impl Fn(Option<Duration>) -> bool,
+    deadline: Option<Instant>,
+    signals: bool,
+) -> Result<bool, RuntimeError> {
+    let start = Instant::now();
+    loop {
+        let mut wait = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(false);
+                }
+                Some(dl - now)
+            }
+            None => None,
+        };
+        if signals {
+            wait = Some(wait.map_or(SIGNAL_POLL_SLICE, |w| w.min(SIGNAL_POLL_SLICE)));
+        }
+        if start.elapsed() >= HANDOFF_AFTER {
+            if crate::gil::allow_threads_then(|| take_waiting(wait)) {
+                return Ok(true);
+            }
+        } else {
+            let turn = Some(wait.map_or(HANDOFF_AFTER, |w| w.min(HANDOFF_AFTER)));
+            // (A turn that runs out goes on to take the lock in the same
+            // wait: coming back for the GIL in between cost the waiter a
+            // switch interval behind a busy holder.)
+            let taken = crate::gil::allow_threads_then(|| {
+                wait_free(turn);
+                if start.elapsed() < HANDOFF_AFTER {
+                    return false;
+                }
+                let mut left = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+                if signals {
+                    left = Some(left.map_or(SIGNAL_POLL_SLICE, |w| w.min(SIGNAL_POLL_SLICE)));
+                }
+                take_waiting(left)
+            });
+            if taken || try_take() {
+                return Ok(true);
+            }
+        }
+        if signals {
+            service_pending_signals()?;
+        }
+    }
+}
+
+/// How long a contended acquire waits for its turn before it takes the
+/// lock as soon as it comes free (see [`acquire_contended`]).
+const HANDOFF_AFTER: Duration = Duration::from_millis(5);
+
+/// `lock`'s blocking acquire for `me`, bounded by `wait` (the waiting half
+/// of a contended acquire past its hand-off point).
+fn take_lock(lock: &RealLock, me: u64, wait: Option<Duration>) -> bool {
+    match wait {
+        Some(d) => lock.acquire_timeout(me, d),
+        None => {
+            lock.acquire(me);
+            true
+        }
+    }
+}
+
+/// [`take_lock`] for a reentrant lock.
+fn take_rlock(lock: &RealRLock, me: u64, wait: Option<Duration>) -> bool {
+    match wait {
+        Some(d) => lock.acquire_timeout(me, d),
+        None => {
+            lock.acquire(me);
+            true
+        }
+    }
 }
 
 /// Slice length for the main thread's signal-interruptible wait. Short
@@ -919,32 +1059,13 @@ fn lock_acquire_interruptible(
     if lock.try_acquire(me) {
         return Ok(true);
     }
-    if !crate::gil::is_main_thread() {
-        return Ok(match timeout {
-            Some(d) => crate::gil::allow_threads_then(|| lock.acquire_timeout(me, d)),
-            None => {
-                crate::gil::allow_threads_then(|| lock.acquire(me));
-                true
-            }
-        });
-    }
-    let deadline = timeout.map(|d| Instant::now() + d);
-    loop {
-        let wait = match deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Ok(false);
-                }
-                (dl - now).min(SIGNAL_POLL_SLICE)
-            }
-            None => SIGNAL_POLL_SLICE,
-        };
-        if crate::gil::allow_threads_then(|| lock.acquire_timeout(me, wait)) {
-            return Ok(true);
-        }
-        service_pending_signals()?;
-    }
+    acquire_contended(
+        || lock.try_acquire(me),
+        |w| lock.wait_free(w),
+        |w| take_lock(lock, me, w),
+        timeout.map(|d| Instant::now() + d),
+        crate::gil::is_main_thread(),
+    )
 }
 
 /// Reentrant counterpart to [`lock_acquire_interruptible`].
@@ -956,32 +1077,13 @@ fn rlock_acquire_interruptible(
     if lock.try_acquire(me) {
         return Ok(true);
     }
-    if !crate::gil::is_main_thread() {
-        return Ok(match timeout {
-            Some(d) => crate::gil::allow_threads_then(|| lock.acquire_timeout(me, d)),
-            None => {
-                crate::gil::allow_threads_then(|| lock.acquire(me));
-                true
-            }
-        });
-    }
-    let deadline = timeout.map(|d| Instant::now() + d);
-    loop {
-        let wait = match deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Ok(false);
-                }
-                (dl - now).min(SIGNAL_POLL_SLICE)
-            }
-            None => SIGNAL_POLL_SLICE,
-        };
-        if crate::gil::allow_threads_then(|| lock.acquire_timeout(me, wait)) {
-            return Ok(true);
-        }
-        service_pending_signals()?;
-    }
+    acquire_contended(
+        || lock.try_acquire(me),
+        |w| lock.wait_free(me, w),
+        |w| take_rlock(lock, me, w),
+        timeout.map(|d| Instant::now() + d),
+        crate::gil::is_main_thread(),
+    )
 }
 
 /// Grace period a `join()` blocks normally before it begins running
@@ -1084,7 +1186,13 @@ fn rlock_acquire_blocking(lock: &RealRLock, me: u64) {
     if lock.try_acquire(me) {
         return;
     }
-    crate::gil::allow_threads_then(|| lock.acquire(me));
+    let _ = acquire_contended(
+        || lock.try_acquire(me),
+        |w| lock.wait_free(me, w),
+        |w| take_rlock(lock, me, w),
+        None,
+        false,
+    );
 }
 
 fn get_ident(_args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1205,6 +1313,175 @@ fn start_new_thread(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Int(synth_id as i64))
 }
 
+/// Workers spawned whose OS threads haven't been joined yet (see
+/// [`reap_workers`]).
+static UNREAPED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// After a `join()` saw worker `ident` finish: join the OS threads of it
+/// and of every other worker that has finished (each is past its last
+/// touch of an object, and its thread-local destructors run before the OS
+/// join returns), with the GIL released. Once no worker is left, the
+/// joining thread is the only one, and the single-thread bias comes back
+/// (see [`crate::sync::restore_bias`]): a program that ran threads for a
+/// while runs as fast afterwards as one that never did.
+fn reap_workers(ident: u64) {
+    let (handles, n) = thread_registry().take_finished_handles(ident);
+    if n == 0 {
+        return;
+    }
+    // (A thread run on a pooled OS thread has no handle: it marked
+    // itself finished holding the GIL, which it gave up before parking,
+    // and this thread holds it now.)
+    if !handles.is_empty() {
+        crate::gil::allow_threads_then(|| {
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+    }
+    if UNREAPED_WORKERS.fetch_sub(n, Ordering::SeqCst) == n {
+        crate::sync::restore_bias(crate::gil::current_thread_id());
+    }
+}
+
+/// One Python thread's run: what [`spawn_python_worker`] hands a fresh OS
+/// thread or a parked one (see [`ParkedWorker`]).
+struct WorkerJob {
+    func: Object,
+    positional: Vec<Object>,
+    kwargs_pairs: Vec<(String, Object)>,
+    daemon: bool,
+    synth_id: u64,
+    /// The spawning thread's interpreter, forked for this thread.
+    parent_fork: Option<crate::Interpreter>,
+    join_lock: Arc<RealLock>,
+    handle_state: Option<Arc<ThreadHandleState>>,
+    entry: Arc<ThreadEntry>,
+}
+
+/// An OS thread that runs Python threads one after another, parked
+/// between them: starting a thread on one skips the OS thread's creation
+/// and teardown (its stack, its thread-locals, the allocator's per-thread
+/// heap, the VM's per-thread records), which cost more than CPython's
+/// whole thread start.
+///
+/// (Its lock and condition are `std`'s, not `parking_lot`'s: a thread
+/// parked in `parking_lot`'s process-wide wait table at a `fork(2)` stays
+/// queued there in the child, where glibc gives its stack to the child's
+/// next thread, whose own entry at the same address then makes the
+/// queue a cycle that the next lock release walks forever.)
+struct ParkedWorker {
+    job: std::sync::Mutex<Option<Box<WorkerJob>>>,
+    wake: std::sync::Condvar,
+    /// [`POOL_GENERATION`] when the thread started.
+    generation: u64,
+}
+
+impl ParkedWorker {
+    fn give(&self, job: Box<WorkerJob>) {
+        *self
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job);
+        self.wake.notify_one();
+    }
+
+    fn wait(&self) -> Box<WorkerJob> {
+        let mut slot = self
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = slot.take() {
+                return job;
+            }
+            slot = self
+                .wake
+                .wait(slot)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The parked workers, the warmest last (behind `std`'s lock, as
+/// [`ParkedWorker`]'s are).
+static IDLE_WORKERS: std::sync::Mutex<Vec<Arc<ParkedWorker>>> = std::sync::Mutex::new(Vec::new());
+
+/// [`IDLE_WORKERS`], locked.
+fn idle_workers() -> std::sync::MutexGuard<'static, Vec<Arc<ParkedWorker>>> {
+    IDLE_WORKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Advanced in a `fork(2)` child, which pools no thread (see
+/// [`pool_allowed`]): a pooled thread that started before (the one that
+/// forked, the child's only thread) leaves the pool when its Python thread
+/// ends, as an unpooled thread would, or the child would never exit.
+static POOL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// OS threads that park between Python threads, running or parked: they
+/// never exit (a parked one touches no object, holds no lock and doesn't
+/// count as a thread of the program; see [`pooled_os_threads`]).
+static POOLED_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// At most this many OS threads park between Python threads; a thread
+/// started while all of them run gets an OS thread of its own, which
+/// exits with it.
+const POOL_MAX: usize = 8;
+
+/// OS threads parked between Python threads (for `os.fork()`'s
+/// multi-threaded check, which counts OS threads): a pooled thread running
+/// a Python thread counts as any thread does. (A finished thread parks
+/// before its joiner wakes.)
+pub(crate) fn pooled_os_threads() -> usize {
+    idle_workers().len()
+}
+
+/// Whether a Python thread may run on a pooled OS thread: not with
+/// free-threading (where a parked thread's teardown and reuse aren't
+/// ordered by the GIL), not once C-API code ran (its per-thread state,
+/// `PyThreadState` and TSS values, has no reset), not in a `fork(2)`
+/// child (whose process ends when its last thread does, the thread that
+/// forked having no initial thread to return to), nor under
+/// `WEAVEPY_THREAD_POOL=0`.
+fn pool_allowed() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var_os("WEAVEPY_THREAD_POOL").is_none_or(|v| v != "0"))
+        && POOL_GENERATION.load(Ordering::Acquire) == 0
+        && !crate::gil::free_threading_enabled()
+        && !crate::ext_loader::capi_used()
+}
+
+/// The per-thread state a finished Python thread leaves in this OS
+/// thread's thread-locals that a new thread doesn't have: dropped here,
+/// with the GIL and the thread's interpreter still live, whether the OS
+/// thread exits or runs another Python thread.
+fn reset_python_thread_state() {
+    super::contextvars_native::reset_thread();
+    crate::trace::reset_thread();
+    super::asyncio_mod::reset_thread();
+    super::sys::reset_thread();
+    super::tracemalloc_real::reset_thread();
+    super::gc_mod::reset_thread();
+    super::ctypes_native::reset_thread();
+}
+
+/// In a `fork(2)` child: the parent's parked workers didn't survive, and
+/// the pool's lock may have been held by one of them at the fork.
+fn reset_pool_after_fork_in_child() {
+    // SAFETY: the sole surviving thread after the fork; the old vector (and
+    // whatever lock state it was copied in) is abandoned, not dropped.
+    unsafe {
+        std::ptr::write(
+            std::ptr::addr_of!(IDLE_WORKERS).cast_mut(),
+            std::sync::Mutex::new(Vec::new()),
+        );
+    }
+    POOLED_THREADS.store(0, Ordering::Release);
+    POOL_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Spawn one Python worker on a real OS thread. Shared by
 /// `_thread.start_new_thread` (fire-and-forget) and
 /// `_thread.start_joinable_thread` (RFC 0039 — returns a handle the
@@ -1244,7 +1521,6 @@ fn spawn_python_worker(
         // thread, and the GIL (held here) keeps the fork exclusive.
         .map(|p| unsafe { (*p).fork_for_thread() });
 
-    let registry = thread_registry();
     // The handle (if any) shares the join lock the worker releases on
     // exit, so `_ThreadHandle.join()` blocks until the target returns.
     // Pre-acquire on the parent thread's behalf.
@@ -1257,19 +1533,52 @@ fn spawn_python_worker(
         hs.ident.store(synth_id, Ordering::Release);
     }
 
-    // Channel-of-one for handing the per-thread `ThreadEntry` back
-    // to the worker once it's been built. Lets the worker mark
-    // `started` / `finished` on the same entry the parent registered,
-    // so `threading.enumerate()` and `Thread.is_alive()` see
-    // consistent state.
-    let entry_slot: Arc<parking_lot::Mutex<Option<Arc<ThreadEntry>>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let entry_slot_worker = entry_slot.clone();
+    // Registered before the worker can run, so `threading.enumerate()`
+    // and `Thread.is_alive()` see the entry it marks started and
+    // finished.
+    let entry = Arc::new(ThreadEntry::new(synth_id, thread_name, daemon, None));
+    entry.attach_join_lock(join_lock.clone());
+    let registry = thread_registry();
+    registry.register(entry.clone());
 
-    let worker_func = func;
-    let worker_lock = join_lock.clone();
-    let worker_handle = handle_state.clone();
-    let entry_name = thread_name.clone();
+    // The worker takes the GIL before its first touch of an object and
+    // keeps it through its last (its thread-local destructors included),
+    // so reference counts stay plain when the spawner holds it as well.
+    crate::sync::note_worker_spawn(crate::gil::current_thread_holds_gil());
+    UNREAPED_WORKERS.fetch_add(1, Ordering::SeqCst);
+    let job = Box::new(WorkerJob {
+        func,
+        positional,
+        kwargs_pairs,
+        daemon,
+        synth_id,
+        parent_fork,
+        join_lock,
+        handle_state,
+        entry: entry.clone(),
+    });
+
+    let pooled = pool_allowed();
+    if pooled {
+        let parked = idle_workers().pop();
+        if let Some(parked) = parked {
+            parked.give(job);
+            return Ok(synth_id);
+        }
+    }
+    // A new OS thread: one that parks between Python threads while the
+    // pool has room, else one that exits with this one.
+    let park = (pooled && POOLED_THREADS.fetch_add(1, Ordering::AcqRel) < POOL_MAX).then(|| {
+        Arc::new(ParkedWorker {
+            job: std::sync::Mutex::new(None),
+            wake: std::sync::Condvar::new(),
+            generation: POOL_GENERATION.load(Ordering::Acquire),
+        })
+    });
+    if pooled && park.is_none() {
+        POOLED_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+    let parks = park.is_some();
     // RFC 0039 (WS2/WS3): the per-worker reserve used to be 1 GiB,
     // matching the main thread. That made `test_queue`-style fan-outs
     // (CPython's `bigmemtest(size=50)` spawns 100 workers) fail with
@@ -1283,163 +1592,229 @@ fn spawn_python_worker(
     // deep recursion. A 64 MiB starting reserve keeps early-startup
     // segment churn low while letting hundreds of workers coexist.
     const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-                                                        // The worker clones and drops objects before it first takes the GIL.
-    crate::rc::revoke_refcount_bias();
-    let handle = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name(format!("weavepy-worker-{}", synth_id))
         .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            crate::vm_singletons::install_worker_thread_id(synth_id);
-            // RFC 0040 WS4: record this worker's pthread_t so
-            // `signal.pthread_kill(ident, sig)` can target it.
-            #[cfg(unix)]
-            super::signal_mod::register_current_thread_pthread(synth_id);
-            // The parent published this entry into the slot below
-            // before returning. Spin a few microseconds if we got here
-            // first (extremely unlikely because the parent holds the
-            // GIL until this worker can re-acquire it, but the slot
-            // read is cheap).
-            let entry = loop {
-                if let Some(e) = entry_slot_worker.lock().take() {
-                    break e;
-                }
-                std::thread::yield_now();
-            };
-            entry.mark_started();
-            // Acquire the process-wide GIL before touching any
-            // Python state -- building the worker's interpreter included
-            // (a fresh one, or a fork of the seed, populates and clones
-            // objects a peer's collection may be reading). Push onto the
-            // shared [`crate::gil::push_gil_guard`] stack so any builtin
-            // we call (e.g. `lock.acquire()`) can drop the GIL via
-            // `allow_threads_then` for the duration of the blocking
-            // section, then re-acquire on return.
-            let gil = crate::gil::global_gil();
-            crate::gil::push_gil_guard(gil.acquire());
-            let mut worker_interp = match parent_fork {
-                Some(fork) => {
-                    // Forked on the spawning thread; still install the
-                    // shared built-in type registry on *this* thread so
-                    // class statements the worker executes see the same
-                    // `TypeObject`s as the parent.
-                    crate::vm_singletons::install_seed_builtin_types();
-                    fork
-                }
-                None => match crate::vm_singletons::snapshot_interpreter() {
-                    Some(snap) => snap,
-                    None => crate::Interpreter::new(),
-                },
-            };
-            let call_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker_interp.call_object(worker_func.clone(), &positional, &kwargs_pairs)
-            }));
-            match call_result {
-                Ok(Err(err)) => {
-                    if !is_system_exit(&err) {
-                        // CPython's low-level `thread_run` routes an
-                        // uncaught worker exception through
-                        // `PyErr_FormatUnraisable("Exception ignored in
-                        // thread started by %R", func)` — i.e.
-                        // `sys.unraisablehook` with a `None` object, not
-                        // `threading.excepthook` (that's the high-level
-                        // `Thread._bootstrap`'s job, handled in Python).
-                        let func_repr = worker_interp
-                            .repr_object(&worker_func)
-                            .unwrap_or_else(|_| "<function>".to_owned());
-                        let err_msg = format!("Exception ignored in thread started by {func_repr}");
-                        worker_interp.write_unraisable_msg(
-                            &err,
-                            &Object::None,
-                            &err_msg,
-                            Some(&err_msg),
-                        );
-                    }
-                }
-                Ok(Ok(_)) => {}
-                Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("<non-string panic payload>");
-                    eprintln!("FATAL: panic in thread {entry_name}: {msg}");
-                }
+        .spawn(move || worker_thread(job, park));
+    match spawned {
+        // A pooled thread is never joined: it parks instead of exiting.
+        Ok(handle) if !parks => *entry.handle.lock() = Some(handle),
+        Ok(_) => {}
+        Err(e) => {
+            if parks {
+                POOLED_THREADS.fetch_sub(1, Ordering::AcqRel);
             }
-            // CPython deletes the terminating thread's tstate dict here,
-            // which drops that thread's slot in every `_thread._local`.
-            // Emulate it while we still hold the GIL so a foreign thread's
-            // `threading._DummyThread` is removed from `threading._active`
-            // (test_threading.test_foreign_thread). A panicking finalizer
-            // must not abort the worker, so isolate it.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker_interp.run_thread_local_death_cleanup(synth_id as i64);
-            }));
-            // Release the target and its arguments, then run the
-            // `__del__`s and weakref callbacks this worker queued on its
-            // *thread-local* pending queue — the target function's death
-            // included (test_thread.test__count waits on its weakref
-            // callback). A blocked pool handler thread — `_handle_results`
-            // parked in `outqueue.get()` — never reaches an eval-loop tick
-            // to drain its own queue, so without this flush an object whose
-            // last reference died on that thread would be freed with its
-            // `__del__` skipped. Drain while the GIL and the worker
-            // interpreter are both still live; isolate panics.
-            drop(worker_func);
-            drop(positional);
-            drop(kwargs_pairs);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker_interp.run_pending_finalizers();
-            }));
-            // Reap greenlets bound to this thread (the registry is
-            // process-global since RFC 0072 WS2 so unstarted greenlets can
-            // be adopted cross-thread; bodies bound here must be dropped
-            // while the GIL is still held — their frames/contexts pin
-            // Python objects).
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                super::greenlet_native::on_thread_teardown,
-            ));
-            // Release this worker's interpreter *while the GIL is still
-            // held*. Its snapshot pins a large shared object graph, and
-            // dropping it after the GIL is gone lets its `Arc` decrements
-            // race a peer thread's in-flight mark phase — which
-            // intermittently classified the peer's *live* suspended
-            // generators as garbage and closed them mid-`for` loop
-            // (test_threading.test_foreign_thread's `wait_threads_exit`).
-            drop(worker_interp);
-            crate::vm_singletons::clear_thread_python_tls();
-            // Drop the guard before marking finished so the parent's
-            // join (which blocks on the released join lock) sees the
-            // released GIL — without this the parent could re-acquire
-            // the GIL and find the worker still "running" even though
-            // its target has returned. Mark the handle done *before*
-            // releasing the lock so a thread waking from `join()`
-            // immediately observes `is_done()`.
-            let _ = crate::gil::pop_gil_guard();
-            // A daemon thread that reaches this point during interpreter
-            // finalization was forced out by the dispatch loop (CPython's
-            // `tstate_must_exit`: it would hang forever in `take_gil` and
-            // never run its handle's `set_done`). Keep the handle "running"
-            // so `Thread.is_alive()` stays true and `join()` raises
-            // `PythonFinalizationError`, as CPython 3.14 reports
-            // (test_threading.test_join_daemon_thread_in_finalization).
-            if let Some(hs) = &worker_handle {
-                if !(daemon && crate::vm_singletons::is_finalizing()) {
-                    hs.done.store(true, Ordering::Release);
-                }
-            }
-            entry.mark_finished();
-            let _ = worker_lock.release();
-            #[cfg(unix)]
-            super::signal_mod::unregister_thread_pthread(synth_id);
-            crate::vm_singletons::clear_worker_thread_id();
-        })
-        .map_err(|e| runtime_error(format!("failed to spawn thread: {}", e)))?;
-
-    let entry = Arc::new(ThreadEntry::new(synth_id, thread_name, daemon, handle));
-    entry.attach_join_lock(join_lock);
-    registry.register(entry.clone());
-    *entry_slot.lock() = Some(entry);
+            registry.unregister(synth_id);
+            UNREAPED_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            return Err(runtime_error(format!("failed to spawn thread: {}", e)));
+        }
+    }
     Ok(synth_id)
+}
+
+/// A worker OS thread's body: runs `job`, and with `park` (a pooled
+/// thread) waits for the next one with the GIL released after each.
+fn worker_thread(mut job: Box<WorkerJob>, park: Option<Arc<ParkedWorker>>) {
+    // (First, so that it is this thread's last thread-local to go: see
+    // the end of `run_worker_job`.)
+    crate::gil::arm_guard_stack();
+    crate::sync::note_vm_worker();
+    start_worker_job(&job);
+    // Acquire the process-wide GIL before touching any Python state --
+    // building the worker's interpreter included (a fresh one, or a fork
+    // of the seed, populates and clones objects a peer's collection may
+    // be reading). Push onto the shared [`crate::gil::push_gil_guard`]
+    // stack so any builtin we call (e.g. `lock.acquire()`) can drop the
+    // GIL via `allow_threads_then` for the duration of the blocking
+    // section, then re-acquire on return.
+    crate::gil::push_gil_guard(crate::gil::global_gil().acquire());
+    loop {
+        let (join_lock, reusable) = run_worker_job(job);
+        let park = match &park {
+            // A fork's child counts no thread from before it.
+            Some(park) if park.generation != POOL_GENERATION.load(Ordering::Acquire) => None,
+            Some(park) if reusable && pool_allowed() => Some(park),
+            // A thread whose state may not have been reset (a panic, a
+            // sub-interpreter left entered, C-API code) leaves the pool.
+            Some(_) => {
+                POOLED_THREADS.fetch_sub(1, Ordering::AcqRel);
+                None
+            }
+            None => None,
+        };
+        let Some(park) = park else {
+            // The guard stays on this thread's stack, and the GIL with
+            // it, until the thread's last thread-local is destroyed (the
+            // stack itself, armed first above): the caches its other
+            // thread-locals hold are objects, and their destructors run
+            // after this body returns. A joiner waits on the join lock
+            // with the GIL released and takes the GIL back once this
+            // thread is gone, so it finds the handle done either way:
+            // it is marked *before* the lock is released here.
+            let _ = join_lock.release();
+            return;
+        };
+        // Parked with the GIL released: past its last touch of an object
+        // until the next job, which a spawner holding the GIL hands over.
+        // The joiner, woken by the join lock, finds the GIL free. (The
+        // seed's type registry first: giving up the GIL reads one, and
+        // would build a registry of its own without it.)
+        crate::vm_singletons::install_seed_builtin_types();
+        job = crate::gil::allow_threads_then(|| {
+            idle_workers().push(park.clone());
+            let _ = join_lock.release();
+            let job = park.wait();
+            start_worker_job(&job);
+            job
+        });
+    }
+}
+
+/// A job's start on its OS thread, before the GIL is taken: the ids
+/// `_thread.get_ident()` and `signal.pthread_kill` see.
+fn start_worker_job(job: &WorkerJob) {
+    crate::vm_singletons::install_worker_thread_id(job.synth_id);
+    // RFC 0040 WS4: record this worker's pthread_t so
+    // `signal.pthread_kill(ident, sig)` can target it.
+    #[cfg(unix)]
+    super::signal_mod::register_current_thread_pthread(job.synth_id);
+    job.entry.mark_started();
+}
+
+/// Run one Python thread with the GIL held, and settle everything it
+/// leaves on this OS thread; the GIL stays held. Returns the join lock
+/// to release (the thread's handle is marked done already), and whether
+/// the OS thread may run another Python thread: nothing panicked (a
+/// reentrancy flag may be left set) and no sub-interpreter is left
+/// entered.
+fn run_worker_job(job: Box<WorkerJob>) -> (Arc<RealLock>, bool) {
+    let WorkerJob {
+        func: worker_func,
+        positional,
+        kwargs_pairs,
+        daemon,
+        synth_id,
+        parent_fork,
+        join_lock,
+        handle_state: worker_handle,
+        entry,
+    } = *job;
+    // The registry this OS thread holds from a Python thread it ran
+    // before (or adopted while parked) may not be the one this job's
+    // interpreter uses: start from none, as a new thread does.
+    crate::builtin_types::clear_thread_type_registry();
+    let mut worker_interp = match parent_fork {
+        Some(fork) => {
+            // Forked on the spawning thread; still install the
+            // shared built-in type registry on *this* thread so
+            // class statements the worker executes see the same
+            // `TypeObject`s as the parent.
+            crate::vm_singletons::install_seed_builtin_types();
+            fork
+        }
+        None => match crate::vm_singletons::snapshot_interpreter() {
+            Some(snap) => snap,
+            None => crate::Interpreter::new(),
+        },
+    };
+    let call_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker_interp.call_object(worker_func.clone(), &positional, &kwargs_pairs)
+    }));
+    let mut reusable = call_result.is_ok();
+    match call_result {
+        Ok(Err(err)) => {
+            if !is_system_exit(&err) {
+                // CPython's low-level `thread_run` routes an
+                // uncaught worker exception through
+                // `PyErr_FormatUnraisable("Exception ignored in
+                // thread started by %R", func)` — i.e.
+                // `sys.unraisablehook` with a `None` object, not
+                // `threading.excepthook` (that's the high-level
+                // `Thread._bootstrap`'s job, handled in Python).
+                let func_repr = worker_interp
+                    .repr_object(&worker_func)
+                    .unwrap_or_else(|_| "<function>".to_owned());
+                let err_msg = format!("Exception ignored in thread started by {func_repr}");
+                worker_interp.write_unraisable_msg(&err, &Object::None, &err_msg, Some(&err_msg));
+            }
+        }
+        Ok(Ok(_)) => {}
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("<non-string panic payload>");
+            eprintln!("FATAL: panic in thread {}: {msg}", entry.name);
+        }
+    }
+    // CPython deletes the terminating thread's tstate dict here,
+    // which drops that thread's slot in every `_thread._local`.
+    // Emulate it while we still hold the GIL so a foreign thread's
+    // `threading._DummyThread` is removed from `threading._active`
+    // (test_threading.test_foreign_thread). A panicking finalizer
+    // must not abort the worker, so isolate it.
+    reusable &= std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker_interp.run_thread_local_death_cleanup(synth_id as i64);
+    }))
+    .is_ok();
+    // Release the target and its arguments, then run the
+    // `__del__`s and weakref callbacks this worker queued on its
+    // *thread-local* pending queue — the target function's death
+    // included (test_thread.test__count waits on its weakref
+    // callback). A blocked pool handler thread — `_handle_results`
+    // parked in `outqueue.get()` — never reaches an eval-loop tick
+    // to drain its own queue, so without this flush an object whose
+    // last reference died on that thread would be freed with its
+    // `__del__` skipped. Drain while the GIL and the worker
+    // interpreter are both still live; isolate panics.
+    drop(worker_func);
+    drop(positional);
+    drop(kwargs_pairs);
+    reusable &= std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reset_python_thread_state();
+        worker_interp.run_pending_finalizers();
+    }))
+    .is_ok();
+    // Reap greenlets bound to this thread (the registry is
+    // process-global since RFC 0072 WS2 so unstarted greenlets can
+    // be adopted cross-thread; bodies bound here must be dropped
+    // while the GIL is still held — their frames/contexts pin
+    // Python objects).
+    reusable &= std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        super::greenlet_native::on_thread_teardown,
+    ))
+    .is_ok();
+    super::greenlet_native::reset_thread();
+    // Release this worker's interpreter *while the GIL is still
+    // held*. Its snapshot pins a large shared object graph, and
+    // dropping it after the GIL is gone lets its `Arc` decrements
+    // race a peer thread's in-flight mark phase — which
+    // intermittently classified the peer's *live* suspended
+    // generators as garbage and closed them mid-`for` loop
+    // (test_threading.test_foreign_thread's `wait_threads_exit`).
+    drop(worker_interp);
+    crate::vm_singletons::clear_thread_python_tls();
+    #[cfg(unix)]
+    super::signal_mod::unregister_thread_pthread(synth_id);
+    crate::vm_singletons::clear_worker_thread_id();
+    // A daemon thread that reaches this point during interpreter
+    // finalization was forced out by the dispatch loop (CPython's
+    // `tstate_must_exit`: it would hang forever in `take_gil` and
+    // never run its handle's `set_done`). Keep the handle "running"
+    // so `Thread.is_alive()` stays true and `join()` raises
+    // `PythonFinalizationError`, as CPython 3.14 reports
+    // (test_threading.test_join_daemon_thread_in_finalization).
+    if let Some(hs) = &worker_handle {
+        if !(daemon && crate::vm_singletons::is_finalizing()) {
+            hs.done.store(true, Ordering::Release);
+        }
+    }
+    entry.mark_finished();
+    (
+        join_lock,
+        reusable && !super::interpreters_mod::thread_in_subinterpreter(),
+    )
 }
 
 /// `True` if `err` is a `SystemExit`-shaped Python exception.
@@ -1583,9 +1958,14 @@ fn get_main_thread_ident(_args: &[Object]) -> Result<Object, RuntimeError> {
 /// WeavePy's analogue of CPython's `_PyThread_AfterFork`
 /// (`test_threading.test_is_alive_after_fork`).
 pub fn after_fork_in_child() {
+    reset_pool_after_fork_in_child();
     let surviving = main_thread_ident_now();
     MAIN_THREAD_IDENT.store(surviving, Ordering::Release);
-    for state in handle_registry().lock().values() {
+    for state in handle_registry()
+        .lock()
+        .values()
+        .filter_map(std::sync::Weak::upgrade)
+    {
         let id = state.ident.load(Ordering::Acquire);
         // ident 0 = an unstarted handle; leave it. The surviving thread's own
         // handle stays alive; everything else is now dead.
@@ -1617,10 +1997,27 @@ struct ThreadHandleState {
 /// instance dict as `_wp_hid`) to its shared state, so
 /// `start_joinable_thread` can wire a worker to a pre-constructed
 /// handle.
-fn handle_registry() -> &'static parking_lot::Mutex<HashMap<u64, Arc<ThreadHandleState>>> {
-    static REG: OnceLock<parking_lot::Mutex<HashMap<u64, Arc<ThreadHandleState>>>> =
+/// Every live handle's state by its `_wp_hid`. The handle object's own
+/// methods hold the state; the registry holds it weakly, so a handle that
+/// dies (with its `threading.Thread`) leaves nothing behind but an entry
+/// the next registration's sweep drops.
+fn handle_registry() -> &'static parking_lot::Mutex<HashMap<u64, std::sync::Weak<ThreadHandleState>>>
+{
+    static REG: OnceLock<parking_lot::Mutex<HashMap<u64, std::sync::Weak<ThreadHandleState>>>> =
         OnceLock::new();
     REG.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+/// Register `state` under `hid`, first sweeping out the entries of dead
+/// handles once the registry has doubled since the last sweep.
+fn register_handle(hid: u64, state: &Arc<ThreadHandleState>) {
+    static SWEEP_AT: AtomicUsize = AtomicUsize::new(64);
+    let mut reg = handle_registry().lock();
+    if reg.len() >= SWEEP_AT.load(Ordering::Relaxed) {
+        reg.retain(|_, w| w.strong_count() > 0);
+        SWEEP_AT.store((reg.len() * 2).max(64), Ordering::Relaxed);
+    }
+    reg.insert(hid, Arc::downgrade(state));
 }
 
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1651,7 +2048,7 @@ fn thread_handle_type() -> Rc<TypeObject> {
 /// from a handle the caller pre-created.
 fn make_thread_handle_object(state: Arc<ThreadHandleState>, ident: Object) -> Object {
     let hid = NEXT_HANDLE_ID.fetch_add(1, Ordering::AcqRel);
-    handle_registry().lock().insert(hid, state.clone());
+    register_handle(hid, &state);
 
     let dict = Rc::new(RefCell::new(DictData::default()));
 
@@ -1669,6 +2066,7 @@ fn make_thread_handle_object(state: Arc<ThreadHandleState>, ident: Object) -> Ob
             return Err(runtime_error("thread not started"));
         }
         if join_state.done.load(Ordering::Acquire) {
+            reap_workers(ident);
             return Ok(Object::None);
         }
         // Joining a thread from itself would deadlock; CPython's handle
@@ -1717,6 +2115,9 @@ fn make_thread_handle_object(state: Arc<ThreadHandleState>, ident: Object) -> Ob
                     }
                 }
             },
+        }
+        if join_state.done.load(Ordering::Acquire) {
+            reap_workers(ident);
         }
         Ok(Object::None)
     };
@@ -1775,7 +2176,10 @@ fn handle_state_of(obj: &Object) -> Option<Arc<ThreadHandleState>> {
             _ => return None,
         }
     };
-    handle_registry().lock().get(&hid).cloned()
+    handle_registry()
+        .lock()
+        .get(&hid)
+        .and_then(std::sync::Weak::upgrade)
 }
 
 /// `_thread._ThreadHandle()` — a fresh, unstarted handle.

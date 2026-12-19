@@ -56,6 +56,15 @@ fn observer_transition(was: bool, is: bool) {
     bump_observer_gen();
 }
 
+/// `tracemalloc` started (`on`) or stopped tracing. While it traces, code
+/// runs as under any other observer: on the general paths, whose
+/// allocation sites register what they build and whose frames are all on
+/// the spine a trace's traceback walks. Warm code's fast paths (lean
+/// activations, frameless leaves, compiled code) do neither.
+pub fn allocation_tracing_changed(on: bool) {
+    observer_transition(!on, on);
+}
+
 /// RFC 0061 (WS1a): monotonically bumped whenever any observer source —
 /// per-thread trace/profile hooks, the all-threads fallbacks, or a
 /// monitoring tool's event mask — changes. Hot paths cache derived
@@ -123,8 +132,8 @@ impl Default for ObserverSnapshot {
 }
 
 thread_local! {
-    static TRACE_HOOK: RefCell<Option<Object>> = const { RefCell::new(None) };
-    static PROFILE_HOOK: RefCell<Option<Object>> = const { RefCell::new(None) };
+    static TRACE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    static PROFILE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     static MONITORING_TOOLS: RefCell<MonitoringTools> = RefCell::new(MonitoringTools::new());
     /// Re-entrance guard. Set while inside any hook callout so a
     /// hook calling Python code (which itself triggers more events)
@@ -273,6 +282,16 @@ impl MonitoringTools {
         }
     }
 
+    /// Whether nothing was ever set: as [`Self::new`] makes it.
+    fn is_pristine(&self) -> bool {
+        self.tools.iter().all(Option::is_none)
+            && self.events.iter().all(|m| *m == 0)
+            && self.local_events.is_empty()
+            && self.disabled.is_empty()
+            && !self.legacy_branch.iter().any(|b| *b)
+            && self.callbacks.iter().flatten().all(Option::is_none)
+    }
+
     /// Union of every tool's active event mask — global and local.
     /// The dispatcher checks `(mask & EVENT_BIT) != 0` to know
     /// whether any tool wants this event before paying for the
@@ -404,6 +423,20 @@ pub fn set_profile_all_threads(hook: Object) {
     });
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no trace or profile function and no `sys.monitoring` tools, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    set_trace_hook(Object::None);
+    set_profile_hook(Object::None);
+    // (Most threads never touch `sys.monitoring`: no fresh 3 KB table.)
+    let used = MONITORING_TOOLS
+        .try_with(|cell| cell.try_borrow().map_or(true, |t| !t.is_pristine()))
+        .unwrap_or(false);
+    if used {
+        with_monitoring(|tools| *tools = MonitoringTools::new());
+    }
+}
+
 pub fn with_monitoring<R>(f: impl FnOnce(&mut MonitoringTools) -> R) -> R {
     MONITORING_TOOLS.with(|cell| {
         let mut tools = cell.borrow_mut();
@@ -460,6 +493,7 @@ fn any_observers_active_slow() -> bool {
         || ALL_TRACE_SET.load(Ordering::Acquire)
         || ALL_PROFILE_SET.load(Ordering::Acquire)
         || MONITORING_TOOLS.with(|cell| cell.borrow().union_mask() != 0)
+        || crate::stdlib::tracemalloc_real::is_tracking()
 }
 
 /// True when any audit hook is registered.

@@ -263,11 +263,11 @@ pub fn type_error(message: impl Into<String>) -> RuntimeError {
             );
         }
     }
-    RuntimeError::PyException(PyException::from_builtin("TypeError", message))
+    of_class(|bt| &bt.type_error, message)
 }
 
 pub fn value_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("ValueError", message))
+    of_class(|bt| &bt.value_error, message)
 }
 
 pub fn name_error(message: impl Into<String>) -> RuntimeError {
@@ -304,23 +304,81 @@ pub(crate) fn attribute_error_named_obj(
     name: &str,
     name_obj: Option<&Object>,
 ) -> RuntimeError {
+    attribute_error_named_memo(obj, name, name_obj, None)
+}
+
+/// [`attribute_error_named_obj`] with a message memo (see
+/// [`attribute_error_parts_memo`]).
+pub(crate) fn attribute_error_named_memo(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    memo: Option<&std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>>,
+) -> RuntimeError {
     // Built in one step (message, `args` and both fields): a failing
     // lookup under `getattr(o, n, default)` or `except AttributeError`
     // is a hot path.
     // (An instance's class name is borrowed, not copied.)
+    // A message kept for the receiver's class at its present version
+    // (which renaming the class moves) and the same name: reused.
+    let ver = match obj {
+        Object::Instance(inst) => inst.cls_raw().attr_version.get(),
+        _ => 0,
+    };
+    if ver != 0 {
+        let kept = memo.and_then(|m| {
+            let m = m.try_borrow().ok()?;
+            let (v, s) = m.as_ref()?;
+            let b = s.as_bytes();
+            (*v == ver
+                && b.len() > name.len() + 1
+                && b[b.len() - 1 - name.len()..b.len() - 1] == *name.as_bytes())
+            .then(|| s.clone())
+        });
+        if let Some(message) = kept {
+            return attribute_error_message(obj, name, name_obj, message);
+        }
+    }
     let cls = match obj {
         Object::Instance(inst) => Some(inst.cls()),
         _ => None,
     };
+    // (A class renamed by `C.__name__ = ...` keeps the new name in its
+    // dict, which `type`'s getset reads first, as the message does.)
+    // (The dict's key summary rules the name out without a probe.)
+    static NAME_HASH: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let renamed = cls.as_ref().and_then(|c| {
+        let hash = *NAME_HASH.get_or_init(|| crate::object::py_str_hash("__name__"));
+        let d = c.dict.try_borrow().ok()?;
+        if !d.may_hold_str_hash(hash) {
+            return None;
+        }
+        let key = crate::object::StrKeyHashed {
+            s: "__name__",
+            hash,
+        };
+        match d.get(&key) {
+            Some(Object::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    });
     let owned;
-    let type_name: &str = match &cls {
-        Some(c) if c.c_tp_name.get().is_none() => &c.name,
+    let type_name: &str = match (&cls, &renamed) {
+        (Some(c), Some(r)) if c.c_tp_name.get().is_none() => r,
+        (Some(c), None) if c.c_tp_name.get().is_none() => &c.name,
         _ => {
             owned = obj.type_name_owned();
             &owned
         }
     };
-    attribute_error_parts(obj, name, name_obj, type_name)
+    let message =
+        crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"]);
+    if ver != 0 {
+        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
+            *m = Some((ver, message.clone()));
+        }
+    }
+    attribute_error_message(obj, name, name_obj, message)
 }
 
 /// [`attribute_error_named`] whose message names the type `type_name`
@@ -338,13 +396,59 @@ pub(crate) fn attribute_error_parts(
     name_obj: Option<&Object>,
     type_name: &str,
 ) -> RuntimeError {
-    let message = crate::shared_value::SharedStr::concat(&[
-        "'",
-        type_name,
-        "' object has no attribute '",
-        name,
-        "'",
-    ]);
+    attribute_error_parts_memo(obj, name, name_obj, type_name, None)
+}
+
+/// The middle of an [`attribute_error_parts`] message.
+const NO_ATTRIBUTE: &str = "' object has no attribute '";
+
+/// Whether `m` is the [`attribute_error_parts`] message for `type_name`
+/// and `name`, byte for byte.
+fn attribute_message_is(m: &str, type_name: &str, name: &str) -> bool {
+    let (b, t, n) = (m.as_bytes(), type_name.len(), name.len());
+    b.len() == t + n + NO_ATTRIBUTE.len() + 2
+        && b[0] == b'\''
+        && b[b.len() - 1] == b'\''
+        && b[1..=t] == *type_name.as_bytes()
+        && b[1 + t..1 + t + NO_ATTRIBUTE.len()] == *NO_ATTRIBUTE.as_bytes()
+        && b[b.len() - 1 - n..b.len() - 1] == *name.as_bytes()
+}
+
+/// [`attribute_error_parts`] whose message is `memo`'s when that reads
+/// the same, and is kept there otherwise (a site that misses one name on
+/// one class formats the message once).
+pub(crate) fn attribute_error_parts_memo(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    type_name: &str,
+    memo: Option<&std::cell::RefCell<Option<(u64, crate::shared_value::SharedStr)>>>,
+) -> RuntimeError {
+    let kept = memo.and_then(|m| {
+        m.try_borrow()
+            .ok()?
+            .as_ref()
+            .filter(|(_, s)| attribute_message_is(s, type_name, name))
+            .map(|(_, s)| s.clone())
+    });
+    let message = kept.unwrap_or_else(|| {
+        let message =
+            crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"]);
+        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
+            *m = Some((0, message.clone()));
+        }
+        message
+    });
+    attribute_error_message(obj, name, name_obj, message)
+}
+
+/// The `AttributeError` for `name` missing on `obj`, with `message`.
+fn attribute_error_message(
+    obj: &Object,
+    name: &str,
+    name_obj: Option<&Object>,
+    message: crate::shared_value::SharedStr,
+) -> RuntimeError {
     let name_obj = match name_obj {
         Some(n @ Object::Str(s)) if &**s == name => n.clone(),
         _ => Object::from_str(name),
@@ -373,11 +477,11 @@ pub fn key_error_object(key: crate::object::Object) -> RuntimeError {
 }
 
 pub fn index_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("IndexError", message))
+    of_class(|bt| &bt.index_error, message)
 }
 
 pub fn zero_division_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("ZeroDivisionError", message))
+    of_class(|bt| &bt.zero_division_error, message)
 }
 
 /// `LookupError` — CPython raises this (not `ValueError`) for unknown
@@ -398,7 +502,7 @@ pub fn memory_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn overflow_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("OverflowError", message))
+    of_class(|bt| &bt.overflow_error, message)
 }
 
 /// `UnicodeEncodeError` carrying the canonical `(encoding, object, start,
@@ -457,7 +561,23 @@ pub fn recursion_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn stop_iteration() -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("StopIteration", ""))
+    of_class(|bt| &bt.stop_iteration, "")
+}
+
+/// An exception of the built-in class `class` picks, with `message` (none
+/// for an empty one): the common kinds' constructors, with no lookup of
+/// the class by name.
+#[inline]
+fn of_class(
+    class: impl FnOnce(
+        &crate::builtin_types::BuiltinTypes,
+    ) -> &crate::sync::Rc<crate::types::TypeObject>,
+    message: impl Into<String>,
+) -> RuntimeError {
+    let class = class(crate::builtin_types::builtin_types()).clone();
+    RuntimeError::PyException(PyException::new(
+        crate::builtin_types::make_exception_with_class(class, message),
+    ))
 }
 
 /// `StopAsyncIteration` (PEP 525) — raised by async iterators to
@@ -491,7 +611,7 @@ pub fn not_implemented_error(message: impl Into<String>) -> RuntimeError {
 }
 
 pub fn runtime_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::PyException(PyException::from_builtin("RuntimeError", message))
+    of_class(|bt| &bt.runtime_error, message)
 }
 
 pub fn assertion_error(message: impl Into<String>) -> RuntimeError {
@@ -822,6 +942,16 @@ pub fn io_error_to_py_named2(
         );
     }
     let errno = err.raw_os_error();
+    #[cfg(not(windows))]
+    if let Some(rt) = errno.and_then(|n| {
+        os_error_quick(
+            n,
+            filename.map(Object::from_str),
+            filename2.map(Object::from_str),
+        )
+    }) {
+        return rt;
+    }
     // CPython's `strerror` is the bare OS message; Rust appends a
     // " (os error N)" decoration we strip so the text matches CPython.
     let raw = err.to_string();
@@ -909,6 +1039,114 @@ pub fn io_error_to_py_named2(
     runtime
 }
 
+/// Bumped when `locale.setlocale` changes the process locale, so the
+/// per-thread `strerror` texts below are looked up again in the new
+/// language.
+#[cfg(not(windows))]
+static STRERROR_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Forget the cached `strerror` texts (the locale changed).
+#[cfg(unix)]
+pub(crate) fn forget_strerror_texts() {
+    STRERROR_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bare OS message for `errno` as a `str`, as CPython's `strerror`
+/// gives it: Rust's " (os error N)" decoration stripped. The text is
+/// kept per thread until the locale changes, so a raise that fails the
+/// same way again (a `stat` miss in a loop) neither formats nor
+/// translates it again.
+#[cfg(not(windows))]
+fn strerror_text(errno: i32) -> Object {
+    use std::cell::RefCell;
+    thread_local! {
+        static TEXTS: crate::gil::ReleaseUnderGil<RefCell<(u32, Vec<Option<Object>>)>> =
+            const { crate::gil::ReleaseUnderGil::new(RefCell::new((0, Vec::new()))) };
+    }
+    let generation = STRERROR_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    let slot = usize::try_from(errno).ok().filter(|&i| i < 256);
+    let cached = TEXTS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.0 != generation {
+            t.0 = generation;
+            t.1.clear();
+        }
+        slot.and_then(|i| t.1.get(i).cloned().flatten())
+    });
+    if let Some(text) = cached {
+        return text;
+    }
+    let raw = std::io::Error::from_raw_os_error(errno).to_string();
+    let text = Object::from_str(match raw.find(" (os error ") {
+        Some(i) => &raw[..i],
+        None => &raw,
+    });
+    if let Some(i) = slot {
+        TEXTS.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.0 == generation {
+                if t.1.len() <= i {
+                    t.1.resize(i + 1, None);
+                }
+                t.1[i] = Some(text.clone());
+            }
+        });
+    }
+    text
+}
+
+/// The `OSError` of a failed syscall whose errno names one of the
+/// common file subclasses, built with all of its fields in one step:
+/// `args == (errno, strerror)`, then `errno`, `strerror` and the
+/// filenames, the order the general path stores them in. `None` for
+/// any other errno (and for a second filename without a first), which
+/// takes the general path.
+#[cfg(not(windows))]
+fn os_error_quick(
+    errno: i32,
+    filename: Option<Object>,
+    filename2: Option<Object>,
+) -> Option<RuntimeError> {
+    use crate::sync::Rc;
+    use crate::types::{PyInstance, SlotStorage};
+    let bt = crate::builtin_types::builtin_types();
+    let class = if errno == libc::ENOENT {
+        bt.file_not_found_error.clone()
+    } else if errno == libc::ENOTDIR {
+        bt.not_a_directory_error.clone()
+    } else if errno == libc::EISDIR {
+        bt.is_a_directory_error.clone()
+    } else if errno == libc::EEXIST {
+        bt.file_exists_error.clone()
+    } else if errno == libc::EACCES || errno == libc::EPERM {
+        bt.permission_error.clone()
+    } else {
+        return None;
+    };
+    let strerror = strerror_text(errno);
+    let code = Object::Int(i64::from(errno));
+    let args = Object::new_tuple_array([code.clone(), strerror.clone()]);
+    let slots = match (filename, filename2) {
+        (None, None) => SlotStorage::exception(args, [("errno", code), ("strerror", strerror)]),
+        (Some(f), None) => SlotStorage::exception(
+            args,
+            [("errno", code), ("strerror", strerror), ("filename", f)],
+        ),
+        (Some(f), Some(f2)) => SlotStorage::exception(
+            args,
+            [
+                ("errno", code),
+                ("strerror", strerror),
+                ("filename", f),
+                ("filename2", f2),
+            ],
+        ),
+        (None, Some(_)) => return None,
+    };
+    let instance = Object::Instance(Rc::new(PyInstance::with_slots(class, slots)));
+    Some(RuntimeError::PyException(PyException::new(instance)))
+}
+
 /// Overwrite an already-built `OSError`'s `.filename` (and optionally
 /// `.filename2`) attribute with a specific object, *preserving its identity*.
 /// CPython's `path_error`/`path_error2` stash the exact `PyObject*` path
@@ -931,6 +1169,13 @@ fn set_oserror_filename_obj(rt: &mut RuntimeError, filename: Object, filename2: 
 /// path argument as `.filename`. `display` is the textual form used only for
 /// the `[Errno N] strerror: 'name'` message (unchanged from the string path).
 pub fn io_error_to_py_path(err: &std::io::Error, path: &Object, display: &str) -> RuntimeError {
+    #[cfg(not(windows))]
+    if let Some(rt) = err
+        .raw_os_error()
+        .and_then(|n| os_error_quick(n, Some(path.clone()), None))
+    {
+        return rt;
+    }
     let mut rt = io_error_to_py_named2(err, Some(display), None);
     set_oserror_filename_obj(&mut rt, path.clone(), None);
     rt

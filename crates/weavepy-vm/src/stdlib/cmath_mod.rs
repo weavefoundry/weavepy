@@ -762,6 +762,60 @@ fn float_obj(f: f64) -> Object {
     }
 }
 
+/// The unary functions' fast halves: the full body's result for an exact
+/// `complex`, `float` or `int` argument when the function meets no error
+/// (an error, and any other argument, declines to the full body).
+macro_rules! unary_fast {
+    ($($fast:ident => $f:ident),* $(,)?) => {
+        $(
+            fn $fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+                let [a] = args else {
+                    return None;
+                };
+                let z = match a {
+                    Object::Complex(c) => (c.real, c.imag),
+                    Object::Float(x) => (*x, 0.0),
+                    Object::Int(i) => (*i as f64, 0.0),
+                    _ => return None,
+                };
+                let (r, errno) = $f(z);
+                (errno == OK).then(|| Ok(Object::new_complex(r.0, r.1)))
+            }
+        )*
+    };
+}
+
+unary_fast! {
+    acos_fast => c_acos, acosh_fast => c_acosh, asin_fast => c_asin,
+    asinh_fast => c_asinh, atan_fast => c_atan, atanh_fast => c_atanh,
+    cos_fast => c_cos, cosh_fast => c_cosh, exp_fast => c_exp,
+    sin_fast => c_sin, sinh_fast => c_sinh, sqrt_fast => c_sqrt,
+    tan_fast => c_tan, tanh_fast => c_tanh,
+}
+
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 14] = [
+    ("acos", acos_fast),
+    ("acosh", acosh_fast),
+    ("asin", asin_fast),
+    ("asinh", asinh_fast),
+    ("atan", atan_fast),
+    ("atanh", atanh_fast),
+    ("cos", cos_fast),
+    ("cosh", cosh_fast),
+    ("exp", exp_fast),
+    ("sin", sin_fast),
+    ("sinh", sinh_fast),
+    ("sqrt", sqrt_fast),
+    ("tan", tan_fast),
+    ("tanh", tanh_fast),
+];
+
+/// The module's fast halves, which read their arguments and build a fresh
+/// result (see `pure_fast_half`).
+pub(crate) fn fast_halves() -> impl Iterator<Item = crate::leaf_builtins::Fast> {
+    FAST_HALVES.iter().map(|&(_, g)| g)
+}
+
 /// Register a unary complex -> complex worker under `name`.
 fn make_unary(name: &'static str, f: fn(Cx) -> (Cx, i32)) -> Object {
     Object::Builtin(Rc::new(BuiltinFn {
@@ -1028,6 +1082,12 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ("tanh", c_tanh),
         ] {
             d.insert(DictKey(Object::from_static(name)), make_unary(name, f));
+        }
+        // (Their fast halves, called in place by the dispatch loop.)
+        for (name, fast) in FAST_HALVES {
+            if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast(b, fast);
+            }
         }
 
         d.insert(

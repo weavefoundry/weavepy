@@ -13,6 +13,7 @@
 
 mod classes;
 mod encode;
+mod lanes;
 
 use crate::shared_value::{SharedSlice, SharedStr};
 use num_bigint::BigInt;
@@ -27,6 +28,19 @@ use crate::types::TypeObject;
 struct FunctionGuard {
     function: Weak<PyFunction>,
     code: Weak<CodeObject>,
+}
+
+/// Whether a guard that last proved all its functions at `proven` (a
+/// [`crate::rare_events::func_edits`] count) still has them unchanged: no
+/// function's code or defaults changed since. Such a guard checks only
+/// which functions its classes and tables hold, not each one's code.
+#[inline]
+fn proven_edits(proven: &std::sync::atomic::AtomicU64) -> (bool, u64) {
+    let edits = crate::rare_events::func_edits();
+    (
+        proven.load(std::sync::atomic::Ordering::Relaxed) == edits,
+        edits,
+    )
 }
 
 impl FunctionGuard {
@@ -46,6 +60,15 @@ impl FunctionGuard {
             return false;
         };
         Rc::as_ptr(function) == self.function.as_ptr() && self.holds_function(function)
+    }
+
+    /// Whether `value` is the guarded function, for a guard that proved
+    /// every function unchanged since the last function edit (see
+    /// [`proven_edits`]). (The guard's weak reference keeps the function's
+    /// allocation, so no other function can live at its address.)
+    #[inline]
+    fn is_same(&self, value: &Object) -> bool {
+        matches!(value, Object::Function(function) if Rc::as_ptr(function) == self.function.as_ptr())
     }
 
     /// Whether the guarded function is still alive and unchanged.
@@ -173,24 +196,58 @@ impl ImportGuard {
 struct LoadsInstances {
     imports: ImportGuard,
     pickle: ModuleFunctionsGuard,
+    /// `copyreg._reconstructor` and `_codecs.encode`, the two functions a
+    /// stream below protocol 3 calls with REDUCE for an instance and for
+    /// `bytes`.
+    reduce: Option<[ModuleFunctionsGuard; 2]>,
 }
 
 impl LoadsInstances {
     fn new(args: &[Object]) -> Option<Self> {
-        let [sys, builtins, pickle] = args else {
+        let [sys, builtins, pickle, rest @ ..] = args else {
             return None;
+        };
+        let reduce = match rest {
+            [copyreg, codecs] => (|| {
+                Some([
+                    ModuleFunctionsGuard::new(copyreg, &["_reconstructor"])?,
+                    ModuleFunctionsGuard::new(codecs, &["encode"])?,
+                ])
+            })(),
+            _ => None,
         };
         Some(Self {
             imports: ImportGuard::new(sys, builtins)?,
             pickle: ModuleFunctionsGuard::new(pickle, &["_getattribute"])?,
+            reduce,
         })
     }
 
     fn context(&self) -> Option<DecodeContext> {
         let modules = self.imports.modules()?;
-        self.pickle
-            .holds(&self.pickle.dict.upgrade()?.borrow())
-            .then_some(DecodeContext { modules })
+        let pickle = self.pickle.dict.upgrade()?;
+        let pickle = pickle.borrow();
+        if !self.pickle.holds(&pickle) {
+            return None;
+        }
+        let forward = compat_mappings(&pickle, ["NAME_MAPPING", "IMPORT_MAPPING"]);
+        // Each function still the one its module holds under its name, and
+        // the module still the one `sys.modules` lists.
+        let listed = |name: &str, guard: &ModuleFunctionsGuard| {
+            let Some(Some(Object::Module(module))) = classes::pure_get(&modules.borrow(), name)
+            else {
+                return false;
+            };
+            Rc::as_ptr(&module.dict) == guard.dict.as_ptr() && guard.holds(&module.dict.borrow())
+        };
+        let reduce = self.reduce.as_ref().is_some_and(|[copyreg, codecs]| {
+            listed("copyreg", copyreg) && listed("_codecs", codecs)
+        });
+        Some(DecodeContext {
+            modules,
+            forward,
+            reduce,
+        })
     }
 }
 
@@ -198,14 +255,27 @@ struct DumpsInstances {
     imports: ImportGuard,
     pickle: ModuleFunctionsGuard,
     copyreg: ModuleFunctionsGuard,
+    /// `copyreg._reduce_ex` and `_reconstructor` (an instance below
+    /// protocol 2) and `_codecs.encode` (`bytes` below protocol 3).
+    reduce: Option<[ModuleFunctionsGuard; 2]>,
 }
 
 impl DumpsInstances {
     fn new(args: &[Object]) -> Option<Self> {
-        let [sys, builtins, pickle, copyreg] = args else {
+        let [sys, builtins, pickle, copyreg, rest @ ..] = args else {
             return None;
         };
+        let reduce = match rest {
+            [codecs] => (|| {
+                Some([
+                    ModuleFunctionsGuard::new(copyreg, &["_reduce_ex", "_reconstructor"])?,
+                    ModuleFunctionsGuard::new(codecs, &["encode"])?,
+                ])
+            })(),
+            _ => None,
+        };
         Some(Self {
+            reduce,
             imports: ImportGuard::new(sys, builtins)?,
             pickle: ModuleFunctionsGuard::new(pickle, &["whichmodule", "_getattribute"])?,
             copyreg: ModuleFunctionsGuard::new(
@@ -242,11 +312,56 @@ impl DumpsInstances {
         if !extensions.borrow().is_empty() {
             return None;
         }
+        let reverse = compat_mappings(&pickle, ["REVERSE_NAME_MAPPING", "REVERSE_IMPORT_MAPPING"]);
+        // The function `name` of the module `sys.modules` lists as
+        // `module`, when both are the guarded ones.
+        let listed = |module: &str, guard: &ModuleFunctionsGuard, name: &str| -> Option<Object> {
+            let Object::Module(found) = classes::pure_get(&modules.borrow(), module)?? else {
+                return None;
+            };
+            let dict = found.dict.borrow();
+            if Rc::as_ptr(&found.dict) != guard.dict.as_ptr() || !guard.holds(&dict) {
+                return None;
+            }
+            classes::pure_get(&dict, name)?
+        };
+        let (mut reconstructor, mut encode) = (None, None);
+        if let Some([copyreg, codecs]) = &self.reduce {
+            reconstructor = listed("copyreg", copyreg, "_reconstructor");
+            // (The pickler calls `codecs.encode`, which must be the
+            // function `_codecs` holds.)
+            encode = listed("_codecs", codecs, "encode").filter(|encode| {
+                let Some(Some(Object::Module(codecs))) = classes::pure_get(&pickle, "codecs")
+                else {
+                    return false;
+                };
+                let held = classes::pure_get(&codecs.dict.borrow(), "encode");
+                matches!(held, Some(Some(held)) if held.is_same(encode))
+            });
+        }
         Some(encode::InstanceContext {
             modules,
             dispatch_table,
+            reverse,
+            reconstructor,
+            encode,
         })
     }
+}
+
+/// Two of `_compat_pickle`'s mapping dictionaries, read through the
+/// `pickle` module's own reference to that module (`pickle`: its
+/// namespace). `None` when either isn't a plain dictionary there.
+fn compat_mappings(pickle: &DictData, names: [&str; 2]) -> Option<[Rc<RefCell<DictData>>; 2]> {
+    let Object::Module(compat) = classes::pure_get(pickle, "_compat_pickle")?? else {
+        return None;
+    };
+    let compat = compat.dict.borrow();
+    let get = |name: &str| match classes::pure_get(&compat, name)?? {
+        Object::Dict(mapping) => Some(mapping),
+        _ => None,
+    };
+    Some([get(names[0])?, get(names[1])?])
 }
 
 struct UnpicklerGuard {
@@ -257,6 +372,10 @@ struct UnpicklerGuard {
     find_class: Option<FunctionGuard>,
     dispatch: Weak<RefCell<DictData>>,
     entries: Vec<(u8, FunctionGuard)>,
+    /// The function-edit count at which every guarded function last held.
+    proven: std::sync::atomic::AtomicU64,
+    /// The dispatch table's mutation stamp when its entries last matched.
+    dispatch_stamp: std::sync::atomic::AtomicU64,
 }
 
 impl UnpicklerGuard {
@@ -286,11 +405,13 @@ impl UnpicklerGuard {
                 .and_then(|function| FunctionGuard::new(&function)),
             dispatch: Rc::downgrade(&dispatch),
             entries,
+            proven: std::sync::atomic::AtomicU64::new(u64::MAX),
+            dispatch_stamp: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
     fn matches_class(&self, class: &Rc<TypeObject>) -> bool {
-        Rc::as_ptr(class) == self.class.as_ptr() && class.attr_version.get() == self.version
+        Rc::as_ptr(class) == self.class.as_ptr() && class.attr_version.peek() == self.version
     }
 
     /// Whether the functions that a stream of `opcodes` would run are still
@@ -300,12 +421,76 @@ impl UnpicklerGuard {
     /// bases advances) proves that `__init__`, `load`, and `find_class`
     /// still resolve to the guarded functions.
     fn holds(&self, opcodes: &Opcodes) -> bool {
+        // (STACK_GLOBAL and GLOBAL need a guarded `find_class` either way.)
+        let global = opcodes.contains(STACK_GLOBAL) || opcodes.contains(GLOBAL);
+        if global && self.find_class.is_none() {
+            return false;
+        }
+        let (proven, edits) = proven_edits(&self.proven);
+        // (A table whose entries changed may still hold every function
+        // this stream runs.)
+        if proven && self.same_dispatch(true, |guard, value| guard.is_same(value)) {
+            return true;
+        }
+        // Every function checked at once proves them all until the next
+        // function edit; otherwise only the ones this stream runs count.
+        if self.init.holds_live()
+            && self.load.holds_live()
+            && self
+                .find_class
+                .as_ref()
+                .is_none_or(FunctionGuard::holds_live)
+            && self.same_dispatch(false, FunctionGuard::holds)
+        {
+            self.proven
+                .store(edits, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        self.holds_for(opcodes)
+    }
+
+    /// The dispatch table still maps the guarded opcodes, in order, to
+    /// functions `same` accepts. With `proven`, an unchanged table (its
+    /// mutation stamp the one it had when its entries last matched) is
+    /// taken as it is.
+    fn same_dispatch(&self, proven: bool, same: impl Fn(&FunctionGuard, &Object) -> bool) -> bool {
+        let Some(dispatch) = self.dispatch.upgrade() else {
+            return false;
+        };
+        let dispatch = dispatch.borrow();
+        let stamp = dispatch.mutation_stamp();
+        if proven
+            && stamp
+                == self
+                    .dispatch_stamp
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        let holds = dispatch.len() == self.entries.len()
+            && dispatch
+                .iter()
+                .zip(&self.entries)
+                .all(|((key, value), (opcode, guard))| {
+                    matches!(key.0, Object::Int(current) if current == i64::from(*opcode))
+                        && same(guard, value)
+                });
+        if holds {
+            self.dispatch_stamp
+                .store(stamp, std::sync::atomic::Ordering::Relaxed);
+        }
+        holds
+    }
+
+    /// [`Self::holds`] checked for only the functions a stream of
+    /// `opcodes` runs.
+    fn holds_for(&self, opcodes: &Opcodes) -> bool {
         if !self.init.holds_live() || !self.load.holds_live() {
             return false;
         }
-        // STACK_GLOBAL is the only supported instruction that calls a
-        // method outside the dispatch table.
-        if opcodes.contains(STACK_GLOBAL)
+        // STACK_GLOBAL and GLOBAL are the only supported instructions that
+        // call a method outside the dispatch table.
+        if (opcodes.contains(STACK_GLOBAL) || opcodes.contains(GLOBAL))
             && !self
                 .find_class
                 .as_ref()
@@ -354,11 +539,211 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     }));
     crate::descr_registry::register_module(&factory, "_weave_pickle");
     dict.insert(DictKey(Object::from_static("make_dumps")), factory);
+    let factory = Object::Builtin(Rc::new(BuiltinFn {
+        name: "make_front",
+        binds_instance: false,
+        call: Box::new(make_front),
+        call_kw: None,
+    }));
+    crate::descr_registry::register_module(&factory, "_weave_pickle");
+    dict.insert(DictKey(Object::from_static("make_front")), factory);
+    let factory = Object::Builtin(Rc::new(BuiltinFn {
+        name: "make_lane",
+        binds_instance: false,
+        call: Box::new(lanes::make_lane),
+        call_kw: None,
+    }));
+    crate::descr_registry::register_module(&factory, "_weave_pickle");
+    dict.insert(DictKey(Object::from_static("make_lane")), factory);
     Rc::new(PyModule {
         name: "_weave_pickle".to_owned(),
         filename: None,
         dict: Rc::new(RefCell::new(dict)),
     })
+}
+
+/// `make_front(kind, native, cls, full, rest[, aux])`: `_pickle.dumps`
+/// (`kind` "dumps"), `_pickle.loads` ("loads"), `_pickle.dump` ("dump")
+/// or `_pickle.load` ("load") as a built-in function, as CPython's are. A call the native `try_dumps`/`try_loads` (`native`, made
+/// for the pickler or unpickler class `cls`) encodes or decodes returns its
+/// result with no Python frame; one it declines runs the Python function
+/// `rest` (the same signature, without the native attempt), and a call it
+/// can't read the arguments of runs `full` (which reports them). The
+/// functions are held weakly, as the guards hold theirs, so no reference
+/// cycle hides in the closure; the module keeps them.
+fn make_front(args: &[Object]) -> Result<Object, RuntimeError> {
+    let (args, aux) = match args {
+        [args @ .., Object::Function(aux)] if args.len() == 5 => (args, Some(aux)),
+        args => (args, None),
+    };
+    let [Object::Str(kind), Object::Builtin(native), Object::Type(cls), Object::Function(full), Object::Function(rest)] =
+        args
+    else {
+        return Ok(Object::None);
+    };
+    let loads = match kind.as_ref() {
+        "dumps" => false,
+        "loads" => true,
+        // `dump` and `load`: the file's side too (see `lanes::FileFront`).
+        "dump" | "load" => {
+            let loads = kind.as_ref() == "load";
+            let front = Rc::new(lanes::FileFront {
+                loads,
+                ascii: Object::from_static("ASCII"),
+                strict: Object::from_static("strict"),
+                native: native.clone(),
+                cls: Rc::downgrade(cls),
+                full: Rc::downgrade(full),
+                rest: Rc::downgrade(rest),
+                aux: aux.map(Rc::downgrade),
+            });
+            let kw = front.clone();
+            let b = Object::Builtin(Rc::new(BuiltinFn {
+                name: if loads { "load" } else { "dump" },
+                binds_instance: false,
+                call: Box::new(move |a: &[Object]| front.call(a, &[])),
+                call_kw: Some(Box::new(move |a: &[Object], k: &[(String, Object)]| {
+                    kw.call(a, k)
+                })),
+            }));
+            crate::descr_registry::register_module(&b, "_pickle");
+            return Ok(b);
+        }
+        _ => return Ok(Object::None),
+    };
+    let front = Rc::new(Front {
+        loads,
+        ascii: Object::from_static("ASCII"),
+        strict: Object::from_static("strict"),
+        native: native.clone(),
+        cls: Rc::downgrade(cls),
+        full: Rc::downgrade(full),
+        rest: Rc::downgrade(rest),
+    });
+    let kw = front.clone();
+    let b = Object::Builtin(Rc::new(BuiltinFn {
+        name: if loads { "loads" } else { "dumps" },
+        binds_instance: false,
+        call: Box::new(move |a: &[Object]| front.call(a, &[])),
+        call_kw: Some(Box::new(move |a: &[Object], k: &[(String, Object)]| {
+            kw.call(a, k)
+        })),
+    }));
+    crate::descr_registry::register_module(&b, "_pickle");
+    Ok(b)
+}
+
+struct Front {
+    loads: bool,
+    /// `loads`'s default `encoding` and `errors`, made once.
+    ascii: Object,
+    strict: Object,
+    native: Rc<BuiltinFn>,
+    cls: Weak<TypeObject>,
+    full: Weak<PyFunction>,
+    rest: Weak<PyFunction>,
+}
+
+impl Front {
+    fn call(&self, args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+        let Some(cls) = self.cls.upgrade() else {
+            return self.fall_back(&self.full, args, kwargs);
+        };
+        let result = if self.loads {
+            self.loads_args(args, kwargs, cls)
+                .map(|a| (self.native.call)(&a))
+        } else {
+            Self::dumps_args(args, kwargs, cls).map(|a| (self.native.call)(&a))
+        };
+        let Some(result) = result else {
+            return self.fall_back(&self.full, args, kwargs);
+        };
+        match (result?, self.loads) {
+            (Object::None, _) => self.fall_back(&self.rest, args, kwargs),
+            (Object::Tuple(t), true) if t.len() == 1 => Ok(t[0].clone()),
+            (Object::Tuple(_), true) => self.fall_back(&self.rest, args, kwargs),
+            (encoded, _) => Ok(encoded),
+        }
+    }
+
+    /// `try_dumps`'s arguments for `dumps(obj, protocol=None, *,
+    /// fix_imports=True, buffer_callback=None)`: a `bool` flag and no
+    /// buffer callback only.
+    fn dumps_args(
+        args: &[Object],
+        kwargs: &[(String, Object)],
+        cls: Rc<TypeObject>,
+    ) -> Option<[Object; 5]> {
+        let (obj, mut protocol) = match args {
+            [obj] => (obj, None),
+            [obj, protocol] => (obj, Some(protocol.clone())),
+            _ => return None,
+        };
+        let mut fix_imports = Object::Bool(true);
+        for (name, value) in kwargs {
+            match name.as_str() {
+                "protocol" if protocol.is_none() => protocol = Some(value.clone()),
+                "fix_imports" if matches!(value, Object::Bool(_)) => fix_imports = value.clone(),
+                "buffer_callback" if matches!(value, Object::None) => {}
+                _ => return None,
+            }
+        }
+        Some([
+            obj.clone(),
+            Object::Type(cls),
+            protocol.unwrap_or(Object::None),
+            fix_imports,
+            Object::None,
+        ])
+    }
+
+    /// `try_loads`'s arguments for `loads(data, /, *, fix_imports=True,
+    /// encoding="ASCII", errors="strict", buffers=None)`.
+    fn loads_args(
+        &self,
+        args: &[Object],
+        kwargs: &[(String, Object)],
+        cls: Rc<TypeObject>,
+    ) -> Option<[Object; 6]> {
+        let [data] = args else {
+            return None;
+        };
+        let mut fix_imports = Object::Bool(true);
+        let mut encoding = self.ascii.clone();
+        let mut errors = self.strict.clone();
+        for (name, value) in kwargs {
+            match (name.as_str(), value) {
+                ("fix_imports", Object::Bool(_)) => fix_imports = value.clone(),
+                ("encoding", Object::Str(_)) => encoding = value.clone(),
+                ("errors", Object::Str(_)) => errors = value.clone(),
+                ("buffers", Object::None) => {}
+                _ => return None,
+            }
+        }
+        Some([
+            data.clone(),
+            Object::Type(cls),
+            fix_imports,
+            encoding,
+            errors,
+            Object::None,
+        ])
+    }
+
+    fn fall_back(
+        &self,
+        f: &Weak<PyFunction>,
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        let f = f
+            .upgrade()
+            .ok_or_else(|| crate::error::type_error("the pickle module was torn down"))?;
+        let ptr = crate::vm_singletons::current_interpreter_ptr()
+            .ok_or_else(|| crate::error::type_error("no active interpreter"))?;
+        // SAFETY: published by the enclosing VM frame on this thread.
+        unsafe { &mut *ptr }.call_object(Object::Function(f), args, kwargs)
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -378,7 +763,13 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
         name: "try_loads",
         binds_instance: false,
         call: Box::new(move |args| {
-            let [data, Object::Type(class), Object::Bool(_), Object::Str(encoding), Object::Str(errors), Object::None] =
+            // (A seventh argument, `True`: the memo comes back too, for an
+            // unpickler object.)
+            let (args, keep_memo) = match args {
+                [args @ .., Object::Bool(keep)] if args.len() == 6 => (args, *keep),
+                args => (args, false),
+            };
+            let [data, Object::Type(class), Object::Bool(fix_imports), Object::Str(encoding), Object::Str(errors), Object::None] =
                 args
             else {
                 return Ok(Object::None);
@@ -393,14 +784,32 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
             // request to use the existing unpickler.
             let context = || instances.as_ref()?.context();
             let decoded = match data {
-                Object::Bytes(data) => decode(data, |opcodes| guard.holds(opcodes), &context),
+                Object::Bytes(data) => decode_for(
+                    data,
+                    |opcodes| guard.holds(opcodes),
+                    &context,
+                    keep_memo,
+                    *fix_imports,
+                ),
                 // Decoding runs no Python code, so the borrow is safe.
-                Object::ByteArray(data) => {
-                    decode(&data.borrow(), |opcodes| guard.holds(opcodes), &context)
-                }
+                Object::ByteArray(data) => decode_for(
+                    &data.borrow(),
+                    |opcodes| guard.holds(opcodes),
+                    &context,
+                    keep_memo,
+                    *fix_imports,
+                ),
                 _ => None,
             };
-            Ok(decoded.map_or(Object::None, |value| Object::new_tuple_array([value])))
+            Ok(match decoded {
+                None => Object::None,
+                Some((value, memo)) if keep_memo => {
+                    let memo = Object::new_list(memo);
+                    crate::gc_trace::track(&memo);
+                    Object::new_tuple_array([value, memo])
+                }
+                Some((value, _)) => Object::new_tuple_array([value]),
+            })
         }),
         call_kw: None,
     })))
@@ -428,13 +837,15 @@ impl ClassFunctionsGuard {
         })
     }
 
-    fn holds(&self) -> bool {
+    /// The class is unchanged; with `proven` (see [`proven_edits`]) its
+    /// functions' code and defaults are taken as unchanged too.
+    fn holds_with(&self, proven: bool) -> bool {
         // An unchanged version proves the class holds the same functions;
         // each one's code and defaults can still change in place.
         self.class.strong_count() > 0
             // SAFETY: a live strong count keeps the class allocated.
-            && unsafe { &*self.class.as_ptr() }.attr_version.get() == self.version
-            && self.functions.iter().all(FunctionGuard::holds_live)
+            && unsafe { &*self.class.as_ptr() }.attr_version.peek() == self.version
+            && (proven || self.functions.iter().all(FunctionGuard::holds_live))
     }
 }
 
@@ -456,16 +867,20 @@ impl DumpDescriptorGuard {
         })
     }
 
-    fn holds(&self, value: &Object) -> bool {
+    fn holds(&self, value: &Object, proven: bool) -> bool {
         let Object::Instance(instance) = value else {
             return false;
         };
         Rc::as_ptr(instance) == self.instance.as_ptr()
             && Rc::as_ptr(&instance.class.borrow()) == self.class.class.as_ptr()
-            && self.class.holds()
-            && instance
-                .slot_get("_func")
-                .is_some_and(|f| self.function.holds(&f))
+            && self.class.holds_with(proven)
+            && instance.slot_get("_func").is_some_and(|f| {
+                if proven {
+                    self.function.is_same(&f)
+                } else {
+                    self.function.holds(&f)
+                }
+            })
     }
 }
 
@@ -475,6 +890,10 @@ struct PicklerGuard {
     dump: DumpDescriptorGuard,
     dispatch: Weak<RefCell<DictData>>,
     entries: Vec<(Weak<TypeObject>, FunctionGuard)>,
+    /// The function-edit count at which every guarded function last held.
+    proven: std::sync::atomic::AtomicU64,
+    /// The dispatch table's mutation stamp when its entries last matched.
+    dispatch_stamp: std::sync::atomic::AtomicU64,
 }
 
 impl PicklerGuard {
@@ -504,30 +923,62 @@ impl PicklerGuard {
             dump: DumpDescriptorGuard::new(&class.lookup("dump")?)?,
             dispatch: Rc::downgrade(&dispatch),
             entries,
+            proven: std::sync::atomic::AtomicU64::new(u64::MAX),
+            dispatch_stamp: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
     fn holds(&self, class: &Rc<TypeObject>) -> bool {
+        let (proven, edits) = proven_edits(&self.proven);
         if Rc::as_ptr(class) != self.class.as_ptr()
-            || !self.hierarchy.iter().all(ClassFunctionsGuard::holds)
-            || !class
-                .lookup("dump")
-                .is_some_and(|value| self.dump.holds(&value))
+            || !self.hierarchy.iter().all(|guard| guard.holds_with(proven))
         {
+            return false;
+        }
+        // (With the whole hierarchy unchanged, `dump` resolves to the
+        // guarded descriptor; its `_func` can still be reassigned.)
+        let dump = if proven {
+            self.dump.instance.upgrade().map(Object::Instance)
+        } else {
+            class.lookup("dump")
+        };
+        if !dump.is_some_and(|value| self.dump.holds(&value, proven)) {
             return false;
         }
         let Some(dispatch) = self.dispatch.upgrade() else {
             return false;
         };
         let dispatch = dispatch.borrow();
-        dispatch.len() == self.entries.len()
+        let stamp = dispatch.mutation_stamp();
+        if proven
+            && stamp
+                == self
+                    .dispatch_stamp
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        let holds = dispatch.len() == self.entries.len()
             && dispatch
                 .iter()
                 .zip(&self.entries)
                 .all(|((key, value), (kind, function))| {
                     matches!(&key.0, Object::Type(current) if Rc::as_ptr(current) == kind.as_ptr())
-                        && function.holds(value)
-                })
+                        && if proven {
+                            function.is_same(value)
+                        } else {
+                            function.holds(value)
+                        }
+                });
+        if holds {
+            self.dispatch_stamp
+                .store(stamp, std::sync::atomic::Ordering::Relaxed);
+            if !proven {
+                self.proven
+                    .store(edits, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        holds
     }
 }
 
@@ -546,28 +997,52 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
         name: "try_dumps",
         binds_instance: false,
         call: Box::new(move |args| {
-            let [value, Object::Type(class), protocol, Object::Bool(_), Object::None] = args else {
+            // (Two more arguments for a pickler object: whether the memo
+            // comes back too, and the pickler's own `dispatch_table`.)
+            let (args, export, table) = match args {
+                [args @ .., Object::Bool(export), table] if args.len() == 5 => {
+                    let table = match table {
+                        Object::None => None,
+                        Object::Dict(table) => Some(table.clone()),
+                        _ => return Ok(Object::None),
+                    };
+                    (args, *export, table)
+                }
+                args => (args, false, None),
+            };
+            let [value, Object::Type(class), protocol, Object::Bool(fix_imports), Object::None] =
+                args
+            else {
                 return Ok(Object::None);
             };
             let protocol = match protocol {
                 Object::None => 5,
                 Object::Int(value) if *value < 0 => 5,
-                Object::Int(4) => 4,
-                Object::Int(5) => 5,
+                Object::Int(value @ 0..=5) => *value as u8,
                 _ => return Ok(Object::None),
             };
             if !guard.holds(class) {
                 return Ok(Object::None);
             }
             let context = || instances.as_ref()?.context();
-            Ok(encode::encode(value, protocol, &context)
-                .map_or(Object::None, |data| Object::Bytes(SharedSlice::from(data))))
+            Ok(
+                match encode::encode_for(value, protocol, *fix_imports, &context, export, table) {
+                    None => Object::None,
+                    Some((data, memo)) if export => {
+                        let memo = Object::new_list(memo);
+                        crate::gc_trace::track(&memo);
+                        Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
+                    }
+                    Some((data, _)) => Object::Bytes(SharedSlice::from(data)),
+                },
+            )
         }),
         call_kw: None,
     })))
 }
 
 const STACK_GLOBAL: u8 = 0x93;
+const GLOBAL: u8 = b'c';
 const NEWOBJ: u8 = 0x81;
 const BUILD: u8 = b'b';
 /// The deepest container nesting that is decoded natively.
@@ -576,6 +1051,13 @@ const MAX_DEPTH: u32 = 128;
 /// `sys.modules`, produced on demand once a stream names a class.
 struct DecodeContext {
     modules: Rc<RefCell<DictData>>,
+    /// `_compat_pickle`'s `NAME_MAPPING` and `IMPORT_MAPPING`, by which a
+    /// stream below protocol 3 renames a Python 2 class under
+    /// `fix_imports`.
+    forward: Option<[Rc<RefCell<DictData>>; 2]>,
+    /// Whether `copyreg._reconstructor` and `_codecs.encode` are the
+    /// functions the engine stands in for.
+    reduce: bool,
 }
 
 /// Push `$value` (with node number `$node`, by default [`LEAF`]) onto the
@@ -684,6 +1166,32 @@ impl<'a> Reader<'a> {
         Some(u32::from_le_bytes(self.read(4)?.try_into().ok()?))
     }
 
+    /// Whether the stream continues with the BINPUT of memo slot `slot`.
+    #[inline(always)]
+    fn next_put(&self, slot: usize) -> bool {
+        self.limit - self.pos >= 2
+            && self.data.get(self.pos) == Some(&b'q')
+            && self.data.get(self.pos + 1).copied().map(usize::from) == Some(slot)
+    }
+
+    /// A text instruction's argument: the bytes up to the next newline,
+    /// which the read passes.
+    fn line(&mut self) -> Option<&'a [u8]> {
+        let rest = self.data.get(self.pos..self.limit)?;
+        let end = rest.iter().position(|&byte| byte == b'\n')?;
+        self.pos += end + 1;
+        rest.get(..end)
+    }
+
+    /// A text instruction's memo slot: plain decimal digits.
+    fn slot_line(&mut self) -> Option<usize> {
+        let line = self.line()?;
+        if line.is_empty() || line.len() > 9 || !line.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(line).ok()?.parse().ok()
+    }
+
     fn size64(&mut self) -> Option<usize> {
         usize::try_from(u64::from_le_bytes(self.read(8)?.try_into().ok()?)).ok()
     }
@@ -778,6 +1286,22 @@ const CLASS: NodeId = NodeId::MAX;
 /// The node number of a memo slot whose container's storage moved into an
 /// instance. Reading it returns to the full unpickler.
 const SPENT: NodeId = NodeId::MAX - 1;
+/// The node number of a function REDUCE may call, its value an `int` that
+/// says which: [`ENCODE`] or [`RECONSTRUCTOR`].
+const CALLABLE: NodeId = NodeId::MAX - 2;
+/// The node number of a built-in type a stream names: `object`, as
+/// `_reconstructor`'s base, or `bytes`, called for an empty one.
+const BASE: NodeId = NodeId::MAX - 3;
+/// The node number of `_reconstructor`'s arguments `(cls, object, None)`,
+/// its value the class.
+const RECON: NodeId = NodeId::MAX - 4;
+/// The first node number that stands for something other than a value the
+/// result may hold.
+const FIRST_MARK: NodeId = RECON;
+/// `_codecs.encode`, as a [`CALLABLE`]'s value.
+const ENCODE: i64 = 1;
+/// `copyreg._reconstructor`, as a [`CALLABLE`]'s value.
+const RECONSTRUCTOR: i64 = 2;
 /// [`Node::memo`] for a container that no memo slot holds.
 const UNMEMOIZED: u32 = u32::MAX;
 /// [`Node::memo`] for a container that more than one memo slot holds.
@@ -860,6 +1384,111 @@ struct Decoder<'c> {
     /// creation order. Those the result can reach join the cycle collector
     /// once the stream is accepted.
     containers: Vec<Object>,
+    /// The caller takes the memo with the result (an unpickler object, whose
+    /// memo later loads read): every slot keeps its value, so no state
+    /// gives its storage away.
+    keep_memo: bool,
+    /// The stream's protocol: its PROTO header's, or 0 without one.
+    proto: u8,
+    /// `fix_imports`, which renames a class a stream below protocol 3
+    /// names.
+    fix_imports: bool,
+}
+
+/// INT's or LONG's argument as the pickler writes it: plain decimal digits
+/// with an optional minus sign. (`int(text, 0)` reads more spellings, which
+/// stay with the full unpickler, as does a number past the default limit
+/// on digits.)
+fn decimal(line: &[u8]) -> Option<Object> {
+    let digits = line.strip_prefix(b"-").unwrap_or(line);
+    if digits.is_empty()
+        || digits.len() > 4300
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(Object::Int(value));
+    }
+    Some(Object::int_from_bigint(text.parse::<BigInt>().ok()?))
+}
+
+/// FLOAT's argument as the pickler writes it (`repr` of a float).
+fn float_line(line: &[u8]) -> Option<f64> {
+    match line {
+        b"inf" => return Some(f64::INFINITY),
+        b"-inf" => return Some(f64::NEG_INFINITY),
+        b"nan" => return Some(f64::NAN),
+        _ => {}
+    }
+    let plain =
+        |byte: &u8| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.' | b'e' | b'E');
+    if line.is_empty() || !line.iter().all(plain) {
+        return None;
+    }
+    std::str::from_utf8(line).ok()?.parse().ok()
+}
+
+/// UNICODE's argument, in the `raw-unicode-escape` form the pickler
+/// writes: Latin-1 bytes, and `\uXXXX` or `\UXXXXXXXX` for everything else
+/// (a backslash and a newline included). Another use of a backslash, or a
+/// surrogate, stays with the full unpickler.
+fn raw_unicode(line: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    out.try_reserve(line.len()).ok()?;
+    let mut rest = line;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte != b'\\' {
+            out.push(char::from(byte));
+            rest = tail;
+            continue;
+        }
+        let (kind, tail) = tail.split_first()?;
+        let width = match kind {
+            b'u' => 4,
+            b'U' => 8,
+            _ => return None,
+        };
+        let hex = tail.get(..width)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let code = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        out.push(char::from_u32(code)?);
+        rest = tail.get(width..)?;
+    }
+    Some(out)
+}
+
+/// `module` and `name` as `fix_imports` renames them for a stream below
+/// protocol 3 (see `_compat_pickle`), or `Some(None)` for a pair it leaves
+/// alone; `None` when the mappings can't be read without running code.
+fn forward(context: &DecodeContext, module: &str, name: &str) -> Option<Option<(String, String)>> {
+    fn pair(value: &Object) -> Option<(&SharedStr, &SharedStr)> {
+        let Object::Tuple(pair) = value else {
+            return None;
+        };
+        let mut pair = pair.iter();
+        match (pair.next(), pair.next(), pair.next()) {
+            (Some(Object::Str(m)), Some(Object::Str(n)), None) => Some((m, n)),
+            _ => None,
+        }
+    }
+    let [names, imports] = context.forward.as_ref()?;
+    for (key, value) in names.borrow().iter() {
+        let (m, n) = pair(&key.0)?;
+        if m.as_ref() == module && n.as_ref() == name {
+            let (m, n) = pair(value)?;
+            return Some(Some((m.to_string(), n.to_string())));
+        }
+    }
+    match classes::pure_get(&imports.borrow(), module)? {
+        Some(Object::Str(mapped)) => Some(Some((mapped.to_string(), name.to_owned()))),
+        Some(_) => None,
+        None => Some(None),
+    }
 }
 
 /// A decoder's vectors, kept empty between calls with their capacity, so a
@@ -905,8 +1534,17 @@ thread_local! {
 }
 
 impl<'c> Decoder<'c> {
-    fn new(context: &'c dyn Fn() -> Option<DecodeContext>, scratch: &mut Scratch) -> Self {
+    fn new(
+        context: &'c dyn Fn() -> Option<DecodeContext>,
+        scratch: &mut Scratch,
+        keep_memo: bool,
+        proto: u8,
+        fix_imports: bool,
+    ) -> Self {
         Self {
+            keep_memo,
+            proto,
+            fix_imports,
             opcodes: Opcodes([false; 256]),
             nodes: std::mem::take(&mut scratch.nodes),
             memo: std::mem::take(&mut scratch.memo),
@@ -939,7 +1577,7 @@ impl<'c> Decoder<'c> {
         let number = NodeId::try_from(self.nodes.len())
             .ok()?
             .checked_add(1)
-            .filter(|&number| number < SPENT)?;
+            .filter(|&number| number < FIRST_MARK)?;
         push(
             &mut self.nodes,
             Node {
@@ -953,6 +1591,7 @@ impl<'c> Decoder<'c> {
     }
 
     /// Push a new, empty dictionary, reusing a moved state's when one waits.
+    #[inline(always)]
     fn empty_dict(&mut self, stack: &mut Vec<Entry>) -> Option<()> {
         let node = self.node(1, [LEAF; 2])?;
         let dict = match self.spare_dicts.pop() {
@@ -969,6 +1608,7 @@ impl<'c> Decoder<'c> {
     }
 
     /// Push a new, empty list.
+    #[inline(always)]
     fn empty_list(&mut self, stack: &mut Vec<Entry>) -> Option<()> {
         let node = self.node(1, [LEAF; 2])?;
         let list = Rc::new(RefCell::new(Vec::new()));
@@ -1042,6 +1682,21 @@ impl<'c> Decoder<'c> {
         if reader.next_is([0x94]) {
             reader.pos += 1;
             self.opcode(0x94);
+            self.memoize(stack.last()?)?;
+        } else if self.proto < 4 {
+            self.memoize_put(reader, stack)?;
+        }
+        Some(())
+    }
+
+    /// [`Self::memoize_next`] for the BINPUT a pickler below protocol 4
+    /// writes, out of line: `memoize_next` is part of every instruction
+    /// that builds a value.
+    #[inline(never)]
+    fn memoize_put(&mut self, reader: &mut Reader<'_>, stack: &[Entry]) -> Option<()> {
+        if reader.next_put(self.memo.len()) {
+            reader.pos += 2;
+            self.opcode(b'q');
             self.memoize(stack.last()?)?;
         }
         Some(())
@@ -1161,18 +1816,126 @@ impl<'c> Decoder<'c> {
         Some(())
     }
 
-    fn global(&mut self, module: &Object, name: &Object) -> Option<Object> {
+    fn global(&mut self, module: &Object, name: &Object) -> Option<Entry> {
         let (Object::Str(module), Object::Str(name)) = (module, name) else {
             return None;
         };
+        self.global_named(module, name)
+    }
+
+    /// `find_class(module, name)` for a class [`PlainClass`] accepts, or
+    /// (below protocol 4) one of the functions and built-in types that
+    /// REDUCE takes here.
+    fn global_named(&mut self, module: &str, name: &str) -> Option<Entry> {
         if self.resolved.is_none() {
             self.resolved = Some((self.context)()?);
         }
+        let context = self.resolved.as_ref()?;
+        let renamed = if self.proto < 3 && self.fix_imports {
+            forward(context, module, name)?
+        } else {
+            None
+        };
+        let (module, name) = match &renamed {
+            Some((module, name)) => (module.as_str(), name.as_str()),
+            None => (module, name),
+        };
+        if self.proto < 4 {
+            // Below protocol 4 `name` is one attribute of the module, dots
+            // and all.
+            if name.contains('.') {
+                return None;
+            }
+            let types = crate::builtin_types::builtin_types();
+            let special = match (module, name) {
+                // (The memo an unpickler object keeps would have to hold
+                // the function itself.)
+                ("_codecs", "encode") if context.reduce && !self.keep_memo => {
+                    Some((Object::Int(ENCODE), CALLABLE))
+                }
+                ("copyreg", "_reconstructor") if context.reduce && !self.keep_memo => {
+                    Some((Object::Int(RECONSTRUCTOR), CALLABLE))
+                }
+                ("builtins", "object") => Some((Object::Type(types.object_.clone()), BASE)),
+                ("builtins", "bytes") => Some((Object::Type(types.bytes_.clone()), BASE)),
+                _ => None,
+            };
+            if let Some(entry) = special {
+                // The name must still be the built-in's own.
+                if let (Object::Type(kind), BASE) = &entry {
+                    let found = classes::pure_get(&context.modules.borrow(), "builtins")??;
+                    let Object::Module(builtins) = found else {
+                        return None;
+                    };
+                    let held = classes::pure_get(&builtins.dict.borrow(), name)??;
+                    if !matches!(&held, Object::Type(held) if Rc::ptr_eq(held, kind)) {
+                        return None;
+                    }
+                }
+                return Some(entry);
+            }
+        }
         // An absent module keeps the full unpickler, which imports it.
-        let class = PlainClass::resolve(self.resolved.as_ref()?, module, name)?;
+        let class = PlainClass::resolve(context, module, name)?;
         let value = Object::Type(class.class.clone());
         push(&mut self.classes, class)?;
-        Some(value)
+        Some((value, CLASS))
+    }
+
+    /// `_reconstructor`'s arguments `(cls, object, None)` from `begin` on,
+    /// replaced by one [`RECON`] entry: whether they were that.
+    fn recon_args(stack: &mut Vec<Entry>, begin: usize) -> bool {
+        let types = crate::builtin_types::builtin_types();
+        let [(Object::Type(_), CLASS), (Object::Type(base), BASE), (Object::None, LEAF)] =
+            &stack[begin..]
+        else {
+            return false;
+        };
+        if !Rc::ptr_eq(base, &types.object_) {
+            return false;
+        }
+        stack.truncate(begin + 1);
+        stack[begin].1 = RECON;
+        true
+    }
+
+    /// REDUCE for the calls a pickler below protocol 3 writes for built-in
+    /// data and plain instances: `_codecs.encode(text, "latin1")` and
+    /// `bytes()` (a `bytes` object), and `copyreg._reconstructor(cls,
+    /// object, None)` (`object.__new__(cls)`).
+    fn reduce(&mut self, stack: &mut Vec<Entry>, callable: Entry, args: Entry) -> Option<()> {
+        match (callable, args) {
+            ((Object::Int(ENCODE), CALLABLE), (Object::Tuple(items), node))
+                if node < FIRST_MARK =>
+            {
+                let mut items = items.iter();
+                let (Some(Object::Str(text)), Some(Object::Str(codec)), None) =
+                    (items.next(), items.next(), items.next())
+                else {
+                    return None;
+                };
+                if codec.as_ref() != "latin1" {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(text.len()).ok()?;
+                for ch in text.chars() {
+                    bytes.push(u8::try_from(u32::from(ch)).ok()?);
+                }
+                push(stack, (Object::new_bytes(&bytes), LEAF))
+            }
+            ((Object::Type(kind), BASE), (Object::Tuple(items), node))
+                if node < FIRST_MARK
+                    && items.is_empty()
+                    && Rc::ptr_eq(&kind, &crate::builtin_types::builtin_types().bytes_) =>
+            {
+                push(stack, (Object::new_bytes([]), LEAF))
+            }
+            ((Object::Int(RECONSTRUCTOR), CALLABLE), (class @ Object::Type(_), RECON)) => {
+                self.newobj(stack, (class, CLASS), (Object::new_tuple(Vec::new()), LEAF))
+            }
+            _ => None,
+        }
     }
 
     fn newobj(&mut self, stack: &mut Vec<Entry>, class: Entry, args: Entry) -> Option<()> {
@@ -1225,6 +1988,9 @@ impl<'c> Decoder<'c> {
     /// accounts for and its one memo slot. Then its storage may move, and
     /// the memo slot (returned, when there is one) must be spent.
     fn movable(&self, count: usize, node: NodeId, holders: usize) -> Option<Option<u32>> {
+        if self.keep_memo {
+            return None;
+        }
         let node = self
             .nodes
             .get(usize::try_from(node.checked_sub(1)?).ok()?)?;
@@ -1468,8 +2234,12 @@ impl<'c> Decoder<'c> {
         stack: &mut Vec<Entry>,
         marks: &mut Vec<usize>,
     ) -> Option<Entry> {
-        self.opcode(0x80);
-        let mut reader = Reader::new(data, 2);
+        // (A stream of protocol 0 or 1 has no PROTO header.)
+        let start = if self.proto >= 2 { 2 } else { 0 };
+        if start != 0 {
+            self.opcode(0x80);
+        }
+        let mut reader = Reader::new(data, start);
         stack.try_reserve(64).ok()?;
         self.memo.try_reserve(data.len() / 16).ok()?;
         self.nodes.try_reserve(data.len() / 16).ok()?;
@@ -1484,8 +2254,9 @@ impl<'c> Decoder<'c> {
                     return (marks.is_empty() && stack.len() == 1)
                         .then(|| stack.pop())
                         .flatten()
-                        // A class is only ever the operand of NEWOBJ.
-                        .filter(|(_, node)| *node != CLASS);
+                        // A class is only ever the operand of NEWOBJ, a
+                        // function or a base that of REDUCE.
+                        .filter(|(_, node)| *node < FIRST_MARK);
                 }
                 0x95 => reader.frame()?,
                 b'(' => push(&mut *marks, stack.len())?,
@@ -1520,6 +2291,7 @@ impl<'c> Decoder<'c> {
                 }
                 b'G' => {
                     let value = f64::from_be_bytes(reader.read(8)?.try_into().ok()?);
+                    let value = crate::object::tag_unpacked_nan(value);
                     push_entry!(stack, Object::Float(value));
                 }
                 0x8c | b'X' | 0x8d => {
@@ -1550,6 +2322,13 @@ impl<'c> Decoder<'c> {
                     push_entry!(stack, value);
                     self.memoize_next(&mut reader, stack)?;
                 }
+                // BYTEARRAY8: a new bytearray of the bytes.
+                0x96 => {
+                    let size = reader.size64()?;
+                    let value = Object::new_bytearray(reader.read(size)?);
+                    push_entry!(stack, value);
+                    self.memoize_next(&mut reader, stack)?;
+                }
                 b']' => {
                     self.empty_list(stack)?;
                     self.memoize_next(&mut reader, stack)?;
@@ -1563,7 +2342,7 @@ impl<'c> Decoder<'c> {
                     push(stack, (Object::new_tuple(Vec::new()), node))?;
                 }
                 // The pickler writes a state with `__slots__` this way.
-                0x86 if reader.next_is([0x94, BUILD]) => {
+                0x86 if !self.keep_memo && reader.next_is([0x94, BUILD]) => {
                     reader.pos += 2;
                     self.opcode(0x94);
                     self.opcode(BUILD);
@@ -1580,7 +2359,15 @@ impl<'c> Decoder<'c> {
                 }
                 b't' => {
                     let mark = marks.pop()?;
-                    self.tuple(stack, mark)?;
+                    if mark > stack.len() {
+                        return None;
+                    }
+                    // (An unpickler object's memo would have to hold the
+                    // arguments themselves.)
+                    // (Only a stream below protocol 2 calls `_reconstructor`.)
+                    if self.keep_memo || self.proto >= 2 || !Self::recon_args(stack, mark) {
+                        self.tuple(stack, mark)?;
+                    }
                     self.memoize_next(&mut reader, stack)?;
                 }
                 b'a' => {
@@ -1603,7 +2390,7 @@ impl<'c> Decoder<'c> {
                     let (name, _) = pop(&mut *stack, &*marks)?;
                     let (module, _) = pop(&mut *stack, &*marks)?;
                     let class = self.global(&module, &name)?;
-                    push(stack, (class, CLASS))?;
+                    push(stack, class)?;
                     self.memoize_next(&mut reader, stack)?;
                 }
                 NEWOBJ => {
@@ -1616,12 +2403,94 @@ impl<'c> Decoder<'c> {
                     let state = pop(&mut *stack, &*marks)?;
                     self.build(top(&*stack, &*marks)?, state)?;
                 }
-                // GLOBAL, REDUCE, NEWOBJ_EX, persistent IDs, external buffers,
-                // legacy protocols, and all other operations retain the full
-                // unpickler.
-                _ => return None,
+                // The operations of a stream below protocol 4, and all that
+                // retain the full unpickler.
+                _ => self.legacy_op(opcode, &mut reader, stack, marks)?,
             }
         }
+    }
+
+    /// The operations that only a pickler below protocol 4 writes, kept out
+    /// of [`Self::parse`]'s loop so that a protocol 4 or 5 stream's
+    /// operations stay close together.
+    #[inline(never)]
+    fn legacy_op(
+        &mut self,
+        opcode: u8,
+        reader: &mut Reader<'_>,
+        stack: &mut Vec<Entry>,
+        marks: &mut Vec<usize>,
+    ) -> Option<()> {
+        match opcode {
+            b'R' => {
+                let args = pop(&mut *stack, &*marks)?;
+                let callable = pop(&mut *stack, &*marks)?;
+                self.reduce(stack, callable, args)?;
+                self.memoize_next(reader, stack)?;
+            }
+            // BINPUT, LONG_BINPUT and PUT: the next memo slot only, as
+            // the pickler numbers them.
+            b'q' | b'r' | b'p' => {
+                let slot = match opcode {
+                    b'q' => usize::from(reader.byte()?),
+                    b'r' => usize::try_from(reader.u32()?).ok()?,
+                    _ => reader.slot_line()?,
+                };
+                if slot != self.memo.len() {
+                    return None;
+                }
+                self.memoize(top(&*stack, &*marks)?)?;
+            }
+            b'g' => {
+                let slot = reader.slot_line()?;
+                self.push_memo(stack, slot)?;
+            }
+            GLOBAL => {
+                let module = std::str::from_utf8(reader.line()?).ok()?;
+                let name = std::str::from_utf8(reader.line()?).ok()?;
+                let class = self.global_named(module, name)?;
+                push(stack, class)?;
+                self.memoize_next(reader, stack)?;
+            }
+            // INT (protocol 0's booleans too) and LONG.
+            b'I' | b'L' => {
+                let line = reader.line()?;
+                let value = match (opcode, line) {
+                    (b'I', b"01") => Object::Bool(true),
+                    (b'I', b"00") => Object::Bool(false),
+                    (b'L', [digits @ .., b'L']) => decimal(digits)?,
+                    _ => decimal(line)?,
+                };
+                push(stack, (value, LEAF))?;
+            }
+            b'F' => {
+                let value = crate::object::tag_nan(float_line(reader.line()?)?);
+                push_entry!(stack, Object::Float(value));
+            }
+            b'V' => {
+                let text = raw_unicode(reader.line()?)?;
+                push(stack, (Object::Str(SharedStr::from(text.as_str())), LEAF))?;
+                self.memoize_next(reader, stack)?;
+            }
+            // DICT and LIST over no items, as protocol 0 opens a
+            // container.
+            b'd' | b'l' => {
+                if marks.pop()? != stack.len() {
+                    return None;
+                }
+                if opcode == b'd' {
+                    self.empty_dict(stack)?;
+                } else {
+                    self.empty_list(stack)?;
+                }
+                self.memoize_next(reader, stack)?;
+            }
+            // REDUCE of other callables, NEWOBJ_EX, persistent IDs, external
+            // buffers, Python 2's strings, and all other operations retain
+            // the full unpickler.
+            _ => return None,
+        }
+        Some(())
     }
 
     /// Publish the accepted result. Every container that the result can
@@ -1647,23 +2516,49 @@ impl<'c> Decoder<'c> {
     }
 }
 
+#[cfg(test)]
 fn decode(
     data: &[u8],
     validate: impl FnOnce(&Opcodes) -> bool,
     context: &dyn Fn() -> Option<DecodeContext>,
 ) -> Option<Object> {
-    if data.len() < 3 || data[0] != 0x80 || !matches!(data[1], 4 | 5) {
-        return None;
-    }
+    decode_for(data, validate, context, false, true).map(|(root, _)| root)
+}
+
+/// The value the pickle `data` holds, built with no Python code run, once
+/// `validate` accepts the opcodes it used. With `keep_memo` (an unpickler
+/// object's load), the memo's values too, in slot order, as the
+/// unpickler's memo holds them after the load. `fix_imports` is the
+/// unpickler's, for a stream below protocol 3 that names a class.
+fn decode_for(
+    data: &[u8],
+    validate: impl FnOnce(&Opcodes) -> bool,
+    context: &dyn Fn() -> Option<DecodeContext>,
+    keep_memo: bool,
+    fix_imports: bool,
+) -> Option<(Object, Vec<Object>)> {
+    // A PROTO header of protocol 2 or later, or (protocols 0 and 1) none.
+    let proto = match data {
+        [0x80, proto @ 2..=5, _, ..] => *proto,
+        [] | [0x80, ..] => return None,
+        _ => 0,
+    };
     let mut scratch = Scratch::take();
-    let mut decoder = Decoder::new(context, &mut scratch);
+    let mut decoder = Decoder::new(context, &mut scratch, keep_memo, proto, fix_imports);
     let result = decoder
         .parse(data, &mut scratch.stack, &mut scratch.marks)
         // The code of the Python functions that the stream's instructions
         // would run is checked once the stream proves supported. Rejecting
         // it then discards what was built.
         .filter(|_| validate(&decoder.opcodes))
-        .map(|(root, _)| decoder.finish(root));
+        .and_then(|(root, _)| {
+            let mut memo = Vec::new();
+            if keep_memo {
+                memo.try_reserve_exact(decoder.memo.len()).ok()?;
+                memo.extend(decoder.memo.iter().map(|(value, _)| value.clone()));
+            }
+            Some((decoder.finish(root), memo))
+        });
     decoder.recycle(&mut scratch);
     scratch.keep();
     result
@@ -1742,9 +2637,47 @@ mod tests {
             &b"\x80\x05e."[..],
             &b"\x80\x05(N."[..],
             &b"\x80\x05N"[..],
-            &b"\x80\x03N."[..],
+            &b"\x80\x06N."[..],
+            &b"\x80\x01N."[..],
+            &b""[..],
+            &b"g7\n."[..],
+            &b"I1x\n."[..],
+            &b"Fone\n."[..],
+            &b"V\\u12\n."[..],
+            // A memo slot out of step, a Python 2 string, an extension
+            // code and a persistent ID are the pure engine's.
+            &b"]q\x05."[..],
+            &b"S'abc'\n."[..],
+            &b"\x82\x01."[..],
+            &b"\x80\x02K\x01Q."[..],
         ] {
             assert!(decode(data).is_none(), "{data:?}");
         }
+    }
+
+    #[test]
+    fn decode_streams_below_protocol_four() {
+        let _gil = crate::gil::hold_gil();
+        assert!(matches!(decode(b"\x80\x03N."), Some(Object::None)));
+        assert!(matches!(decode(b"N."), Some(Object::None)));
+        assert!(matches!(decode(b"I01\n."), Some(Object::Bool(true))));
+        assert!(matches!(decode(b"L-12L\n."), Some(Object::Int(-12))));
+        assert!(matches!(decode(b"F1.5\n."), Some(Object::Float(v)) if v == 1.5));
+        // `[7, 'a\\b\n', <the list's first string again>]` at protocol 0.
+        let value = decode(b"(lp0\nI7\naVa\\u005cb\\u000a\np1\nag1\na.").unwrap();
+        let Object::List(list) = value else {
+            panic!("expected list");
+        };
+        let list = list.borrow();
+        assert_eq!(list.len(), 3);
+        assert!(matches!(list[0], Object::Int(7)));
+        assert!(matches!(&list[1], Object::Str(text) if &**text == "a\\b\n"));
+        assert!(list[1].is_same(&list[2]));
+        // A protocol 2 tuple with `BINPUT` slots in order.
+        let value = decode(b"\x80\x02]q\x00K\x01ah\x00\x86q\x01.").unwrap();
+        let Object::Tuple(tuple) = value else {
+            panic!("expected tuple");
+        };
+        assert!(tuple[0].is_same(&tuple[1]));
     }
 }

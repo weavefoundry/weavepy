@@ -961,6 +961,12 @@ impl GcState {
     /// collector already holds it. `false` leaves it to eager registration.
     #[inline]
     fn nurse_own<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &crate::Rc<T>) -> bool {
+        self.nurse_ref(set, obj)
+    }
+
+    /// [`Self::nurse_own`] given the object itself (alive, in an `Rc`).
+    #[inline(always)]
+    fn nurse_ref<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &T) -> bool {
         // SAFETY: nothing below runs code while the set is borrowed.
         let Some(young) = (unsafe { set.peek_mut() }) else {
             // A flush is walking the set, or cells are shared.
@@ -971,7 +977,7 @@ impl GcState {
             return true;
         }
         slot.set(YOUNG_BIT | young.0.len() as u32);
-        young.0.push(crate::Rc::as_ptr(obj));
+        young.0.push(std::ptr::from_ref(obj));
         self.note_gen0_alloc();
         true
     }
@@ -1169,10 +1175,7 @@ impl GcState {
     /// without the element scan, which `track` caps at `SCAN_CAP`
     /// elements and so registers every longer list eagerly.
     pub fn track_inert(&self, obj: &Object) {
-        debug_assert!(match obj {
-            Object::List(l) => l.borrow().iter().all(element_is_inert),
-            _ => false,
-        });
+        debug_assert!(container_all_inert(obj));
         if !self.defer_container(obj) {
             self.track_now(obj);
         }
@@ -1186,35 +1189,56 @@ impl GcState {
     /// garbage can appear, and nothing deferred here can be part of a
     /// cycle. A population that genuinely accumulates is paced by
     /// `DEFERRED_CAP` instead.
+    #[inline]
     fn defer_container(&self, obj: &Object) -> bool {
         let Some(weak) = DeferredContainer::new(obj) else {
             return false;
         };
-        let over = {
-            // SAFETY: nothing below runs code while the list is borrowed
-            // (a dead predecessor's release only frees memory).
-            let mut guard = None;
-            let deferred = match unsafe { self.deferred.peek_mut() } {
-                Some(d) => d,
-                None => match self.deferred.try_borrow_mut() {
-                    Ok(g) => &mut **guard.insert(g),
-                    // A sweep is already walking the list (it upgrades and
-                    // can re-enter through a promotion). Track eagerly
-                    // rather than queue onto a list we cannot touch.
-                    Err(_) => return false,
-                },
-            };
-            // The churn shape — a loop that builds a container and drops
-            // the previous one — leaves its dead predecessors just below
-            // the tail: reclaim them here, so steady churn neither grows
-            // the list nor parks dead allocations until a sweep.
-            let n = deferred.len();
-            for i in (n.saturating_sub(2)..n).rev() {
-                if deferred[i].is_dead() {
-                    deferred.swap_remove(i);
-                }
+        // SAFETY: nothing below runs code while the list is viewed (a dead
+        // predecessor's release only frees memory).
+        let Some(deferred) = (unsafe { self.deferred.peek_mut() }) else {
+            return self.defer_container_slow(weak);
+        };
+        Self::push_deferred(deferred, weak);
+        if deferred.len() >= self.deferred_limit.load(Ordering::Relaxed) {
+            self.sweep_deferred(false);
+        }
+        true
+    }
+
+    /// Queue `weak`, first reclaiming the dead predecessors just below the
+    /// tail: the churn shape (a loop that builds a container and drops the
+    /// previous one) leaves them there, so steady churn neither grows the
+    /// list nor parks dead allocations until a sweep.
+    #[inline(always)]
+    fn push_deferred(deferred: &mut Vec<DeferredContainer>, weak: DeferredContainer) {
+        // (The last two, the last first, unrolled: a range loop over them
+        // cost a third of every deferral.)
+        if deferred.last().is_some_and(DeferredContainer::is_dead) {
+            deferred.pop();
+            if deferred.last().is_some_and(DeferredContainer::is_dead) {
+                deferred.pop();
             }
-            deferred.push(weak);
+        } else if let Some(i) = deferred.len().checked_sub(2) {
+            if deferred[i].is_dead() {
+                deferred.swap_remove(i);
+            }
+        }
+        deferred.push(weak);
+    }
+
+    /// [`Self::defer_container`] when the list is held by a guard: through
+    /// a borrow of its own, or (a sweep is already walking the list, which
+    /// upgrades and can re-enter through a promotion) not at all, the
+    /// container then tracked eagerly.
+    #[cold]
+    #[inline(never)]
+    fn defer_container_slow(&self, weak: DeferredContainer) -> bool {
+        let over = {
+            let Ok(mut deferred) = self.deferred.try_borrow_mut() else {
+                return false;
+            };
+            Self::push_deferred(&mut deferred, weak);
             deferred.len() >= self.deferred_limit.load(Ordering::Relaxed)
         };
         if over {
@@ -1861,7 +1885,9 @@ impl GcState {
     /// structure and drops the previous one thus seldom collects, as in
     /// CPython; the pruning costs a few steps per allocation.)
     pub fn maybe_auto_collect(&self) -> bool {
-        if !self.is_enabled() || self.collecting.load(Ordering::Acquire) {
+        // (The gauge settles the common answer, not due yet, from one
+        // load: no borrow of the counts or thresholds.)
+        if !self.auto_collect_due() {
             return false;
         }
         // How many collections in a row have found nothing (see `wanted`
@@ -2149,6 +2175,7 @@ impl GcState {
         // Referents without a death hook (see `weakref_registry`) are
         // noticed here.
         crate::weakref_registry::sweep_dead_targets();
+        crate::weakref_registry::maybe_rebuild_filters();
         collected
     }
 
@@ -3350,8 +3377,13 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
                     }
                 });
             } else if let Some(dict) = i.dict.get_shared() {
+                // (A dict subclass whose `__dict__` is its own payload,
+                // `self.__dict__ = self`: one dict, walked once, as the
+                // payload below.)
+                let own_payload = matches!(i.native.get(), Some(Object::Dict(p)) if crate::sync::Rc::ptr_eq(p, &dict));
                 let dict_obj = Object::Dict(dict);
-                if is_tracked(&dict_obj) {
+                if own_payload {
+                } else if is_tracked(&dict_obj) {
                     visit.visit(&dict_obj);
                 } else if let Object::Dict(dict) = &dict_obj {
                     if let Ok(m) = dict.try_borrow() {
@@ -3502,6 +3534,13 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
             if let Ok(meta) = t.metaclass.try_borrow() {
                 if let Some(meta) = meta.as_ref() {
                     visit_rc::<PEEK, _, V>(visit, meta, Object::Type);
+                }
+            }
+            // The `__mro__`/`__bases__` tuples the class keeps (see
+            // `TypeObject::links_tuple`), the MRO's one holding the class.
+            if let Ok(links) = t.link_tuples.try_borrow() {
+                for tuple in [&links.0, &links.1].into_iter().flatten() {
+                    visit.visit(tuple);
                 }
             }
             // The cached instantiation plan holds strong refs to the
@@ -3814,7 +3853,10 @@ pub fn clear_object_fields(obj: &Object) -> bool {
                     .unwrap_or_default();
                 drop(values);
             }
-            if i.dict.strong_count() > 1 {
+            // (A dict subclass whose `__dict__` is its own payload holds
+            // that dict twice itself.)
+            let own_payload = i.dict_is_own_payload();
+            if i.dict.strong_count() > 1 + usize::from(own_payload) {
                 // Shared `__dict__`: leave its contents to the other
                 // holder (see the doc comment).
                 return false;
@@ -3889,6 +3931,9 @@ pub fn clear_object_fields(obj: &Object) -> bool {
             if let Ok(mut mro) = t.mro.try_borrow_mut() {
                 mro.clear();
             }
+            if let Ok(mut links) = t.link_tuples.try_borrow_mut() {
+                *links = (None, None);
+            }
             if let Ok(mut meta) = t.metaclass.try_borrow_mut() {
                 *meta = None;
             }
@@ -3962,12 +4007,26 @@ pub fn with_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
 
 /// Convenience: track `obj` in the shared, process-global GC.
 pub fn track(obj: &Object) {
-    // A fresh empty list (`[]`, the commonest container born) holds nothing
-    // that could close a cycle: deferred without the element scan.
-    if let Object::List(l) = obj {
-        // SAFETY: a guard-free view that ends before anything runs.
-        if unsafe { l.peek() }.is_some_and(Vec::is_empty) {
-            track_inert(obj);
+    // A fresh empty list, set or dict (`[]`, the commonest container born,
+    // `set()`, `{}`) holds nothing that could close a cycle: deferred
+    // without the element scan.
+    // SAFETY: guard-free views that end before anything runs.
+    let empty = match obj {
+        Object::List(l) => unsafe { l.peek() }.is_some_and(Vec::is_empty),
+        Object::Set(st) => unsafe { st.peek() }.is_some_and(|m| m.is_empty()),
+        Object::Dict(d) => unsafe { d.peek() }.is_some_and(|m| m.is_empty()),
+        _ => false,
+    };
+    if empty {
+        track_inert(obj);
+        return;
+    }
+    // A frozenset of atomic values (`frozenset((1, 2, 3))`) can never be
+    // part of a cycle, whatever happens later: it can't change. It isn't
+    // registered (`gc.is_tracked` registers it on asking, as CPython tracks
+    // every frozenset).
+    if let Object::FrozenSet(fs) = obj {
+        if fs.len() <= 64 && fs.iter().all(|k| is_atomic(&k.0)) {
             return;
         }
     }
@@ -4023,6 +4082,95 @@ pub fn track_built(obj: &Object) {
     if !with_state(|s| s.defer_container(obj)) {
         track(obj);
     }
+}
+
+/// One of the last two deferred containers that has died, of the kind
+/// `pick` takes, with nothing else holding its allocation: a new container
+/// of that kind can be born in it, under the same deferral. A loop that
+/// builds a container and drops the one before it (`t = []` each time
+/// around, a literal passed to a call) otherwise frees one allocation,
+/// makes another and swaps their deferrals each time.
+#[inline(always)]
+fn dead_deferred<T: 'static>(
+    pick: fn(&DeferredContainer) -> Option<&crate::sync::Weak<T>>,
+) -> Option<&'static crate::sync::Weak<T>> {
+    if !crate::rc::refcounts_biased() {
+        return None;
+    }
+    // SAFETY: nothing runs code while the list is viewed; the caller uses
+    // the handle at once, before anything can touch the list.
+    let deferred = unsafe { GC_STATE.deferred.peek_mut() }?;
+    let n = deferred.len();
+    // (The last: a temporary that died before this one was built. The one
+    // before it: a binding the last one replaced.)
+    for k in [n.wrapping_sub(1), n.wrapping_sub(2)] {
+        if let Some(weak) = deferred.get(k).and_then(pick) {
+            // SAFETY: the bias holds (checked above).
+            if unsafe { weak.sole_dead() } {
+                return Some(weak);
+            }
+        }
+    }
+    None
+}
+
+/// A list of `items` that native code built, tracked as [`track_built`]
+/// tracks one (in a dead predecessor's allocation: see [`dead_deferred`]).
+#[inline]
+pub fn built_list(items: Vec<Object>) -> Object {
+    fn pick(e: &DeferredContainer) -> Option<&crate::sync::Weak<crate::RefCell<Vec<Object>>>> {
+        match e {
+            DeferredContainer::List(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: the bias holds and the handle is a sole dead one's.
+        return Object::List(unsafe { weak.revive(crate::RefCell::new(items)) });
+    }
+    let obj = Object::new_list(items);
+    track_built(&obj);
+    obj
+}
+
+/// [`built_list`] for a dict.
+#[inline]
+pub fn built_dict(data: crate::object::DictData) -> Object {
+    fn pick(
+        e: &DeferredContainer,
+    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::DictData>>> {
+        match e {
+            DeferredContainer::Dict(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: as `built_list`'s.
+        return Object::Dict(unsafe { weak.revive(crate::RefCell::new(data)) });
+    }
+    let obj = Object::Dict(crate::Rc::new(crate::RefCell::new(data)));
+    track_built(&obj);
+    obj
+}
+
+/// [`built_list`] for a set.
+#[inline]
+pub fn built_set(data: crate::object::SetData) -> Object {
+    fn pick(
+        e: &DeferredContainer,
+    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::SetData>>> {
+        match e {
+            DeferredContainer::Set(w) => Some(w),
+            _ => None,
+        }
+    }
+    if let Some(weak) = dead_deferred(pick) {
+        // SAFETY: as `built_list`'s.
+        return Object::Set(unsafe { weak.revive(crate::RefCell::new(data)) });
+    }
+    let obj = Object::Set(crate::Rc::new(crate::RefCell::new(data)));
+    track_built(&obj);
+    obj
 }
 
 /// [`track`] for a fresh list, dict or set its builder knows holds only
@@ -4089,6 +4237,16 @@ pub fn track_deferred_owner(owner: usize) {
     // never seen it.
     inst.deferred.set(false);
     track(&Object::Instance(inst));
+}
+
+/// [`track`] for the deferred instance `inst` once its records are
+/// cleared (see `PyInstance::ensure_gc_tracked`): into the young set
+/// directly when it's open, as `track` puts it there.
+#[inline]
+pub(crate) fn track_cleared_instance(inst: &crate::types::PyInstance) {
+    if !GC_STATE.nurse_ref(&GC_STATE.young, inst) {
+        track_deferred_owner(std::ptr::from_ref(inst) as usize);
+    }
 }
 
 /// True while a collection (mark/sweep or weakref-only pass) is in
@@ -4257,6 +4415,8 @@ enum DeferredContainer {
     List(crate::sync::Weak<crate::RefCell<Vec<Object>>>),
     Dict(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
     Set(crate::sync::Weak<crate::RefCell<crate::object::SetData>>),
+    /// A `types.SimpleNamespace` (its dict is its payload).
+    Namespace(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
 }
 
 impl DeferredContainer {
@@ -4266,6 +4426,7 @@ impl DeferredContainer {
             Object::List(l) => Some(Self::List(crate::Rc::downgrade(l))),
             Object::Dict(d) => Some(Self::Dict(crate::Rc::downgrade(d))),
             Object::Set(s) => Some(Self::Set(crate::Rc::downgrade(s))),
+            Object::SimpleNamespace(d) => Some(Self::Namespace(crate::Rc::downgrade(d))),
             _ => None,
         }
     }
@@ -4277,6 +4438,7 @@ impl DeferredContainer {
             Self::List(w) => w.strong_count() == 0,
             Self::Dict(w) => w.strong_count() == 0,
             Self::Set(w) => w.strong_count() == 0,
+            Self::Namespace(w) => w.strong_count() == 0,
         }
     }
 
@@ -4286,6 +4448,7 @@ impl DeferredContainer {
             Self::List(w) => WeakObject::List(w),
             Self::Dict(w) => WeakObject::Dict(w),
             Self::Set(w) => WeakObject::Set(w),
+            Self::Namespace(w) => WeakObject::SimpleNamespace(w),
         }
     }
 
@@ -4302,6 +4465,7 @@ impl DeferredContainer {
                 Self::List(w) => Object::List(crate::Rc::from_raw(w.as_ptr())),
                 Self::Dict(w) => Object::Dict(crate::Rc::from_raw(w.as_ptr())),
                 Self::Set(w) => Object::Set(crate::Rc::from_raw(w.as_ptr())),
+                Self::Namespace(w) => Object::SimpleNamespace(crate::Rc::from_raw(w.as_ptr())),
             }
         });
         f(&obj)
@@ -4322,6 +4486,26 @@ fn element_is_inert(obj: &Object) -> bool {
     }
 }
 
+/// Whether every element of list, set or dict `obj` is inert, however
+/// many there are ([`track_inert`]'s precondition, which
+/// [`container_can_cycle`]'s capped scan can't confirm for a long one).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn container_all_inert(obj: &Object) -> bool {
+    match obj {
+        Object::List(l) => {
+            with_read::<true, _, _>(l, |v| v.iter().all(element_is_inert)).unwrap_or(false)
+        }
+        Object::Set(s) => with_read::<true, _, _>(s, |m| m.iter().all(|k| element_is_inert(&k.0)))
+            .unwrap_or(false),
+        Object::Dict(d) => with_read::<true, _, _>(d, |m| {
+            m.iter()
+                .all(|(k, v)| element_is_inert(&k.0) && element_is_inert(v))
+        })
+        .unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn container_can_cycle(obj: &Object) -> bool {
     // A container past this size is registered without inspection: the
     // scan is per *element* while the registration it saves is per
@@ -4338,7 +4522,8 @@ fn container_can_cycle(obj: &Object) -> bool {
             m.len() > SCAN_CAP || m.iter().any(|k| !element_is_inert(&k.0))
         })
         .unwrap_or(true),
-        Object::Dict(d) => with_read::<true, _, _>(d, |m| {
+        // (A `types.SimpleNamespace` holds its attributes in its dict.)
+        Object::Dict(d) | Object::SimpleNamespace(d) => with_read::<true, _, _>(d, |m| {
             m.len() > SCAN_CAP
                 || m.iter()
                     .any(|(k, v)| !element_is_inert(&k.0) || !element_is_inert(v))

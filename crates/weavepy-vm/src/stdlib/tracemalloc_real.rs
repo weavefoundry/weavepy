@@ -133,13 +133,38 @@ pub struct TraceState {
     pub peak: u64,
     /// Insert counter driving the periodic sweep.
     inserts_since_sweep: u64,
+    /// Bytes traced since the last sweep, and the traced total that
+    /// sweep left: a trace's liveness probe is a weak reference, which
+    /// keeps a dead object's allocation (a `bytes` payload's included)
+    /// until the sweep drops it, so bytes drive the sweep too.
+    bytes_since_sweep: u64,
+    after_sweep: u64,
 }
+
+/// The bytes traced since a sweep past which the next insert sweeps (or
+/// past the total that sweep left, when that's larger).
+const SWEEP_BYTES: u64 = 16 << 20;
 
 thread_local! {
     static TRACE_STATE: RefCell<TraceState> = RefCell::new(TraceState {
         nframe: 1,
         ..TraceState::default()
     });
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no traces of its own, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let old = TRACE_STATE.try_with(|cell| {
+        std::mem::replace(
+            &mut *cell.borrow_mut(),
+            TraceState {
+                nframe: 1,
+                ..TraceState::default()
+            },
+        )
+    });
+    drop(old);
 }
 
 pub fn with_state<R>(f: impl FnOnce(&mut TraceState) -> R) -> R {
@@ -160,6 +185,8 @@ fn sweep(st: &mut TraceState) {
         }
     });
     st.inserts_since_sweep = 0;
+    st.bytes_since_sweep = 0;
+    st.after_sweep = st.current;
 }
 
 /// Snapshot the current Python call stack: at most `nframe` frames,
@@ -233,12 +260,18 @@ pub fn track_new_object(obj: &Object) {
             st.current = st.current.saturating_sub(old.size);
         }
         st.current += size;
+        st.inserts_since_sweep += 1;
+        st.bytes_since_sweep += size;
+        // (Swept before the peak is read: the dead objects' bytes come
+        // off the total first, as CPython's free hook takes them off at
+        // once.)
+        if st.inserts_since_sweep >= 65536
+            || st.bytes_since_sweep >= SWEEP_BYTES.max(st.after_sweep)
+        {
+            sweep(&mut st);
+        }
         if st.current > st.peak {
             st.peak = st.current;
-        }
-        st.inserts_since_sweep += 1;
-        if st.inserts_since_sweep >= 65536 {
-            sweep(&mut st);
         }
     });
 }
@@ -377,11 +410,15 @@ pub fn start_tracing(nframe: u32) {
         s.nframe = nframe.max(1);
         s.enabled = true;
     });
-    TRACING.store(true, Ordering::Relaxed);
+    if !TRACING.swap(true, Ordering::Relaxed) {
+        crate::trace::allocation_tracing_changed(true);
+    }
 }
 
 fn stop_tracing() {
-    TRACING.store(false, Ordering::Relaxed);
+    if TRACING.swap(false, Ordering::Relaxed) {
+        crate::trace::allocation_tracing_changed(false);
+    }
     with_state(|s| {
         s.enabled = false;
         s.live.clear();
