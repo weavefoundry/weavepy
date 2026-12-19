@@ -2559,6 +2559,8 @@ dependencies = [
  "parking_lot",
  "pkcs8",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "ring",
  "rusqlite",
  "rust_decimal",

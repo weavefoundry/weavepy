@@ -546,6 +546,129 @@ unsafe impl ThinPayload for StrStorage {
     }
 }
 
+/// The longest new string whose bytes are tested for ASCII as it is made
+/// (see [`born_count`]).
+const BORN_COUNT_MAX: usize = 256;
+
+/// The code-point count a new string of `text` is born with: its length
+/// where it is short and pure ASCII (a few word tests), `CHARS_UNKNOWN`
+/// otherwise (counted at first need).
+///
+/// The first `len(s)`, `s[i]` or slice of a string that doesn't know its
+/// count leaves every in-line lane for the general one, which counts it
+/// (some 250 instructions for a ten-character field), and most strings a
+/// program makes (a formatted line, a joined key, `str(n)`) are short
+/// ASCII text looked at once or twice.
+#[inline(always)]
+fn born_count(text: &[u8]) -> usize {
+    let len = text.len();
+    let p = text.as_ptr();
+    // SAFETY: every read lies within the `len` bytes of `text`.
+    let ascii = unsafe {
+        if len > BORN_COUNT_MAX {
+            return CHARS_UNKNOWN;
+        } else if len >= 16 {
+            ascii_wide(p, len)
+        } else if len >= 8 {
+            let acc =
+                p.cast::<u64>().read_unaligned() | p.add(len - 8).cast::<u64>().read_unaligned();
+            acc & 0x8080_8080_8080_8080 == 0
+        } else if len >= 4 {
+            let acc =
+                p.cast::<u32>().read_unaligned() | p.add(len - 4).cast::<u32>().read_unaligned();
+            acc & 0x8080_8080 == 0
+        } else if len > 0 {
+            (*p | *p.add(len / 2) | *p.add(len - 1)) & 0x80 == 0
+        } else {
+            true
+        }
+    };
+    if ascii {
+        len
+    } else {
+        CHARS_UNKNOWN
+    }
+}
+
+/// Whether the `len` bytes at `p` (sixteen or more) are all ASCII: their
+/// vectors or-ed together, thirty-two bytes a turn and the last ones
+/// again, and one test of the top bits. (The library's `is_ascii` aligns
+/// first and goes a word at a time, three times the instructions for an
+/// eighty-byte line.)
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128};
+    // SAFETY: the caller's contract; SSE2 is part of the target.
+    unsafe {
+        let load = |at: usize| _mm_loadu_si128(p.add(at).cast());
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = _mm_or_si128(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = _mm_or_si128(acc, _mm_or_si128(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = _mm_or_si128(acc, load(0));
+        }
+        _mm_movemask_epi8(acc) == 0
+    }
+}
+
+/// As above, with NEON.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+    // SAFETY: the caller's contract; NEON is part of the target.
+    unsafe {
+        let load = |at: usize| vld1q_u8(p.add(at));
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = vorrq_u8(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = vorrq_u8(acc, vorrq_u8(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = vorrq_u8(acc, load(0));
+        }
+        vmaxvq_u8(acc) < 0x80
+    }
+}
+
+/// As above, a word at a time.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let word = |at: usize| p.add(at).cast::<u64>().read_unaligned();
+        let mut acc = word(len - 16) | word(len - 8);
+        let mut at = 0;
+        while at + 16 <= len {
+            acc |= word(at) | word(at + 8);
+            at += 16;
+        }
+        acc & 0x8080_8080_8080_8080 == 0
+    }
+}
+
 /// Copy `len` bytes from `src` to `dst`. Most strings are a few words
 /// long (a split field, a dict key), and for them two overlapping word
 /// moves beat a call to the platform `memcpy` through its stub.
@@ -822,6 +945,14 @@ impl SharedStr {
         });
         debug_assert!(std::str::from_utf8(out.0.as_ref()).is_ok());
         debug_assert!(chars.is_none_or(|n| n == out.chars().count()));
+        // (A short ASCII result knows its count from here: see
+        // `born_count`.)
+        if chars.is_none() {
+            let n = born_count(out.0.as_ref());
+            if n != CHARS_UNKNOWN {
+                out.0.storage().chars.store(n, Ordering::Relaxed);
+            }
+        }
         out
     }
 
@@ -1032,9 +1163,10 @@ impl SharedStr {
     fn fresh(value: &str) -> Self {
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -1051,9 +1183,10 @@ impl From<&str> for SharedStr {
         }
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -1280,6 +1413,25 @@ mod tests {
     }
 
     #[test]
+    fn new_strings_are_born_counted_only_when_ascii() {
+        for len in 0..=300usize {
+            let ascii = vec![b'a'; len];
+            let want = if len <= BORN_COUNT_MAX {
+                len
+            } else {
+                CHARS_UNKNOWN
+            };
+            assert_eq!(born_count(&ascii), want, "{len}");
+            // One byte with its top bit set, at each place in turn.
+            for at in 0..len {
+                let mut bytes = ascii.clone();
+                bytes[at] = 0xC3;
+                assert_eq!(born_count(&bytes), CHARS_UNKNOWN, "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
     fn strings_memoise_code_point_counts_through_appends() {
         for text in [
             "",
@@ -1292,11 +1444,12 @@ mod tests {
         ] {
             // A fresh allocation: a shared small string (see
             // `SharedStr::small`) has other owners, and its count may
-            // already be known.
+            // already be known. (A short ASCII one is born with its
+            // count: its bytes are its code points.)
             let value = SharedStr::fresh(text);
             assert_eq!(
                 SharedStr::known_char_count(&value),
-                text.is_empty().then_some(0)
+                text.is_ascii().then_some(text.len())
             );
             assert_eq!(SharedStr::char_count(&value), text.chars().count());
             assert_eq!(

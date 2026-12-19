@@ -10185,12 +10185,26 @@ pub fn class_matches_classinfo_named(
             }
         }
         for arg in &args {
-            if class_matches_classinfo_named(cls, arg, func)? {
+            // (A union's `None` member stands for `type(None)`.)
+            let hit = match arg {
+                Object::None => cls.name == "NoneType",
+                _ => class_matches_classinfo_named(cls, arg, func)?,
+            };
+            if hit {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
+    // A bare `None` is no class, alone or in a tuple (only a union's member
+    // stands for `type(None)`).
+    let not_a_class = || {
+        type_error(if func == "isinstance" {
+            "isinstance() arg 2 must be a type, a tuple of types, or a union"
+        } else {
+            "issubclass() arg 2 must be a class, a tuple of classes, or a union"
+        })
+    };
     // Unwrap PEP 585 generic aliases (`list[int]` → `list`) — CPython
     // treats `isinstance(x, list[int])` as `isinstance(x, list)`.
     if let Some(origin) = generic_alias_origin(info) {
@@ -10198,17 +10212,12 @@ pub fn class_matches_classinfo_named(
     }
     match info {
         Object::Type(t) => Ok(type_subclass_match(cls, t)),
-        // `None` inside a union means `type(None)` — match by class
-        // name. The `NoneType` class is the unique class with that
-        // name (we don't allow user code to redefine it).
-        Object::None => Ok(cls.name == "NoneType"),
+        Object::None => Err(not_a_class()),
         Object::Tuple(items) => {
             for it in items.iter() {
-                if let Some(args) = crate::is_pep604_union(it) {
-                    for arg in &args {
-                        if class_matches_classinfo(cls, arg)? {
-                            return Ok(true);
-                        }
+                if crate::is_pep604_union(it).is_some() {
+                    if class_matches_classinfo_named(cls, it, func)? {
+                        return Ok(true);
                     }
                 } else if let Some(origin) = generic_alias_origin(it) {
                     if class_matches_classinfo(cls, &origin)? {
@@ -10218,15 +10227,13 @@ pub fn class_matches_classinfo_named(
                     if type_subclass_match(cls, t) {
                         return Ok(true);
                     }
-                } else if matches!(it, Object::None) && cls.name == "NoneType" {
-                    return Ok(true);
+                } else if matches!(it, Object::None) {
+                    return Err(not_a_class());
                 }
             }
             Ok(false)
         }
-        _ => Err(type_error(
-            "issubclass() arg 2 must be a class, a tuple of classes, or a union",
-        )),
+        _ => Err(not_a_class()),
     }
 }
 

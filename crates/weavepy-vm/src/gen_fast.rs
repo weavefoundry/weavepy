@@ -1985,7 +1985,12 @@ impl Interpreter {
 
     /// [`Self::gen_fast_next`] for a `FOR_ITER` in another generator's
     /// native step: a generator suspended in a `for` walk steps on its
-    /// frame first, with no resume.
+    /// frame first, with no resume, and one armed to run (see
+    /// [`Self::gen_armed_run`]) goes straight to its native code, as a
+    /// compiled loop's step of it does. A clean step here arms the
+    /// generator for the next (a stage of a pipeline is stepped from the
+    /// stage after it every time, and took the long resume's checks for
+    /// every item: some 300 instructions of the 470 its resume cost).
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn gen_nested_next(
@@ -1995,6 +2000,26 @@ impl Interpreter {
         depth: u8,
         dead: *const std::cell::Cell<bool>,
     ) -> GenNext {
+        let armed = g.armed.get();
+        if armed == ARMED_RUN && !crate::trace::eval_frame_record_active() {
+            // SAFETY: an armed generator's flag is its own; no depth cell
+            // (the depth is counted through `depth`).
+            let ran = unsafe {
+                self.gen_armed_run(
+                    g,
+                    std::ptr::null_mut(),
+                    snap_gen,
+                    dead,
+                    std::ptr::null(),
+                    depth.max(1),
+                )
+            };
+            match ran {
+                Some(Ok(v)) => return GenNext::Yielded(v),
+                Some(Err(next)) => return next,
+                None => {}
+            }
+        }
         if let Some(ext) = g
             .code_ref()
             .and_then(|code| crate::code_vm_ext_existing(code))
@@ -2004,7 +2029,12 @@ impl Interpreter {
                 return next;
             }
         }
-        self.gen_fast_next(g, snap_gen, depth, dead)
+        let next = self.gen_fast_next(g, snap_gen, depth, dead);
+        if armed == 0 && matches!(next, GenNext::Yielded(_)) {
+            // SAFETY: the step left `g` suspended, nothing borrowing it.
+            unsafe { Self::gen_arm_sent(g) };
+        }
+        next
     }
 
     /// `g.send(sent)` by fast step: [`Self::gen_fast_next`] with `sent`
@@ -2341,7 +2371,7 @@ impl Interpreter {
         // SAFETY: the caller's contract.
         Some(
             match unsafe {
-                self.gen_armed_run(g, std::ptr::null_mut(), snap_gen, dead, depth_cell)
+                self.gen_armed_run(g, std::ptr::null_mut(), snap_gen, dead, depth_cell, 0)
             }? {
                 Ok(v) => GenNext::Yielded(v),
                 Err(next) => next,
@@ -2373,7 +2403,7 @@ impl Interpreter {
                 ARMED_LAZY => return GenNext::Declined,
                 ARMED_RUN if !crate::trace::eval_frame_record_active() => {
                     let mut v = std::mem::ManuallyDrop::new(crate::clone_hot(sent));
-                    match self.gen_armed_run(g, &raw mut *v, snap_gen, dead, depth_cell) {
+                    match self.gen_armed_run(g, &raw mut *v, snap_gen, dead, depth_cell, 0) {
                         Some(Ok(v)) => return GenNext::Yielded(v),
                         Some(Err(next)) => return next,
                         // (Untouched: the value is still here.)
@@ -2406,9 +2436,11 @@ impl Interpreter {
             return;
         }
         // SAFETY: the caller's contract; the view ends here.
-        let GeneratorState::Suspended(frame) = (unsafe { &*g.state_raw().as_ptr() }) else {
+        let GeneratorState::Suspended(frame) = (unsafe { &mut *g.state_raw().as_ptr() }) else {
             return;
         };
+        frame.shed_idle_shell();
+        let frame: &Frame = frame;
         let (code, pc) = (&frame.code, frame.pc as usize);
         let Some(ext) = crate::code_vm_ext_existing(code) else {
             return;
@@ -2447,13 +2479,23 @@ impl Interpreter {
         snap_gen: u64,
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
+        depth: u8,
     ) -> Option<Result<Object, GenNext>> {
         // SAFETY: an armed generator is suspended, its frame its own, and
         // nothing borrows its state (whatever does disarms it); the box
         // moves between the variants without drop glue.
         unsafe {
-            if depth_cell.is_null()
-                || (*depth_cell).get() + 2 >= crate::recursion::recursion_limit()
+            // (`depth` nonzero: stepped from another generator's native
+            // step, which has no depth cell; see `gen_nested_next`.)
+            if depth == 0 {
+                if depth_cell.is_null()
+                    || (*depth_cell).get() + 2 >= crate::recursion::recursion_limit()
+                {
+                    return None;
+                }
+            } else if depth > MAX_DEPTH
+                || crate::recursion::current_depth() + usize::from(depth) + 2
+                    >= crate::recursion::recursion_limit()
             {
                 return None;
             }
@@ -2499,7 +2541,7 @@ impl Interpreter {
                 err: None,
                 frame,
                 sw: std::ptr::null_mut(),
-                gen_depth: 0,
+                gen_depth: depth,
                 direct: false,
                 gen_lazy: false,
                 gen_step: true,
@@ -2535,7 +2577,7 @@ impl Interpreter {
                 return Some(Ok(v));
             }
             let st = std::mem::ManuallyDrop::into_inner(st);
-            Some(Err(self.gen_armed_ran(g, boxed, st, status, ext, pc)))
+            Some(Err(self.gen_armed_ran(g, boxed, st, status, ext, pc, depth)))
         }
     }
 
@@ -2552,6 +2594,7 @@ impl Interpreter {
         status: u32,
         ext: &crate::CodeConstObjects,
         pc: u32,
+        depth: u8,
     ) -> GenNext {
         g.armed.set(0);
         let (snap_gen, dead) = (st.snap_gen, st.maybe_dead);
@@ -2566,7 +2609,7 @@ impl Interpreter {
                 self.retire_gen(g, boxed);
                 GenNext::Exhausted(v)
             }
-            Err(at) => self.gen_lean_stopped(g, boxed, ext, pc, at, snap_gen, dead),
+            Err(at) => self.gen_lean_stopped(g, boxed, ext, pc, at, snap_gen, depth, dead),
         }
     }
 
@@ -2654,12 +2697,13 @@ impl Interpreter {
         pc: u32,
         at: usize,
         snap_gen: u64,
+        depth: u8,
         dead: *const std::cell::Cell<bool>,
     ) -> GenNext {
         note_lean_pc(ext, pc as usize, false);
         ext.gen_stalls
             .store(1, std::sync::atomic::Ordering::Relaxed);
-        self.gen_resume_rest(g, boxed, ext, pc, false, at, snap_gen, 0, None, dead)
+        self.gen_resume_rest(g, boxed, ext, pc, false, at, snap_gen, depth, None, dead)
     }
 
     /// [`Self::gen_walk_step`] of `g`, suspended or fresh in `state`
@@ -3218,10 +3262,14 @@ impl Interpreter {
                 // (At a `yield` a resume has come clean from, this one's
                 // checks are the next one's. A loop that may relay a
                 // generator's items has its chain to try first each time.)
+                // (A body that does work on each item of a generator it
+                // loops over has no chain: its resume is its own code's.)
                 if lean_pc(ext, boxed.pc as usize)
                     && ext.gen_fast.load(Ordering::Relaxed) & RELAYS == 0
-                    && !matches!(boxed.stack.last(), Some(Object::Generator(_)))
+                    && (walk & WALK_FOR == 0
+                        || !matches!(boxed.stack.last(), Some(Object::Generator(_))))
                 {
+                    boxed.shed_idle_shell();
                     Self::gen_arm(g, &boxed, ARMED_RUN);
                 }
                 Self::park_stepped(g, boxed);
@@ -3231,7 +3279,7 @@ impl Interpreter {
                 self.retire_gen(g, boxed);
                 GenNext::Exhausted(v)
             }
-            Err(at) => self.gen_lean_stopped(g, boxed, ext, pc as u32, at, snap_gen, dead),
+            Err(at) => self.gen_lean_stopped(g, boxed, ext, pc as u32, at, snap_gen, 0, dead),
         })
     }
 
@@ -4009,6 +4057,18 @@ impl Interpreter {
             match ext.frame_jit.get(n).filter(|_| !FOLD) {
                 Some(native) => match self.gen_native_yield(frame, native, snap_gen, depth, dead) {
                     Ok((v, false)) => {
+                        // (A clean step takes back a stall, as
+                        // `gen_native_next`'s does: a body stepped only
+                        // from another generator's step, a stage of a
+                        // pipeline, kept the one an eval-breaker stop
+                        // left it, and with it every later resume kept
+                        // to this path.)
+                        let stalls = ext.gen_stalls.load(std::sync::atomic::Ordering::Relaxed);
+                        if stalls != 0 {
+                            let next = if stalls >= STALL_LIMIT { 0 } else { stalls - 1 };
+                            ext.gen_stalls
+                                .store(next, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Self::park_stepped(g, boxed);
                         return GenNext::Yielded(v);
                     }

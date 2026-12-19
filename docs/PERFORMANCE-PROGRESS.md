@@ -8421,6 +8421,180 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 112 (2026-12-18) comes from a new sweep of whole programs
+    (thirty-four classic ones, a few hundred lines in all, each checked
+    against CPython's output), which found what the per-operation
+    sweeps can't: code that is fast in pieces and slow together. The
+    worst, a block cipher's rounds written as one function with nested
+    helpers, ran at 1.5 times CPython's instructions while each of its
+    pieces ran ahead. The second tier had compiled only the two
+    four-by-four loops at the top of the round, entered them at their
+    back edge on every round and handed the frame back twenty-one
+    iterations later, and its hold on the code kept the frame JIT from
+    ever compiling the rest of the round (the slices, a comprehension,
+    the calls and the stores), which ran interpreted for good. Each
+    native run now counts its loop iterations, and when a code object
+    gets hot in the interpreter four times in a row with less than
+    three times as much work done natively as interpreted, the frame
+    JIT takes it. Instructions in the container: a round 84,472 to
+    43,603, CPython 57,630; the whole program 253.5M to 130.7M,
+    CPython 172.9M. No benchmark fixture meets the rule.
+  - A new string is born knowing its length in characters when it is
+    short ASCII text (up to 256 bytes, tested with a few vector loads
+    as it is made), where every string but a literal, a slice or a split
+    field counted its characters at first need. The count itself is
+    cheap; what cost was that the first `len(s)`, `s[i]` or slice of a
+    string without one left each in-line lane for the general one. The
+    first `s[0]` of a string made by `%`, an f-string, `str(n)`,
+    `join`, `+`, `repr`, `*`, `format`, `splitlines`, `partition`,
+    `rsplit`, `json.loads` or `re.sub`: 400 instructions to 140,
+    CPython 182. The first `len(s)`: 288 to 223, CPython 242.
+  - A generator whose first resumes ran in the interpreter, before its
+    body compiled, kept the frame shell they made, which holds its
+    locals, and a frame whose locals are held elsewhere is never armed
+    for its native resumes: a stage of a pipeline, one object resumed
+    for every item, paid every resume's checks for good. The shell is
+    dropped where nothing else holds it. A generator that another
+    generator's step resumes (`for line in it:` inside a stage) goes
+    straight to its native code when armed, and a clean step there
+    arms it; a stage that does work on each item of the generator it
+    loops over is armed too, where any generator on top of the stack
+    kept its resumes on the long path for a relay it never makes; and
+    a clean step on the nested path takes back the mark an interrupted
+    step leaves on the body, which only the outermost path cleared (so
+    that one periodic stop turned the fast resumes off for the rest of
+    a long run). Instructions an item: `yield len(s)` in a loop over a
+    list 679 to 460, CPython 367; `yield int(s[0])` 1,112 to 893,
+    CPython 766; a parse stage over a source stage 5,734 to 5,238,
+    CPython 5,473; with a filter stage after it, over 140,000 items,
+    6,259 to 5,583, CPython 5,874; the same under `itertools.groupby`
+    and a `sum` of each group 8,180 to 7,254, CPython 6,663.
+  - A regular expression search asks an automaton where to try. The
+    backtracking matcher was entered at every position the pattern's first
+    requirement allowed, so `agggtaaa|tttaccct` over text full of `a`s and
+    `t`s entered it at half the positions and failed a few characters in:
+    278 instructions a character, twice CPython's. A pattern's searches over
+    a byte subject (bytes, or an ASCII string) now keep an account of what
+    they spend, and once that is 1.5 million instructions at one and a half
+    times what an automaton would have cost, the pattern's compiled code is
+    translated to an expression over bytes that accepts every string the
+    pattern can match (each single-character test becomes the class of the
+    bytes the matcher's own test accepts, a lookaround counts as met and a
+    backreference as any text) and built into a lazy automaton with the
+    `regex-automata` crate. A search then asks the automaton for the next
+    candidate start and runs the matcher there as before, so the match, its
+    end and its groups are exactly the backtracking matcher's; the automaton
+    only rules positions out. A pattern whose matches turn out dense, or
+    whose automaton lets through four times what the matcher takes, goes
+    back to the plain scan, and a pattern whose account shows nothing to
+    gain rests uncounted for 65,536 searches. `WEAVEPY_SRE_PREFILTER=0`
+    turns the automaton off, `always` builds it at the first search and
+    `trace` reports each decision. The plain scan itself finds the next
+    candidate of a byte subject with `memchr` over one to three first bytes
+    or a 256-bit table, past the first eight positions, which are tested one
+    by one. Instructions in the container, per character of a long text:
+    `findall` of two alternatives 278 to 1, CPython 138; of two alternatives
+    with classes 607 to 1, CPython 257; `sub` of four alternatives 376 to 2,
+    CPython 148; `sub` of `c[at]g` 45 to 12, CPython 39; `split` on `X+` 40
+    to 15, CPython 142. Per call: a search for an address in a page of text
+    25,609 to 4,664, CPython 35,771; for a date 7,435 to 5,470, CPython
+    19,651; a miss of two words 186,748 to 53,118, CPython 349,212;
+    `findall` of numbers 336,273 to 151,635, CPython 310,109; `finditer` of
+    capitalized words 75,924 to 52,893, CPython 214,848; `sub` with a
+    function 77,386 to 54,287, CPython 229,565; a case-insensitive search of
+    a log line 9,938 to 6,003, CPython 24,597. The patterns that match at
+    nearly every position pay for the bookkeeping: `findall` of `\w+`
+    183,578 to 190,866 (CPython 292,995), `sub` of a vowel 127,888 to
+    133,898 (CPython 217,728). An automaton costs about 0.9 million
+    instructions to build, and the engines add 740 KB to the binary.
+  - A pattern that starts with two or more literal characters (`ERROR
+    \d+`, `host3 \w+`, a plain word) finds each candidate with one
+    vectorized search for the whole prefix (`memchr::memmem`), where
+    the scan found the first character and compared the rest at each
+    one. Instructions in the container, per call over a page of log
+    text: `findall` of `ERROR \d+` 187,747 to 56,188, CPython 248,518;
+    a search for a phrase that isn't there 148,375 to 14,600, CPython
+    192,205; `sub` of a word 247,965 to 118,379, CPython 395,827;
+    `split` on `host3 \w+` 156,146 to 93,333, CPython 305,572.
+  - A second sweep of whole programs (forty more) found loops over
+    lists of `__slots__` objects at 1.5 times CPython. A member read
+    off a subscript (`xs[j].key`) has no local to key a path on, and
+    two things followed. The interpreter's lane for such a read
+    remembered the member's place in its own stamp and never in the
+    site's field slot, which is what the frame JIT reads to lower the
+    read in line, so compiled code called the helper for every read
+    (186 instructions). And the second tier kept loops whose only
+    object work was such reads and stores, at some 340 instructions
+    each through its general attribute call; a loop needs twelve typed
+    operations for each of them now, or it goes to the frame JIT.
+    Instructions an iteration: a scan for the smallest key 1,234 to
+    323, CPython 495; a compare of neighbours 1,292 to 355, CPython
+    676; a selection sort's inner loop 603 to 323, CPython 411; a sum
+    of one member 679 to 309, CPython 788; a store into a member 563
+    to 294, CPython 511; a store through a descriptor's `__set__`
+    4,495 to 2,985, CPython 1,831.
+  - A dictionary keyed by instances whose class defines `__hash__` and
+    `__eq__` in Python (a point, a state in a search) answers `d.get(k)`
+    and `d[k] = v` in place when both are leaves: the hash evaluated
+    without a frame, the probe comparing by identity and then by the
+    leaf `__eq__`, where both left compiled code for the general call
+    (`d[k]` already stayed). Instructions: `d.get(k)` 5,981 to 3,336,
+    CPython 3,549; `d[k] = v` 6,723 to 3,291, CPython 3,249;
+    `d[k] = d.get(k, 0) + 1` 15,135 to 6,274, CPython 6,291; with a
+    `__hash__` alone, the get 3,994 to 1,938 (CPython 2,090) and the
+    store 4,716 to 1,893 (CPython 1,790).
+  - `isinstance(x, C)` in compiled code checks in line that the callee
+    is the builtin and calls one small helper that answers and gives
+    the operands up, where the site's general leaf helper sorted out
+    the builtin, the argument count and the releases on every call;
+    and a truth test of a `bool` on the stack (a builtin's answer) is
+    read in line. Instructions a call, with the test: 557 to 432,
+    CPython 867; against a tuple of classes 1,066 to 928, CPython
+    1,381.
+  - A store through a property's Python setter (`p.x = v`) runs the
+    setter's body in line in compiled code, under the guards a
+    getter's body has (the receiver's class at the version the site
+    saw, the property still holding that setter, its code not
+    swapped), its result dropped; a body that has to leave builds its
+    activation as an inlined call's does, marked as a store. Such a
+    store ran the setter without a frame through the general leaf
+    evaluator at some 500 instructions, or, for a setter that calls,
+    through the full direct call at 1,000. The interpreter's store
+    records the setter at its site as compiled code's did, so the
+    first compile sees it, and a site remembers a setter that needs
+    its call too. Instructions a store: `self._x = v` as the body 767
+    to 240, CPython 858; with a range check 872 to 255, CPython 962;
+    on a list's elements 842 to 315, CPython 1,051; `p.x += 2`, 909
+    to 398, CPython 1,301; a setter that calls `max` 1,283 to 502,
+    CPython 1,244; one that calls a method 2,141 to 482, CPython
+    1,412; one that checks `isinstance` 1,282 to 604, CPython 1,082.
+  - It also fixes `isinstance(x, None)` and `issubclass(C, None)`,
+    which answered as if `None` were `NoneType` (so `isinstance(None,
+    None)` was true) where CPython raises `TypeError`; `None` stands
+    for `NoneType` only as a member of a union (`int | None`).
+  - And it fixes a frame walk under a class whose dictionary has a key
+    that isn't a string. Compiled code's path for an attribute its
+    caches miss looked names up in such a class before handing the read
+    to the interpreter, so the key's Python `__eq__` ran without the
+    reading frame published, and `sys._getframe(1)` there named that
+    frame's caller. A bundled test of this had failed with the second
+    tier off; with the loops above going to the frame JIT it failed by
+    default. The path now leaves such a class's reads to the
+    interpreter at once.
+  - It also fixes a frame walk, which `test_typing` had been failing two or
+    three runs in twelve since well before this branch (it had passed for a
+    load flake). When an inlined callee leaves compiled code, its frames are
+    built and put on the list of callers that wait for their callees; that
+    push did not first register the older activations still running without
+    frames. Under `isinstance(x, P)` of a runtime-checkable protocol, the
+    caller's `__instancecheck__` runs lazily, `abc`'s native check calls
+    `__subclasscheck__` under it, and `__subclasscheck__` asks who its
+    caller is through two small helpers that are inlined into it: the
+    helpers' frames were listed first and the `__instancecheck__` frames
+    above them at the next settle, so `sys._getframemodulename(3)` named
+    `typing` where `abc` was calling, and typing raised "Protocols with
+    non-method members don't support issubclass()" for an `isinstance` call.
+    The push settles the older activations first.
   - Batch 111 (2026-12-18) follows `unittest.mock` down, whose `Mock`
     is a class with a `__getattr__`, a `__setattr__`, properties that
     take defaults, a real `__dict__` and a tuple subclass built with

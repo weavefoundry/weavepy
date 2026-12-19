@@ -391,6 +391,28 @@ impl Frame {
             .is_some_and(|e| !e.saved.is_empty() || e.step_err.is_some())
     }
 
+    /// Drop a suspended generator frame's kept shell (see
+    /// [`Self::shell_cache`]) where nothing else holds it and nobody asked
+    /// for its frame object: the shell holds the locals, and a frame whose
+    /// locals are held elsewhere is never armed for its native resumes
+    /// (see `Interpreter::gen_arm`). A generator whose first resumes ran
+    /// in the interpreter, before its body compiled, kept one for good,
+    /// and with it the checks of every resume a long pipeline stage makes.
+    /// (A later resume through the general loop makes a new one.)
+    #[inline(always)]
+    pub(crate) fn shed_idle_shell(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(shell) = &self.shell_cache {
+            if Rc::strong_count(shell) == 1
+                && Rc::weak_count(shell) == 0
+                && !shell.has_materialized.load(Relaxed)
+                && shell.tb_refs.load(Relaxed) == 0
+            {
+                self.shell_cache = None;
+            }
+        }
+    }
+
     /// Keep what a fast step's call raised ([`FrameExc::step_err`]).
     #[cold]
     #[inline(never)]
@@ -11771,7 +11793,18 @@ impl Interpreter {
             // its one store, frameless (a decline stored nothing).
             Object::Function(f) => {
                 let f = f.clone();
-                return self.leaf_py_setter(frame, &f, pc);
+                let cls = inst.cls();
+                let ver = cls.attr_version.get();
+                let r = self.leaf_py_setter(frame, &f, pc);
+                // The site remembers the setter (see `setter_site`),
+                // for compiled code to find it there.
+                let ran = matches!(r, Some(Ok(())));
+                if cls.attr_version.peek() == ver
+                    && (ran || (r.is_none() && Self::setter_needs_call(&f)))
+                {
+                    Self::note_setter_site(&frame.code, pc, ver, &f, &prop, !ran);
+                }
+                return r;
             }
             _ => return None,
         };
@@ -11871,8 +11904,11 @@ impl Interpreter {
         let Object::Instance(inst) = receiver else {
             return false;
         };
-        if let Some(f) = Self::setter_site_hit(code, pc, inst) {
-            return self.leaf_setter_eval(&f, receiver, value);
+        match Self::setter_site(code, pc, inst) {
+            Some((f, false)) => return self.leaf_setter_eval(&f, receiver, value),
+            // (A setter known to need its call.)
+            Some((_, true)) => return false,
+            None => {}
         }
         let Some(ins) = code.instructions.get(pc) else {
             return false;
@@ -11892,25 +11928,10 @@ impl Interpreter {
                 let f = f.clone();
                 let ran = self.leaf_setter_eval(&f, receiver, value);
                 // The site remembers the setter under the class's version
-                // (see `setter_site_hit`), its property in `keys`.
-                if ran && inst.cls_raw().attr_version.peek() == ver {
-                    if let Some(ext) = code_vm_ext(code) {
-                        leaf_site_set(
-                            ext,
-                            code,
-                            pc,
-                            Some(LeafSiteData {
-                                ver,
-                                func: Rc::downgrade(&f),
-                                // SAFETY: GIL-serialized raw read of the
-                                // function's code cell.
-                                code: Rc::as_ptr(unsafe { &*f.code.as_ptr() }),
-                                effect: true,
-                                keys: Rc::as_ptr(&prop) as usize,
-                                limit: 0,
-                            }),
-                        );
-                    }
+                // (see `setter_site`), its property in `keys`.
+                if inst.cls_raw().attr_version.peek() == ver && (ran || Self::setter_needs_call(&f))
+                {
+                    Self::note_setter_site(code, pc, ver, &f, &prop, !ran);
                 }
                 ran
             }
@@ -11927,18 +11948,85 @@ impl Interpreter {
         }
     }
 
+    /// Remember at the `STORE_ATTR` at `pc` of `code` the Python setter `f`
+    /// of the property `prop` the receiver's class held at `ver` (see
+    /// [`Self::setter_site`]): one a frameless evaluation ran, or, with
+    /// `called`, one that needs its call.
+    fn note_setter_site(
+        code: &CodeObject,
+        pc: usize,
+        ver: u64,
+        f: &Rc<PyFunction>,
+        prop: &Rc<crate::object::PyProperty>,
+        called: bool,
+    ) {
+        let Some(ext) = code_vm_ext(code) else {
+            return;
+        };
+        if leaf_site_hit(ext, pc, ver).is_some_and(|h| h.fp == Rc::as_ptr(f)) {
+            return;
+        }
+        #[cfg(feature = "jit")]
+        PROPERTY_FSET_AT.store(
+            prop.fset.as_ptr() as usize - Rc::as_ptr(prop) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        leaf_site_set(
+            ext,
+            code,
+            pc,
+            Some(LeafSiteData {
+                ver,
+                func: Rc::downgrade(f),
+                // SAFETY: GIL-serialized raw read of the function's code
+                // cell.
+                code: Rc::as_ptr(unsafe { &*f.code.as_ptr() }),
+                effect: true,
+                keys: Rc::as_ptr(prop) as usize,
+                limit: usize::from(called),
+            }),
+        );
+    }
+
+    /// Whether the Python setter `f` of `(self, value)` is one no frameless
+    /// evaluation takes (it calls, loops or builds): its site remembers it
+    /// as a setter to call (see [`Self::note_setter_site`]), which compiled
+    /// code may lower in line.
+    fn setter_needs_call(f: &PyFunction) -> bool {
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code = unsafe { &*f.code.as_ptr() };
+        code.arg_count == 2
+            && code.kwonly_count == 0
+            && !code.has_varargs
+            && !code.has_varkeywords
+            && !code.is_generator
+            && !code.is_coroutine
+            && !code.is_async_generator
+            && !code_is_effect_leaf(code)
+    }
+
+    /// Whether the `STORE_ATTR` at `pc` of `code` remembers a setter for
+    /// `inst`'s class (see [`Self::setter_site`]): the plain store has
+    /// nothing to try.
+    #[inline]
+    pub(crate) fn setter_site_known(code: &CodeObject, pc: usize, inst: &PyInstance) -> bool {
+        Self::setter_site(code, pc, inst).is_some()
+    }
+
     /// The Python setter of the property that the `STORE_ATTR` at `pc` of
     /// `code` last stored through (see [`Self::leaf_setter_at`]), when
     /// `inst`'s class is still at the version it was found under and the
     /// property still holds that setter: the class's attribute version
     /// covers its dictionary, its bases' and its `__setattr__`, so the
-    /// store needs neither the plain store's attempt nor the lookup.
+    /// store needs neither the plain store's attempt nor the lookup. With
+    /// it, whether the site remembers the setter as one that needs its
+    /// call (no frameless evaluation takes it).
     #[inline]
-    pub(crate) fn setter_site_hit(
+    fn setter_site(
         code: &CodeObject,
         pc: usize,
         inst: &PyInstance,
-    ) -> Option<Rc<PyFunction>> {
+    ) -> Option<(Rc<PyFunction>, bool)> {
         let ext = code_vm_ext(code)?;
         if !ext.leaf_sites.is_allocated() {
             return None;
@@ -11954,7 +12042,7 @@ impl Interpreter {
         // re-initialized property holds another setter).
         let prop = unsafe { &*(hit.keys as *const crate::object::PyProperty) };
         match unsafe { &*prop.fset.as_ptr() } {
-            Object::Function(f) if Rc::as_ptr(f) == hit.fp => Some(f.clone()),
+            Object::Function(f) if Rc::as_ptr(f) == hit.fp => Some((f.clone(), hit.limit != 0)),
             _ => None,
         }
     }
@@ -27641,6 +27729,39 @@ impl Interpreter {
         true
     }
 
+    /// Leave the member's position in the site's field slot (see
+    /// [`slot_field_note`]) for a site that reads it through its stamp:
+    /// the frame JIT reads a member in line only where that slot names
+    /// it, and a site this lane alone ever read (`ys[j].x`, a receiver
+    /// on the stack) otherwise compiled to its helper for good, some 190
+    /// instructions a read against 20. The stamp is marked once the slot
+    /// holds the class's version, which it does when the code's site
+    /// tables have warmed.
+    #[cold]
+    #[inline(never)]
+    fn laid_out_note(
+        code: &CodeObject,
+        name_idx: u32,
+        pc: usize,
+        inst: &PyInstance,
+        stamp: &StampSlot,
+        ver: u64,
+        idx: u64,
+    ) {
+        let Some(ext) = code_vm_ext_existing(code) else {
+            return;
+        };
+        if ext.field_slot(pc).is_none_or(|s| s.get().0 != ver) {
+            slot_field_note(code, ext, pc, inst, idx as u32, name_idx);
+        }
+        if ext
+            .field_slot(pc)
+            .is_some_and(|s| s.get() == (ver, idx as u32 | SLOT_FIELD))
+        {
+            stamp.set([ver, LAID_OUT_SLOT, idx | LAID_OUT_NOTED]);
+        }
+    }
+
     /// The `__slots__` member `co_names[name_idx]` of `recv`, an instance,
     /// read at its position in the class's slot layout (see
     /// [`crate::types::PyInstance::laid_out_slot`]). The `LOAD_ATTR` site
@@ -27664,7 +27785,12 @@ impl Interpreter {
         let ver = cls.attr_version.get();
         let stamp = code_stamp_slot(code, pc as u32)?;
         let idx = match stamp.get() {
-            [v, LAID_OUT_SLOT, idx] if v == ver => idx as usize,
+            [v, LAID_OUT_SLOT, idx] if v == ver => {
+                if idx & LAID_OUT_NOTED == 0 {
+                    Self::laid_out_note(code, name_idx, pc, inst, stamp, ver, idx);
+                }
+                (idx & !LAID_OUT_NOTED) as usize
+            }
             _ => {
                 if cls.native_kind.get() != 0
                     || !Self::default_getattribute(cls)
@@ -59419,15 +59545,24 @@ impl Interpreter {
         // this way; the structural matcher below returned False).
         if let Some(members) = crate::is_pep604_union(classinfo) {
             for m in &members {
-                if self.do_isinstance_call(obj, m, globals)?.is_truthy() {
+                // (A union's `None` member stands for `type(None)`.)
+                let hit = match m {
+                    Object::None => matches!(obj, Object::None),
+                    _ => self.do_isinstance_call(obj, m, globals)?.is_truthy(),
+                };
+                if hit {
                     return Ok(Object::Bool(true));
                 }
             }
             return Ok(Object::Bool(false));
         }
-        // Bare `None` (legacy `isinstance(x, None)` ⇒ `type(None)` check).
+        // A bare `None` is no class (only a union's member stands for
+        // `type(None)`): `isinstance(x, None)` and `isinstance(x, (int,
+        // None))` raise, as for any other value that isn't a type.
         if matches!(classinfo, Object::None) {
-            return Ok(Object::Bool(builtins::matches_classinfo(obj, classinfo)?));
+            return Err(type_error(
+                "isinstance() arg 2 must be a type, a tuple of types, or a union",
+            ));
         }
         // PEP 3119: a `__instancecheck__` defined on `type(classinfo)`
         // overrides the default. The concrete-`type` case is handled above
@@ -59614,7 +59749,13 @@ impl Interpreter {
         // propagates (test_types.UnionTests.test_bad_subclasscheck).
         if let Some(members) = crate::is_pep604_union(classinfo) {
             for m in &members {
-                if self.do_issubclass_call(cls, m, globals)?.is_truthy() {
+                // (A union's `None` member stands for `type(None)`.)
+                let hit = match (m, cls) {
+                    (Object::None, Object::Type(c)) => c.name == "NoneType",
+                    (Object::None, _) => false,
+                    _ => self.do_issubclass_call(cls, m, globals)?.is_truthy(),
+                };
+                if hit {
                     return Ok(Object::Bool(true));
                 }
             }
@@ -105660,6 +105801,35 @@ pub(crate) fn property_site_getter(
     }
 }
 
+/// How far into a `property` its setter's value lies (`0` until a setter
+/// site first recorded one, see [`Interpreter::leaf_setter_at`]).
+#[cfg(feature = "jit")]
+static PROPERTY_FSET_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The `property` setter the `STORE_ATTR` at `pc` last ran in place (see
+/// [`Interpreter::setter_site`]): the function, the receiver's class
+/// version it was resolved under, and where the property holds its
+/// setter. That address is read only under the class's version, while the
+/// class holds the property: nothing here reads through it.
+#[cfg(feature = "jit")]
+pub(crate) fn property_site_setter(
+    ext: &CodeConstObjects,
+    pc: usize,
+) -> Option<(Rc<crate::object::PyFunction>, u64, *const Object)> {
+    if !ext.leaf_sites.is_allocated() {
+        return None;
+    }
+    let site = ext.leaf_sites.get(pc)?;
+    let at = PROPERTY_FSET_AT.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: GIL-serialized; the borrow ends here.
+    let d = unsafe { (*site.0.get()).as_ref() }?;
+    if d.keys == 0 || !d.effect || d.ver == 0 || at == 0 {
+        return None;
+    }
+    let f = d.func.upgrade()?;
+    Some((f, d.ver, d.keys.wrapping_add(at) as *const Object))
+}
+
 /// The `property` getter the `LOAD_ATTR` at `pc` keeps for the class at
 /// `ver` (the one it last ran, or an earlier one for another class), and
 /// where the property holds its getter, if all of it is alive.
@@ -107008,6 +107178,10 @@ const TUPLE_FIELD: u64 = 0x5ca1_a770_0000_0005;
 /// layout (see [`Interpreter::core_laid_out_attr`]). A slot member is a
 /// data descriptor, so no instance dictionary shadows it.
 const LAID_OUT_SLOT: u64 = 0x5ca1_a770_0000_0006;
+
+/// Set in a [`LAID_OUT_SLOT`] stamp's position once the site's field slot
+/// names the member too (see [`Interpreter::laid_out_note`]).
+const LAID_OUT_NOTED: u64 = 1 << 63;
 
 /// A `DELETE_ATTR` site's stamp tag: the class at that version deletes the
 /// site's name from an instance's own dictionary by the default

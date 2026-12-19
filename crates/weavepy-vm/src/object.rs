@@ -5818,6 +5818,19 @@ pub(crate) fn leaf_hashed_instance_get(
     Some(i.and_then(|i| m.get_index(i)).map(|(_, v)| v.clone()))
 }
 
+/// Where a store keyed by an instance whose class's Python `__hash__`
+/// and `__eq__` evaluate as pure leaves lands (see
+/// [`leaf_instance_probe`]): the key's hash, and the position of the
+/// stored key equal to it, if one is. `None` when the hash or a stored
+/// key's comparison is the full path's. Nothing ran meanwhile, so the
+/// position holds until the caller's next operation on `d`.
+pub(crate) fn leaf_instance_place(
+    d: &RefCell<DictData>,
+    key: &Object,
+) -> Option<(i64, Option<usize>)> {
+    leaf_instance_probe(d, key).ok()
+}
+
 /// The pure-leaf phase of a probe for an instance key: its hash, as
 /// `Interpreter::leaf_instance_hash` evaluates it, and the position of the
 /// stored key it matches, found as itself (CPython's probe tries identity

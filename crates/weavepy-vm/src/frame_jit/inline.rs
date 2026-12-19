@@ -132,6 +132,9 @@ pub(crate) struct InlineSite {
     /// and a body changes no class (see [`h_inline_store_attr`]) but through
     /// a Python call, around which [`h_inline_call`] holds it.
     method: Option<(std::mem::ManuallyDrop<Object>, Option<u32>)>,
+    /// A `STORE_ATTR`'s setter: an activation built for it drops its
+    /// result (see `crate::MethodOp::Store`).
+    store: bool,
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
@@ -210,6 +213,10 @@ pub(super) struct Plan {
     /// A `LOAD_ATTR` site's `property` getter: the class version it was
     /// resolved under, and where the property holds it.
     getter: Option<(u64, i64)>,
+    /// A `STORE_ATTR` site's `property` setter (its guards the getter's,
+    /// over the property's setter cell): the body takes the receiver and
+    /// the value, and its result is dropped.
+    store: bool,
     /// How many receiver classes the site recorded for it.
     classes: usize,
     /// Whether the method load feeding the call resolved it for a receiver
@@ -252,6 +259,26 @@ fn getter_plan(
         return Err("defaults");
     }
     p.getter = Some((ver, cell as i64));
+    Ok(p)
+}
+
+/// The `property` setter of the `STORE_ATTR` at `pc`, to lower in line.
+fn setter_plan(
+    ext: &CodeConstObjects,
+    pc: usize,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Result<Plan, &'static str> {
+    let Some((f, ver, cell)) = crate::property_site_setter(ext, pc) else {
+        return Err("no setter known");
+    };
+    let callee = f.code();
+    let mut p = admit(&f, &callee, false, 2, None, false, path, budget)?;
+    if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
+        return Err("defaults");
+    }
+    p.getter = Some((ver, cell as i64));
+    p.store = true;
     Ok(p)
 }
 
@@ -618,6 +645,10 @@ pub(super) fn plan(
                     && i.op == OpCode::LoadAttr
                     && depths[pc] >= 1
                     && crate::property_site(ext, pc))
+                || (plain
+                    && i.op == OpCode::StoreAttr
+                    && depths[pc] >= 2
+                    && crate::property_site_setter(ext, pc).is_some())
                 || (matches!(i.op, OpCode::Call | OpCode::CallKw)
                     && call_start(code, ext, pc, depths[pc]) >= 0
                     && crate::await_send_after(code, pc).is_none())
@@ -646,6 +677,17 @@ pub(super) fn plan(
                     plans.calls.push((pc, vec![p]));
                 }
                 Err(why) => note(code, pc, why, "getter"),
+            }
+            continue;
+        }
+        if i.op == OpCode::StoreAttr {
+            match setter_plan(ext, pc, &mut path, &mut left) {
+                Ok(p) => {
+                    note(code, pc, "inlined", &p.code.qualname);
+                    plans.need = plans.need.max(depths[pc] as usize - 2 + p.need);
+                    plans.calls.push((pc, vec![p]));
+                }
+                Err(why) => note(code, pc, why, "setter"),
             }
             continue;
         }
@@ -1044,6 +1086,7 @@ fn admit(
         func: f.clone(),
         dunder: None,
         getter: None,
+        store: false,
         classes: 1,
         bound_to_receiver: false,
     })
@@ -1795,6 +1838,7 @@ impl<'a> Lower<'a> {
                     plan.dunder.filter(|d| !d.subscr()).map(|d| d.arg),
                 )
             }),
+            store: plan.store,
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -2143,9 +2187,15 @@ impl<'a> Lower<'a> {
             self.release_slot(at);
         }
         let src = self.slot_addr(base);
-        self.copy16(at, src);
         self.vs.clear();
-        self.depth = start + 1;
+        if plan.store {
+            // (A store leaves nothing: the setter's result goes.)
+            self.release_slot(src);
+            self.depth = start;
+        } else {
+            self.copy16(at, src);
+            self.depth = start + 1;
+        }
         self.set_last(pc);
         self.check_released(pc + 1);
         self.b.ins().jump(join, &[]);
@@ -2238,6 +2288,81 @@ impl<'a> Lower<'a> {
             self.inline_ir += self.b.func.dfg.num_insts() - before;
         }
         true
+    }
+
+    /// The operands of a `STORE_ATTR` lowered in line, the ones on the
+    /// stack moved to its setter's locals' slots (the receiver's at
+    /// `start`, the value's above it), or with `back`, to where they were.
+    fn setter_slots(&mut self, start: usize, recv: Item, value: Item, back: bool) {
+        match (recv, value) {
+            (Item::Mem(r), Item::Mem(v)) if r != start || v != start + 1 => {
+                let (a, b) = (self.slot_addr(r), self.slot_addr(v));
+                let (a0, a1) = (
+                    self.b.ins().load(types::I64, FLAGS, a, 0),
+                    self.b.ins().load(types::I64, FLAGS, a, 8),
+                );
+                self.copy16(a, b);
+                self.b.ins().store(FLAGS, a0, b, 0);
+                self.b.ins().store(FLAGS, a1, b, 8);
+            }
+            (Item::Mem(r), _) if r != start => {
+                let (from, to) = if back { (start, r) } else { (r, start) };
+                let (src, dst) = (self.slot_addr(from), self.slot_addr(to));
+                self.copy16(dst, src);
+            }
+            (_, Item::Mem(v)) if v != start + 1 && !matches!(recv, Item::Mem(_)) => {
+                let (from, to) = if back { (start + 1, v) } else { (v, start + 1) };
+                let (src, dst) = (self.slot_addr(from), self.slot_addr(to));
+                self.copy16(dst, src);
+            }
+            _ => {}
+        }
+    }
+
+    /// `STORE_ATTR` at `pc` (with `fused`, of the local the `LOAD_FAST`
+    /// before it loads) through the `property` setter `plans` lowers in
+    /// line: its guards and body, with the instruction's other shapes for
+    /// anything the guards don't take. Nothing is left on the stack.
+    pub(super) fn inline_setter(&mut self, pc: usize, fused: bool, plans: &'a [Plan]) {
+        let before = self.b.func.dfg.num_insts();
+        let recv = if fused {
+            Item::Local(self.code.instructions[pc - 1].arg)
+        } else {
+            self.pop()
+        };
+        let value = self.pop();
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        self.setter_slots(start, recv, value, false);
+        let at_home = |item: Item, home: usize| match item {
+            Item::Mem(_) => Item::Mem(home),
+            other => other,
+        };
+        let args = [at_home(recv, start), at_home(value, start + 1)];
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, join, None);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.setter_slots(start, recv, value, true);
+        self.last_pc = call_last;
+        if fused {
+            self.vs = vec![value];
+            self.depth = start + 1;
+            self.store_attr_plain(pc - 1);
+        } else {
+            self.vs = vec![value, recv];
+            self.depth = start + 2;
+            self.stack_store_attr_plain(pc);
+        }
+        self.flush();
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start;
+        self.set_last(pc);
+        self.inline_ir += self.b.func.dfg.num_insts() - before;
     }
 
     /// The guards of a `BINARY_OP`'s method: the left operand an instance of
@@ -3619,6 +3744,13 @@ unsafe fn bind_levels(
                 base.add(home).write(crate::clone_hot(&*src));
             }
         }
+        // Older activations still running lazily register first (a caller
+        // whose builtin's native body called into this code: `isinstance`
+        // of an `abc` class, whose `__subclasscheck__` runs under the
+        // native check): the entries pushed below belong above theirs, and
+        // one that registered later would sit above its own callees, where
+        // a frame walk finds the callers in the wrong order.
+        interp.settle_lazy();
         // (The spine's own registration hook stays out of the way: the
         // levels link in order here, as `register_lazy` links its callees.)
         let outer = interp.lazy_top.replace(0);
@@ -3670,6 +3802,10 @@ unsafe fn bind_levels(
                 ),
             );
             act.owns_cells = false;
+            // A setter's result is dropped when it returns.
+            if s.store {
+                act.op = Some(crate::MethodOp::Store);
+            }
             // An operator method's `NotImplemented` becomes the operator's
             // `TypeError` (see `InlineAct::op`).
             if let Some((_, Some(arg))) = &s.method {

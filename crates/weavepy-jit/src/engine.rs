@@ -1194,16 +1194,32 @@ fn analyze_admitted(
 /// in tier 2 against 1,161; `j in m` of one with `__contains__`, 1,354
 /// against 857; of a dict subclass's instance, 822 against 337; of a
 /// dict or a set held in a local of unknown type, 264 against 217).
+///
+/// So does an attribute read off, or a store into, a receiver no path
+/// follows (`xs[j].key`, `xs[j].key = v`): the general attribute call
+/// costs some 340 instructions where the frame JIT reads a laid-out
+/// member in line (a scan for the smallest `xs[j].key`, 1,234
+/// instructions an iteration in tier 2 against 323).
+/// `WEAVEPY_T2_DYNATTR=0` leaves those out of the count.
 fn indexes_objects(tfunc: &TFunc) -> bool {
     use crate::ir::TOp;
     if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) || !has_loop(tfunc) {
         return false;
     }
+    static DYN_ATTRS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dyn_attrs =
+        *DYN_ATTRS.get_or_init(|| std::env::var_os("WEAVEPY_T2_DYNATTR").is_none_or(|v| v != "0"));
     let weigh = |blocks: &[crate::ir::TBlock]| {
         let (mut reads, mut typed) = (0usize, 0usize);
         for st in blocks.iter().flat_map(|b| &b.stmts) {
             match st.op {
                 TOp::DynGetItem | TOp::DynSetItem | TOp::ContainsDyn { .. } => reads += 1,
+                TOp::DynAttrGet { .. }
+                    if dyn_attrs && !tfunc.null_spans.iter().any(|s| s.live_from == st.pc) =>
+                {
+                    reads += 1;
+                }
+                TOp::DynAttrSet { .. } if dyn_attrs => reads += 1,
                 TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. }
                     if tfunc.py_dyn_calls.binary_search(&st.pc).is_err()
                         && tfunc.leaf_calls.binary_search(&st.pc).is_err() =>

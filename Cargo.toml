@@ -72,6 +72,11 @@ indexmap    = "2.5"
 itoa        = "1.0"
 portable-atomic = "1.15"
 regex       = "1.10"
+# The lazy byte automaton alone (no pattern parser, Unicode tables or full
+# DFA): `_sre` translates its own compiled code for a search's start
+# prefilter.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "hybrid", "perf"] }
+regex-syntax   = { version = "0.8", default-features = false, features = ["std"] }
 fancy-regex = "0.13"
 serde       = { version = "1.0", features = ["derive"] }
 serde_json  = "1.0"

@@ -20,6 +20,8 @@ chrono           = { workspace = true }
 indexmap         = { workspace = true }
 itoa             = { workspace = true }
 regex            = { workspace = true }
+regex-automata   = { workspace = true }
+regex-syntax     = { workspace = true }
 fancy-regex      = { workspace = true }
 serde_json       = { workspace = true }
 zmij             = { workspace = true }

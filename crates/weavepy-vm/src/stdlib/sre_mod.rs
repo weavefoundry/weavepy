@@ -146,6 +146,12 @@ pub(crate) struct CompiledCode {
     /// table of the character set starting there ([`NO_TABLE`] for none).
     table_of: Vec<u32>,
     tables: Vec<[u64; 4]>,
+    /// Per table, its bytes when there are at most three.
+    few: Vec<Few>,
+    /// The pattern's literal prefix (its `INFO` block's, two bytes or
+    /// more), ready to be found in a byte subject (see
+    /// [`prefix_finder`]).
+    prefix_finder: Option<memchr::memmem::Finder<'static>>,
     /// Per code position, the index in `quick_ranges` of the tests of the
     /// assertion body starting there when it is one character test or an
     /// alternation of such tests ([`NO_TABLE`] for none; see
@@ -166,6 +172,7 @@ pub(crate) struct CompiledCode {
     /// ([`NO_TABLE`] for none; see [`branch_tables`]).
     branch_of: Vec<u32>,
     branch_tables: Vec<[u64; 4]>,
+    branch_few: Vec<Few>,
     /// Per code position, whether a `REPEAT` whose skip word is there has
     /// a `MARK` in its body (see [`Matcher::repeat_body_has_mark`]), worked
     /// out once rather than at each repeat's start.
@@ -181,6 +188,8 @@ pub(crate) struct CompiledCode {
     /// object (`Some(false)`); `None` for a pattern compiled from a parsed
     /// tree (`re.Scanner`), which, like CPython's, accepts either subject.
     pub(crate) is_str: Option<bool>,
+    /// The start-position prefilter of the pattern's searches.
+    pre: Prefilter,
 }
 
 /// Process-global compiled-pattern registry.
@@ -228,6 +237,29 @@ fn publish(idx: usize, cc: &'static CompiledCode) {
     chunk[idx & (CHUNK - 1)].store(std::ptr::from_ref(cc).cast_mut(), Ordering::Release);
 }
 
+/// A substring searcher for the literal prefix in `code`'s `INFO` block,
+/// when it is two bytes or more: a search of a byte subject asks it for
+/// the next place the whole prefix stands, where the scan for the
+/// prefix's first character stopped at each of that character's
+/// occurrences to compare the rest (`re.sub("ag", "X", dna)` stopped at
+/// every `a`). A prefix with a character past Latin-1 can't stand in a
+/// byte subject, and keeps the scan.
+fn prefix_finder(code: &[u32]) -> Option<memchr::memmem::Finder<'static>> {
+    if code.first() != Some(&OP_INFO) || code.get(2)? & SRE_INFO_PREFIX == 0 {
+        return None;
+    }
+    let len = *code.get(5)? as usize;
+    if len < 2 {
+        return None;
+    }
+    let bytes = code
+        .get(7..7 + len)?
+        .iter()
+        .map(|&c| u8::try_from(c).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(memchr::memmem::Finder::new(&bytes).into_owned())
+}
+
 /// Register compiled code; the handle indexes the registry.
 pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>) -> i64 {
     let (table_of, tables) = set_tables(&code);
@@ -236,11 +268,17 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let (branch_of, branch_tables) = branch_tables(&code, &alt_of, &alt_ranges, &alt_reqs);
     let marked_repeat = marked_repeats(&code);
     let single_test = single_char_bodies(&code, &quick_of);
+    let pre = Prefilter::new(&code);
+    let few = few_of(&tables);
+    let branch_few = few_of(&branch_tables);
+    let prefix_finder = prefix_finder(&code);
     let cc: &'static CompiledCode = Box::leak(Box::new(CompiledCode {
         code,
         groups,
         table_of,
         tables,
+        few,
+        prefix_finder,
         quick_of,
         quick_ranges,
         quick_tests,
@@ -249,9 +287,11 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         alt_reqs,
         branch_of,
         branch_tables,
+        branch_few,
         marked_repeat,
         single_test,
         is_str,
+        pre,
     }));
     let mut reg = registry().lock();
     reg.push(cc);
@@ -617,6 +657,86 @@ fn alternative_reqs(code: &[u32], quick_of: &[u32]) -> (Vec<u32>, Vec<(u32, u32)
     (alt_of, ranges, reqs)
 }
 
+/// The bytes of a membership table that holds at most three, which a
+/// search over a byte subject finds with `memchr`.
+#[derive(Clone, Copy)]
+enum Few {
+    Many,
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+fn few_of(tables: &[[u64; 4]]) -> Vec<Few> {
+    tables
+        .iter()
+        .map(|t| {
+            let mut found = [0u8; 3];
+            let mut n = 0;
+            for ch in 0..=255u8 {
+                if t[usize::from(ch >> 6)] & (1 << (ch & 63)) != 0 {
+                    if n == 3 {
+                        return Few::Many;
+                    }
+                    found[n] = ch;
+                    n += 1;
+                }
+            }
+            match n {
+                1 => Few::One(found[0]),
+                2 => Few::Two(found[0], found[1]),
+                3 => Few::Three(found[0], found[1], found[2]),
+                _ => Few::Many,
+            }
+        })
+        .collect()
+}
+
+/// How a search over a byte subject finds the next position its first
+/// requirement allows: by `memchr` for up to three bytes, or by a
+/// membership table.
+#[derive(Clone, Copy)]
+enum Scan<'a> {
+    Few(Few),
+    Table(&'a [u64; 4]),
+}
+
+impl Scan<'_> {
+    /// For the table at `t` of `tables`.
+    fn of<'a>(tables: &'a [[u64; 4]], few: &[Few], t: u32) -> Option<Scan<'a>> {
+        let table = tables.get(t as usize)?;
+        Some(match few.get(t as usize) {
+            Some(&f @ (Few::One(_) | Few::Two(..) | Few::Three(..))) => Scan::Few(f),
+            _ => Scan::Table(table),
+        })
+    }
+
+    /// Where the first byte of `hay` it accepts is.
+    #[inline]
+    fn find(&self, hay: &[u8]) -> Option<usize> {
+        match *self {
+            Scan::Few(Few::One(a)) => memchr::memchr(a, hay),
+            Scan::Few(Few::Two(a, b)) => memchr::memchr2(a, b, hay),
+            Scan::Few(Few::Three(a, b, c)) => memchr::memchr3(a, b, c, hay),
+            Scan::Few(Few::Many) => None,
+            Scan::Table(bits) => hay
+                .iter()
+                .position(|&b| bits[usize::from(b >> 6)] & (1 << (b & 63)) != 0),
+        }
+    }
+
+    /// The shift that turns the positions it passes over into steps of
+    /// a search's account: eight positions a step (a `memchr` scan's are
+    /// free).
+    #[inline]
+    fn unit(&self) -> u32 {
+        match self {
+            Scan::Few(_) => usize::BITS - 1,
+            Scan::Table(_) => 3,
+        }
+    }
+}
+
 /// Membership tables over the first 256 code points for the character
 /// sets in `code`, so the matcher tests a Latin-1 character with one bit
 /// lookup instead of walking the set. A table is built for every position
@@ -963,8 +1083,17 @@ pub(crate) trait SreChar: Copy + Into<u32> {
     fn find(hay: &[Self], c: u32) -> Option<usize> {
         hay.iter().position(|&u| u.into() == c)
     }
+    /// `hay` as bytes, for a byte subject.
+    #[inline]
+    fn narrow(_hay: &[Self]) -> Option<&[u8]> {
+        None
+    }
 }
 impl SreChar for u8 {
+    #[inline]
+    fn narrow(hay: &[Self]) -> Option<&[u8]> {
+        Some(hay)
+    }
     /// (Bytes: `memchr`'s word-at-a-time scan.)
     #[inline]
     fn find(hay: &[Self], c: u32) -> Option<usize> {
@@ -1131,6 +1260,13 @@ struct Matcher<'a, C: SreChar> {
     /// recursive per-repetition step instead of re-engaging the iterative
     /// driver. Saved/restored so it nests with `repeat_stop`.
     repeat_recur: Option<(usize, usize)>,
+    /// What the current search has cost so far, for the prefilter's
+    /// accounting: match attempts that failed, and positions stepped
+    /// over one test at a time.
+    tries: u32,
+    steps: usize,
+    /// Where the part of the search not yet put to that account began.
+    scan_from: usize,
 }
 
 /// Structural scan of compiled sre code for a real `MARK` opcode in
@@ -1245,6 +1381,9 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             depth: 0,
             repeat_stop: None,
             repeat_recur: None,
+            tries: 0,
+            steps: 0,
+            scan_from: 0,
         }
     }
 
@@ -1583,7 +1722,9 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     }
 
     /// `SRE(charset)` — is `ch` a member of the set starting at `set`?
-    #[inline]
+    /// (Always in line: it is a table's bit for a Latin-1 character, and
+    /// a search's scan tests it at every position.)
+    #[inline(always)]
     fn charset(&self, set: usize, ch: u32) -> bool {
         if ch < 256 {
             if let Some(&t) = self.table_of.get(set) {
@@ -1862,6 +2003,25 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             OP_IN_IGNORE => TailFirst::SetIgnore(op + 2),
             OP_IN_UNI_IGNORE => TailFirst::SetUniIgnore(op + 2),
             _ => TailFirst::Any,
+        }
+    }
+
+    /// The scan of a byte subject for the positions `first` allows (for
+    /// an alternation, those its table allows, each still to be judged
+    /// by [`Self::can_start`]), when one byte test tells.
+    fn scan_for(&self, first: TailFirst) -> Option<Scan<'a>> {
+        let cc = self.cc;
+        match first {
+            TailFirst::Literal(c) => Some(Scan::Few(Few::One(u8::try_from(c).ok()?))),
+            TailFirst::Set(set) => {
+                let t = *cc.table_of.get(set)?;
+                Scan::of(&cc.tables, &cc.few, t)
+            }
+            TailFirst::Branch(op) => {
+                let t = *cc.branch_of.get(op)?;
+                Scan::of(&cc.branch_tables, &cc.branch_few, t)
+            }
+            _ => None,
         }
     }
 
@@ -2668,6 +2828,130 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         true
     }
 
+    /// A search: through the pattern's prefilter once its searches have
+    /// earned one (see [`Prefilter`]), and otherwise the plain scan,
+    /// whose cost is put to the pattern's account while it is counting.
+    fn search(&mut self) -> Result<Option<usize>, RuntimeError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(hay) = C::narrow(self.s) {
+            let cc = self.cc;
+            let from = self.start;
+            match cc.pre.state.load(Relaxed) {
+                PRE_OFF => {}
+                PRE_REST if !cc.pre.rest_over(self.end.saturating_sub(from)) => {}
+                PRE_COUNTING | PRE_REST => return self.search_counted(),
+                _ => {
+                    return match cc.pre.ready(cc) {
+                        Some(automaton) => self.search_ready(automaton, hay, from, true),
+                        None => self.search_counted(),
+                    }
+                }
+            }
+        }
+        self.search_plain::<false>()
+    }
+
+    /// A plain search that keeps count of what it spends (its failed
+    /// attempts and scan steps), for the pattern's account.
+    #[inline(never)]
+    fn search_counted(&mut self) -> Result<Option<usize>, RuntimeError> {
+        let cc = self.cc;
+        self.scan_from = self.start;
+        let found = self.search_plain::<true>()?;
+        // (A search that found its match where it started counts too:
+        // the automaton would have cost it a call.)
+        if cc.pre.counting() {
+            let span = found.unwrap_or(self.end).saturating_sub(self.scan_from);
+            cc.pre.note_plain(cc, self.tries, self.steps, span);
+        }
+        self.tries = 0;
+        self.steps = 0;
+        Ok(found)
+    }
+
+    /// The rest of a search, from `from`, with candidate positions taken
+    /// from the pattern's automaton: the matcher runs at each start the
+    /// automaton allows, so what is found is what [`Self::search_plain`]
+    /// finds. `top`: `from` is where the search itself started.
+    fn search_ready(
+        &mut self,
+        automaton: &regex_automata::meta::Regex,
+        hay: &[u8],
+        from: usize,
+        top: bool,
+    ) -> Result<Option<usize>, RuntimeError> {
+        let code = self.code;
+        let end = self.end;
+        let pre = &self.cc.pre;
+        if from > end || end > hay.len() {
+            return Ok(None);
+        }
+        let pat = if code[0] == OP_INFO {
+            1 + code[1] as usize
+        } else {
+            0
+        };
+        let hay = &hay[..end];
+        let mut ptr = from;
+        let mut refused = 0u32;
+        loop {
+            let input = regex_automata::Input::new(hay).span(ptr..end);
+            let Some(m) = automaton.search(&input) else {
+                pre.note_ready(end - from, refused, false);
+                return Ok(None);
+            };
+            let at = m.start();
+            let first = top && at == from;
+            if !first {
+                self.must_advance = false;
+            }
+            self.start = at;
+            self.ptr = at;
+            if self.do_match(pat, first)? {
+                pre.note_ready(at - from, refused, true);
+                return Ok(Some(at));
+            }
+            refused += 1;
+            self.must_advance = false;
+            self.reset_capture();
+            if at >= end {
+                pre.note_ready(end - from, refused, false);
+                return Ok(None);
+            }
+            ptr = at + 1;
+        }
+    }
+
+    /// Called by a plain search each time it has spent
+    /// [`PRE_HANDOFF_TRIES`] failed attempts or [`PRE_HANDOFF_STEPS`]
+    /// steps, with the next position it would try: puts that work to the
+    /// pattern's account and, when the automaton is ready after it,
+    /// finishes the search through it (`Some`: the search's answer).
+    #[cold]
+    #[inline(never)]
+    fn search_handoff(&mut self, next: usize) -> Result<Option<Option<usize>>, RuntimeError> {
+        let cc = self.cc;
+        let (tries, steps) = (self.tries, self.steps);
+        self.tries = 0;
+        self.steps = 0;
+        let Some(hay) = C::narrow(self.s) else {
+            return Ok(None);
+        };
+        if !cc.pre.counting() {
+            return Ok(None);
+        }
+        cc.pre
+            .note_plain(cc, tries, steps, next.saturating_sub(self.scan_from));
+        self.scan_from = next;
+        match cc.pre.ready(cc) {
+            Some(automaton) => {
+                self.must_advance = false;
+                self.search_ready(automaton, hay, next, false).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
     /// `SRE(search)` — scan for the leftmost match at or after
     /// `self.start`. Returns the start position of the match on success.
     ///
@@ -2675,8 +2959,10 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     /// prefix is found with its overlap table (and is the whole match
     /// for a literal pattern), a leading character set skips the
     /// positions that cannot start a match, and the minimum width stops
-    /// the scan early.
-    fn search(&mut self) -> Result<Option<usize>, RuntimeError> {
+    /// the scan early. `COUNT`: the search keeps count of what it spends
+    /// and stops to account for itself (see [`Self::search_handoff`]).
+    #[inline(always)]
+    fn search_plain<const COUNT: bool>(&mut self) -> Result<Option<usize>, RuntimeError> {
         let code = self.code;
         let mut ptr = self.start;
         let mut end = self.end;
@@ -2731,8 +3017,14 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                 if self.do_match(pat + 2 * prefix_skip, false)? {
                     return Ok(Some(ptr));
                 }
+                self.tries += u32::from(COUNT);
                 ptr += 1;
                 self.reset_capture();
+                if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                    if let Some(found) = self.search_handoff(ptr)? {
+                        return Ok(found);
+                    }
+                }
             }
             return Ok(None);
         }
@@ -2745,6 +3037,33 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             let end = self.end;
             if prefix_len > end - ptr {
                 return Ok(None);
+            }
+            // Over a byte subject, the prefix's searcher finds each
+            // place the whole prefix stands.
+            if let (Some(hay), Some(finder)) = (C::narrow(self.s), &self.cc.prefix_finder) {
+                self.must_advance = false;
+                loop {
+                    let Some(k) = finder.find(&hay[ptr..end]) else {
+                        return Ok(None);
+                    };
+                    let start = ptr + k;
+                    self.start = start;
+                    self.ptr = start + prefix_skip;
+                    if flags & SRE_INFO_LITERAL != 0 {
+                        return Ok(Some(start));
+                    }
+                    if self.do_match(pat + 2 * prefix_skip, false)? {
+                        return Ok(Some(start));
+                    }
+                    self.tries += u32::from(COUNT);
+                    ptr = start + 1;
+                    self.reset_capture();
+                    if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                        if let Some(found) = self.search_handoff(ptr)? {
+                            return Ok(found);
+                        }
+                    }
+                }
             }
             while ptr < end {
                 // (Past the next unit equal to the prefix's first.)
@@ -2779,11 +3098,17 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                             return Ok(Some(start));
                         }
                         // Close, but no match: try again.
+                        self.tries += u32::from(COUNT);
                         ptr += 1;
                         if ptr >= end {
                             return Ok(None);
                         }
                         self.reset_capture();
+                        if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                            if let Some(found) = self.search_handoff(start + 1)? {
+                                return Ok(found);
+                            }
+                        }
                     }
                     i = overlap[i] as usize;
                     if i == 0 {
@@ -2795,12 +3120,43 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         }
 
         if let Some(set) = charset {
-            // The pattern starts with a character from a known set.
+            // The pattern starts with a character from a known set. The
+            // next few positions are tested one by one (a pattern whose
+            // matches are dense finds one there); past `near`, a scan
+            // of a byte subject finds the next candidate.
             let end = self.end;
             self.must_advance = false;
+            let mut scan: Option<Option<(&[u8], Scan<'a>)>> = None;
+            let near = ptr.saturating_add(PRE_NEAR).min(end);
             loop {
-                while ptr < end && !self.charset(set, cu(self.s[ptr])) {
+                let before = ptr;
+                while ptr < near && !self.charset(set, cu(self.s[ptr])) {
                     ptr += 1;
+                }
+                // (A set test is a quarter of a step.)
+                let mut steps = (ptr - before) >> 2;
+                if ptr >= near && ptr < end {
+                    let far = ptr;
+                    let scan = scan.get_or_insert_with(|| {
+                        let hay = C::narrow(self.s)?;
+                        let t = *self.table_of.get(set)?;
+                        Some((hay, Scan::of(&self.cc.tables, &self.cc.few, t)?))
+                    });
+                    match scan {
+                        Some((hay, scan)) => {
+                            ptr = scan.find(&hay[ptr..end]).map_or(end, |k| ptr + k);
+                            steps += (ptr - far) >> scan.unit();
+                        }
+                        None => {
+                            while ptr < end && !self.charset(set, cu(self.s[ptr])) {
+                                ptr += 1;
+                            }
+                            steps += (ptr - far) >> 2;
+                        }
+                    }
+                }
+                if COUNT {
+                    self.steps += steps;
                 }
                 if ptr >= end {
                     return Ok(None);
@@ -2810,8 +3166,14 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                 if self.do_match(pat, false)? {
                     return Ok(Some(ptr));
                 }
+                self.tries += u32::from(COUNT);
                 ptr += 1;
                 self.reset_capture();
+                if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                    if let Some(found) = self.search_handoff(ptr)? {
+                        return Ok(found);
+                    }
+                }
             }
         }
 
@@ -2821,20 +3183,90 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         let first = self.tail_first(pat);
         if !matches!(first, TailFirst::Any) {
             let start = ptr;
+            // Candidate positions end before `limit`. The next few are
+            // tested one by one, as above; past `near`, a scan of a byte
+            // subject finds the next one.
+            let limit = (end + 1).min(self.end);
+            let near = ptr.saturating_add(PRE_NEAR);
+            let mut scan: Option<Option<(&[u8], Scan<'a>)>> = None;
+            // (The steps since `seg` aren't in `self.steps` yet; at
+            // `check` the search stops to account for itself. A walk of
+            // an alternation's requirements is a step, a test of one
+            // character or set a quarter of one, and a scan's as it
+            // says.)
+            let mut unit = if matches!(first, TailFirst::Branch(_)) {
+                0
+            } else {
+                2
+            };
+            let mut seg = ptr;
+            let mut check = ptr.saturating_add(PRE_HANDOFF_STEPS);
             loop {
+                let mut scanned = false;
+                if ptr >= near {
+                    if scan.is_none() {
+                        let found =
+                            C::narrow(self.s).and_then(|hay| Some((hay, self.scan_for(first)?)));
+                        if let Some((_, found)) = &found {
+                            if COUNT {
+                                self.steps += (ptr - seg) >> unit;
+                            }
+                            seg = ptr;
+                            unit = found.unit();
+                        }
+                        scan = Some(found);
+                    }
+                    if let Some(Some((hay, scan))) = &scan {
+                        let next = if ptr < limit {
+                            scan.find(&hay[ptr..limit])
+                        } else {
+                            None
+                        };
+                        let Some(k) = next else {
+                            if COUNT {
+                                self.steps += (limit.max(seg) - seg) >> unit;
+                            }
+                            return Ok(None);
+                        };
+                        ptr += k;
+                        scanned = true;
+                    }
+                }
                 if self.can_start(first, ptr) {
                     self.start = ptr;
                     self.ptr = ptr;
                     if self.do_match(pat, ptr == start)? {
+                        if COUNT {
+                            self.steps += (ptr - seg) >> unit;
+                        }
                         return Ok(Some(ptr));
                     }
+                    self.tries += u32::from(COUNT);
+                    if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                        check = 0;
+                    }
                     self.reset_capture();
+                } else if COUNT && scanned {
+                    // (An alternation's walk refused what its table
+                    // allowed.)
+                    self.steps += 1;
                 }
                 self.must_advance = false;
                 if ptr >= end {
+                    if COUNT {
+                        self.steps += (ptr - seg) >> unit;
+                    }
                     return Ok(None);
                 }
                 ptr += 1;
+                if COUNT && ptr >= check {
+                    self.steps += (ptr - seg) >> unit;
+                    seg = ptr;
+                    check = ptr.saturating_add(PRE_HANDOFF_STEPS);
+                    if let Some(found) = self.search_handoff(ptr)? {
+                        return Ok(found);
+                    }
+                }
             }
         }
         self.start = ptr;
@@ -2848,13 +3280,643 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             return Ok(None);
         }
         while !matched && ptr < end {
+            self.tries += u32::from(COUNT);
             ptr += 1;
             self.reset_capture();
+            if COUNT && self.tries >= PRE_HANDOFF_TRIES {
+                if let Some(found) = self.search_handoff(ptr)? {
+                    return Ok(found);
+                }
+            }
             self.start = ptr;
             self.ptr = ptr;
             matched = self.do_match(pat, false)?;
         }
         Ok(matched.then_some(ptr))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search prefilter
+// ---------------------------------------------------------------------------
+
+/// The start-position prefilter of one compiled pattern (see
+/// [`Matcher::search`]).
+///
+/// A search tries the backtracking matcher at each position its first
+/// requirement allows, so a pattern such as `agggtaaa|tttaccct` over
+/// text full of `a`s and `t`s enters the matcher at half the positions
+/// and fails a few characters in. Once a pattern has spent enough work
+/// that way, its code is translated to an automaton that accepts every
+/// string the pattern can match (and maybe more: a lookaround counts as
+/// met, a backreference as any text), and a search over a byte subject
+/// asks the automaton where the next candidate starts. The matcher then
+/// runs there as before, so the match, its end and its groups are
+/// exactly the backtracking matcher's; the automaton only rules
+/// positions out.
+pub(crate) struct Prefilter {
+    /// [`PRE_COUNTING`], [`PRE_READY`], [`PRE_OFF`] or [`PRE_REST`].
+    state: std::sync::atomic::AtomicU8,
+    /// While resting: the searches left before counting starts again.
+    rest: std::sync::atomic::AtomicU32,
+    /// While counting: the estimated cost of the accounted searches as
+    /// they ran, how many they were and the positions they covered.
+    spent: std::sync::atomic::AtomicU64,
+    plain_calls: std::sync::atomic::AtomicU64,
+    span: std::sync::atomic::AtomicU64,
+    /// What the automaton costs a position it scans, once the pattern
+    /// has been translated (0 before: [`PRE_FAST_SCAN_COST`] is assumed).
+    scan_cost: std::sync::atomic::AtomicU8,
+    /// While ready: searches and positions skipped in the current
+    /// window, and candidates the matcher refused or took overall.
+    calls: std::sync::atomic::AtomicU32,
+    skipped: std::sync::atomic::AtomicU32,
+    refused: std::sync::atomic::AtomicU32,
+    taken: std::sync::atomic::AtomicU32,
+    automaton: std::sync::OnceLock<Option<regex_automata::meta::Regex>>,
+}
+
+const PRE_COUNTING: u8 = 0;
+const PRE_READY: u8 = 1;
+const PRE_OFF: u8 = 2;
+/// (Under `WEAVEPY_SRE_PREFILTER=always`: ready at the first search.)
+const PRE_EAGER: u8 = 3;
+/// Counting found nothing to gain: searches run uncounted for a while.
+const PRE_REST: u8 = 4;
+
+/// Estimated instructions of one failed match attempt and of one step
+/// of a plain search (a walk of an alternation's requirements; a
+/// single test is a fraction of one), and of one call of the automaton
+/// and one position it scans, with a literal scan for its prefix and
+/// without one.
+const PRE_TRY_COST: u64 = 100;
+const PRE_STEP_COST: u64 = 32;
+const PRE_CALL_COST: u64 = 400;
+const PRE_FAST_SCAN_COST: u8 = 2;
+const PRE_DFA_SCAN_COST: u8 = 10;
+/// The work a pattern's searches must have spent, at one and a half
+/// times what the automaton would have, before the automaton is built
+/// (a build costs about as much).
+const PRE_BUILD_AFTER: u64 = 1_500_000;
+/// Searches in a window of the ready state; one whose searches skipped
+/// fewer than [`PRE_WINDOW_SKIP`] positions each on average sends the
+/// pattern to rest (its matches are dense, so the automaton's call
+/// costs more than it saves).
+const PRE_WINDOW: u32 = 1024;
+const PRE_WINDOW_SKIP: u32 = 8;
+/// The accounted searches after which a pattern that hasn't earned
+/// anything rests (a search that keeps count costs a dense pattern some
+/// seventy instructions more than one that doesn't), the searches a
+/// rest lasts, and the span from which a search is counted even then
+/// (a scan that long can earn the automaton by itself).
+const PRE_REST_CALLS: u64 = 2048;
+const PRE_REST_FOR: u32 = 1 << 16;
+const PRE_LONG_SPAN: usize = 4096;
+/// The positions from a search's start that are tested one by one
+/// before a scan is set up for the rest.
+const PRE_NEAR: usize = 8;
+/// The failed attempts and the steps after which a plain search stops
+/// to account for itself (see [`Matcher::search_handoff`]), so that one
+/// long scan can earn the automaton and finish through it.
+const PRE_HANDOFF_TRIES: u32 = 2048;
+const PRE_HANDOFF_STEPS: usize = 16384;
+/// The largest repeat count translated as written (a larger minimum
+/// declines the pattern; a larger maximum becomes unbounded).
+const PRE_MAX_COUNT: u32 = 64;
+/// The most code words a translation walks.
+const PRE_MAX_NODES: usize = 4096;
+
+/// `WEAVEPY_SRE_PREFILTER`: `0` keeps every search on the plain scan,
+/// `always` builds each pattern's automaton at its first search of a
+/// byte subject and never gives it up (to test the translation against
+/// the matcher over a whole test suite), and `trace` reports each
+/// change of a pattern's state.
+fn prefilter_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("WEAVEPY_SRE_PREFILTER").as_deref() {
+        Ok("0") => PRE_MODE_NEVER,
+        Ok("always") => PRE_MODE_ALWAYS,
+        Ok("trace") => PRE_MODE_TRACE,
+        _ => PRE_MODE_EARNED,
+    })
+}
+
+const PRE_MODE_EARNED: u8 = 0;
+const PRE_MODE_NEVER: u8 = 1;
+const PRE_MODE_ALWAYS: u8 = 2;
+const PRE_MODE_TRACE: u8 = 3;
+
+impl Prefilter {
+    fn new(code: &[u32]) -> Self {
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
+        let mode = prefilter_mode();
+        // A pattern anchored at the start of the string answers a search
+        // after one attempt.
+        let pat = if code.first() == Some(&OP_INFO) {
+            1 + code.get(1).copied().unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let anchored = code.get(pat) == Some(&OP_AT)
+            && matches!(
+                code.get(pat + 1),
+                Some(&(AT_BEGINNING | AT_BEGINNING_STRING))
+            );
+        let state = match mode {
+            PRE_MODE_NEVER => PRE_OFF,
+            PRE_MODE_ALWAYS => PRE_EAGER,
+            _ if anchored => PRE_OFF,
+            _ => PRE_COUNTING,
+        };
+        Prefilter {
+            state: AtomicU8::new(state),
+            rest: AtomicU32::new(0),
+            spent: AtomicU64::new(0),
+            plain_calls: AtomicU64::new(0),
+            span: AtomicU64::new(0),
+            scan_cost: AtomicU8::new(0),
+            calls: AtomicU32::new(0),
+            skipped: AtomicU32::new(0),
+            refused: AtomicU32::new(0),
+            taken: AtomicU32::new(0),
+            automaton: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether `spent` is one and a half times what the automaton would
+    /// have cost `calls` searches over `span` positions.
+    #[inline]
+    fn earned(&self, spent: u64, calls: u64, span: u64) -> bool {
+        let cost = match self.scan_cost.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => PRE_FAST_SCAN_COST,
+            cost => cost,
+        };
+        let priced = calls * PRE_CALL_COST + span * u64::from(cost);
+        2 * spent >= 3 * priced
+    }
+
+    /// Account one plain search (`tries` failed attempts, `steps` steps,
+    /// `span` positions covered), and build the automaton when the
+    /// pattern has earned it.
+    #[inline]
+    fn note_plain(&self, cc: &CompiledCode, tries: u32, steps: usize, span: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let spent = self.spent.load(Relaxed)
+            + u64::from(tries) * PRE_TRY_COST
+            + steps as u64 * PRE_STEP_COST;
+        let calls = self.plain_calls.load(Relaxed) + 1;
+        let span = self.span.load(Relaxed) + span as u64;
+        self.spent.store(spent, Relaxed);
+        self.plain_calls.store(calls, Relaxed);
+        self.span.store(span, Relaxed);
+        if spent >= PRE_BUILD_AFTER && self.earned(spent, calls, span) {
+            self.arm(cc, spent, calls, span);
+        } else if calls >= PRE_REST_CALLS && !self.earned(spent, calls, span) {
+            self.demote(PRE_REST, calls as u32, 0);
+        }
+    }
+
+    /// One more search of a resting pattern, over `span` positions:
+    /// whether it is to be counted (a long one, or the rest is over).
+    #[inline]
+    fn rest_over(&self, span: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if span >= PRE_LONG_SPAN {
+            return true;
+        }
+        let left = self.rest.load(Relaxed);
+        self.rest.store(left.wrapping_sub(1), Relaxed);
+        left <= 1 && self.wake()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self
+            .state
+            .compare_exchange(PRE_REST, PRE_COUNTING, Relaxed, Relaxed);
+        true
+    }
+
+    /// The pattern's searches have earned the automaton at the price
+    /// assumed so far: translate the code, settle the price, and build
+    /// the automaton if the searches have earned it at that price too.
+    #[cold]
+    #[inline(never)]
+    fn arm(&self, cc: &CompiledCode, spent: u64, calls: u64, span: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let trace = prefilter_mode() == PRE_MODE_TRACE;
+        let mut ready = self.automaton.get().is_some_and(Option::is_some);
+        if self.automaton.get().is_none() {
+            let Some(hir) = prefilter_expression(cc) else {
+                if trace {
+                    eprintln!("sre prefilter: {} words declined", cc.code.len());
+                }
+                self.state.store(PRE_OFF, Relaxed);
+                return;
+            };
+            if self.scan_cost.load(Relaxed) == 0 {
+                use regex_automata::util::prefilter::Prefilter as Literals;
+                let fast =
+                    Literals::from_hir_prefix(regex_automata::MatchKind::LeftmostFirst, &hir)
+                        .is_some_and(|p| p.is_fast());
+                let cost = if fast {
+                    PRE_FAST_SCAN_COST
+                } else {
+                    PRE_DFA_SCAN_COST
+                };
+                self.scan_cost.store(cost, Relaxed);
+                if !self.earned(spent, calls, span) && prefilter_mode() != PRE_MODE_ALWAYS {
+                    if trace {
+                        eprintln!(
+                            "sre prefilter: {} words wait at scan cost {cost}, spent {spent} \
+                             calls {calls} span {span}",
+                            cc.code.len()
+                        );
+                    }
+                    return;
+                }
+            }
+            ready = self
+                .automaton
+                .get_or_init(|| prefilter_automaton(&hir))
+                .is_some();
+        }
+        if trace {
+            eprintln!(
+                "sre prefilter: {} words {}, spent {spent} calls {calls} span {span}",
+                cc.code.len(),
+                if ready { "ready" } else { "not built" },
+            );
+        }
+        self.spent.store(0, Relaxed);
+        self.plain_calls.store(0, Relaxed);
+        self.span.store(0, Relaxed);
+        self.calls.store(0, Relaxed);
+        self.skipped.store(0, Relaxed);
+        self.state
+            .store(if ready { PRE_READY } else { PRE_OFF }, Relaxed);
+    }
+
+    /// Whether plain searches are being put to the pattern's account (a
+    /// resting pattern's long ones are).
+    #[inline]
+    fn counting(&self) -> bool {
+        matches!(
+            self.state.load(std::sync::atomic::Ordering::Relaxed),
+            PRE_COUNTING | PRE_REST
+        )
+    }
+
+    /// The automaton, while searches go through it.
+    #[inline]
+    fn ready(&self, cc: &CompiledCode) -> Option<&regex_automata::meta::Regex> {
+        match self.state.load(std::sync::atomic::Ordering::Relaxed) {
+            PRE_READY => self.automaton.get()?.as_ref(),
+            PRE_EAGER => self.arm_now(cc),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_now(&self, cc: &CompiledCode) -> Option<&regex_automata::meta::Regex> {
+        self.arm(cc, u64::MAX / 8, 0, 0);
+        if self.state.load(std::sync::atomic::Ordering::Relaxed) != PRE_READY {
+            return None;
+        }
+        self.automaton.get()?.as_ref()
+    }
+
+    /// Account one search through the automaton that skipped `skipped`
+    /// positions and had `refused` candidates the matcher turned down.
+    #[inline]
+    fn note_ready(&self, skipped: usize, refused: u32, found: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let calls = self.calls.load(Relaxed) + 1;
+        let skip = self
+            .skipped
+            .load(Relaxed)
+            .saturating_add(skipped.min(1 << 20) as u32);
+        if refused != 0 || found {
+            let bad = self.refused.load(Relaxed).saturating_add(refused);
+            let good = self.taken.load(Relaxed).saturating_add(u32::from(found));
+            self.refused.store(bad, Relaxed);
+            self.taken.store(good, Relaxed);
+            // An automaton far looser than the pattern only adds its
+            // scans to the matcher's.
+            if bad > 256 && bad / 4 > good {
+                self.demote(PRE_OFF, bad, good);
+                return;
+            }
+        }
+        if calls >= PRE_WINDOW {
+            if skip < calls * PRE_WINDOW_SKIP {
+                self.demote(PRE_REST, calls, skip);
+            }
+            self.calls.store(0, Relaxed);
+            self.skipped.store(0, Relaxed);
+        } else {
+            self.calls.store(calls, Relaxed);
+            self.skipped.store(skip, Relaxed);
+        }
+    }
+
+    /// Leave the current state for `state`, off or a rest (unless every
+    /// search is to go through the automaton).
+    #[cold]
+    #[inline(never)]
+    fn demote(&self, state: u8, a: u32, b: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mode = prefilter_mode();
+        if mode == PRE_MODE_ALWAYS {
+            return;
+        }
+        if mode == PRE_MODE_TRACE {
+            if state == PRE_OFF {
+                eprintln!("sre prefilter: off, refused {a} taken {b}");
+            } else {
+                eprintln!("sre prefilter: resting, {a} calls skipped {b}");
+            }
+        }
+        if state == PRE_REST {
+            self.spent.store(0, Relaxed);
+            self.span.store(0, Relaxed);
+            self.plain_calls.store(0, Relaxed);
+            self.rest.store(PRE_REST_FOR, Relaxed);
+        }
+        self.state.store(state, Relaxed);
+    }
+}
+
+/// The expression [`PreTranslator`] gives for `cc`'s code, or `None` for
+/// code it declines and for a pattern that can match the empty string
+/// (every position is a candidate).
+#[cold]
+fn prefilter_expression(cc: &CompiledCode) -> Option<regex_syntax::hir::Hir> {
+    let code = &cc.code[..];
+    let pat = if code.first() == Some(&OP_INFO) {
+        1 + *code.get(1)? as usize
+    } else {
+        0
+    };
+    let stop = code.len().checked_sub(1)?;
+    if code[stop] != OP_SUCCESS || pat > stop {
+        return None;
+    }
+    let mut tr = PreTranslator {
+        code,
+        is_str: cc.is_str == Some(true),
+        nodes: 0,
+    };
+    let hir = tr.seq(pat, stop)?;
+    if hir.properties().minimum_len().is_none_or(|n| n == 0) {
+        return None;
+    }
+    Some(hir)
+}
+
+/// The automaton for `hir` over bytes, or `None` for one that would be
+/// too large.
+#[cold]
+fn prefilter_automaton(hir: &regex_syntax::hir::Hir) -> Option<regex_automata::meta::Regex> {
+    use regex_automata::meta;
+    let config = meta::Config::new()
+        .utf8_empty(false)
+        .which_captures(regex_automata::nfa::thompson::WhichCaptures::Implicit)
+        .nfa_size_limit(Some(1 << 19))
+        .hybrid_cache_capacity(1 << 20)
+        // (Only where a match starts is asked: the lazy automaton and
+        // its fallback answer that, and the engines that resolve groups
+        // or trade a long build for a faster scan aren't built.)
+        .onepass(false)
+        .backtrack(false)
+        .dfa(false);
+    meta::Builder::new()
+        .configure(config)
+        .build_from_hir(hir)
+        .ok()
+}
+
+/// Translates compiled code to a `regex-syntax` expression over bytes
+/// whose language holds every string the code can match from a given
+/// position of a byte subject. Each single-character test becomes the
+/// class of the 256 byte values the matcher's own test accepts, so the
+/// case-folding and category rules are the matcher's; greedy, lazy and
+/// possessive repeats are one repeat (they differ in which match is
+/// found, not in whether one starts here); a lookaround is dropped and a
+/// backreference is any text, which only widen the language. Locale
+/// tests and conditional groups decline.
+struct PreTranslator<'a> {
+    code: &'a [u32],
+    /// A `str` pattern: its byte subjects are ASCII text, where the
+    /// Unicode word test is the ASCII one.
+    is_str: bool,
+    nodes: usize,
+}
+
+impl PreTranslator<'_> {
+    fn class(pred: impl Fn(u32) -> Option<bool>) -> Option<regex_syntax::hir::Hir> {
+        use regex_syntax::hir::{Class, ClassBytes, ClassBytesRange, Hir};
+        let mut ranges = Vec::new();
+        let mut open: Option<u8> = None;
+        for ch in 0..=255u8 {
+            let on = pred(u32::from(ch))?;
+            match (on, open) {
+                (true, None) => open = Some(ch),
+                (false, Some(lo)) => {
+                    ranges.push(ClassBytesRange::new(lo, ch - 1));
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(lo) = open {
+            ranges.push(ClassBytesRange::new(lo, 255));
+        }
+        Some(Hir::class(Class::Bytes(ClassBytes::new(ranges))))
+    }
+
+    fn repeat(sub: regex_syntax::hir::Hir, min: u32, max: u32) -> Option<regex_syntax::hir::Hir> {
+        use regex_syntax::hir::{Hir, Repetition};
+        if min > PRE_MAX_COUNT {
+            return None;
+        }
+        let max = (max != MAXREPEAT && max <= PRE_MAX_COUNT).then_some(max);
+        Some(Hir::repetition(Repetition {
+            min,
+            max,
+            greedy: true,
+            sub: Box::new(sub),
+        }))
+    }
+
+    /// The expression for the ops in `[pos, limit)`, which must end
+    /// exactly at `limit`.
+    fn seq(&mut self, mut pos: usize, limit: usize) -> Option<regex_syntax::hir::Hir> {
+        use regex_syntax::hir::{Hir, Look};
+        let code = self.code;
+        let mut parts = Vec::new();
+        while pos < limit {
+            self.nodes += 1;
+            if self.nodes > PRE_MAX_NODES {
+                return None;
+            }
+            let op = *code.get(pos)?;
+            let arg = code.get(pos + 1).copied();
+            match op {
+                OP_MARK => pos += 2,
+                OP_LITERAL => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(ch == c))?);
+                    pos += 2;
+                }
+                OP_NOT_LITERAL => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(ch != c))?);
+                    pos += 2;
+                }
+                OP_LITERAL_IGNORE => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(lower_ascii(ch) == c))?);
+                    pos += 2;
+                }
+                OP_NOT_LITERAL_IGNORE => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(lower_ascii(ch) != c))?);
+                    pos += 2;
+                }
+                OP_LITERAL_UNI_IGNORE => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(lower_unicode(ch) == c))?);
+                    pos += 2;
+                }
+                OP_NOT_LITERAL_UNI_IGNORE => {
+                    let c = arg?;
+                    parts.push(Self::class(|ch| Some(lower_unicode(ch) != c))?);
+                    pos += 2;
+                }
+                OP_ANY => {
+                    parts.push(Self::class(|ch| Some(!is_linebreak(ch)))?);
+                    pos += 1;
+                }
+                OP_ANY_ALL => {
+                    parts.push(Self::class(|_| Some(true))?);
+                    pos += 1;
+                }
+                OP_CATEGORY => {
+                    let c = arg?;
+                    if matches!(c, CAT_LOC_WORD | CAT_LOC_NOT_WORD) {
+                        return None;
+                    }
+                    parts.push(Self::class(|ch| Some(category(c, ch)))?);
+                    pos += 2;
+                }
+                OP_IN | OP_IN_IGNORE | OP_IN_UNI_IGNORE => {
+                    let skip = arg? as usize;
+                    let set = pos + 2;
+                    let fold: fn(u32) -> u32 = match op {
+                        OP_IN => |ch| ch,
+                        OP_IN_IGNORE => lower_ascii,
+                        _ => lower_unicode,
+                    };
+                    parts.push(Self::class(|ch| charset_checked(code, set, fold(ch)))?);
+                    pos += 1 + skip;
+                }
+                OP_AT => {
+                    let look = match arg? {
+                        AT_BEGINNING | AT_BEGINNING_STRING => Some(Look::Start),
+                        AT_BEGINNING_LINE => Some(Look::StartLF),
+                        // (`$` without MULTILINE: the end, or before a
+                        // final line break; before any line break here.)
+                        AT_END | AT_END_LINE => Some(Look::EndLF),
+                        AT_END_STRING => Some(Look::End),
+                        AT_BOUNDARY => Some(Look::WordAscii),
+                        AT_NON_BOUNDARY => Some(Look::WordAsciiNegate),
+                        AT_UNI_BOUNDARY if self.is_str => Some(Look::WordAscii),
+                        AT_UNI_NON_BOUNDARY if self.is_str => Some(Look::WordAsciiNegate),
+                        _ => None,
+                    };
+                    if let Some(look) = look {
+                        parts.push(Hir::look(look));
+                    }
+                    pos += 2;
+                }
+                OP_BRANCH => {
+                    // <BRANCH> (<skip> alternative <JUMP> <skip>)* <0>
+                    let mut alts = Vec::new();
+                    let mut alt = pos + 1;
+                    loop {
+                        let skip = *code.get(alt)? as usize;
+                        if skip == 0 {
+                            break;
+                        }
+                        let jump = (alt + skip).checked_sub(2)?;
+                        if jump <= alt || *code.get(jump)? != OP_JUMP {
+                            return None;
+                        }
+                        alts.push(self.seq(alt + 1, jump)?);
+                        alt += skip;
+                    }
+                    parts.push(Hir::alternation(alts));
+                    pos = alt + 1;
+                }
+                OP_REPEAT_ONE | OP_MIN_REPEAT_ONE | OP_POSSESSIVE_REPEAT_ONE => {
+                    // <op> <skip> <min> <max> item <SUCCESS> tail
+                    let stop = pos + arg? as usize;
+                    if *code.get(stop)? != OP_SUCCESS {
+                        return None;
+                    }
+                    let (min, max) = (*code.get(pos + 2)?, *code.get(pos + 3)?);
+                    let sub = self.seq(pos + 4, stop)?;
+                    parts.push(Self::repeat(sub, min, max)?);
+                    pos = stop + 1;
+                }
+                OP_REPEAT | OP_POSSESSIVE_REPEAT => {
+                    // <op> <skip> <min> <max> body <until> tail
+                    let until = pos + 1 + arg? as usize;
+                    let ends = *code.get(until)?;
+                    let closes = if op == OP_REPEAT {
+                        matches!(ends, OP_MAX_UNTIL | OP_MIN_UNTIL)
+                    } else {
+                        ends == OP_SUCCESS
+                    };
+                    if !closes {
+                        return None;
+                    }
+                    let (min, max) = (*code.get(pos + 2)?, *code.get(pos + 3)?);
+                    let sub = self.seq(pos + 4, until)?;
+                    parts.push(Self::repeat(sub, min, max)?);
+                    pos = until + 1;
+                }
+                OP_ATOMIC_GROUP => {
+                    // <ATOMIC_GROUP> <skip> body <SUCCESS> tail
+                    let stop = pos + arg? as usize;
+                    if *code.get(stop)? != OP_SUCCESS {
+                        return None;
+                    }
+                    parts.push(self.seq(pos + 2, stop)?);
+                    pos = stop + 1;
+                }
+                OP_ASSERT | OP_ASSERT_NOT => {
+                    // <op> <skip> <back> body <SUCCESS> tail
+                    let skip = arg? as usize;
+                    if skip < 2 {
+                        return None;
+                    }
+                    pos += 1 + skip;
+                }
+                OP_GROUPREF | OP_GROUPREF_IGNORE | OP_GROUPREF_UNI_IGNORE => {
+                    arg?;
+                    let any = Self::class(|_| Some(true))?;
+                    parts.push(Self::repeat(any, 0, MAXREPEAT)?);
+                    pos += 2;
+                }
+                _ => return None,
+            }
+        }
+        (pos == limit).then(|| Hir::concat(parts))
     }
 }
 

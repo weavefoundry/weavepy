@@ -115,6 +115,17 @@ const CHAIN: u32 = 7;
 /// frame JIT takes it anyway (see `Slot::try_compile`).
 const LEFT_TO_TIER2: u32 = 16;
 
+/// The native work of tier 2's loops in a code object, as a multiple of
+/// the interpreting done between them, under which the frame JIT takes
+/// the code (see `Slot::try_compile`): the interpreted share gains about
+/// three times from compiling here, and tier 2's loops lose less than
+/// that share of theirs.
+const OUTRUN_SHARE: u64 = 3;
+
+/// How many hot triggers in a row must find tier 2's loops outrun (see
+/// [`OUTRUN_SHARE`]) before the frame JIT takes the code.
+const OUTRUN_TRIGGERS: u32 = 4;
+
 /// How many times calls make code hot, after tier 2 missed its call entry
 /// and with none of its loops run, before the frame JIT takes it (see
 /// `Slot::try_compile`).
@@ -778,6 +789,10 @@ pub(crate) struct Slot {
     /// How many times the code got hot while its loops waited for tier 2
     /// (see `try_compile`).
     left: AtomicU32,
+    /// How many times in a row the code got hot with tier 2's loops
+    /// having run less than [`OUTRUN_SHARE`] times the interpreting (see
+    /// `try_compile`).
+    outrun: AtomicU32,
     /// How many times calls made the code hot after tier 2 had missed its
     /// call entry, with none of its loops run (see `try_compile`).
     call_waits: AtomicU32,
@@ -1337,8 +1352,33 @@ impl Slot {
                 && !taken_for_calls
                 && !carved_out
                 && !crate::tier2::gave_up_often(code);
+            // (Nor code whose loops ran natively, since the last trigger,
+            // a small multiple of the interpreting that made this one:
+            // a short inner loop tier 2 took, in an outer loop it left
+            // interpreted for an instruction it has no lane for, and
+            // which its claim would keep interpreted for good. The
+            // interpreting is this trigger's heat, an instruction a unit.)
+            let outrun = left >= LEFT_TO_TIER2
+                && !carved_out
+                && crate::tier2::take_native_work(code).is_some_and(|native| {
+                    let interpreted =
+                        u64::from(hot()).saturating_mul(code.instructions.len() as u64);
+                    if stats::enabled() {
+                        eprintln!(
+                            "frame jit: {} tier 2 ran {native}, interpreted {interpreted}",
+                            code.qualname
+                        );
+                    }
+                    if native < interpreted.saturating_mul(OUTRUN_SHARE) {
+                        self.outrun.fetch_add(1, Ordering::Relaxed) + 1 >= OUTRUN_TRIGGERS
+                    } else {
+                        self.outrun.store(0, Ordering::Relaxed);
+                        false
+                    }
+                });
             if left_to_tier2
                 || (!carved_out
+                    && !outrun
                     && !(taken_for_calls && entryless)
                     && crate::tier2::holds_compiled(code))
             {
@@ -2853,6 +2893,84 @@ fn held_elsewhere(v: &Object) -> bool {
             .is_some_and(|w| unsafe { &*w }.load(Ordering::Relaxed) > 1)
 }
 
+/// `isinstance(obj, spec)` over `[isinstance, NULL, obj, spec]` at `at`,
+/// the callee checked in line to be the builtin: the answer written over
+/// the callee's slot as [`Interpreter::core_isinstance_pair`] gives it
+/// (an instance of exactly the class first, as `isinstance` asks before
+/// anything else), the three references given up by plain decrements
+/// (each held elsewhere, a scalar, or a string, whose release runs and
+/// queues nothing). `0` done; anything else declined untouched, for the
+/// site's general helper: a check a hook or `__class__` answers, an
+/// operand whose last reference this is. (The general helper's way to
+/// the same answer cost 270 instructions a call, the loads aside.)
+unsafe extern "C" fn h_isinstance_quick(at: *mut Object) -> u32 {
+    // SAFETY: the code passes the callee's slot of a call with two
+    // arguments on its stack; the check runs no code.
+    unsafe {
+        if crate::sync::release_gates() != 0 {
+            return 1;
+        }
+        let (obj, spec) = (&*at.add(2), &*at.add(3));
+        // How each reference leaves, settled before the answer (a decline
+        // after it would have the general helper work it out again).
+        let shared = |v: &Object| {
+            v.strong_word()
+                // (`v` owns a reference to the live allocation.)
+                .is_none_or(|w| (&*w).load(Ordering::Relaxed) > 1)
+        };
+        // (A tuple of classes built for the call, `isinstance(x, (A,
+        // B))`, frees with nothing queued while others hold its classes.)
+        let spec_shared = shared(spec);
+        let spec_ok = spec_shared
+            || matches!(spec, Object::Tuple(t)
+                if t.iter().all(|c| matches!(c, Object::Type(_)) && shared(c)));
+        let obj_shared = shared(obj);
+        if !shared(&*at) || !spec_ok || !(obj_shared || matches!(obj, Object::Str(_))) {
+            return 1;
+        }
+        let hit = match (obj, spec) {
+            (Object::Instance(inst), Object::Type(cls)) => {
+                let ic = inst.cls_raw();
+                if std::ptr::eq(ic, Rc::as_ptr(cls)) {
+                    true
+                } else if !crate::checks_like_type(cls, "__instancecheck__") {
+                    match Interpreter::core_isinstance_pair(obj, spec) {
+                        Some(Ok(Object::Bool(b))) => b,
+                        _ => return 1,
+                    }
+                } else if ic.is_subclass_of(cls) {
+                    true
+                } else if ic.class_attr_is_plain() && !crate::stdlib::os::is_path_like(cls) {
+                    false
+                } else {
+                    return 1;
+                }
+            }
+            _ => match crate::builtin_value_isinstance(obj, spec) {
+                Some(b) => b,
+                None => match Interpreter::core_isinstance_pair(obj, spec) {
+                    Some(Ok(Object::Bool(b))) => b,
+                    _ => return 1,
+                },
+            },
+        };
+        // (Each an initialized slot the caller forgets or overwrites.)
+        let give_up = |p: *mut Object, plain: bool| match (*p).strong_word() {
+            Some(w) if plain => {
+                let w = &*w;
+                w.store(w.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            }
+            Some(_) => crate::drop_hot_at(p),
+            None => {}
+        };
+        give_up(at.add(3), spec_shared);
+        give_up(at.add(2), obj_shared);
+        give_up(at, true);
+        at.write(Object::Bool(hit));
+        0
+    }
+}
+
 /// One operand a flush writes to the frame's stack (see [`h_copies`]).
 pub(crate) struct CopyItem {
     /// The stack slot it goes to.
@@ -4270,6 +4388,7 @@ unsafe extern "C" fn for_iter_gen_run(
                 s.snap_gen,
                 s.maybe_dead,
                 s.depth_cell,
+                0,
             ) {
                 Some(Ok(v)) => {
                     if let Object::Int(i) = v {
@@ -5346,7 +5465,7 @@ unsafe fn arm_lazy(g: &crate::object::PyGenerator) {
         if g.chain.get() != 0 {
             return;
         }
-        let GeneratorState::Suspended(f) = &*g.state_raw().as_ptr() else {
+        let GeneratorState::Suspended(f) = &mut *g.state_raw().as_ptr() else {
             return;
         };
         if !matches!(f.stack.last(), Some(Object::Generator(_)))
@@ -5354,6 +5473,7 @@ unsafe fn arm_lazy(g: &crate::object::PyGenerator) {
             && crate::code_vm_ext_existing(&f.code).is_some_and(crate::gen_fast::runs_lazily)
             && lazy_bare(f)
         {
+            f.shed_idle_shell();
             Interpreter::gen_arm(g, f, crate::gen_fast::ARMED_LAZY);
         }
     }
@@ -8892,8 +9012,27 @@ unsafe extern "C" fn k_dict_get(
         // (An enum member, or a tuple holding one, among the keys: hashed
         // frameless, see `leaf_or_pure_probe`. Through the full call such
         // a `get` cost 2,700 instructions against CPython's 1,100.)
-        let Some(probe) = leaf_or_pure_probe(k) else {
-            return 1;
+        let probe = match crate::object::LeafProbe::new(k) {
+            Some(p) => p,
+            // An instance whose class's Python `__hash__` evaluates
+            // frameless, found as itself or by a frameless `__eq__` (see
+            // `object::leaf_hashed_instance_get`), where a stored key that
+            // was merely equal sent the call to the full path with the
+            // key hashed a second time there.
+            None if matches!(k, Object::Instance(_)) => {
+                let v = match crate::object::leaf_hashed_instance_get(d, k) {
+                    Some(Some(v)) => v,
+                    Some(None) if b.is_null() => Object::None,
+                    Some(None) => crate::clone_hot(&*b),
+                    None => return 1,
+                };
+                out.write(v);
+                return 0;
+            }
+            None => match pure_probe(k) {
+                Some(p) => p,
+                None => return 1,
+            },
         };
         let Some(m) = d.peek() else {
             return 1;
@@ -10612,6 +10751,53 @@ unsafe fn store_subscr_fast(
                 if crate::capi_watchers::dicts_active() {
                     return 1;
                 }
+                // An instance whose class's Python `__hash__` and `__eq__`
+                // evaluate frameless (a point, a frozen record): hashed
+                // once and stored where the probe found its equal, or as
+                // a new key. (The fast probe below takes such a key only
+                // as itself, and a store over a merely equal key left
+                // compiled code for the full handler, hashing it again.)
+                if matches!(k, Object::Instance(_)) && crate::object::LeafProbe::new(k).is_none() {
+                    let Some((hash, at)) = crate::object::leaf_instance_place(cell, k) else {
+                        return 1;
+                    };
+                    let Some(d) = cell.peek_mut() else {
+                        return 1;
+                    };
+                    let old = match at {
+                        Some(i) => {
+                            let Some((_, slot)) = d.get_index_mut(i) else {
+                                return 1;
+                            };
+                            if !displaced_ok(slot) {
+                                return 1;
+                            }
+                            let old = std::mem::replace(slot, value());
+                            if !old.is_same(slot) {
+                                crate::object::dict_mutation_event(cell);
+                            }
+                            old
+                        }
+                        None => {
+                            d.insert_unique_hashed(
+                                hash,
+                                crate::object::DictKey(crate::clone_hot(k)),
+                                value(),
+                            );
+                            crate::object::dict_watch_bump(cell);
+                            crate::object::dict_mutation_event(cell);
+                            Object::None
+                        }
+                    };
+                    if owned & 4 != 0 {
+                        crate::drop_hot_at(key);
+                    }
+                    if owned & 2 != 0 {
+                        crate::drop_hot_at(cont);
+                    }
+                    crate::drop_hot(old);
+                    return 0;
+                }
                 let Some(probe) = leaf_or_pure_probe(k) else {
                     return 1;
                 };
@@ -12268,11 +12454,7 @@ unsafe extern "C" fn h_store_attr(
         // (A site that has only run frameless has no inline cache yet.)
         match local {
             // A property's setter site: the setter store decides.
-            Object::Instance(inst)
-                if Interpreter::setter_site_hit(code, pc + 1, inst).is_some() =>
-            {
-                1
-            }
+            Object::Instance(inst) if Interpreter::setter_site_known(code, pc + 1, inst) => 1,
             // A `threading.local`'s entry, through its native hook (the
             // value cloned in, the slot's reference released).
             Object::Instance(_) if Interpreter::local_store_fast(code, local, name, &*slot) => {
@@ -16456,6 +16638,13 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         if r == 0 {
             return 0;
         }
+        // (A class whose dictionary has keys that aren't strings compares
+        // them in Python, under the lookups below: the read is the
+        // interpreter's, whose handler publishes this frame first, for the
+        // key's `__eq__` to find as its caller.)
+        if crate::object::exotic_str_keys_possible() {
+            return CALL_DECLINED;
+        }
         // A certain miss (an unset `__slots__` member among them) raises in
         // place, as the full handler would, whatever else the site can do.
         // (The class version read first: a stack receiver leaves with the
@@ -20034,7 +20223,7 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
         };
         let name = code.instructions[pc].arg;
         // A property's setter site: the setter store decides.
-        if Interpreter::setter_site_hit(code, pc, inst).is_some() {
+        if Interpreter::setter_site_known(code, pc, inst) {
             return 1;
         }
         // A `threading.local`'s entry, through its native hook (the value
@@ -37097,6 +37286,22 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
+        // A property's setter lowered in line.
+        if !self.inlining() {
+            if let Some(plans) = self.plan_at(pc + 1) {
+                self.inline_setter(pc + 1, true, plans);
+                self.goto(pc + 2);
+                return false;
+            }
+        }
+        self.store_attr_plain(pc);
+        self.goto(pc + 2);
+        false
+    }
+
+    /// [`Self::store_attr`]'s store through the helpers, up to where the
+    /// next instruction goes on.
+    fn store_attr_plain(&mut self, pc: usize) {
         self.flush();
         let slot = self.slot_addr(self.depth - 1);
         let code = self
@@ -37123,8 +37328,6 @@ impl<'a> Lower<'a> {
         self.depth -= 1;
         self.set_last(pc + 1);
         self.check_released(pc + 2);
-        self.goto(pc + 2);
-        false
     }
 
     fn store_fast(&mut self, pc: usize, i: u32) -> bool {
@@ -40891,6 +41094,19 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
+        // A property's setter lowered in line.
+        if !self.inlining() {
+            if let Some(plans) = self.plan_at(pc) {
+                self.inline_setter(pc, false, plans);
+                return true;
+            }
+        }
+        self.stack_store_attr_plain(pc);
+        true
+    }
+
+    /// [`Self::stack_store_attr`]'s store through the helpers.
+    fn stack_store_attr_plain(&mut self, pc: usize) {
         self.flush();
         let code = self.code_ptr();
         let pcv = self.b.ins().iconst(types::I64, pc as i64);
@@ -40921,7 +41137,6 @@ impl<'a> Lower<'a> {
         self.depth -= 2;
         self.set_last(pc);
         self.check_released(pc + 1);
-        true
     }
 
     /// [`Self::field_store_in_line`]'s replacement of the value at `place`
@@ -41206,6 +41421,31 @@ impl<'a> Lower<'a> {
             Item::Mem(s) => (h_truth_stack as *const () as usize, 0, s),
             _ => unreachable!("a local or a stack value"),
         };
+        // A `bool` on the stack (a builtin's answer: `isinstance`,
+        // `startswith`, a compare the helper ran) is read in line, with
+        // nothing to release.
+        let quick = if let Item::Mem(s) = item {
+            let at = self.slot_addr(s);
+            let tag = self.tag_at(at);
+            let is_bool = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.boolean));
+            let (bool_b, other_b, done) = (
+                self.b.create_block(),
+                self.b.create_block(),
+                self.b.create_block(),
+            );
+            self.b.append_block_param(done, types::I8);
+            self.b.ins().brif(is_bool, bool_b, &[], other_b, &[]);
+            self.b.switch_to_block(bool_b);
+            let byte = self.b.ins().load(types::I8, FLAGS, at, 1);
+            self.b.ins().jump(done, &[byte.into()]);
+            self.b.switch_to_block(other_b);
+            Some(done)
+        } else {
+            None
+        };
         // An instance's Python `__bool__` is called directly where nothing
         // below the value is virtual (see `truth_call`).
         let direct = if !self.inlining() && self.vs.iter().all(|i| matches!(i, Item::Mem(_))) {
@@ -41244,7 +41484,12 @@ impl<'a> Lower<'a> {
         .expect("returns");
         let other = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, r, 1);
         self.after_helper_if(other, r);
-        let t = self.b.ins().icmp_imm(IntCC::NotEqual, r, 0);
+        let mut t = self.b.ins().icmp_imm(IntCC::NotEqual, r, 0);
+        if let Some(done) = quick {
+            self.b.ins().jump(done, &[t.into()]);
+            self.b.switch_to_block(done);
+            t = self.b.block_params(done)[0];
+        }
         self.push(Item::Bool(t));
         self.set_last(pc);
         true
@@ -41370,6 +41615,8 @@ impl<'a> Lower<'a> {
             Some(self.direct_native_call(pc, argc))
         } else if helper == h_site_leaf as *const () as usize && argc == 1 {
             self.len_in_line(pc)
+        } else if helper == h_site_leaf as *const () as usize && argc == 2 {
+            self.isinstance_in_line(pc)
         } else if helper == h_site_kernel as *const () as usize {
             self.kernel_in_line(pc, argc, c)
         } else {
@@ -41535,6 +41782,59 @@ impl<'a> Lower<'a> {
                 .expect("returns");
             self.b.ins().jump(joined, &[r.into()]);
         }
+        self.b.switch_to_block(helper);
+        Some(joined)
+    }
+
+    /// `isinstance(obj, spec)` at the `CALL` at `pc` (two arguments, its
+    /// site settled on the builtin `isinstance`): the callee checked in
+    /// line to be that builtin by its payload word with an empty self
+    /// slot, then [`h_isinstance_quick`] on the operands in place. The
+    /// block a status goes to, which takes it as a parameter (`0` here);
+    /// lowering goes on, in the cold block, for anything else. `None`,
+    /// emitting nothing, for another site.
+    fn isinstance_in_line(&mut self, pc: usize) -> Option<Block> {
+        if cfg!(debug_assertions) {
+            return None;
+        }
+        let (f, kind, _) = crate::call_site_builtin(self.ext, pc)?;
+        if kind != Some(crate::LeafKind::Isinstance) || f.binds_instance || f.name != "isinstance" {
+            return None;
+        }
+        let sample = Object::Builtin(f.clone());
+        // SAFETY: an object is two words: its tag's byte first, its payload
+        // the second word.
+        let (ftag, fword) = unsafe {
+            let p = std::ptr::from_ref(&sample);
+            (*p.cast::<u8>(), *p.cast::<u64>().add(1))
+        };
+        drop(sample);
+        self.held.push(f);
+        let start = self.depth - 4;
+        let joined = self.b.create_block();
+        self.b.append_block_param(joined, types::I32);
+        let helper = self.b.create_block();
+        let callee = self.slot_addr(start);
+        let ct = self.tag_at(callee);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, ct, i64::from(ftag));
+        self.branch_out(other, helper);
+        let cw = self.b.ins().load(types::I64, FLAGS, callee, 8);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, cw, fword as i64);
+        self.branch_out(other, helper);
+        let selfv = self.slot_addr(start + 1);
+        let st = self.tag_at(selfv);
+        let bound = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::NotEqual, st, i64::from(self.tags.unbound));
+        self.branch_out(bound, helper);
+        let r = self
+            .call(h_isinstance_quick as *const () as usize, &[callee], true)
+            .expect("returns");
+        self.branch_out(r, helper);
+        let zero = self.b.ins().iconst(types::I32, 0);
+        self.b.ins().jump(joined, &[zero.into()]);
+        self.b.set_cold_block(helper);
         self.b.switch_to_block(helper);
         Some(joined)
     }

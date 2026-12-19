@@ -580,6 +580,10 @@ struct CacheEntry {
     /// counted toward the next verdict, and the loop iterations they ran
     /// natively (see [`note_osr_trips`]).
     osr_trips: Vec<(u32, u32, u64)>,
+    /// The loop iterations this code's native runs made since the frame
+    /// JIT last weighed them against the interpreting between them (see
+    /// [`take_native_work`]).
+    native_trips: u64,
     /// Back edges run while cold (counted a consultation's stride at a
     /// time) and the activations they ran in: the activations counted
     /// here, plus the lean ones the code's `jit_hint` counts (credited
@@ -682,6 +686,7 @@ impl CacheEntry {
             osr_absent: Vec::new(),
             absent_hits: 0,
             osr_trips: Vec::new(),
+            native_trips: 0,
             native: None,
             method_native: None,
             direct: None,
@@ -17127,15 +17132,17 @@ fn enter_compiled(
 
     // A loop's entry at its back edge: how many iterations it ran before
     // handing the frame back.
-    if matches!(status, JitStatus::Deopt) && entry_pc != 0 && resume_bits.is_none() {
+    let trips = {
         let left = jf.poll_left.clamp(0, weavepy_jit::JIT_POLL_STRIDE);
-        let trips = u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
-            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64;
+        u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
+            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64
+    };
+    if matches!(status, JitStatus::Deopt) && entry_pc != 0 && resume_bits.is_none() {
         note_osr_trips(&frame.code, entry_pc, trips, cf.op_mix().1);
     }
     // A cold exit is an expected hand-off, never a deopt charge.
     let cold_exit = matches!(status, JitStatus::Deopt) && cf.cold_exits.contains(&jf.deopt_pc);
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit);
+    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
     retire_if_call_dense(&ctx);
     // A raise before the first poll left native code after a short run,
     // and the handler's loop enters again: charged like a deopt, so a loop
@@ -17219,6 +17226,7 @@ fn note_native_exit(
     status: JitStatus,
     pin_pressure_exit: bool,
     cold_exit: bool,
+    trips: u64,
 ) {
     JIT.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -17227,6 +17235,7 @@ fn note_native_exit(
             st.stats.cold_exits += 1;
             let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
             if let Some(ce) = st.cache.get_mut(&key) {
+                ce.native_trips = ce.native_trips.saturating_add(trips);
                 if ce.cold_recompiles < COLD_RECOMPILE_BUDGET {
                     ce.recompile_at_osr = true;
                 }
@@ -17253,6 +17262,7 @@ fn note_native_exit(
         {
             let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
             if let Some(ce) = st.cache.get_mut(&key) {
+                ce.native_trips = ce.native_trips.saturating_add(trips);
                 ce.native_entries = ce.native_entries.saturating_add(1);
                 if ce.native_entries >= GENERIC_RETIRE_MIN_ENTRIES
                     && ce.generic_dyn_calls / ce.native_entries >= GENERIC_CALL_RETIRE_RATIO
@@ -18093,7 +18103,12 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
     });
     end_introspection(&ctx);
     let cold_exit = matches!(status, JitStatus::Deopt) && cf.cold_exits.contains(&jf.deopt_pc);
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit);
+    let trips = {
+        let left = jf.poll_left.clamp(0, weavepy_jit::JIT_POLL_STRIDE);
+        u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
+            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64
+    };
+    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
     if matches!(status, JitStatus::Yielded) {
         if let Some(plan) = park_plan(frame, &entry, &jf) {
             // Re-park in place: same box, same buffers, zero moves.
@@ -18418,6 +18433,40 @@ pub(crate) fn waits_for_size(code: &CodeObject) -> bool {
             })
         })
     })
+}
+
+/// The bytecode instructions the loops of `code` ran natively since the
+/// last call, about: its native runs' loop iterations times the average
+/// body of its loops (each loop's instructions without the loops inside
+/// it). `None` for code tier 2 holds nothing for.
+///
+/// The frame JIT weighs it against the interpreting the code did
+/// meanwhile (see `frame_jit::Slot::try_compile`): a region entered once
+/// an iteration of a loop around it, that loop's body interpreted for an
+/// instruction tier 2 has no lane for, runs a small share of the code's
+/// work natively while its claim keeps the rest interpreted for good.
+pub(crate) fn take_native_work(code: &CodeObject) -> Option<u64> {
+    use weavepy_compiler::OpCode;
+    let trips = JIT.with(|cell| {
+        let mut st = cell.try_borrow_mut().ok()?;
+        let entry = st.cache.get_mut(&std::ptr::from_ref(code))?;
+        matches!(entry.tier, Tier::Compiled(_)).then(|| std::mem::take(&mut entry.native_trips))
+    })?;
+    // (An instruction in two nested loops counts once, in the inner.)
+    let ins = &code.instructions;
+    let mut loops = 0u64;
+    let mut in_loop = vec![false; ins.len()];
+    for (at, i) in ins.iter().enumerate() {
+        if i.op == OpCode::JumpBackward {
+            if let Some(head) = (at + 1).checked_sub(i.arg as usize) {
+                loops += 1;
+                in_loop[head..=at].fill(true);
+            }
+        }
+    }
+    let looped = in_loop.iter().filter(|&&b| b).count() as u64;
+    let body = (looped / loops.max(1)).max(1);
+    Some(trips.saturating_mul(body))
 }
 
 pub(crate) fn holds_compiled(code: &CodeObject) -> bool {
