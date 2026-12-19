@@ -4775,6 +4775,55 @@ pub(crate) fn dict_cursor_end(cur: &mut PyIterator) -> bool {
     )
 }
 
+/// Whether a loop's `enumerate(gen)` or two-source `zip`, under whose
+/// step by `Interpreter::lazy_gen_pair` a source generator just finished
+/// (see `Interpreter::gen_lane_ended`), ends there and leaves the loop's
+/// stack with nothing run. The source that finished is the `enumerate`'s,
+/// the `zip`'s first when it holds no item, or its second when it holds
+/// the first's item and that item is plain; and the adapter is one
+/// something else holds too (a count goes down), or one whose other source
+/// is a finished generator, a generator or cursor held elsewhere, or a
+/// cursor whose release is quiet (see [`quiet_sources`]). `true` with the
+/// held item dropped, as `zip` drops it; nothing else needs settling for a
+/// later step, which a finished generator ends again.
+#[cfg(feature = "jit")]
+pub(crate) fn gen_pair_end_quiet(l: &Rc<PyLazyIter>) -> bool {
+    let sole = Rc::strong_count(l) == 1;
+    let finished = |s: &Object| matches!(s, Object::Generator(g) if g.is_finished());
+    let quiet = |s: &Object| {
+        !sole
+            || match s {
+                Object::Generator(g) => Rc::strong_count(g) > 1 || g.is_finished(),
+                other => quiet_sources(std::slice::from_ref(other)),
+            }
+    };
+    // SAFETY: nothing below runs code; the view ends with the match.
+    match unsafe { l.state.peek_mut() } {
+        Some(LazyIterKind::Enumerate { source, .. }) => finished(source),
+        Some(LazyIterKind::Zip {
+            iters,
+            held,
+            strict: false,
+            ..
+        }) => {
+            let [a, b] = iters.as_slice() else {
+                return false;
+            };
+            let ended = match held.as_slice() {
+                [] => finished(a),
+                [x] => plain_value(x) && finished(b),
+                _ => false,
+            };
+            if !(ended && quiet(a) && quiet(b)) {
+                return false;
+            }
+            held.clear();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// [`lazy_stops_quietly`]'s stop, made: the cursor whose end it found
 /// (a `zip`'s first, an `accumulate`'s source, through an `enumerate`)
 /// exhausted as the general step leaves it, so one someone else holds
@@ -7358,14 +7407,31 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
         // (What this saves is the general call around the build, which a
         // long input doesn't notice: that one keeps the general
         // constructor's own bulk path.)
-        if items.len() > 64 || !items.iter().all(simple) {
+        if items.len() > 64 {
             return None;
         }
         // (Sized once, as the general constructor's simple-key path sizes
         // it: a set grown an item at a time rehashes as it goes.)
         let mut data = crate::object::SetData::with_capacity(items.len());
-        for v in items {
-            data.insert(crate::object::DictKey(v.clone()));
+        if items.iter().all(simple) {
+            for v in items {
+                data.insert(crate::object::DictKey(v.clone()));
+            }
+        } else {
+            // Objects hashed by identity among them (`set(nodes)`): each
+            // probed as `seen.add(node)` probes it, and placed by the
+            // probe's hash when no stored key could equal it. (The general
+            // constructor looked up `__hash__` twice for each and hashed
+            // it twice: 670 instructions an item.)
+            for v in items {
+                let probe = crate::object::LeafProbe::new(v)?;
+                if data.get_index_of(&probe).is_none() {
+                    if !probe.miss_is_exact() {
+                        return None;
+                    }
+                    data.insert_unique_hashed(probe.hash, crate::object::DictKey(v.clone()));
+                }
+            }
         }
         data
     };
@@ -7832,191 +7898,201 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             });
         }
     }
-    // `bool(x)` of a plain value or exact container, ahead of the other
-    // classes' arms.
-    if let ([x], true) = (args, Rc::ptr_eq(cls, &bt.bool_)) {
-        return match x {
-            Object::Int(i) => Some(Object::Bool(*i != 0)),
-            Object::Float(f) => Some(Object::Bool(*f != 0.0)),
-            Object::Bool(b) => Some(Object::Bool(*b)),
-            Object::None => Some(Object::Bool(false)),
-            Object::Str(s) => Some(Object::Bool(!s.is_empty())),
-            // An exact container is true when it holds anything
-            // (`bool(items)`, as `if items:` reads it).
-            Object::Bytes(b) => Some(Object::Bool(!b.is_empty())),
-            Object::Tuple(t) => Some(Object::Bool(!t.is_empty())),
-            Object::List(l) => Some(Object::Bool(!l.try_borrow().ok()?.is_empty())),
-            Object::Dict(d) => Some(Object::Bool(!d.try_borrow().ok()?.is_empty())),
-            Object::Set(s) => Some(Object::Bool(!s.try_borrow().ok()?.is_empty())),
-            Object::FrozenSet(s) => Some(Object::Bool(s.iter().next().is_some())),
-            _ => None,
-        };
-    }
-    // `float(x)` and `int(x)` of a plain number or a well-formed `str`
-    // (a malformed one raises through the full constructor).
-    if Rc::ptr_eq(cls, &bt.float_) {
-        return match args {
-            [] => Some(Object::Float(0.0)),
-            [Object::Float(f)] => Some(Object::Float(*f)),
-            [Object::Int(i)] => Some(Object::Float(*i as f64)),
-            [Object::Bool(b)] => Some(Object::Float(f64::from(*b))),
-            [Object::Str(s)] => crate::builtins::parse_float_text(s).map(Object::Float),
-            _ => None,
-        };
-    }
-    if Rc::ptr_eq(cls, &bt.int_) {
-        return match args {
-            [] => Some(Object::Int(0)),
-            [Object::Int(i)] => Some(Object::Int(*i)),
-            // An `int` subclass's instance whose class keeps `int`'s own
-            // `__int__` (`re`'s named opcode constants): its value, exact.
-            [Object::Instance(inst)] => int_subclass_value(inst, bt),
-            [Object::Bool(b)] => Some(Object::Int(i64::from(*b))),
-            // Truncated toward zero, inside the machine range.
-            [Object::Float(f)] if f.is_finite() && f.abs() < 9.0e18 => Some(Object::Int(*f as i64)),
-            [Object::Str(text)] => decimal_i64(text)
-                .map(Object::Int)
-                .or_else(|| big_from_digits(text, 10)),
-            // `int('ff', 16)`: plain digits of the base, an optional sign
-            // and surrounding ASCII whitespace, inside the machine range
-            // (a prefix, an underscore or anything malformed is the full
-            // constructor's).
-            [Object::Str(text), Object::Int(base)] if (2..=36).contains(base) => {
-                // (Hex digits and nothing else, of any width: read once.)
-                if *base == 16 {
-                    if let Some(v) = crate::builtins::int_from_plain_hex(text.as_bytes()) {
-                        return Some(v);
-                    }
+    // (`list(x)` and `tuple(x)` take none of the other classes' arms
+    // below: their tests cost each such call some 300 instructions, twice
+    // for an instance drained through its `__iter__`.)
+    let seq = Rc::ptr_eq(cls, &bt.list_) || Rc::ptr_eq(cls, &bt.tuple_);
+    if !seq {
+        // `bool(x)` of a plain value or exact container, ahead of the other
+        // classes' arms.
+        if let ([x], true) = (args, Rc::ptr_eq(cls, &bt.bool_)) {
+            return match x {
+                Object::Int(i) => Some(Object::Bool(*i != 0)),
+                Object::Float(f) => Some(Object::Bool(*f != 0.0)),
+                Object::Bool(b) => Some(Object::Bool(*b)),
+                Object::None => Some(Object::Bool(false)),
+                Object::Str(s) => Some(Object::Bool(!s.is_empty())),
+                // An exact container is true when it holds anything
+                // (`bool(items)`, as `if items:` reads it).
+                Object::Bytes(b) => Some(Object::Bool(!b.is_empty())),
+                Object::Tuple(t) => Some(Object::Bool(!t.is_empty())),
+                Object::List(l) => Some(Object::Bool(!l.try_borrow().ok()?.is_empty())),
+                Object::Dict(d) => Some(Object::Bool(!d.try_borrow().ok()?.is_empty())),
+                Object::Set(s) => Some(Object::Bool(!s.try_borrow().ok()?.is_empty())),
+                Object::FrozenSet(s) => Some(Object::Bool(s.iter().next().is_some())),
+                _ => None,
+            };
+        }
+        // `float(x)` and `int(x)` of a plain number or a well-formed `str`
+        // (a malformed one raises through the full constructor).
+        if Rc::ptr_eq(cls, &bt.float_) {
+            return match args {
+                [] => Some(Object::Float(0.0)),
+                [Object::Float(f)] => Some(Object::Float(*f)),
+                [Object::Int(i)] => Some(Object::Float(*i as f64)),
+                [Object::Bool(b)] => Some(Object::Float(f64::from(*b))),
+                [Object::Str(s)] => crate::builtins::parse_float_text(s).map(Object::Float),
+                _ => None,
+            };
+        }
+        if Rc::ptr_eq(cls, &bt.int_) {
+            return match args {
+                [] => Some(Object::Int(0)),
+                [Object::Int(i)] => Some(Object::Int(*i)),
+                // An `int` subclass's instance whose class keeps `int`'s own
+                // `__int__` (`re`'s named opcode constants): its value, exact.
+                [Object::Instance(inst)] => int_subclass_value(inst, bt),
+                [Object::Bool(b)] => Some(Object::Int(i64::from(*b))),
+                // Truncated toward zero, inside the machine range.
+                [Object::Float(f)] if f.is_finite() && f.abs() < 9.0e18 => {
+                    Some(Object::Int(*f as i64))
                 }
-                let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
-                let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                [Object::Str(text)] => decimal_i64(text)
+                    .map(Object::Int)
+                    .or_else(|| big_from_digits(text, 10)),
+                // `int('ff', 16)`: plain digits of the base, an optional sign
+                // and surrounding ASCII whitespace, inside the machine range
+                // (a prefix, an underscore or anything malformed is the full
+                // constructor's).
+                [Object::Str(text), Object::Int(base)] if (2..=36).contains(base) => {
+                    // (Hex digits and nothing else, of any width: read once.)
+                    if *base == 16 {
+                        if let Some(v) = crate::builtins::int_from_plain_hex(text.as_bytes()) {
+                            return Some(v);
+                        }
+                    }
+                    let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
+                    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        return None;
+                    }
+                    // (Digits enough to pass 64 bits skip the machine parse,
+                    // which would read them all to find that out.)
+                    let radix = *base as u32;
+                    let machine = if digits.len() as u32 * radix.ilog2() > 64 {
+                        None
+                    } else {
+                        i64::from_str_radix(t, radix).ok()
+                    };
+                    machine
+                        .map(Object::Int)
+                        .or_else(|| big_from_digits(text, radix))
+                }
+                _ => None,
+            };
+        }
+        // `super(C, obj)` whose receiver passes the plain check (a failing
+        // one, or a duck-typed `__class__`, goes the full way).
+        if Rc::ptr_eq(cls, &bt.super_) {
+            let [Object::Type(class), receiver] = args else {
+                return None;
+            };
+            let receiver_class = crate::builtins::supercheck(class, receiver).ok()?;
+            return Some(crate::builtins::build_super_proxy(
+                cls.clone(),
+                class.clone(),
+                receiver.clone(),
+                receiver_class,
+            ));
+        }
+        // `str(x)` of an instance that renders with no code run (a `str`,
+        // `int` or `float` subclass's payload, an enum member's name), as
+        // `Interpreter::do_str_call` answers.
+        if Rc::ptr_eq(cls, &bt.str_) {
+            return match args {
+                [Object::Str(_)] => Some(args[0].clone()),
+                [Object::Instance(inst)] => Interpreter::quick_str(inst),
+                _ => None,
+            };
+        }
+        // `type(x)`: the object's class (`b_type`'s one-argument form).
+        if Rc::ptr_eq(cls, &bt.type_) {
+            return match args {
+                [x] => Some(Object::Type(crate::builtins::class_of(x))),
+                _ => None,
+            };
+        }
+        // `weakref.ref(x)` and `weakref.ref(x, callback)`.
+        if let [target, callback @ ..] = args {
+            if callback.len() <= 1 && crate::stdlib::weakref_real::is_ref_type(cls) {
+                return crate::stdlib::weakref_real::ref_pure(target, callback.first());
+            }
+        }
+        // `dict(d)` of an exact dict, and `dict(zip(xs, ys))` of plain
+        // sequences with simple keys.
+        if let [src] = args {
+            if Rc::ptr_eq(cls, &bt.dict_) {
+                if crate::stdlib::tracemalloc_real::is_tracking()
+                    || crate::gc_trace::auto_collect_due()
+                {
                     return None;
                 }
-                // (Digits enough to pass 64 bits skip the machine parse,
-                // which would read them all to find that out.)
-                let radix = *base as u32;
-                let machine = if digits.len() as u32 * radix.ilog2() > 64 {
-                    None
-                } else {
-                    i64::from_str_radix(t, radix).ok()
+                let data = match src {
+                    // SAFETY: a read between two instructions (cloning runs no
+                    // code).
+                    Object::Dict(d) => unsafe { d.peek() }?.clone(),
+                    Object::LazyIter(l) => dict_from_zip_pure(l)?,
+                    _ => return None,
                 };
-                machine
-                    .map(Object::Int)
-                    .or_else(|| big_from_digits(text, radix))
+                let obj = Object::Dict(Rc::new(crate::sync::RefCell::new(data)));
+                crate::gc_trace::track(&obj);
+                return Some(obj);
             }
-            _ => None,
-        };
-    }
-    // `super(C, obj)` whose receiver passes the plain check (a failing
-    // one, or a duck-typed `__class__`, goes the full way).
-    if Rc::ptr_eq(cls, &bt.super_) {
-        let [Object::Type(class), receiver] = args else {
-            return None;
-        };
-        let receiver_class = crate::builtins::supercheck(class, receiver).ok()?;
-        return Some(crate::builtins::build_super_proxy(
-            cls.clone(),
-            class.clone(),
-            receiver.clone(),
-            receiver_class,
-        ));
-    }
-    // `str(x)` of an instance that renders with no code run (a `str`,
-    // `int` or `float` subclass's payload, an enum member's name), as
-    // `Interpreter::do_str_call` answers.
-    if Rc::ptr_eq(cls, &bt.str_) {
-        return match args {
-            [Object::Str(_)] => Some(args[0].clone()),
-            [Object::Instance(inst)] => Interpreter::quick_str(inst),
-            _ => None,
-        };
-    }
-    // `type(x)`: the object's class (`b_type`'s one-argument form).
-    if Rc::ptr_eq(cls, &bt.type_) {
-        return match args {
-            [x] => Some(Object::Type(crate::builtins::class_of(x))),
-            _ => None,
-        };
-    }
-    // `weakref.ref(x)` and `weakref.ref(x, callback)`.
-    if let [target, callback @ ..] = args {
-        if callback.len() <= 1 && crate::stdlib::weakref_real::is_ref_type(cls) {
-            return crate::stdlib::weakref_real::ref_pure(target, callback.first());
         }
-    }
-    // `dict(d)` of an exact dict, and `dict(zip(xs, ys))` of plain
-    // sequences with simple keys.
-    if let [src] = args {
-        if Rc::ptr_eq(cls, &bt.dict_) {
-            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
-            {
-                return None;
-            }
-            let data = match src {
-                // SAFETY: a read between two instructions (cloning runs no
-                // code).
-                Object::Dict(d) => unsafe { d.peek() }?.clone(),
-                Object::LazyIter(l) => dict_from_zip_pure(l)?,
+        // `bytes(n)`, `bytes(b)`, `bytearray(n)` and `bytearray(b)` of a small
+        // count or an exact `bytes` or `bytearray` (a copy that runs no code).
+        let bytes = Rc::ptr_eq(cls, &bt.bytes_);
+        if bytes || Rc::ptr_eq(cls, &bt.bytearray_) {
+            let data = match args {
+                [] => Vec::new(),
+                [Object::Int(n)] if (0..=1 << 16).contains(n) => vec![0; *n as usize],
+                // (An exact `bytes` is its own copy.)
+                [Object::Bytes(_)] if bytes => return Some(args[0].clone()),
+                // (A `bytearray`'s bytes go straight into the new `bytes`.)
+                [Object::ByteArray(b)] if bytes => {
+                    return Some(Object::new_bytes(&b.try_borrow().ok()?[..]));
+                }
+                // (Likewise a live contiguous view's.)
+                [Object::MemoryView(mv)] if bytes && !mv.released.get() && mv.is_c_contiguous() => {
+                    return Some(mv.with_bytes(|run| Object::new_bytes(run)));
+                }
+                [Object::Bytes(b)] => b.to_vec(),
+                [Object::ByteArray(b)] => b.try_borrow().ok()?.clone(),
+                // `bytes([1, 2, 3])`: a list, tuple or range of plain byte
+                // values, packed in place (anything else among the items is
+                // the full constructor's to convert or refuse).
+                [src @ (Object::List(_) | Object::Tuple(_) | Object::Range(_))] => {
+                    crate::builtins::bytes_of_plain_ints(src)?
+                }
+                // `bytes(text, "utf-8")`: `text.encode(...)`'s plain codecs,
+                // every character encodable (anything else, the full
+                // constructor's).
+                [Object::Str(_), Object::Str(_)]
+                | [Object::Str(_), Object::Str(_), Object::Str(_)] => {
+                    match crate::builtins::str_encode_leaf(args)?.ok()? {
+                        v @ Object::Bytes(_) if bytes => return Some(v),
+                        Object::Bytes(b) => b.to_vec(),
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             };
-            let obj = Object::Dict(Rc::new(crate::sync::RefCell::new(data)));
-            crate::gc_trace::track(&obj);
-            return Some(obj);
+            return Some(if bytes {
+                Object::new_bytes(data)
+            } else {
+                Object::new_bytearray(data)
+            });
         }
-    }
-    // `bytes(n)`, `bytes(b)`, `bytearray(n)` and `bytearray(b)` of a small
-    // count or an exact `bytes` or `bytearray` (a copy that runs no code).
-    let bytes = Rc::ptr_eq(cls, &bt.bytes_);
-    if bytes || Rc::ptr_eq(cls, &bt.bytearray_) {
-        let data = match args {
-            [] => Vec::new(),
-            [Object::Int(n)] if (0..=1 << 16).contains(n) => vec![0; *n as usize],
-            // (An exact `bytes` is its own copy.)
-            [Object::Bytes(_)] if bytes => return Some(args[0].clone()),
-            // (A `bytearray`'s bytes go straight into the new `bytes`.)
-            [Object::ByteArray(b)] if bytes => {
-                return Some(Object::new_bytes(&b.try_borrow().ok()?[..]));
-            }
-            // (Likewise a live contiguous view's.)
-            [Object::MemoryView(mv)] if bytes && !mv.released.get() && mv.is_c_contiguous() => {
-                return Some(mv.with_bytes(|run| Object::new_bytes(run)));
-            }
-            [Object::Bytes(b)] => b.to_vec(),
-            [Object::ByteArray(b)] => b.try_borrow().ok()?.clone(),
-            // `bytes([1, 2, 3])`: a list, tuple or range of plain byte
-            // values, packed in place (anything else among the items is
-            // the full constructor's to convert or refuse).
-            [src @ (Object::List(_) | Object::Tuple(_) | Object::Range(_))] => {
-                crate::builtins::bytes_of_plain_ints(src)?
-            }
-            // `bytes(text, "utf-8")`: `text.encode(...)`'s plain codecs,
-            // every character encodable (anything else, the full
-            // constructor's).
-            [Object::Str(_), Object::Str(_)] | [Object::Str(_), Object::Str(_), Object::Str(_)] => {
-                match crate::builtins::str_encode_leaf(args)?.ok()? {
-                    v @ Object::Bytes(_) if bytes => return Some(v),
-                    Object::Bytes(b) => b.to_vec(),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        return Some(if bytes {
-            Object::new_bytes(data)
-        } else {
-            Object::new_bytearray(data)
-        });
-    }
-    // `types.MethodType(func, obj)`: `func` bound to `obj`, as the full
-    // constructor binds it.
-    if Rc::ptr_eq(cls, &bt.method_) {
-        return match args {
-            [func, obj] => Some(Object::BoundMethod(Rc::new(
-                crate::object::BoundMethod::py_method(obj.clone(), func.clone()),
-            ))),
-            _ => None,
-        };
+        // `types.MethodType(func, obj)`: `func` bound to `obj`, as the full
+        // constructor binds it.
+        if Rc::ptr_eq(cls, &bt.method_) {
+            return match args {
+                [func, obj] => Some(Object::BoundMethod(Rc::new(
+                    crate::object::BoundMethod::py_method(obj.clone(), func.clone()),
+                ))),
+                _ => None,
+            };
+        }
     }
     // `set()`, `dict()`, `list()`, `tuple()`: an empty one (a container
     // tracked like the builtins' own, unless that would start a collection).
@@ -11019,6 +11095,9 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<(Object, Object)> {
+        // (A source generator that finishes under this step says so: see
+        // `Self::gen_lane_ended`.)
+        self.gen_lane_ended = false;
         // `enumerate` over another adapter that steps a generator
         // (`enumerate(zip(gen, xs))`, `enumerate(map(f, gen))`): that
         // adapter's own step here, one level down.
@@ -11134,6 +11213,7 @@ impl Interpreter {
         match self.gen_native_next(g, snap_gen, dead, depth_cell, 0) {
             crate::gen_fast::GenNext::Yielded(v) => Some(v),
             crate::gen_fast::GenNext::Exhausted(v) => {
+                self.gen_lane_ended = true;
                 self.gen_lane_returned(v);
                 None
             }

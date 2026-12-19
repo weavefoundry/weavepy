@@ -132,9 +132,22 @@ pub(crate) struct InlineSite {
     /// and a body changes no class (see [`h_inline_store_attr`]) but through
     /// a Python call, around which [`h_inline_call`] holds it.
     method: Option<(std::mem::ManuallyDrop<Object>, Option<u32>)>,
-    /// A `STORE_ATTR`'s setter: an activation built for it drops its
-    /// result (see `crate::MethodOp::Store`).
+    /// Whether the operator's method is the reflected one, its operands
+    /// swapped.
+    reflected: bool,
+    /// A `STORE_ATTR`'s setter or a `STORE_SUBSCR`'s `__setitem__`: an
+    /// activation built for it drops its result (see
+    /// `crate::MethodOp::Store`).
     store: bool,
+    /// A `COMPARE_OP`'s method, the instruction's argument: an activation
+    /// built for it finds copies of its two operands under the call on its
+    /// caller's stack, and its result is settled as the comparison's (see
+    /// `crate::MethodOp::Compare`).
+    cmp: Option<u32>,
+    /// A `CONTAINS_OP`'s `__contains__` (`true` for `not in`): an
+    /// activation built for it gives its result's truth (see
+    /// `crate::MethodOp::Contains`).
+    contains: Option<bool>,
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
@@ -226,19 +239,43 @@ pub(super) struct Plan {
     bound_to_receiver: bool,
 }
 
-/// A `BINARY_OP` site's guard on the operands (see `dunder_note`), or a
-/// `BINARY_SUBSCR`'s on its container (see `getitem_note`).
+/// The instruction an operator method's site is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DunderOp {
+    /// `BINARY_OP`: `f(a, b)`, whose `NotImplemented` is the operator's.
+    Binary,
+    /// `BINARY_OP` of a plain number and an instance: the reflected
+    /// method, `f(b, a)`, likewise.
+    Reflected,
+    /// `BINARY_SUBSCR`: `f(container, key)`, its result as it is.
+    Subscr,
+    /// `COMPARE_OP`: `f(a, b)`, whose answer is a `bool` or the
+    /// comparison's to settle.
+    Compare,
+    /// `CONTAINS_OP`: `f(container, item)`, whose answer is a `bool` or
+    /// the test's to settle.
+    Contains,
+    /// `STORE_SUBSCR`: `f(container, key, value)`, its result dropped.
+    SetItem,
+    /// `UNARY_OP`: `f(operand)`, its result as it is.
+    Unary,
+}
+
+/// A `BINARY_OP` or `COMPARE_OP` site's guard on the operands (see
+/// `dunder_note`), or another operator's on the operand whose class
+/// decides the method (see `getitem_note`).
 #[derive(Clone, Copy)]
 struct Dunder {
     ver: u64,
     right: Option<u8>,
     arg: u32,
+    op: DunderOp,
 }
 
 impl Dunder {
-    /// Whether it's a subscript's `__getitem__` (any key, and its result
-    /// taken as it is).
-    fn subscr(self) -> bool {
+    /// Whether the guard is the method's class's alone (a subscript's
+    /// container, any key).
+    fn any_right(self) -> bool {
         self.right == Some(crate::DUNDER_ANY_KEY)
     }
 }
@@ -290,18 +327,51 @@ fn dunder_plan(
     path: &mut Vec<usize>,
     budget: &mut usize,
 ) -> Result<Plan, &'static str> {
-    let Some((f, ver, right)) = crate::dunder_seen(ext, pc) else {
+    let Some((f, ver, right, reflected)) = crate::dunder_seen(ext, pc) else {
         return Err("no method known");
     };
     let callee = f.code();
-    let mut p = admit(&f, &callee, false, 2, None, false, path, budget)?;
-    if p.missing != 0 || p.kwonly != 0 {
+    let op = match code.instructions[pc].op {
+        OpCode::BinaryOp if reflected => DunderOp::Reflected,
+        OpCode::BinaryOp => DunderOp::Binary,
+        OpCode::BinarySubscr => DunderOp::Subscr,
+        OpCode::CompareOp => DunderOp::Compare,
+        OpCode::ContainsOp => DunderOp::Contains,
+        OpCode::StoreSubscr => DunderOp::SetItem,
+        OpCode::UnaryOp => DunderOp::Unary,
+        _ => return Err("no operator"),
+    };
+    let argc = match op {
+        DunderOp::SetItem => 3,
+        DunderOp::Unary => 1,
+        _ => 2,
+    };
+    // (Only the two-operand operators guard their right operand.)
+    let any = right == Some(crate::DUNDER_ANY_KEY);
+    if any
+        == matches!(
+            op,
+            DunderOp::Binary | DunderOp::Reflected | DunderOp::Compare
+        )
+        || (reflected && op != DunderOp::Reflected)
+    {
+        return Err("another operator's method");
+    }
+    let mut p = admit(&f, &callee, false, argc, None, false, path, budget)?;
+    if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
         return Err("defaults");
     }
+    // (A comparison's operands wait for what its answer leaves to do: an
+    // exit copies them from the method's parameters.)
+    if op == DunderOp::Compare && (p.stored[0] || p.stored[1]) {
+        return Err("rebinds an operand");
+    }
+    p.store = op == DunderOp::SetItem;
     p.dunder = Some(Dunder {
         ver,
         right,
         arg: code.instructions[pc].arg,
+        op,
     });
     Ok(p)
 }
@@ -608,6 +678,13 @@ fn callees_at(
             }
         }
     }
+    // A call of an instance records its class's `__call__` (see
+    // `crate::instance_call_note`): the callee, the instance its self.
+    if seen.is_empty() && code.instructions[pc].op == OpCode::Call {
+        if let Some((f, _, _, _)) = crate::dunder_seen(ext, pc) {
+            seen.push((f, true, 0));
+        }
+    }
     seen
 }
 
@@ -638,8 +715,16 @@ pub(super) fn plan(
             // getter or an operator's method.)
             let plain = !code.is_generator;
             (plain
-                && matches!(i.op, OpCode::BinaryOp | OpCode::BinarySubscr)
-                && depths[pc] >= 2
+                && matches!(
+                    i.op,
+                    OpCode::BinaryOp
+                        | OpCode::BinarySubscr
+                        | OpCode::CompareOp
+                        | OpCode::ContainsOp
+                        | OpCode::StoreSubscr
+                        | OpCode::UnaryOp
+                )
+                && depths[pc] >= operator_operands(i.op)
                 && crate::dunder_known(ext, pc))
                 || (plain
                     && i.op == OpCode::LoadAttr
@@ -691,11 +776,20 @@ pub(super) fn plan(
             }
             continue;
         }
-        if matches!(i.op, OpCode::BinaryOp | OpCode::BinarySubscr) {
+        if matches!(
+            i.op,
+            OpCode::BinaryOp
+                | OpCode::BinarySubscr
+                | OpCode::CompareOp
+                | OpCode::ContainsOp
+                | OpCode::StoreSubscr
+                | OpCode::UnaryOp
+        ) {
             match dunder_plan(code, ext, pc, &mut path, &mut left) {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
-                    plans.need = plans.need.max(depths[pc] as usize - 2 + p.need);
+                    let under = operator_operands(i.op) as usize;
+                    plans.need = plans.need.max(depths[pc] as usize - under + p.need);
                     plans.calls.push((pc, vec![p]));
                 }
                 Err(why) => note(code, pc, why, "operator"),
@@ -741,6 +835,15 @@ pub(super) fn plan(
     }
     plans.total = budget - left;
     plans
+}
+
+/// How many operands the operator instruction `op` takes from the stack.
+fn operator_operands(op: OpCode) -> i64 {
+    match op {
+        OpCode::StoreSubscr => 3,
+        OpCode::UnaryOp => 1,
+        _ => 2,
+    }
 }
 
 fn note(code: &CodeObject, pc: usize, what: &str, callee: &str) {
@@ -965,7 +1068,7 @@ fn admit(
                     Err(_) => leaves = true,
                 }
             }
-            OpCode::BinaryOp if crate::instance_site(ext, pc) => {
+            OpCode::BinaryOp | OpCode::CompareOp if crate::instance_site(ext, pc) => {
                 match dunder_plan(code, ext, pc, path, budget) {
                     Ok(p) => {
                         let start = nlocals + depths[pc] as usize - 2;
@@ -975,8 +1078,20 @@ fn admit(
                     Err(_) => leaves = true,
                 }
             }
-            OpCode::CompareOp | OpCode::BinarySubscr if crate::instance_site(ext, pc) => {
+            OpCode::BinarySubscr if crate::instance_site(ext, pc) => {
                 leaves = true;
+            }
+            // (Another operator's method, where its site recorded one: it
+            // leaves, as before, when the method can't run in line.)
+            OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
+                if depths[pc] >= operator_operands(ins.op) && crate::dunder_known(ext, pc) =>
+            {
+                if let Ok(p) = dunder_plan(code, ext, pc, path, budget) {
+                    let under = operator_operands(ins.op) as usize;
+                    let start = nlocals + depths[pc] as usize - under;
+                    inner_need = inner_need.max(start + p.need);
+                    inner.push((pc, vec![p]));
+                }
             }
             // (`FOR_ITER` takes the loop's exit past it.)
             OpCode::EndFor => leaves = false,
@@ -1433,8 +1548,7 @@ impl<'a> Lower<'a> {
         let next = self.code.instructions.get(pc + 1).map(|i| i.op);
         let fused = matches!(op, OpCode::LoadFast | OpCode::LoadFastBorrow)
             && matches!(next, Some(OpCode::StoreAttr | OpCode::LoadMethodAttr));
-        let in_line =
-            matches!(op, OpCode::BinaryOp | OpCode::LoadAttr) && self.plan_at(pc).is_some();
+        let in_line = self.plan_at(pc).is_some();
         if !pure_op(op) || fused || in_line {
             self.inline_settle_fields();
         }
@@ -1835,10 +1949,21 @@ impl<'a> Lower<'a> {
             method: no_callable.then(|| {
                 (
                     borrowed_function(&plan.func),
-                    plan.dunder.filter(|d| !d.subscr()).map(|d| d.arg),
+                    plan.dunder
+                        .filter(|d| matches!(d.op, DunderOp::Binary | DunderOp::Reflected))
+                        .map(|d| d.arg),
                 )
             }),
+            reflected: plan.dunder.is_some_and(|d| d.op == DunderOp::Reflected),
             store: plan.store,
+            cmp: plan
+                .dunder
+                .filter(|d| d.op == DunderOp::Compare)
+                .map(|d| d.arg),
+            contains: plan
+                .dunder
+                .filter(|d| d.op == DunderOp::Contains)
+                .map(|d| d.arg == 1),
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -1876,17 +2001,23 @@ impl<'a> Lower<'a> {
                 let at = self.slot_addr(start);
                 // A method cached in a local (`get = source.get`): its bound
                 // method unpacked first, as the call's own path unpacks it.
+                // So is an instance called through its class's `__call__`.
                 if plan.has_self {
                     let tag = self.tag_at(at);
                     let is_bound =
                         self.b
                             .ins()
                             .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.bound));
+                    let is_inst =
+                        self.b
+                            .ins()
+                            .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.instance));
+                    let packed = self.b.ins().bor(is_bound, is_inst);
                     let unpack = self.b.create_block();
                     let unpacked = self.b.create_block();
-                    self.b.ins().brif(is_bound, unpack, &[], unpacked, &[]);
+                    self.b.ins().brif(packed, unpack, &[], unpacked, &[]);
                     self.b.switch_to_block(unpack);
-                    self.call(super::h_unpack_bound as *const () as usize, &[at], true);
+                    self.call(super::h_unpack_callee as *const () as usize, &[at], true);
                     self.b.ins().jump(unpacked, &[]);
                     self.b.switch_to_block(unpacked);
                 }
@@ -2399,9 +2530,16 @@ impl<'a> Lower<'a> {
             .load(types::I64, FLAGS, cls, l.type_attr_version);
         let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
         let other = self.b.ins().icmp(IntCC::NotEqual, ver, key);
+        // (A subscript's key, an item or a stored value: anything.)
+        if d.any_right() {
+            let no = self.b.ins().iconst(types::I8, 0);
+            return (other, no);
+        }
         let wrong = match (d.right, args[1]) {
-            // (A subscript's key, any value.)
-            _ if d.subscr() => self.b.ins().iconst(types::I8, 0),
+            (Some(t), Item::Bool(_)) => self
+                .b
+                .ins()
+                .iconst(types::I8, i64::from(t != self.tags.boolean)),
             (Some(t), Item::Int(_)) => self
                 .b
                 .ins()
@@ -2456,6 +2594,10 @@ impl<'a> Lower<'a> {
     /// the guards don't take. The result on the stack where the left
     /// operand was.
     pub(super) fn inline_binop(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        // (A reflected method takes the operands the other way around.)
+        if plans[0].dunder.is_some_and(|d| d.op == DunderOp::Reflected) {
+            return self.inline_operator(pc, plans, &[1, 0], 1, false, |s| s.binary_plain(pc, arg));
+        }
         let before = self.b.func.dfg.num_insts();
         let nested = self.inlining();
         let bi = self.pop();
@@ -2486,6 +2628,134 @@ impl<'a> Lower<'a> {
             self.inline_ir += self.b.func.dfg.num_insts() - before;
         }
         true
+    }
+
+    /// Move stack slots to other slots, all at once (each pair a source
+    /// and its destination; with `back`, the other way).
+    fn move_slots(&mut self, moves: &[(usize, usize)], back: bool) {
+        let loaded: Vec<(Value, Value, usize)> = moves
+            .iter()
+            .map(|&(from, to)| {
+                let (from, to) = if back { (to, from) } else { (from, to) };
+                let at = self.slot_addr(from);
+                (
+                    self.b.ins().load(types::I64, FLAGS, at, 0),
+                    self.b.ins().load(types::I64, FLAGS, at, 8),
+                    to,
+                )
+            })
+            .collect();
+        for (w0, w1, to) in loaded {
+            let at = self.slot_addr(to);
+            self.b.ins().store(FLAGS, w0, at, 0);
+            self.b.ins().store(FLAGS, w1, at, 8);
+        }
+    }
+
+    /// The operator instruction at `pc`, whose `n` operands are on the
+    /// stack, through the Python method `plans` lowers in line (as
+    /// [`Self::inline_binop`] lowers a `BINARY_OP`'s): the method's `k`th
+    /// argument is the operand `order[k]` slots above the lowest, its
+    /// guards and body come first, and `plain` lowers the instruction's
+    /// other shapes for anything the guards don't take. The instruction
+    /// leaves `left` values (a result, which with `flip` is a `bool` to
+    /// invert: `not in`).
+    fn inline_operator(
+        &mut self,
+        pc: usize,
+        plans: &'a [Plan],
+        order: &[usize],
+        left: usize,
+        flip: bool,
+        plain: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let before = self.b.func.dfg.num_insts();
+        let nested = self.inlining();
+        let n = order.len();
+        let mut items: Vec<Item> = (0..n).map(|_| self.pop()).collect();
+        items.reverse();
+        self.flush();
+        let start = self.depth;
+        let call_last = self.last_pc;
+        // The operands on the stack go to their parameters' slots.
+        let moves: Vec<(usize, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| match items[i] {
+                Item::Mem(at) if at != start + k => Some((at, start + k)),
+                _ => None,
+            })
+            .collect();
+        self.move_slots(&moves, false);
+        let args: Vec<Item> = order
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| match items[i] {
+                Item::Mem(_) => Item::Mem(start + k),
+                other => other,
+            })
+            .collect();
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.inline_body(pc, &plans[0], &args, start, slow, done, None);
+        self.b.switch_to_block(done);
+        if flip {
+            // (The body's answer is a `bool`: see `Self::inline_return`.)
+            let at = self.slot_addr(start);
+            let v = self.b.ins().uload8(types::I32, FLAGS, at, 1);
+            let v = self.b.ins().bxor_imm(v, 1);
+            self.b.ins().istore8(FLAGS, v, at, 1);
+        }
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.move_slots(&moves, true);
+        self.vs = items;
+        self.depth = start + n;
+        self.last_pc = call_last;
+        if nested {
+            self.exit(INTERP, pc);
+        } else if plain(self) {
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start + left;
+        self.set_last(pc);
+        if !nested {
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+        }
+        true
+    }
+
+    /// `COMPARE_OP` at `pc` through the comparison method `plans` lowers
+    /// in line: its answer, a `bool`, on the stack.
+    pub(super) fn inline_compare(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[0, 1], 1, false, |s| s.compare_plain(pc, arg))
+    }
+
+    /// `CONTAINS_OP` at `pc` through the `__contains__` `plans` lowers in
+    /// line, called as `f(container, item)`.
+    pub(super) fn inline_contains(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[1, 0], 1, arg == 1, |s| {
+            s.contains_plain(pc, arg)
+        })
+    }
+
+    /// `STORE_SUBSCR` at `pc` through the `__setitem__` `plans` lowers in
+    /// line, called as `f(container, key, value)`: nothing is left.
+    pub(super) fn inline_setitem(&mut self, pc: usize, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[1, 2, 0], 0, false, |s| {
+            s.store_subscr_ref(pc) || s.container(pc)
+        })
+    }
+
+    /// `UNARY_OP` at `pc` through the operator method `plans` lowers in
+    /// line.
+    pub(super) fn inline_unary(&mut self, pc: usize, arg: u32, plans: &'a [Plan]) -> bool {
+        self.inline_operator(pc, plans, &[0], 1, false, |s| s.unary_plain(pc, arg))
     }
 
     /// `BINARY_SUBSCR` at `pc` of the Python `__getitem__` `plans` lowers
@@ -2585,15 +2855,31 @@ impl<'a> Lower<'a> {
     /// on to its return.
     pub(super) fn inline_return(&mut self, pc: usize) -> bool {
         let f = self.inl.last().expect("in an inlined body");
-        let (base, ret, dunder) = (f.base, f.ret, f.plan.dunder.is_some());
+        let (base, ret, dunder) = (f.base, f.ret, f.plan.dunder.map(|d| d.op));
         if self.depth != base + 1 {
             self.exit(INTERP, pc);
             return false;
         }
         self.flush();
+        // A comparison's or a membership test's answer that isn't a `bool`
+        // (`NotImplemented` among them) is the core loop's to settle: the
+        // activation's return runs the rest of the protocol.
+        if matches!(dunder, Some(DunderOp::Compare | DunderOp::Contains)) {
+            let at = self.slot_addr(base);
+            let tag = self.tag_at(at);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.boolean));
+            let out = self.exit_with(pc, &[], INTERP);
+            self.branch_out(other, out);
+        }
         // An operator method's `NotImplemented` is the core loop's: the
         // activation's return runs the operator's protocol.
-        if dunder {
+        if matches!(
+            dunder,
+            Some(DunderOp::Binary | DunderOp::Reflected | DunderOp::Subscr)
+        ) {
             let ni = crate::vm_singletons::not_implemented();
             // SAFETY: an `Object` is 16 bytes, its second word the payload.
             let word = unsafe { std::ptr::from_ref(&ni).cast::<[u64; 2]>().read() }[1];
@@ -3806,6 +4092,21 @@ unsafe fn bind_levels(
             if s.store {
                 act.op = Some(crate::MethodOp::Store);
             }
+            if let Some(invert) = s.contains {
+                act.op = Some(crate::MethodOp::Contains(invert));
+            }
+            // A comparison's operands wait under the call for what its
+            // answer leaves to do (`crate::Interpreter::compare_finish`
+            // takes them): copies of the method's two parameters, which
+            // its body doesn't rebind.
+            let under = match s.cmp {
+                Some(arg) => {
+                    act.op = Some(crate::MethodOp::Compare(arg));
+                    let locals = fr.locals.storage();
+                    Some((crate::clone_hot(&locals[0]), crate::clone_hot(&locals[1])))
+                }
+                None => None,
+            };
             // An operator method's `NotImplemented` becomes the operator's
             // `TypeError` (see `InlineAct::op`).
             if let Some((_, Some(arg))) = &s.method {
@@ -3818,7 +4119,13 @@ unsafe fn bind_levels(
                     };
                     let op: BinOpKind = std::mem::transmute(*arg as u8);
                     let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
-                    act.op = Some(crate::MethodOp::Binary(op, inplace, cls, right));
+                    // (The classes in the operands' written order.)
+                    let (left, right) = if s.reflected {
+                        (right, cls)
+                    } else {
+                        (cls, right)
+                    };
+                    act.op = Some(crate::MethodOp::Binary(op, inplace, left, right));
                 }
             }
             // Its operands: up to its callee's callable, or its depth.
@@ -3843,6 +4150,10 @@ unsafe fn bind_levels(
             act.guard = Some(crate::recursion::Guard::adopt(dc));
             if k == 0 {
                 caller_frame.stack.set_len(s.start);
+            }
+            if let Some((a, b)) = under {
+                caller_frame.stack.push(a);
+                caller_frame.stack.push(b);
             }
             *sw.last = caller_last;
             act.caller_pending = interp.core_pending_enter_fast(sw, caller_frame, s.call_pc);

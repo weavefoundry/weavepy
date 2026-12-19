@@ -1228,6 +1228,13 @@ pub struct Interpreter {
     /// this value, as the generator's own `StopIteration` would have.
     #[cfg(feature = "jit")]
     gen_lane_stop: (bool, Option<Object>),
+    /// Set when a generator an adapter's lane stepped finished under that
+    /// step (see `Self::gen_lane_next`), for a loop whose adapter ends
+    /// with its source to end there (`frame_jit::pair_lane_ended`), where
+    /// the general step found the generator finished again, built its
+    /// `StopIteration` and dropped it. Cleared by whoever reads it.
+    #[cfg(feature = "jit")]
+    pub(crate) gen_lane_ended: bool,
     /// The GIL, held while the fields above drop (see the `Drop` impl).
     /// Last, so that it is released after every other field.
     drop_gil: crate::gil::GilScope,
@@ -1500,6 +1507,8 @@ impl Default for Interpreter {
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
             #[cfg(feature = "jit")]
             gen_lane_stop: (false, None),
+            #[cfg(feature = "jit")]
+            gen_lane_ended: false,
             drop_gil: crate::gil::GilScope::idle(),
         };
         // RFC 0025: publish the shared parts of this interpreter
@@ -1678,6 +1687,8 @@ impl Interpreter {
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
             #[cfg(feature = "jit")]
             gen_lane_stop: (false, None),
+            #[cfg(feature = "jit")]
+            gen_lane_ended: false,
             drop_gil: crate::gil::GilScope::idle(),
         }
     }
@@ -12241,7 +12252,7 @@ impl Interpreter {
     /// iterator (`return iter(self.items)`): that iterator, `PyObject_
     /// LengthHint`'s `len()` having run with nothing to observe. `None`
     /// for anything else, having run nothing observable.
-    fn leaf_instance_iter(&self, v: &Object) -> Option<Object> {
+    pub(crate) fn leaf_instance_iter(&self, v: &Object) -> Option<Object> {
         use crate::types::{vm_key, AttrKey};
         let Object::Instance(inst) = v else {
             return None;
@@ -12251,6 +12262,11 @@ impl Interpreter {
             return None;
         }
         let iter = Self::iter_dunder(v)?;
+        // (A generator function is no leaf: turned away before the
+        // class's other answers are asked for.)
+        if iter.code().is_generator {
+            return None;
+        }
         if !Self::class_lacks(
             cls,
             AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
@@ -12268,6 +12284,303 @@ impl Interpreter {
         match self.call_pure_leaf_with(&iter, Some(v), &[])? {
             it @ Object::Iter(_) => Some(it),
             _ => None,
+        }
+    }
+
+    /// The exact list or tuple that `iter(v)` would walk from its start,
+    /// for a plain instance whose `__iter__` is `return iter(self.name)`
+    /// alone (see [`wrap_call_shape`]) with `iter` the builtin and
+    /// `self.name` a plain data read of one (the site's caches vouch for
+    /// both), and whose class has no `__length_hint__` and either no
+    /// `__len__` or one that is `return len(self.name)` of the same
+    /// object: nothing of either method is run, where evaluating
+    /// `__iter__` as a leaf and unwrapping its cursor took 1,400
+    /// instructions. `None`, having run nothing, for anything else and
+    /// under an observer (who sees the method's call).
+    pub(crate) fn wrapped_sequence(&self, v: &Object) -> Option<Object> {
+        use crate::types::{vm_key, AttrKey};
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        if crate::gil::free_threading_enabled() {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        if !Self::wrapper_class(v, inst) {
+            return None;
+        }
+        let f = Self::iter_dunder(v)?;
+        let fns = self.leaf_fns();
+        let seq = match self.wrapped_read(&f, v, fns.iter_ptr) {
+            Ok(seq) => seq?,
+            Err(()) => {
+                // (`return Cursor(self.items)`: the same shape around
+                // another callee, which no later call need look up again.)
+                cls.wrap_no.set(cls.attr_version.get());
+                return None;
+            }
+        };
+        if !matches!(seq, Object::List(_) | Object::Tuple(_))
+            || !Self::class_lacks(
+                cls,
+                AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
+                "__length_hint__",
+            )
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+        {
+            return None;
+        }
+        if !Self::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__") {
+            let len = Self::instance_dunder_function(inst, AttrKey::vm(vm_key::LEN_FN), "__len__")?;
+            let same = match (self.wrapped_read(&len, v, fns.len_ptr).ok()??, &seq) {
+                (Object::List(a), Object::List(b)) => Rc::ptr_eq(&a, b),
+                (Object::Tuple(a), Object::Tuple(b)) => crate::shared_value::ThinArc::ptr_eq(&a, b),
+                _ => false,
+            };
+            if !same {
+                return None;
+            }
+        }
+        Some(seq)
+    }
+
+    /// Whether the class of the instance `v` (`inst`) may be a wrapper for
+    /// [`Self::wrapped_sequence`]: its `__iter__` has the shape, and no
+    /// call found its callee to be something else. The answer is kept
+    /// under the class's version, so that any other class is turned away
+    /// by one probe (this runs for every instance handed to a builtin).
+    fn wrapper_class(v: &Object, inst: &Rc<PyInstance>) -> bool {
+        use crate::types::LeafAttrKind as K;
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        if cls.wrap_no.get() == ver {
+            return false;
+        }
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::WRAP_ITER);
+        if cls.leaf_attrs.get(key, ver).is_some() {
+            return true;
+        }
+        let shaped = !cls.flags.is_builtin
+            && Self::iter_dunder(v).is_some_and(|f| wrap_call_shape(&f.code()).is_some());
+        if shaped {
+            cls.leaf_attrs.set(key, ver, K::InstanceOnly);
+        } else {
+            cls.wrap_no.set(ver);
+        }
+        shaped
+    }
+
+    /// [`Self::wrapped_sequence`]'s read of what `f`, a method of `v`'s
+    /// class, hands its one call: `self.name` for a body that is `return
+    /// g(self.name)` alone, when its `LOAD_GLOBAL`'s cache resolves `g`
+    /// to the builtin at `builtin` and its `LOAD_ATTR`'s cache reads the
+    /// attribute as plain data. `Ok(None)` for anything else, but `Err`
+    /// where the cache resolves `g` to something else.
+    fn wrapped_read(
+        &self,
+        f: &crate::object::PyFunction,
+        v: &Object,
+        builtin: usize,
+    ) -> Result<Option<Object>, ()> {
+        let code = f.code();
+        let code: &CodeObject = &code;
+        let Some(g) = wrap_call_shape(code) else {
+            return Ok(None);
+        };
+        let ins = &code.instructions;
+        match self.leaf_global(code, &f.globals, &self.builtins, g, ins[g].arg) {
+            Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == builtin && builtin != 0 => {}
+            Some(_) => return Err(()),
+            None => return Ok(None),
+        }
+        Ok(Self::leaf_load_attr_recv(
+            code,
+            v,
+            g as u32 + 3,
+            ins[g + 3].arg,
+        ))
+    }
+
+    /// The arguments of a call (its callee at `ops`, then the self slot,
+    /// then `argc` arguments) that the callee only iterates, where they
+    /// are plain instances that wrap a list or tuple: each replaced by
+    /// what it iterates (see [`Self::iterated_operands_slow`]).
+    ///
+    /// # Safety
+    ///
+    /// `ops` points at the call's `argc + 2` operands, initialized and
+    /// owned, which nothing else reads while this runs.
+    #[inline(always)]
+    pub(crate) unsafe fn iterated_operands(&self, ops: *mut Object, argc: usize) {
+        // (One argument's tag is tested in line and nothing else is: the
+        // scan itself in line cost every `tuple(xs)` thirty instructions
+        // in its caller's prologue.)
+        // SAFETY: the caller's contract.
+        unsafe {
+            match argc {
+                0 => {}
+                1 if !matches!(&*ops.add(2), Object::Instance(_)) => {}
+                _ => self.iterated_operands_scan(ops, argc),
+            }
+        }
+    }
+
+    /// [`Self::iterated_operands`]'s scan of the arguments for an instance
+    /// whose class may be a wrapper.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::iterated_operands`]'s.
+    #[inline(never)]
+    unsafe fn iterated_operands_scan(&self, ops: *mut Object, argc: usize) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            // (A class known not to be a wrapper, ahead of the callee's
+            // tests: most instances passed to a builtin are no wrappers,
+            // and `xs.append(o)` comes through here too.)
+            for i in 0..argc {
+                if let Object::Instance(inst) = &*ops.add(2 + i) {
+                    // (The class is read where it lies, which a build
+                    // without the GIL doesn't allow.)
+                    if crate::gil::free_threading_enabled() {
+                        return;
+                    }
+                    let cls = inst.cls_raw();
+                    if cls.wrap_no.get() != cls.attr_version.get() {
+                        return self.iterated_operands_slow(ops, argc);
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::iterated_operands`] of a call with an instance among its
+    /// arguments. The callees: `sum`, `any`, `all`, `sorted`, and `iter`,
+    /// `min` or `max` of one argument; `xs.extend(d)` of an exact list,
+    /// `sep.join(d)`, and a set's methods over other iterables; `list`,
+    /// `tuple`, `set`, `frozenset`, `enumerate`, `zip`, `map` and
+    /// `filter`. Each iterates the argument and keeps nothing of it but
+    /// the iterator, so for an instance whose `__iter__` is `return
+    /// iter(self.name)` over an exact list or tuple, that sequence stands
+    /// in for it (see [`Self::wrapped_sequence`]), and every one of these
+    /// has a path of its own for it. `sum(d)` of a wrapper around a list
+    /// of five took 3,900 instructions, 2.3 times CPython's. Only an
+    /// instance something else holds too is replaced (letting go of it
+    /// here runs nothing), and never by the callee's own receiver
+    /// (`xs.extend(d)` over `xs` itself steps a cursor that never ends,
+    /// where `xs.extend(xs)` doubles it). Any other class is turned away
+    /// by one probe of its remembered answer: evaluating its `__iter__`
+    /// as a leaf to find out cost a call on a generator method's
+    /// instance up to 950 instructions.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::iterated_operands`]'s.
+    #[inline(never)]
+    unsafe fn iterated_operands_slow(&self, ops: *mut Object, argc: usize) {
+        use crate::object::BuiltinFn;
+        // SAFETY: the caller's contract.
+        unsafe {
+            // (Each instance's class gets its answer before the callee is
+            // looked at, so that the scan turns it away from then on.)
+            let mut wrappers = false;
+            for i in 0..argc {
+                let v = &*ops.add(2 + i);
+                if let Object::Instance(inst) = v {
+                    wrappers |= Self::wrapper_class(v, inst);
+                }
+            }
+            if !wrappers {
+                return;
+            }
+            let all = (1u32 << argc.min(31)) - 1;
+            let method = |b: &BuiltinFn, recv: &Object| -> u32 {
+                if !b.binds_instance {
+                    return 0;
+                }
+                match (b.name, recv) {
+                    ("extend", Object::List(_)) | ("join", Object::Str(_) | Object::Bytes(_))
+                        if argc == 1 =>
+                    {
+                        1
+                    }
+                    (
+                        "update"
+                        | "union"
+                        | "intersection"
+                        | "difference"
+                        | "symmetric_difference"
+                        | "issubset"
+                        | "issuperset"
+                        | "isdisjoint"
+                        | "intersection_update"
+                        | "difference_update"
+                        | "symmetric_difference_update",
+                        Object::Set(_) | Object::FrozenSet(_),
+                    ) => all,
+                    _ => 0,
+                }
+            };
+            let (mask, recv) = match (&*ops, &*ops.add(1)) {
+                (Object::Builtin(b), Object::Unbound) if !b.binds_instance => (
+                    match (b.name, argc) {
+                        ("sum", 1 | 2) | ("any" | "all" | "min" | "max" | "sorted" | "iter", 1) => {
+                            1
+                        }
+                        _ => 0,
+                    },
+                    None,
+                ),
+                (Object::Builtin(_), Object::Unbound) => (0, None),
+                (Object::Builtin(b), recv) => (method(b, recv), Some(recv)),
+                (Object::BoundMethod(bm), Object::Unbound) => match &bm.function {
+                    Object::Builtin(b) if !bm.redispatch_descriptor => {
+                        (method(b, &bm.receiver), Some(&bm.receiver))
+                    }
+                    _ => (0, None),
+                },
+                (Object::Type(t), Object::Unbound) => {
+                    let bt = builtin_types();
+                    let is = |c: &Rc<TypeObject>| Rc::ptr_eq(t, c);
+                    let mask =
+                        if is(&bt.list_) || is(&bt.tuple_) || is(&bt.set_) || is(&bt.frozenset_) {
+                            u32::from(argc == 1)
+                        } else if is(&bt.enumerate_) {
+                            u32::from(argc == 1 || argc == 2)
+                        } else if is(&bt.zip_) {
+                            all
+                        } else if is(&bt.map_) && argc >= 2 {
+                            all & !1
+                        } else if is(&bt.filter_) && argc == 2 {
+                            2
+                        } else {
+                            0
+                        };
+                    (mask, None)
+                }
+                _ => (0, None),
+            };
+            if mask == 0 {
+                return;
+            }
+            for i in 0..argc.min(31) {
+                let slot = ops.add(2 + i);
+                let Object::Instance(inst) = &*slot else {
+                    continue;
+                };
+                if mask & (1 << i) == 0 || Rc::strong_count(inst) < 2 {
+                    continue;
+                }
+                let Some(src) = self.wrapped_sequence(&*slot) else {
+                    continue;
+                };
+                if matches!((&src, recv), (Object::List(a), Some(Object::List(b))) if Rc::ptr_eq(a, b))
+                {
+                    continue;
+                }
+                drop(std::mem::replace(&mut *slot, src));
+            }
         }
     }
 
@@ -12791,6 +13104,9 @@ impl Interpreter {
         let crate::recursion::Enter::Ok(guard) = crate::recursion::enter() else {
             return None;
         };
+        // (The site's method, for the frame JIT to lower in line.)
+        #[cfg(feature = "jit")]
+        operator_note(&frame.code, pc, &f, &frame.stack[n - 2]);
         // Committed.
         let key = frame.stack.pop()?;
         let container = frame.stack.pop()?;
@@ -17614,7 +17930,17 @@ impl Interpreter {
                         }
                         // SAFETY: `len >= argc + 2`: the callee and its self
                         // slot.
-                        unsafe { Self::core_instance_callee(base.add(len - argc - 2)) };
+                        unsafe {
+                            let callee = base.add(len - argc - 2);
+                            let instance = matches!(&*callee, Object::Instance(_));
+                            Self::core_instance_callee(callee);
+                            #[cfg(feature = "jit")]
+                            if instance {
+                                instance_call_note(&frame.code, pc, callee);
+                            }
+                            #[cfg(not(feature = "jit"))]
+                            let _ = instance;
+                        }
                         // SAFETY: `len >= argc + 2`.
                         let python = match unsafe { &*base.add(len - argc - 2) } {
                             Object::Function(_) => 1,
@@ -19749,6 +20075,9 @@ impl Interpreter {
         // of its own).
         unsafe {
             let base = frame.stack.as_mut_ptr();
+            // (`sum(d)` or `sep.join(d)` of a wrapper instance: what it
+            // iterates.)
+            self.iterated_operands(base.add(start), len - start - 2);
             if matches!(&*base.add(start + 1), Object::Unbound) {
                 if let Object::BoundMethod(bm) = &*base.add(start) {
                     // (The empty self slot needs no release.)
@@ -20118,6 +20447,24 @@ impl Interpreter {
                         let (a, b) = (&frame.stack[n - 2], &frame.stack[n - 1]);
                         if let Some(f) = Self::binop_instance_dunder(a, b, op, inplace) {
                             dunder_note(ext, pc, &f, a, b);
+                        } else if let Some(f) = Self::binop_reflected_dunder(a, b, op) {
+                            #[cfg(feature = "jit")]
+                            reflected_note(ext, pc, &f, a, b);
+                            #[cfg(not(feature = "jit"))]
+                            let _ = f;
+                        }
+                    } else {
+                        // SAFETY: the compiler emits only `CompareKind`s
+                        // under the flag.
+                        let kind: CompareKind = unsafe {
+                            std::mem::transmute((ins.arg & !COMPARE_OP_TO_BOOL_FLAG) as u8)
+                        };
+                        let (a, b) = (&frame.stack[n - 2], &frame.stack[n - 1]);
+                        if let Some(f) = Self::compare_instance_dunder(a, b, kind) {
+                            #[cfg(feature = "jit")]
+                            compare_note(ext, pc, &f, a, b);
+                            #[cfg(not(feature = "jit"))]
+                            let _ = f;
                         }
                     }
                 }
@@ -20171,6 +20518,17 @@ impl Interpreter {
         let result = if store {
             self.specialized_store_attr(frame, pc as u32, ins.arg)
         } else {
+            // (The site's method, for the frame JIT to lower in line.)
+            #[cfg(feature = "jit")]
+            if let Object::Instance(inst) = &frame.stack[n - 1] {
+                if let Some(f) = Self::binary_dunder_function(
+                    inst,
+                    crate::types::vm_key::CONTAINS,
+                    "__contains__",
+                ) {
+                    operator_note(&frame.code, pc, &f, &frame.stack[n - 1]);
+                }
+            }
             let container = frame.stack.pop().expect("checked above");
             let item = frame.stack.pop().expect("checked above");
             let globals = frame.globals.clone();
@@ -20711,6 +21069,11 @@ impl Interpreter {
         {
             return false;
         }
+        // (`sorted(d, key=f)` or `enumerate(d, start=1)` of a wrapper
+        // instance: what it iterates, among the positionals.)
+        // SAFETY: the stack holds the callee, its self slot and `argc`
+        // positionals from `callee_at`, owned, which nothing else reads.
+        unsafe { self.iterated_operands(frame.stack.as_mut_ptr().add(callee_at), argc) };
         // A native method or function (not a class): its body reads the
         // operands where they are.
         // SAFETY: the activation is synced and its stack holds the call's
@@ -36681,7 +37044,13 @@ impl Interpreter {
         if let Some(found) = Self::leaf_contains_table(container, item) {
             return Some(found);
         }
-        let member = Self::leaf_contains_eq;
+        // (An object compared by identity, against items of its own class
+        // or scalars: its class's answer read once for the scan.)
+        let needle = crate::object::IdentityNeedle::new(item);
+        let member = |x: &Object, item: &Object| match needle.as_ref().and_then(|n| n.eq(x)) {
+            Some(eq) => Some(eq),
+            None => Self::leaf_contains_eq(x, item),
+        };
         // (Asked by two arms below: answered once.)
         let hash_native = std::cell::OnceCell::new();
         let hash_native = || *hash_native.get_or_init(|| Self::leaf_hash_native(item));
@@ -37930,7 +38299,7 @@ impl Interpreter {
     /// Whether `cls` resolves `name` to nothing on its MRO, cached on the
     /// class under its attribute version at `key` (as
     /// [`Self::instance_dunder_function`]).
-    fn class_lacks(cls: &TypeObject, key: crate::types::AttrKey, name: &str) -> bool {
+    pub(crate) fn class_lacks(cls: &TypeObject, key: crate::types::AttrKey, name: &str) -> bool {
         use crate::types::LeafAttrKind as K;
         let ver = cls.attr_version.get();
         match cls.leaf_attrs.get(key, ver) {
@@ -39202,6 +39571,7 @@ impl Interpreter {
         self.leaf_fns.get_or_init(|| {
             let mut calls = std::collections::HashMap::default();
             let mut len_ptr = 0usize;
+            let mut iter_ptr = 0usize;
             let mut hash_ptr = 0usize;
             let mut isinstance_ptr = 0usize;
             let mut next_ptr = 0usize;
@@ -39248,6 +39618,9 @@ impl Interpreter {
                         calls.insert(Rc::as_ptr(f) as usize, kind);
                         if name == "len" {
                             len_ptr = Rc::as_ptr(f) as usize;
+                        }
+                        if name == "iter" {
+                            iter_ptr = Rc::as_ptr(f) as usize;
                         }
                         if name == "hash" {
                             hash_ptr = Rc::as_ptr(f) as usize;
@@ -39833,6 +40206,7 @@ impl Interpreter {
             Rc::new(LeafFns {
                 calls,
                 len_ptr,
+                iter_ptr,
                 hash_ptr,
                 isinstance_ptr,
                 dict_get_ptr,
@@ -42643,8 +43017,13 @@ impl Interpreter {
                     return None;
                 };
                 let items = l.try_borrow().ok()?;
+                let needle = crate::object::IdentityNeedle::new(item);
                 for x in items.iter() {
-                    if Self::leaf_member_eq(x, item)? {
+                    let eq = match needle.as_ref().and_then(|n| n.eq(x)) {
+                        Some(eq) => eq,
+                        None => Self::leaf_member_eq(x, item)?,
+                    };
+                    if eq {
                         break;
                     }
                 }
@@ -46235,6 +46614,13 @@ impl Interpreter {
                                 let pc = cache_pc as usize;
                                 if !instance_site(ext, pc) {
                                     instance_site_note(ext, frame.code.instructions.len(), pc);
+                                }
+                            }
+                            // (And lowers a Python one in line.)
+                            #[cfg(feature = "jit")]
+                            if let Object::Instance(inst) = &v {
+                                if let Some(f) = Self::unary_dunder_function(inst, ins.arg) {
+                                    operator_note(&frame.code, cache_pc as usize, &f, &v);
                                 }
                             }
                             let dunder = match kind {
@@ -59416,6 +59802,60 @@ impl Interpreter {
                     }
                 }
             }
+        }
+        // An exact list's or tuple's items, each read where it lies as the
+        // sequence's own cursor would step to it (a list may grow or
+        // shrink under an item's `__bool__`), with no cursor made and a
+        // number's, string's or `None`'s truth read in line: the cursor's
+        // steps and the general truth test took 150 instructions an item.
+        if let Object::List(_) | Object::Tuple(_) = &args[0] {
+            let mut i = 0;
+            loop {
+                let x = match &args[0] {
+                    Object::List(l) => {
+                        // SAFETY: a read that runs no code, ending here.
+                        let Some(items) = (unsafe { l.peek() }) else {
+                            break;
+                        };
+                        match items.get(i) {
+                            Some(x) => clone_hot(x),
+                            None => return Ok(Object::Bool(!want_any)),
+                        }
+                    }
+                    Object::Tuple(t) => match t.get(i) {
+                        Some(x) => clone_hot(x),
+                        None => return Ok(Object::Bool(!want_any)),
+                    },
+                    _ => unreachable!("checked above"),
+                };
+                i += 1;
+                let truth = match &x {
+                    Object::Bool(b) => *b,
+                    Object::Int(n) => *n != 0,
+                    Object::None => false,
+                    Object::Str(s) => !s.is_empty(),
+                    _ => self.obj_truthy(&x, globals)?,
+                };
+                if truth == want_any {
+                    return Ok(Object::Bool(want_any));
+                }
+            }
+            // (A list something is borrowing: the rest by its cursor.)
+            let it = self.make_iter(&args[0], globals)?;
+            if let Object::Iter(c) = &it {
+                for _ in 0..i {
+                    // SAFETY: a step that runs no code.
+                    if !unsafe { c.peek_mut() }.is_some_and(crate::object::PyIterator::pure_skip) {
+                        break;
+                    }
+                }
+            }
+            while let Some(x) = self.iter_next(&it, globals)? {
+                if self.obj_truthy(&x, globals)? == want_any {
+                    return Ok(Object::Bool(want_any));
+                }
+            }
+            return Ok(Object::Bool(!want_any));
         }
         let it = self.make_iter(&args[0], globals)?;
         while let Some(x) = self.iter_next(&it, globals)? {
@@ -93119,6 +93559,9 @@ struct LeafFns {
     calls: std::collections::HashMap<usize, LeafKind, crate::fasthash::FxBuildHasher>,
     /// The builtin `len`'s address (for the fused `len(x)`), or 0.
     len_ptr: usize,
+    /// The builtin `iter`'s address (see
+    /// [`Interpreter::wrapped_sequence`]), or 0.
+    iter_ptr: usize,
     /// The builtin `hash`'s address (a leaf plan's fused `hash((a, b))`),
     /// or 0.
     hash_ptr: usize,
@@ -94490,6 +94933,50 @@ fn fresh_cells(
         _ => None,
     }));
     Rc::new(cells)
+}
+
+/// The `LOAD_GLOBAL` of a function of `self` alone whose whole body is
+/// `return g(self.name)` (`LOAD_GLOBAL g; PUSH_NULL; LOAD_FAST self;
+/// LOAD_ATTR name; CALL 1; RETURN_VALUE` after its `RESUME`), the shape
+/// of a wrapper class's `__iter__` and `__len__`: remembered in the
+/// code's extension table. `None` for any other body.
+fn wrap_call_shape(code: &CodeObject) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ext = code_vm_ext(code)?;
+    match ext.wrap_shape.load(Relaxed) {
+        0 => {
+            let at = wrap_call_scan(code);
+            ext.wrap_shape
+                .store(at.map_or(u32::MAX, |g| g as u32 + 1), Relaxed);
+            at
+        }
+        u32::MAX => None,
+        at => Some(at as usize - 1),
+    }
+}
+
+/// [`wrap_call_shape`]'s scan.
+#[cold]
+fn wrap_call_scan(code: &CodeObject) -> Option<usize> {
+    if code.arg_count != 1 || code.has_varargs {
+        return None;
+    }
+    let ins = &code.instructions;
+    let g = ins
+        .iter()
+        .position(|i| !matches!(i.op, OpCode::Resume | OpCode::Nop))?;
+    let [glob, null, load, attr, call, ret] = ins.get(g..g + 6)? else {
+        return None;
+    };
+    (glob.op == OpCode::LoadGlobal
+        && null.op == OpCode::PushNull
+        && load.op == OpCode::LoadFast
+        && load.arg == 0
+        && attr.op == OpCode::LoadAttr
+        && call.op == OpCode::Call
+        && call.arg == 1
+        && ret.op == OpCode::ReturnValue)
+        .then_some(g)
 }
 
 /// The `SEND` a generator suspended in a `yield from` at `pc` goes back
@@ -104219,6 +104706,9 @@ struct CodeConstObjects {
     /// plus one, with [`GEN_DELEGATES`] set for a body that awaits or
     /// delegates (a `SEND`).
     gen_start: std::sync::atomic::AtomicU32,
+    /// [`wrap_call_shape`]'s verdict: `0` not yet scanned, `u32::MAX` not
+    /// the shape, else the body's `LOAD_GLOBAL`'s pc plus one.
+    wrap_shape: std::sync::atomic::AtomicU32,
     /// Split-layout attribute shortcuts per `LOAD_ATTR` site (see
     /// [`FieldSlot`]); allocated on the first recorded one.
     field_slots: SiteSlots<FieldSlot>,
@@ -106279,6 +106769,10 @@ struct DunderSeen {
     func: crate::sync::Weak<crate::object::PyFunction>,
     ver: u64,
     right: Option<u8>,
+    /// Whether it's the right operand's reflected method, called as
+    /// `f(b, a)` for a plain number `a`: `ver` is `b`'s class's, `right`
+    /// the tag of `a`.
+    reflected: bool,
 }
 
 /// A code's [`DunderSeen`]s.
@@ -106322,6 +106816,7 @@ pub(crate) fn dunder_note(
             func: Rc::downgrade(f),
             ver: cls.attr_version.get(),
             right,
+            reflected: false,
         });
     }
 }
@@ -106357,7 +106852,119 @@ pub(crate) fn getitem_note(
             func: Rc::downgrade(f),
             ver: cls.attr_version.get(),
             right: Some(DUNDER_ANY_KEY),
+            reflected: false,
         });
+    }
+}
+
+/// Record the Python method `a <op> b` (at the `COMPARE_OP` at `pc`) calls
+/// first, as [`dunder_note`] records a `BINARY_OP`'s: `b` of `a`'s own
+/// class, or a builtin scalar, whose class is no subclass of `a`'s (which
+/// would have its reflected method go first).
+#[cfg(feature = "jit")]
+#[cold]
+pub(crate) fn compare_note(
+    ext: &CodeConstObjects,
+    pc: usize,
+    f: &Rc<crate::object::PyFunction>,
+    a: &Object,
+    b: &Object,
+) {
+    let Object::Instance(ai) = a else {
+        return;
+    };
+    let cls = ai.cls_raw();
+    if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 || ai.native.get().is_some() {
+        return;
+    }
+    let right = match b {
+        Object::Instance(bi) if std::ptr::eq(bi.cls_raw(), cls) => None,
+        Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None | Object::Str(_) => {
+            Some(b.tag())
+        }
+        _ => return,
+    };
+    let table = ext.dunders.get_or_init(Box::default);
+    // SAFETY: GIL-serialized; the borrow ends here.
+    let seen = unsafe { &mut *table.0.get() };
+    if seen.iter().all(|d| d.pc != pc) {
+        seen.push(DunderSeen {
+            pc,
+            func: Rc::downgrade(f),
+            ver: cls.attr_version.get(),
+            right,
+            reflected: false,
+        });
+    }
+}
+
+/// Record the reflected Python method `n <op> b` (at the `BINARY_OP` at
+/// `pc`) calls as `f(b, n)`, for a plain number `n` and a plain instance
+/// `b` (see `Interpreter::binop_reflected_dunder`), if its site has none
+/// yet.
+#[cfg(feature = "jit")]
+#[cold]
+pub(crate) fn reflected_note(
+    ext: &CodeConstObjects,
+    pc: usize,
+    f: &Rc<crate::object::PyFunction>,
+    n: &Object,
+    b: &Object,
+) {
+    let Object::Instance(bi) = b else {
+        return;
+    };
+    let table = ext.dunders.get_or_init(Box::default);
+    // SAFETY: GIL-serialized; the borrow ends here.
+    let seen = unsafe { &mut *table.0.get() };
+    if seen.iter().all(|d| d.pc != pc) {
+        seen.push(DunderSeen {
+            pc,
+            func: Rc::downgrade(f),
+            ver: bi.cls_raw().attr_version.get(),
+            right: Some(n.tag()),
+            reflected: true,
+        });
+    }
+}
+
+/// Record that the operator instruction at `pc` of `code` (a
+/// `CONTAINS_OP`, a `STORE_SUBSCR` or a `UNARY_OP`) called `f`, the plain
+/// Python method of the plain instance `operand`'s class, if its site has
+/// none yet (see [`getitem_note`]).
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn operator_note(
+    code: &CodeObject,
+    pc: usize,
+    f: &Rc<crate::object::PyFunction>,
+    operand: &Object,
+) {
+    if let Some(ext) = code_vm_ext_existing(code) {
+        if !dunder_known(ext, pc) {
+            getitem_note(ext, pc, f, operand);
+        }
+    }
+}
+
+/// Record, for the `CALL` at `pc` of `code`, the Python `__call__` that
+/// [`Interpreter::core_instance_callee`] put in the callee slot at
+/// `callee` with its instance in the self slot above (a call of an
+/// instance, which records no callee otherwise), for the frame JIT to
+/// lower in line as a method's call.
+///
+/// # Safety
+///
+/// `callee` and `callee + 1` are a call's initialized callee and self
+/// slots.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) unsafe fn instance_call_note(code: &CodeObject, pc: usize, callee: *const Object) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if let (Object::Function(f), inst @ Object::Instance(_)) = (&*callee, &*callee.add(1)) {
+            operator_note(code, pc, f, inst);
+        }
     }
 }
 
@@ -106378,12 +106985,12 @@ pub(crate) fn dunder_known(ext: &CodeConstObjects, pc: usize) -> bool {
 pub(crate) fn dunder_seen(
     ext: &CodeConstObjects,
     pc: usize,
-) -> Option<(Rc<crate::object::PyFunction>, u64, Option<u8>)> {
+) -> Option<(Rc<crate::object::PyFunction>, u64, Option<u8>, bool)> {
     let table = ext.dunders.get()?;
     // SAFETY: GIL-serialized; the borrow ends here.
     let seen = unsafe { &*table.0.get() };
     let d = seen.iter().find(|d| d.pc == pc)?;
-    Some((d.func.upgrade()?, d.ver, d.right))
+    Some((d.func.upgrade()?, d.ver, d.right, d.reflected))
 }
 
 /// Record that the `BINARY_OP` at `pc` ran on an instance operand (see
@@ -110513,6 +111120,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 gen_walk: std::sync::atomic::AtomicU32::new(0),
                 varkw_local: std::sync::atomic::AtomicU8::new(0),
                 gen_start: std::sync::atomic::AtomicU32::new(0),
+                wrap_shape: std::sync::atomic::AtomicU32::new(0),
                 field_slots: SiteSlots::new(),
                 native_sites: std::sync::OnceLock::new(),
                 instance_sites: std::sync::OnceLock::new(),

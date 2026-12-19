@@ -4646,6 +4646,15 @@ impl<'a> LeafProbe<'a> {
             // dispatch table's `d[type(x)]`): its address's, as
             // `identity_hash` hashes it, without `other_hash`'s ladder.
             Object::Type(t) if type_hash_is_identity(t) => pointer_hash(Rc::as_ptr(t).cast()),
+            // A plain instance hashed by identity (`seen.add(node)`,
+            // `memo[node]`): its address's, likewise (the ladder below
+            // took 170 instructions to reach it).
+            Object::Instance(i)
+                if i.native.get().is_none()
+                    && i.class_dunder(crate::types::Dunder::Hash).object_owner() =>
+            {
+                pointer_hash(Rc::as_ptr(i).cast())
+            }
             _ => Self::other_hash(key)?,
         };
         Some(Self {
@@ -4696,6 +4705,15 @@ impl<'a> LeafProbe<'a> {
     /// [`Self::new`]'s hash for a key other than a `str` or an `int`.
     #[inline(never)]
     fn other_hash(key: &Object) -> Option<i64> {
+        // A tuple of machine ints, strings, `None` and objects hashed by
+        // identity (`memo[(a, b)]` of two nodes), hashed in one pass: the
+        // general hash looked up each object's `__hash__` under a scope
+        // of its own, 290 instructions an object.
+        if let Object::Tuple(t) = key {
+            if let Some(h) = t.cached_hash().or_else(|| identity_tuple_hash(t)) {
+                return Some(h);
+            }
+        }
         Some(match key {
             // An `int` subclass keeping `int`'s hash: its value's.
             Object::Instance(i) if int_like_value(i).is_some() => {
@@ -5137,6 +5155,55 @@ pub(crate) fn instance_has_custom_dunder(obj: &Object, dunder: crate::types::Dun
 #[inline]
 pub(crate) fn plain_identity_eq(inst: &crate::types::PyInstance) -> bool {
     inst.native.get().is_none() && inst.class_dunder(crate::types::Dunder::Eq).object_owner()
+}
+
+/// The needle of a scan (`node in nodes`, `nodes.index(node)`) when it is
+/// a plain instance compared by identity: its class's answer is read
+/// once, and serves every item of that class. (Asking
+/// [`eq_is_identity`] of each pair cost 106 instructions an item.)
+pub(crate) struct IdentityNeedle<'a>(&'a crate::types::PyInstance);
+
+impl<'a> IdentityNeedle<'a> {
+    /// `None` unless `needle` is a plain instance (no native payload)
+    /// whose class has no `__eq__` of its own.
+    #[inline]
+    pub(crate) fn new(needle: &'a Object) -> Option<Self> {
+        match needle {
+            // (The classes are compared where they lie, which a build
+            // without the GIL doesn't allow.)
+            Object::Instance(i)
+                if i.native.get().is_none()
+                    && !crate::gil::free_threading_enabled()
+                    && !instance_has_custom_eq(needle) =>
+            {
+                Some(Self(i))
+            }
+            _ => None,
+        }
+    }
+
+    /// `x == needle` where it is settled here: `true` for the needle
+    /// itself, `false` for another plain instance of the needle's class
+    /// or a native scalar (every `__eq__` the protocol would try answers
+    /// `NotImplemented`). `None` for any other item.
+    #[inline(always)]
+    pub(crate) fn eq(&self, x: &Object) -> Option<bool> {
+        match x {
+            Object::Instance(i) => {
+                if std::ptr::eq(Rc::as_ptr(i), self.0) {
+                    Some(true)
+                } else if std::ptr::eq(i.cls_raw(), self.0.cls_raw()) && i.native.get().is_none() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Object::None | Object::Bool(_) | Object::Int(_) | Object::Float(_) | Object::Str(_) => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// [`instance_has_custom_dunder`] for `__eq__`: membership tests and
@@ -12950,6 +13017,18 @@ fn enumerate_index(count: &mut i64, count_big: &mut Option<Box<BigInt>>) -> Obje
 impl PyIterator {
     /// Pull the next value out of the iterator, or `None` if exhausted.
     pub fn next_value(&mut self) -> Option<Object> {
+        // A plain cursor with an item left (a list's, a tuple's, a
+        // range's), ahead of the general step, whose dispatch over every
+        // kind of iterator cost each item some 70 instructions.
+        if let Some(v) = self.pure_next() {
+            return Some(v);
+        }
+        self.next_value_slow()
+    }
+
+    /// [`Self::next_value`] past a plain cursor's item.
+    #[inline(never)]
+    fn next_value_slow(&mut self) -> Option<Object> {
         match self {
             PyIterator::List {
                 items,
@@ -14087,6 +14166,16 @@ impl PyIterator {
     /// drain a freshly-built iterator without mutating its source can
     /// keep calling the cheaper [`next_value`].
     pub fn next_value_checked(&mut self) -> Result<Option<Object>, RuntimeError> {
+        // (A plain cursor's item: no guard below is its.)
+        if let Some(v) = self.pure_next() {
+            return Ok(Some(v));
+        }
+        self.next_value_checked_slow()
+    }
+
+    /// [`Self::next_value_checked`] past a plain cursor's item.
+    #[inline(never)]
+    fn next_value_checked_slow(&mut self) -> Result<Option<Object>, RuntimeError> {
         if let PyIterator::Set { set, len, index } = self {
             // `setiter_iternext`: a size change since creation is fatal,
             // even on the step that would otherwise raise StopIteration.
@@ -18126,6 +18215,24 @@ pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     } else {
         v
     }
+}
+
+/// The hash of a tuple of machine ints, strings, `None` and instances
+/// that hash and compare by identity ([`identity_instance`]), as
+/// [`py_hash_value`] computes it: `None` for a tuple holding anything
+/// else. Nothing is cached.
+fn identity_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
+    let mut hash = TupleHasher::new();
+    for item in items.iter() {
+        hash.push(match item {
+            Object::Int(i) => py_hash_long_i64(*i),
+            Object::Str(s) => SharedStr::hash_cached(s),
+            Object::None => PY_HASH_NONE,
+            Object::Instance(i) if identity_instance(i) => pointer_hash(Rc::as_ptr(i).cast()),
+            _ => return None,
+        });
+    }
+    Some(hash.finish(items.len()))
 }
 
 /// The hash of a tuple of machine ints and strings, cached on it: `None`

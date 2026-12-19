@@ -8421,6 +8421,98 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 113 (2026-12-19) comes from a sweep of what classes written in
+    Python cost where the language calls them for the program: an
+    operator's method, a call of an instance, an instance handed to a
+    builtin that iterates it, and an instance used as a key. An operator
+    whose method is a small Python function (`a < b` through `__lt__`,
+    `a == b`, `d[k] = v` through `__setitem__`, `x in d` through
+    `__contains__`) runs the method's body in line in compiled code, as
+    a plain call of a small method has for some time, where each
+    operator left for a helper that bound the method and evaluated it.
+    So does `obj(x)` of an instance whose class defines `__call__`, and
+    a reflected operator (`2 * v` through `__rmul__`) and a unary one
+    (`-v`) call their methods directly. The test a dataclass's
+    comparison starts with, `if other.__class__ is self.__class__:`, is
+    one comparison of the two class words. Instructions in the
+    container: `a < b` 852 to 329, CPython 891; `a == b` 901 to 332,
+    CPython 943; `d[k] = v` 1,524 to 237, CPython 890; `x in d` 866 to
+    276, CPython 969; `obj(x)` 1,044 to 318, CPython 1,212; `2 * v`
+    2,868 to 1,802, CPython 2,083; `-v` 2,333 to 1,776, CPython 1,892;
+    `a < b` where the method calls another 1,017 to 540, CPython 1,393;
+    a dataclass's `p == q` 1,262 to 710, CPython 1,348; and a miss that
+    a `__getattr__` hook answers 1,178 to 846, CPython 951.
+  - A class that wraps a list or a tuple and says so (`def
+    __iter__(self): return iter(self.items)`, the commonest `__iter__`
+    there is) is seen through. Where a builtin is about to iterate such
+    an instance and do nothing else with it (`list(d)`, `tuple(d)`,
+    `set(d)`, `sorted(d)`, `sum(d)`, `min`, `max`, `any`, `all`,
+    `sep.join(d)`, `xs.extend(d)`, `[*d]`, `enumerate(d)`, `zip(d, e)`,
+    `map`, `filter`, a `for` loop, an unpacking, `x in d` of a class
+    with no `__contains__`), the sequence takes the instance's place on
+    the operand stack and the builtin's lane for an exact list or tuple
+    runs, where each made a call of `__iter__`, a second of `iter`, and
+    drained a cursor an item at a time. The shape is read from the
+    method's bytecode, once for a class version; the attribute must
+    hold an exact list or tuple; `iter` must be the builtin; the class
+    must have no `__length_hint__`, and a `__len__` only of the same
+    shape; and nothing may be tracing. An instance that nothing else
+    holds keeps the general path, which is where a `__del__` would be
+    seen to run. Instructions: `list(d)` 3,518 to 2,040, CPython 1,967;
+    `tuple(d)` 3,501 to 1,814, CPython 1,641; `set(d)` 4,733 to 2,857,
+    CPython 2,462; `sorted(d)` 3,370 to 2,411, CPython 2,480; `sum(d)`
+    4,246 to 1,924, CPython 1,664; `max(d)` 3,648 to 2,726, CPython
+    1,882; `any(d)` 2,658 to 1,833, CPython 1,251; `", ".join(d)` 4,361
+    to 2,320, CPython 2,413; `xs.extend(d)` 6,024 to 1,982, CPython
+    1,807; `[*d]` 3,916 to 1,563, CPython 1,720; a loop over
+    `enumerate(d)` 9,338 to 4,603, CPython 3,400; over `zip(d, e)`
+    8,429 to 6,211, CPython 5,051; `a, b = d` 3,928 to 1,135, CPython
+    1,185; and `4 in d` 4,845 to 1,597, CPython 1,666.
+  - A loop over `enumerate` or a two-source `zip` of generators ends in
+    its lane when a source finishes, where the end of every such loop
+    went back through the general step: `enumerate(gen(xs))` over five
+    items 9,160 to 5,863 a loop, CPython 4,163; `zip(gen(xs), ys)`
+    10,359 to 7,000, CPython 4,840; and over instances whose `__iter__`
+    is a generator method, 10,690 to 7,632 (CPython 4,430) and 11,860
+    to 8,712 (CPython 5,107).
+  - An object hashed by identity (an instance of a class that defines
+    neither `__hash__` nor `__eq__`, or a class) is a key the in-place
+    lanes take: its hash is its address, mixed as `object.__hash__`
+    mixes it, and no other key can equal it. `s.add(o)`, `set(objs)`,
+    `frozenset(objs)`, `d[o] = v`, `d[o]`, `d.pop(o)`, a tuple of such
+    objects as a key, and the scans (`o in xs`, `xs.index(o)`,
+    `xs.count(o)`, `xs.remove(o)`, which compare by identity and need
+    call nothing for a list of plain values or of the same class) all
+    ran the general path, which looks `__hash__` and `__eq__` up for
+    each. Instructions: `s.add(o)` 1,135 to 351, CPython 421;
+    `set(objs)` of eight 7,344 to 2,466, CPython 2,317; `frozenset`
+    6,480 to 2,907, CPython 2,321; a seen-set loop 12,910 to 5,569,
+    CPython 5,200; `d[o] = i` 617 to 453, CPython 406; `d[o]` 507 to
+    428, CPython 459; `d.pop(o)` 1,330 to 1,092, CPython 940;
+    `d[(o, q)] = 1` 1,693 to 1,053, CPython 869; `o in xs` of a list
+    1,608 to 600, CPython 1,034; of a tuple 1,548 to 545, CPython 918;
+    `xs.index(o)` 2,152 to 1,112, CPython 1,429; `xs.count(o)` 2,117
+    to 1,068, CPython 1,369; and `xs.remove(o)` 2,074 to 953, CPython
+    1,571.
+  - What the wrapper test costs everything else: a builtin called with
+    one instance that isn't a wrapper reads one word of its class
+    first. `enumerate(obj)` of an instance with a generator `__iter__`
+    went from 3,776 instructions to 3,901 (CPython 1,794), `zip` from
+    4,085 to 4,179, `iter(obj)` from 2,611 to 2,686 and `list(gen(xs))`
+    from 4,121 to 4,161; a call with no instance for its one argument
+    tests one tag (`list(xs)` 887 to 871).
+  - One test fix: a bundled asyncio test armed a 10 ms alarm and slept
+    for 50 ms, and macOS CI delivered the alarm later than that once.
+    It now polls until the handler has run.
+  - Left over, in instructions against CPython's: `abs(v)` through a
+    Python `__abs__` at 1.57; `x, y = p` through a generator `__iter__`
+    at 1.45; `max(d)` and `any(d)` of a wrapper at 1.45 and 1.47 (the
+    shape's check is most of what is left); `xs == ys` of two lists of plain
+    instances at 1.45; and everything a short-lived generator does: a
+    call that makes one and drops it costs 1,759 instructions against
+    910, a loop over a one-item generator 2,445 against 1,153, and a
+    builtin draining an instance through a generator `__iter__` runs at
+    1.25 to 1.8.
   - Batch 112 (2026-12-18) comes from a new sweep of whole programs
     (thirty-four classic ones, a few hundred lines in all, each checked
     against CPython's output), which found what the per-operation

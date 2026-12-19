@@ -230,7 +230,12 @@ class Descriptors(unittest.TestCase):
             async def main():
                 await turns(20)
                 signal.setitimer(signal.ITIMER_REAL, 0.01)
-                await asyncio.sleep(0.05)
+                # (A loaded machine delivers the alarm late: the loop
+                # keeps polling until the handler has run.)
+                for _ in range(200):
+                    if hits:
+                        break
+                    await asyncio.sleep(0.05)
 
             asyncio.run(main())
         finally:

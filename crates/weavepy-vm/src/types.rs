@@ -1236,6 +1236,13 @@ pub(crate) mod vm_key {
     /// Whether nothing on the MRO supplies `__repr__` (`str(obj)`'s and
     /// `repr(obj)`'s default text, see `Interpreter::default_object_text`).
     pub(crate) const REPR_ABSENT: u32 = 210;
+    /// Whether nothing on the MRO supplies `__contains__` (`x in obj`
+    /// then iterates `obj`).
+    pub(crate) const CONTAINS_ABSENT: u32 = 211;
+    /// Set when the class's `__iter__` has a wrapper's shape (`return
+    /// iter(self.name)`, see `Interpreter::wrapped_sequence`); the answer
+    /// "no" is in `TypeObject::wrap_no`.
+    pub(crate) const WRAP_ITER: u32 = 212;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -1711,6 +1718,12 @@ pub struct TypeObject {
     /// question. (One word read at each comparison of two named tuples,
     /// where the verdict memo's probe cost some sixty instructions.)
     pub seq_cmp_plain: Cell<u64>,
+    /// The attribute version under which the class was found not to be
+    /// a sequence wrapper (see `Interpreter::wrapped_sequence`); `0`
+    /// before the first question. (One word read for each instance handed
+    /// to a builtin, where the verdict memo's probe cost some fifty
+    /// instructions.)
+    pub wrap_no: Cell<u64>,
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
     pub leaf_attrs: LeafAttrCache,
@@ -2276,6 +2289,7 @@ impl TypeObject {
             dict: Rc::new(RefCell::new(dict)),
             flags,
             metaclass: RefCell::new(None),
+            wrap_no: Cell::new(0),
             leaf_attrs: LeafAttrCache::new(),
             display_name_memo: RefCell::new(None),
             name_objs: RefCell::new((None, None)),

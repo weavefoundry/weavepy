@@ -15770,11 +15770,15 @@ fn list_scan_native_in(
         Some((Object::Int(a), Some(Object::Int(b)))) => (adjust(*a) as usize, adjust(*b) as usize),
         Some(_) => return None,
     };
+    let ident = crate::object::IdentityNeedle::new(needle);
     for (i, x) in items.iter().enumerate().take(stop).skip(start) {
         let eq = match (x, needle) {
             (Object::Int(a), Object::Int(b)) => a == b,
             (Object::Str(a), Object::Str(b)) => a == b,
-            _ => x.is_same(needle) || crate::Interpreter::leaf_contains_eq(x, needle)?,
+            _ => match ident.as_ref().and_then(|n| n.eq(x)) {
+                Some(eq) => eq,
+                None => x.is_same(needle) || crate::Interpreter::leaf_contains_eq(x, needle)?,
+            },
         };
         if eq && !f(i) {
             break;
