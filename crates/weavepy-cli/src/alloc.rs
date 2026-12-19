@@ -344,17 +344,21 @@ const LARGE_PURGE_DELAY_MS: c_long = 500;
 #[cfg(target_vendor = "apple")]
 static PURGE_DELAY_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The process's resident set is `resident` bytes: past [`LARGE_HEAP`], the
-/// arenas keep their free ranges resident longer from here on.
-pub(crate) fn note_resident(resident: usize) {
+/// The process's resident set is `resident` bytes, `files` of them backed
+/// by files, `at` microseconds into its life and after `imports` import
+/// events. On macOS, past [`LARGE_HEAP`], the arenas keep their free ranges
+/// resident longer from here on; on Linux, a heap that is large or growing
+/// fast takes huge pages from here on (see [`lean_verdict`]).
+pub(crate) fn note_resident(resident: usize, files: usize, at: u64, imports: usize) {
     #[cfg(target_vendor = "apple")]
     if resident >= LARGE_HEAP && PURGE_DELAY_OURS.swap(false, std::sync::atomic::Ordering::Relaxed)
     {
         // SAFETY: only stores the value.
         unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, LARGE_PURGE_DELAY_MS) };
     }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = resident;
+    #[cfg(target_os = "linux")]
+    lean_look(resident.saturating_sub(files), at, imports);
+    let _ = (resident, files, at, imports);
 }
 
 /// mimalloc 3's `mi_option_arena_reserve` (its position in `mi_option_t`).
@@ -421,15 +425,45 @@ const MI_OPTION_ARENA_MAX_OBJECT_SIZE: c_int = 45;
 #[cfg(not(target_os = "linux"))]
 const ARENA_MAX_OBJECT_KIB: c_long = 2 * 1024;
 
-/// The size of the first arena on Linux: mimalloc's smallest (see
-/// [`reserve_lean_arena`]).
+/// The size of the first arena on Linux (see [`reserve_lean_arena`]): four
+/// of mimalloc's 32 MiB chunks, as it keeps its small, medium and large
+/// pages in chunks of their own.
 #[cfg(target_os = "linux")]
-const LEAN_ARENA: libc::size_t = 32 << 20;
+const LEAN_ARENA: libc::size_t = 128 << 20;
 
-/// The part of the first arena on Linux without huge pages: about what a small
-/// program's heap takes (see [`reserve_lean_arena`]).
+/// The start of the first arena on Linux that never takes huge pages: about
+/// what the small objects of a small program come to.
 #[cfg(target_os = "linux")]
 const LEAN_ARENA_SMALL: libc::size_t = 16 << 20;
+
+/// The anonymous resident memory at which the rest of the first arena on
+/// Linux takes huge pages (see [`lean_verdict`]).
+#[cfg(any(target_os = "linux", test))]
+const LEAN_HEAP: usize = 16 << 20;
+
+/// Growth that counts as fast for [`lean_verdict`]: this much anonymous
+/// resident memory, at no less than this much every [`LEAN_WINDOW`]
+/// microseconds, with no import in between.
+#[cfg(any(target_os = "linux", test))]
+const LEAN_BURST: usize = 2 << 20;
+#[cfg(any(target_os = "linux", test))]
+const LEAN_WINDOW: u64 = 6_000;
+
+/// The first arena on Linux while it is without huge pages: its start (zero
+/// once it has them, or if there is none) and its size.
+#[cfg(target_os = "linux")]
+static LEAN_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static LEAN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where [`lean_look`] measures growth from: when (in microseconds), at
+/// what anonymous resident size, and after how many import events.
+#[cfg(target_os = "linux")]
+static LEAN_FROM: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+];
 
 /// Give mimalloc a first arena on Linux that starts without transparent huge
 /// pages, unless the environment sets `MIMALLOC_ALLOW_THP`.
@@ -440,8 +474,20 @@ const LEAN_ARENA_SMALL: libc::size_t = 16 << 20;
 /// halves (`deltablue` 62 to 33 MB, `str_methods` 50 to 25 MB, `startup` 30
 /// to 20 MB) at the same speed. Large heaps do gain from huge pages (a
 /// program growing large deques ran 11% slower without them, with ten
-/// times the page faults), and they keep them: past [`LEAN_ARENA_SMALL`], and in
-/// the arenas mimalloc reserves once this one is full, with its usual advice.
+/// times the page faults), and they get them: once the heap is large or
+/// growing fast (see [`lean_verdict`]) the arena past its first
+/// [`LEAN_ARENA_SMALL`] bytes is advised for them, and the arenas mimalloc
+/// reserves once this one is full have its usual advice.
+///
+/// The arena is lean by what the process holds, and not only by address:
+/// mimalloc gives every size class of blocks from 84 to 512 KiB a 4 MiB
+/// page of its own, at an aligned and wholly free range, so the ten such
+/// blocks a short library program allocates (the files it imports, a
+/// cache's table) each landed past the small objects, in memory with huge
+/// pages: 12 MB resident for 1.4 MB of data, most of it freed again. (The
+/// JIT worker used to purge every free range after each compile, which
+/// broke those huge pages up as a side effect; see
+/// [`collect_thread_heap`].)
 ///
 /// `madvise` applies to this mapping alone, where `prctl`'s
 /// `PR_SET_THP_DISABLE`, which is how mimalloc's `allow_thp` option turns
@@ -467,14 +513,112 @@ fn reserve_lean_arena() {
         if start == libc::MAP_FAILED {
             return;
         }
-        libc::madvise(start, LEAN_ARENA_SMALL, libc::MADV_NOHUGEPAGE);
-        libc::madvise(
-            start.cast::<u8>().add(LEAN_ARENA_SMALL).cast(),
-            size - LEAN_ARENA_SMALL,
-            libc::MADV_HUGEPAGE,
-        );
-        if !manage_first_arena(start, size) {
+        libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+        if manage_first_arena(start, size) {
+            LEAN_LEN.store(size, std::sync::atomic::Ordering::Relaxed);
+            LEAN_AT.store(start as usize, std::sync::atomic::Ordering::Release);
+        } else {
             libc::munmap(start, size);
+        }
+    }
+}
+
+/// One look at the process for [`lean_look`]: when (microseconds into its
+/// life), its anonymous resident memory, and its count of import events.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeanPoint {
+    at: u64,
+    anon: usize,
+    imports: u64,
+}
+
+/// What [`lean_look`] does after a look.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeanVerdict {
+    /// The heap is one huge pages pay for.
+    HugePages,
+    /// Measure growth from this look on.
+    Restart,
+    /// Keep measuring from where growth is measured from.
+    Wait,
+}
+
+/// Whether the heap at `now`, with growth measured from `from`, is one huge
+/// pages pay for: it has reached [`LEAN_HEAP`], or has grown by
+/// [`LEAN_BURST`] at [`LEAN_BURST`] a [`LEAN_WINDOW`] or faster with no
+/// import in between.
+///
+/// A program building a large structure takes a page fault for every 4 KiB
+/// of it without them, and such a heap is dense, so a huge page wastes
+/// little. A small program's heap is sparse and grows slowly (a megabyte
+/// every ten milliseconds while its code warms up, where the bench gate's
+/// `float_math` and `deque_ops` grow five times as fast), except through
+/// its imports, which every program runs and which are not counted.
+#[cfg(any(target_os = "linux", test))]
+fn lean_verdict(from: LeanPoint, now: LeanPoint) -> LeanVerdict {
+    if now.anon >= LEAN_HEAP {
+        return LeanVerdict::HugePages;
+    }
+    if from.imports != now.imports || now.anon < from.anon || now.at < from.at {
+        return LeanVerdict::Restart;
+    }
+    let (grown, since) = (now.anon - from.anon, now.at - from.at);
+    // (The rate as a product, so a look long after the last one counts for
+    // what it averaged.)
+    if grown >= LEAN_BURST
+        && grown as u128 * u128::from(LEAN_WINDOW) >= LEAN_BURST as u128 * u128::from(since)
+    {
+        LeanVerdict::HugePages
+    } else if since > LEAN_WINDOW {
+        LeanVerdict::Restart
+    } else {
+        LeanVerdict::Wait
+    }
+}
+
+/// Advise huge pages for the first arena on Linux, past its first
+/// [`LEAN_ARENA_SMALL`] bytes, once [`lean_verdict`] says the heap is one
+/// they pay for: `anon` is the process's anonymous resident memory, `at`
+/// microseconds into its life and after `imports` import events.
+#[cfg(target_os = "linux")]
+fn lean_look(anon: usize, at: u64, imports: usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if LEAN_AT.load(Relaxed) == 0 {
+        return;
+    }
+    let from = LeanPoint {
+        at: LEAN_FROM[0].load(Relaxed),
+        anon: LEAN_FROM[1].load(Relaxed) as usize,
+        imports: LEAN_FROM[2].load(Relaxed),
+    };
+    let now = LeanPoint {
+        at,
+        anon,
+        imports: imports as u64,
+    };
+    match lean_verdict(from, now) {
+        LeanVerdict::Wait => {}
+        LeanVerdict::Restart => {
+            LEAN_FROM[0].store(now.at, Relaxed);
+            LEAN_FROM[1].store(now.anon as u64, Relaxed);
+            LEAN_FROM[2].store(now.imports, Relaxed);
+        }
+        LeanVerdict::HugePages => {
+            let start = LEAN_AT.swap(0, AcqRel);
+            let len = LEAN_LEN.load(Relaxed);
+            if start != 0 && len > LEAN_ARENA_SMALL {
+                // SAFETY: advice on part of the mapping `reserve_lean_arena`
+                // made.
+                unsafe {
+                    libc::madvise(
+                        (start + LEAN_ARENA_SMALL) as *mut c_void,
+                        len - LEAN_ARENA_SMALL,
+                        libc::MADV_HUGEPAGE,
+                    );
+                }
+            }
         }
     }
 }
@@ -620,8 +764,99 @@ pub extern "C" fn configure() {
 /// Hand the calling thread's free pages back (the JIT worker's, between
 /// compiles): another thread's allocations can then take them. The compiles
 /// are also code the process has just finished running (see `memory`).
-extern "C" fn collect_thread_heap() {
+///
+/// Right after a compile (`settled` false) the pages go back to their
+/// arenas and stay resident for the purge delay, as any freed page does. A
+/// forced collection also purges every free range of every arena at once,
+/// the interpreter's thread's among them, and code warms up in bursts: with
+/// one after each compile, the next compile, a few milliseconds later,
+/// faulted its scratch memory in again page by page, and so did whatever
+/// the program had just freed (31 MiB purged over a 13 ms `pathlib` run
+/// that compiled fifteen functions, and 600 page faults for it; the eight
+/// short library runs took 3.6% less time without). Once the worker has
+/// had nothing to do for a while (`settled`), the burst is over and the
+/// memory goes back to the system.
+///
+/// (On Linux those purges had a side effect a small program's peak relied
+/// on: each one broke up the huge pages its sparse heap had been given.
+/// See [`reserve_lean_arena`] for what keeps the peak down instead.)
+extern "C" fn collect_thread_heap(settled: bool) {
     // SAFETY: collects the calling thread's own heap.
-    unsafe { mi_collect(true) };
+    unsafe { mi_collect(settled) };
     crate::memory::tick();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lean_verdict, LeanPoint, LeanVerdict, LEAN_BURST, LEAN_HEAP, LEAN_WINDOW};
+
+    const MIB: usize = 1 << 20;
+
+    fn point(at_ms: u64, anon: usize, imports: u64) -> LeanPoint {
+        LeanPoint {
+            at: at_ms * 1000,
+            anon,
+            imports,
+        }
+    }
+
+    #[test]
+    fn a_large_heap_takes_huge_pages() {
+        let from = point(10, 4 * MIB, 40);
+        assert_eq!(
+            lean_verdict(from, point(500, LEAN_HEAP, 90)),
+            LeanVerdict::HugePages
+        );
+        assert_eq!(
+            lean_verdict(from, point(500, LEAN_HEAP - 1, 40)),
+            LeanVerdict::Restart
+        );
+    }
+
+    #[test]
+    fn fast_growth_takes_huge_pages() {
+        let from = point(10, 4 * MIB, 40);
+        // Two megabytes in four milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(14, 4 * MIB + LEAN_BURST, 40)),
+            LeanVerdict::HugePages
+        );
+        // A look that comes late counts for the rate it averaged: six
+        // megabytes over eight milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(18, 10 * MIB, 40)),
+            LeanVerdict::HugePages
+        );
+        // Not yet a burst's worth.
+        assert_eq!(
+            lean_verdict(from, point(12, 5 * MIB, 40)),
+            LeanVerdict::Wait
+        );
+    }
+
+    #[test]
+    fn slow_growth_and_imports_stay_lean() {
+        let from = point(10, 4 * MIB, 40);
+        // Code warming up: a megabyte every ten milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(30, 6 * MIB, 40)),
+            LeanVerdict::Restart
+        );
+        // The same two megabytes with an import in between.
+        assert_eq!(
+            lean_verdict(from, point(14, 6 * MIB, 41)),
+            LeanVerdict::Restart
+        );
+        // A heap that shrank is measured afresh.
+        assert_eq!(
+            lean_verdict(from, point(12, 3 * MIB, 40)),
+            LeanVerdict::Restart
+        );
+        // Within the window, below the rate: keep measuring.
+        let window_ms = LEAN_WINDOW / 1000;
+        assert_eq!(
+            lean_verdict(from, point(10 + window_ms, 4 * MIB + LEAN_BURST - 1, 40)),
+            LeanVerdict::Wait
+        );
+    }
 }

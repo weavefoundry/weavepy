@@ -18475,6 +18475,69 @@ pub(crate) fn take_native_work(code: &CodeObject) -> Option<u64> {
     Some(trips.saturating_mul(body))
 }
 
+/// Calls of a code object after which its loop iterations a call say
+/// whether its calls are what makes it hot (see [`call_bound_unanalyzed`]).
+const CALL_BOUND_CALLS: u32 = 32;
+
+/// Whether `code` is call-bound code tier 2 hasn't looked at: it holds
+/// nothing for the code and has spent no analysis on it (a body past
+/// [`LARGE_BODY`] waits for work in proportion to its length), and over at
+/// least [`CALL_BOUND_CALLS`] calls its loops ran fewer than
+/// [`BUDGET_WAIT_ITERATIONS`] iterations a call, none included. What made
+/// such code hot is its calls, and a loop that short isn't one tier 2
+/// enters at a back edge (see `crate::SHORT_LOOP_ITERS`), so the frame JIT
+/// needn't wait for a verdict that is a long way off: `inspect`'s
+/// `_signature_from_callable`, some two iterations a call, ran interpreted
+/// for thousands of calls, as did `argparse`'s `_parse_known_args`. Code
+/// tier 2 has analyzed and missed keeps its waits: `raytrace`'s
+/// `Scene.trace`, taken before its callees have compiled code, settles
+/// on slower call lanes for good.
+pub(crate) fn call_bound_unanalyzed(code: &CodeObject) -> bool {
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    let calls = entry.calls.wrapping_add(code.jit_hint.lean_entries());
+                    matches!(entry.tier, Tier::Cold)
+                        && entry.analysis_spent == 0
+                        && entry.failed_compiles == 0
+                        && (CALL_BOUND_CALLS..u32::MAX / 2).contains(&calls)
+                        && entry.backedges / calls < BUDGET_WAIT_ITERATIONS
+                })
+        })
+    })
+}
+
+/// What tier 2 holds for `code` and what it has counted, for the frame
+/// JIT's statistics (`WEAVEPY_FRAME_JIT_STATS`).
+pub(crate) fn describe_for_stats(code: &CodeObject) -> String {
+    JIT.with(|cell| {
+        let Ok(st) = cell.try_borrow() else {
+            return "busy".to_owned();
+        };
+        let Some(entry) = st.cache.get(&std::ptr::from_ref(code)) else {
+            return "no entry".to_owned();
+        };
+        let tier = match &entry.tier {
+            Tier::Cold => "cold",
+            Tier::Compiled(_) => "compiled",
+            Tier::NotJitable => "not jitable",
+        };
+        format!(
+            "{tier}, counter {} of {}, backedges {}, calls {}, lean {}, spent {}, failed {}, misses {:?}",
+            entry.counter,
+            st.threshold,
+            entry.backedges,
+            entry.calls,
+            code.jit_hint.lean_entries(),
+            entry.analysis_spent,
+            entry.failed_compiles,
+            entry.probe_misses,
+        )
+    })
+}
+
 pub(crate) fn holds_compiled(code: &CodeObject) -> bool {
     JIT.with(|cell| {
         cell.try_borrow().map_or(true, |st| {

@@ -256,6 +256,18 @@ pub fn b_loads(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (test_marshal `test_recursion_limit` / `test_loads_recursion`).
 const MAX_MARSHAL_STACK_DEPTH: usize = 2000;
 
+/// The writer's maps from an object's identity: its allocation's address
+/// or a scalar's fixed id, neither of them a caller's to choose, so the
+/// address hasher does (the default one's SipHash was most of what
+/// `dumps` of a list of small ints took).
+type IdMap = std::collections::HashMap<
+    u64,
+    u32,
+    std::hash::BuildHasherDefault<crate::fasthash::ObjectIdHasher>,
+>;
+type IdSet =
+    std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::fasthash::ObjectIdHasher>>;
+
 struct MarshalWriter {
     buf: Vec<u8>,
     depth: usize,
@@ -266,14 +278,14 @@ struct MarshalWriter {
     /// occurrence is written as `TYPE_REF idx` — this is what makes
     /// recursive containers marshallable and preserves aliasing
     /// (test_marshal.InstancingTestCase).
-    refs: std::collections::HashMap<u64, u32>,
+    refs: IdMap,
     /// Identities of the code and slice objects whose bodies are still
     /// being written. CPython 3.14 (`w_ref`/`w_complete`) tags these two
     /// kinds as incomplete until their children are out: the reader
     /// builds them only after their parts, so a back-reference from
     /// inside would land on an unfilled slot — `dumps` raises "cannot
     /// marshal recursion slice objects" instead.
-    in_progress: std::collections::HashSet<u64>,
+    in_progress: IdSet,
     /// Strong clones of every ref-registered object. Identity is the
     /// allocation address, so a registered temporary (e.g. the tuples
     /// `write_code` synthesizes) must stay alive for the whole dump or
@@ -310,8 +322,8 @@ impl MarshalWriter {
             depth: 0,
             version,
             allow_code,
-            refs: std::collections::HashMap::new(),
-            in_progress: std::collections::HashSet::new(),
+            refs: IdMap::default(),
+            in_progress: IdSet::default(),
             keepalive: Vec::new(),
             plan: None,
             next_ref: 0,
@@ -358,6 +370,17 @@ impl MarshalWriter {
         let r = self.write_dispatch(value);
         self.depth -= 1;
         r
+    }
+
+    /// Make room for the identities of a container's `n` items, which
+    /// are about to be written: growing the map a doubling at a time
+    /// re-placed every identity in it at each.
+    fn expect_refs(&mut self, n: usize) {
+        if self.version >= 3 && self.plan.is_none() {
+            let n = n.min(1 << 16);
+            self.refs.reserve(n);
+            self.keepalive.reserve(n);
+        }
     }
 
     fn write_dispatch(&mut self, value: &Object) -> Result<(), RuntimeError> {
@@ -678,6 +701,7 @@ impl MarshalWriter {
                     self.write_byte(TYPE_TUPLE | flag);
                     self.write_int(items.len() as i32);
                 }
+                self.expect_refs(items.len());
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -686,6 +710,7 @@ impl MarshalWriter {
                 let items = items.borrow();
                 self.write_byte(TYPE_LIST | flag);
                 self.write_int(items.len() as i32);
+                self.expect_refs(items.len());
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -693,6 +718,7 @@ impl MarshalWriter {
             Object::Dict(d) => {
                 self.write_byte(TYPE_DICT | flag);
                 let d = d.borrow();
+                self.expect_refs(2 * d.len());
                 for (k, v) in d.iter() {
                     self.write_value(&k.0)?;
                     self.write_value(v)?;

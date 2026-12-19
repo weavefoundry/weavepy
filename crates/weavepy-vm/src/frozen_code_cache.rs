@@ -507,10 +507,12 @@ pub fn clear() {
 // program, see `_sre._cache_get`): what a pure-Python compiler made from
 // its input, kept so a later process takes it instead of compiling again.
 //
-// Layout: `<cache_dir>/weavepy/<kind>-<CACHE_TAG>-<tag>/<key hash>`, where
-// `tag` names the compiler's own version (its sources' hashes), holding the
-// magic `WPYR`, the key's and the value's lengths, the key itself (a hash
-// collision is a miss) and the value.
+// Layout: `<cache_dir>/weavepy/<kind>-<CACHE_TAG>-<tag>/<hh>/<key hash>`,
+// where `tag` names the compiler's own version (its sources' hashes) and
+// `hh` is the top byte of the key's hash: 256 shards, each holding at most
+// `RESULT_SHARD_ENTRIES` results. A result holds the magic `WPYR`, the
+// key's and the value's lengths, the key itself (a hash collision is a
+// miss) and the value.
 
 const RESULT_MAGIC: &[u8; 4] = b"WPYR";
 
@@ -521,17 +523,40 @@ fn stable_hash(bytes: &[u8]) -> u64 {
     })
 }
 
-fn result_path(kind: &str, tag: u64, key: &[u8]) -> Option<PathBuf> {
-    let dir = disk_dir()?
-        .parent()?
-        .join(format!("{kind}-{}-{tag:016x}", crate::pycache::CACHE_TAG));
-    Some(dir.join(format!("{:016x}", stable_hash(key))))
+/// Where `kind`'s results of the compiler version `tag` are kept.
+fn result_dir(kind: &str, tag: u64) -> Option<PathBuf> {
+    Some(
+        disk_dir()?
+            .parent()?
+            .join(format!("{kind}-{}-{tag:016x}", crate::pycache::CACHE_TAG)),
+    )
+}
+
+/// The file for `key` under `dir`: in the shard its hash's top byte names.
+fn result_path(dir: &std::path::Path, key: &[u8]) -> PathBuf {
+    let hash = stable_hash(key);
+    dir.join(format!("{:02x}", hash >> 56))
+        .join(format!("{hash:016x}"))
 }
 
 /// The value stored for `key` among `kind`'s results of the compiler
 /// version `tag`, if any (a damaged or colliding artifact is a miss).
 pub fn result_get(kind: &str, tag: u64, key: &[u8]) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(result_path(kind, tag, key)?).ok()?;
+    result_get_in(&result_dir(kind, tag)?, key)
+}
+
+/// How long a result that is read keeps its modification time: a hit on
+/// an older one stamps it with the present, so that the results a shard
+/// drops first (see [`make_room`]) are the ones nothing has asked for
+/// lately, at one small write a day for each result in use.
+const RESULT_REFRESH: std::time::Duration = std::time::Duration::from_hours(24);
+
+fn result_get_in(dir: &std::path::Path, key: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(result_path(dir, key)).ok()?;
+    let meta = file.metadata().ok();
+    let mut bytes = Vec::with_capacity(meta.as_ref().map_or(0, |m| m.len() as usize) + 1);
+    file.read_to_end(&mut bytes).ok()?;
     let word = |at: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
     };
@@ -542,43 +567,75 @@ pub fn result_get(kind: &str, tag: u64, key: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() != 12 + klen + vlen || &bytes[12..12 + klen] != key {
         return None;
     }
+    let stale = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > RESULT_REFRESH);
+    if stale {
+        // (Best effort: a handle opened for reading can't set times on
+        // every system, and such a result is then dropped by its age.)
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
     Some(bytes[12 + klen..].to_vec())
 }
 
-/// The most results one process stores, and the most a kind's directory
-/// takes: a program that builds its patterns from its input (a pattern per
-/// word it escapes) would otherwise fill the disk with ones never seen
-/// again.
+/// The most results one process stores: a program that builds its patterns
+/// from its input (a pattern per word it escapes) would otherwise spend its
+/// time writing ones never seen again.
 const RESULT_PUTS_PER_PROCESS: u32 = 256;
-const RESULT_DIR_ENTRIES: usize = 4096;
+
+/// The most results a shard holds (so a kind's directory takes at most 256
+/// times as many, 4,096): storing one more drops the shard's oldest.
+///
+/// (An earlier layout kept every result in one directory and stopped
+/// storing at 4,096, after counting the directory's entries in every
+/// process that had a result to store. A machine that had once seen that
+/// many patterns, a test suite's or a fuzzer's, never kept another, so
+/// every later process compiled each of its newer patterns again, at ten
+/// times what CPython's compile costs, after reading a directory of four
+/// thousand names.)
+const RESULT_SHARD_ENTRIES: usize = 16;
+
+/// The most files of the earlier layout one process removes (see
+/// [`prune_flat_results`]).
+const RESULT_PRUNE_PER_PROCESS: usize = 32;
 
 /// Store `value` for `key` among `kind`'s results of the compiler version
-/// `tag` (best effort: a failed write leaves nothing behind).
-pub fn result_put(kind: &str, tag: u64, key: &[u8], value: &[u8]) {
+/// `tag` (best effort: a failed write leaves nothing behind). Whether the
+/// process's next result would be taken: `false` once it has stored its
+/// share or when there is no cache directory, so a caller can stop
+/// preparing values nothing keeps.
+pub fn result_put(kind: &str, tag: u64, key: &[u8], value: &[u8]) -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
     static PUTS: AtomicU32 = AtomicU32::new(0);
-    static FULL: OnceLock<bool> = OnceLock::new();
-    if PUTS.fetch_add(1, Ordering::Relaxed) >= RESULT_PUTS_PER_PROCESS {
-        return;
+    let puts = PUTS.fetch_add(1, Ordering::Relaxed);
+    if puts >= RESULT_PUTS_PER_PROCESS {
+        // (Keep the count from wrapping round.)
+        PUTS.store(RESULT_PUTS_PER_PROCESS, Ordering::Relaxed);
+        return false;
     }
-    let Some(path) = result_path(kind, tag, key) else {
-        return;
+    let Some(dir) = result_dir(kind, tag) else {
+        return false;
     };
-    // (Counted once a process: the cap is approximate across processes.)
-    let full = *FULL.get_or_init(|| {
-        path.parent()
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .is_some_and(|d| d.count() >= RESULT_DIR_ENTRIES)
-    });
-    if full {
-        return;
+    result_put_in(&dir, key, value);
+    if puts == 0 {
+        prune_flat_results(&dir, RESULT_PRUNE_PER_PROCESS);
     }
+    puts + 1 < RESULT_PUTS_PER_PROCESS
+}
+
+fn result_put_in(dir: &std::path::Path, key: &[u8], value: &[u8]) {
     let (Ok(klen), Ok(vlen)) = (u32::try_from(key.len()), u32::try_from(value.len())) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let path = result_path(dir, key);
+    let Some(shard) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(shard).is_err() {
+        return;
     }
+    make_room(shard, &path);
     let mut bytes = Vec::with_capacity(12 + key.len() + value.len());
     bytes.extend_from_slice(RESULT_MAGIC);
     bytes.extend_from_slice(&klen.to_le_bytes());
@@ -591,6 +648,55 @@ pub fn result_put(kind: &str, tag: u64, key: &[u8], value: &[u8]) {
         let _ = std::fs::rename(&tmp, &path);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Before a result is written at `path`, drop the oldest results of its
+/// shard until the new one fits within [`RESULT_SHARD_ENTRIES`]. (Oldest
+/// by modification time, which a read renews once a day: see
+/// [`RESULT_REFRESH`].)
+fn make_room(shard: &std::path::Path, path: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(shard) else {
+        return;
+    };
+    let mut held: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        // (Writing over a result adds none.)
+        .filter(|p| p != path)
+        .map(|p| {
+            let at = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (at, p)
+        })
+        .collect();
+    if held.len() < RESULT_SHARD_ENTRIES {
+        return;
+    }
+    held.sort();
+    let over = held.len() + 1 - RESULT_SHARD_ENTRIES;
+    for (_, old) in held.into_iter().take(over) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// Remove up to `limit` results the earlier layout left in `dir` itself
+/// (files named by a key's hash, beside the shards), which nothing reads
+/// any more. A few at a time, as a directory of thousands takes a while
+/// to empty and this runs in a program that has just compiled a pattern.
+fn prune_flat_results(dir: &std::path::Path, limit: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let flat = entries.flatten().filter(|e| {
+        e.file_name().to_str().is_some_and(|n| {
+            let hash = n.split('.').next().unwrap_or("");
+            hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }) && e.file_type().is_ok_and(|t| t.is_file())
+    });
+    for entry in flat.take(limit) {
+        let _ = std::fs::remove_file(entry.path());
     }
 }
 
@@ -623,5 +729,141 @@ mod tests {
         // interpreter's specializer gets to record fresh
         // fingerprints.
         assert_eq!(got.caches.get(0), InlineCache::Empty);
+    }
+
+    /// A directory of this test's own, removed when the guard drops.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "weavepy-result-cache-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch directory");
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `count` distinct keys whose results share a shard.
+    fn keys_of_one_shard(count: usize) -> Vec<Vec<u8>> {
+        let shard = stable_hash(b"k0") >> 56;
+        (0u32..)
+            .map(|i| format!("k{i}").into_bytes())
+            .filter(|k| stable_hash(k) >> 56 == shard)
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn results_round_trip() {
+        let scratch = Scratch::new("round-trip");
+        assert_eq!(result_get_in(&scratch.0, b"pattern"), None);
+        result_put_in(&scratch.0, b"pattern", b"program");
+        assert_eq!(
+            result_get_in(&scratch.0, b"pattern").as_deref(),
+            Some(&b"program"[..])
+        );
+        // Writing over a result replaces it.
+        result_put_in(&scratch.0, b"pattern", b"another");
+        assert_eq!(
+            result_get_in(&scratch.0, b"pattern").as_deref(),
+            Some(&b"another"[..])
+        );
+        // A file that isn't a result for the key is a miss.
+        let damaged = result_path(&scratch.0, b"damaged");
+        std::fs::create_dir_all(damaged.parent().expect("shard")).expect("shard");
+        std::fs::write(damaged, b"WPYR").expect("write");
+        assert_eq!(result_get_in(&scratch.0, b"damaged"), None);
+    }
+
+    #[test]
+    fn a_full_shard_drops_its_oldest_result() {
+        let scratch = Scratch::new("full-shard");
+        let keys = keys_of_one_shard(RESULT_SHARD_ENTRIES + 3);
+        let hour = std::time::Duration::from_hours(1);
+        let now = std::time::SystemTime::now();
+        for (i, key) in keys.iter().take(RESULT_SHARD_ENTRIES).enumerate() {
+            result_put_in(&scratch.0, key, b"v");
+            // The first is the newest, the last the oldest.
+            let file = std::fs::File::options()
+                .write(true)
+                .open(result_path(&scratch.0, key))
+                .expect("open");
+            file.set_modified(now - hour * (i as u32 + 1))
+                .expect("set time");
+        }
+        // The shard is full: each further result takes the oldest's place.
+        for (n, key) in keys.iter().skip(RESULT_SHARD_ENTRIES).enumerate() {
+            result_put_in(&scratch.0, key, b"new");
+            assert_eq!(result_get_in(&scratch.0, key).as_deref(), Some(&b"new"[..]));
+            let oldest = &keys[RESULT_SHARD_ENTRIES - 1 - n];
+            assert_eq!(result_get_in(&scratch.0, oldest), None, "{n}");
+        }
+        // The newest of the first ones are all still there.
+        for key in keys.iter().take(RESULT_SHARD_ENTRIES - 3) {
+            assert!(result_get_in(&scratch.0, key).is_some());
+        }
+        let shard = result_path(&scratch.0, &keys[0]);
+        let held = std::fs::read_dir(shard.parent().expect("shard"))
+            .expect("read")
+            .count();
+        assert_eq!(held, RESULT_SHARD_ENTRIES);
+    }
+
+    #[test]
+    fn a_read_renews_an_old_result() {
+        let scratch = Scratch::new("renew");
+        result_put_in(&scratch.0, b"pattern", b"program");
+        let path = result_path(&scratch.0, b"pattern");
+        let old = std::time::SystemTime::now() - RESULT_REFRESH * 3;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(old)
+            .expect("set time");
+        assert!(result_get_in(&scratch.0, b"pattern").is_some());
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("time")
+            .elapsed()
+            .unwrap_or_default();
+        // (Where a handle opened for reading can't set times the result
+        // keeps its age, and is dropped by it.)
+        if cfg!(unix) {
+            assert!(age < RESULT_REFRESH, "{age:?}");
+        }
+    }
+
+    #[test]
+    fn the_earlier_layouts_results_are_removed_a_few_at_a_time() {
+        let scratch = Scratch::new("flat");
+        for i in 0..10u64 {
+            std::fs::write(scratch.0.join(format!("{i:016x}")), b"old").expect("write");
+        }
+        std::fs::write(scratch.0.join("00000000000000ff.tmp.1"), b"old").expect("write");
+        result_put_in(&scratch.0, b"pattern", b"program");
+        let files = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .expect("read")
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .count()
+        };
+        assert_eq!(files(&scratch.0), 11);
+        prune_flat_results(&scratch.0, 4);
+        assert_eq!(files(&scratch.0), 7);
+        prune_flat_results(&scratch.0, 32);
+        assert_eq!(files(&scratch.0), 0);
+        // The shards and their results stay.
+        assert!(result_get_in(&scratch.0, b"pattern").is_some());
     }
 }

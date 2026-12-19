@@ -126,6 +126,17 @@ const OUTRUN_SHARE: u64 = 3;
 /// [`OUTRUN_SHARE`]) before the frame JIT takes the code.
 const OUTRUN_TRIGGERS: u32 = 4;
 
+/// Whether calls made `code` hot `at` this trigger and tier 2, which
+/// hasn't analyzed it, wouldn't take its loops (see
+/// `tier2::call_bound_unanalyzed`): the frame JIT takes such code without
+/// waiting. `WEAVEPY_FRAME_JIT_BOUND=0` turns the rule off, a tuning aid.
+fn call_bound_unanalyzed(code: &CodeObject, at: Heat) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    matches!(at, Heat::Call)
+        && *ON.get_or_init(|| std::env::var_os("WEAVEPY_FRAME_JIT_BOUND").is_none_or(|v| v != "0"))
+        && crate::tier2::call_bound_unanalyzed(code)
+}
+
 /// How many times calls make code hot, after tier 2 missed its call entry
 /// and with none of its loops run, before the frame JIT takes it (see
 /// `Slot::try_compile`).
@@ -1142,7 +1153,8 @@ impl Slot {
             || crate::tier2::jit_off_for_process()
             || hint.loop_free(code)
             || hint.is_backedge_quiet()
-            || crate::short_loops(code);
+            || crate::short_loops(code)
+            || call_bound_unanalyzed(code, at);
         if !free || !name_admitted(&code.qualname) {
             self.early_at.store(u32::MAX, Ordering::Relaxed);
             return;
@@ -1270,7 +1282,8 @@ impl Slot {
         // function run once whose main loop it rejected, its other loops
         // never run), which would otherwise stay interpreted. (Heat from
         // calls says nothing of the kind: tier 2 may yet take a loop that
-        // runs a few times a call.)
+        // runs a few times a call. Counted calls of code it hasn't looked
+        // at do, see `call_bound_unanalyzed`.)
         // A module's or class's body isn't tier 2's to take at all: its
         // loops read and store names, which tier 2 has no lane for, and
         // the verdict of its analysis comes only after work in proportion
@@ -1283,7 +1296,8 @@ impl Slot {
             || crate::tier2::jit_off_for_process()
             || hint.loop_free(code)
             || hint.is_backedge_quiet()
-            || crate::short_loops(code))
+            || crate::short_loops(code)
+            || call_bound_unanalyzed(code, at))
         {
             let left = match at {
                 Heat::BackEdge(_) => self.left.load(Ordering::Relaxed).saturating_add(1),
@@ -1384,7 +1398,11 @@ impl Slot {
             {
                 if stats::enabled() {
                     let kind = if left > 0 { "loop" } else { "call" };
-                    eprintln!("frame jit: {} left to tier 2 ({kind})", code.qualname);
+                    eprintln!(
+                        "frame jit: {} left to tier 2 ({kind}): {}",
+                        code.qualname,
+                        crate::tier2::describe_for_stats(code)
+                    );
                 }
                 return;
             }
@@ -33228,16 +33246,30 @@ pub(crate) mod background {
     /// executable's allocator hands the worker's free pages back, which the
     /// interpreter's thread would otherwise not reuse while code keeps
     /// compiling beside it (its peak then adds the compiles' scratch).
-    pub(crate) fn set_idle_hook(hook: extern "C" fn()) {
+    ///
+    /// The hook's argument says whether the worker has been out of work
+    /// for [`IDLE_GRACE`]: `false` right after a compile, when the next is
+    /// likely a few milliseconds away (code gets hot in bursts), and
+    /// `true` once that long has passed with none.
+    pub(crate) fn set_idle_hook(hook: extern "C" fn(bool)) {
         IDLE_HOOK.store(hook as usize, Ordering::Relaxed);
     }
 
-    fn idle() {
+    /// How long the worker waits for another compile before it tells the
+    /// idle hook that the burst is over. A warming program hands compiles
+    /// over every few milliseconds; releasing the scratch memory of each
+    /// to the system at once made the next fault all of it in again (a
+    /// short `pathlib` run took 600 page faults for it, of 1,600 the
+    /// compiles cost it in all).
+    const IDLE_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
+
+    fn idle(settled: bool) {
         let hook = IDLE_HOOK.load(Ordering::Relaxed);
         if hook != 0 {
-            // SAFETY: stored from an `extern "C" fn()` by `set_idle_hook`.
-            let hook = unsafe { std::mem::transmute::<usize, extern "C" fn()>(hook) };
-            hook();
+            // SAFETY: stored from an `extern "C" fn(bool)` by
+            // `set_idle_hook`.
+            let hook = unsafe { std::mem::transmute::<usize, extern "C" fn(bool)>(hook) };
+            hook(settled);
         }
     }
 
@@ -33281,7 +33313,9 @@ pub(crate) mod background {
     #[cfg(unix)]
     pub(crate) fn quiesce_for_fork() {
         if !ACTIVE.load(Ordering::SeqCst) && IN_FLIGHT.load(Ordering::Relaxed) == 0 {
-            // (Waiting for a job, none handed over: it can't wake.)
+            // (Waiting for a job, none handed over: it wakes only when
+            // its grace period runs out, and then marks itself active and
+            // stands still in `hold_for_fork` before it does anything.)
             FORK_PENDING.store(true, Ordering::SeqCst);
             if !ACTIVE.load(Ordering::SeqCst) {
                 return;
@@ -33381,12 +33415,20 @@ pub(crate) mod background {
                     let (units, job) = match rx.try_recv() {
                         Ok(next) => next,
                         Err(mpsc::TryRecvError::Empty) => {
-                            idle();
+                            idle(false);
                             // (Blocked on the queue it holds nothing.)
                             ACTIVE.store(false, Ordering::SeqCst);
-                            let next = rx.recv();
+                            let mut next = rx.recv_timeout(IDLE_GRACE);
                             ACTIVE.store(true, Ordering::SeqCst);
                             hold_for_fork();
+                            if matches!(next, Err(mpsc::RecvTimeoutError::Timeout)) {
+                                // The burst is over.
+                                idle(true);
+                                ACTIVE.store(false, Ordering::SeqCst);
+                                next = rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+                                ACTIVE.store(true, Ordering::SeqCst);
+                                hold_for_fork();
+                            }
                             match next {
                                 Ok(next) => next,
                                 Err(_) => {

@@ -106220,8 +106220,10 @@ pub(crate) fn method_site_callees(
 }
 
 /// Have the JIT's code-generation worker run `hook` whenever it runs out of
-/// work (the executable's allocator collecting the worker's free pages).
-pub fn set_jit_worker_idle_hook(hook: extern "C" fn()) {
+/// work (the executable's allocator collecting the worker's free pages):
+/// with `false` right after a compile, and with `true` once it has had
+/// none for a few milliseconds more.
+pub fn set_jit_worker_idle_hook(hook: extern "C" fn(bool)) {
     #[cfg(feature = "jit")]
     frame_jit::background::set_idle_hook(hook);
     #[cfg(not(feature = "jit"))]

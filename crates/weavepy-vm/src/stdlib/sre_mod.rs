@@ -766,24 +766,104 @@ fn set_tables(code: &[u32]) -> (Vec<u32>, Vec<[u64; 4]>) {
         if set >= code.len() || table_of[set] != NO_TABLE {
             continue;
         }
-        let mut t = [0u64; 4];
-        let mut clean = true;
-        for ch in 0..256u32 {
-            match charset_checked(code, set, ch) {
-                Some(true) => t[(ch >> 6) as usize] |= 1 << (ch & 63),
-                Some(false) => {}
-                None => {
-                    clean = false;
-                    break;
-                }
-            }
-        }
-        if clean {
+        let quick = set_table_quick(code, set);
+        debug_assert!(quick.is_none() || quick == set_table_slow(code, set));
+        if let Some(t) = quick.or_else(|| set_table_slow(code, set)) {
             table_of[set] = tables.len() as u32;
             tables.push(t);
         }
     }
     (table_of, tables)
+}
+
+/// The table of [`set_tables`] for the set at `set`, by asking
+/// [`charset_checked`] about each of the 256 code points: `None` when the
+/// set does not evaluate cleanly for one of them.
+fn set_table_slow(code: &[u32], set: usize) -> Option<[u64; 4]> {
+    let mut t = [0u64; 4];
+    for ch in 0..256u32 {
+        if charset_checked(code, set, ch)? {
+            t[(ch >> 6) as usize] |= 1 << (ch & 63);
+        }
+    }
+    Some(t)
+}
+
+/// The same table from one walk of the set, for the sets that are a union
+/// of literals, ranges, bitmaps and categories, negated as a whole or not
+/// (nearly all of them: `[a-f]`, `\d`, `[^\s,]`). Asking about each code
+/// point walked such a set 256 times, some thirty thousand instructions a
+/// set, which was a tenth of what compiling a short pattern took and most
+/// of what taking one from the disk cache did. `None` for any other set
+/// (one a locale decides, one with a case-folding range or a big bitmap,
+/// one that isn't well formed), which [`set_table_slow`] answers.
+fn set_table_quick(code: &[u32], mut set: usize) -> Option<[u64; 4]> {
+    let at = |i: usize| code.get(i).copied();
+    let mut t = [0u64; 4];
+    let mut negate = false;
+    // (As many items as `charset_checked` walks.)
+    for item in 0..256 {
+        let op = at(set)?;
+        set += 1;
+        match op {
+            OP_FAILURE => {
+                if negate {
+                    for word in &mut t {
+                        *word = !*word;
+                    }
+                }
+                return Some(t);
+            }
+            OP_NEGATE if item == 0 => negate = true,
+            OP_LITERAL => {
+                let ch = at(set)?;
+                if ch < 256 {
+                    t[(ch >> 6) as usize] |= 1 << (ch & 63);
+                }
+                set += 1;
+            }
+            OP_RANGE => {
+                let (lo, hi) = (at(set)?, at(set + 1)?);
+                for ch in lo..=hi.min(255) {
+                    t[(ch >> 6) as usize] |= 1 << (ch & 63);
+                }
+                set += 2;
+            }
+            OP_CHARSET => {
+                for k in 0..8 {
+                    t[k / 2] |= u64::from(at(set + k)?) << (32 * (k % 2));
+                }
+                set += 8;
+            }
+            OP_CATEGORY => {
+                for (word, member) in t.iter_mut().zip(category_table(at(set)?)?) {
+                    *word |= member;
+                }
+                set += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The first 256 code points' membership in the category `chcode`, worked
+/// out once a process: `None` for a category the locale decides (it can
+/// change between two compiles) and for one that isn't a category.
+fn category_table(chcode: u32) -> Option<&'static [u64; 4]> {
+    static TABLES: [std::sync::OnceLock<[u64; 4]>; 18] = [const { std::sync::OnceLock::new() }; 18];
+    if matches!(chcode, CAT_LOC_WORD | CAT_LOC_NOT_WORD) {
+        return None;
+    }
+    Some(TABLES.get(chcode as usize)?.get_or_init(|| {
+        let mut t = [0u64; 4];
+        for ch in 0..256u32 {
+            if category(chcode, ch) {
+                t[(ch >> 6) as usize] |= 1 << (ch & 63);
+            }
+        }
+        t
+    }))
 }
 
 /// `SRE(charset)` over possibly malformed code: `None` when the walk
@@ -4318,12 +4398,16 @@ fn sre_cache_get(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 /// `_sre._cache_put(key, value)`: keep the bytes `value` for `key`, for
-/// later processes' `_cache_get`.
+/// later processes' `_cache_get`. `False` once this process's results
+/// are no longer kept, so the compiler stops serializing them.
 fn sre_cache_put(args: &[Object]) -> Result<Object, RuntimeError> {
-    if let [Object::Bytes(key), Object::Bytes(value)] = args {
-        crate::frozen_code_cache::result_put("re", compiler_tag(), key, value);
-    }
-    Ok(Object::None)
+    let keeps = match args {
+        [Object::Bytes(key), Object::Bytes(value)] => {
+            crate::frozen_code_cache::result_put("re", compiler_tag(), key, value)
+        }
+        _ => true,
+    };
+    Ok(Object::Bool(keeps))
 }
 
 fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) -> Object {
@@ -4424,4 +4508,109 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         filename: None,
         dict,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream of small numbers that is the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u32) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) % u64::from(sides)) as u32
+        }
+    }
+
+    #[test]
+    fn a_set_walked_once_gives_the_table_of_256_questions() {
+        let sets: [&[u32]; 9] = [
+            &[OP_LITERAL, 97, OP_FAILURE],
+            &[OP_RANGE, 97, 102, OP_FAILURE],
+            &[
+                OP_NEGATE,
+                OP_CATEGORY,
+                CAT_SPACE,
+                OP_LITERAL,
+                44,
+                OP_FAILURE,
+            ],
+            &[OP_CATEGORY, CAT_UNI_WORD, OP_RANGE, 250, 300, OP_FAILURE],
+            &[
+                OP_CHARSET,
+                1,
+                2,
+                0x8000_0000,
+                4,
+                5,
+                6,
+                7,
+                0xffff_0000,
+                OP_FAILURE,
+            ],
+            // A range that holds nothing, and literals past the table.
+            &[
+                OP_RANGE, 102, 97, OP_LITERAL, 256, OP_LITERAL, 0x1_0000, OP_FAILURE,
+            ],
+            &[OP_NEGATE, OP_FAILURE],
+            &[OP_FAILURE],
+            &[
+                OP_CATEGORY,
+                CAT_NOT_LINEBREAK,
+                OP_CATEGORY,
+                CAT_UNI_NOT_DIGIT,
+                OP_FAILURE,
+            ],
+        ];
+        for set in sets {
+            let quick = set_table_quick(set, 0);
+            assert!(quick.is_some(), "{set:?}");
+            assert_eq!(quick, set_table_slow(set, 0), "{set:?}");
+        }
+        // Sets it leaves to the walk for each code point: a NEGATE that
+        // isn't first, a locale's category, a case-folding range, a set
+        // with no end.
+        let left: [&[u32]; 4] = [
+            &[OP_LITERAL, 97, OP_NEGATE, OP_LITERAL, 98, OP_FAILURE],
+            &[OP_CATEGORY, CAT_LOC_WORD, OP_FAILURE],
+            &[OP_RANGE_UNI_IGNORE, 97, 102, OP_FAILURE],
+            &[OP_LITERAL, 97],
+        ];
+        for set in left {
+            assert_eq!(set_table_quick(set, 0), None, "{set:?}");
+        }
+        // Made-up sets, well formed or cut short, at an offset.
+        let mut dice = Dice(0x5eed);
+        for _ in 0..4_000 {
+            let mut code = vec![OP_IN, 0];
+            if dice.roll(3) == 0 {
+                code.push(OP_NEGATE);
+            }
+            for _ in 0..dice.roll(6) {
+                match dice.roll(5) {
+                    0 => code.extend([OP_LITERAL, dice.roll(300)]),
+                    1 => code.extend([OP_RANGE, dice.roll(300), dice.roll(300)]),
+                    2 => code.extend([OP_CATEGORY, dice.roll(20)]),
+                    3 => {
+                        code.push(OP_CHARSET);
+                        for _ in 0..8 {
+                            code.push(dice.roll(u32::MAX));
+                        }
+                    }
+                    _ => code.push(dice.roll(44)),
+                }
+            }
+            if dice.roll(8) != 0 {
+                code.push(OP_FAILURE);
+            }
+            if let Some(quick) = set_table_quick(&code, 2) {
+                assert_eq!(Some(quick), set_table_slow(&code, 2), "{code:?}");
+            }
+        }
+    }
 }

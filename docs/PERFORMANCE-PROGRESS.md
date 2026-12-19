@@ -8421,6 +8421,115 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 115 (2026-12-19) is about memory the process gave back and
+    took again, and about a cache that had stopped caching. The frame
+    JIT's worker thread used to collect its heap each time its queue
+    emptied, which is after nearly every compile while a program warms
+    up, and the collection it asked for is mimalloc's forced one: it
+    purges every free range of every arena, the interpreter thread's
+    among them. The next compile, a few milliseconds later, faulted its
+    scratch memory back in page by page, and so did whatever the
+    program had just freed (31 MiB purged over a 13 ms `pathlib` run
+    that compiled fifteen functions). The worker now tells the
+    allocator whether it has only run out of work (its pages go back to
+    their arenas and stay resident for the purge delay, as any freed
+    page does) or has had none for 20 ms, when the burst is over and
+    the memory goes back to the system. A fork still finds the worker
+    standing still: it wakes from its wait at the 20 ms mark, marks
+    itself active and holds for the fork as it does between compiles.
+  - On Linux those purges had a side effect that a small program's
+    peak relied on: each one broke up the transparent huge pages its
+    sparse heap had been given. mimalloc gives every size class of
+    blocks from 84 to 512 KiB a 4 MiB page of its own at an aligned,
+    wholly free range, so the ten such blocks a short library program
+    allocates (the files it imports, a cache's table) each landed past
+    the 16 MiB kept without huge pages: 12 MB resident for 1.4 MB of
+    data, most of it freed again. Without the purges the peak rose 5 to
+    10 MB. The first arena on Linux is now 128 MiB with no huge pages
+    anywhere, and at each of the runtime's memory ticks the process
+    looks at its anonymous resident memory: once that reaches 16 MiB,
+    or grows by 2 MiB at 2 MiB every 6 ms or faster with no import in
+    between, the arena past its first 16 MiB is advised for huge pages
+    (a program building a large structure takes a page fault for every
+    4 KiB of it without them). Code warming up grows the heap by about
+    a megabyte every ten milliseconds, where the bench gate's
+    `float_math` and `deque_ops` grow five times as fast. Static
+    splits were tried first and don't work: any range with huge pages
+    past the first 32 MiB catches the 4 MiB pages.
+  - Measured in the container, the build before against this one. The
+    eight short library workloads (`argparse`, `pathlib`, `logging`,
+    `urllib`, `fnmatch`, `configparser`, `difflib`, `inspect`): process
+    CPU 272.5 to 218.5 ms in all, wall time 196.4 to 176.2 ms, and peak
+    resident memory down by a fifth to a third (`pathlib` 38.6 to 30.4
+    MB, `argparse` 49.3 to 38.7, `difflib` 45.1 to 30.1, `logging` 48.0
+    to 37.2), with `pathlib`'s minor faults 900 to 574. The bench
+    gate's fixtures: kernel times 0.991 in geometric mean and peaks
+    0.902 (`nbody` 39.6 to 25.8 MB, `str_methods` 32.8 to 23.4,
+    `datetime_ops` 31.3 to 24.1), the worst being `float_math` at 1.04
+    in time and 1.07 in peak and `deque_ops` at 1.03 in time. The
+    suite's 33 programs as whole processes: wall time 0.993 and peak
+    0.805 in geometric mean. On the Mac, where the purge was the whole
+    of it, the eight workloads' main-thread time reads 171.5, 325.7 and
+    768.8 ms at one, three and ten times their length before, and
+    172.8, 318.8 and 752.3 after.
+  - The cache that had stopped is the one for compiled regular
+    expressions (`_sre._cache_get`: a later process takes a pattern's
+    program from disk instead of running the Python compiler again). It
+    kept every result in one directory, stopped storing at 4,096 of
+    them with no way of dropping one, and counted the directory's
+    entries in every process that had a result to store. A machine
+    that had once seen that many patterns (a test suite's, a fuzzer's:
+    both machines these measurements are made on) never kept another,
+    so every later process compiled each newer pattern again after
+    reading four thousand names: 2.6 ms for the first `re.compile` of
+    a process and 0.5 to 0.8 ms for each one after, where CPython takes
+    0.12 and 0.06 to 0.09. Results now live in 256 shards by the top
+    byte of the key's hash, 16 to a shard; storing into a full shard
+    drops its oldest result by modification time, which a read renews
+    at most once a day, so the ones dropped are the ones nothing asks
+    for; and the earlier layout's files are removed 32 at a time by
+    processes that store something. From the second process on, the
+    same patterns cost 0.19 to 0.25 ms for the first and 0.07 to 0.10
+    for the rest.
+  - Registering a compiled pattern built each character set's table
+    of its first 256 code points by asking about each one, a walk of
+    the set every time: some 26,000 instructions a set, a tenth of what
+    compiling a short pattern cost and a third of what taking one from
+    the cache did. A set made of literals, ranges, bitmaps and
+    categories (nearly all of them) now fills its table in one walk,
+    with each category's table worked out once a process. `marshal`'s
+    writer kept the identities of what it had written in a map hashed
+    with SipHash and grown a doubling at a time; it uses the address
+    hasher the runtime's other identity maps use and makes room for a
+    container's items before writing them. And the regex compiler
+    stops serializing programs once the cache has taken the 256 a
+    process may store. In instructions in the container: a pattern
+    taken from the cache 205,730 to 125,858; one compiled after a
+    thousand others 581,792 to 422,910 (CPython 290,000);
+    `marshal.dumps` of a list of 200 ints 163,167 to 62,830 (32,993),
+    of 100 strings 107,386 to 55,164 (16,893), of a cached regex
+    program 20,857 to 12,478 (8,465).
+  - The frame JIT also takes, without waiting on the second tier, a
+    code object that tier has spent no analysis on and whose loops ran
+    only a few iterations a call over its first 32 calls: what made
+    such code hot is its calls, and a loop that short isn't one the
+    second tier enters (`inspect`'s `_signature_from_callable`, some
+    two iterations a call, ran interpreted for thousands of calls, as
+    did `argparse`'s `_parse_known_args`). `WEAVEPY_FRAME_JIT_BOUND=0`
+    turns that off. It is worth 1 to 2 percent over the eight workloads
+    at three and ten times their length, and 6 percent on `inspect` at
+    ten.
+  - Left over: `graph_search` in the suite grows its heap inside
+    native loops, where the runtime ticks rarely, so it gets its huge
+    pages late and runs 5 to 8 percent slower with a peak 4 to 15
+    percent higher. A pattern that isn't in the cache still costs 1.2
+    million instructions to compile over a process's first hundred
+    against CPython's 0.29 million (the same Python code, run cold and
+    then compiled), and 0.42 million once the parser is warm, with no
+    one function to blame: the parser's global reads, type tests and
+    calls each cost a little more than CPython's. And on the Mac a
+    `pathlib` run still takes about 960 page faults more than
+    CPython's, all first touches of memory the JITs use.
   - Batch 114 (2026-12-19) is about generators that live for a few items:
     made, resumed once or twice, and dropped, alone or as the stages of
     a pipeline. A generator function called from compiled code with
