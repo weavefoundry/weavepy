@@ -104538,8 +104538,13 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "getcontext" | "fromkeys" | "_compare_digest" | "decompressobj"
             | "make_scanner"
             // `_thread._ThreadHandle()` (`threading.Thread.__init__`'s
-            // fresh handle)
-            | "_ThreadHandle"
+            // fresh handle), and a handle's `is_done()` and `join()`
+            // (`Thread.is_alive()` and `Thread.join()` left compiled code
+            // at every call; the handle's `join` waits as `waitpid` does,
+            // and `os.path.join`'s native is the only other function of
+            // the name: `str.join` and `bytes.join` bind their receiver
+            // and never come here)
+            | "_ThreadHandle" | "is_done" | "join"
             // sys
             | "_getframe" | "_getframemodulename" | "getrecursionlimit" | "intern" | "exc_info"
             | "is_finalizing"
@@ -106297,6 +106302,23 @@ fn import_clock() -> u64 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_micros() as u64
+}
+
+static COMPILE_EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Note that a JIT compile is starting, in either tier (see
+/// [`compile_events`]).
+pub(crate) fn note_compile_event() {
+    COMPILE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many JIT compiles have started so far. A compile builds and drops
+/// its working memory in a burst, on the JIT's worker thread as often as
+/// not, so the executable's memory tick doesn't count the heap growth
+/// around one as the program's own (see `alloc::lean_verdict` in the
+/// executable).
+pub fn compile_events() -> usize {
+    COMPILE_EVENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What imports are doing. While module bodies keep starting and finishing

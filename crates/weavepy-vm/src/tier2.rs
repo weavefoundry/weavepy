@@ -1526,6 +1526,7 @@ impl JitState {
                 u64::MAX
             };
         }
+        crate::note_compile_event();
         // Threshold reached: compile (engine + cache borrowed disjointly).
         // The engine is built once an analysis admits some code (see
         // `JitEngine::compile_frame_lazily`).

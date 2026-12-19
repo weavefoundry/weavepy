@@ -16153,6 +16153,9 @@ unsafe fn field_hit_slow<'a>(
                         .is_some_and(|f| std::ptr::eq(f, v))
                     {
                         field_remember(site, ver.quiet(), ix);
+                    } else if split_over_own_names(inst) {
+                        // (A deletion after the name left it in place.)
+                        site.pub_hint.set((ver.quiet(), ix));
                     }
                     return Some(v);
                 }
@@ -17527,6 +17530,11 @@ unsafe fn field_hit<'a>(site: &AttrSite, inst: &'a crate::types::PyInstance) -> 
                     return inst.split_field(idx as usize);
                 }
             }
+            // (Values split over names of their own, as the hint has
+            // them: see `pub_note`.)
+            if site.pub_hint.get().0 == ver {
+                return pub_hit(site, inst);
+            }
         }
         None
     }
@@ -17737,15 +17745,27 @@ fn exc_slot_read(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Obj
     })
 }
 
-/// A read at `site` of an instance with a published dict, resolved as the
-/// leaf path resolves it: the dict's own value, its position remembered for
+/// A read at `site` of an instance with a published dict, or with split
+/// values laid out over names of their own, resolved as the leaf path
+/// resolves it: the dict's own value, its position remembered for
 /// [`pub_hit`]; `None` for anything else.
+///
+/// An instance that deleted an attribute set before others (as every
+/// `threading.Thread` does when its `run` ends: `del self._target,
+/// self._args, self._kwargs`) keeps its values split over a table of the
+/// rest of its names, which instances that deleted the same way share
+/// (see `SplitValues::remove_str`). Its class's positions no longer
+/// apply, and each read took the whole miss chain (2,300 instructions
+/// for `t.is_alive()`'s `self._started`, 72 before the deletion); the
+/// hint's position, checked against the name, holds for all of them.
 ///
 /// # Safety
 ///
 /// As [`attr_hit`].
 unsafe fn pub_note(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
-    inst.dict.published()?;
+    if inst.dict.published().is_none() && !split_over_own_names(inst) {
+        return None;
+    }
     // SAFETY: the site's code is live.
     let code = unsafe { &*site.code };
     let arg = code.instructions[site.pc as usize].arg;
@@ -17757,6 +17777,22 @@ unsafe fn pub_note(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<O
         }
         _ => None,
     }
+}
+
+/// Whether `inst` keeps its attributes split over a table of names other
+/// than its class's (after a deletion; see [`pub_note`]).
+fn split_over_own_names(inst: &crate::types::PyInstance) -> bool {
+    // SAFETY: a look at the layout's header only, under the GIL.
+    let Some(split) = (unsafe { inst.dict.split_peek() }) else {
+        return false;
+    };
+    let (keys, _) = split.keys_and_len();
+    keys != 0
+        && inst
+            .cls_raw()
+            .shared_keys
+            .get()
+            .is_none_or(|k| std::ptr::from_ref::<crate::inst_dict::SharedKeys>(k) as usize != keys)
 }
 
 /// [`h_attr_local`] at a site that last read a `__slots__` member.
@@ -33979,6 +34015,7 @@ fn install(parts: Parts, units: Vec<Unit>) -> Result<Native, Box<Parts>> {
 /// A compile's machine code, one per unit, uninstalled (on any thread: it
 /// touches nothing but the units); `None` when a unit failed.
 fn generate(units: Vec<Unit>) -> Option<Vec<weavepy_codegen::Code>> {
+    crate::note_compile_event();
     let mut codes = Vec::with_capacity(units.len());
     for mut unit in units {
         let t1 = unit.lowered.map(|_| std::time::Instant::now());

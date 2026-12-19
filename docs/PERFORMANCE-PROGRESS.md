@@ -8421,6 +8421,40 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 117 (2026-12-19) is about threads and the memory a JIT
+    compile passes through. A `threading.Thread` deletes `_target`,
+    `_args` and `_kwargs` when its `run` ends, and an instance that
+    deletes an attribute set before others keeps its values over a
+    table of the names it has left (shared by instances that deleted
+    the same way), where its class's positions no longer apply. Every
+    read of such an instance in compiled code took the whole miss
+    chain: `t._started` on a finished thread cost 2,600 instructions,
+    72 before it ran. A site now remembers the name's position in that
+    table, as it does for an instance with a published dictionary, and
+    checks the name there before using it.
+  - A thread handle's `join()` and `is_done()`, which `Thread.join()`
+    and `Thread.is_alive()` call, are on the list of natives compiled
+    code calls in place: both left compiled code at every call (`join`
+    was kept off the list for `str.join`, which binds its receiver and
+    never comes there; the handle's `join` waits as `waitpid` does).
+  - The Linux allocator's rule for huge pages (batch 115) took a heap
+    growing 2 MiB within 6 ms with no import in between as a program's
+    large structure. A JIT compile's working memory comes and goes the
+    same way, on the JIT's worker thread as often as not, and in two
+    runs of `deltablue` in three its first compiles read as such
+    growth: its peak was 29 MB or 36 MB by that alone. A compile now
+    restarts the measurement as an import does; the peak is 29 MB on
+    every run, with the frame JIT's compiles on the worker or not, and
+    the programs that grow fast (`float_math`, `deque_ops`) still get
+    huge pages at the same times.
+  - Measured in the container (instructions, CPython 3.14 in
+    parentheses): a read on a finished thread 2,608 to 212 (226), on
+    any instance after such a deletion 2,303 to 206; `t.join()` of a
+    finished thread 15,625 to 3,371 (2,716); `t.is_alive()` 13,747 to
+    2,131 (1,124); a thread's whole start and join 136,600 to 124,900
+    (63,800). The rest of that gap is spread over `Thread()` (31,400
+    against 21,400), dropping a thread (12,000, its `Event`, `Condition`
+    and handle), and calls in the new thread.
   - Batch 116 (2026-12-19) is about the memory a process starts with.
     On Linux a fault in the binary's code maps the 64 KiB around the
     page it touches, so where start-up's functions lie decides how much

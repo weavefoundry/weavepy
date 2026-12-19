@@ -43,7 +43,10 @@ pub(crate) extern "C" fn tick() {
     crate::alloc::trim_large_blocks();
     if let Some(resident) = crate::text_trim::resident() {
         let imports = weavepy_vm::import_activity();
-        crate::alloc::note_resident(resident.all, resident.files, now, imports.events);
+        // (A JIT compile's working memory comes and goes like an
+        // import's: neither is the program's heap growing.)
+        let events = imports.events + weavepy_vm::compile_events();
+        crate::alloc::note_resident(resident.all, resident.files, now, events);
         crate::text_trim::grown(resident, now, imports);
     }
 }

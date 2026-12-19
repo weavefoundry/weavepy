@@ -346,7 +346,7 @@ static PURGE_DELAY_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// The process's resident set is `resident` bytes, `files` of them backed
 /// by files, `at` microseconds into its life and after `imports` import
-/// events. On macOS, past [`LARGE_HEAP`], the arenas keep their free ranges
+/// events (a JIT compile counts as one). On macOS, past [`LARGE_HEAP`], the arenas keep their free ranges
 /// resident longer from here on; on Linux, a heap that is large or growing
 /// fast takes huge pages from here on (see [`lean_verdict`]).
 pub(crate) fn note_resident(resident: usize, files: usize, at: u64, imports: usize) {
@@ -443,7 +443,7 @@ const LEAN_HEAP: usize = 16 << 20;
 
 /// Growth that counts as fast for [`lean_verdict`]: this much anonymous
 /// resident memory, at no less than this much every [`LEAN_WINDOW`]
-/// microseconds, with no import in between.
+/// microseconds, with no import or JIT compile in between.
 #[cfg(any(target_os = "linux", test))]
 const LEAN_BURST: usize = 2 << 20;
 #[cfg(any(target_os = "linux", test))]
@@ -548,14 +548,19 @@ enum LeanVerdict {
 /// Whether the heap at `now`, with growth measured from `from`, is one huge
 /// pages pay for: it has reached [`LEAN_HEAP`], or has grown by
 /// [`LEAN_BURST`] at [`LEAN_BURST`] a [`LEAN_WINDOW`] or faster with no
-/// import in between.
+/// import or JIT compile in between.
 ///
 /// A program building a large structure takes a page fault for every 4 KiB
 /// of it without them, and such a heap is dense, so a huge page wastes
 /// little. A small program's heap is sparse and grows slowly (a megabyte
 /// every ten milliseconds while its code warms up, where the bench gate's
 /// `float_math` and `deque_ops` grow five times as fast), except through
-/// its imports, which every program runs and which are not counted.
+/// its imports, which every program runs and which are not counted, and
+/// its JIT compiles, which are not counted either. A compile's working
+/// memory comes and goes in a burst, on the JIT's worker thread (whose
+/// heap pages are its own) as often as not: `deltablue`'s first compiles
+/// read as fast growth in two runs of three, and the huge pages they then
+/// got took its peak from 29 to 36 MB.
 #[cfg(any(target_os = "linux", test))]
 fn lean_verdict(from: LeanPoint, now: LeanPoint) -> LeanVerdict {
     if now.anon >= LEAN_HEAP {
