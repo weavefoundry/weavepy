@@ -6,11 +6,24 @@ Usage: extend-order-file.py ORDER OUT STARTUP_PROFILE [PROFILE...]
 The layout, in groups whose members a process tends to run together:
 
 1. what start-up runs: the functions STARTUP_PROFILE (say, of `-c pass`)
-   executed, in ORDER's first-use order where ORDER has them, and ORDER's
-   entries no profile executed (another platform's start-up code);
+   executed and no others, in ORDER's first-use order where ORDER has
+   them;
 2. the functions the other profiles executed, those the most profiles ran
    first;
-3. ORDER's remaining entries.
+3. ORDER's remaining entries (another platform's code, or code no
+   profile here ran), in ORDER's order.
+
+Group 1 holds only what the profile saw run because Linux maps the 64 KiB
+around each page a fault touches: every entry among start-up's functions
+that start-up doesn't run spreads them over more of those blocks. (With
+ORDER's unexecuted entries kept in the group, 6,400 of them beside 2,100
+that run, a release build's start-up touched 4.5 MB of code where its
+functions are 3.4 MB; a month of new code outside the order had made that
+7.9 MB.)
+
+Profile the binary the order is for (a release build of the same source):
+a function the profiled build inlined, or one only it kept apart, has no
+entry that matches.
 
 Profile with mangled names, for example on Linux:
 
@@ -61,7 +74,6 @@ def main():
         order = [line.strip() for line in f if line.strip() and not line.startswith("#")]
     startup = executed(sys.argv[3])
     others = [executed(path) for path in sys.argv[4:]]
-    ran = {key(n) for n in startup} | {key(n) for names in others for n in names}
     startup_keys = {key(n) for n in startup}
     out, seen = [], set()
 
@@ -71,7 +83,7 @@ def main():
             out.append(name)
 
     for name in order:
-        if key(name) in startup_keys or key(name) not in ran:
+        if key(name) in startup_keys:
             add(name)
     for name in startup:
         add(name)

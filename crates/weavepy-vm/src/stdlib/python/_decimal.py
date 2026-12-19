@@ -672,7 +672,18 @@ class Decimal(object):
         # From a string
         # REs insist on real strings, so we can too.
         if isinstance(value, str):
-            m = _parser(value.strip().replace("_", ""))
+            text = value.strip().replace("_", "")
+            # WeavePy: a bare infinity or NaN (how a sentinel is spelled)
+            # is read here; every other string goes to the pattern.
+            if 3 <= len(text) <= 9 and text.isascii():
+                kind = _SPECIAL_TEXTS.get(text.lstrip('+-').lower())
+                if kind is not None and len(text.lstrip('+-')) >= len(text) - 1:
+                    self._sign = 1 if text[0] == '-' else 0
+                    self._int = '0' if kind == 'F' else ''
+                    self._exp = kind
+                    self._is_special = True
+                    return self
+            m = _parser(text)
             if m is None:
                 context = _resolve_context(context)
                 return context._raise_error(ConversionSyntax,
@@ -3947,7 +3958,7 @@ class Decimal(object):
         # uppercased 'n' (with a DeprecationWarning).
         if specifier and specifier[-1] == 'N':
             lowered = specifier[:-1] + 'n'
-            if _parse_format_specifier_regex.match(lowered) is not None:
+            if _format_specifier_match(lowered) is not None:
                 import warnings
                 warnings.warn("Format specifier 'N' is deprecated. "
                               "Use 'n' instead.",
@@ -4039,8 +4050,9 @@ def _validate_localeconv_override(lc):
     if not isinstance(lc, dict):
         raise TypeError("optional argument must be a dict")
     try:
+        import locale as _locale
         char_max = _locale.CHAR_MAX
-    except (NameError, AttributeError):
+    except (ImportError, AttributeError):
         char_max = 127
     dp = lc.get('decimal_point', '.')
     if not isinstance(dp, str) or len(dp) != 1:
@@ -6386,8 +6398,20 @@ ExtendedContext = Context(
 # at least one decimal digit, possibly after the decimal point.  The
 # lookahead expression '(?=\d|\.\d)' checks this.
 
-import re
-_parser = re.compile(r"""        # A numeric string consists of:
+# WeavePy: the patterns below are compiled when first used. The native
+# core parses plain numeric strings without them, so a program that only
+# does arithmetic never imports `re` (or `locale`, further down) on
+# account of this module, as one using CPython's C accelerator doesn't:
+# importing them cost twice what the rest of this module does.
+
+# The exponent field of the special values `_from_value` reads without
+# the pattern, by their text in lower case after an optional sign.
+_SPECIAL_TEXTS = {'inf': 'F', 'infinity': 'F', 'nan': 'n', 'snan': 'N'}
+
+def _parser(string):
+    global _parser
+    import re
+    _parser = re.compile(r"""        # A numeric string consists of:
 #    \s*
     (?P<sign>[-+])?              # an optional sign, followed by either...
     (
@@ -6405,9 +6429,24 @@ _parser = re.compile(r"""        # A numeric string consists of:
 #    \s*
     \z
 """, re.VERBOSE | re.IGNORECASE).match
+    return _parser(string)
 
-_all_zeros = re.compile('0*$').match
-_exact_half = re.compile('50*$').match
+# What CPython's `_pydecimal` asks of the patterns '0*$' and '50*$',
+# matched at `pos` in a coefficient's digits, without a pattern: the
+# rounding of every result that is worked out in Python asks one of them.
+
+def _all_zeros(digits, pos=0):
+    """Whether `digits` is zeros from `pos` to its end."""
+    if pos < 0:
+        pos = 0
+    n = len(digits)
+    return pos >= n or digits.count('0', pos) == n - pos
+
+def _exact_half(digits, pos=0):
+    """Whether `digits` from `pos` is a 5 and then zeros to its end."""
+    if pos < 0:
+        pos = 0
+    return digits[pos:pos+1] == '5' and _all_zeros(digits, pos + 1)
 
 ##### PEP3101 support functions ##############################################
 # The functions in this section have little to do with the Decimal
@@ -6418,7 +6457,14 @@ _exact_half = re.compile('50*$').match
 #
 #   [[fill]align][sign][z][#][0][minimumwidth][,][.precision][type]
 
-_parse_format_specifier_regex = re.compile(r"""\A
+_format_specifier_regex = None
+
+def _format_specifier_match(format_spec):
+    global _format_specifier_regex
+    regex = _format_specifier_regex
+    if regex is None:
+        import re
+        regex = _format_specifier_regex = re.compile(r"""\A
 (?:
    (?P<fill>.)?
    (?P<align>[<>=^])
@@ -6437,16 +6483,18 @@ _parse_format_specifier_regex = re.compile(r"""\A
 (?P<type>[eEfFgGn%])?
 \z
 """, re.VERBOSE|re.DOTALL)
+    return regex.match(format_spec)
 
-del re
+def __getattr__(name):
+    # The compiled pattern under the name it has in CPython's
+    # `_pydecimal`, for code that reaches for it.
+    if name == '_parse_format_specifier_regex':
+        _format_specifier_match('')
+        return _format_specifier_regex
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-# The locale module is only needed for the 'n' format specifier.  The
-# rest of the PEP 3101 code functions quite happily without it, so we
-# don't care too much if locale isn't present.
-try:
-    import locale as _locale
-except ImportError:
-    pass
+# The locale module is only needed for the 'n' format specifier and for
+# grouping.  WeavePy: it is imported where one of them asks for it.
 
 def _parse_format_specifier(format_spec, _localeconv=None):
     """Parse and validate a format specifier.
@@ -6467,7 +6515,7 @@ def _parse_format_specifier(format_spec, _localeconv=None):
       type: one of the characters 'eEfFgG%', or None
 
     """
-    m = _parse_format_specifier_regex.match(format_spec)
+    m = _format_specifier_match(format_spec)
     if m is None:
         raise ValueError("Invalid format specifier: " + format_spec)
 
@@ -6521,6 +6569,7 @@ def _parse_format_specifier(format_spec, _localeconv=None):
         # apart from separators, 'n' behaves just like 'g'
         format_dict['type'] = 'g'
         if _localeconv is None:
+            import locale as _locale
             _localeconv = _locale.localeconv()
         if format_dict['thousands_sep'] is not None:
             raise ValueError("Explicit thousands separator conflicts with "
@@ -6584,9 +6633,10 @@ def _group_lengths(grouping):
         return []
     elif grouping[-1] == 0 and len(grouping) >= 2:
         return chain(grouping[:-1], repeat(grouping[-2]))
-    elif grouping[-1] == _locale.CHAR_MAX:
-        return grouping[:-1]
     else:
+        import locale as _locale
+        if grouping[-1] == _locale.CHAR_MAX:
+            return grouping[:-1]
         raise ValueError('unrecognised format for grouping')
 
 def _insert_thousands_sep(digits, spec, min_width=1):
@@ -6682,9 +6732,12 @@ def _format_number(is_negative, intpart, fracpart, exp, spec):
 ##### Useful Constants (internal use only) ################################
 
 # Reusable defaults
-_Infinity = Decimal('Inf')
-_NegativeInfinity = Decimal('-Inf')
-_NaN = Decimal('NaN')
+# (WeavePy: built from their parts, as the constructor builds them from
+# 'Inf', '-Inf' and 'NaN', so that importing this module parses no
+# string and compiles no pattern.)
+_Infinity = _dec_from_triple(0, '0', 'F', True)
+_NegativeInfinity = _dec_from_triple(1, '0', 'F', True)
+_NaN = _dec_from_triple(0, '', 'n', True)
 _Zero = Decimal(0)
 _One = Decimal(1)
 _NegativeOne = Decimal(-1)

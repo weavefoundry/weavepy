@@ -8421,6 +8421,51 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 116 (2026-12-19) is about the memory a process starts with.
+    On Linux a fault in the binary's code maps the 64 KiB around the
+    page it touches, so where start-up's functions lie decides how much
+    of the binary a process holds. The linker's symbol order
+    (`crates/weavepy-cli/weavepy.order`) had gone stale again: a month
+    of new code linked wherever the linker put it, and of the 28,454
+    functions in a release build the order placed 8,062. Start-up ran
+    2,123 functions, 3.4 MB of code, and held 8.5 MB of the binary's
+    text. The order is now made from callgrind profiles of the release
+    binary itself (start-up, four mixes of imports, the suite, the
+    bench fixtures and the everyday cases, 117 runs), by a new script,
+    `scripts/refresh-order-file.sh`, and it places 9,462 functions.
+  - `scripts/extend-order-file.py` puts only the functions the start-up
+    profile ran in the first group, where it kept the old order's
+    entries that no profile ran there too (6,400 beside 2,100 that
+    run). That was right while the profiles came from another build,
+    whose names missed many start-up functions; from the binary the
+    order is for, those entries only spread start-up over more 64 KiB
+    blocks.
+  - On Linux with glibc 2.36 or later the binary is linked with
+    `-z pack-relative-relocs`: the 38,807 relocations that only add the
+    load address to a pointer are a 12 KiB bitmap where they were 918
+    KiB of records, which the loader read whole at each start and which
+    stayed resident. The build looks for `GLIBC_ABI_DT_RELR` in the C
+    library the link uses, and an older one gets the plain table.
+  - Measured in the container, before and after (CPython 3.14): text
+    resident at start-up 8.5 to 4.7 MB; the peak of `-c pass` 20.9 to
+    15.2 MB (9.5); of `import json, argparse, pathlib` 23.8 to 17.9
+    (10.8); the eight short library workloads' peaks down 4 to 5 MB
+    each (`argparse` 35.0 to 29.7, `pathlib` 25.0 to 19.8, `logging`
+    33.6 to 28.0); the bench fixtures' peaks 0.791 in geometric mean
+    (`startup` 17.8 to 11.7 MB, `fib` 19.3 to 14.6), their times
+    unchanged.
+  - `import decimal` brought in `re` and `locale`, which CPython's C
+    module doesn't: the pure-Python module compiled its number parser
+    and its format-specification pattern at import, and built its
+    infinity and NaN constants by parsing strings. The parser and the
+    pattern are made on first use, the constants and the special
+    strings (`'Inf'`, `'-nan'`) are built without them, the rounding
+    tests that used a regular expression are string tests, and `locale`
+    is imported by the three functions that read it. `zoneinfo` took
+    `calendar` for `isleap` and `monthrange`, which it now has its own
+    copies of. Instructions to import, in the container: `decimal`
+    40.6 to 16.3 million (CPython 11.1), `statistics` 47.3 to 41.6
+    (40.2), `zoneinfo` 61.4 to 52.1 (17.4).
   - Batch 115 (2026-12-19) is about memory the process gave back and
     took again, and about a cache that had stopped caching. The frame
     JIT's worker thread used to collect its heap each time its queue
