@@ -16426,6 +16426,66 @@ pub(crate) fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
     }
 }
 
+/// `list.__init__`'s leaf half, as a subclass's `__init__` chains to it
+/// (`super().__init__(*args, **kw)`): no source, or an exact list or tuple
+/// copied in, over a list whose items die running nothing (an empty one,
+/// as a fresh instance's). Anything that could run Python (an iterator
+/// source, items with finalizers) takes the full path.
+pub(crate) fn list_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, src) = match args {
+        [recv] => (recv, None),
+        [recv, src] => (recv, Some(src)),
+        _ => return None,
+    };
+    let cell = match recv {
+        Object::List(l) => l,
+        Object::Instance(inst) => match inst.native.get()? {
+            Object::List(l) => l,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let items: Option<Vec<Object>> = match src {
+        None => None,
+        Some(Object::Tuple(t)) => Some(t.to_vec()),
+        // (The list itself: emptied first, as CPython empties it.)
+        Some(Object::List(l)) if Rc::ptr_eq(l, cell) => None,
+        Some(Object::List(l)) => Some(l.try_borrow().ok()?.clone()),
+        Some(_) => return None,
+    };
+    let mut t = cell.try_borrow_mut().ok()?;
+    let plain = |v: &Object| {
+        matches!(
+            v,
+            Object::Int(_)
+                | Object::Float(_)
+                | Object::Bool(_)
+                | Object::None
+                | Object::Str(_)
+                | Object::Bytes(_)
+        )
+    };
+    if !t.iter().all(plain) {
+        return None;
+    }
+    t.clear();
+    if let Some(items) = items {
+        t.extend(items);
+    }
+    Some(Ok(Object::None))
+}
+
+/// `dict.__init__`'s leaf half with no arguments (a subclass's
+/// `super().__init__(*args, **kw)` of none), which leaves the dict as it
+/// is. Anything else takes the full path.
+pub(crate) fn dict_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    leaf_dict_of(recv)?;
+    Some(Ok(Object::None))
+}
+
 /// `dict.__getitem__`'s leaf half (see `leaf_builtins::Fast`): a present
 /// `str`/`int` key, found by exact native equality. A miss (which a
 /// subclass may serve through `__missing__`) takes the full path.

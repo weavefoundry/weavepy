@@ -8421,6 +8421,34 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 119 (2026-12-19) is about building `list` and `dict`
+    subclasses, which `email`'s header parser does for every token
+    (`class TokenList(list)` with an `__init__` that calls
+    `super().__init__(*args, **kw)`). A `list` subclass with no
+    constructor of its own, called with one iterable, gets its items in
+    one step, where an empty payload was made and `list.__init__` then
+    ran through a bound call that cleared and refilled it.
+    `list.__init__` and `dict.__init__` have leaf halves for the calls
+    that run no code (no source, or an exact list or tuple), so
+    `super().__init__(*args, **kw)` no longer goes through the
+    builtin's full call. A `super()` site in compiled code caches a
+    native method that binds its receiver, as it cached a Python
+    function. A store-only `__init__` (`self.tag = tag; self.notes =
+    []`) builds a `list` or `dict` subclass's instance as it builds a
+    plain class's, with the stores in place and no frame.
+  - Two divergences are fixed. The `super()` site cache bound the
+    instance where a class method found along the MRO binds the class,
+    so `super().make()` of a `@classmethod` returned the wrong value
+    once its caller was compiled. And `list.__init__(xs, xs)` kept the
+    items, where CPython empties the list before it reads the source.
+  - Measured in the container (instructions, CPython 3.14 in
+    parentheses): `T(xs)` of a plain `list` subclass 5,402 to 4,013
+    (1,627); email's `Phrase()` 5,114 to 4,409 (2,890), `Phrase(xs)`
+    6,424 to 5,609 (3,786); a `dict` subclass with the same
+    `__init__` 4,957 to 4,216 (2,865); a `list` subclass with a
+    store-only `__init__` 2,808 to 2,144 (1,494). On the Mac, the
+    battery's `email_html_ops` fell 1.2 percent and its geometric mean
+    0.2 percent.
   - Batch 118 (2026-12-19) is about the second tier's calls of
     `isinstance` and the cost of a compile. Tier 2 called
     `isinstance(x, C)` through its dynamic call helper, which staged

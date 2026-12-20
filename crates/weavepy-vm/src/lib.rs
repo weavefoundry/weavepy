@@ -24355,7 +24355,7 @@ impl Interpreter {
         };
         // A store-only `__init__`: the stores themselves, as its sites
         // last proved them (not once refuted).
-        if matches!(plan.native, crate::types::NativeKind::Plain)
+        if Self::store_init_native_ok(&plan.native)
             && !plan.seeds_exception_args
             && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 2
             && self.core_store_init(
@@ -24512,9 +24512,12 @@ impl Interpreter {
         {
             return false;
         }
-        // (Neither path below seeds an exception's `args`.)
-        if plan.seeds_exception_args
-            || !matches!(plan.native, crate::types::NativeKind::Plain)
+        // (Neither path below seeds an exception's `args`; a container
+        // subclass's instance is built by the stores' path alone.)
+        let plain = matches!(plan.native, crate::types::NativeKind::Plain);
+        if (!plain && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 2)
+            || plan.seeds_exception_args
+            || !Self::store_init_native_ok(&plan.native)
             // SAFETY: GIL-serialized raw read of the function's code cell;
             // only the pointer is compared.
             || !std::ptr::eq(
@@ -24540,7 +24543,8 @@ impl Interpreter {
             start + 1,
             start,
             depth_cell,
-        ) || (!Self::has_extended_params(code)
+        ) || (plain
+            && !Self::has_extended_params(code)
             && self.core_leaf_init(
                 frame,
                 ty,
@@ -25166,6 +25170,24 @@ impl Interpreter {
         true
     }
 
+    /// Whether a store-only `__init__`'s construction (see
+    /// [`Self::store_init_build`]) can make an instance of a class whose
+    /// plan's native kind is `native`: a plain class's, or a `list` or
+    /// `dict` subclass's.
+    fn store_init_native_ok(native: &crate::types::NativeKind) -> bool {
+        match native {
+            crate::types::NativeKind::Plain => true,
+            crate::types::NativeKind::Value {
+                base,
+                mutable: true,
+            } => {
+                let bt = builtin_types();
+                Rc::ptr_eq(base, &bt.list_) || Rc::ptr_eq(base, &bt.dict_)
+            }
+            _ => false,
+        }
+    }
+
     /// `o` as an index, for an in-place constructor: a machine int, or a
     /// plain instance whose class's `__index__` is a pure leaf answering
     /// one. `None` for anything else (the general path coerces it).
@@ -25416,8 +25438,35 @@ impl Interpreter {
         {
             return None;
         }
+        // A `list` or `dict` subclass's instance holds a fresh empty
+        // container, as `native_value_payload` makes it for a class with
+        // an `__init__` of its own.
+        let payload = match &plan.native {
+            crate::types::NativeKind::Plain => None,
+            crate::types::NativeKind::Value {
+                base,
+                mutable: true,
+            } => {
+                let bt = builtin_types();
+                if Rc::ptr_eq(base, &bt.list_) {
+                    Some(Object::new_list(Vec::new()))
+                } else if Rc::ptr_eq(base, &bt.dict_) {
+                    Some(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
         // Committed.
-        let (inst, _) = self.alloc_plain_instance_obj(ty);
+        let inst = match payload {
+            None => self.alloc_plain_instance_obj(ty).0,
+            Some(payload) => {
+                let inst = Object::Instance(Rc::new(PyInstance::with_native(ty.clone(), payload)));
+                gc_trace::track(&inst);
+                inst
+            }
+        };
         let Object::Instance(i) = &inst else {
             unreachable!("a plain class's instance")
         };
@@ -40175,12 +40224,25 @@ impl Interpreter {
                     crate::builtins::dict_getitem_leaf as leaf_builtins::Fast,
                 ),
                 ("__setitem__", crate::builtins::dict_setitem_leaf),
+                ("__init__", crate::builtins::dict_init_leaf),
             ] {
                 if let Some(Object::Builtin(f)) =
                     bt.dict_.dict.borrow().get(&crate::object::StrKey(name))
                 {
                     calls.insert(Rc::as_ptr(f) as usize, LeafKind::Fast(fast));
                 }
+            }
+            // `list.__init__`, as a subclass's `__init__` chains to it.
+            if let Some(Object::Builtin(f)) = bt
+                .list_
+                .dict
+                .borrow()
+                .get(&crate::object::StrKey("__init__"))
+            {
+                calls.insert(
+                    Rc::as_ptr(f) as usize,
+                    LeafKind::Fast(crate::builtins::list_init_leaf),
+                );
             }
             let mut method_names: std::collections::HashMap<
                 &'static str,
@@ -81023,6 +81085,27 @@ impl Interpreter {
                 return Ok(inst);
             }
         }
+        // A `list` subclass that keeps `list`'s own `__new__` and
+        // `__init__` (`class TokenList(list)` with no constructor of its
+        // own), called with one iterable: its payload is the list of the
+        // iterable's items, made directly, where an empty payload was
+        // made first and the inherited `__init__` then ran through a bound
+        // call that cleared and refilled it.
+        if let ([src], []) = (args, kwargs) {
+            if self.list_subclass_plain_ctor(&plan) {
+                let globals = self.builtins_dict();
+                let items = self.collect_iterable(src, &globals)?;
+                let inst = Object::Instance(Rc::new(PyInstance::with_native(
+                    cls.clone(),
+                    Object::new_list(items),
+                )));
+                gc_trace::track(&inst);
+                if gc_trace::maybe_auto_collect() {
+                    self.run_pending_finalizers();
+                }
+                return Ok(inst);
+            }
+        }
 
         // PEP 3119: refuse to instantiate a class that still carries
         // unimplemented abstract methods. CPython enforces this inside
@@ -81392,6 +81475,32 @@ impl Interpreter {
             }
         }
         Ok(instance)
+    }
+
+    /// Whether `plan` is a `list` subclass's that allocates with `list`'s
+    /// `__new__` and initializes with `list`'s own `__init__` (inherited,
+    /// not overridden), with no abstract methods left.
+    fn list_subclass_plain_ctor(&self, plan: &crate::types::InstancePlan) -> bool {
+        static LIST_INIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let crate::types::NativeKind::Value { base, .. } = &plan.native else {
+            return false;
+        };
+        let bt = builtin_types();
+        if plan.user_new.is_some()
+            || plan.abstract_error.is_some()
+            || !Rc::ptr_eq(base, &bt.list_)
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+        {
+            return false;
+        }
+        let Some(Object::Builtin(init)) = &plan.init_fn else {
+            return false;
+        };
+        let list_init = *LIST_INIT.get_or_init(|| match bt.list_.lookup("__init__") {
+            Some(Object::Builtin(b)) => Rc::as_ptr(&b) as usize,
+            _ => 0,
+        });
+        list_init != 0 && Rc::as_ptr(init) as usize == list_init
     }
 
     /// Construct a built-in exception instance carrying `args` as the

@@ -6513,6 +6513,10 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 args.len() - 1
             )));
         }
+        // CPython's `list___init___impl` empties the list before it reads
+        // the source, so `list.__init__(xs, xs)` leaves `xs` empty.
+        let old = std::mem::take(&mut *target.borrow_mut());
+        drop(old);
         let items = match args.get(1) {
             Some(src) => {
                 let interp = reenter()?;
@@ -6521,9 +6525,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
             }
             None => Vec::new(),
         };
-        let mut t = target.borrow_mut();
-        t.clear();
-        t.extend(items);
+        target.borrow_mut().extend(items);
         Ok(Object::None)
     }
 

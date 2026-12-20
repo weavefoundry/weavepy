@@ -9762,6 +9762,9 @@ pub(crate) struct SuperSite {
     recv: usize,
     ver: u64,
     f: Option<Rc<crate::object::PyFunction>>,
+    /// Or the native method binding its receiver the name resolved to
+    /// (`list.__init__`, as a subclass's `__init__` chains to it).
+    b: Option<Rc<crate::object::BuiltinFn>>,
     /// The getter of the property the name resolved to instead (the
     /// attribute form; see [`h_super_property`]).
     getter: Option<Rc<crate::object::PyFunction>>,
@@ -9807,17 +9810,22 @@ unsafe extern "C" fn h_super_attr(
                 return u64::MAX;
             }
         }
-        if let (Some((cls, recv, ver)), Some(f)) = (key, &site.f) {
+        if let Some((cls, recv, ver)) = key {
             if cls == site.cls
                 && recv == site.recv
                 && ver == site.ver
+                && (site.f.is_some() || site.b.is_some())
                 && crate::is_super_callable(&*base.add(len - 3))
                 && Interpreter::core_drops_plain()
             {
                 // The builtin `super` and the class leave (each held
                 // elsewhere too: the builtins, the class cell); `self`
                 // moves into the shape the `CALL` expects, or binds.
-                let f = Object::Function(f.clone());
+                let f = match (&site.f, &site.b) {
+                    (Some(f), _) => Object::Function(f.clone()),
+                    (None, Some(b)) => Object::Builtin(b.clone()),
+                    (None, None) => unreachable!("checked above"),
+                };
                 let self_v = base.add(len - 1).read();
                 crate::drop_hot_at(base.add(len - 2));
                 crate::drop_hot_at(base.add(len - 3));
@@ -9841,6 +9849,7 @@ unsafe extern "C" fn h_super_attr(
                         recv,
                         ver: ver.quiet(),
                         f: None,
+                        b: None,
                         getter: Some(g),
                     };
                 }
@@ -9848,25 +9857,30 @@ unsafe extern "C" fn h_super_attr(
             return u64::MAX;
         };
         if let Some((cls, recv, ver)) = key {
-            let f = if ins.arg & 1 != 0 {
-                match &*base.add(len - 3) {
-                    Object::Function(f) => Some(f.clone()),
-                    _ => None,
-                }
+            // (Only a method bound to the instance itself: a class method
+            // found along the MRO binds the class.)
+            let found = if ins.arg & 1 != 0 {
+                (n == len - 1 && matches!(&*base.add(len - 2), Object::Instance(_)))
+                    .then(|| &*base.add(len - 3))
             } else {
                 match &*base.add(len - 3) {
-                    Object::BoundMethod(bm) => match &bm.function {
-                        Object::Function(f) => Some(f.clone()),
-                        _ => None,
-                    },
+                    Object::BoundMethod(bm) if matches!(bm.receiver, Object::Instance(_)) => {
+                        Some(&bm.function)
+                    }
                     _ => None,
                 }
+            };
+            let (f, b) = match found {
+                Some(Object::Function(f)) => (Some(f.clone()), None),
+                Some(Object::Builtin(b)) if b.binds_instance => (None, Some(b.clone())),
+                _ => (None, None),
             };
             *site = SuperSite {
                 cls,
                 recv,
                 ver: ver.quiet(),
                 f,
+                b,
                 getter: None,
             };
         }
