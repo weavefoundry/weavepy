@@ -34,13 +34,6 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
-    /// The uses of `inst` (see [`each_use`]), which must be reachable.
-    #[inline]
-    pub(crate) fn uses_of(&self, inst: Inst) -> &[Value] {
-        let (s, e) = self.use_span[inst.index()];
-        &self.use_vals[s as usize..e as usize]
-    }
-
     /// The uses of `b`'s instructions, in order.
     #[inline]
     pub(crate) fn uses_in(&self, b: Block) -> &[Value] {

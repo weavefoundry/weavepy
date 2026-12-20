@@ -13066,6 +13066,34 @@ unsafe fn call_dyn_impl(
             }
         }
     }
+    // `isinstance(x, C)`: answered off the borrowed pins when no Python
+    // code decides it, with no staged arguments or leaf lookup.
+    if deferred.is_none() && kwc == 0 && argc == 2 && !int_result {
+        if let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) {
+            if interp.is_builtin_isinstance_fn(Rc::as_ptr(b)) {
+                // SAFETY: native code wrote the two entries.
+                let (ob, ot, sb, st) = unsafe {
+                    (
+                        *jf.call_args,
+                        *jf.call_tags,
+                        *jf.call_args.add(1),
+                        *jf.call_tags.add(1),
+                    )
+                };
+                let (mut t1, mut t2) = (None, None);
+                let hit = match (
+                    staged_ref(ob, ot, &ctx.pins, &mut t1),
+                    staged_ref(sb, st, &ctx.pins, &mut t2),
+                ) {
+                    (Some(o), Some(sp)) => crate::frame_jit::isinstance_no_code(o, sp),
+                    _ => None,
+                };
+                if let Some(hit) = hit {
+                    return dyn_leaf_result(jf, ctx, Object::Bool(hit), false);
+                }
+            }
+        }
+    }
     // A builtin function the core loop's leaf lane runs (`isinstance(x,
     // int)`, `divmod(i, 7)`, `round(f, 1)`): run as the lane runs it, on
     // arguments staged in place, with no activation shell. (A call the

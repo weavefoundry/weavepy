@@ -8421,6 +8421,41 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 118 (2026-12-19) is about the second tier's calls of
+    `isinstance` and the cost of a compile. Tier 2 called
+    `isinstance(x, C)` through its dynamic call helper, which staged
+    the arguments, looked the builtin's lane up and pinned the result:
+    530 instructions a call where the frame JIT's in-line check takes
+    280. The helper now answers it off the borrowed operands when no
+    Python code decides it (the check the frame JIT makes, now shared),
+    and leaves a metaclass `__instancecheck__` or a `__class__`
+    property to the full call.
+  - The code generator, which the frame JIT and tier 2 share, costs
+    2,400 instructions an IR instruction and 8 to 11 percent of the
+    battery's worst cases (`argparse_ops`, `email_html_ops`,
+    `difflib_ops`). A new test, `replay` in
+    `crates/weavepy-codegen/src/replay.rs`, compiles functions saved
+    from real runs (`WPCG_SAVE_DIR`) again and checks the machine code
+    is byte for byte what it was, so the generator can be made cheaper
+    without changing what it writes. Branch relaxation found each
+    moved label, fixup and branch target by a binary search; it now
+    walks them in the order they were bound, in step with the
+    branches. A value's location state is one record (its register,
+    slot, next use and place in the live list sat in seven arrays),
+    the next-use scan reads one array of stamped entries, and a mask
+    of the registers holding values lets a call visit only those it
+    clobbers and a block's start clear only those.
+  - Measured in the container (instructions, CPython 3.14 in
+    parentheses): four `isinstance(i, int)` calls in a tier-2 loop
+    2,120 to 1,321 (969), a subclass check 2,849 to 1,883, a tuple of
+    classes 2,481 to 1,689. Over 808 functions (900,746 IR
+    instructions) saved from `argparse`, `email`, and nine bench
+    fixtures, the generator's cost fell from 2,169 million
+    instructions to 2,075 million (2,408 to 2,303 an IR instruction).
+    The battery's worst cases moved 0.4 percent: compiling is spread
+    over a dozen phases of similar cost, and the generator's
+    per-block work (block setup, edges, liveness) is half of it with
+    only 3.9 values live into the average block.
   - Batch 117 (2026-12-19) is about threads and the memory a JIT
     compile passes through. A `threading.Thread` deletes `_target`,
     `_args` and `_kwargs` when its `run` ends, and an instance that

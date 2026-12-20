@@ -26,6 +26,7 @@ pub mod fxhash;
 pub mod ir;
 mod liveness;
 mod mem;
+mod replay;
 mod simplify;
 mod ssa;
 #[cfg(target_arch = "x86_64")]

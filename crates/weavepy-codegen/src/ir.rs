@@ -6,7 +6,7 @@ use std::fmt;
 
 /// A value's type.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub struct Type(u8);
+pub struct Type(pub(crate) u8);
 
 /// The value types.
 pub mod types {

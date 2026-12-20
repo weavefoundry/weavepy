@@ -2921,6 +2921,38 @@ fn held_elsewhere(v: &Object) -> bool {
 /// site's general helper: a check a hook or `__class__` answers, an
 /// operand whose last reference this is. (The general helper's way to
 /// the same answer cost 270 instructions a call, the loads aside.)
+/// `isinstance(obj, spec)` when the answer runs no Python code (no
+/// `__instancecheck__` of a metaclass, no `__class__` property): `None`
+/// leaves it to the full call.
+pub(crate) fn isinstance_no_code(obj: &Object, spec: &Object) -> Option<bool> {
+    match (obj, spec) {
+        (Object::Instance(inst), Object::Type(cls)) => {
+            let ic = inst.cls_raw();
+            if std::ptr::eq(ic, Rc::as_ptr(cls)) {
+                Some(true)
+            } else if !crate::checks_like_type(cls, "__instancecheck__") {
+                match Interpreter::core_isinstance_pair(obj, spec) {
+                    Some(Ok(Object::Bool(b))) => Some(b),
+                    _ => None,
+                }
+            } else if ic.is_subclass_of(cls) {
+                Some(true)
+            } else if ic.class_attr_is_plain() && !crate::stdlib::os::is_path_like(cls) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => match crate::builtin_value_isinstance(obj, spec) {
+            Some(b) => Some(b),
+            None => match Interpreter::core_isinstance_pair(obj, spec) {
+                Some(Ok(Object::Bool(b))) => Some(b),
+                _ => None,
+            },
+        },
+    }
+}
+
 unsafe extern "C" fn h_isinstance_quick(at: *mut Object) -> u32 {
     // SAFETY: the code passes the callee's slot of a call with two
     // arguments on its stack; the check runs no code.
@@ -2946,31 +2978,8 @@ unsafe extern "C" fn h_isinstance_quick(at: *mut Object) -> u32 {
         if !shared(&*at) || !spec_ok || !(obj_shared || matches!(obj, Object::Str(_))) {
             return 1;
         }
-        let hit = match (obj, spec) {
-            (Object::Instance(inst), Object::Type(cls)) => {
-                let ic = inst.cls_raw();
-                if std::ptr::eq(ic, Rc::as_ptr(cls)) {
-                    true
-                } else if !crate::checks_like_type(cls, "__instancecheck__") {
-                    match Interpreter::core_isinstance_pair(obj, spec) {
-                        Some(Ok(Object::Bool(b))) => b,
-                        _ => return 1,
-                    }
-                } else if ic.is_subclass_of(cls) {
-                    true
-                } else if ic.class_attr_is_plain() && !crate::stdlib::os::is_path_like(cls) {
-                    false
-                } else {
-                    return 1;
-                }
-            }
-            _ => match crate::builtin_value_isinstance(obj, spec) {
-                Some(b) => b,
-                None => match Interpreter::core_isinstance_pair(obj, spec) {
-                    Some(Ok(Object::Bool(b))) => b,
-                    _ => return 1,
-                },
-            },
+        let Some(hit) = isinstance_no_code(obj, spec) else {
+            return 1;
         };
         // (Each an initialized slot the caller forgets or overwrites.)
         let give_up = |p: *mut Object, plain: bool| match (*p).strong_word() {

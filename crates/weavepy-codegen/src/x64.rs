@@ -132,6 +132,9 @@ pub(crate) struct X64 {
     /// The fixups that are `jmp rel32`s and `jcc rel32`s (`true`), which
     /// `relax` may shorten.
     branches: Vec<(u32, bool)>,
+    /// The labels in the order they were bound: at increasing offsets,
+    /// since the code only grows (see `relax`).
+    bound: Vec<u32>,
 }
 
 impl std::fmt::Debug for Fix {
@@ -418,6 +421,7 @@ impl Asm for X64 {
             self_calls: Vec::new(),
             relocs: Vec::new(),
             branches: Vec::new(),
+            bound: Vec::new(),
         }
     }
 
@@ -427,7 +431,9 @@ impl Asm for X64 {
     }
 
     fn bind(&mut self, l: Label) {
+        debug_assert_eq!(self.labels[l.0 as usize], u32::MAX, "a label bound twice");
         self.labels[l.0 as usize] = self.buf.len() as u32;
+        self.bound.push(l.0);
     }
 
     fn mov(&mut self, dst: Reg, src: Reg) {
@@ -1143,12 +1149,14 @@ impl X64 {
         // Each branch: its start, its old length, its target, and its
         // fixup's index.
         let mut sites: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.branches.len());
+        let mut site_label: Vec<u32> = Vec::with_capacity(self.branches.len());
         for &(i, jcc) in &self.branches {
             let (at, fix) = self.fixups[i as usize];
             let Fix::Rel(l) = fix else { continue };
             let target = self.labels[l.0 as usize];
             let len = if jcc { 6 } else { 5 };
             sites.push((at + 4 - len, len, target, i));
+            site_label.push(l.0);
         }
         let n = sites.len();
         let mut short: Vec<bool> = sites.iter().map(|s| s.2 != u32::MAX).collect();
@@ -1159,17 +1167,33 @@ impl X64 {
                 saved[j + 1] = saved[j] + if short[j] { sites[j].1 - 2 } else { 0 };
             }
         };
-        // Where offset `o` moves (the branches before it shortened).
-        let moved = |saved: &[u32], o: u32| -> u32 {
-            let j = sites.partition_point(|s| s.0 < o);
-            o - saved[j]
+        // Where offset `o` moves (the branches before it shortened), for
+        // offsets given in increasing order (labels in the order they were
+        // bound, fixups and relocations as the code was written: the code
+        // only grows), `j` the branches found to start before the last.
+        let moved = |saved: &[u32], j: &mut usize, o: u32| -> u32 {
+            debug_assert!(*j == 0 || sites[*j - 1].0 < o);
+            while *j < n && sites[*j].0 < o {
+                *j += 1;
+            }
+            o - saved[*j]
         };
         // (The sites are in code order: a branch is the `j`th to start, and
-        // its target's place among them is found once.)
+        // its target's place among them, the branches that start before
+        // it, is found once, for every label in one walk.)
         debug_assert!(sites.windows(2).all(|w| w[0].0 < w[1].0));
-        let target_at: Vec<usize> = sites
+        let mut label_at = vec![n as u32; self.labels.len()];
+        let mut j = 0;
+        for &l in &self.bound {
+            let at = self.labels[l as usize];
+            while j < n && sites[j].0 < at {
+                j += 1;
+            }
+            label_at[l as usize] = j as u32;
+        }
+        let target_at: Vec<usize> = site_label
             .iter()
-            .map(|s| sites.partition_point(|t| t.0 < s.2))
+            .map(|&l| label_at[l as usize] as usize)
             .collect();
         loop {
             fill(&mut saved, &short);
@@ -1217,24 +1241,27 @@ impl X64 {
         for (site, _) in sites.iter().zip(&short).filter(|(_, &s)| s) {
             gone[site.3 as usize] = true;
         }
-        for l in &mut self.labels {
-            if *l != u32::MAX {
-                *l = moved(&saved, *l);
-            }
+        let mut j = 0;
+        for &l in &self.bound {
+            let at = &mut self.labels[l as usize];
+            *at = moved(&saved, &mut j, *at);
         }
         let mut k = 0;
         self.fixups.retain(|_| {
             k += 1;
             !gone[k - 1]
         });
+        let mut j = 0;
         for (at, _) in &mut self.fixups {
-            *at = moved(&saved, *at);
+            *at = moved(&saved, &mut j, *at);
         }
+        let mut j = 0;
         for at in &mut self.self_calls {
-            *at = moved(&saved, *at);
+            *at = moved(&saved, &mut j, *at);
         }
+        let mut j = 0;
         for (at, _) in &mut self.relocs {
-            *at = moved(&saved, *at);
+            *at = moved(&saved, &mut j, *at);
         }
         self.branches.clear();
     }
