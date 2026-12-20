@@ -16546,7 +16546,11 @@ impl Interpreter {
                             break None;
                         }
                         // SAFETY: `len > 0`.
-                        let it = match unsafe { &*base.add(len - 1) } {
+                        let top = unsafe { &*base.add(len - 1) };
+                        if !matches!(top, Object::Iter(_)) {
+                            Self::settle_for_iter_other(code, pc);
+                        }
+                        let it = match top {
                             Object::Iter(it) => it,
                             // A native iterator class's `__next__` (a registered
                             // leaf builtin), called in place. Exhaustion goes to
@@ -16753,19 +16757,19 @@ impl Interpreter {
                                 let Some(xs) = (unsafe { items.peek() }) else {
                                     break None;
                                 };
+                                // (The site's cache settles on the kind at
+                                // the first step, as a byte string's does,
+                                // an empty list's included: compiled code
+                                // then steps only a list in line.)
+                                if *index == 0 {
+                                    Self::settle_for_iter(
+                                        code,
+                                        pc,
+                                        weavepy_compiler::InlineCache::ForIterList,
+                                    );
+                                }
                                 match xs.get(*index) {
                                     Some(v) => {
-                                        // (The site's cache settles on the
-                                        // kind at the first step, as a
-                                        // byte string's does: compiled code
-                                        // then steps only a list in line.)
-                                        if *index == 0 {
-                                            Self::settle_for_iter(
-                                                code,
-                                                pc,
-                                                weavepy_compiler::InlineCache::ForIterList,
-                                            );
-                                        }
                                         let v = Self::clone_operand(v);
                                         *index += 1;
                                         v
@@ -16785,15 +16789,16 @@ impl Interpreter {
                                 }
                             }
                             crate::object::PyIterator::Tuple { items, index } => {
+                                // (As a list's, an empty tuple's included.)
+                                if *index == 0 {
+                                    Self::settle_for_iter(
+                                        code,
+                                        pc,
+                                        weavepy_compiler::InlineCache::ForIterTuple,
+                                    );
+                                }
                                 match items.get(*index) {
                                     Some(v) => {
-                                        if *index == 0 {
-                                            Self::settle_for_iter(
-                                                code,
-                                                pc,
-                                                weavepy_compiler::InlineCache::ForIterTuple,
-                                            );
-                                        }
                                         let v = v.clone();
                                         *index += 1;
                                         v
@@ -16810,6 +16815,11 @@ impl Interpreter {
                             // A set's next element, while the set keeps its
                             // size (a change raises: the full arm's).
                             crate::object::PyIterator::Set { set, index, len: n } => {
+                                // (No in-line lane steps a set: see
+                                // `Self::settle_for_iter_other`.)
+                                if *index == 0 {
+                                    Self::settle_for_iter_other(code, pc);
+                                }
                                 // SAFETY: as above.
                                 let Some(st) = (unsafe { set.peek() }) else {
                                     break None;
@@ -16906,6 +16916,7 @@ impl Interpreter {
                             // `reversed(xs)`: the item below the cursor
                             // (exhaustion, which detaches, is the full arm's).
                             crate::object::PyIterator::Reversed { items, index, .. } => {
+                                Self::settle_for_iter_other(code, pc);
                                 if *index < 0 {
                                     break None;
                                 }
@@ -16991,6 +17002,7 @@ impl Interpreter {
                                 count,
                                 count_big: None,
                             } => {
+                                Self::settle_for_iter_other(code, pc);
                                 let fuse = len + 2 <= cap
                                     && pc + 1 < ninstrs
                                     // SAFETY: `pc + 1 < ninstrs`.
@@ -17108,7 +17120,10 @@ impl Interpreter {
                                     int_hot(i)
                                 }
                             }
-                            _ => break None,
+                            _ => {
+                                Self::settle_for_iter_other(code, pc);
+                                break None;
+                            }
                         };
                         if retire {
                             // Popped, and the loop exit skips the `END_FOR` /
@@ -23649,6 +23664,28 @@ impl Interpreter {
             std::sync::atomic::Ordering::Relaxed,
         );
         Rc::ptr_eq(&w, b)
+    }
+
+    /// Settle the `FOR_ITER` site at `pc` on an iterator no in-line lane
+    /// steps (a generator, an instance, an adapter, a set's), at its first
+    /// step: compiled code then calls the step's helper alone. Left empty,
+    /// the site compiled the range, list and tuple lanes and their stores,
+    /// 150 to 290 IR instructions a loop that never ran them (an `email`
+    /// parser's loops over its own line iterator, `difflib`'s over
+    /// `enumerate`). The check is in line: a generator's loop asks at
+    /// every step.
+    #[inline(always)]
+    fn settle_for_iter_other(code: &CodeObject, pc: usize) {
+        if matches!(
+            code.caches.get(pc as u32),
+            weavepy_compiler::InlineCache::Empty
+        ) {
+            Self::settle_for_iter(
+                code,
+                pc,
+                weavepy_compiler::InlineCache::Cooldown(weavepy_compiler::COOLDOWN),
+            );
+        }
     }
 
     /// A `FOR_ITER` site's cache (`code`'s at `pc`) settled on `kind` at an

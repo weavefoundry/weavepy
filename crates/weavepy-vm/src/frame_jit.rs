@@ -28490,8 +28490,14 @@ unsafe extern "C" fn h_call_type(
     // SAFETY: as `h_call`'s; the site is this `CALL`'s.
     unsafe {
         let s = &mut *st;
-        // (A generator's fast step: see `step_call`.)
+        // (A generator's fast step: see `step_call`. The site's type with
+        // a constructor that runs no code and looks at nothing, the
+        // `range(n)` a body's loop starts with, is built here first, with
+        // no listing of the frame for a body that might look.)
         if s.sw.is_null() {
+            if let Some(r) = step_type_quick(s, &*site, pc as u32, len as usize) {
+                return r;
+            }
             return step_call(s, &*code, &*ext, pc as usize, len as usize, None);
         }
         let site = &*site;
@@ -28564,6 +28570,51 @@ unsafe extern "C" fn h_call_type(
             }
         }
         h_call(st, code, ext, pc, len)
+    }
+}
+
+/// [`h_call_type`] in a generator's fast step (a null switch): the call of
+/// the builtin type `site` names, with an empty self slot, by the site's
+/// quick constructor or the type's pure one (`range(n)`, `zip(a, b)`),
+/// neither of which runs code, raises or looks at a frame. `Some(0)` the
+/// result in the callee's slot (the operands released), `Some` of
+/// [`left_marked`]'s status (past the call at `pc`) when a release queued
+/// a finalizer, `None` declined untouched.
+///
+/// # Safety
+///
+/// As [`h_call_type`]'s, with a null switch.
+#[inline]
+unsafe fn step_type_quick(s: &mut State, site: &TypeSite, pc: u32, lenu: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !site.cls.flags.is_builtin || lenu < site.argc + 2 {
+            return None;
+        }
+        let start = lenu - site.argc - 2;
+        let base = s.stack;
+        if !matches!(&*base.add(start), Object::Type(t) if Rc::ptr_eq(t, &site.cls))
+            || !matches!(&*base.add(start + 1), Object::Unbound)
+        {
+            return None;
+        }
+        let args = std::slice::from_raw_parts(base.add(start + 2), site.argc);
+        if !Interpreter::core_all_droppable(args) {
+            return None;
+        }
+        let v = match (site.quick, site.quick2) {
+            (Some(q), _) if site.argc == 1 => q(&args[0]),
+            (None, Some(q)) if site.argc == 2 => q(&args[0], &args[1]),
+            _ => None,
+        }
+        .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))?;
+        crate::release_operands(&*s.interp, base.add(start), lenu - start);
+        base.add(start).write(v);
+        s.len = start + 1;
+        if (*s.maybe_dead).get() {
+            return Some(left_marked(s, pc, start + 1));
+        }
+        Some(0)
     }
 }
 
@@ -33927,11 +33978,14 @@ fn lower_range(
     need: usize,
 ) -> Option<Lowered> {
     engine.func.clear();
-    // (About 18 IR instructions and 4 blocks per instruction lowered, the
-    // inlined callees' included: the function is handed to code
-    // generation, so each lowering starts from empty tables.)
+    // (About 15 IR instructions and 4 blocks per instruction lowered, the
+    // inlined callees' included, but a quarter of functions take 19 to 34
+    // and 6 or more: the function is handed to code generation, so each
+    // lowering starts from empty tables, and room for all but the largest
+    // saves a doubling, which copies the whole table, in a third of them.
+    // Room no instruction takes is never touched.)
     let span = range.len().min(code.instructions.len()) + plans.total;
-    engine.func.reserve(span * 18, span * 4);
+    engine.func.reserve(span * 28, span * 7);
     let ptr = engine.ptr;
     let sig = &mut engine.func.signature;
     sig.params.push(AbiParam::new(ptr));

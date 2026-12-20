@@ -8421,6 +8421,42 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 121 (2026-12-20) is about what the frame JIT costs before its
+    code runs. Lowering, which turns a function's bytecode into the
+    code generator's IR on the main thread, spent two thirds of its
+    time in the IR builder: each instruction took about 200 machine
+    instructions, through a general append that copied its arguments
+    with a call to `memcpy`, looped over its results and then looked
+    the result up again, and each indirect call built two vectors. An
+    instruction with at most one result now appends in line, its
+    argument count fixed, and hands its result straight back. Lowering
+    also reserved room for 18 IR instructions and 4 blocks a bytecode,
+    and a third of the functions need more (a quarter take 19 to 34
+    instructions, a tenth 6 or more blocks), so their tables doubled,
+    copying every instruction; it reserves 28 and 7, and room no
+    instruction takes is never touched. The IR is unchanged (dumps of
+    `difflib` and `email` runs match line for line), and lowering runs
+    27 percent fewer instructions: 15.3 to 11.2 million over 100 rounds
+    of `difflib`'s `unified_diff` and `SequenceMatcher`.
+  - A generator's fast step builds its call site's type in place when
+    the constructor runs no code and looks at nothing (the `range(n)` a
+    body's loop starts with), where it listed the frame first in case
+    the callee looked. And a `FOR_ITER` that only the core loop has run
+    over a list, tuple, set, `enumerate` or `reversed` iterator settles
+    its inline cache, which it had left empty: the frame JIT reads an
+    empty cache as a block that never ran. In instructions in the
+    container, with CPython 3.14 in parentheses: a `for` over a
+    generator whose `range` is empty 2,677 to 2,550 (1,596), of three
+    items 3,614 to 3,489 (2,311); `dict(zip("abc", gen(3)))` 8,442 to
+    8,337 (5,311).
+  - Whole runs with the frame JIT compiling synchronously: 100 rounds of
+    `difflib` 2.6 percent fewer instructions, `configparser` 0.8,
+    `pathlib` and `inspect` 0.2; the battery's
+    `context_managers_generators` 0.8 percent and `email_html_ops` 0.6.
+    Short runs also lower more than these show, since without the
+    synchronous switch the worker's idle-time compiles (lowered on the
+    main thread too) took 300 rounds of `pathlib` from 3,504 IR
+    instructions to 15,909.
   - Batch 120 (2026-12-19) is about making instances again from the
     ones that died. An exception instance goes to the per-thread
     instance pool with its storage, and the next exception of a class
