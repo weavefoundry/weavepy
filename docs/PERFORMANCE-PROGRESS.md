@@ -8421,6 +8421,34 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 124 (2026-12-20) goes on with the regular expression
+    matcher's alternations. Before it enters an alternative, the matcher
+    checks the conditions the alternative needs where it would start: a
+    character, a one-character lookahead, a one-character lookbehind.
+    Each was tested in turn, through the assertion's table and its
+    list of tests. An alternative whose conditions are all of those
+    kinds now has a gate, worked out when the pattern compiles: one
+    table for the character at the position and one for the character
+    before it, with the verdicts at the end and the beginning of the
+    string (a `\Z` in a lookahead is one of those). A `BRANCH` whose
+    alternatives all have gates keeps them in one list, and the
+    check reads the list. A character past Latin-1, or a condition of
+    any other kind, takes the old walk. Debug builds check each verdict
+    against the walk. `textwrap`'s word splitter splits a word in 4,574
+    instructions where it took 6,552 (CPython 3.14's 5,886);
+    `textwrap.fill` takes 6,951 a word where it took 8,934 (9,482); and
+    the battery's `textwrap_string_template` case takes 1,155 million
+    instructions in the container where it took 1,454 million (1,439).
+  - A failed system call whose errno isn't one of the five common file
+    errors (`ENOTTY` from `os.get_terminal_size` on a pipe, `EBADF`,
+    `ESPIPE`, `ENOTEMPTY`) builds its `OSError` as those do, with the
+    message kept per errno, where it formatted the message through
+    Rust's error type, stripped its suffix and stored the fields one at
+    a time. `ESRCH` raises `ProcessLookupError`, as PEP 3151 maps it,
+    where it raised a plain `OSError`. A failing
+    `os.get_terminal_size` takes 2,691 instructions where it took 9,210
+    (6,222), and `shutil.get_terminal_size()`, which `argparse` calls
+    for each formatter, 32,074 where it took 40,945 (24,405).
   - Batch 123 (2026-12-20) is about regular expressions and new lists.
     `fnmatch` turns `*.py` into `(?s:.*\.py)\Z`, which the matcher ran
     as written: the repeat took the whole name and gave it back a

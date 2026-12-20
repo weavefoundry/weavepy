@@ -106,5 +106,58 @@ class FailedStat(unittest.TestCase):
             self.assertEqual(e.strerror, os.strerror(errno.ENOENT))
 
 
+@unittest.skipIf(os.name == "nt", "POSIX errno numbers and messages")
+class OtherErrnos(unittest.TestCase):
+    """Failures outside the file subclasses: the PEP 3151 class (or plain
+    OSError), args, errno, strerror and str() without a filename."""
+
+    def check(self, call, cls, code):
+        msg = os.strerror(code)
+        for _ in range(N // 10):
+            try:
+                call()
+            except OSError as e:
+                self.assertIs(type(e), cls)
+                self.assertEqual(e.errno, code)
+                self.assertEqual(e.strerror, msg)
+                self.assertEqual(e.args, (code, msg))
+                self.assertIsNone(e.filename)
+                self.assertIsNone(e.filename2)
+                self.assertEqual(str(e), f"[Errno {code}] {msg}")
+            else:
+                self.fail("no error")
+
+    def test_pipe_errors(self):
+        r, w = os.pipe()
+        try:
+            self.check(lambda: os.get_terminal_size(r), OSError, errno.ENOTTY)
+            self.check(lambda: os.lseek(r, 0, 0), OSError, errno.ESPIPE)
+        finally:
+            os.close(r)
+            os.close(w)
+        self.check(lambda: os.fstat(r), OSError, errno.EBADF)
+
+    def test_no_such_process(self):
+        # (Past every system's largest pid.)
+        pid = 2**22 + 12345
+        self.check(lambda: os.kill(pid, 0), ProcessLookupError, errno.ESRCH)
+
+    def test_directory_not_empty(self):
+        d = tempfile.mkdtemp()
+        f = os.path.join(d, "f")
+        open(f, "w").close()
+        try:
+            for _ in range(N // 10):
+                with self.assertRaises(OSError) as cm:
+                    os.rmdir(d)
+                e = cm.exception
+                self.assertIs(type(e), OSError)
+                self.assertEqual(e.errno, errno.ENOTEMPTY)
+                self.assertEqual(e.filename, d)
+        finally:
+            os.unlink(f)
+            os.rmdir(d)
+
+
 if __name__ == "__main__":
     unittest.main()

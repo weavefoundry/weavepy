@@ -170,6 +170,15 @@ pub(crate) struct CompiledCode {
     /// Each alternative's slice of `alt_reqs`.
     alt_ranges: Vec<(u32, u32)>,
     alt_reqs: Vec<Req>,
+    /// Each alternative's conditions as tables, when they allow (see
+    /// [`AltGate`]).
+    alt_gates: Vec<Option<AltGate>>,
+    /// Per code position, the index in `branch_gate_ranges` of the gates
+    /// of the `BRANCH` there, one an alternative, when every alternative
+    /// has one ([`NO_TABLE`] for none; see [`branch_gates`]).
+    branch_gates: Vec<u32>,
+    branch_gate_ranges: Vec<(u32, u32)>,
+    branch_gate_list: Vec<AltGate>,
     /// Per code position, the index in `branch_tables` of the Latin-1
     /// characters some alternative of the `BRANCH` there might start with
     /// ([`NO_TABLE`] for none; see [`branch_tables`]).
@@ -319,6 +328,17 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let quick_tables = quick_tables(&code, &table_of, &tables, &quick_ranges, &quick_tests);
     let (alt_of, alt_ranges, alt_reqs) = alternative_reqs(&code, &quick_of);
     let branch_needs = branch_needs(&code, &alt_of, &alt_ranges, &alt_reqs);
+    let alt_gates = alt_gates(
+        &code,
+        &table_of,
+        &tables,
+        &quick_tables,
+        &quick_of,
+        &alt_ranges,
+        &alt_reqs,
+    );
+    let (branch_gates, branch_gate_ranges, branch_gate_list) =
+        branch_gates(&code, &table_of, &tables, &alt_of, &alt_gates);
     let (branch_of, branch_tables) = branch_tables(&code, &alt_of, &alt_ranges, &alt_reqs);
     let marked_repeat = marked_repeats(&code);
     let single_test = single_char_bodies(&code, &quick_of);
@@ -341,6 +361,10 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         alt_of,
         alt_ranges,
         alt_reqs,
+        alt_gates,
+        branch_gates,
+        branch_gate_ranges,
+        branch_gate_list,
         branch_of,
         branch_tables,
         branch_few,
@@ -522,6 +546,9 @@ fn quick_asserts(code: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>, Vec<QuickTest>) {
 struct QuickTable {
     chars: [u64; 4],
     has_at: bool,
+    /// Whether every `AT` test is `\Z` (`AT_END_STRING`), which no
+    /// position before the end passes.
+    end_only: bool,
     exact: bool,
 }
 
@@ -534,6 +561,46 @@ fn quick_tables(
     ranges: &[(u32, u32)],
     tests: &[QuickTest],
 ) -> Vec<QuickTable> {
+    ranges
+        .iter()
+        .map(|&(from, to)| {
+            let mut q = QuickTable {
+                chars: [0; 4],
+                has_at: false,
+                end_only: true,
+                exact: true,
+            };
+            for t in &tests[from as usize..to as usize] {
+                match *t {
+                    QuickTest::At(code) => {
+                        q.has_at = true;
+                        q.end_only &= code == AT_END_STRING;
+                    }
+                    QuickTest::Char(first) => match first_table(code, table_of, tables, first) {
+                        Some(t) => {
+                            for (w, b) in q.chars.iter_mut().zip(t) {
+                                *w |= b;
+                            }
+                        }
+                        None => q.exact = false,
+                    },
+                }
+            }
+            q
+        })
+        .collect()
+}
+
+/// The Latin-1 characters that pass the character test `first`, as
+/// `Matcher::simple_can_start` tests one (the character sets' tables,
+/// `table_of` and `tables`, at hand); `None` for a test that doesn't
+/// evaluate cleanly, or none.
+fn first_table(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    first: TailFirst,
+) -> Option<[u64; 4]> {
     // Whether the set at `set` holds `ch`, through its table when it has
     // one.
     let in_set = |set: usize, ch: u32| -> Option<bool> {
@@ -544,43 +611,168 @@ fn quick_tables(
             _ => charset_checked(code, set, ch),
         }
     };
-    // As `Matcher::simple_can_start` tests a character.
-    let holds = |first: TailFirst, ch: u32| -> Option<bool> {
-        match first {
-            TailFirst::Literal(c) => Some(ch == c),
-            TailFirst::LiteralIgnore(c) => Some(lower_ascii(ch) == c),
-            TailFirst::LiteralUniIgnore(c) => Some(lower_unicode(ch) == c),
-            TailFirst::Set(set) => in_set(set, ch),
-            TailFirst::SetIgnore(set) => in_set(set, lower_ascii(ch)),
-            TailFirst::SetUniIgnore(set) => in_set(set, lower_unicode(ch)),
-            TailFirst::Any | TailFirst::Branch(_) => None,
+    let mut t = [0u64; 4];
+    for ch in 0..256u32 {
+        let hit = match first {
+            TailFirst::Literal(c) => ch == c,
+            TailFirst::LiteralIgnore(c) => lower_ascii(ch) == c,
+            TailFirst::LiteralUniIgnore(c) => lower_unicode(ch) == c,
+            TailFirst::Set(set) => in_set(set, ch)?,
+            TailFirst::SetIgnore(set) => in_set(set, lower_ascii(ch))?,
+            TailFirst::SetUniIgnore(set) => in_set(set, lower_unicode(ch))?,
+            TailFirst::Any | TailFirst::Branch(_) => return None,
+        };
+        if hit {
+            t[(ch >> 6) as usize] |= 1 << (ch & 63);
         }
+    }
+    Some(t)
+}
+
+/// A `BRANCH` alternative's conditions (see [`alternative_reqs`]) as two
+/// Latin-1 tables, when each is a test of the character at the position
+/// or of the one before it (a one-character lookbehind) that a quick
+/// table settles, the end of the string standing for a `\Z`: the
+/// characters the one at the position may be (`here`, any when `!tests_here`)
+/// and the one before it (`prev`, any when `!tests_prev`), and the
+/// verdicts with no character there (`at_end`, `at_beginning`).
+#[derive(Clone, Copy)]
+struct AltGate {
+    here: [u64; 4],
+    prev: [u64; 4],
+    tests_here: bool,
+    tests_prev: bool,
+    at_end: bool,
+    at_beginning: bool,
+}
+
+/// The [`AltGate`] of each alternative `ranges` slices out of `reqs`
+/// (`None` for one whose conditions aren't all of that kind).
+fn alt_gates(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    quick_tables: &[QuickTable],
+    quick_of: &[u32],
+    ranges: &[(u32, u32)],
+    reqs: &[Req],
+) -> Vec<Option<AltGate>> {
+    let gate = |list: &[Req]| -> Option<AltGate> {
+        let mut g = AltGate {
+            here: [u64::MAX; 4],
+            prev: [u64::MAX; 4],
+            tests_here: false,
+            tests_prev: false,
+            at_end: true,
+            at_beginning: true,
+        };
+        let and = |dst: &mut [u64; 4], src: [u64; 4], negate: bool| {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d &= if negate { !s } else { s };
+            }
+        };
+        for &r in list {
+            match r {
+                Req::Char(first) => {
+                    and(
+                        &mut g.here,
+                        first_table(code, table_of, tables, first)?,
+                        false,
+                    );
+                    g.tests_here = true;
+                    // (No character there to test.)
+                    g.at_end = false;
+                }
+                Req::Assert { body, back, negate } => {
+                    let q = quick_tables.get(*quick_of.get(body as usize)? as usize)?;
+                    if !q.exact || !q.end_only {
+                        return None;
+                    }
+                    match back {
+                        // Before the end only its character tests can
+                        // pass; at the end only its `\Z`.
+                        0 => {
+                            and(&mut g.here, q.chars, negate);
+                            g.tests_here = true;
+                            g.at_end &= q.has_at != negate;
+                        }
+                        // The character before the position is never at
+                        // the end; with none, the assertion fails.
+                        1 => {
+                            and(&mut g.prev, q.chars, negate);
+                            g.tests_prev = true;
+                            g.at_beginning &= negate;
+                        }
+                        _ => return None,
+                    }
+                }
+                Req::Branch(_) => return None,
+            }
+        }
+        Some(g)
     };
     ranges
         .iter()
-        .map(|&(from, to)| {
-            let mut q = QuickTable {
-                chars: [0; 4],
-                has_at: false,
-                exact: true,
-            };
-            for t in &tests[from as usize..to as usize] {
-                match *t {
-                    QuickTest::At(_) => q.has_at = true,
-                    QuickTest::Char(first) => {
-                        for ch in 0..256u32 {
-                            match holds(first, ch) {
-                                Some(true) => q.chars[(ch >> 6) as usize] |= 1 << (ch & 63),
-                                Some(false) => {}
-                                None => q.exact = false,
-                            }
-                        }
-                    }
-                }
-            }
-            q
-        })
+        .map(|&(from, to)| gate(&reqs[from as usize..to as usize]))
         .collect()
+}
+
+/// [`CompiledCode::branch_gates`]: for each word of `code` equal to
+/// `BRANCH` (data as well as ops: the matcher consults real ones only)
+/// whose alternatives each have an [`AltGate`], those gates in order, as
+/// `Matcher::branch_can_start` tries the alternatives. An alternative
+/// with no conditions of its own takes the gate of the character its
+/// first op needs, or one that always holds.
+fn branch_gates(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    alt_of: &[u32],
+    alt_gates: &[Option<AltGate>],
+) -> (Vec<u32>, Vec<(u32, u32)>, Vec<AltGate>) {
+    let open = AltGate {
+        here: [u64::MAX; 4],
+        prev: [u64::MAX; 4],
+        tests_here: false,
+        tests_prev: false,
+        at_end: true,
+        at_beginning: true,
+    };
+    let gates_of = |op: usize| -> Option<Vec<AltGate>> {
+        let mut out = Vec::new();
+        let mut alt = op + 1;
+        while *code.get(alt)? != 0 {
+            let gate = match alt_of.get(alt + 1) {
+                Some(&at) if at != NO_TABLE => (*alt_gates.get(at as usize)?)?,
+                _ => match Matcher::<u8>::simple_first_or_none(code, alt + 1)? {
+                    TailFirst::Any => open,
+                    first => AltGate {
+                        here: first_table(code, table_of, tables, first)?,
+                        tests_here: true,
+                        at_end: false,
+                        ..open
+                    },
+                },
+            };
+            out.push(gate);
+            alt += *code.get(alt)? as usize;
+        }
+        Some(out)
+    };
+    let mut of = vec![NO_TABLE; code.len()];
+    let mut ranges = Vec::new();
+    let mut list = Vec::new();
+    for (op, &word) in code.iter().enumerate() {
+        if word != OP_BRANCH {
+            continue;
+        }
+        if let Some(gates) = gates_of(op) {
+            of[op] = ranges.len() as u32;
+            ranges.push((list.len() as u32, (list.len() + gates.len()) as u32));
+            list.extend(gates);
+        }
+    }
+    (of, ranges, list)
 }
 
 /// [`CompiledCode::branch_needs`]: for each word of `code` equal to
@@ -608,7 +800,7 @@ fn branch_needs(
                 None => {
                     code.get(alt + 1)?;
                     !matches!(
-                        Matcher::<u8>::simple_first_checked(code, alt + 1)?,
+                        Matcher::<u8>::simple_first_or_none(code, alt + 1)?,
                         TailFirst::Any
                     )
                 }
@@ -2106,7 +2298,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
 
     /// [`Self::simple_first`]'s requirement, reading `code` checked (for
     /// [`branch_needs`], which asks at data words too).
-    fn simple_first_checked(code: &[u32], mut tail: usize) -> Option<TailFirst> {
+    fn simple_first_or_none(code: &[u32], mut tail: usize) -> Option<TailFirst> {
         loop {
             match *code.get(tail)? {
                 OP_MARK => tail += 2,
@@ -2208,11 +2400,38 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                 }
             }
         }
+        // Its alternatives' gates, while each settles.
+        let cc = self.cc;
+        if let Some(&g) = cc.branch_gates.get(op) {
+            if g != NO_TABLE {
+                let (from, to) = cc.branch_gate_ranges[g as usize];
+                let mut verdict = Some(false);
+                for gate in &cc.branch_gate_list[from as usize..to as usize] {
+                    match self.gate_holds(gate, pos) {
+                        Some(false) => {}
+                        v => {
+                            verdict = v;
+                            break;
+                        }
+                    }
+                }
+                if let Some(v) = verdict {
+                    debug_assert_eq!(v, self.branch_can_start_walk(op, pos), "branch {op}");
+                    return v;
+                }
+            }
+        }
+        self.branch_can_start_walk(op, pos)
+    }
+
+    /// [`Self::branch_can_start`] past its table, by each alternative's
+    /// conditions.
+    fn branch_can_start_walk(&self, op: usize, pos: usize) -> bool {
         let code = self.code;
         let mut alt = op + 1;
         while code[alt] != 0 {
-            let can = match self.alt_reqs(alt + 1) {
-                Some(reqs) => reqs.iter().all(|&r| self.req_holds(r, pos)),
+            let can = match self.alt_reqs_at(alt + 1) {
+                Some(at) => self.alt_holds(at, pos),
                 None => self.simple_can_start(Self::simple_first(code, alt + 1).0, pos),
             };
             if can {
@@ -2228,10 +2447,74 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     /// loop).
     #[inline(never)]
     fn alternative_can_start(&self, body: usize, pos: usize) -> bool {
-        match self.alt_reqs(body) {
-            Some(reqs) => reqs.iter().all(|&r| self.req_holds(r, pos)),
+        match self.alt_reqs_at(body) {
+            Some(at) => self.alt_holds(at, pos),
             None => self.can_start(self.tail_first(body), pos),
         }
+    }
+
+    /// The index in `alt_ranges` of the conditions of the alternative
+    /// whose body starts at `body` (see [`alternative_reqs`]).
+    #[inline(always)]
+    fn alt_reqs_at(&self, body: usize) -> Option<usize> {
+        let at = *self.cc.alt_of.get(body)?;
+        (at != NO_TABLE).then_some(at as usize)
+    }
+
+    /// Whether the conditions at `at` in `alt_ranges` hold at `pos`: by
+    /// their [`AltGate`] for Latin-1 characters, else one by one.
+    #[inline(always)]
+    fn alt_holds(&self, at: usize, pos: usize) -> bool {
+        let cc = self.cc;
+        if let Some(g) = &cc.alt_gates[at] {
+            if let Some(v) = self.gate_holds(g, pos) {
+                debug_assert_eq!(v, self.alt_holds_walk(at, pos), "alt gate {at} at {pos}");
+                return v;
+            }
+        }
+        self.alt_holds_walk(at, pos)
+    }
+
+    /// [`Self::alt_holds`] by testing each condition.
+    fn alt_holds_walk(&self, at: usize, pos: usize) -> bool {
+        let cc = self.cc;
+        let (from, to) = cc.alt_ranges[at];
+        cc.alt_reqs[from as usize..to as usize]
+            .iter()
+            .all(|&r| self.req_holds(r, pos))
+    }
+
+    /// `g`'s verdict at `pos`; `None` for a character past Latin-1.
+    #[inline(always)]
+    fn gate_holds(&self, g: &AltGate, pos: usize) -> Option<bool> {
+        let bit = |t: &[u64; 4], ch: u32| t[(ch >> 6) as usize] & (1 << (ch & 63)) != 0;
+        if g.tests_here {
+            if pos < self.end {
+                let ch = cu(self.s[pos]);
+                if ch >= 256 {
+                    return None;
+                }
+                if !bit(&g.here, ch) {
+                    return Some(false);
+                }
+            } else if !g.at_end {
+                return Some(false);
+            }
+        }
+        if g.tests_prev {
+            if pos > self.beginning {
+                let ch = cu(self.s[pos - 1]);
+                if ch >= 256 {
+                    return None;
+                }
+                if !bit(&g.prev, ch) {
+                    return Some(false);
+                }
+            } else if !g.at_beginning {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// The conditions of the alternative whose body starts at `body` (see
@@ -2285,6 +2568,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                 }
                 return Some(
                     q.has_at
+                        && !q.end_only
                         && cc.quick_tests[from as usize..to as usize]
                             .iter()
                             .any(|t| matches!(*t, QuickTest::At(code) if self.at(pos, code))),

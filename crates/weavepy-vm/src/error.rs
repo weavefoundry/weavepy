@@ -992,6 +992,9 @@ pub fn io_error_to_py_named2(
         Some(n) if n == libc::ECONNABORTED => connection_aborted_error(message),
         Some(n) if n == libc::EPIPE || crate::is_eshutdown(n) => broken_pipe_error(message),
         Some(n) if n == libc::ECHILD => child_process_error(message),
+        Some(n) if n == libc::ESRCH => {
+            RuntimeError::PyException(PyException::from_builtin("ProcessLookupError", message))
+        }
         Some(n) if n == libc::EEXIST => file_exists_error(message),
         Some(n) if n == libc::ENOENT => file_not_found_error(message),
         Some(n) if n == libc::EACCES || n == libc::EPERM => permission_error(message),
@@ -1095,12 +1098,12 @@ fn strerror_text(errno: i32) -> Object {
     text
 }
 
-/// The `OSError` of a failed syscall whose errno names one of the
-/// common file subclasses, built with all of its fields in one step:
-/// `args == (errno, strerror)`, then `errno`, `strerror` and the
-/// filenames, the order the general path stores them in. `None` for
-/// any other errno (and for a second filename without a first), which
-/// takes the general path.
+/// The `OSError` of a failed syscall, of the subclass its errno names
+/// (PEP 3151, as the general path maps them), built with all of its
+/// fields in one step: `args == (errno, strerror)`, then `errno`,
+/// `strerror` and the filenames, the order the general path stores them
+/// in. `None` for a second filename without a first, which takes the
+/// general path.
 #[cfg(not(windows))]
 fn os_error_quick(
     errno: i32,
@@ -1120,8 +1123,31 @@ fn os_error_quick(
         bt.file_exists_error.clone()
     } else if errno == libc::EACCES || errno == libc::EPERM {
         bt.permission_error.clone()
+    } else if errno == libc::EAGAIN
+        || errno == libc::EWOULDBLOCK
+        || errno == libc::EINPROGRESS
+        || errno == libc::EALREADY
+    {
+        bt.blocking_io_error.clone()
+    } else if errno == libc::EINTR {
+        bt.interrupted_error.clone()
+    } else if errno == libc::ECONNREFUSED {
+        bt.connection_refused_error.clone()
+    } else if errno == libc::ECONNRESET {
+        bt.connection_reset_error.clone()
+    } else if errno == libc::ECONNABORTED {
+        bt.connection_aborted_error.clone()
+    } else if errno == libc::EPIPE || crate::is_eshutdown(errno) {
+        bt.broken_pipe_error.clone()
+    } else if errno == libc::ECHILD {
+        bt.child_process_error.clone()
+    } else if errno == libc::ESRCH {
+        bt.process_lookup_error.clone()
+    } else if errno == libc::ETIMEDOUT {
+        bt.timeout_error.clone()
     } else {
-        return None;
+        // (Every other errno: the general path's `OSError` too.)
+        bt.os_error.clone()
     };
     let strerror = strerror_text(errno);
     let code = Object::Int(i64::from(errno));
