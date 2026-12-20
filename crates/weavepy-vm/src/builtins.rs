@@ -555,6 +555,17 @@ pub(crate) fn seq_item(seq: &Object, i: &Object) -> Option<Result<Object, Runtim
             Some(Ok(xs[at(xs.len())?].clone()))
         }
         Object::Tuple(t) => Some(Ok(t[at(t.len())?].clone())),
+        // (`s.__getitem__(i)` and `b.__getitem__(i)`, whose method is this
+        // step's too; `seq[i]` doesn't come here.)
+        Object::Str(s) => {
+            let i = if *i < 0 {
+                *i + crate::object::str_char_len(s) as i64
+            } else {
+                *i
+            };
+            crate::object::str_item_at(s, usize::try_from(i).ok()?).map(Ok)
+        }
+        Object::Bytes(b) => Some(Ok(Object::Int(i64::from(b[at(b.len())?])))),
         _ => None,
     }
 }
@@ -595,8 +606,12 @@ fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
             crate::leaf_builtins::register_fast(b, iter_next_fast);
         }
     }
-    // A list's or tuple's item by a machine int.
-    if let (Object::List(_) | Object::Tuple(_), Some(Object::Builtin(b))) = (obj, &found) {
+    // A list's, tuple's, string's or bytes object's item by a machine int.
+    if let (
+        Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_),
+        Some(Object::Builtin(b)),
+    ) = (obj, &found)
+    {
         if name == "__getitem__" {
             crate::leaf_builtins::register_fast(b, seq_getitem_fast);
         }
@@ -1694,6 +1709,14 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     };
     match index {
+        // (A string's slice from its own text, where the copy below made
+        // every character a string first.)
+        Object::Slice(sl) if matches!(recv, Object::Str(_)) => {
+            let Object::Str(text) = recv else {
+                unreachable!("matched above")
+            };
+            crate::str_subscript_slice(text, sl)
+        }
         Object::Slice(s) => {
             let seq = as_seq(recv);
             let sliced = crate::slice_seq(&seq, s)?;
@@ -1726,6 +1749,14 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
             // wording ('abc'.__getitem__('def') — "string indices must be
             // integers, not 'str'", CPython unicode_subscript); a real
             // `__index__` that raises propagates its own error.
+            // (An int past a machine word indexes nothing: CPython's
+            // `IndexError`, where the coercion's overflow would say
+            // `OverflowError`.)
+            if matches!(index, Object::Long(_)) {
+                return Err(crate::error::index_error(
+                    "cannot fit 'int' into an index-sized integer",
+                ));
+            }
             let i = match try_coerce_index_i64(index) {
                 Some(res) => res?,
                 None => {
@@ -1750,6 +1781,45 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
                     }));
                 }
             };
+            // The item itself, where the copy below made the whole
+            // sequence an item list first (a string's every character a
+            // string of its own: 4,749 instructions a call for a short
+            // string against CPython's 890, and linear in its length).
+            match recv {
+                Object::Str(text) => {
+                    let ch = if i >= 0 {
+                        crate::object::str_item_at(text, i as usize)
+                    } else {
+                        let n = crate::object::str_char_len(text);
+                        let idx = crate::normalize_index_msg(i, n, "string index out of range")?;
+                        crate::object::str_item_at(text, idx)
+                    };
+                    return ch
+                        .ok_or_else(|| crate::error::index_error("string index out of range"));
+                }
+                Object::List(items) => {
+                    let items = items.borrow();
+                    let idx =
+                        crate::normalize_index_msg(i, items.len(), "list index out of range")?;
+                    return Ok(items[idx].clone());
+                }
+                Object::Tuple(items) => {
+                    let idx =
+                        crate::normalize_index_msg(i, items.len(), "tuple index out of range")?;
+                    return Ok(items[idx].clone());
+                }
+                Object::Bytes(b) => {
+                    let idx = crate::normalize_index_msg(i, b.len(), "index out of range")?;
+                    return Ok(Object::Int(i64::from(b[idx])));
+                }
+                Object::ByteArray(b) => {
+                    let b = b.borrow();
+                    let idx =
+                        crate::normalize_index_msg(i, b.len(), "bytearray index out of range")?;
+                    return Ok(Object::Int(i64::from(b[idx])));
+                }
+                _ => {}
+            }
             let seq = as_seq(recv);
             // Match CPython's per-type `IndexError` text (`sq_item` wrappers);
             // `bytes` (and any fallback) stays bare `"index out of range"`.

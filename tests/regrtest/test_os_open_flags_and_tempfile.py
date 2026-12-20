@@ -76,10 +76,12 @@ class TempfileTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "anonymous files")
     def test_temporary_file_is_anonymous(self):
-        before = set(os.listdir(tempfile.gettempdir()))
-        with tempfile.TemporaryFile() as f:
-            self.assertIsInstance(f.name, int)
-            self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before, set())
+        # (A directory of its own: tests running alongside make and
+        # remove files in the shared one.)
+        with tempfile.TemporaryDirectory() as d:
+            with tempfile.TemporaryFile(dir=d) as f:
+                self.assertIsInstance(f.name, int)
+                self.assertEqual(os.listdir(d), [])
 
     def test_named_temporary_file(self):
         for _ in range(100):

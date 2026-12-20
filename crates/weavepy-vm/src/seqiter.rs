@@ -3310,6 +3310,111 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
     Some((src_step(a)?, src_step(b)?))
 }
 
+/// `next(it)`'s item when the iterator is a plain sequence cursor (a
+/// list's, a tuple's, a range's, a string's) or an `enumerate` over one,
+/// with an item left, stepped past; `None`, nothing changed, otherwise.
+/// The frame JIT's leaf `next` lane takes these ahead of the general
+/// leaf call's shapes.
+#[inline(always)]
+pub(crate) fn iter_quick_next(cur: &mut PyIterator) -> Option<Object> {
+    if let Some(v) = cur.pure_next() {
+        return Some(v);
+    }
+    iter_quick_next_rest(cur)
+}
+
+/// `next(it)`'s item for a native adapter of a kind whose step usually
+/// runs no code (a `zip`, a `chain`, an `islice`, a `count`, a `filter`
+/// and the `itertools` state machines), stepped as `next_fast` steps it;
+/// `None`, nothing consumed, for any other kind or a step that needs the
+/// general call (the kind is tested first: a `map`'s callback, say, would
+/// have its quiet-step tests run twice).
+#[inline]
+pub(crate) fn lazy_quick_next(l: &PyLazyIter) -> Option<Object> {
+    if !lazy_quick_kind(l) {
+        return None;
+    }
+    lazy_hot_next(l).or_else(|| lazy_pure_next(l).flatten())
+}
+
+/// Whether `l` is of a kind [`lazy_quick_next`] steps.
+#[inline(always)]
+pub(crate) fn lazy_quick_kind(l: &PyLazyIter) -> bool {
+    // SAFETY: a read of the kind that runs no code.
+    matches!(
+        unsafe { l.state.peek() },
+        Some(
+            LazyIterKind::Zip { .. }
+                | LazyIterKind::Islice { .. }
+                | LazyIterKind::Chain { .. }
+                | LazyIterKind::Count { .. }
+                | LazyIterKind::Cycle { .. }
+                | LazyIterKind::Filter { .. }
+                | LazyIterKind::Compress { .. }
+                | LazyIterKind::Repeat { .. }
+                | LazyIterKind::Product { .. }
+                | LazyIterKind::Permutations { .. }
+                | LazyIterKind::Combinations { .. }
+                | LazyIterKind::Cwr { .. }
+        )
+    )
+}
+
+/// Whether `c` is an iterator of a kind [`iter_quick_next`] steps.
+#[inline(always)]
+pub(crate) fn iter_quick_kind(c: &RefCell<PyIterator>) -> bool {
+    // SAFETY: a read of the variant that runs no code.
+    matches!(
+        unsafe { c.peek() },
+        Some(
+            PyIterator::List { owner: None, .. }
+                | PyIterator::Tuple { .. }
+                | PyIterator::Range { .. }
+                | PyIterator::Str { .. }
+                | PyIterator::Enumerate { .. }
+                | PyIterator::DictKeys { odict: None, .. }
+        )
+    )
+}
+
+/// [`iter_quick_next`] past the cursors `pure_next` steps.
+#[inline(never)]
+fn iter_quick_next_rest(cur: &mut PyIterator) -> Option<Object> {
+    match cur {
+        PyIterator::Str { s, index } => crate::object::str_cursor_step(s, index),
+        PyIterator::Enumerate { .. } => enumerate_quick_next(cur),
+        // (A plain dict's iterator past its first step, its dict
+        // unchanged, as `next_fast` steps it.)
+        PyIterator::DictKeys { odict: None, .. } => {
+            let v = cur.pure_peek()?;
+            cur.pure_skip();
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// `next(enumerate(xs))` over a plain cursor with an item left: its index
+/// and item (the general call cost a step some 1,500 instructions against
+/// CPython's 400). `None`, nothing changed, otherwise (the end is the
+/// full call's).
+fn enumerate_quick_next(cur: &mut PyIterator) -> Option<Object> {
+    let PyIterator::Enumerate {
+        inner,
+        count,
+        count_big: None,
+    } = cur
+    else {
+        return None;
+    };
+    let next = count.checked_add(1)?;
+    // SAFETY: the source's own cell, distinct from the enumerate's; its
+    // step runs no code.
+    let v = unsafe { inner.peek_mut() }?.pure_next()?;
+    let i = std::mem::replace(count, next);
+    Some(Object::new_tuple_array([Object::Int(i), v]))
+}
+
 /// `next(it[, default])`'s fast half: the next item of a plain sequence
 /// cursor or a native adapter that steps without running code. `None`
 /// (nothing consumed) for anything else, an exhausted iterator included,
@@ -3327,6 +3432,11 @@ pub(crate) fn next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
                 Some(v) => {
                     cursor.pure_skip();
                     v
+                }
+                // `next(enumerate(xs))` over a plain cursor (see
+                // `iter_quick_next`).
+                None if matches!(cursor, PyIterator::Enumerate { .. }) => {
+                    enumerate_quick_next(cursor)?
                 }
                 // A dict's or dict view's iterator, stepped as `for`
                 // steps it (`next(iter(d))`, the first key): any change of
@@ -6626,6 +6736,32 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
     }
     match st {
         LazyIterKind::Chain { source, active } => chain_pure_next(source, active).map(Some),
+        // `next(filter(None, xs))`: the next item of a plain sequence
+        // cursor whose truth is plain data, the false ones skipped in
+        // place (a step went through the general call, some 1,300
+        // instructions against CPython's 330). Its end, and an item whose
+        // truth could run code, take the general step.
+        LazyIterKind::Filter { func, source } => {
+            let plain = match &*func {
+                Object::None => true,
+                Object::Type(t) => Rc::ptr_eq(t, &builtin_types().bool_),
+                _ => false,
+            };
+            let (true, Object::Iter(c)) = (plain, &*source) else {
+                return None;
+            };
+            // SAFETY: a view that runs no code (the items skipped are
+            // the sequence's, which holds them still) and ends here.
+            let (xs, i) = (unsafe { c.peek_mut() }).and_then(seq_cursor)?;
+            while let Some(v) = xs.get(*i) {
+                let keep = scalar_truth(v)?;
+                *i += 1;
+                if keep {
+                    return Some(Some(crate::clone_hot(v)));
+                }
+            }
+            None
+        }
         // `compress` over two distinct plain sequence cursors: the data
         // items whose selector is a plain bool, int or `None`, skipped or
         // taken in place (a dropped item is the sequence's too). Either

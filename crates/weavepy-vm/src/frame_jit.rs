@@ -7214,9 +7214,10 @@ unsafe fn lazy_gen_left(
     }
 }
 
-/// A `next(gen)` (`argc` 1, `default` false), `next(gen, default)`
-/// (`default`) or `gen.send(v)` (`send`) `CALL` at `pc`, its operands
-/// from `start`, resumed lazily ([`lazy_gen_resume`]): `0` with the
+/// A `next(gen)` (`argc` 1, `default` false, `nops` 3; `gen.__next__()`,
+/// `nops` 2), `next(gen, default)` (`default`) or `gen.send(v)` (`send`)
+/// `CALL` at `pc`, its operands from `start`, resumed lazily
+/// ([`lazy_gen_resume`]): `0` with the
 /// result at `start`, `RAISED` for an exhausted generator's
 /// `StopIteration`, `RELOAD` for whatever the switch went on with, and
 /// `None` declined untouched.
@@ -7232,6 +7233,7 @@ unsafe fn lazy_call_resume(
     start: usize,
     default: bool,
     send: bool,
+    nops: usize,
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
@@ -7251,7 +7253,7 @@ unsafe fn lazy_call_resume(
         } else {
             (
                 std::ptr::null_mut(),
-                LazyOps::Release(base.add(start), 3),
+                LazyOps::Release(base.add(start), nops),
                 crate::GEN_NEXT_CALL,
             )
         };
@@ -7446,7 +7448,7 @@ pub(crate) unsafe fn core_lazy_resume(
                 let Some(g) = g else {
                     return CoreLazy::Declined;
                 };
-                match lazy_call_resume(st, g, pc, start, default, send) {
+                match lazy_call_resume(st, g, pc, start, default, send, 3) {
                     None => CoreLazy::Declined,
                     Some(0) => CoreLazy::Next {
                         len: st.len,
@@ -15095,10 +15097,14 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                     .get(s.pc as usize)
                     .and_then(|i| code.names.get(i.arg as usize))
                     .map_or("", |n| n.as_str());
-                // (`gen.close()` likewise: see `h_call`'s lane.)
-                if name == "send" || name == "close" {
+                // (`gen.close()` likewise: see `h_call`'s lane; and a
+                // generator's `gen.__next__()`, see `gen_next_here`.)
+                let next = name == "__next__" && matches!(r, Object::Generator(_));
+                if name == "send" || name == "close" || next {
                     let coro = matches!(r, Object::Coroutine(_));
-                    let f = if name == "send" {
+                    let f = if next {
+                        crate::gen_next_unbound()
+                    } else if name == "send" {
                         crate::gen_send_unbound(coro)
                     } else {
                         crate::gen_close_unbound(coro)
@@ -15272,12 +15278,33 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             // A descriptor written in Python (the load above runs no
             // code): its `__get__`, called directly. (The receiver's
             // extra count goes first: the call may release it for good.)
-            if recv.is_some() {
+            let instance = recv.is_some();
+            if instance {
                 drop(recv);
                 if let Some(r) = method_descr(st, s) {
                     if r != CALL_DECLINED {
                         return r;
                     }
+                }
+            }
+            // A builtin value's slot wrapper (`s.__hash__()`,
+            // `xs.__iter__()`): the kind's wrapper with the value in the
+            // self slot, kept as the site's stream method, where the load
+            // left for the core loop, which built the miss's error to
+            // rescue it (6,000 to 12,000 instructions a call).
+            if let (Some(t), false) = (stream_tag, instance) {
+                let code = &*s.code;
+                if let Some(f) = code
+                    .instructions
+                    .get(s.pc as usize)
+                    .and_then(|i| code.names.get(i.arg as usize))
+                    .and_then(|name| crate::value_slot_wrapper(&*top, name))
+                {
+                    s.stream = Some((t, f.clone()));
+                    let recv = top.read();
+                    top.write(f);
+                    (*st).stack.add(s.len as usize).write(recv);
+                    return 0;
                 }
             }
             return left(st, s.pc, s.last, s.len as usize);
@@ -24826,7 +24853,70 @@ unsafe extern "C" fn h_call_site(
                 }
             }
         }
+        if argc == 0
+            && (matches!(&*at.add(1), Object::Generator(_))
+                || matches!(callee, Object::BoundMethod(_)))
+        {
+            let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+            if let Some(r) = gen_next_here(st, pc, len as usize - 2) {
+                return r;
+            }
+        }
         h_call(st, code, ext, pc_argc & u64::from(u32::MAX), len)
+    }
+}
+
+/// `g.__next__()` at a `CALL` with its two operands from `start`: the
+/// unbound method with the generator in the self slot (the method form
+/// `gen.__next__` loads, see `crate::core_gen_method`), or a bound
+/// `__next__` (`nxt = gen.__next__; nxt()`) with an empty one. The
+/// generator steps as `next(g)` steps it; the bound method went through
+/// the general call, its body run by the core loop, 3,400 to 3,950
+/// instructions an item against CPython's 760 to 970. `None` touched
+/// nothing.
+#[inline(never)]
+unsafe fn gen_next_here(st: *mut State, pc: usize, start: usize) -> Option<u32> {
+    use crate::gen_fast::GenNext;
+    // SAFETY: the caller's contract: two operand slots from `start`.
+    unsafe {
+        let s = &mut *st;
+        let base = s.stack.add(start);
+        let g = match (&*base, &*base.add(1)) {
+            (Object::Builtin(b), Object::Generator(g)) if b.name == ".u.gen_next" => g,
+            (Object::BoundMethod(bm), Object::Unbound) if matches!(&bm.function, Object::Builtin(b) if b.name == ".gen_next") =>
+            {
+                let Object::Generator(g) = &bm.receiver else {
+                    return None;
+                };
+                g
+            }
+            _ => return None,
+        };
+        if !Interpreter::core_drops_plain() {
+            return None;
+        }
+        let interp = &mut *s.interp.cast_mut();
+        match interp.gen_native_next(g, s.snap_gen, s.maybe_dead, s.depth_cell, 0) {
+            GenNext::Yielded(v) => {
+                crate::release_run(base, 2);
+                base.write(v);
+                s.len = start + 1;
+                Some(0)
+            }
+            // `StopIteration(value)`.
+            GenNext::Exhausted(v) => {
+                crate::release_run(base, 2);
+                s.len = start;
+                s.pc = pc + 1;
+                s.err = Some(crate::error::stop_iteration_with(v));
+                Some(RAISED)
+            }
+            // A compiled body runs lazily from here, as `next(g)`'s does.
+            GenNext::Declined | GenNext::Partial if !s.sw.is_null() => {
+                lazy_call_resume(s, g, pc, start, false, false, 2)
+            }
+            GenNext::Declined | GenNext::Partial => None,
+        }
     }
 }
 
@@ -26688,7 +26778,7 @@ unsafe extern "C" fn h_call(
                 send_receiver(&*base.add(start), &*base.add(start + 1)),
                 Interpreter::core_drops_plain(),
             ) {
-                if let Some(r) = lazy_call_resume(st, g, pc, start, false, true) {
+                if let Some(r) = lazy_call_resume(st, g, pc, start, false, true, 3) {
                     return r;
                 }
             }
@@ -26760,7 +26850,7 @@ unsafe extern "C" fn h_call(
                     }
                     crate::gen_fast::GenNext::Declined | crate::gen_fast::GenNext::Partial => {
                         // A compiled body runs lazily from here.
-                        if let Some(r) = lazy_call_resume(st, g, pc, start, false, false) {
+                        if let Some(r) = lazy_call_resume(st, g, pc, start, false, false, 3) {
                             return r;
                         }
                     }
@@ -26814,7 +26904,7 @@ unsafe extern "C" fn h_call(
                     }
                     crate::gen_fast::GenNext::Declined | crate::gen_fast::GenNext::Partial => {
                         // A compiled body runs lazily from here.
-                        if let Some(r) = lazy_call_resume(st, g, pc, start, true, false) {
+                        if let Some(r) = lazy_call_resume(st, g, pc, start, true, false, 3) {
                             return r;
                         }
                     }
@@ -27758,6 +27848,72 @@ unsafe fn call_leaf_in_place(
             }
         }
         None
+    }
+}
+
+/// `CALL` of the global `next` with one argument (see [`h_site_leaf`]): a
+/// plain sequence cursor's, an `enumerate`'s or a quiet native adapter's
+/// item in place first (see [`next_quick_lane`]), ahead of the leaf
+/// call's shapes (some 80 instructions of every such step), in a helper
+/// of its own so that no other builtin's site pays for the test; anything
+/// else goes on to `h_site_leaf`.
+unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_leaf`'s; a one-argument `CALL` has three operands.
+    unsafe {
+        let c = &*site;
+        // (The kinds the lane steps, tested here: any other iterator goes
+        // on at the cost of these few tests.)
+        let quick = match &*(*st).stack.add(c.len as usize - 1) {
+            Object::Iter(it) => crate::seqiter::iter_quick_kind(it),
+            Object::LazyIter(l) => crate::seqiter::lazy_quick_kind(l),
+            _ => false,
+        };
+        if quick
+            && !(*st).sw.is_null()
+            && next_quick_lane(&mut *st, &*c.site.cast::<BuiltinSite>(), c.len as usize - 3)
+        {
+            if c.last != NO_LAST {
+                (*st).last = c.last as usize;
+            }
+            return call_status(st, c, 0);
+        }
+        h_site_leaf(st, site)
+    }
+}
+
+/// `next(it)` at a leaf `next` site, its three operands from `start`, of a
+/// native iterator `crate::seqiter::iter_quick_next` steps or a native
+/// adapter whose step runs no code: the item in place and `true`, or
+/// `false` with nothing touched.
+///
+/// # Safety
+///
+/// As `call_leaf_in_place`'s.
+#[inline(never)]
+unsafe fn next_quick_lane(s: &mut State, site: &BuiltinSite, start: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = s.stack;
+        let (Object::Builtin(b), Object::Unbound) = (&*base.add(start), &*base.add(start + 1))
+        else {
+            return false;
+        };
+        if !std::ptr::eq(Rc::as_ptr(b), site.f) || s.sw.is_null() {
+            return false;
+        }
+        let v = match &*base.add(start + 2) {
+            Object::Iter(c) => c.peek_mut().and_then(crate::seqiter::iter_quick_next),
+            // (A native adapter's step that runs no code: `next_fast`'s.)
+            Object::LazyIter(l) => crate::seqiter::lazy_quick_next(l),
+            _ => None,
+        };
+        let Some(v) = v else {
+            return false;
+        };
+        crate::release_operands(&*s.interp, base.add(start), 3);
+        base.add(start).write(v);
+        s.len = start + 1;
+        true
     }
 }
 
@@ -43004,6 +43160,14 @@ impl<'a> Lower<'a> {
         let helper = match kind {
             None => h_site_native as *const () as usize,
             Some(_) if kernel.is_some() => h_site_kernel as *const () as usize,
+            // (`next(it)`: its own helper, see `h_call_next`.)
+            Some(LeafKind::Fast(fast))
+                if in_core
+                    && argc == 1
+                    && std::ptr::eq(fast as *const (), crate::seqiter::next_fast as *const ()) =>
+            {
+                h_site_next as *const () as usize
+            }
             Some(_) if in_core => h_site_leaf as *const () as usize,
             Some(_) => return None,
         };

@@ -53263,6 +53263,16 @@ impl Interpreter {
                     // iterable).
                     return Ok(self.maybe_bind(obj, method));
                 }
+                // A builtin value's slot wrapper (`s.__hash__`,
+                // `xs.__iter__`), bound as `load_attr_finish`'s rescue
+                // binds it, without the error it would rescue (some 900
+                // instructions of formatting and building).
+                if let Some(f) = value_slot_wrapper(obj, name) {
+                    return Ok(Object::BoundMethod(Rc::new(BoundMethod::new(
+                        obj.clone(),
+                        f,
+                    ))));
+                }
                 Err(attribute_error(format!(
                     "'{}' object has no attribute '{}'",
                     obj.type_name(),
@@ -75467,7 +75477,10 @@ impl Interpreter {
                                 }
                                 self.gen_method_close(&receiver)
                             }
-                            ".u.gen_next" => self.gen_method_send(&receiver, Object::None),
+                            ".u.gen_next" => {
+                                gen_next_arity(rest.len())?;
+                                self.gen_method_send(&receiver, Object::None)
+                            }
                             ".u.gen_iter" => {
                                 if matches!(receiver, Object::Coroutine(_)) {
                                     Ok(make_coroutine_wrapper(&receiver))
@@ -76717,6 +76730,7 @@ impl Interpreter {
                             return self.gen_method_close(&bm.receiver);
                         }
                         ".gen_next" => {
+                            gen_next_arity(args.len())?;
                             return self.gen_method_send(&bm.receiver, Object::None);
                         }
                         ".gen_iter" => {
@@ -98200,6 +98214,41 @@ pub(crate) fn builtin_slot_wrapper(ty: &Rc<TypeObject>, name: &str) -> Option<Ob
     builtin_slot_wrapper_walk(ty, name)
 }
 
+/// The slot wrapper (a builtin or function, which binds) of a builtin
+/// value whose kind alone decides its attributes (an `int`, `str`, `list`
+/// and the like: no instance dict, no hook), for a dunder `name` its
+/// kind's methods lack: what `Interpreter::load_attr_finish`'s rescue
+/// finds after the per-kind lookup misses. Unbound, the value its first
+/// argument.
+pub(crate) fn value_slot_wrapper(obj: &Object, name: &str) -> Option<Object> {
+    if !matches!(
+        obj,
+        Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::Str(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Bool(_)
+            | Object::Float(_)
+            | Object::Complex(_)
+            | Object::Tuple(_)
+            | Object::Bytes(_)
+            | Object::ByteArray(_)
+    ) || name.len() < 5
+        || !name.starts_with("__")
+        || !name.ends_with("__")
+        || matches!(name, "__class__" | "__doc__" | "__dict__")
+    {
+        return None;
+    }
+    match builtin_slot_wrapper(&crate::builtins::class_of(obj), name)? {
+        f @ (Object::Function(_) | Object::Builtin(_)) => Some(f),
+        _ => None,
+    }
+}
+
 /// [`builtin_slot_wrapper`]'s walk of `ty`'s builtin bases.
 fn builtin_slot_wrapper_walk(ty: &Rc<TypeObject>, name: &str) -> Option<Object> {
     for base in ty.mro.borrow().iter() {
@@ -98508,10 +98557,17 @@ unsafe fn core_gen_method(code: &CodeObject, name_idx: u32, top: *mut Object) ->
     // the `CALL` arms resume the generator inline.
     // (`gen.close()` likewise: a compiled `CALL` finishes a generator
     // with no cleanup to run in place.)
-    if name == "send" || (name == "close" && !agen) {
+    // (`gen.__next__()` likewise, for a generator: its `CALL` steps it as
+    // `next(gen)` does, where the bound method went the general way, 3,950
+    // instructions an item against CPython's 969.)
+    // SAFETY: the caller's contract.
+    let next = name == "__next__" && matches!(unsafe { &*top }, Object::Generator(_));
+    if name == "send" || (name == "close" && !agen) || next {
         // SAFETY: the caller's contract.
         let coro = matches!(unsafe { &*top }, Object::Coroutine(_));
-        let f = if name == "send" {
+        let f = if next {
+            gen_next_unbound()
+        } else if name == "send" {
             gen_send_unbound(coro)
         } else {
             gen_close_unbound(coro)
@@ -98591,6 +98647,35 @@ pub(crate) fn gen_close_unbound(coro: bool) -> Object {
             }))
         })
         .clone()
+}
+
+/// The unbound `__next__` of generators, as [`gen_send_unbound`] is
+/// their `send`: the sentinel `type(gen).__next__` gives.
+pub(crate) fn gen_next_unbound() -> Object {
+    static METHOD: std::sync::OnceLock<Object> = std::sync::OnceLock::new();
+    METHOD
+        .get_or_init(|| {
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: ".u.gen_next",
+                binds_instance: false,
+                call: Box::new(|_args| {
+                    Err(RuntimeError::Internal(
+                        "unbound generator method must be dispatched via Interpreter::call"
+                            .to_owned(),
+                    ))
+                }),
+                call_kw: None,
+            }))
+        })
+        .clone()
+}
+
+/// `__next__`'s arguments: none (CPython's `METH_NOARGS` wrapper).
+fn gen_next_arity(n: usize) -> Result<(), RuntimeError> {
+    if n == 0 {
+        return Ok(());
+    }
+    Err(type_error(format!("expected 0 arguments, got {n}")))
 }
 
 fn make_gen_method(name: &str, receiver: &Object) -> Object {

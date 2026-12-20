@@ -8421,6 +8421,41 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 129 (2026-12-20) starts from two sweeps of explicit dunder calls
+    and of `next()` over each kind of iterator. A generator's
+    `g.__next__()` made a bound method each call and ran it through the
+    general call, about four times CPython's instructions. The method load
+    now gives the generators' one unbound `__next__` with the generator in
+    the self slot, and the call steps the generator as `next(g)` does, a
+    bound `nxt = g.__next__` too: 740 instructions an item where it took
+    3,941 (CPython's 969) for a plain body, and 1,246 where it took 5,328
+    (1,241) for a body that calls. `g.__next__(1)` raises `TypeError` as
+    CPython's does, where it stepped the generator.
+  - A builtin value's dunder that its kind's method table lacks
+    (`s.__hash__()`, `xs.__iter__()`, `(3).__str__()`, `n.__index__()`)
+    was found only by the rescue of the lookup's `AttributeError`, built
+    and dropped on every load, and compiled code left for the interpreter
+    to do it. The lookup binds the kind's slot wrapper before it would
+    raise, and compiled code keeps the wrapper at the site: a loop of
+    `s.__hash__()` and `t.__hash__()` takes 1,508 instructions where it
+    took 12,249 (1,575), and `xs.__iter__()` 1,126 where it took 6,581
+    (782). `str.__getitem__` made the whole string a list of one-character
+    strings for every call; it reads the character in place, and compiled
+    code takes it as a list's: `s.__getitem__(0)` takes 501 instructions
+    where it took 4,749 (890), whatever the string's length, and an index
+    past a machine word raises `IndexError` as CPython's does.
+  - `next(it)` of an `enumerate` or a `filter(None, ...)` went through the
+    general call, some 1,500 instructions a step against CPython's 400;
+    both step in place over a plain sequence cursor. A `next` site has a
+    helper of its own that steps a list's, tuple's, range's, string's,
+    dict's or `enumerate`'s iterator and the quiet native adapters (a
+    `zip`, `chain`, `count`, `islice`, `filter` and the `itertools` state
+    machines) ahead of the general leaf call's tests. Four steps in a loop
+    take 1,038 instructions where they took 1,417 over a list (1,073),
+    2,196 where they took 6,059 over an `enumerate` (1,601), 1,546 where
+    they took 5,325 over a `filter` (1,333) and 2,226 where they took
+    2,438 over a `zip` (1,409); a `map`'s, whose step calls back, take 2.5
+    percent more.
   - Batch 128 (2026-12-20) is about recursive generators, a walk of a tree
     by a generator that relays its children's items. A native generator
     step may run another's from inside its own only eight deep; a deeper
