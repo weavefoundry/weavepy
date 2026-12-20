@@ -4657,6 +4657,36 @@ unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: 
     // runs no code.
     unsafe {
         if let Object::LazyIter(l) = &*it {
+            // `repeat(x, n)` (`random.choices`'s `for i in repeat(None,
+            // k)`): its next item, and its end when releasing it runs
+            // nothing, where each went through the adapters' general
+            // lanes (some 400 instructions an item, CPython's 70).
+            if let Some(crate::object::LazyIterKind::Repeat { obj, times }) = l.state.peek_mut() {
+                match times {
+                    Some(t) if *t <= 0 => {
+                        let quiet = Rc::strong_count(l) > 1
+                            || matches!(
+                                obj,
+                                Object::None | Object::Int(_) | Object::Bool(_) | Object::Float(_)
+                            );
+                        if quiet && crate::sync::release_gates() == 0 {
+                            drop(it.read());
+                            return 2;
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = times {
+                            *t -= 1;
+                        }
+                        if let Object::Int(i) = *obj {
+                            (*st).out = i as u64;
+                            return 0;
+                        }
+                        out.write(crate::clone_hot(obj));
+                        return 1;
+                    }
+                }
+            }
             if let Some(crate::object::LazyIterKind::Chain {
                 active: Some(Object::Iter(c)),
                 ..

@@ -8421,6 +8421,45 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 126 (2026-12-20) is about `tempfile`. The `os` module lacked
+    `O_TMPFILE` and the platform's other rarer open flags (`O_PATH`,
+    `O_NOATIME`, `O_DSYNC` and the rest on Linux; `O_EXLOCK`,
+    `O_SYMLINK` and the rest on macOS), so on Linux
+    `tempfile.TemporaryFile` made a named file and unlinked it where
+    CPython opens an anonymous one: a round of `TemporaryFile`, a write,
+    a seek and a read takes 39,521 instructions in the container where
+    it took 70,378 (CPython 3.14's 37,267), with three fewer system
+    calls.
+  - `NamedTemporaryFile`'s wrapper hands out each file method wrapped by
+    `functools.wraps`, which reads the method's `__module__`, `__name__`,
+    `__qualname__` and `__doc__` and probes names builtins lack. A bound
+    builtin's `__self__`, `__func__`, `__name__`, `__module__` and
+    `__doc__` are read in place by `getattr`, where each went through
+    the general call and read (`getattr(m, "__self__")` 472 instructions
+    where it took 1,872, CPython's 502). Its `__doc__` searched the
+    docstring table with a key formatted for each class on the
+    receiver's MRO; the table is indexed by class now (2,301
+    instructions where it took 7,198, CPython's 1,083). A miss of
+    `__annotate__`, `__type_params__`, `__wrapped__`, `__dict__` or
+    `__annotations__` doesn't read the builtin underneath, which built
+    an `AttributeError` only to drop it, and with a default it takes the
+    in-place lane, as a function's `__dict__` does. `functools.wraps` of
+    a bound builtin takes 36,845 instructions where it took 56,453
+    (21,435), and a round of `NamedTemporaryFile` and a write 147,072
+    where it took 171,223 (111,930).
+  - A `for` loop over `itertools.repeat` steps it in place, where each
+    item went through the adapters' general lanes: eight items of
+    `repeat(None, 8)` take 2,557 instructions where they took 5,647
+    (2,266). `random.choices` loops that way, and `tempfile`'s name
+    generator calls it.
+  - `os.read` no longer zeroes its buffer before the read fills it:
+    `subprocess` reads its error pipe with a 50,000-byte request that
+    usually returns nothing, so each child process cleared 50 KB.
+    `subprocess.run(["/bin/true"])` takes 146,046 instructions where it
+    took 203,481 (63,622), most of the difference the clearing, which
+    the instruction counter counts a byte at a time.
+  - The battery's `tempfile_use` case takes 15 percent fewer
+    instructions in the container.
   - Batch 125 (2026-12-20) trims what the frame JIT compiles for a
     generator. A function the JIT compiles after a call leaves out the
     blocks its runs never took, and compiles them later if they turn

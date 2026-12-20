@@ -42036,6 +42036,26 @@ impl Interpreter {
         {
             return Some(Object::Bool(true));
         }
+        // A bound method's own fields, and a bound builtin's name and
+        // module (`functools.wraps` of a file's method reads them all), as
+        // the full read answers them.
+        if let Object::BoundMethod(bm) = recv {
+            let v = match (name, &bm.function) {
+                ("__self__", _) => Some(bm.receiver.clone()),
+                ("__func__", _) => Some(bm.function.clone()),
+                ("__name__", Object::Builtin(b)) => {
+                    Some(Object::from_static(builtin_display_name(b.name)))
+                }
+                ("__module__", Object::Builtin(_)) if !matches!(bm.receiver, Object::Module(_)) => {
+                    Some(Object::None)
+                }
+                ("__doc__", Object::Builtin(b)) => Some(bound_builtin_doc(bm, b)),
+                _ => None,
+            };
+            if let Some(v) = v {
+                return Some(if probe { Object::Bool(true) } else { v });
+            }
+        }
         let inst = match recv {
             Object::Instance(inst) => inst,
             // A Python function's bound method, the function storing
@@ -42048,6 +42068,14 @@ impl Interpreter {
             // "__code__")` of one).
             Object::BoundMethod(_) | Object::Builtin(_) => {
                 let d = default?;
+                // (`getattr(wrapped, "__dict__", {})` of a builtin.)
+                let builtin = match recv {
+                    Object::BoundMethod(bm) => matches!(bm.function, Object::Builtin(_)),
+                    _ => true,
+                };
+                if builtin && builtin_lacks(name) {
+                    return Some(d.clone());
+                }
                 let c = method_miss_class(recv, name, Some(SharedStr::hash_cached(name_obj)))?;
                 return (c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name)
                     == Some(true))
@@ -52784,35 +52812,7 @@ impl Interpreter {
                 },
                 "__doc__" => match &bm.function {
                     Object::Function(_) => self.load_attr(&bm.function, name),
-                    Object::Builtin(b) => {
-                        if let Some(doc) = crate::descr_registry::doc_of(&bm.function) {
-                            return Ok(doc);
-                        }
-                        if let Some(doc) = builtin_doc(b.name) {
-                            return Ok(Object::from_static(doc));
-                        }
-                        // The CPython docstring table (RFC 0056 WS4):
-                        // `l.append.__doc__ == list.append.__doc__`
-                        // (test_descr test_builtin_function_or_method).
-                        // A registered descriptor knows its qualname;
-                        // otherwise key on the receiver's MRO.
-                        if let Some(doc) = crate::descr_registry::lookup(&bm.function)
-                            .and_then(|m| crate::builtin_docs_data::builtin_doc_for(&m.qualname))
-                        {
-                            return Ok(Object::from_static(doc));
-                        }
-                        let cls = crate::builtins::class_of(&bm.receiver);
-                        let mro: Vec<Rc<TypeObject>> = cls.mro.borrow().clone();
-                        for ty in &mro {
-                            if let Some(doc) = crate::builtin_docs_data::builtin_doc_for(&format!(
-                                "{}.{}",
-                                ty.name, b.name
-                            )) {
-                                return Ok(Object::from_static(doc));
-                            }
-                        }
-                        Ok(Object::None)
-                    }
+                    Object::Builtin(b) => Ok(bound_builtin_doc(bm, b)),
                     // Forward to the wrapped callable (see `__name__` above);
                     // `NaT.ceil.__doc__` must yield the Cython function's
                     // pinned docstring, not None (pandas `test_nat`).
@@ -52948,7 +52948,15 @@ impl Interpreter {
                     // `__wrapped__`, `functools.wraps` metadata, and any
                     // user-assigned attribute — visible through the method,
                     // which `unittest`/`functools`/`inspect` rely on.
-                    if let Ok(v) = self.load_attr(&bm.function, name) {
+                    //
+                    // A builtin answers none of the names below, nor does
+                    // its type, and `functools.wraps` of a bound builtin
+                    // (`tempfile`'s file wrapper) probes them: the miss
+                    // without the builtin's own read, which built an error
+                    // only to drop it.
+                    if matches!(bm.function, Object::Builtin(_)) && builtin_lacks(name) {
+                        debug_assert!(self.load_attr(&bm.function, name).is_err());
+                    } else if let Ok(v) = self.load_attr(&bm.function, name) {
                         return Ok(v);
                     }
                     Err(attribute_error(format!(
@@ -112263,9 +112271,58 @@ fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<
         "__builtins__" => Some(Object::Dict(f.builtins.clone())),
         "__closure__" if f.closure.is_empty() => Some(Object::None),
         "__closure__" => Some(Object::tuple_from_slice(&f.closure)),
-        "__dict__" => f.attrs.try_borrow().ok()?.clone().map(Object::Dict),
+        // (Laid down on the first read, as the full read does:
+        // `functools.update_wrapper` reads every wrapper's.)
+        "__dict__" => {
+            let mut d = f.attrs.try_borrow_mut().ok()?;
+            Some(Object::Dict(
+                d.get_or_insert_with(|| Rc::new(RefCell::new(DictData::default())))
+                    .clone(),
+            ))
+        }
         _ => None,
     }
+}
+
+/// A bound builtin method's `__doc__` (`bm.function` is `b`): a
+/// registered descriptor's, the builtin's own, or the docstring table's
+/// entry for the first class on the receiver's MRO that has one. Runs
+/// no code.
+fn bound_builtin_doc(bm: &BoundMethod, b: &crate::object::BuiltinFn) -> Object {
+    if let Some(doc) = crate::descr_registry::doc_of(&bm.function) {
+        return doc;
+    }
+    if let Some(doc) = builtin_doc(b.name) {
+        return Object::from_static(doc);
+    }
+    // The CPython docstring table (RFC 0056 WS4):
+    // `l.append.__doc__ == list.append.__doc__`
+    // (test_descr test_builtin_function_or_method).
+    // A registered descriptor knows its qualname;
+    // otherwise key on the receiver's MRO.
+    if let Some(doc) = crate::descr_registry::lookup(&bm.function)
+        .and_then(|m| crate::builtin_docs_data::builtin_doc_for(&m.qualname))
+    {
+        return Object::from_static(doc);
+    }
+    // (Under the MRO's borrow: the lookups run no code.)
+    let cls = crate::builtins::class_of(&bm.receiver);
+    let doc = cls
+        .mro
+        .borrow()
+        .iter()
+        .find_map(|ty| crate::builtin_docs_data::builtin_doc_for_member(&ty.name, b.name));
+    doc.map_or(Object::None, Object::from_static)
+}
+
+/// Names no builtin function answers, nor its type (`functools.wraps`
+/// probes them on the builtin it wraps): a bound builtin's read of one
+/// misses without the builtin's own read.
+fn builtin_lacks(name: &str) -> bool {
+    matches!(
+        name,
+        "__annotate__" | "__type_params__" | "__wrapped__" | "__dict__" | "__annotations__"
+    )
 }
 
 /// Whether function `f` stores nothing under `name` (in its slots or its

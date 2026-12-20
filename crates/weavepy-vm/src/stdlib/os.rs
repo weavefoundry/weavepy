@@ -754,6 +754,50 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("O_DIRECT")),
             Object::Int(i64::from(libc::O_DIRECT)),
         );
+        // The rest of the platform's open flags, as CPython lists them.
+        // `tempfile.TemporaryFile` opens an anonymous file with
+        // `O_TMPFILE` where it exists; without the flag it made a named
+        // file and unlinked it, twice the instructions and three more
+        // system calls.
+        #[cfg(unix)]
+        for (name, v) in [
+            ("O_ASYNC", libc::O_ASYNC),
+            ("O_DSYNC", libc::O_DSYNC),
+            ("O_FSYNC", libc::O_FSYNC),
+        ] {
+            d.insert(
+                DictKey(Object::from_static(name)),
+                Object::Int(i64::from(v)),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for (name, v) in [
+            ("O_RSYNC", libc::O_RSYNC),
+            ("O_LARGEFILE", libc::O_LARGEFILE),
+            ("O_NOATIME", libc::O_NOATIME),
+            ("O_PATH", libc::O_PATH),
+            ("O_TMPFILE", libc::O_TMPFILE),
+        ] {
+            d.insert(
+                DictKey(Object::from_static(name)),
+                Object::Int(i64::from(v)),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        for (name, v) in [
+            ("O_EXLOCK", libc::O_EXLOCK),
+            ("O_SHLOCK", libc::O_SHLOCK),
+            ("O_EVTONLY", libc::O_EVTONLY),
+            ("O_SYMLINK", libc::O_SYMLINK),
+            ("O_NOFOLLOW_ANY", libc::O_NOFOLLOW_ANY),
+            ("O_EXEC", libc::O_EXEC),
+            ("O_SEARCH", libc::O_SEARCH),
+        ] {
+            d.insert(
+                DictKey(Object::from_static(name)),
+                Object::Int(i64::from(v)),
+            );
+        }
         // `lseek` whence values — identical across every POSIX platform.
         d.insert(DictKey(Object::from_static("SEEK_SET")), Object::Int(0));
         d.insert(DictKey(Object::from_static("SEEK_CUR")), Object::Int(1));
@@ -5538,7 +5582,10 @@ fn os_read(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     #[cfg(unix)]
     {
-        let mut buf = vec![0u8; n];
+        // (Not zeroed: `read(2)` writes what it returns, and the bytes
+        // object copies that much. `subprocess` reads its error pipe with
+        // a 50,000-byte request that usually returns nothing.)
+        let mut buf: Vec<u8> = Vec::with_capacity(n);
         let ptr = buf.as_mut_ptr();
         // Release the GIL across the (possibly blocking) read so peer threads
         // run. Without this a single blocking `os.read` — e.g. a
@@ -5563,7 +5610,9 @@ fn os_read(args: &[Object]) -> Result<Object, RuntimeError> {
                 }
                 return Err(crate::error::io_error_to_py(&err));
             }
-            buf.truncate(r as usize);
+            // SAFETY: `read(2)` initialized the first `r` (at most `n`)
+            // bytes of the allocation.
+            unsafe { buf.set_len(r as usize) };
             return Ok(Object::new_bytes(buf));
         }
     }
