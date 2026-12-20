@@ -4864,6 +4864,13 @@ pub(crate) fn is_exc_init(f: *const crate::BuiltinFn) -> bool {
     f as usize == EXC_INIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// [`exc_init`] as a leaf half (see `leaf_builtins::Fast`), as a
+/// subclass's `super().__init__(*args, **kw)` of no keywords reaches it:
+/// it stores the instance's fields and runs no code.
+pub(crate) fn exc_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    Some(exc_init(args))
+}
+
 pub(crate) fn exc_init(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let inst = args

@@ -8421,6 +8421,30 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 120 (2026-12-19) is about making instances again from the
+    ones that died. An exception instance goes to the per-thread
+    instance pool with its storage, and the next exception of a class
+    with no attributes of its own fills that storage's `args` in place,
+    where the storage was freed and laid out again for every
+    exception. `BaseException.__init__`, which a subclass's
+    `super().__init__(*args, **kw)` reaches, has a leaf half: it stores
+    the instance's fields and runs no code. And the pool holds 1,024
+    instances where it held 128: the second tier pins every call result
+    an activation stores in a local and releases them together, up to
+    512 at a time, so at 128 most of each batch was freed and the next
+    constructions allocated afresh. In instructions in the container,
+    with CPython 3.14 in parentheses: `E1("m")` of a plain subclass
+    1,828 to 1,608 (1,027); a subclass whose `__init__` chains with
+    `*args, **kw` 4,602 to 3,865 (3,608), with `(msg)` 3,257 to 2,920
+    (3,053); `raise E2("m")` caught at once 3,676 to 3,334 (3,914); a
+    loop that stores `Sl(i, i)` of a `__slots__` class 1,627 to 1,464
+    (1,226), of a `dataclass(slots=True)` 1,613 to 1,465 (1,226), of a
+    class whose `__init__` stores one constant 1,437 to 1,316 (1,192).
+    With the frame JIT compiling synchronously, the battery's
+    `exceptions_ops` fell 1.4 percent (1.3 on the Mac, whose battery
+    geometric mean fell 0.5); the larger pool cost
+    `context_managers_generators` 0.3 percent in the allocator's slow
+    path, and the fixtures' peak memory is unchanged.
   - Batch 119 (2026-12-19) is about building `list` and `dict`
     subclasses, which `email`'s header parser does for every token
     (`class TokenList(list)` with an `__init__` that calls

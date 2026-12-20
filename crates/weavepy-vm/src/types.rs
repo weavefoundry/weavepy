@@ -2422,6 +2422,9 @@ impl TypeObject {
                 }
             }
             None if slots.is_empty_default() => {}
+            // A retired exception's storage stays for an exception class's
+            // instance, whose construction fills `args` in place.
+            None if self.flags.is_exception && slots.is_unset_exception() => {}
             None => *slots = SlotStorage::default(),
         }
     }
@@ -4368,6 +4371,12 @@ const EXC_TAIL_LEN: usize = 4;
 #[cfg(target_pointer_width = "64")]
 static EXC_NAME_OBJ_LAYOUT: std::sync::OnceLock<SharedSlice<DictKey>> = std::sync::OnceLock::new();
 
+/// A plain exception's layout (`args`, then the tail), which a retired
+/// exception's storage keeps for the next one (see
+/// [`SlotStorage::unset_exception_args_mut`]).
+#[cfg(target_pointer_width = "64")]
+static EXC_PLAIN_LAYOUT: std::sync::OnceLock<SharedSlice<DictKey>> = std::sync::OnceLock::new();
+
 /// The shared slot layout of an exception instance whose families' own
 /// fields are `extra`: `args`, `extra`, then the [`ExcTail`] pseudo-slots,
 /// which raising and chaining populate. `None` for a shape without one
@@ -4375,7 +4384,6 @@ static EXC_NAME_OBJ_LAYOUT: std::sync::OnceLock<SharedSlice<DictKey>> = std::syn
 #[cfg(target_pointer_width = "64")]
 fn exception_layout(extra: &[&'static str]) -> Option<SharedSlice<DictKey>> {
     type Layout = std::sync::OnceLock<SharedSlice<DictKey>>;
-    static PLAIN: Layout = Layout::new();
     static VALUE: Layout = Layout::new();
     static MSG: Layout = Layout::new();
     static NAME: Layout = Layout::new();
@@ -4383,7 +4391,7 @@ fn exception_layout(extra: &[&'static str]) -> Option<SharedSlice<DictKey>> {
     static OS_FILE: Layout = Layout::new();
     static OS_FILES: Layout = Layout::new();
     let cell = match extra {
-        [] => &PLAIN,
+        [] => &EXC_PLAIN_LAYOUT,
         ["value"] => &VALUE,
         ["msg"] => &MSG,
         ["name", "obj"] => &EXC_NAME_OBJ_LAYOUT,
@@ -4564,6 +4572,35 @@ impl SlotStorage {
         self.word == Self::empty_word()
     }
 
+    /// A retired plain exception's storage (laid out as
+    /// [`Self::exception`] lays a new one out, with nothing set): its
+    /// `args` value, for a new exception to take in place of fresh
+    /// storage. `None` for any other storage.
+    #[inline]
+    pub(crate) fn unset_exception_args_mut(&mut self) -> Option<&mut Object> {
+        let SlotsMut::Fixed(layout, values) = self.view_mut() else {
+            return None;
+        };
+        let plain = EXC_PLAIN_LAYOUT.get()?;
+        if !SharedSlice::ptr_eq(layout, plain) {
+            return None;
+        }
+        values.first_mut().filter(|v| matches!(v, Object::Unbound))
+    }
+
+    /// Whether this is a retired plain exception's storage (see
+    /// [`Self::unset_exception_args_mut`]).
+    #[inline]
+    pub(crate) fn is_unset_exception(&self) -> bool {
+        let SlotsRef::Fixed(layout, values) = self.view() else {
+            return false;
+        };
+        EXC_PLAIN_LAYOUT
+            .get()
+            .is_some_and(|plain| SharedSlice::ptr_eq(layout, plain))
+            && matches!(values.first(), Some(Object::Unbound))
+    }
+
     /// Empty the storage of a retiring instance whose values are all
     /// atomic (releasing them runs no code): laid-out values are unset in
     /// place, keeping their allocation for the next tenant (see
@@ -4700,6 +4737,18 @@ impl SlotStorage {
     /// Never skipped here (see the 64-bit variant).
     #[inline(always)]
     pub(crate) fn is_empty_default(&self) -> bool {
+        false
+    }
+
+    /// Never laid out here (see the 64-bit variant).
+    #[inline]
+    pub(crate) fn unset_exception_args_mut(&mut self) -> Option<&mut Object> {
+        None
+    }
+
+    /// Never laid out here (see the 64-bit variant).
+    #[inline]
+    pub(crate) fn is_unset_exception(&self) -> bool {
         false
     }
 
@@ -5777,8 +5826,12 @@ pub struct PyInstance {
 }
 
 /// Per-thread freelist of retired deferred-tracking instances (see
-/// [`PyInstance::try_recycle`]).
-const INSTANCE_POOL_CAP: usize = 128;
+/// [`PyInstance::try_recycle`]). Room for a second-tier activation's
+/// whole table of call results (its soft limit, 512 pins, and a polling
+/// stride past it), which a pressure exit releases at once: at 128 the
+/// rest of each batch was freed and the next constructions allocated
+/// afresh.
+const INSTANCE_POOL_CAP: usize = 1024;
 
 thread_local! {
     static INSTANCE_POOL: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<Rc<PyInstance>>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };

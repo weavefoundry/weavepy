@@ -40232,6 +40232,21 @@ impl Interpreter {
                     calls.insert(Rc::as_ptr(f) as usize, LeafKind::Fast(fast));
                 }
             }
+            // `BaseException.__init__`, as a subclass's `__init__` chains
+            // to it (one builtin, mirrored into every exception class).
+            if let Some(Object::Builtin(f)) = bt
+                .base_exception
+                .dict
+                .borrow()
+                .get(&crate::object::StrKey("__init__"))
+            {
+                if crate::builtin_types::is_exc_init(Rc::as_ptr(f)) {
+                    calls.insert(
+                        Rc::as_ptr(f) as usize,
+                        LeafKind::Fast(crate::builtin_types::exc_init_leaf),
+                    );
+                }
+            }
             // `list.__init__`, as a subclass's `__init__` chains to it.
             if let Some(Object::Builtin(f)) = bt
                 .list_
@@ -79702,6 +79717,17 @@ impl Interpreter {
     pub(crate) fn seed_exception_args(inst: &Object, args: impl ExactSizeIterator<Item = Object>) {
         if let Object::Instance(i) = inst {
             let args = Object::tuple_from_exact(args);
+            // A pooled instance's retired exception storage takes `args`
+            // in place (see `TypeObject::reset_slots`).
+            if i.slots.borrow().is_unset_exception() {
+                if matches!(&args, Object::Tuple(t) if t.iter().any(|x| !gc_trace::is_atomic(x))) {
+                    i.ensure_gc_tracked();
+                }
+                if let Some(at) = i.slots.borrow_mut().unset_exception_args_mut() {
+                    *at = args;
+                    return;
+                }
+            }
             if i.slots.borrow().is_empty_default() {
                 // Laid out as a built-in construction's (see
                 // `SlotStorage::exception`), so a raise fills its slots in
