@@ -2555,14 +2555,16 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
 }
 
 /// `_update_wrapper_plain(wrapper, wrapped)`: `functools.update_wrapper`
-/// with the default attribute lists, for two plain Python functions, done
-/// natively in the same steps (each of `WRAPPER_ASSIGNMENTS` read from
-/// `wrapped` and stored on `wrapper`, an `AttributeError` skipping it;
-/// `wrapper.__dict__` updated from `wrapped.__dict__`; `__wrapped__` set
-/// last): `wrapper`. `None` for any other pair, which the Python body
-/// handles.
+/// with the default attribute lists, for a plain Python function wrapping
+/// anything, done natively in the same steps (each of
+/// `WRAPPER_ASSIGNMENTS` read from `wrapped` and stored on `wrapper`, an
+/// `AttributeError` skipping it; `wrapper.__dict__` updated from
+/// `wrapped.__dict__`; `__wrapped__` set last), through the same reads
+/// and stores the Python body's `getattr` and `setattr` make: `wrapper`.
+/// (`tempfile`'s file wrapper wraps each bound builtin method it hands
+/// out.) `None` for any other wrapper, which the Python body handles.
 fn update_wrapper_plain(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [wrapper @ Object::Function(_), wrapped @ Object::Function(_)] = args else {
+    let [wrapper @ Object::Function(_), wrapped] = args else {
         return Ok(Object::None);
     };
     let interp = crate::builtins::reentrant_interp()?;

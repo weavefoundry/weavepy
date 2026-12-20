@@ -1388,17 +1388,17 @@ impl Slot {
                 }),
                 _ => false,
             };
-            let left_to_tier2 = left < LEFT_TO_TIER2
-                && !taken_for_calls
-                && !carved_out
-                && !crate::tier2::gave_up_often(code);
             // (Nor code whose loops ran natively, since the last trigger,
             // a small multiple of the interpreting that made this one:
             // a short inner loop tier 2 took, in an outer loop it left
             // interpreted for an instruction it has no lane for, and
             // which its claim would keep interpreted for good. The
             // interpreting is this trigger's heat, an instruction a unit.)
-            let outrun = left >= LEFT_TO_TIER2
+            // (Asked from a loop's first trigger once tier 2 holds code:
+            // its verdict is in, and the outer loop of `aes_like`'s
+            // rounds waited out all `LEFT_TO_TIER2` triggers, interpreted,
+            // for half its run.)
+            let outrun = left > 0
                 && !carved_out
                 && crate::tier2::take_native_work(code).is_some_and(|native| {
                     let interpreted =
@@ -1416,6 +1416,11 @@ impl Slot {
                         false
                     }
                 });
+            let left_to_tier2 = left < LEFT_TO_TIER2
+                && !outrun
+                && !taken_for_calls
+                && !carved_out
+                && !crate::tier2::gave_up_often(code);
             if left_to_tier2
                 || (!carved_out
                     && !outrun
@@ -8862,6 +8867,14 @@ fn kernel_for(tag: u64, kind: crate::LeafKind, nargs: usize) -> Option<Kernel> {
         (1, K::ListRemove, 1) => k_list_remove,
         (1, K::ListReverse | K::ListCopy, 0) => k_body,
         (2, K::DictGet, 1 | 2) => k_dict_get,
+        (2, K::Fast(f), 1 | 2)
+            if std::ptr::fn_addr_eq(
+                f,
+                crate::builtins::dict_setdefault_leaf as crate::leaf_builtins::Fast,
+            ) =>
+        {
+            k_dict_setdefault
+        }
         (2, K::DictKeys | K::DictValues | K::DictItems | K::Opaque, 0) => k_body,
         (3, K::SetPop | K::Opaque, 0) => k_body,
         (3, K::SetAdd, 1) => k_set_add,
@@ -9182,6 +9195,40 @@ unsafe extern "C" fn k_dict_get(
         };
         out.write(v);
         0
+    }
+}
+
+/// `d.setdefault(k)` or `d.setdefault(k, v)` by the leaf body, which
+/// declines, having changed nothing, wherever the full call must run (a
+/// key it can't hash or compare natively, a default whose release could
+/// finalize, dict watchers): a trie's `node = node.setdefault(ch, {})`,
+/// where the call went through the leaf site's helper.
+unsafe extern "C" fn k_dict_setdefault(
+    out: *mut Object,
+    recv: *const Object,
+    a: *const Object,
+    b: *const Object,
+    _: *const crate::object::BuiltinFn,
+) -> u32 {
+    // SAFETY: as `Kernel`'s; the views are never dropped.
+    unsafe {
+        let views = std::mem::ManuallyDrop::new([
+            recv.read(),
+            a.read(),
+            if b.is_null() {
+                Object::Unbound
+            } else {
+                b.read()
+            },
+        ]);
+        let n = 2 + usize::from(!b.is_null());
+        match crate::builtins::dict_setdefault_leaf(&views[..n]) {
+            Some(Ok(v)) => {
+                out.write(v);
+                0
+            }
+            _ => 1,
+        }
     }
 }
 

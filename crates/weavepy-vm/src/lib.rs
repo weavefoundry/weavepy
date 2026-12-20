@@ -95844,18 +95844,26 @@ fn kw_bind_memo(
     let key = t.as_ptr() as usize;
     let way = ((key >> 4) ^ (key >> 10)) & 3;
     let generation = leaf_builtins::fast_kw_generation();
+    // (Two ways a key: its entry and the one paired with it, which takes
+    // the entry an insert displaces. Direct-mapped, two sites whose names
+    // tuples hashed alike evicted each other every call: `base64`'s
+    // `b2a_base64(s, newline=False)` and `a2b_base64(s, strict_mode=...)`
+    // planned their binding afresh, 190 instructions a call, in builds
+    // where the tuples' addresses happened to collide.)
     let hit = MEMO
         .try_with(|m| {
             let m = m.try_borrow().ok()?;
-            let e = m.0[way].as_ref()?;
-            let Object::Tuple(en) = &e.names else {
-                return None;
-            };
-            (en.as_ptr() as usize == key
-                && Rc::ptr_eq(&e.builtin, b)
-                && e.argc == argc
-                && e.generation == generation)
-                .then_some((e.map, e.n, e.fast))
+            [way, way ^ 1].into_iter().find_map(|w| {
+                let e = m.0[w].as_ref()?;
+                let Object::Tuple(en) = &e.names else {
+                    return None;
+                };
+                (en.as_ptr() as usize == key
+                    && Rc::ptr_eq(&e.builtin, b)
+                    && e.argc == argc
+                    && e.generation == generation)
+                    .then_some((e.map, e.n, e.fast))
+            })
         })
         .ok()
         .flatten();
@@ -95867,6 +95875,7 @@ fn kw_bind_memo(
         if let Ok(mut m) = m.try_borrow_mut() {
             // (The entry it replaces releases a builtin and a tuple, which
             // runs no code.)
+            m.0[way ^ 1] = m.0[way].take();
             m.0[way] = Some(KwBind {
                 builtin: b.clone(),
                 names: names.clone(),

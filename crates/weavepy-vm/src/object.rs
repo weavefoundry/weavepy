@@ -2074,6 +2074,28 @@ enum TbFrame {
     Pending(PendingRef),
 }
 
+/// How many entries of the traceback list `tb` are pending on `p`, each
+/// entry past the first held by the one before alone: `None` where one is
+/// held elsewhere too, or its frame or link is borrowed.
+pub(crate) fn pending_entries(tb: &Rc<PyTraceback>, p: &Rc<PendingTb>) -> Option<usize> {
+    let mut n = 0;
+    let mut cur: *const PyTraceback = Rc::as_ptr(tb);
+    for _ in 0..4096 {
+        // SAFETY: `cur` is `tb` or an entry the list holds, while nothing
+        // runs.
+        let entry = unsafe { &*cur };
+        if matches!(&*entry.frame.try_borrow().ok()?, TbFrame::Pending(q) if Rc::ptr_eq(&q.0, p)) {
+            n += 1;
+        }
+        match &*entry.next.try_borrow().ok()? {
+            None => return Some(n),
+            Some(next) if Rc::strong_count(next) == 1 => cur = Rc::as_ptr(next),
+            Some(_) => return None,
+        }
+    }
+    None
+}
+
 /// The activation that pending traceback entries (see [`TbFrame`])
 /// record: its code, and its spine shell once it registered. The
 /// activation holds one reference until then; each entry holds one.

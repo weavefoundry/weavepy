@@ -52,7 +52,8 @@ def update_wrapper(wrapper,
        are updated with the corresponding attribute from the wrapped
        function (defaults to functools.WRAPPER_UPDATES)
     """
-    # (Two plain functions and the default lists: the same steps, native.)
+    # (A plain function wrapper and the default lists: the same steps,
+    # native.)
     if assigned is WRAPPER_ASSIGNMENTS and updated is WRAPPER_UPDATES:
         done = _update_wrapper_plain(wrapper, wrapped)
         if done is not None:

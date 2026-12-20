@@ -17334,9 +17334,16 @@ fn tuple_index(args: &[Object]) -> Result<Object, RuntimeError> {
 
 pub(crate) fn dict_setdefault(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
+    // (CPython's argument clinic words; a third argument was ignored.)
     let key = match args.get(1) {
+        Some(_) if args.len() > 3 => {
+            return Err(type_error(format!(
+                "setdefault expected at most 2 arguments, got {}",
+                args.len() - 1
+            )))
+        }
         Some(k) => DictKey(k.clone()),
-        None => return Err(type_error("setdefault() takes at least 1 argument")),
+        None => return Err(type_error("setdefault expected at least 1 argument, got 0")),
     };
     ensure_dict_key(&key.0)?;
     let default = args.get(2).cloned().unwrap_or(Object::None);

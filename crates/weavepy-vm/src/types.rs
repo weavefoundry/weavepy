@@ -6322,6 +6322,38 @@ impl PyInstance {
         self.slots.borrow().exc_tail_get(which).cloned()
     }
 
+    /// An exception's `__traceback__`, `__context__` and `__cause__`, read
+    /// in place for `f`: `None` where its slots are borrowed.
+    pub(crate) fn exc_links<R>(
+        &self,
+        f: impl FnOnce(Option<&Object>, Option<&Object>, Option<&Object>) -> R,
+    ) -> Option<R> {
+        let s = self.slots.try_borrow().ok()?;
+        // (One look at the layout for the three: each `exc_tail_get`
+        // checks its own laid-out key.)
+        if let SlotsRef::Fixed(layout, values) = s.view() {
+            if let Some(i) = layout.len().checked_sub(EXC_TAIL_LEN) {
+                let keys = common_slot_keys();
+                let laid = |k: usize| {
+                    matches!(
+                        (&layout[i + k].0, &keys[1 + k]),
+                        (Object::Str(laid), Object::Str(key))
+                            if crate::shared_value::SharedStr::ptr_eq(laid, key)
+                    )
+                };
+                if laid(0) && laid(1) && laid(2) {
+                    let at = |k: usize| values.get(i + k).filter(|v| !matches!(v, Object::Unbound));
+                    return Some(f(at(0), at(1), at(2)));
+                }
+            }
+        }
+        Some(f(
+            s.exc_tail_get(ExcTail::Traceback),
+            s.exc_tail_get(ExcTail::Context),
+            s.exc_tail_get(ExcTail::Cause),
+        ))
+    }
+
     /// [`Self::slot_get`] of an exception's `args` (see
     /// `SlotStorage::exc_args_get`).
     pub(crate) fn exc_args_get(&self) -> Option<Object> {

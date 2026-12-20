@@ -3202,9 +3202,24 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         // traceback is built for it and the frame's locals go now. The
         // record's result is left unbound for the probe to read as the
         // miss (see `super::attr_probe_call`).
+        // (A hook that caught an error first, `except KeyError: raise
+        // AttributeError(name)`, has traceback entries waiting on the
+        // activation, which mark its return rare: dropping the error
+        // frees them all where nothing else holds the errors of its chain
+        // or their entries. That miss went the full way, a departed frame
+        // and a traceback built for the probe to drop: 9,639 instructions
+        // a `hasattr` against CPython's 5,200.)
         if matches!(op, Some(MethodOp::HasAttr | MethodOp::GetAttrOr(_)))
             && act.back_for.is_none()
-            && !rec.extra
+            && (!rec.extra
+                || (act.init_inst.is_none()
+                    && act.pending_tb.as_ref().is_some_and(|p| {
+                        matches!(
+                            &rec.st.err,
+                            Some(crate::RuntimeError::PyException(e))
+                                if drop_frees_pending(&e.instance, p)
+                        )
+                    })))
             && matches!(
                 &rec.st.err,
                 Some(crate::RuntimeError::PyException(e))
@@ -3224,7 +3239,19 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             crate::release_activation_locals(fr, false);
             let dc = &*st.depth_cell;
             dc.set(dc.get() - 1);
-            drop(err);
+            if let Some(crate::RuntimeError::PyException(mut exc)) = err {
+                let instance = std::mem::replace(&mut exc.instance, Object::None);
+                interp.release(instance);
+            }
+            // (Its entries went with the error.)
+            debug_assert!(!act
+                .pending_tb
+                .as_ref()
+                .is_some_and(crate::object::PendingTb::is_held));
+            drop(act.pending_tb.take());
+            if rec.extra {
+                rec.finish_extra(interp);
+            }
             rec.st.stack.write(Object::Unbound);
             let r = finish_rest(st, rec);
             if r != 0 {
@@ -3424,6 +3451,54 @@ unsafe fn blind_swallow(st: &mut State, rec: &mut DirectRec) -> Option<u32> {
         st.caught = true;
         Some(super::RAISED)
     }
+}
+
+/// Whether releasing `exc`, which nothing else holds, frees every
+/// traceback entry pending on `p` (see `object::PendingTb`): each error of
+/// its `__context__` chain held by the one before alone, each traceback
+/// held by its error or the entry before alone, and the entries on `p`
+/// among them all of `p`'s. `false` for a chain with a `__cause__`, or
+/// past sixteen errors.
+fn drop_frees_pending(exc: &Object, p: &Rc<crate::object::PendingTb>) -> bool {
+    let Object::Instance(first) = exc else {
+        return false;
+    };
+    let mut want = Rc::strong_count(p) - 1;
+    let mut cur: *const crate::types::PyInstance = Rc::as_ptr(first);
+    for _ in 0..16 {
+        // SAFETY: `cur` is the first error, which the caller holds, or one
+        // its chain holds while nothing runs.
+        let step = unsafe { &*cur }.exc_links(|tb, context, cause| {
+            if !matches!(cause, None | Some(Object::None)) {
+                return None;
+            }
+            let found = match tb {
+                None | Some(Object::None) => 0,
+                Some(Object::Traceback(t)) if Rc::strong_count(t) == 1 => {
+                    crate::object::pending_entries(t, p)?
+                }
+                _ => return None,
+            };
+            let next = match context {
+                None | Some(Object::None) => None,
+                Some(Object::Instance(c)) if Rc::strong_count(c) == 1 => Some(Rc::as_ptr(c)),
+                _ => return None,
+            };
+            Some((found, next))
+        });
+        let Some(Some((found, next))) = step else {
+            return false;
+        };
+        want = match want.checked_sub(found) {
+            Some(w) => w,
+            None => return false,
+        };
+        match next {
+            None => return want == 0,
+            Some(c) => cur = c,
+        }
+    }
+    false
 }
 
 /// Send the return of the record whose callee's state is `st` through

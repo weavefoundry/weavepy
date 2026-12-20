@@ -8421,6 +8421,37 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 127 (2026-12-20) starts from a sweep of 72 whole programs against
+    CPython 3.14 (instructions with synchronous compiles, geometric mean
+    0.852). In `aes_like`, tier 2 compiles a short inner loop of each round
+    and leaves the outer loop interpreted; the frame JIT asked whether tier
+    2's loops were outrunning the interpreting only after 16 triggers had
+    left the code to tier 2, so the outer loop ran interpreted for half the
+    program. It now asks from a loop's first trigger once tier 2 holds code,
+    and takes the code after four triggers in a row: `aes_like` takes 381
+    million instructions where it took 448 million (CPython's 436).
+  - `functools.update_wrapper` with the default attribute lists runs its
+    native half for a plain function wrapping anything, where only a
+    function wrapping a function took it: `functools.wraps` of a bound
+    builtin takes 27,597 instructions where it took 36,831 (21,435), and a
+    round of `NamedTemporaryFile` and a write 138,088 where it took 147,031
+    (111,877). The battery's `tempfile_use` takes 5 percent fewer
+    instructions in the container.
+  - `hasattr` and `getattr` with a default over a `__getattr__` hook that
+    raises `AttributeError` from an `except KeyError:` clause drop the error
+    where the hook returns, as they do a hook's plain raise, when nothing
+    else holds the errors of its chain or their traceback entries; the miss
+    went out through a departed frame and a traceback built for the probe to
+    drop (9,260 instructions where it took 9,639; CPython's 5,200).
+  - `d.setdefault(k, v)` in compiled code takes the in-line kernel lane
+    `d.get` has. `setdefault` with a third argument raises `TypeError`, as
+    CPython's does, where it ignored the argument.
+  - The memo of keyword bindings for calls of native functions is two-way:
+    direct-mapped by the address of the call's names tuple, it let two sites
+    whose tuples collided evict each other on every call, which in one build
+    made `base64`'s `b2a_base64(s, newline=False)` and `a2b_base64(s,
+    strict_mode=...)` plan their bindings afresh (the battery's
+    `struct_base64_binascii` 2 percent more instructions).
   - Batch 126 (2026-12-20) is about `tempfile`. The `os` module lacked
     `O_TMPFILE` and the platform's other rarer open flags (`O_PATH`,
     `O_NOATIME`, `O_DSYNC` and the rest on Linux; `O_EXLOCK`,

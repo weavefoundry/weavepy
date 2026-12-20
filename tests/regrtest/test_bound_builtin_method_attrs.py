@@ -110,6 +110,77 @@ class FunctionDictTests(unittest.TestCase):
             self.assertEqual(w.extra, 3)
             self.assertIs(w.__wrapped__, target)
 
+    def test_wraps_of_other_objects(self):
+        class Callable:
+            "callable doc"
+
+            def __call__(self):
+                return 1
+
+        class Lookups:
+            seen = []
+
+            def __getattr__(self, name):
+                Lookups.seen.append(name)
+                if name == "__qualname__":
+                    return "Q"
+                raise AttributeError(name)
+
+        class Broken:
+            def __getattr__(self, name):
+                if name == "__qualname__":
+                    raise ValueError("no qualname")
+                raise AttributeError(name)
+
+        part = functools.partial(int, base=2)
+        for _ in range(200):
+            def w():
+                pass
+
+            functools.update_wrapper(w, Callable())
+            self.assertEqual(w.__doc__, "callable doc")
+            self.assertEqual(w.__module__, __name__)
+            self.assertEqual(w.__name__, "w")
+
+            def w2():
+                pass
+
+            functools.update_wrapper(w2, part)
+            self.assertIs(w2.__wrapped__, part)
+            self.assertEqual(w2.__doc__, part.__doc__)
+
+            def w3():
+                pass
+
+            Lookups.seen.clear()
+            functools.update_wrapper(w3, Lookups())
+            self.assertEqual(w3.__qualname__, "Q")
+            self.assertEqual(w3.__name__, "w3")
+            self.assertEqual(Lookups.seen, ["__name__", "__qualname__", "__annotate__",
+                                            "__type_params__"])
+
+            def w4():
+                pass
+
+            with self.assertRaises(ValueError):
+                functools.update_wrapper(w4, Broken())
+            self.assertFalse(hasattr(w4, "__wrapped__"))
+
+            def w5():
+                pass
+
+            functools.update_wrapper(w5, len)
+            self.assertEqual(w5.__name__, "len")
+            self.assertEqual(w5.__module__, "builtins")
+            self.assertEqual(w5.__doc__, len.__doc__)
+
+            def w6():
+                pass
+
+            functools.update_wrapper(w6, dict)
+            self.assertEqual(w6.__qualname__, "dict")
+            self.assertIs(w6.__wrapped__, dict)
+
 
 if __name__ == "__main__":
     unittest.main()
