@@ -43099,6 +43099,10 @@ impl Interpreter {
                     _ => return None,
                 };
                 return Some(match i {
+                    // (The last item comes off without `remove`'s shift.)
+                    Some(i) if i + 1 == l.len() => l
+                        .pop()
+                        .map_or_else(|| Err(index_error("pop from empty list")), Ok),
                     Some(i) => Ok(l.remove(i)),
                     None => Err(index_error("pop from empty list")),
                 });
@@ -99554,7 +99558,12 @@ fn leaf_format(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         [value, Object::Str(spec)] => (value, &**spec),
         _ => return None,
     };
-    if !matches!(value, Object::Float(_) | Object::Int(_) | Object::Str(_)) {
+    // (A big `int` too: `format(n, '032x')` of a 128-bit value took the
+    // builtin's full call.)
+    if !matches!(
+        value,
+        Object::Float(_) | Object::Int(_) | Object::Str(_) | Object::Long(_)
+    ) {
         return None;
     }
     if spec.is_empty() {
@@ -100723,6 +100732,37 @@ fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object)
             }
             (if n < 0 { "-" } else { "" }, num.as_str(), true)
         }
+        // (`'%02x' % b`, `'%032x' % n`: the digits from the value's
+        // words, where the general engine built a format spec and ran
+        // the `format` machinery for them.)
+        (b'x' | b'X', Object::Int(_) | Object::Bool(_) | Object::Long(_)) => {
+            let upper = conv == b'X';
+            let neg = match v {
+                Object::Int(n) => {
+                    num = biguint_hex_u64(n.unsigned_abs(), upper);
+                    *n < 0
+                }
+                Object::Long(b) => {
+                    num = biguint_hex(b.magnitude(), upper);
+                    b.sign() == num_bigint::Sign::Minus
+                }
+                _ => {
+                    num.push(if matches!(v, Object::Bool(true)) {
+                        '1'
+                    } else {
+                        '0'
+                    });
+                    false
+                }
+            };
+            // A precision is the least number of digits.
+            if let Some(p) = prec {
+                if num.len() < p {
+                    num.insert_str(0, &"0".repeat(p - num.len()));
+                }
+            }
+            (if neg { "-" } else { "" }, num.as_str(), true)
+        }
         (b'f' | b'F', Object::Float(_) | Object::Int(_)) => {
             let x = match v {
                 Object::Float(x) => *x,
@@ -100778,7 +100818,12 @@ fn percent_render_plain_value(template: &str, value: &Object) -> Option<String> 
     let one;
     let items: &[Object] = match value {
         Object::Tuple(items) if !items.is_empty() => items,
-        Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None | Object::Float(_) => {
+        Object::Str(_)
+        | Object::Int(_)
+        | Object::Bool(_)
+        | Object::None
+        | Object::Float(_)
+        | Object::Long(_) => {
             one = [value.clone()];
             &one
         }
@@ -101270,6 +101315,44 @@ pub(crate) fn percent_format_with(
                         continue;
                     }
                     _ => {}
+                }
+            }
+            // `%x` and `%X` of an exact int with at most a zero flag and a
+            // width (`'%02x' % b`, `'%032x' % n`): the digits straight into
+            // the output, padded after the sign with zeros or before it
+            // with spaces, as the spec engine below pads them.
+            if matches!(kind, 'x' | 'X')
+                && precision.is_none()
+                && (flags.is_empty() || flags == "0")
+            {
+                let upper = kind == 'X';
+                let digits = match &item {
+                    Object::Int(n) => Some((*n < 0, biguint_hex_u64(n.unsigned_abs(), upper))),
+                    Object::Long(b) => Some((
+                        b.sign() == num_bigint::Sign::Minus,
+                        biguint_hex(b.magnitude(), upper),
+                    )),
+                    _ => None,
+                };
+                let w = if width.is_empty() {
+                    Some(0)
+                } else {
+                    width.parse::<usize>().ok()
+                };
+                if let (Some((neg, d)), Some(w)) = (digits, w) {
+                    let pad = w.saturating_sub(d.len() + usize::from(neg));
+                    let fill = if flags.is_empty() { ' ' } else { '0' };
+                    if fill == ' ' {
+                        out.extend(std::iter::repeat_n(' ', pad));
+                    }
+                    if neg {
+                        out.push('-');
+                    }
+                    if fill == '0' {
+                        out.extend(std::iter::repeat_n('0', pad));
+                    }
+                    out.push_str(&d);
+                    continue;
                 }
             }
             let mut spec = String::new();
@@ -102684,21 +102767,66 @@ fn format_bigint_base(b: &num_bigint::BigInt, base: u32, p: &ParsedSpec) -> Stri
 fn format_bigint_hex(b: &num_bigint::BigInt, upper: bool, p: &ParsedSpec) -> String {
     use num_traits::Signed;
     let neg = b.is_negative();
-    let abs = b.abs();
-    let core = if upper {
-        format!("{abs:X}")
-    } else {
-        format!("{abs:x}")
-    };
+    let core = biguint_hex(b.magnitude(), upper);
     let core = group_int_digits(core, p, 4, int_decor_len(neg, p, true));
     let core = int_precision_apply(core, p);
-    let mut body = if p.alt {
+    let body = if p.alt {
         format!("{}{core}", if upper { "0X" } else { "0x" })
     } else {
         core
     };
-    body = with_sign(neg, &body, p);
-    apply_alignment(body, p, true)
+    apply_alignment(with_sign_owned(neg, body, p), p, true)
+}
+
+/// `n`'s hex digits without leading zeros (`0` for zero).
+fn biguint_hex_u64(n: u64, upper: bool) -> String {
+    let table: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut buf = [0u8; 16];
+    for (k, b) in buf.iter_mut().enumerate() {
+        *b = table[((n >> (60 - 4 * k)) & 0xf) as usize];
+    }
+    let skip = (n.leading_zeros() as usize / 4).min(15);
+    let out = buf[skip..].to_vec();
+    // SAFETY: hex digits are ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// A magnitude's hex digits, most significant first and without leading
+/// zeros (`0` for zero), written from its 64-bit digits: `format!`'s
+/// `{:x}` went through the bignum's general radix conversion, a buffer
+/// of digits and a copy, about 1,400 instructions for 128 bits.
+fn biguint_hex(m: &num_bigint::BigUint, upper: bool) -> String {
+    let table: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let digits = m.iter_u64_digits();
+    let mut out = Vec::with_capacity(digits.len() * 16);
+    for (i, d) in digits.rev().enumerate() {
+        // (Each digit's sixteen characters in a fixed buffer, then one
+        // copy; the top digit's without its leading zeros. A normalized
+        // magnitude's top digit is never zero.)
+        let mut buf = [0u8; 16];
+        for (k, b) in buf.iter_mut().enumerate() {
+            *b = table[((d >> (60 - 4 * k)) & 0xf) as usize];
+        }
+        let skip = if i == 0 {
+            (d.leading_zeros() as usize / 4).min(15)
+        } else {
+            0
+        };
+        out.extend_from_slice(&buf[skip..]);
+    }
+    if out.is_empty() {
+        out.push(b'0');
+    }
+    // SAFETY: hex digits are ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Unsigned fixed-point magnitude digits (no sign, no padding). A finite

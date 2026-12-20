@@ -15534,6 +15534,12 @@ fn list_pop(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         l.len() - 1
     };
+    // (The last item comes off without `remove`'s shift.)
+    if idx + 1 == l.len() {
+        if let Some(v) = l.pop() {
+            return Ok(v);
+        }
+    }
     Ok(l.remove(idx))
 }
 

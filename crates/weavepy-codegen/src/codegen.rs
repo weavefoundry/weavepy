@@ -150,6 +150,8 @@ struct Gen<'f, A: Asm> {
     /// still to make.
     mv_written: Vec<i32>,
     mv_pending: Vec<(Reg, Reg)>,
+    /// Emptied move lists, for the next edges (see [`Self::recycle_moves`]).
+    mv_spare: Vec<Vec<Mv>>,
     tmp2: Vec<Value>,
     srcs: Vec<Src>,
     /// Each signature's argument locations and stack slots, once computed.
@@ -217,6 +219,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         snap_pool: Vec::new(),
         mv_written: Vec::new(),
         mv_pending: Vec::new(),
+        mv_spare: Vec::new(),
         tmp2: Vec::new(),
         srcs: Vec::new(),
         sig_locs: vec![None; f.dfg.sigs.len()],
@@ -734,8 +737,15 @@ impl<A: Asm> Gen<'_, A> {
     /// The registers `b`'s parameters arrive in (chosen, the first time,
     /// from those not in `avoid`).
     fn param_regs(&mut self, b: Block, avoid: u64) -> Vec<Reg> {
+        self.fill_param_regs(b, avoid);
+        self.params[b.index()].clone()
+    }
+
+    /// Decide `b`'s parameter registers (see [`Self::param_regs`]) if they
+    /// aren't yet, into `self.params`.
+    fn fill_param_regs(&mut self, b: Block, avoid: u64) {
         if !self.params[b.index()].is_empty() || self.f.dfg.blocks[b.index()].params.is_empty() {
-            return self.params[b.index()].clone();
+            return;
         }
         let mut taken = self.pinned | avoid;
         // The entry's parameters stay where the caller put them.
@@ -786,8 +796,7 @@ impl<A: Asm> Gen<'_, A> {
                 r
             })
             .collect();
-        self.params[b.index()] = regs.clone();
-        regs
+        self.params[b.index()] = regs;
     }
 
     /// The uses of `b`'s instructions, each with the position of the next
@@ -1630,7 +1639,7 @@ impl<A: Asm> Gen<'_, A> {
             self.snaps[t.index()] = Some(self.snapshot());
             return Ok(Vec::new());
         }
-        let mut moves = Vec::new();
+        let mut moves = self.mv_spare.pop().unwrap_or_default();
         if self.canon[t.index()].is_none() && !self.done[t.index()] {
             // The first edge in: the block starts in this edge's state.
             let live = self.live_into(t);
@@ -1676,8 +1685,7 @@ impl<A: Asm> Gen<'_, A> {
                 }
             }
             self.canon[t.index()] = Some(canon);
-            let regs = self.param_regs(t, avoid);
-            self.param_moves(t, &regs, args, &mut moves)?;
+            self.edge_param_moves(t, avoid, args, &mut moves)?;
             return Ok(moves);
         }
         let canon = self.canon[t.index()].take().unwrap_or_default();
@@ -1699,9 +1707,24 @@ impl<A: Asm> Gen<'_, A> {
             }
         }
         self.canon[t.index()] = Some(canon);
-        let regs = self.param_regs(t, 0);
-        self.param_moves(t, &regs, args, &mut moves)?;
+        self.edge_param_moves(t, 0, args, &mut moves)?;
         Ok(moves)
+    }
+
+    /// [`Self::param_moves`] into `t`'s parameter registers, read where
+    /// [`Self::fill_param_regs`] keeps them (no copy made).
+    fn edge_param_moves(
+        &mut self,
+        t: Block,
+        avoid: u64,
+        args: &[Value],
+        moves: &mut Vec<Mv>,
+    ) -> Result<(), Error> {
+        self.fill_param_regs(t, avoid);
+        let regs = std::mem::take(&mut self.params[t.index()]);
+        let r = self.param_moves(t, &regs, args, moves);
+        self.params[t.index()] = regs;
+        r
     }
 
     /// The moves of an edge's arguments to `t`'s parameters: their
@@ -1772,6 +1795,7 @@ impl<A: Asm> Gen<'_, A> {
         }
         let moves = self.edge(t, args)?;
         if moves.is_empty() {
+            self.recycle_moves(moves);
             return Ok(self.labels[t.index()]);
         }
         let l = self.a.new_label();
@@ -1824,6 +1848,7 @@ impl<A: Asm> Gen<'_, A> {
     /// The label for an edge to `t` with `moves`.
     fn stub(&mut self, t: Block, moves: Vec<Mv>) -> Label {
         if moves.is_empty() {
+            self.recycle_moves(moves);
             return self.labels[t.index()];
         }
         let l = self.a.new_label();
@@ -1926,6 +1951,16 @@ impl<A: Asm> Gen<'_, A> {
                 Src::F(bits, ty) => self.a.fimm(r, bits, ty),
                 Src::Lea(base, o) => self.lea_into(r, base, o),
             }
+        }
+        self.recycle_moves(moves);
+    }
+
+    /// Keep an edge's move list's vector for a later edge's (an edge
+    /// makes one, and branches and stubs hold two or more at once).
+    fn recycle_moves(&mut self, mut moves: Vec<Mv>) {
+        if moves.capacity() != 0 && self.mv_spare.len() < 8 {
+            moves.clear();
+            self.mv_spare.push(moves);
         }
     }
 }

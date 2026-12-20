@@ -8421,6 +8421,29 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 122 (2026-12-20) finishes the code generator's share and
+    takes on hexadecimal text. The folding pass, which rebuilt each
+    block's instruction list in a new vector and swapped the two, kept
+    one scratch vector for the whole function, where every second
+    block's list grew from empty; and an edge's parameter moves are
+    planned over the target's own table and a reused move list, where
+    each edge cloned the table and built the list afresh. The machine
+    code is byte for byte the same, and the replay test's 808 saved
+    functions take 1.1 percent fewer instructions (2,074.8 to 2,051.9
+    million a round).
+  - `'%x'` and `'%X'` with at most a zero flag, a width and a
+    precision render in the plain `%` engine, the digits written
+    straight from the value's 64-bit words; they built a format spec
+    and ran the `format` machinery, and a big `int` went through the
+    bignum's general radix conversion, which kept a buffer of digits
+    and copied it. `format()` of a big `int` takes the builtin's in-place
+    lane, where it took the full call. In instructions in the
+    container, with CPython 3.14 in parentheses: `'%02x' % 200` 2,851
+    to 1,053 (1,235); `'%032x' % n` of a 128-bit `n` 3,735 to 1,453
+    (1,703); `format(n, 'x')` 3,174 to 1,601 (1,719); `f'{n:032x}'`
+    3,317 to 2,367 (2,154). And `list.pop()` of the last item, with or
+    without an index, takes it off without `remove`'s shift: a loop's
+    `pop(-1)` and `pop(0)` pair 614 to 544 (1,194).
   - Batch 121 (2026-12-20) is about what the frame JIT costs before its
     code runs. Lowering, which turns a function's bytecode into the
     code generator's IR on the main thread, spent two thirds of its
