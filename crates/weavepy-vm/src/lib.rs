@@ -100421,6 +100421,7 @@ fn percent_payload_args(args: &Object) -> bool {
                         || matches!(
                             o,
                             Object::Int(_)
+                                | Object::Long(_)
                                 | Object::Float(_)
                                 | Object::Str(_)
                                 | Object::Bool(_)
@@ -100436,7 +100437,12 @@ fn percent_leaf_args(args: &Object) -> bool {
     let leaf = |o: &Object| {
         matches!(
             o,
-            Object::Int(_) | Object::Float(_) | Object::Str(_) | Object::Bool(_) | Object::None
+            Object::Int(_)
+                | Object::Long(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::Bool(_)
+                | Object::None
         )
     };
     match args {

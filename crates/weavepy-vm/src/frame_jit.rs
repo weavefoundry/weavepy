@@ -861,6 +861,13 @@ pub(crate) enum Prune<'a> {
     /// them, filling their sites' caches, and a later compile takes the
     /// ones that ran.
     Evidence { after: usize },
+    /// A generator's body, or a coroutine's, that a loop made hot:
+    /// [`never_ran_blocks`]'s inside that loop (from `begin` to `end`, the
+    /// outermost loop around the back edge), which its many runs never
+    /// took (`os.walk`'s error and bottom-up paths, a fifth of its IR).
+    /// The body compiles once, so the code outside the loop, which may
+    /// just not have been reached yet, compiles whole.
+    InLoop { begin: usize, end: usize },
     /// A later compile: the blocks the one before left out (`cold`, by
     /// instruction) that the core loop still hasn't run (`seen`).
     Later {
@@ -909,6 +916,13 @@ fn pruned_blocks(code: &CodeObject, starts: &[bool], prune: Prune<'_>) -> Vec<bo
     match prune {
         Prune::None => vec![false; n],
         Prune::All { .. } => never_ran_blocks(code, starts),
+        Prune::InLoop { begin, end } => {
+            let mut out = never_ran_blocks(code, starts);
+            for (pc, cold) in out.iter_mut().enumerate() {
+                *cold &= (begin..=end).contains(&pc);
+            }
+            out
+        }
         Prune::Later { cold, seen, .. } => (0..n)
             .map(|pc| {
                 starts[pc]
@@ -1062,7 +1076,19 @@ impl Slot {
                     _ => usize::MAX,
                 },
             },
-            None => Prune::None,
+            None => match at {
+                Heat::BackEdge(last) => {
+                    let end = outermost_loop_end(code, last);
+                    match code.instructions.get(end) {
+                        Some(i) if i.op == OpCode::JumpBackward => Prune::InLoop {
+                            begin: (end + 1).saturating_sub(i.arg as usize),
+                            end,
+                        },
+                        _ => Prune::None,
+                    }
+                }
+                _ => Prune::None,
+            },
         }
     }
 

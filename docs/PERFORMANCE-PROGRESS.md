@@ -8421,6 +8421,25 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 125 (2026-12-20) trims what the frame JIT compiles for a
+    generator. A function the JIT compiles after a call leaves out the
+    blocks its runs never took, and compiles them later if they turn
+    hot. A generator's or a coroutine's body that a loop made hot was
+    compiled whole, since the code outside the loop may just not have
+    been reached yet. Now the blocks inside the hot loop that its many
+    runs never took are left out: `os.walk`'s error and bottom-up paths,
+    a fifth of its IR (5,622 IR instructions to 4,447). The code
+    outside the loop still compiles whole. The battery's
+    `os_listdir_walk` case takes 3.7 percent fewer instructions in the
+    container and `threading_queue_ops` 3.8 percent.
+  - `str % args` with a big int among the arguments (`'%032x' % n` of
+    a 128-bit `n`) stays in compiled code's in-place lane for `%`,
+    where the lane left for the general handler: 1,558 instructions
+    where it took 3,996 (CPython 3.14's 1,915).
+  - The code generator places each call signature's arguments once a
+    function, where it placed them again for every call: the replay
+    test's 808 saved functions take 4,447.3 million instructions a
+    round where they took 4,453.5 million, with the same machine code.
   - Batch 124 (2026-12-20) goes on with the regular expression
     matcher's alternations. Before it enters an alternative, the matcher
     checks the conditions the alternative needs where it would start: a

@@ -265,6 +265,9 @@ impl<A: Asm> Gen<'_, A> {
 
     /// The bytes below the spill slots that calls' stack arguments take.
     fn outgoing_area(&self) -> Result<u32, Error> {
+        // (Each signature's arguments placed once: a function has a
+        // handful of signatures and can have hundreds of calls.)
+        let mut placed = vec![false; self.f.dfg.sigs.len()];
         let mut most = 0;
         for &b in &self.an.order {
             for &inst in &self.f.dfg.blocks[b.index()].insts {
@@ -274,6 +277,9 @@ impl<A: Asm> Gen<'_, A> {
                     _ => None,
                 };
                 if let Some(sig) = sig {
+                    if std::mem::replace(&mut placed[sig.index()], true) {
+                        continue;
+                    }
                     let sig = &self.f.dfg.sigs[sig.index()];
                     let abi = A::abi(sig.call_conv)
                         .ok_or(Error::Unsupported("a callee's calling convention"))?;
