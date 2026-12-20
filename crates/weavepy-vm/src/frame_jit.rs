@@ -11147,9 +11147,7 @@ unsafe extern "C" fn h_subscr_ref(
                         if owned & 1 != 0 {
                             crate::drop_hot_at(cont);
                         }
-                        let out = Object::new_list(items);
-                        crate::gc_trace::track_built(&out);
-                        at.write(out);
+                        at.write(crate::gc_trace::built_list(items));
                         return len - 1;
                     }
                 }

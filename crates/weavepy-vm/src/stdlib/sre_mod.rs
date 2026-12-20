@@ -160,6 +160,9 @@ pub(crate) struct CompiledCode {
     /// Each quick assertion body's slice of `quick_tests`.
     quick_ranges: Vec<(u32, u32)>,
     quick_tests: Vec<QuickTest>,
+    /// Each quick assertion body's Latin-1 verdicts (see
+    /// [`quick_tables`]).
+    quick_tables: Vec<QuickTable>,
     /// Per code position, the index in `alt_ranges` of the requirements
     /// of the `BRANCH` alternative whose body starts there ([`NO_TABLE`]
     /// for none; see [`alternative_reqs`]).
@@ -173,6 +176,11 @@ pub(crate) struct CompiledCode {
     branch_of: Vec<u32>,
     branch_tables: Vec<[u64; 4]>,
     branch_few: Vec<Few>,
+    /// Per code position, whether the `BRANCH` there has a requirement at
+    /// the start of every alternative, so that it needs one of them (see
+    /// [`Matcher::branch_first`]), worked out once rather than at each
+    /// repeat's start.
+    branch_needs: Vec<bool>,
     /// Per code position, whether a `REPEAT` whose skip word is there has
     /// a `MARK` in its body (see [`Matcher::repeat_body_has_mark`]), worked
     /// out once rather than at each repeat's start.
@@ -190,6 +198,50 @@ pub(crate) struct CompiledCode {
     pub(crate) is_str: Option<bool>,
     /// The start-position prefilter of the pattern's searches.
     pre: Prefilter,
+    /// For a pattern that is a literal, any text and a literal at the end
+    /// of the string (`(?s:.*\.py)\Z` and `(?s:test.*\.py)\Z`, what
+    /// `fnmatch` makes of `*.py` and `test*.py`), the two literals: a
+    /// match is then the subject starting with one and ending with the
+    /// other (see [`dotall_shape`]).
+    shape: Option<DotallShape>,
+}
+
+/// See [`CompiledCode::shape`].
+struct DotallShape {
+    prefix: Box<[u32]>,
+    suffix: Box<[u32]>,
+}
+
+/// The literals of a pattern whose code is exactly a literal, a greedy
+/// repeat of any character, zero or more times, a literal and the end of
+/// the string, with no group and at least one literal character:
+/// `(?s:A.*B)\Z`, which `fnmatch.translate` makes of `A*B`. Its match
+/// at a position is the rest of the subject, when that starts with `A`,
+/// ends with `B` and holds both: the backtracking walk the matcher takes
+/// for it (the repeat runs to the end, then gives back one character at
+/// a time until `B` fits) finds that answer or none.
+fn dotall_shape(code: &[u32], groups: usize) -> Option<DotallShape> {
+    if groups != 0 || code.first() != Some(&OP_INFO) {
+        return None;
+    }
+    let literals = |k: &mut usize| -> Option<Box<[u32]>> {
+        let mut lit = Vec::new();
+        while code.get(*k) == Some(&OP_LITERAL) {
+            lit.push(*code.get(*k + 1)?);
+            *k += 2;
+        }
+        Some(lit.into_boxed_slice())
+    };
+    let mut k = 1 + *code.get(1)? as usize;
+    let prefix = literals(&mut k)?;
+    // `REPEAT_ONE skip 0 MAXREPEAT ANY_ALL SUCCESS`.
+    if code.get(k..k + 6)? != [OP_REPEAT_ONE, 5, 0, MAXREPEAT, OP_ANY_ALL, OP_SUCCESS] {
+        return None;
+    }
+    k += 6;
+    let suffix = literals(&mut k)?;
+    (prefix.len() + suffix.len() != 0 && code.get(k..)? == [OP_AT, AT_END_STRING, OP_SUCCESS])
+        .then_some(DotallShape { prefix, suffix })
 }
 
 /// Process-global compiled-pattern registry.
@@ -264,7 +316,9 @@ fn prefix_finder(code: &[u32]) -> Option<memchr::memmem::Finder<'static>> {
 pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>) -> i64 {
     let (table_of, tables) = set_tables(&code);
     let (quick_of, quick_ranges, quick_tests) = quick_asserts(&code);
+    let quick_tables = quick_tables(&code, &table_of, &tables, &quick_ranges, &quick_tests);
     let (alt_of, alt_ranges, alt_reqs) = alternative_reqs(&code, &quick_of);
+    let branch_needs = branch_needs(&code, &alt_of, &alt_ranges, &alt_reqs);
     let (branch_of, branch_tables) = branch_tables(&code, &alt_of, &alt_ranges, &alt_reqs);
     let marked_repeat = marked_repeats(&code);
     let single_test = single_char_bodies(&code, &quick_of);
@@ -272,6 +326,7 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let few = few_of(&tables);
     let branch_few = few_of(&branch_tables);
     let prefix_finder = prefix_finder(&code);
+    let shape = dotall_shape(&code, groups);
     let cc: &'static CompiledCode = Box::leak(Box::new(CompiledCode {
         code,
         groups,
@@ -282,16 +337,19 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         quick_of,
         quick_ranges,
         quick_tests,
+        quick_tables,
         alt_of,
         alt_ranges,
         alt_reqs,
         branch_of,
         branch_tables,
         branch_few,
+        branch_needs,
         marked_repeat,
         single_test,
         is_str,
         pre,
+        shape,
     }));
     let mut reg = registry().lock();
     reg.push(cc);
@@ -453,6 +511,118 @@ fn quick_asserts(code: &[u32]) -> (Vec<u32>, Vec<(u32, u32)>, Vec<QuickTest>) {
         }
     }
     (quick_of, ranges, tests)
+}
+
+/// A quick assertion body's verdict for the Latin-1 character at the
+/// position, worked out once: whether one of its character tests holds
+/// for it (`chars`), and whether it has an `AT` test, which a character
+/// none of them takes leaves to decide. `exact` is false when a test
+/// didn't evaluate cleanly, and the matcher then tries each test.
+#[derive(Clone, Copy)]
+struct QuickTable {
+    chars: [u64; 4],
+    has_at: bool,
+    exact: bool,
+}
+
+/// [`QuickTable`]s of the bodies `ranges` slices out of `tests`, the
+/// character sets' Latin-1 tables (`table_of`, `tables`) at hand.
+fn quick_tables(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    ranges: &[(u32, u32)],
+    tests: &[QuickTest],
+) -> Vec<QuickTable> {
+    // Whether the set at `set` holds `ch`, through its table when it has
+    // one.
+    let in_set = |set: usize, ch: u32| -> Option<bool> {
+        match table_of.get(set) {
+            Some(&t) if t != NO_TABLE && ch < 256 => {
+                Some(tables[t as usize][(ch >> 6) as usize] & (1 << (ch & 63)) != 0)
+            }
+            _ => charset_checked(code, set, ch),
+        }
+    };
+    // As `Matcher::simple_can_start` tests a character.
+    let holds = |first: TailFirst, ch: u32| -> Option<bool> {
+        match first {
+            TailFirst::Literal(c) => Some(ch == c),
+            TailFirst::LiteralIgnore(c) => Some(lower_ascii(ch) == c),
+            TailFirst::LiteralUniIgnore(c) => Some(lower_unicode(ch) == c),
+            TailFirst::Set(set) => in_set(set, ch),
+            TailFirst::SetIgnore(set) => in_set(set, lower_ascii(ch)),
+            TailFirst::SetUniIgnore(set) => in_set(set, lower_unicode(ch)),
+            TailFirst::Any | TailFirst::Branch(_) => None,
+        }
+    };
+    ranges
+        .iter()
+        .map(|&(from, to)| {
+            let mut q = QuickTable {
+                chars: [0; 4],
+                has_at: false,
+                exact: true,
+            };
+            for t in &tests[from as usize..to as usize] {
+                match *t {
+                    QuickTest::At(_) => q.has_at = true,
+                    QuickTest::Char(first) => {
+                        for ch in 0..256u32 {
+                            match holds(first, ch) {
+                                Some(true) => q.chars[(ch >> 6) as usize] |= 1 << (ch & 63),
+                                Some(false) => {}
+                                None => q.exact = false,
+                            }
+                        }
+                    }
+                }
+            }
+            q
+        })
+        .collect()
+}
+
+/// [`CompiledCode::branch_needs`]: for each word of `code` equal to
+/// `BRANCH` (data as well as ops: the matcher consults real ones only),
+/// whether each of its alternatives has a requirement other than a
+/// nested `BRANCH` at its start, as [`Matcher::branch_first`] judges.
+fn branch_needs(
+    code: &[u32],
+    alt_of: &[u32],
+    alt_ranges: &[(u32, u32)],
+    alt_reqs: &[Req],
+) -> Vec<bool> {
+    let needs = |op: usize| -> Option<bool> {
+        let mut alt = op + 1;
+        while *code.get(alt)? != 0 {
+            let reqs = match alt_of.get(alt + 1) {
+                Some(&at) if at != NO_TABLE => {
+                    let (from, to) = *alt_ranges.get(at as usize)?;
+                    alt_reqs.get(from as usize..to as usize)
+                }
+                _ => None,
+            };
+            let has_req = match reqs {
+                Some(reqs) => reqs.iter().any(|r| !matches!(r, Req::Branch(_))),
+                None => {
+                    code.get(alt + 1)?;
+                    !matches!(
+                        Matcher::<u8>::simple_first_checked(code, alt + 1)?,
+                        TailFirst::Any
+                    )
+                }
+            };
+            if !has_req {
+                return Some(false);
+            }
+            alt += *code.get(alt)? as usize;
+        }
+        Some(true)
+    };
+    (0..code.len())
+        .map(|op| code[op] == OP_BRANCH && needs(op) == Some(true))
+        .collect()
 }
 
 const NO_TABLE: u32 = u32::MAX;
@@ -1934,6 +2104,30 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         }
     }
 
+    /// [`Self::simple_first`]'s requirement, reading `code` checked (for
+    /// [`branch_needs`], which asks at data words too).
+    fn simple_first_checked(code: &[u32], mut tail: usize) -> Option<TailFirst> {
+        loop {
+            match *code.get(tail)? {
+                OP_MARK => tail += 2,
+                OP_AT if !matches!(*code.get(tail + 1)?, AT_BEGINNING | AT_BEGINNING_STRING) => {
+                    tail += 2
+                }
+                _ => break,
+            }
+        }
+        let op = match code[tail] {
+            OP_REPEAT_ONE | OP_MIN_REPEAT_ONE | OP_POSSESSIVE_REPEAT_ONE
+                if *code.get(tail + 2)? >= 1 =>
+            {
+                tail + 4
+            }
+            _ => tail,
+        };
+        code.get(op + 1)?;
+        Some(Self::item_first(code, op))
+    }
+
     /// [`Self::tail_first`] without the `BRANCH` case, with the position
     /// of the op it looked at (past any `MARK`s, and any zero-width `AT`
     /// but a start anchor: `\b(?:fox|dog)` still needs an `f` or a `d`
@@ -1959,9 +2153,27 @@ impl<'a, C: SreChar> Matcher<'a, C> {
     }
 
     /// [`Self::tail_first`] of the `BRANCH` at `op`:
-    /// `<BRANCH> (<skip> <alternative>)* <0>`.
-    #[inline(never)]
+    /// `<BRANCH> (<skip> <alternative>)* <0>` (as [`branch_needs`] worked
+    /// it out when the pattern compiled).
+    #[inline(always)]
     fn branch_first(&self, op: usize) -> TailFirst {
+        let first = if self.cc.branch_needs.get(op) == Some(&true) {
+            TailFirst::Branch(op)
+        } else {
+            TailFirst::Any
+        };
+        debug_assert!(
+            matches!(
+                (first, self.branch_first_walk(op)),
+                (TailFirst::Any, TailFirst::Any) | (TailFirst::Branch(_), TailFirst::Branch(_))
+            ),
+            "branch_needs disagrees at {op}"
+        );
+        first
+    }
+
+    /// [`Self::branch_first`] by walking the alternatives.
+    fn branch_first_walk(&self, op: usize) -> TailFirst {
         let code = self.code;
         let mut alt = op + 1;
         while code[alt] != 0 {
@@ -2062,6 +2274,23 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             return None;
         }
         let (from, to) = cc.quick_ranges[at as usize];
+        // A Latin-1 character: the body's table, then its `AT` tests if
+        // the character passes none of its others.
+        let q = &cc.quick_tables[at as usize];
+        if q.exact && pos < self.end {
+            let ch = cu(self.s[pos]);
+            if ch < 256 {
+                if q.chars[(ch >> 6) as usize] & (1 << (ch & 63)) != 0 {
+                    return Some(true);
+                }
+                return Some(
+                    q.has_at
+                        && cc.quick_tests[from as usize..to as usize]
+                            .iter()
+                            .any(|t| matches!(*t, QuickTest::At(code) if self.at(pos, code))),
+                );
+            }
+        }
         Some(
             cc.quick_tests[from as usize..to as usize]
                 .iter()
@@ -4263,6 +4492,34 @@ pub(crate) fn exec_found<C: SreChar, R>(
 ) -> Result<Option<R>, RuntimeError> {
     if pos > endpos {
         return Ok(None);
+    }
+    // `(?s:A.*B)\Z` (see `dotall_shape`): the rest of the subject, if it
+    // starts with `A` and ends with `B`. A search with an `A` may start
+    // further on: the matcher's. (Never empty, so a match that must
+    // advance does.)
+    if let Some(sh) = cc
+        .shape
+        .as_ref()
+        .filter(|sh| mode != 0 || sh.prefix.is_empty())
+    {
+        let same = |at: usize, lit: &[u32]| {
+            subject[at..at + lit.len()]
+                .iter()
+                .zip(lit)
+                .all(|(&c, &l)| c.into() == l)
+        };
+        let (np, ns) = (sh.prefix.len(), sh.suffix.len());
+        let hit = endpos - pos >= np + ns && same(pos, &sh.prefix) && same(endpos - ns, &sh.suffix);
+        return Ok(hit.then(|| {
+            f(&Found {
+                start: pos,
+                end: endpos,
+                lastindex: -1,
+                groups: 0,
+                marks: &[],
+                lastmark: -1,
+            })
+        }));
     }
     let mut m = Matcher::new(subject, cc, MarkBuf::new(cc.groups * 2));
     m.end = endpos;

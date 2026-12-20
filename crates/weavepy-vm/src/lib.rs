@@ -25736,11 +25736,10 @@ impl Interpreter {
                 } else {
                     slice_seq(&items, sl).ok()?
                 };
-                let out = Object::new_list(run);
                 // (Deferred without scanning: a cycle through it is still
-                // the collector's to find.)
-                gc_trace::track_built(&out);
-                Some(out)
+                // the collector's to find. A loop's temporaries reuse the
+                // allocation of one that just died.)
+                Some(gc_trace::built_list(run))
             }
             Object::Tuple(items) => {
                 // A contiguous slice clones its range straight into the new
@@ -25924,9 +25923,7 @@ impl Interpreter {
                     (Some(x), Some(y)) => join(x, y),
                     _ => join(&x.try_borrow().ok()?, &y.try_borrow().ok()?),
                 };
-                let obj = Object::new_list(items);
-                gc_trace::track_built(&obj);
-                Some(obj)
+                Some(gc_trace::built_list(items))
             }
             _ => None,
         }
@@ -25976,9 +25973,7 @@ impl Interpreter {
                 let mut out = Vec::new();
                 repeat_objects(&x, times, &mut out);
                 drop(x);
-                let obj = Object::new_list(out);
-                gc_trace::track_built(&obj);
-                Some(obj)
+                Some(gc_trace::built_list(out))
             }
             _ => None,
         }
@@ -40901,9 +40896,7 @@ impl Interpreter {
                 [x] => crate::seqiter::plain_contents(x)?,
                 _ => return None,
             };
-            let obj = Object::new_list(items);
-            gc_trace::track_built(&obj);
-            return Some(obj);
+            return Some(gc_trace::built_list(items));
         }
         if ty.flags.is_builtin {
             // `map(f, xs)`, `zip(xs, ys)`, `enumerate(xs)`, ... over sources
@@ -57932,9 +57925,7 @@ impl Interpreter {
             // CPython tracks every list: `list(it)` must match the `[]`
             // literal and `b_list` paths, or a cycle closed through the
             // result (`x = list(...); x[0].back = x`) is never collected.
-            let obj = Object::new_list(collected);
-            gc_trace::track_built(&obj);
-            Ok(obj)
+            Ok(gc_trace::built_list(collected))
         } else {
             Ok(Object::new_tuple(collected))
         }
@@ -60987,9 +60978,7 @@ impl Interpreter {
             .iter()
             .find_map(|(k, v)| (k == "key").then(|| v.clone()));
         self.sort_with_key(&mut items, key_fn.as_ref(), reverse, globals)?;
-        let obj = Object::new_list(items);
-        gc_trace::track_built(&obj);
-        Ok(obj)
+        Ok(gc_trace::built_list(items))
     }
 
     /// VM-aware `reversed(obj)` for objects only the interpreter can
@@ -112935,9 +112924,7 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             let mut out = Vec::with_capacity(x.len() + y.len());
             crate::object::extend_cloned(&mut out, &x);
             crate::object::extend_cloned(&mut out, &y);
-            let out = Object::new_list(out);
-            gc_trace::track_built(&out);
-            Ok(out)
+            Ok(gc_trace::built_list(out))
         }
         (O::List(x), O::Int(n), B::Mult) | (O::Int(n), O::List(x), B::Mult) => {
             // (Read in place: nothing below runs code.)
@@ -112946,9 +112933,7 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             let mut out = try_alloc_vec(body.len() * times)?;
             repeat_objects(&body, times, &mut out);
             drop(body);
-            let out = Object::new_list(out);
-            gc_trace::track_built(&out);
-            Ok(out)
+            Ok(gc_trace::built_list(out))
         }
         (O::Tuple(x), O::Tuple(y), B::Add) => {
             if x.is_empty() && y.is_empty() {

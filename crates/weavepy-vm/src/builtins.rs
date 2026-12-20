@@ -16120,9 +16120,7 @@ fn list_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let l = list_self(args)?;
     let v = crate::object::cloned_vec(&l.borrow());
-    let out = Object::new_list(v);
-    crate::gc_trace::track_built(&out);
-    Ok(out)
+    Ok(crate::gc_trace::built_list(v))
 }
 
 // ---------- dict methods ----------

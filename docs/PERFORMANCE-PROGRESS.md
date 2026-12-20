@@ -8421,6 +8421,32 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 123 (2026-12-20) is about regular expressions and new lists.
+    `fnmatch` turns `*.py` into `(?s:.*\.py)\Z`, which the matcher ran
+    as written: the repeat took the whole name and gave it back a
+    character at a time until the suffix fit. A pattern that is a
+    literal, any text and a literal at the end of the string, with no
+    group, now matches as a test of the subject's two ends, in every
+    mode but a search with a prefix. In instructions in the container,
+    with CPython 3.14 in parentheses: `fnmatch.filter` of eight names
+    1,868 to 1,225 (2,075); a `test*.py` match 229 to 165 a name
+    (194); the battery's `glob_fnmatch` case 17 percent fewer.
+  - A lookaround that tests one character, or an alternation of such
+    tests, keeps a table of the Latin-1 characters that pass it, worked
+    out when the pattern compiles, where each test was tried in turn;
+    and whether a `BRANCH` needs one of its alternatives to start is
+    worked out then too, where each repeat before one walked the
+    alternatives again. `textwrap`'s word splitter, which asserts at
+    every character, splits a word in 6,552 instructions where it took
+    7,483 (5,886), and `textwrap.fill` of a 400-word text takes 8,934 a
+    word where it took 9,812 (9,482).
+  - The lists a slice, a concatenation, a repetition, `list()`,
+    `sorted()`, `list.copy()` and `re.findall` build are born in the
+    allocation of one of the last two deferred lists that died, as a
+    list literal is, where each freed one and allocated another and
+    swapped their deferrals: a loop's `xs + xs` of eight `int`s 1,056
+    to 921 (855), `sorted(xs)` 1,806 to 1,694 (2,013), `xs.copy()` 823
+    to 701 (677), `list(t)` 776 to 651 (914).
   - Batch 122 (2026-12-20) finishes the code generator's share and
     takes on hexadecimal text. The folding pass, which rebuilt each
     block's instruction list in a new vector and swapped the two, kept

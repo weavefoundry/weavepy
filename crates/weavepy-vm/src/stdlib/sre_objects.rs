@@ -804,9 +804,7 @@ fn pattern_findall(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             must_advance = s == en;
             p = en;
         }
-        let out = Object::new_list(out);
-        crate::gc_trace::track_built(&out);
-        Ok(out)
+        Ok(crate::gc_trace::built_list(out))
     })
 }
 

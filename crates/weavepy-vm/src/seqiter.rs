@@ -7582,9 +7582,7 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             Object::Range(r) => crate::object::range_int_list(r, 1 << 20)?,
             _ => plain_contents(x)?,
         };
-        let obj = Object::new_list(items);
-        crate::gc_trace::track_built(&obj);
-        Some(obj)
+        Some(crate::gc_trace::built_list(items))
     }
     // `enumerate(xs)` of a list or tuple: the counting iterator over its
     // cursor, as the constructor builds it.
