@@ -1165,10 +1165,34 @@ impl Slot {
         let n = code.instructions.len() as u32;
         let start = early().saturating_mul(n);
         if start == 0 || !enabled() || !background::available() {
+            // (No early compile: the side tables half way to the ordinary
+            // one, as below.)
+            let half = hot().saturating_mul(n) / 2;
+            if enabled() && h < half {
+                self.early_at.store(half, Ordering::Relaxed);
+                return;
+            }
+            if enabled() {
+                crate::mark_site_tables_warm(code);
+            }
             self.early_at.store(u32::MAX, Ordering::Relaxed);
             return;
         }
         if h < start {
+            // Half way there, the code's side tables from here on, so the
+            // runs left before the compile leave the evidence its lowering
+            // reads (a `__slots__` member's field slot, the stamps). Made
+            // only once a code's sites had missed as often as it has
+            // instructions, they were still missing when a generator body
+            // whose steps mostly run natively compiled: its `n.l` reads,
+            // which the interpreter's own cache answered, compiled to the
+            // helper's slow lane, some 210 instructions a read against 20.
+            let half = start / 2;
+            if h < half {
+                self.early_at.store(half, Ordering::Relaxed);
+                return;
+            }
+            crate::mark_site_tables_warm(code);
             self.early_at.store(start, Ordering::Relaxed);
             return;
         }

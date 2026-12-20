@@ -59,8 +59,38 @@ enum ForNext {
     Bail,
 }
 
-/// Nested fast steps at most this deep.
+/// Nested fast steps this deep at least (see [`nest_ok`]).
 const MAX_DEPTH: u8 = 8;
+
+/// Nested fast steps at most this deep, the thread's stack permitting
+/// (see [`nest_ok`]).
+const MAX_DEEP: u8 = 96;
+
+/// Whether a fast step may run `depth` deep in others: always to
+/// [`MAX_DEPTH`], and on to [`MAX_DEEP`] while the thread's own stack has
+/// room to spare. (A walk of a tree by recursive generators nests one
+/// step a level. Where a level declined, the step above it bailed, and
+/// so did every step above that: each value from below came up through
+/// the general resume at every level, and a walk of a 1,023-node tree, 11
+/// levels of generators, took 6.7 times CPython's instructions where a
+/// walk of 511 nodes took 1.5.)
+///
+/// Past `MAX_DEPTH` the stack is measured at every eighth level (each
+/// step nests one deeper than the one it's in), with room for the eight
+/// from there.
+#[inline(always)]
+fn nest_ok(depth: u8) -> bool {
+    depth <= MAX_DEPTH || (depth <= MAX_DEEP && ((depth - MAX_DEPTH) % 8 != 1 || nest_room()))
+}
+
+#[cold]
+#[inline(never)]
+fn nest_room() -> bool {
+    // (On a greenlet's stack `remaining_stack` measures against the
+    // thread's, so it says nothing there.)
+    !crate::stdlib::greenlet_native::on_greenlet_stack()
+        && stacker::remaining_stack().is_some_and(|r| r >= 1 << 20)
+}
 
 /// `gen_native_yield`'s stop for a release that queued a finalizer: the
 /// frame is synced for the general loop, which runs it first.
@@ -2048,6 +2078,21 @@ impl Interpreter {
             if let Some(next) = self.gen_for_walk_next(g, walk) {
                 return next;
             }
+            // (A relay body is never armed: see `gen_arm_sent`. One that
+            // isn't resting on a generator, a fresh one say, has nothing
+            // to relay.)
+            if (walk & WALK_FOR != 0
+                || ext.gen_fast.load(std::sync::atomic::Ordering::Relaxed) & RELAYS != 0)
+                // SAFETY: read and let go at once, under the GIL.
+                && matches!(
+                    unsafe { g.state_raw().peek() },
+                    Some(GeneratorState::Suspended(f)) if matches!(f.stack.last(), Some(Object::Generator(_)))
+                )
+            {
+                if let Some(next) = self.gen_relay_nested(g, snap_gen, depth, dead) {
+                    return next;
+                }
+            }
         }
         let next = self.gen_fast_next(g, snap_gen, depth, dead);
         if (armed == 0 || armed == ARMED_FRESH) && matches!(next, GenNext::Yielded(_)) {
@@ -2544,7 +2589,7 @@ impl Interpreter {
                 {
                     return None;
                 }
-            } else if depth > MAX_DEPTH
+            } else if !nest_ok(depth)
                 || crate::recursion::current_depth() + usize::from(depth) + 2
                     >= crate::recursion::recursion_limit()
             {
@@ -3608,6 +3653,118 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::gen_nested_next`] for a generator resting in a relay loop
+    /// over another generator (see [`Self::relay_level`]), stepped from
+    /// another generator's native step (`depth` deep): the inner generator
+    /// steps, one level deeper, and its item is stored in the loop's name
+    /// and yielded, as `g`'s own resume would after its `FOR_ITER` took
+    /// it, with `g`'s frame held meanwhile but not run. (Resuming each
+    /// level of a recursive walk to relay each item cost some 640
+    /// instructions a level, three times what `gen_relay_chain` takes for
+    /// the same walk from a compiled loop.) An inner generator that
+    /// declines or stops partway leaves `g` as it was: `None` for its own
+    /// resume in the first case, `Declined` for the general one in the
+    /// second (which continues the inner generator from where it
+    /// stopped). An inner generator's end is a whole-body relay's own
+    /// end; any other body's resume goes on from its loop's exit (`None`).
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn gen_relay_nested(
+        &mut self,
+        g: &Rc<PyGenerator>,
+        snap_gen: u64,
+        depth: u8,
+        dead: *const std::cell::Cell<bool>,
+    ) -> Option<GenNext> {
+        // (A chain the general path is resuming level by level is its
+        // own; see `gen_relay_chain`.)
+        // (The recursion limit is the innermost resume's to check, with
+        // every level counted.)
+        if self.relay_skip.get() != 0
+            || self.relay_lazy.get() == Rc::as_ptr(g) as usize
+            || !nest_ok(depth)
+        {
+            return None;
+        }
+        let Relay::Level {
+            state,
+            inner: d,
+            slot,
+            ends,
+        } = Self::relay_level::<false>(g, true)
+        else {
+            return None;
+        };
+        if crate::trace::any_observers_active() || crate::trace::eval_frame_record_active() {
+            return None;
+        }
+        // SAFETY: on the stack of `g`'s frame, which is held from here
+        // (untouched while its generator is running).
+        let dg = unsafe { &*d };
+        // (Whether the inner generator rests on one in turn: the levels
+        // below are walked down in one loop.)
+        let deep = dg.chain.get() == 0
+            // SAFETY: read and let go at once, under the GIL.
+            && matches!(
+                unsafe { dg.state_raw().peek() },
+                Some(GeneratorState::Suspended(f)) if matches!(f.stack.last(), Some(Object::Generator(_)))
+            );
+        // `g` is running while its inner generator is (a body that reaches
+        // for it finds it so, and a walk that comes back to it stops
+        // there).
+        let GeneratorState::Suspended(frame) = std::mem::replace(state, GeneratorState::Running)
+        else {
+            unreachable!("checked by `relay_level`");
+        };
+        if deep {
+            return self.gen_relay_deep::<true>(
+                g,
+                frame,
+                d,
+                slot,
+                ends,
+                snap_gen,
+                dead,
+                std::ptr::null(),
+                0,
+                depth,
+            );
+        }
+        match self.gen_nested_next(dg, snap_gen, depth + 1, dead) {
+            GenNext::Yielded(item) => {
+                // SAFETY: the frame's own local (its frame is held here,
+                // untouched while its generator was running); what the
+                // store displaces leaves after the frame's last use.
+                let old = unsafe { std::mem::replace(&mut *slot, crate::clone_hot(&item)) };
+                Self::park_stepped(g, frame);
+                crate::drop_hot(old);
+                // SAFETY: the running thread's own flag; `g` rests.
+                if unsafe { (*dead).get() } {
+                    unsafe { Self::relay_unyield(g, item) };
+                    return Some(GenNext::Partial);
+                }
+                Some(GenNext::Yielded(item))
+            }
+            GenNext::Declined => {
+                Self::park_stepped(g, frame);
+                None
+            }
+            GenNext::Partial => {
+                Self::park_stepped(g, frame);
+                Some(GenNext::Declined)
+            }
+            // The loop's exit only pops the iterator and returns `None`.
+            GenNext::Exhausted(_) if ends => {
+                self.retire_gen(g, frame);
+                Some(GenNext::Exhausted(Object::None))
+            }
+            GenNext::Exhausted(_) => {
+                Self::park_stepped(g, frame);
+                None
+            }
+        }
+    }
+
     /// [`Self::gen_native_next`] for a generator resting in a relay loop
     /// over another generator (see [`Self::relay_level`]): the chain of
     /// such generators below it is walked down in a loop, each one marked
@@ -3696,7 +3853,9 @@ impl Interpreter {
             unreachable!("checked by `relay_level`");
         };
         if deep {
-            return self.gen_relay_deep(g, frame, d, slot, ends, snap_gen, dead, depth_cell, level);
+            return self.gen_relay_deep::<false>(
+                g, frame, d, slot, ends, snap_gen, dead, depth_cell, level, 0,
+            );
         }
         // One level over a generator that steps itself (the commonest
         // relay): nothing is listed.
@@ -3889,11 +4048,14 @@ impl Interpreter {
     /// [`Self::gen_relay_chain`] past its first level (`g`, marked
     /// running, with its `frame`, inner generator `d`, loop name's `slot`
     /// and whether its loop's end is its own): the levels below are
-    /// walked down and listed with it.
+    /// walked down and listed with it. `NESTED`: [`Self::gen_relay_nested`]
+    /// past its first level, in another generator's native step `depth`
+    /// deep, where the innermost steps through `gen_nested_next` (`level`
+    /// zero, no depth cell).
     #[cfg(feature = "jit")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn gen_relay_deep(
+    fn gen_relay_deep<const NESTED: bool>(
         &mut self,
         g: &Rc<PyGenerator>,
         frame: Box<Frame>,
@@ -3904,6 +4066,7 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
         level: u8,
+        depth: u8,
     ) -> Option<GenNext> {
         struct Level {
             g: *const Rc<PyGenerator>,
@@ -3968,13 +4131,25 @@ impl Interpreter {
         // (An innermost body nothing steps declines at once, and each
         // level above takes its own resume, as it would have.)
         // SAFETY: as above.
-        let mut res = self.gen_native_next(
-            unsafe { &*cur },
-            snap_gen,
-            dead,
-            depth_cell,
-            level + n as u8,
-        );
+        let mut res = if NESTED {
+            // (The levels held here took no stack, and the depth jumped
+            // past them: past `MAX_DEPTH` the stack is measured here, for
+            // the steps from the innermost down.)
+            let at = depth + n as u8;
+            if at > MAX_DEPTH && !nest_room() {
+                GenNext::Declined
+            } else {
+                self.gen_nested_next(unsafe { &*cur }, snap_gen, at, dead)
+            }
+        } else {
+            self.gen_native_next(
+                unsafe { &*cur },
+                snap_gen,
+                dead,
+                depth_cell,
+                level + n as u8,
+            )
+        };
         // (The generator `res` is from.)
         let mut from = cur;
         loop {
@@ -4050,7 +4225,12 @@ impl Interpreter {
                     if n == 0 {
                         return None;
                     }
-                    res = self.gen_native_next(lg, snap_gen, dead, depth_cell, CHAIN_LEVELS);
+                    // (The level's own resume: past its loop's exit.)
+                    res = if NESTED {
+                        self.gen_fast_next(lg, snap_gen, depth + n as u8, dead)
+                    } else {
+                        self.gen_native_next(lg, snap_gen, dead, depth_cell, CHAIN_LEVELS)
+                    };
                     from = l.g;
                 }
             }
@@ -4166,7 +4346,7 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         fold: Option<FoldSink>,
     ) -> GenNext {
-        if depth > MAX_DEPTH
+        if !nest_ok(depth)
             || crate::recursion::current_depth() + usize::from(depth) + 2
                 >= crate::recursion::recursion_limit()
         {

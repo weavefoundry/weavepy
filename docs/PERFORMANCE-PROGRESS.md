@@ -8421,6 +8421,28 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 128 (2026-12-20) is about recursive generators, a walk of a tree
+    by a generator that relays its children's items. A native generator
+    step may run another's from inside its own only eight deep; a deeper
+    step left the walk to the general loop at every level past the eighth,
+    so a walk of a 1,023-node tree, eleven levels of generators, took 6.7
+    times CPython's instructions where a walk of 511 nodes took 1.5. Steps
+    now nest up to 96 deep, the thread's stack measured at every eighth
+    level past the eighth, and a relay loop (`for x in inner: yield x`)
+    met inside another's step walks the relay levels below it in one loop,
+    as it does at the top of a chain. A walk of 1,023 nodes whose relays
+    change each item takes 6.20 million instructions where it took 31.74
+    million (CPython's 4.72), and one of 4,095 nodes 27.6 million where it
+    took 62.2 (21.7).
+  - A code object's side tables (the field slots and stamps the frame JIT
+    reads when it compiles) were made only once its sites had missed as
+    often as it has instructions. A generator body whose steps mostly run
+    natively could compile before then, so its reads of a `__slots__`
+    member, which the interpreter's own cache answered, compiled to the
+    helper's slow lane, some 210 instructions a read against 20. The
+    tables are made half way to the compile, so the runs left before it
+    leave that evidence: a plain relay walk of 1,023 nodes takes 6.33
+    million instructions where it took 6.89 million (3.31).
   - Batch 127 (2026-12-20) starts from a sweep of 72 whole programs against
     CPython 3.14 (instructions with synchronous compiles, geometric mean
     0.852). In `aes_like`, tier 2 compiles a short inner loop of each round
