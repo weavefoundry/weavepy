@@ -4657,8 +4657,8 @@ impl<'a> LeafProbe<'a> {
     /// `None` unless `key` is a `str`, a machine `int`, a plain instance
     /// hashed by identity (its `__hash__` is `object`'s), a class whose
     /// metaclass keeps `type`'s `__hash__` and `__eq__`, a function,
-    /// generator-family object or module, a `bytes`, or a tuple of machine
-    /// ints, strings and `bytes`.
+    /// generator-family object or module, a `bytes`, a `float` other than a
+    /// NaN, or a tuple of those values.
     #[inline(always)]
     pub fn new(key: &'a Object) -> Option<Self> {
         let hash = match key {
@@ -4753,6 +4753,11 @@ impl<'a> LeafProbe<'a> {
             Object::Instance(i) if tuple_like_value(i).is_some() => {
                 Self::other_hash(i.native.get()?)?
             }
+            // A plain weak reference to an object hashed by identity (a
+            // `WeakKeyDictionary`'s or `WeakSet`'s entry).
+            Object::Instance(i) if i.native.get().is_none() => {
+                crate::stdlib::weakref_real::ref_key_hash(i)?
+            }
             // A tuple of machine ints and strings (the usual composite
             // key), hashed in one pass.
             Object::Tuple(t) if t.cached_hash().is_some() => t.cached_hash()?,
@@ -4772,6 +4777,9 @@ impl<'a> LeafProbe<'a> {
             // `None` and the `bool`s (a key of another kind with an equal
             // hash, `1` against `True`, marks the probe foreign).
             Object::None | Object::Bool(_) => py_hash_value(key)?,
+            // A float but a NaN, which hashes by identity (an `int` of
+            // equal value marks the probe foreign, as above).
+            Object::Float(f) if !f.is_nan() => py_hash_double(*f),
             // Kinds that hash and compare by identity alone.
             Object::Function(_)
             | Object::Generator(_)
@@ -4871,7 +4879,8 @@ pub(crate) fn int_order_value(o: &Object) -> Option<i64> {
 /// [`int_like_value`] instance, or a (shallowly nested) tuple of those.
 fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
     match o {
-        Object::Int(_) | Object::Str(_) | Object::Bytes(_) | Object::None => true,
+        Object::Int(_) | Object::Str(_) | Object::Bytes(_) | Object::None | Object::Bool(_) => true,
+        Object::Float(f) => !f.is_nan(),
         // (A compiled pattern hashes natively, and equals only itself
         // here: `re._compile`'s `(type(p), p, flags)` cache key.)
         Object::Instance(i) => {
@@ -4884,6 +4893,14 @@ fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
         Object::Tuple(t) => depth < 3 && t.iter().all(|x| leaf_tuple_item(x, depth + 1)),
         _ => false,
     }
+}
+
+/// Whether two floats are one key: by value, or one NaN by its identity
+/// (its bits, see [`tag_nan`]). A NaN comes this far when the caller
+/// brought its tuple's hash.
+#[inline]
+fn float_keys_eq(a: f64, b: f64) -> bool {
+    a == b || a.to_bits() == b.to_bits()
 }
 
 /// Item-by-item equality of two tuples as Python decides it, where every
@@ -4903,6 +4920,8 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
             }
             (Object::Bytes(p), Object::Bytes(q)) => p[..] == q[..],
             (Object::None, Object::None) => true,
+            (Object::Bool(p), Object::Bool(q)) => p == q,
+            (Object::Float(p), Object::Float(q)) => float_keys_eq(*p, *q),
             (Object::Instance(p), Object::Instance(q)) if Rc::ptr_eq(p, q) => true,
             // Objects that compare by identity alone: only themselves.
             (Object::Instance(p), Object::Instance(q))
@@ -5009,6 +5028,19 @@ impl LeafProbe<'_> {
             // Identity settles an instance probe (CPython compares keys
             // with `is` first); any other pairing may need `__eq__`.
             (Object::Instance(a), Object::Instance(b)) if Rc::ptr_eq(a, b) => true,
+            // Two weak references whose referents compare by identity.
+            (Object::Instance(a), Object::Instance(b))
+                if a.native.get().is_none()
+                    && crate::stdlib::weakref_real::is_ref_type_raw(a.cls_raw()) =>
+            {
+                match crate::stdlib::weakref_real::ref_keys_eq(a, b) {
+                    Some(equal) => equal,
+                    None => {
+                        self.foreign.set(true);
+                        false
+                    }
+                }
+            }
             // `int`'s equality, which an `int` subclass that keeps it shares
             // (`re`'s opcodes against each other and against plain ints).
             (Object::Instance(_) | Object::Int(_), Object::Instance(_) | Object::Int(_))
@@ -5025,6 +5057,7 @@ impl LeafProbe<'_> {
             (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
             (Object::None, Object::None) => true,
             (Object::Bool(a), Object::Bool(b)) => a == b,
+            (Object::Float(a), Object::Float(b)) => float_keys_eq(*a, *b),
             // The same tuple: equal, as CPython's `is` test finds it first.
             (Object::Tuple(a), Object::Tuple(b)) if crate::shared_value::ThinArc::ptr_eq(a, b) => {
                 true
@@ -17335,28 +17368,6 @@ pub(crate) const PY_HASH_INF: i64 = 314_159;
 /// `sys.hash_info.imag` — the multiplier for a complex's imaginary part.
 const PY_HASH_IMAG: u64 = 1_000_003;
 
-/// C `frexp`: split `x` into `(m, e)` with `x == m * 2**e` and
-/// `0.5 <= |m| < 1` (or `m == 0`). Handles subnormals; callers guard
-/// against non-finite inputs.
-fn py_frexp(x: f64) -> (f64, i32) {
-    if x == 0.0 || !x.is_finite() {
-        return (x, 0);
-    }
-    let bits = x.to_bits();
-    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
-    if raw_exp == 0 {
-        // Subnormal: scale into the normal range (× 2**54), then correct.
-        let (m, e) = py_frexp(x * 18_014_398_509_481_984.0_f64);
-        return (m, e - 54);
-    }
-    // Normal value = ±(1.frac) * 2**(raw_exp-1023). Forcing the stored
-    // exponent field to 1022 (factor 2**-1) yields a mantissa in [0.5, 1);
-    // the true binary exponent is then `raw_exp - 1022`.
-    let e = raw_exp - 1022;
-    let m = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1022u64 << 52));
-    (m, e)
-}
-
 /// CPython `_Py_HashDouble`: the canonical hash of a finite double via
 /// reduction modulo `2**61 - 1`, so an integer-valued float hashes equal
 /// to the corresponding `int` and a `Fraction`/`Decimal` of equal value.
@@ -17374,34 +17385,21 @@ pub(crate) fn py_hash_double(v: f64) -> i64 {
         let v = (v.to_bits().rotate_right(4) as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64);
         return if v == -1 { -2 } else { v };
     }
-    let (mut m, mut e) = py_frexp(v);
-    let sign: i64 = if m < 0.0 {
-        m = -m;
-        -1
+    // The value is `mant * 2**e` with a 53-bit integer `mant`, already
+    // below the modulus; a power of two times it is a rotation of the
+    // 61-bit field (`2**61` is 1 there). (The C loop takes the mantissa 28
+    // bits at a time to the same number.)
+    let bits = v.to_bits();
+    let raw = (bits >> 52) & 0x7ff;
+    let frac = bits & ((1 << 52) - 1);
+    let (mant, e) = if raw == 0 {
+        (frac, -1074)
     } else {
-        1
+        (frac | 1 << 52, raw as i32 - 1075)
     };
-    // Accumulate 28 bits of mantissa at a time, rotating left within the
-    // 61-bit field (mirrors the C loop exactly).
-    let mut x: u64 = 0;
-    while m != 0.0 {
-        x = ((x << 28) & MOD) | (x >> (PY_HASH_BITS - 28));
-        m *= 268_435_456.0; // 2**28
-        e -= 28;
-        let y = m as u64;
-        m -= y as f64;
-        x += y;
-        if x >= MOD {
-            x -= MOD;
-        }
-    }
-    // Fold in the leftover power of two via a 61-bit rotate.
-    let mut e = e % (PY_HASH_BITS as i32);
-    if e < 0 {
-        e += PY_HASH_BITS as i32;
-    }
-    let e = e as u32;
-    x = ((x << e) & MOD) | (x >> (PY_HASH_BITS - e));
+    let e = e.rem_euclid(PY_HASH_BITS as i32) as u32;
+    let x = ((mant << e) & MOD) | (mant >> (PY_HASH_BITS - e));
+    let sign: i64 = if v < 0.0 { -1 } else { 1 };
     let mut res = (x as i64) * sign;
     if res == -1 {
         res = -2;
@@ -18239,8 +18237,8 @@ pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     }
 }
 
-/// The hash of a tuple of machine ints, strings, `None` and instances
-/// that hash and compare by identity ([`identity_instance`]), as
+/// The hash of a tuple of numbers, strings, `None` and instances that
+/// hash and compare by identity ([`identity_instance`]), as
 /// [`py_hash_value`] computes it: `None` for a tuple holding anything
 /// else. Nothing is cached.
 fn identity_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
@@ -18250,6 +18248,8 @@ fn identity_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64>
             Object::Int(i) => py_hash_long_i64(*i),
             Object::Str(s) => SharedStr::hash_cached(s),
             Object::None => PY_HASH_NONE,
+            Object::Bool(b) => i64::from(*b),
+            Object::Float(f) if !f.is_nan() => py_hash_double(*f),
             Object::Instance(i) if identity_instance(i) => pointer_hash(Rc::as_ptr(i).cast()),
             _ => return None,
         });

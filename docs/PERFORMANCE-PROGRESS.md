@@ -11244,6 +11244,32 @@ branch and pull request.
     instance alone about 680 instructions to 250; a generator resume's
     trampoline is 291 instructions of checks and setup, `FOR_ITER`'s
     dispatch to it 80 more.
+  - Batch 135 (2026-12-22) follows the calls that still cost several times
+    CPython's. A lazy repeat (`<b>(.*?)</b>`) jumps to the first character
+    its tail could start with or its item can't match, where it tried the
+    tail at every position: reading the lines of a text with `(.*?)\n`
+    takes 322,000 instructions where it took 7.34 million (CPython 3.14's
+    3.07 million), the tags of one 501,000 where it took 1.18 million
+    (1.32 million), and `ast.get_source_segment()` 6.43 million where it
+    took 24.8 million (9.66 million). Forty thousand random patterns give
+    CPython's results.
+  - A float (or a tuple with one, or with a `bool`) is a key the
+    dictionary lanes compare themselves, and its hash is read off its bits.
+    `d[0.5]` takes 411 instructions where it took 1,141 (379).
+  - In a dictionary or set of more than 600,000 keys, eight neighboring
+    ints share a cache line of the slot table, where each fell on a line of
+    its own. Two million ints counted up go in at 87 ns each where they
+    took 167, and are read at 60 where they took 138.
+  - A weak reference's subclass keeps its `__slots__` in place, as other
+    classes do (writing one takes 841 instructions where it took 7,649;
+    CPython takes 630), and weak references are keys compared in place. A
+    `bool` as an index, `yield from` over an iterator of the VM's own,
+    `d.keys() - names`, the in-place operators of a set, a class or
+    function read from a class through an instance, and the fields of
+    functions, slices, ranges, and tracebacks run in compiled code. An
+    `xml.sax` parser's settings are stored without the interpreter.
+  - Two old faults are fixed: `len(x, 1)` gave a length, and
+    `d.keys() - [[]]` didn't raise `TypeError`.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

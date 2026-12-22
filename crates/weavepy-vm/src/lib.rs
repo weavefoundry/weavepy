@@ -11793,8 +11793,10 @@ impl Interpreter {
         if crate::stdlib::local_native::is_hook(b, true) {
             crate::stdlib::local_native::setattr_fast(recv, name, value)
         } else {
-            crate::stdlib::decimal_native::is_setattr_hook(b)
-                && crate::stdlib::decimal_native::setattr_fast(recv, name, value)
+            (crate::stdlib::decimal_native::is_setattr_hook(b)
+                && crate::stdlib::decimal_native::setattr_fast(recv, name, value))
+                || (crate::stdlib::pyexpat_mod::is_setattr_hook(b)
+                    && crate::stdlib::pyexpat_mod::setattr_fast(recv, name, value))
         }
     }
 
@@ -27413,12 +27415,17 @@ impl Interpreter {
                         // below as `old`).
                         unsafe { base.add(len - 3).read() }
                     }
-                    (Object::List(xs), Object::Int(i)) => {
+                    (Object::List(xs), Object::Int(_) | Object::Bool(_)) => {
+                        let i = match *k {
+                            Object::Bool(t) => i64::from(t),
+                            Object::Int(i) => i,
+                            _ => return None,
+                        };
                         // SAFETY: a store between two instructions (the
                         // displaced value is released after the view ends).
                         let xs = unsafe { xs.peek_mut() }?;
                         let n = xs.len() as i64;
-                        let i = if *i < 0 { *i + n } else { *i };
+                        let i = if i < 0 { i + n } else { i };
                         if i < 0 || i >= n || !displaced_ok(&xs[i as usize]) {
                             return None;
                         }
@@ -27606,7 +27613,7 @@ impl Interpreter {
                         run_items = xs.drain(run).collect();
                         (Object::None, Object::None)
                     }
-                    (Object::Dict(cell), Object::Str(_) | Object::Int(_)) => {
+                    (Object::Dict(cell), _) if Self::core_droppable(k) => {
                         if crate::capi_watchers::dicts_active() {
                             return None;
                         }
@@ -28830,8 +28837,25 @@ impl Interpreter {
         };
         // (A dunder name may be one of a function's own attributes; the
         // decorators' `__wrapped__` is a plain entry of its dictionary.)
-        if n.starts_with("__") && &**n != "__wrapped__" {
-            return false;
+        if n.starts_with("__") && !matches!(&**n, "__wrapped__" | "__isabstractmethod__") {
+            // The names and texts a decorator or a class factory rewrites:
+            // plain fields the function keeps apart from its dictionary.
+            let field = match &**n {
+                "__name__" | "__qualname__" => matches!(value, Object::Str(_)),
+                "__doc__" | "__module__" => true,
+                _ => false,
+            };
+            if !field {
+                return false;
+            }
+            // SAFETY: the value moves into the function (its slot is the
+            // caller's to forget).
+            let (f, value) = (f.clone(), unsafe { std::ptr::read(value) });
+            f.set_slot(n, value);
+            // SAFETY: as below.
+            unsafe { drop_hot(recv.read()) };
+            drop(f);
+            return true;
         }
         // The existing dictionary in place (no code runs while it is
         // read), else a new one.
@@ -37541,9 +37565,16 @@ impl Interpreter {
                 let Object::Tuple(t) = item else {
                     return None;
                 };
-                // SAFETY: as above.
-                let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
-                let probe = crate::object::LeafProbe::with_hash(item, interp.pure_tuple_hash(t)?);
+                // (One holding a class or another object hashed by identity,
+                // `(type(v), v) in table`, needs no evaluation.)
+                let probe = match crate::object::LeafProbe::new(item) {
+                    Some(probe) => probe,
+                    None => {
+                        // SAFETY: as above.
+                        let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+                        crate::object::LeafProbe::with_hash(item, interp.pure_tuple_hash(t)?)
+                    }
+                };
                 // SAFETY: (each) a read between two instructions; the probe
                 // runs no code.
                 let found = match container {
@@ -68812,13 +68843,20 @@ impl Interpreter {
                 return Ok(Object::new_set_from(kept));
             }
             if a_elems.is_some() || b_elems.is_some() {
+                // (An item with no hash raises, as adding it to a set does.)
+                let hashed = |items: Vec<Object>| {
+                    items
+                        .iter()
+                        .try_for_each(crate::builtins::ensure_set_element)
+                        .map(|()| Object::new_set_from(items))
+                };
                 let left = match a_elems {
                     Some(e) => Object::new_set_from(e),
-                    None => Object::new_set_from(self.collect_iterable(a, globals)?),
+                    None => hashed(self.collect_iterable(a, globals)?)?,
                 };
                 let right = match b_elems {
                     Some(e) => Object::new_set_from(e),
-                    None => Object::new_set_from(self.collect_iterable(b, globals)?),
+                    None => hashed(self.collect_iterable(b, globals)?)?,
                 };
                 return binary_op(&left, &right, op);
             }
@@ -105902,7 +105940,7 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // os, through the interpreter's call (a path-like argument's
             // `__fspath__`), and `locale.setlocale`'s query
             | "stat" | "lstat" | "fspath" | "getcwd" | "access" | "listdir" | "scandir"
-            | "setlocale" | "get_terminal_size" | "isatty"
+            | "setlocale" | "get_terminal_size" | "isatty" | "proxy"
             | "fsdecode" | "fsencode" | "dir"
             // hashing and compression, `sys.audit` (whose hooks run through
             // the call), `weakref`'s dead-entry callback, `json`'s encoder
@@ -106001,6 +106039,22 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // its self-pipe's `socketpair`, its clock's resolution, its
             // child watcher's pidfd probe)
             | "poll" | "socketpair" | "get_clock_info" | "pidfd_open"
+            // `cmath`'s functions, the rest of `struct`'s, `binascii`'s
+            // quoted-printable pair, `zlib`'s constructors, `locale`'s
+            // table, `functools.cmp_to_key`, `ElementTree.SubElement`, the
+            // tokenizer's constructor, `symtable`, the import lock,
+            // `asyncio.all_tasks` and the codecs (whose error handlers run
+            // through reentrant calls)
+            | "phase" | "polar" | "rect"
+            | "unpack_from" | "pack_into" | "iter_unpack" | "a2b_qp" | "b2a_qp"
+            | "compressobj" | "_ZlibDecompressor" | "localeconv" | "cmp_to_key"
+            | "SubElement" | "tokenizer" | ".tokenizer.step" | "symtable" | "acquire_lock" | "release_lock"
+            | "all_tasks" | "_normal_dist_inv_cdf"
+            | "utf_8_encode" | "utf_8_decode" | "utf_16_encode" | "utf_16_decode"
+            | "utf_16_ex_decode" | "utf_16_le_encode" | "utf_16_le_decode"
+            | "utf_16_be_encode" | "utf_16_be_decode" | "utf_32_encode" | "utf_32_decode"
+            | "utf_32_ex_decode" | "ascii_encode" | "ascii_decode" | "latin_1_encode"
+            | "latin_1_decode" | "charmap_encode" | "charmap_decode"
             // json's accelerators: a decoder's `scan_once` and an encoder's
             // `_iterencode` (which may call `object_hook`, `default` and the
             // like, through the interpreter's reentrant calls)
@@ -106054,8 +106108,22 @@ pub(crate) fn range_attr_write_error(name: &str) -> RuntimeError {
     }
 }
 
+/// A number's data attribute, or a slice's, range's or traceback's member:
+/// plain fields (none of these types can be given others).
 fn numeric_data_attr(obj: &Object, name: &str) -> Option<Object> {
     match (obj, name) {
+        (Object::Slice(s), "start") => Some(s.start.clone()),
+        (Object::Slice(s), "stop") => Some(s.stop.clone()),
+        (Object::Slice(s), "step") => Some(s.step.clone()),
+        (Object::Range(r), "start") => Some(r.start_obj()),
+        (Object::Range(r), "stop") => Some(r.stop_obj()),
+        (Object::Range(r), "step") => Some(r.step_obj()),
+        (Object::Traceback(tb), "tb_next") => Some(match tb.next.borrow().as_ref() {
+            Some(n) => Object::Traceback(n.clone()),
+            None => Object::None,
+        }),
+        (Object::Traceback(tb), "tb_frame") => Some(Object::Frame(tb.frame())),
+        (Object::Traceback(tb), "tb_lineno") => Some(Object::Int(i64::from(tb.lineno))),
         // int / bool — CPython's `int.real` / `int.numerator` getters
         // demote a bool receiver to a plain int (`type(True.real) is int`,
         // test_bool `test_real_and_imag`).

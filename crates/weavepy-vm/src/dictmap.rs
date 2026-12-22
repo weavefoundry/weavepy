@@ -597,10 +597,27 @@ impl Holes {
     }
 }
 
+/// The mixed form of `hash` in a table of shift `shift`: its top bits are
+/// the home slot, its high half the slot's tag.
+///
+/// Consecutive hashes (ints counted up) land far apart, which keeps a table
+/// that fits the cache free of collisions. In one that doesn't
+/// (`shift <= NEAR`), every probe of such keys would miss it, so there the
+/// eight hashes that differ in their low three bits share eight slots in a
+/// row (a cache line), each its own.
 #[inline(always)]
-fn mix(hash: i64) -> u64 {
+fn mix(hash: i64, shift: u32) -> u64 {
+    if shift <= NEAR {
+        let low = hash as u64 & 7;
+        return (hash as u64 ^ low).wrapping_mul(MIX) ^ (low << shift);
+    }
     (hash as u64).wrapping_mul(MIX)
 }
+
+/// The largest shift of a table that keeps neighbouring hashes together
+/// (see [`mix`]): a million slots, 8 MB of them (600,000 keys or so, where
+/// ints counted up start to cost less this way).
+pub(crate) const NEAR: u32 = 64 - 20;
 
 /// Where a dict table's parts sit in it, and an entry's in an entry (byte
 /// offsets), with the slot mixing constants: compiled code's in-line
@@ -1157,7 +1174,7 @@ impl<V> Table<V> {
             if holed && is_tomb(b) {
                 continue;
             }
-            let m = mix(b.hash);
+            let m = mix(b.hash, self.shift);
             let mut pos = (m >> self.shift) as usize;
             // SAFETY: `pos` is masked into the table throughout.
             unsafe {
@@ -1190,7 +1207,7 @@ impl<V> Table<V> {
             }
             return Err(0);
         }
-        let m = mix(hash);
+        let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
         loop {
@@ -1216,7 +1233,7 @@ impl<V> Table<V> {
     /// The slot that holds entry `ix` (whose hash is `hash`).
     #[inline]
     fn slot_of(&self, hash: i64, ix: usize) -> usize {
-        let m = mix(hash);
+        let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
         let want = ix as u64 + 1;
@@ -1325,7 +1342,7 @@ impl<V> Table<V> {
             }
             return Some(Err(0));
         }
-        let m = mix(hash);
+        let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
         loop {
@@ -1439,7 +1456,7 @@ impl<V> Table<V> {
             }
             // SAFETY: `pos` is an empty slot inside the table.
             unsafe {
-                *self.slots.as_ptr().add(pos) = (mix(hash) & !IX_MASK) | (i as u64 + 1);
+                *self.slots.as_ptr().add(pos) = (mix(hash, self.shift) & !IX_MASK) | (i as u64 + 1);
             }
         }
         // SAFETY: `i` is below the capacity (checked); the length covers
@@ -1655,7 +1672,7 @@ impl<V> Table<V> {
         } else if (i + 1) * 3 <= self.nslots() * 2 && i < IX_MASK as usize - 1 {
             // SAFETY: `pos` is an empty slot inside the table.
             unsafe {
-                *self.slots.as_ptr().add(pos) = (mix(hash) & !IX_MASK) | (i as u64 + 1);
+                *self.slots.as_ptr().add(pos) = (mix(hash, self.shift) & !IX_MASK) | (i as u64 + 1);
             }
             self.entries.push(Bucket { hash, key, value });
             return i;
@@ -1742,7 +1759,7 @@ impl<V> Table<V> {
         if self.is_small() {
             return self.push_at(0, hash, key, value);
         }
-        let m = mix(hash);
+        let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
         while self.slot(pos) != 0 {
@@ -1823,7 +1840,7 @@ impl<V> Table<V> {
         if !self.is_small() {
             let pos = self.slot_of(old, i);
             self.erase_slot(pos);
-            let m = mix(hash);
+            let m = mix(hash, self.shift);
             let mask = self.slot_mask();
             let mut pos = (m >> self.shift) as usize;
             while self.slot(pos) != 0 {
@@ -2265,7 +2282,7 @@ impl<V: Vacant> Table<V> {
             h.first = usize::MAX;
         }
         self.entries[t] = Bucket { hash, key, value };
-        let m = mix(hash);
+        let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
         while self.slot(pos) != 0 {

@@ -1190,6 +1190,12 @@ pub(crate) fn is_ref_type(cls: &Rc<TypeObject>) -> bool {
     REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed) == Rc::as_ptr(cls) as usize
 }
 
+/// [`is_ref_type`] of a class read in place.
+#[inline]
+pub(crate) fn is_ref_type_raw(cls: &TypeObject) -> bool {
+    REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed) == std::ptr::from_ref(cls) as usize
+}
+
 /// The hash of `inst`, a plain `weakref.ref` (not a subclass's instance),
 /// once its first `hash()` remembered it (see [`ref_type_hash`]): `None`
 /// before that, or for anything else.
@@ -1218,6 +1224,58 @@ pub(crate) fn plain_ref_key_hash(inst: &PyInstance) -> Option<i64> {
         )
     });
     lacks.then_some(h)
+}
+
+/// The hash of a plain `weakref.ref`, remembered or taken now from a live
+/// referent hashed by identity (nothing runs): `None` for a referent whose
+/// class hashes otherwise, or a dead one never hashed.
+pub(crate) fn ref_key_hash(inst: &Rc<PyInstance>) -> Option<i64> {
+    if REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed)
+        != std::ptr::from_ref(inst.cls_raw()) as usize
+    {
+        return None;
+    }
+    if let Some(h) = inst.hash_cache.get() {
+        return Some(h);
+    }
+    let target = wrapper_referent(&Object::Instance(inst.clone())).flatten()?;
+    let Object::Instance(t) = &target else {
+        return None;
+    };
+    if !crate::object::identity_instance(t) {
+        return None;
+    }
+    let h = crate::object::identity_hash(&target);
+    inst.hash_cache.store(h);
+    Some(h)
+}
+
+/// `a == b` of two plain `weakref.ref`s when nothing runs to decide it: the
+/// same reference, two references to one object, or two whose live
+/// referents compare by identity (a dead one equals only itself). `None`
+/// for referents whose class compares otherwise, or anything else.
+pub(crate) fn ref_keys_eq(a: &Rc<PyInstance>, b: &Rc<PyInstance>) -> Option<bool> {
+    if Rc::ptr_eq(a, b) {
+        return Some(true);
+    }
+    let addr = REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+    if std::ptr::from_ref(a.cls_raw()) as usize != addr
+        || std::ptr::from_ref(b.cls_raw()) as usize != addr
+    {
+        return None;
+    }
+    let of = |i: &Rc<PyInstance>| wrapper_referent(&Object::Instance(i.clone()));
+    match (of(a)?, of(b)?) {
+        (Some(x), Some(y)) => match (&x, &y) {
+            (Object::Instance(p), Object::Instance(q))
+                if crate::object::identity_instance(p) && crate::object::identity_instance(q) =>
+            {
+                Some(Rc::ptr_eq(p, q))
+            }
+            _ => None,
+        },
+        _ => Some(false),
+    }
 }
 
 /// `weakref.ref(target)` with no callback, for a type call that runs no
@@ -1892,7 +1950,7 @@ fn make_ref_object_with_class(
         });
         (
             Rc::new(RefCell::new(DictData::from(map))).into(),
-            crate::types::SlotStorage::default(),
+            class.fresh_slots(),
         )
     } else {
         let dict = Rc::new(RefCell::new(DictData::default()));

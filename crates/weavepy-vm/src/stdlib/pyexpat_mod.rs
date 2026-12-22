@@ -1290,7 +1290,8 @@ fn parser_type() -> Rc<TypeObject> {
                 set_bl_maximum_amplification_method,
             );
         }
-        method(&mut d, "__setattr__", setattr_method);
+        let hook = std::str::from_utf8(&SETATTR).expect("ascii");
+        method(&mut d, hook, setattr_method);
         method(&mut d, "__del__", del_method);
         let cls = TypeObject::new_with_flags(
             "xmlparser",
@@ -1457,6 +1458,45 @@ fn parser_type() -> Rc<TypeObject> {
 // ---------------------------------------------------------------------------
 // __setattr__ / __del__
 // ---------------------------------------------------------------------------
+
+/// The parser's `__setattr__`'s name, in storage of its own: a builtin
+/// whose name is this very string is that method.
+static SETATTR: [u8; 11] = *b"__setattr__";
+
+/// Whether `b` is the parser's `__setattr__`, which compiled code calls in
+/// place (see [`setattr_fast`]).
+pub(crate) fn is_setattr_hook(b: &BuiltinFn) -> bool {
+    std::ptr::eq(b.name.as_ptr(), SETATTR.as_ptr())
+}
+
+/// `parser.name = value` for a handler, when the store runs no Python code
+/// (no character data is waiting for the handler it replaces): `true` once
+/// stored, `false` touching nothing.
+pub(crate) fn setattr_fast(recv: &Object, name: &Object, value: &Object) -> bool {
+    let Object::Str(name) = name else {
+        return false;
+    };
+    let Some(slot) = slot_for(name) else {
+        return false;
+    };
+    let Ok(st) = state_of_args(std::slice::from_ref(recv)) else {
+        return false;
+    };
+    let (old, parser) = {
+        let Ok(mut s) = st.try_borrow_mut() else {
+            return false;
+        };
+        if slot == H_CHARACTER_DATA && (!s.buffer.is_empty() || s.pending_exc.is_some()) {
+            return false;
+        }
+        let old = std::mem::replace(&mut s.handlers[slot], value.clone());
+        (old, s.parser())
+    };
+    // SAFETY: live parser handle.
+    unsafe { apply_native_handler(parser, slot, !matches!(value, Object::None)) };
+    drop(old);
+    true
+}
 
 fn setattr_method(args: &[Object]) -> Result<Object, RuntimeError> {
     let st = state_of_args(args)?;

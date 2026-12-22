@@ -2492,7 +2492,17 @@ impl TypeObject {
                 // `configparser`'s `_Line(str)` reads its members compiled.)
                 if matches!(
                     t.name.as_str(),
-                    "object" | "str" | "int" | "float" | "complex" | "bytes" | "tuple"
+                    "object"
+                        | "str"
+                        | "int"
+                        | "float"
+                        | "complex"
+                        | "bytes"
+                        | "tuple"
+                        // (A `weakref.ref` subclass's instance keeps the
+                        // reference's own state in its hidden dict:
+                        // `KeyedRef.key`, `WeakMethod`'s members.)
+                        | "ReferenceType"
                 ) {
                     continue;
                 }

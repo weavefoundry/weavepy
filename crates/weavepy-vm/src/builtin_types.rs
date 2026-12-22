@@ -5046,6 +5046,30 @@ pub(crate) fn exc_str_text(
     }))
 }
 
+/// `repr(e)` of an exception whose class keeps `BaseException.__repr__`
+/// and whose arguments are plain values: its text, with no code run.
+pub(crate) fn exc_repr_leaf(inst: &Rc<crate::types::PyInstance>) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if !cls.flags.is_exception {
+        return None;
+    }
+    let (_, owner) = cls.lookup_with_owner("__repr__")?;
+    if !Rc::ptr_eq(&owner, &builtin_types().base_exception) {
+        return None;
+    }
+    let plain = |o: &Object| {
+        matches!(
+            o,
+            Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+        )
+    };
+    match exc_attr(inst, "args") {
+        Some(Object::Tuple(items)) if items.iter().all(plain) => {}
+        _ => return None,
+    }
+    exc_repr(&[Object::Instance(inst.clone())]).ok()
+}
+
 /// CPython's `BaseException.__repr__` — `ClsName(arg_reprs…)`.
 /// Module-scope for the docs surface pass (see [`exc_init`]).
 fn exc_repr(args: &[Object]) -> Result<Object, RuntimeError> {

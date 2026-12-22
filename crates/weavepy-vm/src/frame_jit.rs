@@ -10505,6 +10505,7 @@ unsafe fn subscr_fast(
         let index = |n: usize| -> Option<usize> {
             let i = match k {
                 Object::Int(i) => *i,
+                Object::Bool(t) => i64::from(*t),
                 // An instance whose class's `__index__` evaluates as a pure
                 // leaf to an int (`xs[obj]`); one the helper owns only
                 // while another reference keeps it alive (its release
@@ -11936,11 +11937,16 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             {
                 crate::set_algebra_fast(a, b, kind)
             }
-            // A set's `|=` with a set whose keys hash and compare natively:
-            // the keys it lacks added in place (none leaves, so nothing is
-            // released), the set itself the result.
+            // A set's `|=`, `&=`, `-=` or `^=` with a set whose keys hash
+            // and compare natively: done in place, the set itself the
+            // result.
             (Object::Set(_), Object::Set(_) | Object::FrozenSet(_))
-                if inplace && kind == BinOpKind::BitOr && droppable(b) =>
+                if inplace
+                    && matches!(
+                        kind,
+                        BinOpKind::BitOr | BinOpKind::BitAnd | BinOpKind::Sub | BinOpKind::BitXor
+                    )
+                    && droppable(b) =>
             {
                 crate::setalg::update(a, b, kind).then(|| a.clone())
             }
@@ -11955,6 +11961,13 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
                     && droppable(b) =>
             {
                 crate::keys_view_algebra(a, b, kind)
+            }
+            // `d.keys() - names` of a list or tuple of strings and ints
+            // (`csv.DictWriter`'s check of a row's fields), as of a set.
+            (Object::DictView(_), Object::List(_) | Object::Tuple(_))
+                if !inplace && kind == BinOpKind::Sub && droppable(a) && droppable(b) =>
+            {
+                keys_view_minus(a, b)
             }
             // `bytes % args` with plain conversions over ints and bytes
             // (on success, everything released is one of those).
@@ -12046,6 +12059,26 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
         at.write(r);
     }
     0
+}
+
+/// `view - items` for a dict's keys view and a list or tuple whose items
+/// are all strings or machine ints: a set.
+#[inline(never)]
+fn keys_view_minus(view: &Object, items: &Object) -> Option<Object> {
+    let items: &[Object] = match items {
+        // SAFETY: a read that ends before anything runs.
+        Object::List(l) => unsafe { l.peek() }?,
+        Object::Tuple(t) => t,
+        _ => return None,
+    };
+    if !items
+        .iter()
+        .all(|x| matches!(x, Object::Str(_) | Object::Int(_)))
+    {
+        return None;
+    }
+    let other = Object::new_set_from(items.to_vec());
+    crate::keys_view_algebra(view, &other, BinOpKind::Sub)
 }
 
 /// [`h_binop`]'s answer for `a <op> b` where either is an `int` or `float`
@@ -15362,6 +15395,18 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                     (*st).stack.add(s.len as usize).write(recv);
                     return 0;
                 }
+                // A class or a bound method the class holds (`node = Node`,
+                // `_match = re.compile(...).match`), which binds nothing:
+                // it and an empty self slot, kept in the memo above.
+                if droppable(&*top) {
+                    if let Some(v) = unbinding_class_attr(s, inst) {
+                        let ver = inst.cls_raw().attr_version.get();
+                        s.desc = Some((ver, DESC_UNBOUND, crate::clone_hot(&v)));
+                        crate::drop_hot(std::mem::replace(&mut *top, v));
+                        (*st).stack.add(s.len as usize).write(Object::Unbound);
+                        return 0;
+                    }
+                }
                 // A `__slots__` member the class resolves the name to (its
                 // slot descriptor, which no instance entry shadows): the
                 // value and an empty self slot, its position for the next
@@ -15726,6 +15771,41 @@ unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Op
     }
     let w = cls.lookup(code.names.get(arg as usize)?)?;
     crate::stdlib::functools_mod::is_lru_wrapper(&w).then_some(w)
+}
+
+/// The class (of `type`'s own metaclass) or bound method the instance's
+/// class holds under the method load's name, where the instance can't
+/// shadow it and the class keeps the default lookup: neither binds to the
+/// instance it is read through.
+///
+/// # Safety
+///
+/// `s` is a live site of running code.
+#[inline(never)]
+unsafe fn unbinding_class_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if cls.attr_version.peek() == s.desc_miss || !Interpreter::default_getattribute(cls) {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let code = unsafe { &*s.code };
+    let arg = code.instructions[s.pc as usize].arg;
+    if crate::inst_may_shadow(inst, code, arg) {
+        return None;
+    }
+    let v = cls.lookup(code.names.get(arg as usize)?)?;
+    let plain = match &v {
+        Object::BoundMethod(_) => true,
+        Object::Type(t) => {
+            // SAFETY: a read of the metaclass cell that runs no code.
+            match unsafe { t.metaclass.peek() }? {
+                None => true,
+                Some(m) => Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_),
+            }
+        }
+        _ => false,
+    };
+    plain.then_some(v)
 }
 
 unsafe fn note_method_desc(
@@ -16870,7 +16950,11 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 | Object::Bool(_)
                 | Object::Long(_)
                 | Object::Complex(_)
-        ) {
+                | Object::Slice(_)
+                | Object::Range(_)
+                | Object::Traceback(_)
+        ) && (local || droppable(&*at))
+        {
             let code = &*site.code;
             let v = code
                 .names
@@ -20836,7 +20920,7 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
 /// container at `at`, anything else declined untouched.
 /// The longest `BUILD_TUPLE` native code builds (through [`h_build`]): a
 /// longer one leaves for the core loop.
-const MAX_NATIVE_TUPLE: usize = 16;
+const MAX_NATIVE_TUPLE: usize = 32;
 
 /// [`h_fstring`]'s operations (the low byte; the rest is the operand).
 const FSTRING_CONVERT: u64 = 0;
@@ -22443,6 +22527,10 @@ unsafe extern "C" fn h_convert_dunder(
         };
         if let Some(v) = Interpreter::native_text(inst, repr)
             .or_else(|| Interpreter::default_object_text(inst, repr))
+            .or_else(|| {
+                repr.then(|| crate::builtin_types::exc_repr_leaf(inst))
+                    .flatten()
+            })
         {
             crate::release_operands(&*st.interp, at, 1);
             at.write(v);
@@ -31853,6 +31941,12 @@ unsafe extern "C" fn h_await_iter(st: *mut State, at: *mut Object, kind: u64) ->
                     | Object::Range(_)
                     | Object::Str(_)
                     | Object::Iter(_)
+                    | Object::LazyIter(_)
+                    | Object::Dict(_)
+                    | Object::DictView(_)
+                    | Object::Set(_)
+                    | Object::FrozenSet(_)
+                    | Object::Bytes(_)
             )
             && Interpreter::core_droppable(top)
         {
@@ -31980,6 +32074,26 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 if crate::seqiter::cursor_at_end(&*st.stack.add(len - 2)) {
                     st.len = len;
                     return 0;
+                }
+            }
+        }
+        // An `itertools` or other native adapter (`yield from repeat(0, n)`)
+        // whose next step runs no code: likewise.
+        if len >= 2 {
+            if let (Object::LazyIter(l), Object::None) =
+                (&*st.stack.add(len - 2), &*st.stack.add(len - 1))
+            {
+                match (*st.interp).lazy_core_next(l) {
+                    Some(Some(v)) => {
+                        st.stack.add(len - 1).write(v);
+                        st.len = len;
+                        return SEND_YIELDED;
+                    }
+                    Some(None) => {
+                        st.len = len;
+                        return 0;
+                    }
+                    None => {}
                 }
             }
         }
@@ -39756,8 +39870,27 @@ impl<'a> Lower<'a> {
         let shift = self.b.ins().uload32(FLAGS, obj, l.shift);
         let small = self.b.ins().icmp_imm(IntCC::Equal, shift, 64);
         self.branch_out(small, helper_block);
-        // The home slot: the mixed hash's top bits.
-        let m = self.b.ins().imul_imm(h, l.mix);
+        // The home slot: the mixed hash's top bits (see `dictmap::mix`,
+        // whose large tables mix otherwise, off to the side).
+        let near = self.b.create_block();
+        let mixed = self.b.create_block();
+        let m = self.b.append_block_param(mixed, types::I64);
+        let plain = self.b.ins().imul_imm(h, l.mix);
+        let large = self.b.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            shift,
+            i64::from(crate::dictmap::NEAR),
+        );
+        self.b.ins().brif(large, near, &[], mixed, &[plain.into()]);
+        self.b.set_cold_block(near);
+        self.b.switch_to_block(near);
+        let low = self.b.ins().band_imm(h, 7);
+        let high = self.b.ins().bxor(h, low);
+        let high = self.b.ins().imul_imm(high, l.mix);
+        let low = self.b.ins().ishl(low, shift);
+        let grouped = self.b.ins().bxor(high, low);
+        self.b.ins().jump(mixed, &[grouped.into()]);
+        self.b.switch_to_block(mixed);
         let pos = self.b.ins().ushr(m, shift);
         let slots = self.b.ins().load(self.ptr, FLAGS, obj, l.slots);
         let at = self.b.ins().ishl_imm(pos, 3);

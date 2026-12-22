@@ -3244,7 +3244,7 @@ fn only<'a>(args: &'a [Object], name: &str) -> Result<&'a Object, RuntimeError> 
 }
 
 fn b_len(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "len")?;
+    let v = only(args, "len")?;
     Ok(Object::Int(v.len()? as i64))
 }
 
@@ -23685,7 +23685,13 @@ fn view_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
     // doesn't apply.
     #[allow(clippy::mutable_key_type)]
     let mut other_set = std::collections::HashSet::new();
+    // (A keys view looks each item up, which one with no hash fails.)
+    let keys = matches!(&args[0], Object::DictView(v)
+        if v.kind == crate::object::DictViewKind::Keys);
     while let Some(v) = other_iter.next_value() {
+        if keys {
+            ensure_dict_key(&v)?;
+        }
         other_set.insert(crate::object::DictKey(v));
     }
     let mut self_iter = args[0].make_iter()?;

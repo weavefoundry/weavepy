@@ -190,6 +190,12 @@ pub(crate) struct CompiledCode {
     /// [`Matcher::branch_first`]), worked out once rather than at each
     /// repeat's start.
     branch_needs: Vec<bool>,
+    /// Per code position, the index in `lazy_halts` of the Latin-1
+    /// characters that end the plain steps of the `MIN_REPEAT_ONE` there
+    /// ([`NO_TABLE`] for none; see [`lazy_halts`]).
+    lazy_of: Vec<u32>,
+    lazy_halts: Vec<[u64; 4]>,
+    lazy_few: Vec<Few>,
     /// Per code position, whether a `REPEAT` whose skip word is there has
     /// a `MARK` in its body (see [`Matcher::repeat_body_has_mark`]), worked
     /// out once rather than at each repeat's start.
@@ -340,6 +346,8 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let (branch_gates, branch_gate_ranges, branch_gate_list) =
         branch_gates(&code, &table_of, &tables, &alt_of, &alt_gates);
     let (branch_of, branch_tables) = branch_tables(&code, &alt_of, &alt_ranges, &alt_reqs);
+    let (lazy_of, lazy_halts) = lazy_halts(&code, &table_of, &tables);
+    let lazy_few = few_of(&lazy_halts);
     let marked_repeat = marked_repeats(&code);
     let single_test = single_char_bodies(&code, &quick_of);
     let pre = Prefilter::new(&code);
@@ -369,6 +377,9 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
         branch_tables,
         branch_few,
         branch_needs,
+        lazy_of,
+        lazy_halts,
+        lazy_few,
         marked_repeat,
         single_test,
         is_str,
@@ -627,6 +638,130 @@ fn first_table(
         }
     }
     Some(t)
+}
+
+/// [`CompiledCode::lazy_halts`]: for each word of `code` equal to
+/// `MIN_REPEAT_ONE` (data as well as ops: the matcher consults real ones
+/// only), the Latin-1 characters at which a lazy repeat may stop: those
+/// its tail could start with, and those its item doesn't match. At any
+/// other, trying the tail fails and the repeat takes one more item, so
+/// the matcher goes straight to the first of them (`".*?"`,
+/// `.*?(?:\r\n|\n|$)`), where it tried the tail at every character.
+fn lazy_halts(code: &[u32], table_of: &[u32], tables: &[[u64; 4]]) -> (Vec<u32>, Vec<[u64; 4]>) {
+    let mut of = Vec::new();
+    let mut halts: Vec<[u64; 4]> = Vec::new();
+    for (op, _) in code
+        .iter()
+        .enumerate()
+        .filter(|(_, &word)| word == OP_MIN_REPEAT_ONE)
+    {
+        // <MIN_REPEAT_ONE> <skip> <min> <max> <item> <SUCCESS> <tail>
+        let halt = || -> Option<[u64; 4]> {
+            let tail = (op + 1).checked_add(*code.get(op + 1)? as usize)?;
+            let item = item_table(code, table_of, tables, op + 4)?;
+            let mut halt = may_start(code, table_of, tables, tail, 0)?;
+            for (h, i) in halt.iter_mut().zip(item) {
+                *h |= !i;
+            }
+            // (Characters that all halt it leave nothing to pass over.)
+            (halt != [u64::MAX; 4]).then_some(halt)
+        };
+        if let Some(halt) = halt() {
+            if of.is_empty() {
+                of = vec![NO_TABLE; code.len()];
+            }
+            of[op] = halts.len() as u32;
+            halts.push(halt);
+        }
+    }
+    (of, halts)
+}
+
+/// The Latin-1 characters the single-character op at `op` matches; `None`
+/// for one the locale decides, or anything else.
+fn item_table(code: &[u32], table_of: &[u32], tables: &[[u64; 4]], op: usize) -> Option<[u64; 4]> {
+    let but = |ch: u32| {
+        let mut t = [u64::MAX; 4];
+        if ch < 256 {
+            t[(ch >> 6) as usize] &= !(1 << (ch & 63));
+        }
+        t
+    };
+    match *code.get(op)? {
+        OP_ANY => Some(but(u32::from(b'\n'))),
+        OP_ANY_ALL => Some([u64::MAX; 4]),
+        OP_NOT_LITERAL => Some(but(*code.get(op + 1)?)),
+        _ => {
+            code.get(op + 2)?;
+            first_table(code, table_of, tables, Matcher::<u8>::item_first(code, op))
+        }
+    }
+}
+
+/// The Latin-1 characters the pattern from `pos` on could match at, with a
+/// character there: all it might, and perhaps more. `None` where that is
+/// any (a pattern that can match nothing, a backreference).
+fn may_start(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    mut pos: usize,
+    depth: u32,
+) -> Option<[u64; 4]> {
+    if depth > 8 {
+        return None;
+    }
+    let word = |i: usize| code.get(i).map(|&w| w as usize);
+    let more = |at: usize| may_start(code, table_of, tables, at, depth + 1);
+    let or = |a: [u64; 4], b: [u64; 4]| std::array::from_fn(|i| a[i] | b[i]);
+    // (Every turn moves on in the code.)
+    loop {
+        match *code.get(pos)? {
+            OP_MARK => pos += 2,
+            OP_AT => match *code.get(pos + 1)? {
+                // The end, or before the newline there.
+                AT_END | AT_END_LINE => {
+                    let mut t = [0; 4];
+                    t[0] = 1 << b'\n';
+                    return Some(t);
+                }
+                AT_END_STRING => return Some([0; 4]),
+                _ => pos += 2,
+            },
+            // (What they test counts as met.)
+            OP_ASSERT | OP_ASSERT_NOT => pos += 1 + word(pos + 1)?.max(1),
+            OP_JUMP => pos += 1 + word(pos + 1)?.max(1),
+            OP_BRANCH => {
+                let mut alt = pos + 1;
+                let mut t = [0; 4];
+                loop {
+                    let skip = word(alt)?;
+                    if skip == 0 {
+                        return Some(t);
+                    }
+                    t = or(t, more(alt + 1)?);
+                    alt += skip;
+                }
+            }
+            OP_REPEAT_ONE | OP_MIN_REPEAT_ONE | OP_POSSESSIVE_REPEAT_ONE => {
+                let item = item_table(code, table_of, tables, pos + 4)?;
+                if word(pos + 2)? >= 1 {
+                    return Some(item);
+                }
+                return Some(or(item, more(pos + 1 + word(pos + 1)?)?));
+            }
+            OP_REPEAT => {
+                let body = more(pos + 4)?;
+                if word(pos + 2)? >= 1 {
+                    return Some(body);
+                }
+                // (Past the `UNTIL` its skip lands on.)
+                return Some(or(body, more(pos + 2 + word(pos + 1)?)?));
+            }
+            OP_ATOMIC_GROUP => pos += 2,
+            _ => return item_table(code, table_of, tables, pos),
+        }
+    }
 }
 
 /// A `BRANCH` alternative's conditions (see [`alternative_reqs`]) as two
@@ -2286,6 +2421,27 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         up != lo && self.charset(set, up)
     }
 
+    /// How many of the `most` characters from `ptr` a lazy repeat passes
+    /// over before one that may stop it (see [`lazy_halts`]).
+    #[inline]
+    fn lazy_run(&self, t: u32, ptr: usize, most: usize) -> usize {
+        let cc = self.cc;
+        let hay = &self.s[ptr..ptr + most];
+        let bits = &cc.lazy_halts[t as usize];
+        let halt = |ch: u32| ch >= 256 || bits[(ch >> 6) as usize] & (1 << (ch & 63)) != 0;
+        // (Most stop at once or soon; a long run is `memchr`'s.)
+        let near = hay.len().min(8);
+        if let Some(i) = hay[..near].iter().position(|&c| halt(cu(c))) {
+            return i;
+        }
+        let rest = &hay[near..];
+        let found = match (C::narrow(rest), Scan::of(&cc.lazy_halts, &cc.lazy_few, t)) {
+            (Some(bytes), Some(scan)) => scan.find(bytes),
+            _ => rest.iter().position(|&c| halt(cu(c))),
+        };
+        near + found.unwrap_or(rest.len())
+    }
+
     /// The first-character requirement of the tail at `tail` (see
     /// [`TailFirst`]).
     #[inline(always)]
@@ -3074,9 +3230,30 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                     }
                     let save = self.snapshot();
                     let first = self.tail_first(tail);
+                    // (See `lazy_halts`; the op is the word before.)
+                    let halts = self.cc.lazy_of.get(pat - 1).copied();
+                    let mut skip_run = !matches!(first, TailFirst::Any);
                     loop {
                         if !(pmax == MAXREPEAT || (cnt as u32) <= pmax) {
                             break;
+                        }
+                        // (Where the tail's first character tells, one test
+                        // settles the first position.)
+                        let here = std::mem::replace(&mut skip_run, false);
+                        if let Some(t) = halts {
+                            if t != NO_TABLE && !here {
+                                let most = if pmax == MAXREPEAT {
+                                    end - ptr
+                                } else {
+                                    (end - ptr).min(pmax as usize + 1 - cnt as usize)
+                                };
+                                let n = self.lazy_run(t, ptr, most);
+                                ptr += n;
+                                cnt += n as isize;
+                                if !(pmax == MAXREPEAT || (cnt as u32) <= pmax) {
+                                    break;
+                                }
+                            }
                         }
                         self.ptr = ptr;
                         if self.can_start(first, ptr) {
