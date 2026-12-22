@@ -2202,6 +2202,20 @@ impl Interpreter {
                         name,
                         nest + depth as u8,
                     )?;
+                    // A constructor's stores land at once: one after this
+                    // read may displace the value, or move the slot it was
+                    // read from (`a = self.a`, `self.a = None`, `self.b =
+                    // a`). What the fresh instance holds is held here too.
+                    let v = match (v, get!(src)) {
+                        (V::R(p), V::R(q))
+                            if FRESH
+                                && args.first().is_some_and(|&a| std::ptr::eq(a, q))
+                                && !owned.holds(p) =>
+                        {
+                            owned.own(to_object(v)?)?
+                        }
+                        _ => v,
+                    };
                     set!(dst, v);
                 }
                 Op::Method { dst, src, pc, name } => {

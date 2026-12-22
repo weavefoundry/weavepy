@@ -8421,6 +8421,49 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 130 (2026-12-21) is about Python functions that native code
+    calls once an item: a sort's or `min`'s key, `map`'s function,
+    `re.sub`'s replacement, a class's `__lt__` under `sorted`. Such a call
+    of a compiled body passed through six layers, each handing the next its
+    result, some 780 of the 1,260 instructions a `sorted(xs, key=f)` item
+    took. The activation the last call left now holds everything a run
+    needs at one address, and one function binds the arguments, enters the
+    compiled body and takes a plain return; anything else the body stops
+    at goes on in the loop it went on in before. A sort's key takes 801
+    instructions where it took 1,259 (CPython 3.14's 663), `min`'s 771
+    where it took 1,220 (716) and `list(map(f, xs))` 933 where it took
+    1,294 (696).
+  - More calls qualify. A body that evaluates as a leaf but mostly gives
+    up (`try: return table[x]` with an `except KeyError:` clause) takes
+    the kept activation once it has given up enough, 1,450 instructions an
+    item where it took 2,774 (1,435). So does a function that tier 2 had
+    compiled with an entry no native caller could take: `iter(step,
+    sentinel)` over a closure takes 1,682 where it took 2,884 (1,082).
+    Instances' comparison methods run in it from the first comparison
+    layer (an item of `sorted` over a class with a Python `__lt__` takes
+    4,373 where it took 8,051, against 3,325), and `groupby` with a Python
+    key steps ahead of the layers that decline it (3,392 where it took
+    5,137, against 1,350).
+  - `STORE_GLOBAL` in compiled code remembers where its name's last store
+    found the binding, where it probed the dict for every store.
+  - `sum(genexpr)` in compiled code hands the generator to a helper of the
+    call site's own, which runs the body's compiled form over the running
+    total: `sum(x for x in xs)` over three ints takes 2,957 instructions
+    where it took 3,641 (3,023). `bytes.hex` and `binascii.hexlify` encode
+    16 bytes at a time, and Base64 decoding reads each four characters
+    through four shifted tables: the battery's `struct_base64_binascii`
+    takes 28 percent fewer instructions.
+  - `str.split()` of non-ASCII text scans its bytes, where it decoded each
+    character.
+  - Two old bugs of frameless evaluation are fixed, both of a value read
+    before a store displaced it. A method's last attribute store landed
+    before its result was taken, so a `__next__` that ran `value,
+    self.link = self.link` returned an object the store had freed, and
+    CPython's `test_itertools` crashed on it once this batch had moved
+    its allocations. The store now waits for the result when the result
+    is borrowed. And an `__init__` that read its own attribute, replaced
+    it and stored what it had read (`a = self.a`, `self.a = None`,
+    `self.b = a`) stored the replacement; it now holds what it reads.
   - Batch 129 (2026-12-20) starts from two sweeps of explicit dunder calls
     and of `next()` over each kind of iterator. A generator's
     `g.__next__()` made a bound method each call and ran it through the

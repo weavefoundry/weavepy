@@ -327,11 +327,37 @@ fn crc32_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
 }
 
-/// `data` as lowercase hex digits, two a byte, through a table.
+/// Sixteen bytes' lowercase hex digits, worked out rather than looked up:
+/// each loop is one or two vector operations.
+#[inline(always)]
+pub(crate) fn hex_digits_16(src: &[u8; 16]) -> [u8; 32] {
+    let digit = |n: u8| n + b'0' + if n > 9 { b'a' - b'0' - 10 } else { 0 };
+    let (mut hi, mut lo) = ([0u8; 16], [0u8; 16]);
+    for k in 0..16 {
+        hi[k] = digit(src[k] >> 4);
+        lo[k] = digit(src[k] & 15);
+    }
+    let mut out = [0u8; 32];
+    for k in 0..16 {
+        out[2 * k] = hi[k];
+        out[2 * k + 1] = lo[k];
+    }
+    out
+}
+
+/// `data` as lowercase hex digits, two a byte: sixteen bytes at a time,
+/// the rest through a table.
 fn hex_encode(data: &[u8]) -> Vec<u8> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = vec![0u8; data.len() * 2];
-    for (pair, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+    let (blocks, rest) = data.as_chunks::<16>();
+    let (wide, tail) = out.as_chunks_mut::<32>();
+    for (dst, src) in wide.iter_mut().zip(blocks) {
+        *dst = hex_digits_16(src);
+    }
+    // (Fewer than sixteen bytes are left, so their digits are all in the
+    // tail.)
+    for (pair, &b) in tail.as_chunks_mut::<2>().0.iter_mut().zip(rest) {
         pair[0] = DIGITS[usize::from(b >> 4)];
         pair[1] = DIGITS[usize::from(b & 0x0f)];
     }
@@ -474,6 +500,23 @@ const B64_DECODE: [u8; 256] = {
 
 const B64_INVALID: u8 = 0xFF;
 
+/// [`B64_DECODE`] shifted to each place of a quad, so that a quad's 24 bits
+/// are the `|` of four reads; the top byte is set for a byte that isn't a
+/// digit.
+static B64_DECODE_AT: [[u32; 256]; 4] = {
+    let mut t = [[0xFF00_0000; 256]; 4];
+    let mut place = 0;
+    while place < 4 {
+        let mut i = 0;
+        while i < 64 {
+            t[place][B64_ENCODE[i] as usize] = (i as u32) << (18 - 6 * place);
+            i += 1;
+        }
+        place += 1;
+    }
+    t
+};
+
 const B64_ENCODE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
@@ -532,7 +575,8 @@ fn a2b_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
 
 /// `data`'s base64 decoded, strictly when `strict`.
 fn a2b_base64_bytes(data: &[u8], strict: bool) -> Result<Object, RuntimeError> {
-    let mut out: Vec<u8> = Vec::with_capacity(data.len().div_ceil(4) * 3);
+    // (Room for every quad's bytes, cut back to what was written below.)
+    let mut out = vec![0u8; data.len().div_ceil(4) * 3];
     let mut quad_pos: i32 = 0;
     let mut leftchar: u8 = 0;
     let mut pads: i32 = 0;
@@ -541,16 +585,25 @@ fn a2b_base64_bytes(data: &[u8], strict: bool) -> Result<Object, RuntimeError> {
     // well-formed input, three bytes at a time; the state machine below
     // takes over at the first quad holding anything else.
     let mut done = 0;
-    for quad in data.as_chunks::<4>().0 {
-        let v = [0, 1, 2, 3].map(|k| B64_DECODE[quad[k] as usize]);
-        if (v[0] | v[1] | v[2] | v[3]) & 0xC0 != 0 {
+    let at = &B64_DECODE_AT;
+    for (quad, dst) in data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<3>().0)
+    {
+        let n = at[0][usize::from(quad[0])]
+            | at[1][usize::from(quad[1])]
+            | at[2][usize::from(quad[2])]
+            | at[3][usize::from(quad[3])];
+        if n > 0x00FF_FFFF {
             break;
         }
-        let n =
-            u32::from(v[0]) << 18 | u32::from(v[1]) << 12 | u32::from(v[2]) << 6 | u32::from(v[3]);
-        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        let [_, a, b, c] = n.to_be_bytes();
+        *dst = [a, b, c];
         done += 4;
     }
+    out.truncate(done / 4 * 3);
 
     for (i, &this_ch) in data.iter().enumerate().skip(done) {
         if this_ch == b'=' {

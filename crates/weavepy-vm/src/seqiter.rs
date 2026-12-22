@@ -187,16 +187,11 @@ impl Interpreter {
         // body calls something say, goes straight to its call; one with a
         // kept activation is such a function.)
         #[cfg(feature = "jit")]
-        let kept = match func {
-            Object::Function(f) => self.lean_kept(f),
-            Object::BoundMethod(bm) => {
-                matches!(&bm.function, Object::Function(f) if self.lean_kept(f))
-            }
-            _ => false,
+        let v = match self.kept_callback1(func, v) {
+            Ok(r) => return r,
+            Err(v) => v,
         };
-        #[cfg(not(feature = "jit"))]
-        let kept = false;
-        if !kept && pure_callback_maybe(func) {
+        if pure_callback_maybe(func) {
             if let Some(r) = self.pure_callback(func, std::slice::from_ref(&v), true) {
                 self.release(v);
                 return Ok(r);
@@ -205,17 +200,7 @@ impl Interpreter {
         // (The arguments' vector comes from the scratch pool, which the
         // bound call returns it to.)
         match func {
-            Object::Function(f) => {
-                // (A compiled body, in the activation its last call left.)
-                #[cfg(feature = "jit")]
-                let v = match self.lean_callback(f, [v]) {
-                    Ok(r) => return r,
-                    Err([v]) => v,
-                };
-                let mut args = self.pooled_scratch();
-                args.push(v);
-                return self.call_python_owned(f, args, Vec::new());
-            }
+            Object::Function(f) => return self.call_function1(f, v),
             Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
                 if let Object::Function(f) = &bm.function {
                     #[cfg(feature = "jit")]
@@ -4789,6 +4774,17 @@ pub(crate) fn lazy_calls_python(l: &Rc<PyLazyIter>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `l` is a `groupby` whose key is a Python function that runs
+/// code, whose steps the general step takes ([`Interpreter::groupby_next`]).
+pub(crate) fn groupby_calls(l: &Rc<PyLazyIter>) -> bool {
+    // SAFETY: a read that runs no code, ending with this call.
+    matches!(
+        unsafe { l.state.peek() },
+        Some(LazyIterKind::GroupBy { keyfunc: f @ Object::Function(_), .. })
+            if !pure_callback_maybe(f)
+    )
 }
 
 pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
@@ -10972,6 +10968,10 @@ impl Interpreter {
         let Object::Iter(c) = source else {
             return None;
         };
+        // (A key that takes a call skips the item's peek.)
+        if matches!(keyfunc, Object::Function(_)) && !pure_callback_maybe(keyfunc) {
+            return None;
+        }
         let Some(value) = cursor_peek(c) else {
             // The source's end, which leaves the state as it is.
             return cursor_end_quietly(source).map(|_| None);
@@ -12761,14 +12761,32 @@ impl Interpreter {
         l: &PyLazyIter,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
-        let (source, keyfunc) = match &*l.state.borrow() {
-            LazyIterKind::GroupBy {
-                source, keyfunc, ..
-            } => (source.clone(), keyfunc.clone()),
-            _ => return Ok(false),
+        // SAFETY: a view ended before any call.
+        let ready = match unsafe { l.state.peek() } {
+            // (A plain cursor's next item, taken here.)
+            Some(LazyIterKind::GroupBy {
+                source: Object::Iter(c),
+                keyfunc,
+                ..
+            }) => cursor_peek(c)
+                .and_then(|v| cursor_advance(c).map(|()| v))
+                .map(|v| (v, keyfunc.clone())),
+            _ => None,
         };
-        let Some(value) = self.iter_next(&source, globals)? else {
-            return Ok(false);
+        let (value, keyfunc) = match ready {
+            Some(ready) => ready,
+            None => {
+                let (source, keyfunc) = match &*l.state.borrow() {
+                    LazyIterKind::GroupBy {
+                        source, keyfunc, ..
+                    } => (source.clone(), keyfunc.clone()),
+                    _ => return Ok(false),
+                };
+                let Some(value) = self.iter_next(&source, globals)? else {
+                    return Ok(false);
+                };
+                (value, keyfunc)
+            }
         };
         let key = match keyfunc {
             Object::None => value.clone(),
@@ -12792,7 +12810,7 @@ impl Interpreter {
         self.op_compare(a, b, weavepy_compiler::CompareKind::Eq)
     }
 
-    fn groupby_next(
+    pub(crate) fn groupby_next(
         &mut self,
         l: &Rc<PyLazyIter>,
         globals: &Rc<RefCell<DictData>>,
@@ -12805,7 +12823,16 @@ impl Interpreter {
             let keys = match &*l.state.borrow() {
                 LazyIterKind::GroupBy {
                     currkey, tgtkey, ..
-                } => (currkey.clone(), tgtkey.clone()),
+                } => match (currkey, tgtkey) {
+                    // (Two keys that compare natively, compared in place.)
+                    (Some(curr), Some(tgt)) => match native_key_eq(tgt, curr) {
+                        Some(true) => (None, None),
+                        Some(false) => break,
+                        None => (Some(curr.clone()), Some(tgt.clone())),
+                    },
+                    (None, _) => (None, None),
+                    (Some(_), None) => break,
+                },
                 _ => return Ok(None),
             };
             match keys {
@@ -12928,9 +12955,15 @@ impl Interpreter {
             };
             drop(old);
         };
-        let v = match self.pure_callback_fn(&callable, &[], true) {
-            Some(v) => v,
-            None => match self.call(&callable, &[], &[], globals) {
+        let called = match self.kept_callback(&callable, &[]) {
+            Some(r) => Err(r),
+            None => self
+                .pure_callback_fn(&callable, &[], true)
+                .ok_or_else(|| self.call(&callable, &[], &[], globals)),
+        };
+        let v = match called {
+            Ok(v) => v,
+            Err(called) => match called {
                 Ok(v) => v,
                 Err(e) if is_stop_iteration(&e) => {
                     end(l);

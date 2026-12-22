@@ -15825,6 +15825,22 @@ pub(crate) fn leaves_calls(code: &CodeObject) -> bool {
         || leaves_short_loops(code)
 }
 
+/// Whether [`try_call_native_direct`] leaves this thread's calls of `code`
+/// alone, past [`leaves_calls`]'s flags: a compiled body whose parameters
+/// or locals its native callers can't pass (a closure that stores into its
+/// cell's list, say) has an entry nothing here takes. (A lookup: for a
+/// caller that asks once in a while.)
+pub(crate) fn takes_no_calls(code: &Rc<CodeObject>) -> bool {
+    leaves_calls(code)
+        || JIT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            !st.enabled
+                || !st
+                    .direct_entry_for(Rc::as_ptr(code).cast::<CodeObject>())
+                    .is_some_and(|e| e.art.cf.interp_entry)
+        })
+}
+
 /// Whether tier 2's entries from the interpreter and from native drivers
 /// leave `code` to the frame JIT's body because its loops measured short
 /// (see [`crate::short_loops`]).

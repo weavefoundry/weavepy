@@ -1031,7 +1031,7 @@ pub struct Interpreter {
     /// The storage of the lean activation a native driver's callback last
     /// ran in, ready for that code's next call (see
     /// [`Self::lean_callback`]).
-    lean_keep: ThreadCell<[Option<LeanKeep>; 2]>,
+    lean_keep: ThreadCell<[Option<Box<KeptRun>>; 2]>,
     /// Parked inline activations (see [`InlineAct`]), reused so an
     /// inline call allocates nothing. The `Box` is load-bearing, not
     /// indirection for its own sake: a parked activation keeps a stable
@@ -8280,6 +8280,24 @@ impl Interpreter {
         }
         #[cfg(not(feature = "jit"))]
         let _ = native;
+        // SAFETY: the roots are this call's own.
+        unsafe { self.quiet_run_loop(&roots, snap_gen, prev_pc, entry) }
+    }
+
+    /// [`Self::quiet_run_from`]'s loop, from `entry` on.
+    ///
+    /// # Safety
+    ///
+    /// `roots` name live activations that nothing else borrows, the root's
+    /// first (its vector empty but for what `entry`'s run pushed).
+    #[inline(always)]
+    unsafe fn quiet_run_loop(
+        &mut self,
+        roots: &SwitchRoots,
+        snap_gen: u64,
+        prev_pc: &mut Option<usize>,
+        mut entry: QuietEntry,
+    ) -> QuietExit {
         loop {
             // SAFETY: see `CoreSwitch`; an activation's box outlives its
             // stretch of the loop (the vector only moves the boxes).
@@ -8294,7 +8312,7 @@ impl Interpreter {
                         prev_pc,
                         &mut *roots.root_last,
                         entry,
-                        &roots,
+                        roots,
                     )
                 },
                 Some(top) => {
@@ -8317,7 +8335,7 @@ impl Interpreter {
                         &mut top_prev,
                         &mut top_last,
                         entry,
-                        &roots,
+                        roots,
                     )
                 }
             };
@@ -8512,12 +8530,34 @@ impl Interpreter {
                 caught: false,
             };
             let status = native.run_direct(&mut st, pc);
+            self.quiet_native_left(roots, &mut sw, &mut st, status, snap_gen)
+        }
+    }
+
+    /// What the native code that [`Self::quiet_native_step`] (or a kept
+    /// callback, see [`Self::kept_rest`]) ran left with `status`.
+    ///
+    /// # Safety
+    ///
+    /// `st` and `sw` are the run's, over `roots`' root activation.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn quiet_native_left(
+        &mut self,
+        roots: &SwitchRoots,
+        sw: &mut CoreSwitch,
+        st: &mut frame_jit::State,
+        status: u32,
+        snap_gen: u64,
+    ) -> Result<QuietExit, QuietEntry> {
+        // SAFETY: the caller's contract.
+        unsafe {
             // (`frame` again: the helpers reach the frame through `st`.)
             let frame = &mut *roots.root;
             if status == frame_jit::RELOAD || sw.pending.is_some() {
                 // The switch moved on (or stopped), synced: the burst goes on
                 // from there.
-                return Err(QuietEntry::Stop(self.leaf_burst(&mut sw, snap_gen)));
+                return Err(QuietEntry::Stop(self.leaf_burst(sw, snap_gen)));
             }
             frame.stack.set_len(st.len);
             frame.pc = st.pc as u32;
@@ -13860,8 +13900,22 @@ impl Interpreter {
             &mut prev_pc,
             native,
         );
-        Self::sync_lazy_tb_lasti(act.shell.as_deref(), &frame.code, &exit);
-        let outcome = match (exit, act.shell) {
+        self.lean_finish(frame, act.shell, exit, exc_depth_on_entry)
+    }
+
+    /// The end of a lean activation whose quiet loop came back with
+    /// `exit`, its shell `shell` if it pushed one: the value it returned,
+    /// or what the general loop makes of the rest of it.
+    #[inline(always)]
+    fn lean_finish(
+        &mut self,
+        frame: &mut Frame,
+        shell: Option<Rc<crate::object::FrameShell>>,
+        exit: QuietExit,
+        exc_depth_on_entry: usize,
+    ) -> Result<Object, RuntimeError> {
+        Self::sync_lazy_tb_lasti(shell.as_deref(), &frame.code, &exit);
+        let outcome = match (exit, shell) {
             // The whole activation ran without ever needing its shell.
             (
                 QuietExit::Outcome {
@@ -22260,6 +22314,12 @@ impl Interpreter {
             // `enumerate(gen)` and a two-source `zip` over a generator: the
             // sources stepped directly, past the adapter's other steps
             // (which decline them one by one).
+            Object::LazyIter(l) if crate::seqiter::groupby_calls(l) => {
+                match self.groupby_next(l, &globals) {
+                    Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+                    r => r,
+                }
+            }
             Object::LazyIter(l) => match Self::gen_pair_sources(l) {
                 Some((a, b)) => match self.gen_pair_step(l, &a, b.as_ref(), &globals) {
                     Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
@@ -22340,13 +22400,10 @@ impl Interpreter {
         };
         loop {
             let v = c.borrow_mut().pure_next()?;
-            let mut args = self.pooled_scratch();
             if !filter {
-                args.push(v);
-                return Some(self.call_python_owned(&f, args, Vec::new()).map(Some));
+                return Some(self.call_function1(&f, v).map(Some));
             }
-            args.push(v.clone());
-            let keep = match self.call_python_owned(&f, args, Vec::new()) {
+            let keep = match self.call_function1(&f, v.clone()) {
                 Ok(r) => self.obj_truthy(&r, globals),
                 Err(e) => Err(e),
             };
@@ -22356,6 +22413,26 @@ impl Interpreter {
                 Err(e) => return Some(Err(e)),
             }
         }
+    }
+
+    /// `f(v)` for a native driver, in the function's kept activation where
+    /// it has one (see [`Self::lean_callback`]).
+    #[inline]
+    pub(crate) fn call_function1(
+        &mut self,
+        f: &Rc<PyFunction>,
+        v: Object,
+    ) -> Result<Object, RuntimeError> {
+        #[cfg(feature = "jit")]
+        let v = match self.lean_callback(f, [v]) {
+            Ok(r) => return r,
+            Err([v]) => v,
+        };
+        // (The arguments' vector comes from the scratch pool, which the
+        // bound call returns it to.)
+        let mut args = self.pooled_scratch();
+        args.push(v);
+        self.call_python_owned(f, args, Vec::new())
     }
 
     fn core_leaf_call_lane(&mut self, sw: &mut CoreSwitch) -> bool {
@@ -38875,6 +38952,11 @@ impl Interpreter {
         f: Rc<crate::object::PyFunction>,
         args: &[Object],
     ) -> Result<Object, RuntimeError> {
+        // (A compiled body, in the activation its last call left: no leaf.)
+        #[cfg(feature = "jit")]
+        if let Some(r) = self.kept_function_call(&f, args) {
+            return r;
+        }
         let code = f.code();
         let nargs = code.arg_count as usize;
         // (Trailing parameters left out take the function's defaults,
@@ -59530,6 +59612,25 @@ impl Interpreter {
             other => self.make_iter(other, globals)?,
         };
         if let Object::Generator(g) = &iter {
+            // (Where compiled code's fold of the same call stopped short:
+            // its total, and the yield it declined. Any other stash is a
+            // call that never got here, dropped.)
+            // (Only a started generator can have one.)
+            // SAFETY: a read of the state's tag between instructions.
+            let started = !matches!(
+                unsafe { g.state_raw().peek() },
+                Some(crate::object::GeneratorState::Created(_))
+            );
+            if started {
+                if let Some((sg, kept, pending)) = SUM_STASH.with(|s| s.borrow_mut().take()) {
+                    if Rc::ptr_eq(&sg, g) && args.len() == 1 && kwargs.is_empty() {
+                        total = kept;
+                        if let Some(v) = pending {
+                            total.add(self, v)?;
+                        }
+                    }
+                }
+            }
             // A fresh one's fast steps first, as `list(gen)` drains it.
             if self.gen_fast_sum(g, &mut total)? {
                 return Ok(total.finish());
@@ -59806,7 +59907,11 @@ impl Interpreter {
                 }
             }
             if let Some(f) = &key_fn {
-                slf.call(f, std::slice::from_ref(item), &[], globals)
+                let arg = std::slice::from_ref(item);
+                match slf.kept_callback(f, arg) {
+                    Some(r) => r,
+                    None => slf.call(f, arg, &[], globals),
+                }
             } else {
                 Ok(item.clone())
             }
@@ -61905,7 +62010,11 @@ impl Interpreter {
                 k
             } else {
                 pure = false;
-                self.call(f, std::slice::from_ref(item), &[], globals)?
+                let arg = std::slice::from_ref(item);
+                match self.kept_callback(f, arg) {
+                    Some(r) => r?,
+                    None => self.call(f, arg, &[], globals)?,
+                }
             };
             decorated.push((k, item.clone()));
         }
@@ -61963,7 +62072,10 @@ impl Interpreter {
                 Some(r) => r,
                 None => {
                     pure = false;
-                    self.call(mycmp, &args, &[], globals)?
+                    match self.kept_callback(mycmp, &args) {
+                        Some(r) => r?,
+                        None => self.call(mycmp, &args, &[], globals)?,
+                    }
                 }
             };
             match r {
@@ -66619,6 +66731,71 @@ impl Interpreter {
         }
     }
 
+    /// `sum(gen)` of a fresh generator from compiled code (see
+    /// `frame_jit::h_site_sum`): its fast steps fold the yields into a total
+    /// from 0, as [`Self::gen_fast_sum`] folds them, and the sum once the
+    /// generator finished. `None` otherwise: the generator untouched, or,
+    /// where the steps stopped short, its total so far and any yield the
+    /// fold declined kept for the general call of the same `sum`, which
+    /// goes on from them (see `SUM_STASH`).
+    #[inline(never)]
+    pub(crate) fn sum_gen_compiled(
+        &mut self,
+        gen: &Rc<PyGenerator>,
+        snap_gen: u64,
+        dead: *const std::cell::Cell<bool>,
+    ) -> Option<Object> {
+        let fresh = |gen: &PyGenerator| {
+            // SAFETY: a read of the state's tag between instructions.
+            matches!(
+                unsafe { gen.state_raw().peek() },
+                Some(crate::object::GeneratorState::Created(_))
+            )
+        };
+        // (A body whose steps stop short every time, at a call, say, goes
+        // the general way from the start.)
+        use std::sync::atomic::Ordering::Relaxed;
+        let short = &gen
+            .code_ref()
+            .and_then(|c| code_vm_ext_existing(c))?
+            .gen_drain_short;
+        if !fresh(gen)
+            || !gen_fast::may_step(gen)
+            || self.dbg_sample
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+            || crate::stdlib::greenlet_native::on_greenlet_stack()
+        {
+            short.store(short.load(Relaxed).saturating_add(1), Relaxed);
+            return None;
+        }
+        let mut total = SumState::new(Object::Int(0));
+        let pending = match self.gen_fast_drain(
+            gen,
+            FoldSink::Sum(std::ptr::from_mut(&mut total)),
+            snap_gen,
+            dead,
+        ) {
+            gen_fast::GenNext::Exhausted(v) => {
+                drop(v);
+                short.store(0, Relaxed);
+                return Some(total.finish());
+            }
+            gen_fast::GenNext::Yielded(v) => Some(v),
+            gen_fast::GenNext::Declined | gen_fast::GenNext::Partial => None,
+        };
+        short.store(short.load(Relaxed).saturating_add(1), Relaxed);
+        // (Nothing to keep for a generator the steps never started.)
+        if pending.is_some() || !fresh(gen) {
+            SUM_STASH.with(|s| {
+                // (The general call takes each one before anything runs.)
+                debug_assert!(s.borrow().is_none(), "a sum stash left over");
+                *s.borrow_mut() = Some((gen.clone(), total, pending));
+            });
+        }
+        None
+    }
+
     /// [`Self::generator_next_raw`]'s fast step, on the lean resume's
     /// terms: `None` when the generator or its body declines, with nothing
     /// run (or the body stopped partway, parked for the general resume to
@@ -68778,8 +68955,16 @@ impl Interpreter {
         // A plain instance's pure-leaf comparison method, evaluated in
         // place (`min`/`max`, `in` and `list.index` over a class's
         // instances), ahead of the protocol's lookups and call layers.
-        if let Some(r) = self.leaf_compare_dunder(a, b, op) {
-            return Ok(r);
+        if let Object::Instance(ia) = a {
+            match self.compare_dunder_bool(ia, a, b, op) {
+                Some(Ok(Object::Bool(r))) => return Ok(r),
+                Some(Ok(r)) if r.is_same(&crate::vm_singletons::not_implemented()) => {
+                    let r = self.rich_compare_rest(a, b, op, globals, true)?;
+                    return self.obj_truthy(&r, globals);
+                }
+                Some(r) => return self.obj_truthy(&r?, globals),
+                None => {}
+            }
         }
         // CPython's `PyObject_RichCompareBool` truth-tests the comparison
         // *result* with `PyObject_IsTrue`, so `arr == x` yielding a
@@ -69219,6 +69404,33 @@ impl Interpreter {
         }
     }
 
+    /// The Python method `a <op> b` runs first (`a` is `ia`), when it has
+    /// a kept activation waiting (see [`Self::kept_function_call`]) or
+    /// evaluates as a pure leaf (see [`Self::leaf_compare_dunder`]): its
+    /// result, a `NotImplemented` included, which goes on past the forward
+    /// call. `None`, nothing run, for anything else.
+    fn compare_dunder_bool(
+        &mut self,
+        ia: &PyInstance,
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let target = Self::compare_dunder_target(a, b, op)?;
+        #[cfg(feature = "jit")]
+        if ia.native.get().is_none() && matches!(b, Object::Instance(_)) {
+            if let (f, false, false) = &target {
+                if let Some(keep) = self.kept_take(f) {
+                    return self.kept_call(keep, f, [a.clone(), b.clone()]).ok();
+                }
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = ia;
+        self.leaf_compare_target(&target, a, b)
+            .map(|r| Ok(Object::Bool(r)))
+    }
+
     /// `a <op> b` of two plain instances inside a leaf evaluation at call
     /// nesting `nest` (`self != other` in `total_ordering`'s `__gt__`):
     /// the method [`Self::compare_dunder_target`] names, evaluated as a
@@ -69313,7 +69525,19 @@ impl Interpreter {
         b: &Object,
         op: CompareKind,
     ) -> Option<bool> {
-        let (f, swap, invert) = Self::compare_dunder_target(a, b, op)?;
+        self.leaf_compare_target(&Self::compare_dunder_target(a, b, op)?, a, b)
+    }
+
+    /// [`Self::leaf_compare_dunder`] of the method `target` (see
+    /// [`Self::compare_dunder_target`]).
+    #[inline]
+    fn leaf_compare_target(
+        &self,
+        target: &(Rc<PyFunction>, bool, bool),
+        a: &Object,
+        b: &Object,
+    ) -> Option<bool> {
+        let (f, swap, invert) = target;
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code = unsafe { &*f.code.as_ptr() };
         if code.arg_count != 2
@@ -69323,10 +69547,10 @@ impl Interpreter {
         {
             return None;
         }
-        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let (x, y) = if *swap { (b, a) } else { (a, b) };
         let ptrs = [std::ptr::from_ref(x), std::ptr::from_ref(y)];
-        match self.pure_leaf_eval::<false, false>(code, &f, &ptrs)? {
-            Object::Bool(r) => Some(r != invert),
+        match self.pure_leaf_eval::<false, false>(code, f, &ptrs)? {
+            Object::Bool(r) => Some(r != *invert),
             v => {
                 drop(v);
                 None
@@ -81877,13 +82101,11 @@ impl Interpreter {
             // (Code with a kept activation is no pure leaf: see
             // `lean_keep_for`.)
             #[cfg(feature = "jit")]
-            let kept = self.lean_kept(f);
-            #[cfg(not(feature = "jit"))]
-            let kept = false;
-            if !kept {
-                if let Some(v) = self.call_pure_leaf(f, args) {
-                    return Ok(v);
-                }
+            if let Some(r) = self.kept_function_call(f, args) {
+                return r;
+            }
+            if let Some(v) = self.call_pure_leaf(f, args) {
+                return Ok(v);
             }
             // (A compiled body a native caller calls again and again, a
             // `key=` function, `reduce`'s, a comparison method under a
@@ -82773,47 +82995,75 @@ impl Interpreter {
         f: &Rc<PyFunction>,
         args: [Object; N],
     ) -> Result<Result<Object, RuntimeError>, [Object; N]> {
-        // (Not quiet, or free threading, which shares no code reads.)
-        let Some(snap_gen) = self.lean_snapshot() else {
-            return Err(args);
-        };
-        // SAFETY: a read of the function's current code under the GIL
-        // (see `PyFunction::code`), held by the function for this call.
-        let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        // (Trailing parameters the call leaves out take the function's
-        // own defaults, `lambda x, k=k: ...` under `map`; any other count
-        // of arguments is the binder's: the error to raise.)
-        let total = code.arg_count as usize;
-        if total != N
-            && (total < N || f.defaults.len() < total - N || f.defaults_maybe_overridden())
-        {
-            return Err(args);
-        }
-        let kept = {
-            let mut slots = self.lean_keep.borrow_mut();
-            let hit = |k: &Option<LeanKeep>| {
-                k.as_ref()
-                    .is_some_and(|k| Rc::ptr_eq(&k.frame.code, code) && k.uses > 0)
-            };
-            if hit(&slots[0]) {
-                slots[0].take()
-            } else if hit(&slots[1]) {
-                slots[1].take()
-            } else {
-                None
-            }
-        };
-        let mut keep = match kept {
+        let keep = match self.kept_take(f) {
             Some(k) => k,
-            None => match self.lean_keep_for(f, code, N) {
+            None => match self.lean_keep_for(f, N) {
                 Some(k) => k,
                 None => return Err(args),
             },
         };
+        self.kept_call(keep, f, args)
+    }
+
+    /// The kept activation waiting for `f`'s code, taken (see
+    /// [`Self::lean_callback`]).
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn kept_take(&self, f: &PyFunction) -> Option<Box<KeptRun>> {
+        // SAFETY: a read of the function's current code under the GIL
+        // (see `PyFunction::code`).
+        let code: *const CodeObject = unsafe { Rc::as_ptr(&*f.code.as_ptr()) };
+        let mut slots = self.lean_keep.borrow_mut();
+        let hit = |k: &Option<Box<KeptRun>>| {
+            k.as_ref()
+                .is_some_and(|k| std::ptr::eq(Rc::as_ptr(&k.frame.code), code) && k.uses > 0)
+        };
+        if hit(&slots[0]) {
+            slots[0].take()
+        } else if hit(&slots[1]) {
+            slots[1].take()
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::lean_callback`] in the kept activation `keep` of `f`'s code,
+    /// which goes back for the next call.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn kept_call<const N: usize>(
+        &mut self,
+        mut keep: Box<KeptRun>,
+        f: &Rc<PyFunction>,
+        args: [Object; N],
+    ) -> Result<Result<Object, RuntimeError>, [Object; N]> {
+        // (Not quiet, or free threading, which shares no code reads.)
+        // (What makes a loop not quiet moves the generation.)
+        let mut snap_gen = crate::hot_gates::loop_gen();
+        if snap_gen != keep.quiet_gen {
+            let Some(gen) = self.lean_snapshot() else {
+                self.lean_keep_store(keep);
+                return Err(args);
+            };
+            snap_gen = gen;
+            keep.quiet_gen = gen;
+        }
+        debug_assert_eq!(self.lean_snapshot(), Some(snap_gen));
+        // (The kept frame's code is `f`'s: see `kept_take`.)
+        let total = keep.frame.code.arg_count as usize;
+        // (Trailing parameters the call leaves out take the function's
+        // own defaults, `lambda x, k=k: ...` under `map`; any other count
+        // of arguments is the binder's: the error to raise.)
+        if total != N
+            && (total < N || f.defaults.len() < total - N || f.defaults_maybe_overridden())
+        {
+            self.lean_keep_store(keep);
+            return Err(args);
+        }
         let cells = if keep.closed && f.closure.is_empty() {
             Some(crate::object::empty_cells_ref())
         } else {
-            f.lean_cells_ref(code)
+            f.lean_cells_ref(&keep.frame.code)
         };
         let Some(cells) = cells else {
             self.lean_keep_store(keep);
@@ -82850,7 +83100,7 @@ impl Interpreter {
             frame.gen_first_resume = false;
             frame.sent_consumed = false;
         }
-        let result = self.run_frame_lean(&mut keep.frame, snap_gen);
+        let result = self.kept_run(&mut keep, snap_gen);
         let frame: &mut Frame = &mut keep.frame;
         // The activation left the frame as it found it but for its locals:
         // no frame object, exception state or parked native code, an empty
@@ -82864,24 +83114,186 @@ impl Interpreter {
             && frame.stack.is_empty()
             && !frame.locals.is_shared();
         if plain {
-            // SAFETY: sole owner; the vector forgets its values before
-            // they are released, then holds unbound slots again.
+            // SAFETY: sole owner. Each slot is unbound before what it held
+            // is released, the last first, as `release_locals` releases a
+            // frame's.
             unsafe {
                 let v = &mut *frame.locals.shared().as_ptr();
-                let n = v.len();
-                release_locals(v);
                 let base = v.as_mut_ptr();
-                for k in 0..n {
-                    base.add(k).write(Object::Unbound);
+                let biased = crate::rc::refcounts_biased();
+                for k in (0..v.len()).rev() {
+                    let at = base.add(k);
+                    let word = (*at).strong_word();
+                    if !(biased && word.is_none_or(|w| crate::rc::plain_release(w))) {
+                        drop(std::mem::replace(&mut *at, Object::Unbound));
+                    } else {
+                        at.write(Object::Unbound);
+                    }
                 }
-                v.set_len(n);
             }
             keep.uses -= 1;
             self.lean_keep_store(keep);
         } else {
-            self.retire_lean_frame(keep.into_frame());
+            self.lean_keep_retire(keep);
         }
         Ok(result)
+    }
+
+    /// Run the kept activation `keep`, bound to its call: its compiled body
+    /// over a switch and a state set up in one place, a plain return handed
+    /// straight back. (The same activation [`Self::run_frame_lean`] runs,
+    /// whose layers, each handing the next its result, cost more than most
+    /// callbacks' bodies.) Anything else the body stops at goes on in the
+    /// quiet loop, as from there (see [`Self::kept_rest`]).
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn kept_run(&mut self, keep: &mut KeptRun, snap_gen: u64) -> Result<Object, RuntimeError> {
+        let depth_cell = crate::recursion::depth_cell();
+        // SAFETY: the frame holds its code and with it its native code (a
+        // later compile's lives in the same slot); the thread's own cell.
+        let (native, depth) = unsafe { ((*keep.native).latest(), (*depth_cell).get() + 1) };
+        // The general way for what it alone does: the depth's error, a
+        // native stack to grow (probed every few activations, as
+        // `run_frame_lean` does), a body to warm for tier 2, native code
+        // that no longer enters at its start.
+        if !self.inline_calls_ok()
+            || depth > crate::recursion::recursion_limit()
+            || (depth % 4 == 0 && stacker::remaining_stack().is_none_or(|r| r < 512 * 1024))
+            || keep.frame.code.jit_hint.lean_entries() + 1 == crate::tier2::lean_warm_at()
+            || !native.enters_at(0)
+            || self.recs.full()
+        {
+            return self.run_frame_lean(&mut keep.frame, snap_gen);
+        }
+        let crate::recursion::Enter::Ok(_guard) = crate::recursion::enter_with(depth_cell) else {
+            return self.run_frame_lean(&mut keep.frame, snap_gen);
+        };
+        keep.frame.code.jit_hint.bump_lean_entries();
+        if keep.frame.stack.capacity() < native.need() {
+            keep.frame.stack.reserve(native.need());
+        }
+        let exc_depth_on_entry = self.exc_info_len();
+        let maybe_dead = gc_trace::maybe_dead_flag();
+        let frame: *mut Frame = &raw mut *keep.frame.0;
+        keep.act.frame = frame;
+        keep.last = usize::MAX;
+        // SAFETY: the box's own fields, which nothing else reaches while
+        // the body runs but through these handles.
+        unsafe {
+            let act: *mut LeanAct = &raw mut keep.act;
+            let mut shell: QuietShell<'static> = QuietShell::Lazy(&mut *act);
+            let (last, shell): (*mut usize, *mut QuietShell<'static>) =
+                (&raw mut keep.last, &raw mut shell);
+            let mut sw = CoreSwitch {
+                cur: frame,
+                last,
+                inl: &raw mut keep.inl,
+                root: frame,
+                root_shell: shell,
+                root_last: last,
+                entry_depth: 0,
+                entry_frame: frame,
+                entry_shell: shell,
+                entry_last: last,
+                entry_dead: false,
+                pending: None,
+                scratch: usize::MAX,
+                maybe_dead,
+                depth_cell,
+                obs_gen: crate::trace::observer_gen(),
+                calls_ok: true,
+                snap_gen,
+            };
+            self.sync_recs(&sw);
+            let mut st = frame_jit::State {
+                locals: (*frame).locals.as_mut_ptr(),
+                stack: (*frame).stack.as_mut_ptr(),
+                len: 0,
+                cap: (*frame).stack.capacity(),
+                pc: 0,
+                last: usize::MAX,
+                countdown: std::ptr::addr_of_mut!(self.gil_countdown),
+                snap_gen,
+                maybe_dead,
+                interp: std::ptr::from_ref(self),
+                out: 0,
+                depth_cell,
+                err: None,
+                frame,
+                sw: std::ptr::from_mut(&mut sw),
+                gen_depth: 0,
+                direct: true,
+                lazy: std::ptr::null_mut(),
+                lazy_depth: 0,
+                lazy_last: std::ptr::null_mut(),
+                gen_lazy: false,
+                gen_step: false,
+                inl_call: std::ptr::null(),
+                inl_gone: false,
+                no_direct: false,
+                in_rec: false,
+                at_start: 0,
+                clean: false,
+                wait_pc: usize::MAX,
+                wait_pending: None,
+                outer_lazy: 0,
+                fold: std::ptr::null(),
+                caught: false,
+            };
+            let status = native.run_direct(&mut st, 0);
+            if status == frame_jit::DIRECT_RET
+                && st.len == 1
+                && sw.pending.is_none()
+                && keep.act.shell.is_none()
+                && crate::hot_gates::loop_gen() == snap_gen
+            {
+                // A return nothing looked at: the value, off the stack.
+                debug_assert!(keep.inl.is_empty() && st.err.is_none());
+                if self.gil_countdown > 1 {
+                    self.gil_countdown -= 1;
+                }
+                (*frame).stack.set_len(0);
+                Ok(st.stack.read())
+            } else {
+                self.kept_rest(keep, &mut sw, &mut st, status, snap_gen, exc_depth_on_entry)
+            }
+        }
+    }
+
+    /// The rest of a kept activation whose native code left with `status`
+    /// at anything but a plain return: the quiet loop, from there.
+    ///
+    /// # Safety
+    ///
+    /// `sw` and `st` are [`Self::kept_run`]'s, over `keep`.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    unsafe fn kept_rest(
+        &mut self,
+        keep: *mut KeptRun,
+        sw: &mut CoreSwitch,
+        st: &mut frame_jit::State,
+        status: u32,
+        snap_gen: u64,
+        exc_depth_on_entry: usize,
+    ) -> Result<Object, RuntimeError> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let roots = SwitchRoots {
+                inl: sw.inl,
+                root: sw.root,
+                root_shell: sw.root_shell,
+                root_last: sw.root_last,
+                maybe_dead: sw.maybe_dead,
+            };
+            let mut prev_pc: Option<usize> = None;
+            let exit = match self.quiet_native_left(&roots, sw, st, status, snap_gen) {
+                Ok(exit) => exit,
+                Err(entry) => self.quiet_run_loop(&roots, snap_gen, &mut prev_pc, entry),
+            };
+            let shell = (*keep).act.shell.take();
+            self.lean_finish(&mut *roots.root, shell, exit, exc_depth_on_entry)
+        }
     }
 
     /// Whether `f`'s code has a kept activation waiting (see
@@ -82898,12 +83310,90 @@ impl Interpreter {
         })
     }
 
+    /// `f(*args)` in the kept activation waiting for `f`'s code, if one is
+    /// (see [`Self::lean_callback`]): `None` for any other call, nothing
+    /// done.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn kept_function_call(
+        &mut self,
+        f: &Rc<PyFunction>,
+        args: &[Object],
+    ) -> Option<Result<Object, RuntimeError>> {
+        if args.len() > 2 {
+            return None;
+        }
+        let keep = self.kept_take(f)?;
+        match args {
+            [] => self.kept_call(keep, f, []).ok(),
+            [a] => self.kept_call(keep, f, [a.clone()]).ok(),
+            [a, b] => self.kept_call(keep, f, [a.clone(), b.clone()]).ok(),
+            _ => None,
+        }
+    }
+
+    /// `func(*args)` for a native driver, of a Python function or a method
+    /// bound to one whose code has a kept activation waiting: `None` for any
+    /// other call, nothing done.
+    #[inline]
+    pub(crate) fn kept_callback(
+        &mut self,
+        func: &Object,
+        args: &[Object],
+    ) -> Option<Result<Object, RuntimeError>> {
+        #[cfg(feature = "jit")]
+        match func {
+            Object::Function(f) => return self.kept_function_call(f, args),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
+                if let (Object::Function(f), [a]) = (&bm.function, args) {
+                    let keep = self.kept_take(f)?;
+                    return self
+                        .kept_call(keep, f, [bm.receiver.clone(), a.clone()])
+                        .ok();
+                }
+            }
+            _ => {}
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = (func, args);
+        None
+    }
+
+    /// [`Self::kept_callback`] of one argument, handed over (back, for a
+    /// call this doesn't make).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn kept_callback1(
+        &mut self,
+        func: &Object,
+        v: Object,
+    ) -> Result<Result<Object, RuntimeError>, Object> {
+        match func {
+            Object::Function(f) => match self.kept_take(f) {
+                Some(keep) => self.kept_call(keep, f, [v]).map_err(|[v]| v),
+                None => Err(v),
+            },
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
+                let Object::Function(f) = &bm.function else {
+                    return Err(v);
+                };
+                match self.kept_take(f) {
+                    Some(keep) => self
+                        .kept_call(keep, f, [bm.receiver.clone(), v])
+                        .map_err(|[_, v]| v),
+                    None => Err(v),
+                }
+            }
+            _ => Err(v),
+        }
+    }
+
     /// Keep `keep` for its code's next call, ahead of the other kept
     /// activation (a callback's inside another's, `map(f, map(g, xs))`,
     /// keeps both); the storage of a third goes back to the frame pools.
     #[cfg(feature = "jit")]
     #[inline]
-    fn lean_keep_store(&self, keep: LeanKeep) {
+    fn lean_keep_store(&self, keep: Box<KeptRun>) {
         let old = {
             let mut slots = self.lean_keep.borrow_mut();
             let slots = &mut *slots;
@@ -82923,8 +83413,10 @@ impl Interpreter {
     #[cfg(feature = "jit")]
     #[cold]
     #[inline(never)]
-    fn lean_keep_retire(&self, keep: LeanKeep) {
-        self.retire_lean_frame(keep.into_frame());
+    #[allow(clippy::boxed_local)] // (The caller's box, handed on.)
+    fn lean_keep_retire(&self, keep: Box<KeptRun>) {
+        let KeptRun { frame, .. } = *keep;
+        self.retire_lean_frame(frame);
     }
 
     /// A kept activation's storage for `f`'s code `code` called with
@@ -82938,23 +83430,23 @@ impl Interpreter {
     #[cfg(feature = "jit")]
     #[cold]
     #[inline(never)]
-    fn lean_keep_for(
-        &self,
-        f: &Rc<PyFunction>,
-        code: &Rc<CodeObject>,
-        nargs: usize,
-    ) -> Option<LeanKeep> {
+    fn lean_keep_for(&self, f: &Rc<PyFunction>, nargs: usize) -> Option<Box<KeptRun>> {
         use std::sync::atomic::Ordering::Relaxed;
         const WAIT: u8 = 48;
         /// The calls a kept activation serves before its code's standing
         /// (tier 2 may have taken its calls since) is checked again.
         const USES: u32 = 4096;
+        // SAFETY: a read of the function's current code under the GIL
+        // (see `PyFunction::code`), held by the function for this call.
+        let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
         let ext = code_vm_ext(code)?;
         let left = ext.keep_wait.load(Relaxed);
         if left > 0 {
             ext.keep_wait.store(left - 1, Relaxed);
             return None;
         }
+        // (Free threading shares no code reads.)
+        self.lean_snapshot()?;
         let nlocals = code.varnames.len();
         let fits = !(code.is_generator || code.is_coroutine || code.is_async_generator)
             && code.arg_count as usize >= nargs
@@ -82962,24 +83454,25 @@ impl Interpreter {
             && !code.has_varkeywords
             && code.kwonly_count == 0
             && code.arg_count as usize <= nlocals
-            && crate::tier2::leaves_calls(code)
+            && crate::tier2::takes_no_calls(code)
             && Self::lean_code_ok(code)
             // (A pure leaf's calls, a forwarding wrapper's and a part
             // reader's are their frameless evaluations', which a kept
-            // activation's calls go ahead of.)
-            && !code_is_pure_leaf(code)
+            // activation's calls go ahead of; but not those of a leaf whose
+            // evaluations mostly give up.)
+            && (!code_is_pure_leaf(code) || leaf_gave_up(code))
             && !code_forwards(code)
             && !code_reads_part(code)
             && f.lean_cells_ref(code).is_some()
-            && ext.dispatch_len > 0
-            && ext
-                .frame_jit
-                .get(nlocals)
-                .is_some_and(|native| native.enters_at(0));
-        if !fits {
+            && ext.dispatch_len > 0;
+        let native = ext
+            .frame_jit
+            .get(nlocals)
+            .filter(|native| fits && native.enters_at(0));
+        let Some(native) = native else {
             ext.keep_wait.store(WAIT, Relaxed);
             return None;
-        }
+        };
         let cells = f.lean_cells_ref(code)?;
         let mut none: Vec<Object> = Vec::new();
         let locals = self.pooled_locals_from_args(&mut none, nlocals);
@@ -82987,11 +83480,19 @@ impl Interpreter {
         // before each activation reads them (see `lean_callback`).
         let frame =
             unsafe { Self::lean_frame_over(f, code.clone(), locals, cells, self.pooled_stack()) };
-        Some(LeanKeep {
-            frame: Box::new(frame),
+        Some(Box::new(KeptRun {
+            frame,
+            act: LeanAct {
+                frame: std::ptr::null_mut(),
+                shell: None,
+            },
+            last: usize::MAX,
+            inl: Vec::new(),
+            native: std::ptr::from_ref(native),
             uses: USES,
             closed: code.cellvars.is_empty() && code.freevars.is_empty(),
-        })
+            quiet_gen: 0,
+        }))
     }
 
     fn call_python_owned(
@@ -94929,6 +95430,17 @@ fn instance_always_true(inst: &PyInstance) -> bool {
         })
 }
 
+thread_local! {
+    /// `sum(gen)`'s fold from compiled code that stopped short (see
+    /// `Interpreter::sum_gen_compiled`): the generator, the total so far and
+    /// a yield the fold declined, for the general call of the same `sum`
+    /// to go on from (`Interpreter::do_sum_call`).
+    #[allow(clippy::type_complexity)]
+    static SUM_STASH: crate::gil::ReleaseUnderGil<
+        std::cell::RefCell<Option<(Rc<PyGenerator>, SumState, Option<Object>)>>,
+    > = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
+}
+
 enum SumState {
     Int(i64),
     Float(CompensatedSum),
@@ -95173,28 +95685,38 @@ struct LeanFrame(std::mem::ManuallyDrop<Frame>);
 /// What a finished lean activation leaves for the next one of the same
 /// code that a native driver makes (see [`Interpreter::lean_callback`]):
 /// its whole frame, every local unbound again and the operand stack
-/// empty. It holds nothing of the function that ran: the frame's handles
+/// empty, with the switch's roots (the shell slot, the inline activations'
+/// vector) an activation is run over, at addresses that hold while the box
+/// does. It holds nothing of the function that ran: the frame's handles
 /// on the function's globals, builtins and cells are stale between
 /// activations (never read, never dropped), and each activation borrows
 /// its own function's anew.
-struct LeanKeep {
-    frame: Box<LeanFrame>,
+struct KeptRun {
+    frame: LeanFrame,
+    /// The activation's lazy shell (none between runs).
+    act: LeanAct,
+    /// The root's last executed pc.
+    last: usize,
+    /// The inline activations of a run (empty between runs).
+    #[allow(clippy::vec_box)]
+    inl: Vec<Box<InlineAct>>,
+    /// The code's compiled body (the frame holds the code, and so it).
+    #[cfg(feature = "jit")]
+    native: *const frame_jit::Native,
     /// Calls left before the code's standing is looked at again.
     uses: u32,
     /// Whether the code names no cell or free variable (an activation of
     /// a function with no closure then runs over the shared empty cells).
     closed: bool,
+    /// The loop generation `Interpreter::lean_snapshot` last found quiet,
+    /// which it stays until the generation moves (0: none yet).
+    quiet_gen: u64,
 }
 
-impl LeanKeep {
-    /// The kept frame, to retire as any lean frame. (A kept activation
-    /// that is simply dropped releases its frame as a lean frame's drop
-    /// does, the stale handles forgotten.)
-    #[inline]
-    fn into_frame(self) -> LeanFrame {
-        *self.frame
-    }
-}
+// SAFETY: a kept activation moves with its interpreter, between runs: its
+// native code's address is into the code its frame holds, and the frame's
+// address in `act` is written again before each run reads it.
+unsafe impl Send for KeptRun {}
 
 impl std::ops::Deref for LeanFrame {
     type Target = Frame;
@@ -105200,6 +105722,10 @@ struct CodeConstObjects {
     /// before falling back to a byte compare, and `STORE_ATTR` inserts
     /// the pooled key without a per-store pool lookup.
     name_objs: Box<[Object]>,
+    /// For each name, where the last `STORE_GLOBAL` of it in compiled code
+    /// found its binding in the globals (see `frame_jit::h_store_global`);
+    /// made when code that has one compiles.
+    pub(crate) store_slots: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>,
     /// Each instruction's rank among the code's *sites* (see
     /// [`site_ranks`]), which index the per-site tables below, or
     /// [`NO_SITE`]; built with the first of those tables.
@@ -105272,6 +105798,10 @@ struct CodeConstObjects {
     /// Whether the code's `**kwargs` dict can outlive its call (see
     /// [`varkw_stays_local`]): 0 not yet scanned, 1 it can't, 2 it can.
     varkw_local: std::sync::atomic::AtomicU8,
+    /// The times in a row compiled code's `sum(gen)` of a generator of
+    /// this code found its fast steps declining or stopping short (see
+    /// `Interpreter::sum_gen_compiled`), which stops trying at four.
+    pub(crate) gen_drain_short: std::sync::atomic::AtomicU8,
     /// The `RETURN_GENERATOR` a generator-family call of the code starts
     /// past (see `Interpreter::generator_start`): `0` not yet scanned,
     /// `u32::MAX` none (the prologue holds something else), else its pc
@@ -111406,7 +111936,7 @@ fn code_vm_ext(code: &CodeObject) -> Option<&CodeConstObjects> {
 
 /// Borrow an already initialized extension without filling any cache.
 #[inline]
-fn code_vm_ext_existing(code: &CodeObject) -> Option<&CodeConstObjects> {
+pub(crate) fn code_vm_ext_existing(code: &CodeObject) -> Option<&CodeConstObjects> {
     // SAFETY: as in `code_vm_ext`.
     unsafe { code.vm_ext.get::<CodeConstObjects>() }
 }
@@ -111711,6 +112241,8 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 gen_relay_miss: std::sync::atomic::AtomicU32::new(0),
                 gen_walk: std::sync::atomic::AtomicU32::new(0),
                 varkw_local: std::sync::atomic::AtomicU8::new(0),
+                store_slots: std::sync::OnceLock::new(),
+                gen_drain_short: std::sync::atomic::AtomicU8::new(0),
                 gen_start: std::sync::atomic::AtomicU32::new(0),
                 wrap_shape: std::sync::atomic::AtomicU32::new(0),
                 field_slots: SiteSlots::new(),

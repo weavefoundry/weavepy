@@ -1303,6 +1303,34 @@ unsafe extern "C" fn h_store(
     }
 }
 
+/// [`h_store`] of a store nothing after it can decline, ahead of the
+/// return of the value in words `(t, p)`. A store that lands at once
+/// releases the value it displaces, and one that adds an attribute may move
+/// the instance's slots: a result borrowed from either would dangle
+/// (`value, self.link = self.link` where the pair dies with the store;
+/// `old = self.x`, `self.x = new`, `return old`). Such a store waits for the
+/// return, which takes a reference to the result before it commits. A
+/// scalar, an argument and a value the evaluation holds stay put.
+unsafe extern "C" fn h_store_ahead_of(
+    ctx: *mut Ctx<'static>,
+    tr: u64,
+    pr: u64,
+    tv: u64,
+    pv: u64,
+    pc_name: u32,
+    t: u64,
+    p: u64,
+) -> u32 {
+    // SAFETY: called by native code with its context.
+    let c = unsafe { cx(ctx) };
+    let lands = match value(t, p) {
+        V::R(r) => c.owned.holds(r) || c.args.iter().any(|&a| std::ptr::eq(a, r)),
+        _ => true,
+    };
+    // SAFETY: forwarded.
+    unsafe { h_store(ctx, tr, pr, tv, pv, pc_name, u32::from(lands)) }
+}
+
 /// [`Op::StoreItem`] (only a `last` one reaches here): `0` stored, `1`
 /// declined with nothing done (an attribute store waiting in the buffer
 /// too, which the store would land ahead of).
@@ -3312,11 +3340,22 @@ impl Lower<'_> {
                     }
                 }
                 let pn = self.u32c(u32::from(pc) | u32::from(name) << 16);
-                let last = self.u32c(u32::from(last));
-                let st = self.call(
-                    h_store as *const () as usize,
-                    &[self.ctx, tr, pr, tv, pv, pn, last],
-                );
+                let st = match Self::returned_after(fl.plan, i) {
+                    Some(r) if last => {
+                        let (t, p) = self.get(fl, r);
+                        self.call(
+                            h_store_ahead_of as *const () as usize,
+                            &[self.ctx, tr, pr, tv, pv, pn, t, p],
+                        )
+                    }
+                    _ => {
+                        let last = self.u32c(u32::from(last));
+                        self.call(
+                            h_store as *const () as usize,
+                            &[self.ctx, tr, pr, tv, pv, pn, last],
+                        )
+                    }
+                };
                 self.check(st);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
@@ -3337,6 +3376,33 @@ impl Lower<'_> {
                 Op::Jump { target } => usize::from(target) > k,
                 _ => false,
             })
+    }
+
+    /// The register whose value, as it is at op `i`, the evaluation
+    /// returns, where nothing after `i` can decline it (see
+    /// [`Self::infallible_after`]): the one path on from there followed to
+    /// its return, then its moves traced back. `None` for a constant.
+    fn returned_after(plan: &LeafPlan, i: usize) -> Option<u8> {
+        let mut path = Vec::new();
+        let mut at = i + 1;
+        let mut reg = loop {
+            match *plan.ops.get(at)? {
+                Op::Return { src } => break src,
+                Op::Jump { target } if usize::from(target) > at => at = usize::from(target),
+                op => {
+                    path.push(op);
+                    at += 1;
+                }
+            }
+        };
+        for op in path.into_iter().rev() {
+            match op {
+                Op::Move { dst, src } if dst == reg => reg = src,
+                Op::Const { dst, .. } if dst == reg => return None,
+                _ => {}
+            }
+        }
+        Some(reg)
     }
 
     /// A `CALL` (op `i`): the callee its site last resolved in line behind

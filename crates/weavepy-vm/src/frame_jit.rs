@@ -13736,7 +13736,7 @@ unsafe extern "C" fn h_store_name(
         if (*(*st).frame).rare.is_some() || (*code).is_class_body {
             return 1;
         }
-        h_store_global(st, code, name, at)
+        h_store_global(st, code, name, at, std::ptr::null())
     }
 }
 
@@ -27881,6 +27881,67 @@ unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
     }
 }
 
+/// `CALL` of the global `sum` with one argument (see [`h_site_leaf`]): a
+/// fresh generator's (`sum(f(x) for x in xs)`) yields folded by its fast
+/// steps here (see [`sum_gen_lane`]), where the call reached the same fold
+/// through the native call's layers (some 560 instructions); anything else
+/// goes on to `h_site_leaf`.
+unsafe extern "C" fn h_site_sum(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_leaf`'s; a one-argument `CALL` has three operands.
+    unsafe {
+        let c = &*site;
+        // (A generator whose code's steps keep stopping short goes on at
+        // the cost of these few reads; see `Interpreter::sum_gen_compiled`.)
+        if matches!(&*(*st).stack.add(c.len as usize - 1), Object::Generator(g)
+        if g.code_ref().and_then(|c| crate::code_vm_ext_existing(c)).is_some_and(|e| {
+            e.gen_drain_short.load(std::sync::atomic::Ordering::Relaxed) < 4
+        })) && !(*st).sw.is_null()
+            && sum_gen_lane(&mut *st, &*c.site.cast::<BuiltinSite>(), c.len as usize - 3)
+        {
+            if c.last != NO_LAST {
+                (*st).last = c.last as usize;
+            }
+            return call_status(st, c, 0);
+        }
+        h_site_leaf(st, site)
+    }
+}
+
+/// `sum(gen)` at a leaf `sum` site, its three operands from `start`, of a
+/// fresh generator whose fast steps run it to its end
+/// (`Interpreter::sum_gen_compiled`): the sum in place and `true`, or
+/// `false` with the operands untouched (a fold that stopped short keeps
+/// what it took for the general call to go on from).
+///
+/// # Safety
+///
+/// As `call_leaf_in_place`'s.
+#[inline(never)]
+unsafe fn sum_gen_lane(s: &mut State, site: &BuiltinSite, start: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = s.stack;
+        let (Object::Builtin(b), Object::Unbound, Object::Generator(g)) = (
+            &*base.add(start),
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+        ) else {
+            return false;
+        };
+        if !std::ptr::eq(Rc::as_ptr(b), site.f) {
+            return false;
+        }
+        let interp = &mut *s.interp.cast_mut();
+        let Some(v) = interp.sum_gen_compiled(g, s.snap_gen, s.maybe_dead) else {
+            return false;
+        };
+        crate::release_operands(&*s.interp, base.add(start), 3);
+        base.add(start).write(v);
+        s.len = start + 1;
+        true
+    }
+}
+
 /// `next(it)` at a leaf `next` site, its three operands from `start`, of a
 /// native iterator `crate::seqiter::iter_quick_next` steps or a native
 /// adapter whose step runs no code: the item in place and `true`, or
@@ -32408,14 +32469,59 @@ unsafe extern "C" fn h_store_global(
     code: *const CodeObject,
     name: u64,
     at: *mut Object,
+    slot: *const std::sync::atomic::AtomicU32,
 ) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: the code passes its live state, its own code, one of its
-    // names and its initialized top slot; nothing here runs code.
+    // names and its initialized top slot, and where that name's last store
+    // found it (or null); nothing here runs code.
     unsafe {
         if crate::capi_watchers::dicts_active() {
             return 1;
         }
         let code = &*code;
+        // The binding where the last store found it: its key is the name's
+        // own string.
+        if !slot.is_null() {
+            if let (Some(g), Some(Object::Str(want))) = (
+                (*(*st).frame).globals.peek_mut(),
+                crate::code_name_obj(code, name as u32),
+            ) {
+                let i = (*slot).load(Relaxed) as usize;
+                let map = g.map_mut_value_store();
+                if let Some((key, old)) = map.get_index_mut(i) {
+                    if matches!(&key.0, Object::Str(k) if std::ptr::eq(k.as_ptr(), want.as_ptr())
+                            && k.len() == want.len())
+                        && droppable(old)
+                    {
+                        crate::object::bump_global_value_epoch();
+                        crate::drop_hot(std::mem::replace(old, at.read()));
+                        return 0;
+                    }
+                }
+            }
+        }
+        store_global_probe(st, code, name, at, slot)
+    }
+}
+
+/// [`h_store_global`] by a probe of the globals, which notes where it found
+/// the binding at `slot` (unless null).
+///
+/// # Safety
+///
+/// As [`h_store_global`]'s.
+#[inline(never)]
+unsafe fn store_global_probe(
+    st: *mut State,
+    code: &CodeObject,
+    name: u64,
+    at: *mut Object,
+    slot: *const std::sync::atomic::AtomicU32,
+) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: the caller's contract.
+    unsafe {
         let Some(probe) = crate::code_name_leaf_probe(code, name as u32) else {
             return 1;
         };
@@ -32429,11 +32535,14 @@ unsafe extern "C" fn h_store_global(
                 if !g.get_index(i).is_some_and(|(_, old)| droppable(old)) {
                     return 1;
                 }
-                let Some((_, slot)) = g.map_mut_value_store().get_index_mut(i) else {
+                let Some((_, binding)) = g.map_mut_value_store().get_index_mut(i) else {
                     return 1;
                 };
+                if !slot.is_null() {
+                    (*slot).store(u32::try_from(i).unwrap_or(u32::MAX), Relaxed);
+                }
                 crate::object::bump_global_value_epoch();
-                let old = std::mem::replace(slot, at.read());
+                let old = std::mem::replace(binding, at.read());
                 crate::drop_hot(old);
                 0
             }
@@ -37216,14 +37325,31 @@ impl<'a> Lower<'a> {
                 let at = self.slot_addr(s);
                 let code = self.code_ptr();
                 let name = self.b.ins().iconst(types::I64, i64::from(ins.arg));
-                let helper = if ins.op == OpCode::StoreName {
-                    h_store_name as *const () as usize
+                let r = if ins.op == OpCode::StoreName {
+                    self.call(
+                        h_store_name as *const () as usize,
+                        &[self.st, code, name, at],
+                        true,
+                    )
                 } else {
-                    h_store_global as *const () as usize
-                };
-                let r = self
-                    .call(helper, &[self.st, code, name, at], true)
-                    .expect("returns");
+                    // Where the name's last store found its binding, and
+                    // the name (its string's bytes, which a key shares).
+                    let slots = self.ext.store_slots.get_or_init(|| {
+                        std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(u32::MAX))
+                            .take(self.code.names.len())
+                            .collect()
+                    });
+                    let slot = slots
+                        .get(ins.arg as usize)
+                        .map_or(std::ptr::null(), std::ptr::from_ref);
+                    let slot = self.b.ins().iconst(types::I64, slot as i64);
+                    self.call(
+                        h_store_global as *const () as usize,
+                        &[self.st, code, name, at, slot],
+                        true,
+                    )
+                }
+                .expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
                 self.branch_out(r, out);
                 // (The value moved into the binding; the one it displaced
@@ -43160,13 +43286,21 @@ impl<'a> Lower<'a> {
         let helper = match kind {
             None => h_site_native as *const () as usize,
             Some(_) if kernel.is_some() => h_site_kernel as *const () as usize,
-            // (`next(it)`: its own helper, see `h_call_next`.)
+            // (`next(it)` and `sum(gen)`: helpers of their own, see
+            // `h_site_next` and `h_site_sum`.)
             Some(LeafKind::Fast(fast))
                 if in_core
                     && argc == 1
                     && std::ptr::eq(fast as *const (), crate::seqiter::next_fast as *const ()) =>
             {
                 h_site_next as *const () as usize
+            }
+            Some(LeafKind::Fast(fast))
+                if in_core
+                    && argc == 1
+                    && std::ptr::eq(fast as *const (), crate::seqiter::sum_fast as *const ()) =>
+            {
+                h_site_sum as *const () as usize
             }
             Some(_) if in_core => h_site_leaf as *const () as usize,
             Some(_) => return None,

@@ -12828,19 +12828,42 @@ fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
         }
         return out;
     }
-    let mut rest = s;
+    let table = ascii_space_table();
+    let b = s.as_bytes();
+    // The width of the space at byte `i`, or 0. Every space past ASCII
+    // starts with one of four lead bytes (U+0085 and U+00A0, U+1680, those
+    // from U+2000 on, U+3000); any other byte, one inside a character
+    // included, is no space's first.
+    let space_at = |i: usize| -> usize {
+        match b[i] {
+            c if c < 0x80 => usize::from(c <= b' ' && table[usize::from(c)]),
+            0xC2 | 0xE1..=0xE3 => match s[i..].chars().next() {
+                Some(c) if is_space(c) => c.len_utf8(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    };
+    let mut i = 0;
     loop {
-        rest = rest.trim_start_matches(is_space);
-        if rest.is_empty() {
+        while i < b.len() {
+            match space_at(i) {
+                0 => break,
+                n => i += n,
+            }
+        }
+        if i == b.len() {
             break;
         }
         if splits >= limit {
-            out.push(Object::Str(SharedStr::from(rest)));
+            out.push(Object::Str(SharedStr::from(&s[i..])));
             break;
         }
-        let end = rest.find(is_space).unwrap_or(rest.len());
-        out.push(Object::Str(SharedStr::from(&rest[..end])));
-        rest = &rest[end..];
+        let start = i;
+        while i < b.len() && space_at(i) == 0 {
+            i += 1;
+        }
+        out.push(Object::Str(SharedStr::from(&s[start..i])));
         splits += 1;
     }
     out
@@ -18845,7 +18868,11 @@ fn hex_ascii(data: &[u8]) -> SharedStr {
     // SAFETY: hex digits are ASCII, one code point a byte, `len` in all.
     unsafe {
         SharedStr::build_unchecked(len, Some(len), |w| {
-            for &b in data {
+            let (blocks, rest) = data.as_chunks::<16>();
+            for block in blocks {
+                w.push(&crate::stdlib::binascii_mod::hex_digits_16(block));
+            }
+            for &b in rest {
                 w.push(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
             }
         })
