@@ -12349,6 +12349,10 @@ impl Interpreter {
         if !Self::wrapper_class(v, inst) {
             return None;
         }
+        // (A `sqlite3.Row`'s native `__iter__` walks its values.)
+        if crate::stdlib::sqlite3_native::is_row_class(cls) {
+            return crate::stdlib::sqlite3_native::row_values(inst);
+        }
         let f = Self::iter_dunder(v)?;
         let fns = self.leaf_fns();
         let seq = match self.wrapped_read(&f, v, fns.iter_ptr) {
@@ -12402,7 +12406,9 @@ impl Interpreter {
             return true;
         }
         let shaped = !cls.flags.is_builtin
-            && Self::iter_dunder(v).is_some_and(|f| wrap_call_shape(&f.code()).is_some());
+            && (Self::iter_dunder(v).is_some_and(|f| wrap_call_shape(&f.code()).is_some())
+                || crate::stdlib::sqlite3_native::is_row_class(cls)
+                    && matches!(cls.lookup("__iter__"), Some(Object::Builtin(_))));
         if shaped {
             cls.leaf_attrs.set(key, ver, K::InstanceOnly);
         } else {
@@ -41830,12 +41836,34 @@ impl Interpreter {
             Some(k) => k,
             None => self.leaf_pure_builtin_kind(slot, b, rc)?,
         };
+        // SAFETY: the plan's holder (a namespace, or the leaf method
+        // table) keeps the builtin alive, and nothing here releases it.
+        self.leaf_pure_builtin_as(kind, unsafe { &*b }, args)
+    }
+
+    /// [`Self::leaf_pure_builtin`] of a builtin whose kind is known.
+    #[inline]
+    pub(crate) fn leaf_pure_builtin_as(
+        &self,
+        kind: LeafKind,
+        b: &crate::object::BuiltinFn,
+        args: &[Object],
+    ) -> Option<Object> {
+        // (`s.startswith("a")` of one string prefix, or its counterpart,
+        // the commonest of a filter's tests.)
+        if let [Object::Str(s), Object::Str(affix)] = args {
+            let (s, affix) = (s.as_bytes(), affix.as_bytes());
+            match kind {
+                LeafKind::StrStartswith => return Some(Object::Bool(s.starts_with(affix))),
+                LeafKind::StrEndswith => return Some(Object::Bool(s.ends_with(affix))),
+                _ => {}
+            }
+        }
         // (An opaque `str` method, `s.zfill(5)` or `s.count("a")`, or a
         // `bytes`, `int` or `float` method's opaque or fast half, reads its
         // immutable receiver and runs no code: its result is its only
         // effect.)
-        // SAFETY: the plan's holder keeps the builtin alive.
-        let str_method = unsafe { (*b).binds_instance }
+        let str_method = b.binds_instance
             && matches!(
                 (kind, args.first()),
                 (LeafKind::Opaque, Some(Object::Str(_)))
@@ -41849,9 +41877,7 @@ impl Interpreter {
         if !kind.is_pure_read() && !str_method {
             return None;
         }
-        // SAFETY: the plan's holder (a namespace, or the leaf method
-        // table) keeps the builtin alive, and nothing here releases it.
-        let r = self.leaf_builtin_call(kind, unsafe { &*b }, args)?.ok();
+        let r = self.leaf_builtin_call(kind, b, args)?.ok();
         #[cfg(test)]
         if r.is_some() {
             LEAF_BUILTIN_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -58149,6 +58175,15 @@ impl Interpreter {
             }
             return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
         }
+        // A `sqlite3.Row`'s names and values.
+        if let Some(entries) = crate::stdlib::sqlite3_native::row_entries(inst) {
+            let mut d =
+                DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
+            for (k, val) in entries {
+                d.insert(DictKey(k), val);
+            }
+            return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
+        }
         // A subclass of `dict` (`class C(dict)`) wraps a native dict; copy
         // its entries directly rather than walking keys via subscript —
         // but only when the subclass keeps dict's `__iter__`. CPython's
@@ -59957,13 +59992,17 @@ impl Interpreter {
         // one is an exact number or string: comparing them runs no code
         // either, so nothing could tell them from keys taken one by one.
         let native_keys = key_fn.as_ref().and_then(|f| {
+            let scalar = |k: &Object| {
+                matches!(
+                    k,
+                    Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_)
+                )
+            };
+            // (A tuple of them, `key=lambda p: (p.y, p.x)`, compares them
+            // alone.)
             crate::seqiter::native_sort_keys(&items, f).filter(|keys| {
-                keys.iter().all(|k| {
-                    matches!(
-                        k,
-                        Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_)
-                    )
-                })
+                keys.iter()
+                    .all(|k| scalar(k) || matches!(k, Object::Tuple(t) if t.iter().all(scalar)))
             })
         });
         let mut best_value = items[0].clone();
@@ -61995,7 +62034,22 @@ impl Interpreter {
             }
             _ => None,
         };
+        // (A warm pure leaf's native code, settled once: taking a key with
+        // it runs no code that could change what the function is.)
+        #[cfg(feature = "jit")]
+        let mut run = match f {
+            Object::Function(func) if pure => self.settled_leaf(func),
+            _ => None,
+        };
         for item in items.iter() {
+            #[cfg(feature = "jit")]
+            if let Some(leaf) = &mut run {
+                if let Some(k) = leaf.call(self, item) {
+                    decorated.push((k, item.clone()));
+                    continue;
+                }
+                run = None;
+            }
             let leaf_key = leaf.as_ref().and_then(|(b, kind)| {
                 let arg = std::slice::from_ref(item);
                 match kind {
@@ -83000,19 +83054,68 @@ impl Interpreter {
         {
             return None;
         }
-        let cells = f.lean_cells_ref(code)?;
+        let cells = f.lean_cells_ref(code);
+        if cells.is_none() && !Self::binds_own_cells(f, code) {
+            return None;
+        }
         let snap_gen = self.lean_snapshot()?;
         // (A native caller's own caller may still wait on the pending list,
         // published by a builtin lane: the activation's first flush pushes
         // its shell, outermost first, as for any lean caller.)
         let nlocals = code.varnames.len();
         let locals = self.pooled_locals_from_args(positional, nlocals);
+        let Some(cells) = cells else {
+            return Some(self.run_lean_own_cells(f, code, locals, snap_gen));
+        };
         // SAFETY: `f` outlives the frame (the caller holds it across the
         // call), and `cells` is its lean cells handle.
         let mut frame = unsafe { self.lean_frame(f, code.clone(), locals, cells) };
         let result = self.run_frame_lean(&mut frame, snap_gen);
         self.retire_lean_frame(frame);
         Some(result)
+    }
+
+    /// Whether a lean activation of `f` running `code` takes fresh cells of
+    /// its own (see [`fresh_cells`]): the code has cell variables (a
+    /// callback a genexpr or a lambda in it closes over the parameters
+    /// of, say), over a closure of cells.
+    #[inline]
+    fn binds_own_cells(f: &PyFunction, code: &CodeObject) -> bool {
+        !code.cellvars.is_empty() && closure_cells_ok(f, code)
+    }
+
+    /// [`Self::try_call_lean`] of a body with cell variables (see
+    /// [`Self::binds_own_cells`]), its arguments bound in `locals`: they
+    /// move into fresh cells, which the frame borrows from here for the
+    /// activation, as it borrows a closure's from its function.
+    #[inline(never)]
+    fn run_lean_own_cells(
+        &mut self,
+        f: &Rc<PyFunction>,
+        code: &Rc<CodeObject>,
+        locals: Rc<RefCell<Vec<Object>>>,
+        snap_gen: u64,
+    ) -> Result<Object, RuntimeError> {
+        // SAFETY: the pool's storage, this activation's alone.
+        let cells = fresh_cells(f, code, unsafe { &mut *locals.as_ptr() });
+        // SAFETY: `f` outlives the frame, and `cells`' count is left for
+        // the frame's handle, which gives it back below.
+        let mut frame = unsafe { self.lean_frame(f, code.clone(), locals, &cells) };
+        std::mem::forget(cells);
+        let result = self.run_frame_lean(&mut frame, snap_gen);
+        // (The frame's handle, and not the one made above: a comprehension
+        // whose variable a function in it closes over puts a cell of its
+        // own in the vector, a new vector when something shares it.)
+        // SAFETY: a lean frame drops no cells.
+        let mut cells = unsafe { std::ptr::read(&raw const frame.cells) };
+        if !frame.locals.is_shared() {
+            // SAFETY: sole owner of the locals.
+            frame_slots::release_cells_and_locals(code, &mut cells, unsafe {
+                frame.locals.storage()
+            });
+        }
+        self.retire_lean_frame(frame);
+        result
     }
 
     /// [`Self::try_call_lean`] of `f` over exactly its positional
@@ -83127,10 +83230,12 @@ impl Interpreter {
         } else {
             f.lean_cells_ref(&keep.frame.code)
         };
-        let Some(cells) = cells else {
+        // (Cells of its own come once the arguments are bound.)
+        if cells.is_none() && !Self::binds_own_cells(f, &keep.frame.code) {
             self.lean_keep_store(keep);
             return Err(args);
-        };
+        }
+        let own = cells.is_none();
         {
             let frame: &mut Frame = &mut keep.frame;
             // SAFETY: the caller holds `f` across the call, and `cells` is
@@ -83140,7 +83245,6 @@ impl Interpreter {
             // with a slot (unbound) for each of the code's `total`
             // parameters.
             unsafe {
-                std::ptr::write(&raw mut frame.cells, borrowed_rc(cells));
                 std::ptr::write(&raw mut frame.globals, borrowed_rc(&f.globals));
                 std::ptr::write(&raw mut frame.builtins, borrowed_rc(&f.builtins));
                 let base = frame.locals.as_mut_ptr();
@@ -83154,6 +83258,12 @@ impl Interpreter {
                         base.add(N + k).write(d.clone());
                     }
                 }
+                // (Fresh cells are the frame's own until it is done.)
+                let cells = match cells {
+                    Some(cells) => borrowed_rc(cells),
+                    None => fresh_cells(f, &frame.code, &mut *frame.locals.shared().as_ptr()),
+                };
+                std::ptr::write(&raw mut frame.cells, cells);
             }
             // (As a fresh frame starts.)
             frame.pc = 0;
@@ -83175,7 +83285,26 @@ impl Interpreter {
             && frame.shell_cache.is_none()
             && frame.stack.is_empty()
             && !frame.locals.is_shared();
-        if plain {
+        if own {
+            // SAFETY: the count of the frame's own cells, taken back from
+            // its handle (which may hold another vector by now: see
+            // `run_lean_own_cells`), which nothing drops.
+            let mut own = unsafe { std::ptr::read(&raw const frame.cells) };
+            // Its cells and locals released as a frame's are.
+            if !frame.locals.is_shared() {
+                // SAFETY: sole owner.
+                let l = unsafe { &mut *frame.locals.shared().as_ptr() };
+                let n = l.len();
+                frame_slots::release_cells_and_locals(&frame.code, &mut own, l);
+                l.resize(n, Object::Unbound);
+            }
+            if plain {
+                keep.uses -= 1;
+                self.lean_keep_store(keep);
+            } else {
+                self.lean_keep_retire(keep);
+            }
+        } else if plain {
             // SAFETY: sole owner. Each slot is unbound before what it held
             // is released, the last first, as `release_locals` releases a
             // frame's.
@@ -83525,7 +83654,7 @@ impl Interpreter {
             && (!code_is_pure_leaf(code) || leaf_gave_up(code))
             && !code_forwards(code)
             && !code_reads_part(code)
-            && f.lean_cells_ref(code).is_some()
+            && (f.lean_cells_ref(code).is_some() || Self::binds_own_cells(f, code))
             && ext.dispatch_len > 0;
         let native = ext
             .frame_jit
@@ -83535,7 +83664,11 @@ impl Interpreter {
             ext.keep_wait.store(WAIT, Relaxed);
             return None;
         };
-        let cells = f.lean_cells_ref(code)?;
+        // (Written again before each activation, as the function's other
+        // handles.)
+        let cells = f
+            .lean_cells_ref(code)
+            .unwrap_or_else(|| crate::object::empty_cells_ref());
         let mut none: Vec<Object> = Vec::new();
         let locals = self.pooled_locals_from_args(&mut none, nlocals);
         // SAFETY: the handles borrowed from `f` here are written again

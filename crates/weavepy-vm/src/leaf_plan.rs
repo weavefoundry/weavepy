@@ -567,6 +567,54 @@ impl Op {
     }
 }
 
+/// A Python function's warm pure leaf, settled for a run of calls over one
+/// argument each between which no code runs (`list(map(f, xs))`, a sort's
+/// keys): see [`Interpreter::settled_leaf`]. Every call made
+/// [`Interpreter::leaf_fast_call`]'s checks and counted itself, some 180
+/// instructions, for an answer nothing between them could change.
+#[cfg(feature = "jit")]
+pub(crate) struct SettledLeaf<'f> {
+    f: &'f crate::object::PyFunction,
+    code: &'f CodeObject,
+    ext: &'f CodeConstObjects,
+    plan: &'f LeafPlan,
+    native: &'f jit::Native,
+    depth: usize,
+    done: u64,
+}
+
+#[cfg(feature = "jit")]
+impl SettledLeaf<'_> {
+    /// `f(v)`, or `None` with nothing done: this call, and any after it,
+    /// is [`Interpreter::leaf_fast_call`]'s.
+    #[inline]
+    pub(crate) fn call(&mut self, interp: &Interpreter, v: &Object) -> Option<Object> {
+        let parts = (self.code, self.ext, self.plan, self.f);
+        let args = [std::ptr::from_ref(v)];
+        let r = match jit::run_native::<false>(interp, self.native, parts, &args, self.depth)?? {
+            LeafRet::Borrowed(v) => to_object(v)?,
+            LeafRet::Owned(o) => o,
+        };
+        self.done += 1;
+        Some(r)
+    }
+}
+
+/// (The run's calls join the code's counts.)
+#[cfg(feature = "jit")]
+impl Drop for SettledLeaf<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.done > 0 {
+            self.code.jit_hint.note_leaf_hit();
+            let tries = self.ext.leaf_tries.load(Relaxed);
+            if (tries & 0xFFFF_FFFF) + self.done < u64::from(u32::MAX) {
+                self.ext.leaf_tries.store(tries + self.done, Relaxed);
+            }
+        }
+    }
+}
+
 impl Interpreter {
     /// Whether plan value `v` is the builtin `hash`.
     #[inline]
@@ -2151,6 +2199,51 @@ impl Interpreter {
             ext.leaf_tries.store(tries + bump, Relaxed);
         }
         Some(r)
+    }
+
+    /// [`Self::leaf_fast_call`] of `f` over one argument, settled for a
+    /// run of calls between which no code runs. `None` for a function that
+    /// path doesn't evaluate in its plan's native code.
+    #[cfg(feature = "jit")]
+    pub(crate) fn settled_leaf<'f>(
+        &self,
+        f: &'f crate::object::PyFunction,
+    ) -> Option<SettledLeaf<'f>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a function's code is only replaced under the GIL, by
+        // code, and none runs while the handle is in use.
+        let code = unsafe { &*f.code.as_ptr() };
+        if code.jit_hint.pure_leaf() != Some(true)
+            || code.arg_count != 1
+            || code.jit_hint.lean_entries() <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
+        {
+            return None;
+        }
+        let ext = crate::code_vm_ext_existing(code)?;
+        if ext.pure_leaf.load(Relaxed) != 2 || !matches!(ext.part_shape.get(), Some(None)) {
+            return None;
+        }
+        let plan = ext.leaf_plan.get()?.as_deref()?;
+        let native = plan.native[0].get()?.as_ref()?;
+        let tries = ext.leaf_tries.load(Relaxed);
+        let (bails, done) = (tries >> 32, tries & 0xFFFF_FFFF);
+        if plan.nargs != 1
+            || crate::leaf_arity(code) != 1
+            || (bails >= crate::LEAF_BAIL_LIMIT && bails > done)
+            || crate::trace::any_observers_active()
+            || !self.inline_calls_ok()
+        {
+            return None;
+        }
+        Some(SettledLeaf {
+            f,
+            code,
+            ext,
+            plan,
+            native,
+            depth: crate::recursion::current_depth(),
+            done: 0,
+        })
     }
 
     /// [`Self::leaf_fast_call`] of a pure leaf of the tiny `shape` (6 or

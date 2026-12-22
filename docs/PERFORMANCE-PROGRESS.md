@@ -8421,6 +8421,46 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 132 (2026-12-21) is about `sqlite3` and more callbacks. A
+    `sqlite3.Row` kept its values behind a handle in a global table, and
+    each read went through a Python-level attribute; the row now holds
+    them itself. `row[0]` takes 533 instructions where it took 4,474
+    (CPython 3.14's 384), `row["name"]` 692 where it took 5,106 (599),
+    `tuple(row)` 1,000 where it took 7,936 (847) and `dict(row)` 3,680
+    where it took 15,140 (3,186).
+  - A cursor's `__del__` runs no code, so a dropped cursor is let go of
+    where its last reference goes, where it was queued for the next safe
+    point: `cx.cursor()` takes 2,517 instructions where it took 10,187
+    (1,670). The statement of a cursor dropped with rows left goes back to
+    the connection's cache, where `cx.execute(q).fetchone()` prepared its
+    query again each time (8,087 where it took 11,597, against 11,015). A
+    statement remembers its columns' description until the schema changes,
+    and a connection that only its own thread can use opens without
+    SQLite's own locks.
+  - Two threads waiting for one another's database lock could stop the
+    whole program for the length of the timeout: SQLite's busy handler
+    slept with the GIL held. The sleep releases it now, and only the
+    sleep, so a statement that never waits pays nothing for it.
+  - A callback with cell variables (`lambda x: any(c == x for c in cs)`)
+    runs in the kept activation of batch 130, with fresh cells for each
+    call: `filter` over that one takes 5,215 instructions an item where it
+    took 7,426 (3,168), `map` over a function with a generator expression
+    3,433 where it took 5,626 (2,193), and a sort whose `__lt__` has one
+    2,902 a comparison where it took 5,566 (1,803).
+  - A plain expression mapped, filtered or sorted by over a list is looked
+    at once for the run, where each item asked again whether its function
+    was still a leaf, untraced and compiled. Each method call in one
+    remembers the built-in method it found, by the receiver's type, and
+    each call of a built-in function its callee; a class's string constant
+    read through an instance (`self.prefix`) is remembered under the
+    class's version; and a lambda that reads one attribute, or gives a
+    tuple of scalars, has a lane in `filter`, `min` and `max` as it had in
+    `map` and `sorted`. In instructions an item: `map` with `s.lower()`
+    998 where it took 1,386 (868), with `s.startswith("a")` 701 where it
+    took 1,224 (774) and with `s.strip()` 1,378 where it took 1,963
+    (1,121); `filter` with `p.n` 448 where it took 925 (567); `sorted`
+    with `s.startswith("a")` 752 where it took 1,330 (771); and `max` with
+    `(p.y, p.x)` 1,309 where it took 2,207 (1,074).
   - Batch 131 (2026-12-21) starts with Python callables that aren't plain
     functions. `map` with a bound method, or with an instance whose class
     defines `__call__`, takes the kept activation of batch 130, as do the

@@ -90,6 +90,8 @@ pub(super) struct Native {
     _globals: Vec<Box<GlobalCache>>,
     #[allow(clippy::vec_box)]
     _methods: Vec<Box<MethodCache>>,
+    #[allow(clippy::vec_box)]
+    _calls: Vec<Box<CallCache>>,
 }
 
 /// An attribute site's split-field positions by receiver class version:
@@ -105,6 +107,77 @@ pub(super) struct FieldCache {
     entries: [std::cell::Cell<(u64, u32)>; 4],
     layouts: [std::cell::Cell<usize>; 4],
     next: std::cell::Cell<u8>,
+    texts: [std::cell::OnceCell<ClassText>; 4],
+}
+
+/// A class's string constant an attribute site read through an instance
+/// (`self.prefix`), under the class's version: the value, how many of the
+/// class's shared names come before its name (see [`MethodCache`]), and
+/// those names. Set once and never replaced, so an evaluation may borrow
+/// it.
+struct ClassText {
+    ver: u64,
+    limit: usize,
+    keys: usize,
+    value: Object,
+}
+
+impl FieldCache {
+    /// The site's string constant for `inst`'s class, when `inst` can't
+    /// shadow it.
+    #[inline]
+    fn text(&self, inst: &crate::types::PyInstance, ver: crate::types::Peeked) -> Option<&Object> {
+        for e in &self.texts {
+            let e = e.get()?;
+            if e.ver == ver {
+                // SAFETY: a read that runs no code.
+                let split = unsafe { inst.dict.split_cell().peek() }?;
+                let (keys, n) = split.keys_and_len();
+                let clear =
+                    inst.dict.published().is_none() && (n == 0 || (keys == e.keys && n <= e.limit));
+                return clear.then_some(&e.value);
+            }
+        }
+        None
+    }
+
+    /// Remember `value`, read by the general path for `inst`'s class.
+    #[cold]
+    fn note_text(
+        &self,
+        inst: &crate::types::PyInstance,
+        ext: &CodeConstObjects,
+        i: usize,
+        value: &Object,
+    ) {
+        let cls = inst.cls_raw();
+        // (Read as a memo of the class's data: a store to it moves on.)
+        let ver = cls.attr_version.get();
+        let (Some(Object::Str(n)), Some(&hash)) = (ext.name_objs.get(i), ext.name_hashes.get(i))
+        else {
+            return;
+        };
+        if ver == 0 || !matches!(value, Object::Str(_)) {
+            return;
+        }
+        // SAFETY: a read that runs no code.
+        let Some(split) = (unsafe { inst.dict.split_cell().peek() }) else {
+            return;
+        };
+        let (keys, n_held) = split.keys_and_len();
+        if n_held == 0 || keys == 0 {
+            return;
+        }
+        let limit = cls.shared_keys.get().map_or(0, |k| k.names_before(n, hash));
+        if let Some(free) = self.texts.iter().find(|e| e.get().is_none()) {
+            let _ = free.set(ClassText {
+                ver,
+                limit,
+                keys,
+                value: value.clone(),
+            });
+        }
+    }
 }
 
 /// A global site's value as register words, with the globals stamp it
@@ -158,8 +231,9 @@ const CLASS_ATTR_SCALARS: [(u64, u64); 4] = [
 /// method's name, so an instance holding no more fields than that can't
 /// shadow it; for a class receiver, its version and the function called
 /// with an empty self slot. Versions are process-unique (one class in one
-/// state), so an equal one means the same resolution.
-#[derive(Default)]
+/// state), so an equal one means the same resolution. For a built-in
+/// type's value (`s.lower()`), its tag byte and the method's body, which
+/// `bi_held` keeps alive.
 #[repr(C)]
 pub(super) struct MethodCache {
     inst_ver: std::cell::Cell<u64>,
@@ -167,8 +241,54 @@ pub(super) struct MethodCache {
     inst_limit: std::cell::Cell<u64>,
     type_ver: std::cell::Cell<u64>,
     type_func: std::cell::Cell<u64>,
+    bi_func: std::cell::Cell<u64>,
+    /// (Past any byte while unset.)
+    bi_tag: std::cell::Cell<u32>,
+    bi_held: std::cell::Cell<Option<Rc<crate::object::BuiltinFn>>>,
 }
 
+impl MethodCache {
+    fn new() -> MethodCache {
+        let zero = || std::cell::Cell::new(0);
+        MethodCache {
+            inst_ver: zero(),
+            inst_func: zero(),
+            inst_limit: zero(),
+            type_ver: zero(),
+            type_func: zero(),
+            bi_func: zero(),
+            bi_tag: std::cell::Cell::new(u32::MAX),
+            bi_held: std::cell::Cell::new(None),
+        }
+    }
+}
+
+/// The builtin a call site last called through the general lookup of its
+/// leaf kind (`Interpreter::leaf_pure_builtin`), and that kind: the next
+/// call of the same one goes straight to it.
+#[derive(Default)]
+pub(super) struct CallCache {
+    b: std::cell::Cell<usize>,
+    kind: std::cell::Cell<Option<crate::LeafKind>>,
+    held: std::cell::Cell<Option<Rc<crate::object::BuiltinFn>>>,
+}
+
+/// A count on the builtin at `b`.
+///
+/// # Safety
+///
+/// `b` is a live builtin's `Rc` allocation (as every builtin function
+/// value's is).
+unsafe fn held_builtin(b: *const crate::object::BuiltinFn) -> Rc<crate::object::BuiltinFn> {
+    // SAFETY: the caller's contract; the count taken is the handle's.
+    unsafe {
+        Rc::increment_strong_count(b);
+        Rc::from_raw(b)
+    }
+}
+
+const MC_BI_FUNC: i32 = std::mem::offset_of!(MethodCache, bi_func) as i32;
+const MC_BI_TAG: i32 = std::mem::offset_of!(MethodCache, bi_tag) as i32;
 const MC_INST_VER: i32 = std::mem::offset_of!(MethodCache, inst_ver) as i32;
 const MC_INST_FUNC: i32 = std::mem::offset_of!(MethodCache, inst_func) as i32;
 const MC_INST_LIMIT: i32 = std::mem::offset_of!(MethodCache, inst_limit) as i32;
@@ -355,6 +475,18 @@ pub(super) fn run_compiled<const EFFECT: bool>(
 ) -> Option<Option<LeafRet>> {
     let native = plan.native[usize::from(EFFECT)].get()?.as_ref()?;
     enter::<EFFECT>(interp, native, (code, ext, plan, f), args, 0, depth)
+}
+
+/// [`run_compiled`] of code already found (see [`super::SettledLeaf`]).
+#[inline(always)]
+pub(super) fn run_native<const EFFECT: bool>(
+    interp: &Interpreter,
+    native: &Native,
+    parts: (&CodeObject, &CodeConstObjects, &LeafPlan, &PyFunction),
+    args: &[*const Object],
+    depth: usize,
+) -> Option<Option<LeafRet>> {
+    enter::<EFFECT>(interp, native, parts, args, 0, depth)
 }
 
 /// One evaluation of `native` (see [`run`]), at recursion depth `depth`.
@@ -677,6 +809,10 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
                 break;
             }
         }
+        if let Some(v) = cache.text(inst, ver) {
+            c.put(V::R(v));
+            return 0;
+        }
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
         let pc = pc_name & 0xffff;
@@ -729,6 +865,7 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         if let Some(v) =
             Interpreter::leaf_class_value_via(ext, code, inst, pc_name & 0xffff, pc_name >> 16)
         {
+            cache.note_text(inst, ext, (pc_name >> 16) as usize, &v);
             return match c.owned.own(v) {
                 Some(v) => {
                     c.put(v);
@@ -848,6 +985,15 @@ unsafe extern "C" fn h_method(
         (V::Fn(fp), Object::Type(cls)) if matches!(recv, V::Null) => {
             cache.type_ver.set(cls.attr_version.stamp());
             cache.type_func.set(fp as u64);
+        }
+        (V::Bi(b), _) => {
+            // SAFETY: the site's slot holds the method's body; and an
+            // object's first byte is its tag (as native code reads it).
+            unsafe {
+                cache.bi_held.set(Some(held_builtin(b)));
+                cache.bi_func.set(b as u64);
+                cache.bi_tag.set(u32::from(*(p as *const u8)));
+            }
         }
         _ => {}
     }
@@ -1357,6 +1503,36 @@ unsafe extern "C" fn h_store_item(
     )
 }
 
+/// Borrowed copies in `copies` of the `n` call arguments from register
+/// `first` on (scalars made as objects, which have no drop glue): never
+/// dropped, so no reference moves. `None` for a register that holds no
+/// argument.
+///
+/// # Safety
+///
+/// Each register `reg` reads names a live object, or holds a scalar.
+#[inline(always)]
+unsafe fn call_args<'a>(
+    reg: &impl Fn(usize) -> V,
+    first: usize,
+    n: usize,
+    copies: &'a mut [std::mem::MaybeUninit<Object>; 8],
+) -> Option<&'a [Object]> {
+    for (k, slot) in copies.iter_mut().enumerate().take(n) {
+        slot.write(match reg(first + k) {
+            // SAFETY: the caller's contract; the copy is never dropped.
+            V::R(p) => unsafe { std::ptr::read(p) },
+            V::I(i) => Object::Int(i),
+            V::F(x) => Object::Float(x),
+            V::B(b) => Object::Bool(b),
+            V::N => Object::None,
+            V::Fn(_) | V::Bi(_) | V::Null => return None,
+        });
+    }
+    // SAFETY: the first `n` copies were written.
+    Some(unsafe { std::slice::from_raw_parts(copies.as_ptr().cast::<Object>(), n) })
+}
+
 /// A leaf call at `pc` of frame `fr` (at in-line `depth`) on the registers
 /// whose words start at `w`: the callee, its self slot, then `argc`
 /// arguments. A pure-leaf Python callee is evaluated one level down
@@ -1368,9 +1544,11 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     w: *const u64,
     argc_depth: u32,
     pc: u32,
+    site: *const CallCache,
 ) -> u32 {
-    // SAFETY: called by native code with its context and a live frame.
-    let (c, (code, _, _)) = unsafe { (cx(ctx), (*fr).parts()) };
+    // SAFETY: called by native code with its context, a live frame and
+    // the site's cache.
+    let (c, (code, _, _), site) = unsafe { (cx(ctx), (*fr).parts(), &*site) };
     let (argc, depth) = (argc_depth & 0xff, (argc_depth >> 8) as u8);
     let nest = c.nest + depth;
     // Only while no store is buffered (the callee would not see one).
@@ -1383,6 +1561,38 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     let n = argc as usize + 2 - first;
     if n > 8 {
         return 1;
+    }
+    // The builtin this site called last (`s.lower()`, `round(x, 2)`):
+    // straight to its body. One it declines is looked up again below, to
+    // the same end.
+    let bi = match reg(0) {
+        V::Bi(b) => b,
+        // SAFETY: as `norm`.
+        V::R(p) => match unsafe { &*p } {
+            Object::Builtin(b) => Rc::as_ptr(b),
+            _ => std::ptr::null(),
+        },
+        _ => std::ptr::null(),
+    };
+    if let (true, Some(kind)) = (
+        !bi.is_null() && site.b.get() == bi as usize,
+        site.kind.get(),
+    ) {
+        let mut copies = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        // SAFETY: the registers' values, as below.
+        let Some(args) = (unsafe { call_args(&reg, first, n, &mut copies) }) else {
+            return 1;
+        };
+        // SAFETY: the site holds the builtin.
+        if let Some(r) = c.interp.leaf_pure_builtin_as(kind, unsafe { &*bi }, args) {
+            return match c.owned.own(r) {
+                Some(v) => {
+                    c.put(v);
+                    0
+                }
+                None => 1,
+            };
+        }
     }
     // (A builtin type's pure constructor half, as the plan's interpreter
     // calls it: `list(self.items)`, `str(n)`; a plain class whose
@@ -1477,20 +1687,10 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         // made as objects, which have no drop glue): never dropped, so no
         // reference moves.
         let mut copies = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
-        for (k, slot) in copies.iter_mut().enumerate().take(n) {
-            slot.write(match reg(first + k) {
-                // SAFETY: the register names a live object; the copy is
-                // never dropped.
-                V::R(p) => unsafe { std::ptr::read(p) },
-                V::I(i) => Object::Int(i),
-                V::F(x) => Object::Float(x),
-                V::B(b) => Object::Bool(b),
-                V::N => Object::None,
-                V::Fn(_) | V::Bi(_) | V::Null => return 1,
-            });
-        }
-        // SAFETY: the first `n` copies were written.
-        let args = unsafe { std::slice::from_raw_parts(copies.as_ptr().cast::<Object>(), n) };
+        // SAFETY: the registers name live objects.
+        let Some(args) = (unsafe { call_args(&reg, first, n, &mut copies) }) else {
+            return 1;
+        };
         let r = match (native, ctor) {
             // (`isinstance(other, C)`, an `__eq__`'s first test: straight to
             // the check, past the method slot and kind lookups.)
@@ -1504,7 +1704,20 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                 .is_dict_get_fn(b)
                 .then(|| Interpreter::leaf_dict_get_fast(args))
                 .flatten()
-                .or_else(|| c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)),
+                .or_else(|| {
+                    let r = c.interp.leaf_pure_builtin(code, pc as usize, b, rc, args)?;
+                    // (Remembered for the next call here.)
+                    if !c.interp.is_dict_get_fn(b) && site.b.get() != b as usize {
+                        let slot = crate::code_method_slot(code, pc);
+                        if let Some(kind) = slot.and_then(|s| s.get_leaf_ptr(b)) {
+                            // SAFETY: the call's own live builtin.
+                            site.held.set(Some(unsafe { held_builtin(b) }));
+                            site.kind.set(Some(kind));
+                            site.b.set(b as usize);
+                        }
+                    }
+                    Some(r)
+                }),
             // (An iterator something else sees is never stepped: the
             // evaluation could still decline, and the ordinary call would
             // find it stepped.)
@@ -1668,6 +1881,7 @@ fn compile_with(
             fields: Vec::new(),
             globals: Vec::new(),
             methods: Vec::new(),
+            calls: Vec::new(),
         };
         let done = lower.lower(code, ext, plan, f);
         let Lower {
@@ -1678,14 +1892,15 @@ fn compile_with(
             fields,
             globals,
             methods,
+            calls,
             ..
         } = lower;
         done.map(|()| {
             b.finalize();
-            (depth, frames, keep, fields, globals, methods)
+            (depth, frames, keep, fields, globals, methods, calls)
         })
     };
-    let Some((depth, frames, keep, fields, globals, methods)) = lowered else {
+    let Some((depth, frames, keep, fields, globals, methods, calls)) = lowered else {
         // An unfinished function leaves the builder's state behind.
         engine.release();
         return None;
@@ -1713,6 +1928,7 @@ fn compile_with(
         _fields: fields,
         _globals: globals,
         _methods: methods,
+        _calls: calls,
     })
 }
 
@@ -1768,6 +1984,8 @@ struct Lower<'b> {
     globals: Vec<Box<GlobalCache>>,
     #[allow(clippy::vec_box)]
     methods: Vec<Box<MethodCache>>,
+    #[allow(clippy::vec_box)]
+    calls: Vec<Box<CallCache>>,
 }
 
 impl Lower<'_> {
@@ -1993,8 +2211,9 @@ impl Lower<'_> {
     /// instance whose class has the cached version and that holds none of
     /// the class's names from the method's on (in its split values over
     /// the class's names, with no dictionary of its own), or a class with
-    /// the cached version. Jumps to `done` with the function's and the
-    /// self slot's words, or to `slow`.
+    /// the cached version, or a value with the cached built-in type's
+    /// tag. Jumps to `done` with the function's and the self slot's words,
+    /// or to `slow`.
     fn inline_method(
         &mut self,
         l: &weavepy_jit::ObjLayout,
@@ -2017,6 +2236,20 @@ impl Lower<'_> {
         let inst_b = self.b.create_block();
         let other = self.b.create_block();
         self.b.ins().brif(is_inst, inst_b, &[], other, &[]);
+        // A built-in type's value.
+        self.b.switch_to_block(other);
+        let bi_tag = self.b.ins().load(types::I32, f, at, MC_BI_TAG);
+        let is_bi = self.b.ins().icmp(IntCC::Equal, otag, bi_tag);
+        let bi_b = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.ins().brif(is_bi, bi_b, &[], other, &[]);
+        self.b.switch_to_block(bi_b);
+        let func = self.b.ins().load(types::I64, f, at, MC_BI_FUNC);
+        let tb = self.b.ins().iconst(types::I64, T_BI as i64);
+        let tr = self.b.ins().iconst(types::I64, T_R as i64);
+        self.b
+            .ins()
+            .jump(done, &[tb.into(), func.into(), tr.into(), p.into()]);
         // A class: its version.
         self.b.switch_to_block(other);
         let is_type = self
@@ -2731,7 +2964,7 @@ impl Lower<'_> {
                     return Some(false);
                 };
                 let (t, p) = self.get(fl, src);
-                let cache = Box::<MethodCache>::default();
+                let cache = Box::new(MethodCache::new());
                 let cache_at = std::ptr::from_ref(&*cache) as i64;
                 self.methods.push(cache);
                 let done = self.b.create_block();
@@ -3522,7 +3755,13 @@ impl Lower<'_> {
         } else {
             h_call::<false> as *const () as usize
         };
-        let st = self.call(addr, &[self.ctx, fl.fr, w, ad, pc]);
+        let site = Box::<CallCache>::default();
+        let site_v = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref(&*site) as i64);
+        self.calls.push(site);
+        let st = self.call(addr, &[self.ctx, fl.fr, w, ad, pc, site_v]);
         self.check(st);
         self.set_out(fl, at, 0);
         self.b.ins().jump(cont, &[]);

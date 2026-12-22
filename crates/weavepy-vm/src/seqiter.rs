@@ -637,6 +637,7 @@ impl Interpreter {
                 // could store to a getter's or partial's fields.)
                 enum Step {
                     Fast(crate::leaf_builtins::Fast),
+                    Part(PartRead),
                     How(MapCall),
                     Partial(Rc<BuiltinFn>, LeafKind, Vec<Object>),
                     PyPartial(Object, Vec<Object>),
@@ -644,8 +645,13 @@ impl Interpreter {
                 }
                 let step = match self.map_call_of(&func) {
                     Some(MapCall::Leaf(LeafKind::Fast(f), _)) => Step::Fast(f),
+                    Some(MapCall::Part(shape)) => Step::Part(PartRead::new(shape)),
                     Some(how) => Step::How(how),
                     None => match &func {
+                        Object::Function(f) => match crate::lambda_part(f) {
+                            Some(shape) => Step::Part(PartRead::new(shape)),
+                            None => Step::Pure,
+                        },
                         Object::Instance(inst) if Self::is_plain_partial(inst) => {
                             crate::stdlib::functools_mod::with_partial_call(inst, |f, args, kw| {
                                 (kw.is_empty() && args.len() < 8)
@@ -665,9 +671,14 @@ impl Interpreter {
                 };
                 let mut step = step;
                 let taken = out.len();
+                #[cfg(feature = "jit")]
+                if let (Step::Pure, Object::Function(f)) = (&step, &func) {
+                    self.settled_leaf_drain(f, &c, out);
+                }
                 while let Some(v) = cursor_peek(&c) {
                     let r = match &mut step {
                         Step::Fast(f) => f(std::slice::from_ref(&v)).and_then(Result::ok),
+                        Step::Part(part) => part.read(&v),
                         Step::How(how) => self.map_call_apply(how, &v),
                         Step::Partial(b, kind, all) => {
                             all.push(v.clone());
@@ -815,6 +826,70 @@ impl Interpreter {
             }
         }
         cursor_end_quietly(src).map(|_| Ok(true))
+    }
+
+    /// `f` over the items of the plain cursor `c`, each result pushed on
+    /// `out`, for as long as `f` is a warm pure leaf that takes them and
+    /// `c` has them ready: nothing in it runs code, so `f` is looked at
+    /// once (see [`crate::leaf_plan::SettledLeaf`]). The first item it
+    /// declines, and the end, are the caller's.
+    #[cfg(feature = "jit")]
+    fn settled_leaf_drain(
+        &self,
+        f: &crate::object::PyFunction,
+        c: &Rc<RefCell<PyIterator>>,
+        out: &mut Vec<Object>,
+    ) {
+        let Some(mut run) = self.settled_leaf(f) else {
+            return;
+        };
+        while let Some(v) = cursor_peek(c) {
+            let Some(r) = run.call(self, &v) else {
+                return;
+            };
+            if cursor_advance(c).is_none() {
+                return;
+            }
+            drop(v);
+            out.push(r);
+        }
+    }
+
+    /// [`Self::settled_leaf_drain`] of a filter's predicate `f` (or of a
+    /// lambda that reads one part of its item): each item whose result is
+    /// true pushed on `out`. The first item `f` declines, or whose
+    /// result's truth could run code, is the caller's.
+    #[cfg(feature = "jit")]
+    fn settled_filter_drain(
+        &self,
+        f: &crate::object::PyFunction,
+        c: &Rc<RefCell<PyIterator>>,
+        out: &mut Vec<Object>,
+    ) {
+        let mut run = self.settled_leaf(f);
+        let mut part = match run {
+            Some(_) => None,
+            None => match crate::lambda_part(f) {
+                Some(shape) => Some(PartRead::new(shape)),
+                None => return,
+            },
+        };
+        while let Some(v) = cursor_peek(c) {
+            let r = match (&mut run, &mut part) {
+                (Some(run), _) => run.call(self, &v),
+                (None, Some(part)) => part.read(&v),
+                (None, None) => None,
+            };
+            let Some(keep) = r.and_then(|r| scalar_truth(&r)) else {
+                return;
+            };
+            if cursor_advance(c).is_none() {
+                return;
+            }
+            if keep {
+                out.push(v);
+            }
+        }
     }
 
     /// `func` as a `map`'s callback of one argument settled once for a
@@ -1490,6 +1565,10 @@ impl Interpreter {
                     }
                 }
             }
+            #[cfg(feature = "jit")]
+            if let (Object::Function(f), Object::Iter(c)) = (&func, &source) {
+                self.settled_filter_drain(f, c, out);
+            }
             loop {
                 match self.filter_next(&func, &source, globals) {
                     Ok(Some(v)) => out.push(v),
@@ -1853,6 +1932,9 @@ impl Interpreter {
         // any more) the general callback's lanes.
         #[cfg(feature = "jit")]
         if let Object::Function(f) = &func {
+            if let Object::Iter(c) = &source {
+                self.settled_leaf_drain(f, c, out);
+            }
             loop {
                 let v = match self.seq_step_source(&source, globals) {
                     Ok(Some(v)) => v,
@@ -2362,6 +2444,13 @@ impl Interpreter {
         // step's to find.
         #[cfg(feature = "jit")]
         if let (Object::Function(f), Object::Iter(it)) = (func, source) {
+            // (Settled once, while the predicate and its result's truth run
+            // no code.)
+            let mut run = self.settled_leaf(f);
+            let mut part = match run {
+                Some(_) => None,
+                None => crate::lambda_part(f).map(PartRead::new),
+            };
             loop {
                 let item = {
                     // SAFETY: the view ends with this block, ahead of
@@ -2375,6 +2464,24 @@ impl Interpreter {
                     cursor.pure_skip();
                     item
                 };
+                if let Some(leaf) = &mut run {
+                    if let Some(keep) = leaf.call(self, &item).and_then(|r| scalar_truth(&r)) {
+                        if keep {
+                            return Ok(Some(item));
+                        }
+                        continue;
+                    }
+                    run = None;
+                }
+                if let Some(read) = &mut part {
+                    if let Some(keep) = read.read(&item).and_then(|r| scalar_truth(&r)) {
+                        if keep {
+                            return Ok(Some(item));
+                        }
+                        continue;
+                    }
+                    part = None;
+                }
                 let keep = match self.leaf_fast_call(f, None, std::slice::from_ref(&item), true) {
                     Some(Some(r)) => match scalar_truth(&r) {
                         Some(keep) => keep,
@@ -9210,6 +9317,50 @@ fn attr_field_place(v: &Object, name: &str) -> Option<(Rc<TypeObject>, u64, usiz
     Some((cls, ver, idx))
 }
 
+/// One part of each item of a run (see [`crate::part_value`]), an
+/// attribute's place among the names its class shares remembered from item
+/// to item (see [`attr_field_place`]).
+pub(crate) struct PartRead {
+    shape: crate::PartShape,
+    place: Option<(Rc<TypeObject>, u64, usize)>,
+    /// Whether an item was read already (a run of one learns no place).
+    again: bool,
+}
+
+impl PartRead {
+    pub(crate) fn new(shape: crate::PartShape) -> PartRead {
+        PartRead {
+            shape,
+            place: None,
+            again: false,
+        }
+    }
+
+    /// `v`'s part; `None` for one the full call must read.
+    #[inline]
+    pub(crate) fn read(&mut self, v: &Object) -> Option<Object> {
+        if let (Object::Instance(i), Some((cls, ver, idx))) = (v, &self.place) {
+            if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
+                && cls.attr_version.peek() == *ver
+                && i.native.get().is_none()
+            {
+                // SAFETY: a read that runs no code, the value cloned out
+                // at once.
+                if let Some(v) = unsafe { i.split_field(*idx) } {
+                    return Some(crate::clone_hot(v));
+                }
+            }
+        }
+        let r = crate::part_value(&self.shape, v)?;
+        if let crate::PartShape::Attr(Object::Str(name)) = &self.shape {
+            if std::mem::replace(&mut self.again, true) && placed_miss(self.place.as_ref(), v) {
+                self.place = attr_field_place(v, name);
+            }
+        }
+        Some(r)
+    }
+}
+
 pub(crate) fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Object>> {
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: published by the enclosing VM frame on this thread; only its
@@ -10613,6 +10764,8 @@ fn scalar_truth(v: &Object) -> Option<bool> {
         Object::None => false,
         Object::Float(f) => *f != 0.0,
         Object::Str(s) => !s.is_empty(),
+        Object::Tuple(t) => !t.is_empty(),
+        Object::Bytes(b) => !b.is_empty(),
         _ => return None,
     })
 }

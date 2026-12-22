@@ -148,10 +148,11 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
                     .is_ok_and(|cls| cls.instances_need_finalize())
             }
             // An asyncio future with nothing to log needs no `__del__`, nor
-            // does a closed socket or a poll object (its registration
-            // dropped here).
+            // does a closed socket, a poll object or a database cursor
+            // (its registration dropped here).
             && !crate::stdlib::asyncio_mod::finalizer_is_noop(&inst)
             && !crate::stdlib::socket_mod::finalizer_is_noop(&inst)
+            && !crate::stdlib::sqlite3_native::cursor_released(&inst)
             && !poll_released(&inst);
         if owes {
             try_push_pending_finalizer(Object::Instance(Rc::from_arc(inst)));
