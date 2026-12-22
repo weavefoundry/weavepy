@@ -3024,6 +3024,27 @@ fn task_get_name(args: &[Object]) -> Result<Object, RuntimeError> {
     })
 }
 
+/// `asyncio.current_task().get_name()`, `None` where either raises (no
+/// running loop, or no task), for a log record; no answer for a task whose
+/// class has a `get_name` of its own.
+pub(crate) fn running_task_name() -> Option<Object> {
+    if matches!(running_loop(), Object::None) {
+        return Some(Object::None);
+    }
+    let task = THREAD_TASK.with(|slot| slot.lock().task.clone());
+    match &task {
+        Object::None => Some(Object::None),
+        Object::Instance(inst) => {
+            if !matches!(inst.cls_raw().lookup("get_name"), Some(Object::Builtin(b)) if b.name == "get_name")
+            {
+                return None;
+            }
+            task_get_name(&[task]).ok()
+        }
+        _ => None,
+    }
+}
+
 fn task_set_name(args: &[Object]) -> Result<Object, RuntimeError> {
     let (_inst, st) = state_of(args)?;
     let value = args

@@ -442,17 +442,37 @@ impl JitHint {
     #[must_use]
     pub fn pure_leaf(&self) -> Option<bool> {
         match self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) {
-            1 | 3 => Some(false),
+            1 | 3..=5 => Some(false),
             2 => Some(true),
             _ => None,
         }
+    }
+
+    /// Whether the VM decided that one of the code's paths, not all of
+    /// them, evaluates as a pure leaf does (a `__hash__` that returns the
+    /// hash it stored, and works it out and stores it when it hasn't).
+    #[must_use]
+    pub fn part_leaf(&self) -> bool {
+        self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) >= 4
+    }
+
+    /// Record that a code neither pure nor (without `effect`) an effect
+    /// leaf has a pure path (see [`Self::part_leaf`]).
+    pub fn set_part_leaf(&self, effect: bool) {
+        self.pure_leaf.store(
+            if effect { 5 } else { 4 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Whether the VM decided the code is an *effect leaf*: a pure leaf
     /// but for attribute stores (never a pure leaf itself).
     #[must_use]
     pub fn effect_leaf(&self) -> bool {
-        self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) == 3
+        matches!(
+            self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed),
+            3 | 5
+        )
     }
 
     /// Record an effect-leaf verdict (see [`Self::effect_leaf`]).
@@ -470,7 +490,10 @@ impl JitHint {
         let n = self.leaf_misses.load(Relaxed).saturating_add(1);
         self.leaf_misses.store(n, Relaxed);
         if n >= 64 {
-            self.pure_leaf.store(1, Relaxed);
+            // (A code with a pure path keeps that verdict, whose
+            // evaluations count their own misses.)
+            let part = self.pure_leaf.load(Relaxed) >= 4;
+            self.pure_leaf.store(if part { 4 } else { 1 }, Relaxed);
         }
     }
 

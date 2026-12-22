@@ -1199,7 +1199,8 @@ fn float_to_timestamp(f: f64) -> Result<i64, RuntimeError> {
             "timestamp out of range for platform time_t",
         ));
     }
-    Ok(f as i64)
+    // (Rounded down, as `_PyTime_ROUND_FLOOR` does: `-1.5` is in second -2.)
+    Ok(f.floor() as i64)
 }
 
 #[cfg(not(unix))]
@@ -1320,6 +1321,52 @@ fn time_localtime(args: &[Object]) -> Result<Object, RuntimeError> {
     #[cfg(not(unix))]
     {
         Ok(struct_time_from_local(local_from_timestamp(secs)?))
+    }
+}
+
+/// The year, month, day, hour, minute and second of the time `secs`, in
+/// UTC or as `time.localtime` gives it.
+pub(crate) fn civil_fields(secs: i64, utc: bool) -> Option<[i64; 6]> {
+    if utc {
+        let dt = utc_from_timestamp(secs).ok()?;
+        return Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ]);
+    }
+    #[cfg(unix)]
+    {
+        let t: libc::time_t = secs as libc::time_t;
+        // SAFETY: an all-zero `tm` is a valid one, and `localtime_r`
+        // fills it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() {
+            return None;
+        }
+        Some([
+            i64::from(tm.tm_year) + 1900,
+            i64::from(tm.tm_mon) + 1,
+            i64::from(tm.tm_mday),
+            i64::from(tm.tm_hour),
+            i64::from(tm.tm_min),
+            i64::from(tm.tm_sec),
+        ])
+    }
+    #[cfg(not(unix))]
+    {
+        let dt = local_from_timestamp(secs).ok()?;
+        Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ])
     }
 }
 

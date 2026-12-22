@@ -3676,10 +3676,11 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
         // An operand only the comparison held dies with it, and what it
         // owned may have a finalizer: that runs before the next
         // instruction.
-        let answered = |r: bool| {
-            if (*(*st).maybe_dead).get() {
+        let sp: *mut State = st;
+        let answered = move |r: bool| {
+            if (*(*sp).maybe_dead).get() {
                 at.write(Object::Bool(r));
-                return left_marked(st, s.pc, s.slot as usize + 1);
+                return left_marked(sp, s.pc, s.slot as usize + 1);
             }
             u32::from(r)
         };
@@ -3710,7 +3711,7 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                     return answered(matches!(kind, CompareKind::NotEq));
                 }
                 if !s.direct.is_null() && !(*st).sw.is_null() {
-                    let r = compare_method(&mut *st, s, f);
+                    let r = compare_method(&mut *st, s, f, false);
                     if r != CALL_DECLINED {
                         return r;
                     }
@@ -3745,6 +3746,18 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 if r <= 1 {
                     return answered(r != 0);
                 }
+                // Any other such `__eq__` with native code, called
+                // directly, its answer inverted as it lands.
+                if !s.direct.is_null() && !(*st).sw.is_null() && Interpreter::ne_inverts_eq(&*at) {
+                    if let Some(f) =
+                        Interpreter::compare_instance_dunder(&*at, &*at.add(1), CompareKind::Eq)
+                    {
+                        let r = compare_method(&mut *st, s, f, true);
+                        if r != CALL_DECLINED {
+                            return r;
+                        }
+                    }
+                }
             }
         }
         let r = h_compare_bool(at, s.arg);
@@ -3777,8 +3790,88 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 return answered(r);
             }
         }
+        // Two tuples, lists or dicts whose items take Python code to
+        // compare (`self.args == other.args` of an expression tree): the
+        // comparison run here, as a builtin's call runs its body.
+        if matches!(kind, CompareKind::Eq | CompareKind::NotEq)
+            && !s.direct.is_null()
+            && !(*st).sw.is_null()
+            && holds_items(&*at, &*at.add(1))
+        {
+            let slot = s.slot as usize;
+            at.add(2).write(at.add(1).read());
+            at.add(1).write(at.read());
+            at.write(Object::None);
+            let f = op_builtin(if matches!(kind, CompareKind::Eq) {
+                HereOp::Eq
+            } else {
+                HereOp::Ne
+            });
+            let r = native_body_here(&mut *st, s.pc as usize, slot, slot + 3, f, false);
+            return match &*at {
+                Object::Bool(b) if r == 0 => answered(*b),
+                _ => r,
+            };
+        }
         left(st, s.pc, s.last, s.slot as usize + 2)
     }
+}
+
+/// Whether `a` and `b` are two exact tuples, lists or dicts, whose
+/// equality is a `bool` whatever their items answer.
+#[inline(always)]
+fn holds_items(a: &Object, b: &Object) -> bool {
+    matches!(
+        (a, b),
+        (Object::Tuple(_), Object::Tuple(_))
+            | (Object::List(_), Object::List(_))
+            | (Object::Dict(_), Object::Dict(_))
+    )
+}
+
+/// An operator compiled code runs as a builtin's body in place (see
+/// [`op_builtin`]).
+#[derive(Clone, Copy)]
+enum HereOp {
+    /// `a == b`.
+    Eq,
+    /// `a != b`.
+    Ne,
+    /// `d[key] = value` of an exact dict, called as `(d, key, value)`.
+    DictStore,
+    /// `d[key]` of an exact dict.
+    DictGet,
+}
+
+/// The builtin that runs `op` through the interpreter, for
+/// [`native_body_here`]: an operator that may run Python code (an item's
+/// or a key's `__eq__` or `__hash__`) then waits on it as any builtin's
+/// call does, where it left compiled code for the core loop.
+fn op_builtin(op: HereOp) -> *const crate::object::BuiltinFn {
+    use crate::object::BuiltinFn;
+    static FNS: std::sync::OnceLock<[BuiltinFn; 4]> = std::sync::OnceLock::new();
+    fn interp() -> Result<&'static mut Interpreter, RuntimeError> {
+        let p = crate::vm_singletons::current_interpreter_ptr()
+            .ok_or_else(|| RuntimeError::Internal("no active interpreter".to_owned()))?;
+        // SAFETY: published by the running frame on this thread.
+        Ok(unsafe { &mut *p })
+    }
+    let fns = FNS.get_or_init(|| {
+        [
+            BuiltinFn::new("eq", |a| {
+                interp()?.rich_compare_public(&a[0], &a[1], CompareKind::Eq)
+            }),
+            BuiltinFn::new("ne", |a| {
+                interp()?.rich_compare_public(&a[0], &a[1], CompareKind::NotEq)
+            }),
+            BuiltinFn::new("setitem", |a| {
+                interp()?.subscr_set_public(&a[0], &a[1], a[2].clone())?;
+                Ok(Object::None)
+            }),
+            BuiltinFn::new("getitem", |a| interp()?.subscr_get_public(&a[0], &a[1])),
+        ]
+    });
+    &raw const fns[op as usize]
 }
 
 /// `a != b` (the values at `at`) where `a`'s class's `__ne__` is
@@ -3813,6 +3906,8 @@ unsafe fn compare_ne_leaf(st: *const State, at: *mut Object) -> u32 {
 /// the call, for what an answer of `NotImplemented` goes on to (see
 /// `Interpreter::compare_finish`). A `bool` answer comes back as `0` or
 /// `1`, the operands released; any other is settled by [`compare_rest`].
+/// `inverted` says `f` is the `__eq__` that `object.__ne__` calls for a
+/// `!=`, whose answer is the inverse.
 /// `CALL_DECLINED` touched nothing (a method without native code, which
 /// warms as [`dunder_call`]'s does); `RAISED` or `RELOAD` as [`h_call`]'s,
 /// the operands still on the frame's stack under the call.
@@ -3823,7 +3918,12 @@ unsafe fn compare_ne_leaf(st: *const State, at: *mut Object) -> u32 {
 /// cache (nothing virtual lies below the operands, and three slots are
 /// free above them: see [`stack_need`]).
 #[inline(never)]
-unsafe fn compare_method(st: &mut State, s: &BinopSite, f: Rc<crate::object::PyFunction>) -> u32 {
+unsafe fn compare_method(
+    st: &mut State,
+    s: &BinopSite,
+    f: Rc<crate::object::PyFunction>,
+    inverted: bool,
+) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
         let (pc, slot) = (s.pc as usize, s.slot as usize);
@@ -3831,7 +3931,12 @@ unsafe fn compare_method(st: &mut State, s: &BinopSite, f: Rc<crate::object::PyF
         at.add(2).write(Object::Function(f));
         at.add(3).write(crate::clone_hot(&*at));
         at.add(4).write(crate::clone_hot(&*at.add(1)));
-        let op = Some(records::MethodOp::Compare(s.arg));
+        let arg = if inverted {
+            s.arg | crate::COMPARE_INVERTED
+        } else {
+            s.arg
+        };
+        let op = Some(records::MethodOp::Compare(arg));
         match direct_call_out(st, pc, slot + 2, slot + 5, &mut *s.direct, op) {
             None => {
                 // (The operands' own slots still hold them.)
@@ -3852,7 +3957,7 @@ unsafe fn compare_method(st: &mut State, s: &BinopSite, f: Rc<crate::object::PyF
                 let kind: CompareKind =
                     std::mem::transmute((s.arg & !COMPARE_OP_TO_BOOL_FLAG) as u8);
                 let r = match &*at.add(2) {
-                    Object::Bool(r) => *r,
+                    Object::Bool(r) => *r != inverted,
                     // `NotImplemented` against `None`, a number or a string,
                     // none of which answers for an instance either: `==`
                     // and `!=` come down to identity, and the two aren't
@@ -3872,7 +3977,7 @@ unsafe fn compare_method(st: &mut State, s: &BinopSite, f: Rc<crate::object::PyF
                         crate::drop_hot_at(at.add(2));
                         matches!(kind, CompareKind::NotEq)
                     }
-                    _ => return compare_rest(st, s),
+                    _ => return compare_rest(st, s, arg),
                 };
                 // The operands leave as the full handler's do (the right
                 // one first), a dying one through the interpreter's release.
@@ -3906,7 +4011,7 @@ unsafe fn compare_method(st: &mut State, s: &BinopSite, f: Rc<crate::object::PyF
 /// result on the stack.
 #[cold]
 #[inline(never)]
-unsafe fn compare_rest(st: &mut State, s: &BinopSite) -> u32 {
+unsafe fn compare_rest(st: &mut State, s: &BinopSite, arg: u32) -> u32 {
     // SAFETY: as `compare_method`'s, the method's answer above the operands.
     unsafe {
         let (pc, slot) = (s.pc as usize, s.slot as usize);
@@ -3920,7 +4025,7 @@ unsafe fn compare_rest(st: &mut State, s: &BinopSite) -> u32 {
         let (cf, _, cshell) = sw.activation((*sw.inl).len(), &mut tmp);
         interp.flush_lean(&mut *cf, &mut *cshell.cast::<crate::QuietShell<'_>>());
         let v = frame.stack.pop().expect("the method's answer");
-        let r = interp.compare_finish(frame, s.arg, v);
+        let r = interp.compare_finish(frame, arg, v);
         *sw.last = pc;
         let in_place = |sw: &crate::CoreSwitch| {
             sw.pending.is_none()
@@ -10161,6 +10266,62 @@ unsafe extern "C" fn h_super_attr(
     }
 }
 
+/// Whether a subscript of `c` may raise in [`subscr_raise_missing`].
+#[inline(always)]
+fn subscr_may_raise(c: &Object) -> bool {
+    match c {
+        Object::Dict(_)
+        | Object::List(_)
+        | Object::Tuple(_)
+        | Object::Str(_)
+        | Object::None
+        | Object::Int(_)
+        | Object::Float(_)
+        | Object::Bool(_) => true,
+        Object::Instance(inst) => !inst
+            .cls_raw()
+            .dunder(crate::types::Dunder::GetItem)
+            .present(),
+        _ => false,
+    }
+}
+
+/// The `TypeError` message of `c[k]` where `c` is a plain value with no
+/// subscript, or an exact sequence and `k` a string.
+#[inline(never)]
+fn unsubscriptable(c: &Object, k: &Object) -> Option<String> {
+    match (c, k) {
+        (Object::Str(_), Object::Str(_)) => {
+            Some("string indices must be integers, not 'str'".to_owned())
+        }
+        (Object::List(_), Object::Str(_)) => {
+            Some("list indices must be integers or slices, not str".to_owned())
+        }
+        (Object::Tuple(_), Object::Str(_)) => {
+            Some("tuple indices must be integers or slices, not str".to_owned())
+        }
+        (Object::None | Object::Int(_) | Object::Float(_) | Object::Bool(_), _) => Some(format!(
+            "'{}' object is not subscriptable",
+            c.type_name_owned()
+        )),
+        (Object::Instance(inst), _) => {
+            let cls = inst.cls_raw();
+            if inst.native.get().is_some()
+                || cls.native_kind.get() != 0
+                || cls.c_ext_ptr.get() != 0
+                || cls.dunder(crate::types::Dunder::GetItem).present()
+            {
+                return None;
+            }
+            Some(format!(
+                "'{}' object is not subscriptable",
+                c.type_name_owned()
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `d[key]` with the dict and key in the top two of the `len` slots of
 /// `st`'s stack: an exact dict missing a key that compares natively
 /// raises its `KeyError` here (see `h_catch`), the operands released;
@@ -10202,6 +10363,24 @@ unsafe fn subscr_raise_missing(st: &mut State, pc: u64, len: usize) -> Option<u6
                 return Some(CONTAINER_RAISED);
             }
             st.err = Some(crate::error::index_error(what));
+            return Some(CONTAINER_RAISED);
+        }
+        // A value that can't be subscripted at all, or a sequence with a
+        // string for its index (`cur[bit]` of a template's lookup, which
+        // tries an attribute next): the `TypeError`, as
+        // `Interpreter::binary_subscr` words it.
+        if let Some(what) = unsubscriptable(c, k) {
+            if !droppable(c) || !droppable(k) {
+                return None;
+            }
+            crate::drop_hot_at(st.stack.add(len - 1));
+            crate::drop_hot_at(st.stack.add(len - 2));
+            st.len = len - 2;
+            st.pc = pc as usize + 1;
+            if blind_raise(st, &crate::builtin_types::builtin_types().type_error) {
+                return Some(CONTAINER_RAISED);
+            }
+            st.err = Some(crate::error::type_error(what));
             return Some(CONTAINER_RAISED);
         }
         let (
@@ -10336,7 +10515,11 @@ unsafe extern "C" fn h_container(
         if let Some(n) = Interpreter::core_container_op(ins, st.stack, len, st.cap) {
             return n as u64;
         }
-        if ins.op == OpCode::BinarySubscr && can_raise != 0 {
+        if ins.op == OpCode::BinarySubscr
+            && can_raise != 0
+            && len >= 2
+            && subscr_may_raise(&*st.stack.add(len - 2))
+        {
             if let Some(n) = subscr_raise_missing(st, pc, len) {
                 return n;
             }
@@ -11450,12 +11633,7 @@ unsafe extern "C" fn h_subscr_ref(
         }
         // A dict's missing key, and a sequence's index out of range, raise
         // without the generic subscript.
-        if flags >> 8 != 0
-            && matches!(
-                &*at,
-                Object::Dict(_) | Object::List(_) | Object::Tuple(_) | Object::Str(_)
-            )
-        {
+        if flags >> 8 != 0 && subscr_may_raise(&*at) {
             if let Some(n) = subscr_raise_missing(&mut *st, pc, len as usize) {
                 return n;
             }
@@ -11479,12 +11657,7 @@ unsafe extern "C" fn h_subscr_raise(st: *mut State, pc: u64, len: u64) -> u32 {
     unsafe {
         let st = &mut *st;
         let len = len as usize;
-        if len < 2
-            || !matches!(
-                &*st.stack.add(len - 2),
-                Object::Dict(_) | Object::List(_) | Object::Tuple(_) | Object::Str(_)
-            )
-        {
+        if len < 2 || !subscr_may_raise(&*st.stack.add(len - 2)) {
             return 0;
         }
         u32::from(subscr_raise_missing(st, pc, len).is_some())
@@ -16291,6 +16464,9 @@ pub(crate) struct AttrSite {
     /// hold (see [`mega_read`]): [`MEGA_OFF`], a score from [`MEGA_ON`] up
     /// that misses raise and hits lower, or [`MEGA_RETIRED`].
     mega: Cell<u8>,
+    /// The class version the lane last read, and how many times in a row
+    /// (see [`mega_settle`]).
+    mega_run: Cell<(u64, u32)>,
 }
 
 /// [`AttrSite::mega`] of a site that hasn't outgrown its entries, the
@@ -16300,12 +16476,52 @@ const MEGA_OFF: u8 = 0;
 const MEGA_ON: u8 = 1;
 const MEGA_LIMIT: u8 = 48;
 const MEGA_RETIRED: u8 = u8::MAX;
+/// Reads of one class in a row after which a megamorphic site takes the
+/// class for its own again (see [`mega_settle`]).
+const MEGA_SETTLED: u32 = 32;
 
 /// Whether `site`'s megamorphic lane is on and not retired (see
 /// [`mega_read`]).
 #[inline(always)]
 fn mega_live(site: &AttrSite) -> bool {
     site.mega.get().wrapping_sub(MEGA_ON) < MEGA_LIMIT
+}
+
+/// A megamorphic `site` that has read the class of `inst` many times in a
+/// row (a function handed one list of objects after another, each list's
+/// of a class of its own): the class's place for the name goes into the
+/// site's first entry, which its helpers try first, and the lane is off
+/// until the site outgrows its entries again. Each such read took some 280
+/// instructions through the shared table.
+///
+/// # Safety
+///
+/// `site`'s code is live, and so is its field slot, if it has one.
+#[inline]
+unsafe fn mega_settle(
+    site: &AttrSite,
+    inst: &crate::types::PyInstance,
+    code: &CodeObject,
+    arg: u32,
+) {
+    let ver = inst.cls_raw().attr_version.peek();
+    let (last, n) = site.mega_run.get();
+    if ver != last || ver == 0 {
+        site.mega_run.set((ver.key(), 0));
+        return;
+    }
+    site.mega_run.set((last, n + 1));
+    if n + 1 != MEGA_SETTLED || site.field.is_null() {
+        return;
+    }
+    // (The count goes on past a class value's or a method's reads, which
+    // stay the lane's.)
+    if let Some(ix) = crate::mega_read_place(code, inst, last, arg) {
+        // SAFETY: the caller's contract.
+        unsafe { (*site.field).set((ver.quiet(), ix)) };
+        site.mega.set(MEGA_OFF);
+        site.mega_run.set((0, 0));
+    }
 }
 
 /// `inst.name` at a `site` that reads more receiver classes than its
@@ -16342,6 +16558,14 @@ unsafe fn mega_read(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // instance: `f = node.visit` over a dozen classes retired the
         // lane, some 2,900 instructions a read.)
         let done = if let Some(v) = crate::inst_attr_mega(code, inst, arg, &*at) {
+            mega_settle(site, inst, code, arg);
+            if site.mega.get() == MEGA_OFF {
+                if local {
+                    dst.write(v);
+                    return true;
+                }
+                return receiver_leaves(at, v);
+            }
             if local {
                 dst.write(v);
                 true
@@ -22800,7 +23024,23 @@ unsafe extern "C" fn h_subscr_dunder(
                 return dunder_call(st, pc, slot, 2, f, site, None);
             }
         }
+        // An exact dict's read whose key takes Python code to hash or
+        // compare, likewise.
+        if matches!(&*st.stack.add(slot), Object::Dict(_)) {
+            if subscr_raise_missing(st, pc as u64, slot + 2).is_some() {
+                return RAISED;
+            }
+            let at = st.stack.add(slot);
+            at.add(2).write(at.add(1).read());
+            at.add(1).write(at.read());
+            at.write(Object::None);
+            let f = op_builtin(HereOp::DictGet);
+            return native_body_here(st, pc, slot, slot + 3, f, false);
+        }
         let Some(f) = Interpreter::getitem_dunder(&*code, pc, &*st.stack.add(slot)) else {
+            if subscr_raise_missing(st, pc as u64, slot + 2).is_some() {
+                return RAISED;
+            }
             return CALL_DECLINED;
         };
         // (The site's method, for a recompile to lower in line.)
@@ -22878,6 +23118,22 @@ unsafe extern "C" fn h_setitem_dunder(
         let (pc, slot) = (pc as usize, slot as usize);
         let at = st.stack.add(slot);
         let Object::Instance(inst) = &*at.add(1) else {
+            // An exact dict's store whose key takes Python code to hash or
+            // compare: run here, as a builtin's call runs its body.
+            if matches!(&*at.add(1), Object::Dict(_)) {
+                // `[value, d, key]` becomes the call `[_, d, key, value]`.
+                at.add(3).write(at.read());
+                at.write(Object::None);
+                let f = op_builtin(HereOp::DictStore);
+                let r = native_body_here(st, pc, slot, slot + 4, f, false);
+                // (The call's `None` isn't the store's.)
+                if r == 0 {
+                    st.len = slot;
+                } else if r == RELOAD {
+                    (*st.frame).stack.truncate(slot);
+                }
+                return r;
+            }
             return CALL_DECLINED;
         };
         let Some(f) = Interpreter::setitem_function(&*code, pc, inst) else {
@@ -26271,6 +26527,7 @@ unsafe fn direct_done<const PUSHED: bool>(
                         && (cframe.code.cellvars.is_empty() || a.owns_cells)
                         && (a.init_inst.is_none() || matches!(&*cst.stack, Object::None))
                         && a.new_init.is_none()
+                        && a.new_args == 0
                 })
                 && !cframe.locals.is_shared()
                 && !interp.countdown_out(2)
@@ -30906,6 +31163,63 @@ unsafe fn spread_on_frame(st: &mut State, pc: usize, start: usize) -> Option<u32
     }
 }
 
+/// A forwarding call (`f(*args)`, the mapping empty) of a
+/// `functools.lru_cache` wrapper for the `CALL_FUNCTION_EX` at `pc`: the
+/// value its cache holds in place of the four operands at `start`, or, for
+/// a miss, its native call's (as [`native_body_here`] runs one); `None`,
+/// nothing touched, for another callee.
+///
+/// # Safety
+///
+/// As [`spread_native`]'s.
+#[inline(never)]
+unsafe fn spread_lru(st: &mut State, pc: usize, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let ops = std::slice::from_raw_parts(st.stack.add(start), 4);
+        let (Object::Instance(inst), Object::Unbound, Object::Tuple(args)) =
+            (&ops[0], &ops[1], &ops[2])
+        else {
+            return None;
+        };
+        if !crate::stdlib::functools_mod::is_lru_wrapper(&ops[0]) {
+            return None;
+        }
+        match &ops[3] {
+            Object::Unbound => {}
+            Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        if Interpreter::core_all_droppable(ops) {
+            if let Some(v) = crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, args) {
+                crate::release_run(st.stack.add(start), 4);
+                st.stack.add(start).write(v);
+                st.len = start + 1;
+                return Some(0);
+            }
+        }
+        // A miss: the wrapper's own call over the items, run as a native
+        // callee's body (it calls the function through the interpreter).
+        let len = start + 2 + args.len();
+        if len > st.cap {
+            return None;
+        }
+        let base = st.stack;
+        let spread = base.add(start + 2).read();
+        let mapping = base.add(start + 3).read();
+        if let Object::Tuple(items) = &spread {
+            for (k, v) in items.iter().enumerate() {
+                base.add(start + 2 + k).write(crate::clone_hot(v));
+            }
+        }
+        let r = native_body_here(st, pc, start, len, std::ptr::null(), true);
+        let interp = &mut *st.interp.cast_mut();
+        interp.release(spread);
+        interp.release(mapping);
+        Some(r)
+    }
+}
+
 /// The `CALL_FUNCTION_EX` at `pc` (its operands from `start`, the frame not
 /// yet synced) of a builtin function, or of a native method bound to its
 /// receiver, over an exact tuple or list with no `**` mapping or an empty
@@ -30921,33 +31235,6 @@ unsafe fn spread_on_frame(st: &mut State, pc: usize, start: usize) -> Option<u32
 ///
 /// As [`h_call_ex`]'s, `st.sw` set.
 #[inline(never)]
-/// A forwarding call (`f(*args)`, the mapping empty) of a
-/// `functools.lru_cache` wrapper whose cache holds the result: the value in
-/// place of the four operands at `start`; `None`, nothing touched, else.
-///
-/// # Safety
-///
-/// As [`spread_native`]'s.
-unsafe fn spread_lru_hit(st: &mut State, start: usize) -> Option<u32> {
-    // SAFETY: the caller's contract.
-    unsafe {
-        let ops = std::slice::from_raw_parts(st.stack.add(start), 4);
-        let (Object::Instance(inst), Object::Unbound, Object::Tuple(args)) =
-            (&ops[0], &ops[1], &ops[2])
-        else {
-            return None;
-        };
-        if !Interpreter::core_all_droppable(ops) {
-            return None;
-        }
-        let v = crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, args)?;
-        crate::release_run(st.stack.add(start), 4);
-        st.stack.add(start).write(v);
-        st.len = start + 1;
-        Some(0)
-    }
-}
-
 unsafe fn spread_native(st: &mut State, pc: usize, start: usize) -> Option<u32> {
     use crate::LeafKind;
     // SAFETY: the caller's contract: four initialized operand slots, and
@@ -31154,6 +31441,9 @@ unsafe extern "C" fn h_call_ex(
         // in `inspect`), in place; a miss leaves it to the paths below.
         if crate::stdlib::functools_mod::is_lru_wrapper(&*st.stack.add(start)) {
             if let Some(r) = lru_spread_hit(st, start) {
+                return r;
+            }
+            if let Some(r) = spread_lru(st, pc, start) {
                 return r;
             }
         }
@@ -31601,6 +31891,51 @@ fn native_callee(callee: &Object) -> bool {
     }
 }
 
+/// The value the `functools.lru_cache` wrapper `callee` holds for a call
+/// with the tuple `items` and the keywords of the dictionary `kw`, looked
+/// up as a `CALL_KW` of them is (`functools_mod::lru_hit_kw`). `None`,
+/// nothing touched, for a miss or any other shape.
+#[inline(never)]
+fn lru_spread_kw_hit(callee: &Object, items: &Object, kw: &Object) -> Option<Object> {
+    const MAX: usize = 6;
+    let (Object::Instance(inst), Object::Tuple(items), Object::Dict(d)) = (callee, items, kw)
+    else {
+        return None;
+    };
+    // SAFETY: a read that runs no code, over before the lookup.
+    let map = unsafe { d.peek() }?;
+    if map.is_empty() || map.len() > MAX || !Interpreter::core_droppable(callee) {
+        return None;
+    }
+    // Views of the names and values, which the dictionary holds on to: the
+    // lookup runs no code, and nothing drops them.
+    let mut names = [const { std::mem::MaybeUninit::<Object>::uninit() }; MAX];
+    let mut values = [const { std::mem::MaybeUninit::<Object>::uninit() }; MAX];
+    let mut n = 0;
+    for (k, v) in map.iter() {
+        if !matches!(k.0, Object::Str(_)) || !Interpreter::core_droppable(v) {
+            return None;
+        }
+        // SAFETY: bitwise views, never dropped (see above).
+        unsafe {
+            names[n].write(std::ptr::read(&raw const k.0));
+            values[n].write(std::ptr::read(v));
+        }
+        n += 1;
+    }
+    if !items.iter().all(Interpreter::core_droppable) {
+        return None;
+    }
+    // SAFETY: the first `n` of each were written above.
+    let (names, values) = unsafe {
+        (
+            std::slice::from_raw_parts(names.as_ptr().cast::<Object>(), n),
+            std::slice::from_raw_parts(values.as_ptr().cast::<Object>(), n),
+        )
+    };
+    crate::stdlib::functools_mod::lru_hit_kw(inst, items, names, values)
+}
+
 /// The `CALL_FUNCTION_EX` at `pc` (its callee at `start`, an empty self
 /// slot and an exact tuple above it) of a native callee (a builtin
 /// function, a native method bound to its receiver, a builtin class or
@@ -31640,11 +31975,27 @@ unsafe fn spread_native_kw(
         let base = st.stack;
         let interp = &mut *st.interp.cast_mut();
         let (callee, slot) = (&*base.add(start), &*base.add(start + 1));
+        // (A `functools.lru_cache` wrapper's cache hit in place, a miss its
+        // native `__call__` as any other native callee's: the call a
+        // `functools.wraps` decorator over a cached function makes.)
+        let cached = crate::stdlib::functools_mod::is_lru_wrapper(callee);
         if !matches!(slot, Object::Unbound)
-            || !(Interpreter::kw_lane_callee(callee, slot)
+            || !(cached
+                || Interpreter::kw_lane_callee(callee, slot)
                 || interp.native_ctor_kw_callee(callee, slot))
         {
             return None;
+        }
+        if cached {
+            if let Some(v) = lru_spread_kw_hit(callee, &*base.add(start + 2), &*kw) {
+                if on_stack {
+                    interp.release(base.add(start + 3).read());
+                }
+                crate::release_run(base.add(start), 3);
+                base.add(start).write(v);
+                st.len = start + 1;
+                return Some(0);
+            }
         }
         // (A bound method whose name the dispatch knows goes the general
         // way: the generator family's `.`-names, a dict subclass's
@@ -31753,7 +32104,7 @@ unsafe extern "C" fn h_call_forward(
                     return r;
                 }
             }
-            if let Some(r) = spread_lru_hit(st, start) {
+            if let Some(r) = spread_lru(st, pc + 3, start) {
                 return r;
             }
             // (A warm leaf the items fill, evaluated in place, as
@@ -41938,6 +42289,7 @@ impl<'a> Lower<'a> {
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),
             exc_which: Cell::new(EXC_SLOT_OTHER),
             mega: Cell::new(MEGA_OFF),
+            mega_run: Cell::new((0, 0)),
             type_name: self
                 .code
                 .names

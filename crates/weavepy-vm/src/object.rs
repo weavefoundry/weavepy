@@ -5718,9 +5718,9 @@ pub(crate) struct ReentrantProbe {
 /// (CPython's `PyObject_Hash` runs before the table walk — a raising
 /// `__hash__` surfaces here, and `test_setdefault_atomic` counts one call
 /// per operation). Python `__eq__` likewise only ever runs with no borrow
-/// held on `d`; if it re-enters and mutates the dict, the walk restarts
-/// against a fresh same-hash snapshot with prior comparison results
-/// memoised — the restart CPython's `lookdict` performs when it detects a
+/// held on `d`; if it re-enters and mutates the dict (its
+/// [`crate::dictmap::Table::stamp`] tells), the walk restarts against a
+/// fresh same-hash snapshot with prior comparison results memoised — the restart CPython's `lookdict` performs when it detects a
 /// mutated table (gh-140551, dict `test_clear_at_lookup`).
 pub(crate) fn dict_reentrant_probe(
     d: &RefCell<DictData>,
@@ -5740,16 +5740,17 @@ pub(crate) fn dict_reentrant_probe(
         // Same-hash candidates, collected under a short borrow with a
         // never-matching predicate (no user code runs inside it).
         let mut cands: Vec<Object> = Vec::new();
-        {
+        let stamp = {
             let m = d.borrow();
             let _ = m.find_by_hash(kh, |k| {
                 cands.push(k.0.clone());
                 false
             });
-        }
-        let mut fresh_call = false;
+            m.stamp()
+        };
+        let mut mutated = false;
         let mut found = None;
-        for stored in &cands {
+        for (at, stored) in cands.iter().enumerate() {
             // Identity and native-value equality never run user code.
             if stored.is_same(key) || stored.eq_value(key) {
                 found = Some(stored.clone());
@@ -5772,11 +5773,20 @@ pub(crate) fn dict_reentrant_probe(
             // Python `__eq__` (stored first, CPython's argument order) with
             // no borrow held; it may mutate `d` re-entrantly.
             let eq = key_cmp_scope(|| current_interp_eq(stored, key))?.unwrap_or(false);
-            memo.push((stored.clone(), eq));
-            fresh_call = true;
-            break; // restart against a fresh snapshot
+            if d.borrow().stamp() != stamp {
+                // Restart against a fresh snapshot, what is settled so far
+                // remembered.
+                memo.extend(cands[..at].iter().map(|c| (c.clone(), false)));
+                memo.push((stored.clone(), eq));
+                mutated = true;
+                break;
+            }
+            if eq {
+                found = Some(stored.clone());
+                break;
+            }
         }
-        if found.is_some() || !fresh_call {
+        if found.is_some() || !mutated {
             return Ok(ReentrantProbe {
                 hash: kh,
                 stored: found,

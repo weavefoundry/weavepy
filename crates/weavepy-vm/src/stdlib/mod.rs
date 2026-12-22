@@ -91,10 +91,13 @@ pub mod interpreters_mod;
 pub mod io;
 pub mod itertools_mod;
 pub mod json_accel;
+pub(crate) mod logging_native;
 pub mod lzma_mod;
 pub mod marshal_mod;
 pub mod math;
 pub mod pickle_accel;
+pub(crate) mod pprint_native;
+pub(crate) mod toml_native;
 pub(crate) mod zoneinfo_native;
 // RFC 0063 — the Windows wave: shared NT plumbing (CRT fd layer,
 // winerror bridge) plus the native module quartet the frozen Windows

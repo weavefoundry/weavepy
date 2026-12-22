@@ -2199,14 +2199,27 @@ unsafe fn new_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
         frame.stack.set_len(len);
         frame.pc = call.pc();
         let interp = &mut *st.interp.cast_mut();
-        let (ty, plan, new_f) = (ty.clone(), plan.clone(), new_f.clone());
+        let new_f = new_f.clone();
         // The class and the arguments, for the `__init__` a return that
-        // doesn't finish cleanly goes on to.
-        let mut ops = Vec::with_capacity(argc + 1);
-        ops.push(Object::Type(ty.clone()));
-        for k in 0..argc {
-            ops.push(crate::clone_hot(&*slot.add(2 + k)));
-        }
+        // doesn't finish cleanly goes on to: they stay in the parameters
+        // where only a subclass's instance has one to run and the code
+        // never rebinds them (see `InlineAct::new_args`).
+        let ni = if plan.init_from_object && !cells && crate::code_keeps_params(ext, code) {
+            None
+        } else {
+            let mut ops = Vec::with_capacity(argc + 1);
+            ops.push(Object::Type(ty.clone()));
+            for k in 0..argc {
+                ops.push(crate::clone_hot(&*slot.add(2 + k)));
+            }
+            Some(Box::new(crate::NewInit {
+                ty: ty.clone(),
+                plan: plan.clone(),
+                ops,
+                kw: Vec::new(),
+                names: Object::None,
+            }))
+        };
         // The function takes the class's slot, and the class the empty
         // self slot (`__new__`'s first argument).
         let cls = slot.replace(Object::Function(new_f));
@@ -2231,16 +2244,10 @@ unsafe fn new_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
         assert!(bound, "the depth was checked above");
         let rec_at = interp.recs.top();
         let rec = &mut *rec_at;
-        std::ptr::write(
-            &raw mut (*rec.st.lazy).new_init,
-            Some(Box::new(crate::NewInit {
-                ty,
-                plan,
-                ops,
-                kw: Vec::new(),
-                names: Object::None,
-            })),
-        );
+        match ni {
+            None => (*rec.st.lazy).new_args = argc as u32 + 1,
+            ni => std::ptr::write(&raw mut (*rec.st.lazy).new_init, ni),
+        }
         rec.extra = true;
         rec.st.clean = false;
         Some(run(st, rec_at, native, None))
@@ -2836,7 +2843,7 @@ unsafe fn leave(st: &mut State, rec: &mut DirectRec, status: u32, op: Op<'_>) ->
             && !rec.st.lazy.is_null()
             && rec.st.len == 1
             && !(*rec.frame).locals.is_shared()
-            && (!rec.extra || rec.extra_allows_clean())
+            && (!rec.extra || rec.extra_allows_clean(interp))
             && !interp.countdown_out(2)
             && crate::hot_gates::loop_gen() == rec.st.snap_gen
         {
@@ -2906,18 +2913,16 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
         };
         // `type(obj).__init__` runs: the class's own, or, for an instance of
         // a subclass `__new__` made (`Path.__new__`'s `PosixPath`), that
-        // subclass's, from its own plan.
-        let sub_plan;
-        let plan: &crate::types::InstancePlan = if std::ptr::eq(made.cls_raw(), Rc::as_ptr(&ni.ty))
-        {
-            &ni.plan
+        // subclass's, from its plan as it is now (`__new__` may have given
+        // the class another `__init__`).
+        let plan = if std::ptr::eq(made.cls_raw(), Rc::as_ptr(&ni.ty)) {
+            interp.instance_plan(&ni.ty)
         } else {
             let made_cls = made.cls();
             if !made_cls.is_subclass_of(&ni.ty) {
                 return None;
             }
-            sub_plan = interp.instance_plan(&made_cls);
-            &sub_plan
+            interp.instance_plan(&made_cls)
         };
         if plan.init_from_object {
             return None;
@@ -3096,6 +3101,7 @@ impl DirectRec {
             // A `__new__` whose instance needs no `__init__` (see
             // `extra_allows_clean`): its result is the call's.
             drop(act.new_init.take());
+            act.new_args = 0;
             drop(act.back_for.take());
             // A `functools.lru_cache` miss's function returned: its result
             // is stored before the caller takes it.
@@ -3119,7 +3125,7 @@ impl DirectRec {
     /// The record is armed, unregistered, its result atop its stack.
     #[cold]
     #[inline(never)]
-    unsafe fn extra_allows_clean(&self) -> bool {
+    unsafe fn extra_allows_clean(&self, interp: &Interpreter) -> bool {
         // SAFETY: the caller's contract.
         unsafe {
             let act = &*self.st.lazy;
@@ -3133,12 +3139,44 @@ impl DirectRec {
                 // (No traceback entry it recorded catching still lives.)
                 && !act.pending_tb.as_ref().is_some_and(crate::object::PendingTb::is_held)
                 && (act.init_inst.is_none() || matches!(made, Object::None))
+                && (act.new_args == 0 || self.made_as_is(interp, made))
                 && act.new_init.as_ref().is_none_or(|ni| {
-                    // An instance of the class itself whose `__init__` is
-                    // `object`'s, which a `__new__` override skips.
-                    ni.plan.init_from_object
-                        && matches!(made, Object::Instance(i) if std::ptr::eq(i.cls_raw(), Rc::as_ptr(&ni.ty)))
+                    // An instance of the class itself (or of a subclass of
+                    // it) whose `__init__` is `object`'s, which a `__new__`
+                    // override skips; or a value of another class, whose
+                    // `__init__` never runs (a symbolic `Mul(...)` that
+                    // simplifies to a `Pow` or a number).
+                    let Object::Instance(i) = made else {
+                        return true;
+                    };
+                    if std::ptr::eq(i.cls_raw(), Rc::as_ptr(&ni.ty)) {
+                        return interp.instance_plan(&ni.ty).init_from_object;
+                    }
+                    let cls = i.cls();
+                    !cls.is_subclass_of(&ni.ty) || interp.instance_plan(&cls).init_from_object
                 })
+        }
+    }
+
+    /// Whether `made`, the result of a `__new__` whose construction is its
+    /// frame's (see `InlineAct::new_args`), is the call's as it stands:
+    /// no `__init__` runs for it (see [`Self::extra_allows_clean`]).
+    ///
+    /// # Safety
+    ///
+    /// The record is armed, its frame's locals its own.
+    #[inline(always)]
+    unsafe fn made_as_is(&self, interp: &Interpreter, made: &Object) -> bool {
+        let Object::Instance(i) = made else {
+            return true;
+        };
+        // SAFETY: the caller's contract.
+        let Some(Object::Type(ty)) = (unsafe { (*self.frame).locals.slots().first() }) else {
+            return false;
+        };
+        std::ptr::eq(i.cls_raw(), Rc::as_ptr(ty)) || {
+            let cls = i.cls();
+            !cls.is_subclass_of(ty) || interp.instance_plan(&cls).init_from_object
         }
     }
 
@@ -3375,6 +3413,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         // What the call still held: its operands, a constructor's instance,
         // the function.
         crate::release_run(rec.st.stack, n);
+        act.new_args = 0;
         if let Some(inst) = act.init_inst.take() {
             interp.release(inst);
         }

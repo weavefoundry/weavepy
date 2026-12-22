@@ -7899,6 +7899,21 @@ impl Interpreter {
         if !self.specialized_compare_op(frame, cache_pc, kind)? {
             let b = frame.pop()?;
             let a = frame.pop()?;
+            // (Compiled code runs the comparison of two containers whose
+            // items need Python code itself, at a site known to see them.)
+            if matches!(
+                (&a, &b),
+                (Object::Tuple(_), Object::Tuple(_))
+                    | (Object::List(_), Object::List(_))
+                    | (Object::Dict(_), Object::Dict(_))
+            ) {
+                if let Some(ext) = code_vm_ext_existing(&frame.code) {
+                    let pc = cache_pc as usize;
+                    if !instance_site(ext, pc) {
+                        instance_site_note(ext, frame.code.instructions.len(), pc);
+                    }
+                }
+            }
             // Push the *raw* rich-compare result (CPython `COMPARE_OP`):
             // `x == y` is whatever `__eq__` returned, not its truthiness
             // (`NormalDist.__eq__` declines, so `nd == A()` yields `A`'s
@@ -9196,6 +9211,7 @@ impl Interpreter {
         act.init_inst = None;
         act.lru = None;
         act.new_init = None;
+        act.new_args = 0;
         act.back_for = None;
         act.pending_tb = None;
         if self.inline_pool.len() < INLINE_POOL_CAP {
@@ -9621,6 +9637,42 @@ impl Interpreter {
         }
     }
 
+    /// The construction [`InlineAct::new_args`] stands for written out as
+    /// the activation's [`InlineAct::new_init`], from the operands in its
+    /// frame's parameters: for a return the general paths finish.
+    #[inline(always)]
+    fn settle_new_args(&self, act: &mut InlineAct) {
+        if act.new_args != 0 {
+            self.settle_new_args_slow(act);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_new_args_slow(&self, act: &mut InlineAct) {
+        let argc = std::mem::take(&mut act.new_args) as usize;
+        // SAFETY: a view that ends before anything runs.
+        let locals = unsafe { act.frame.locals.slots() };
+        let Some(Object::Type(ty)) = locals.first() else {
+            return;
+        };
+        let code = &act.frame.code;
+        let npos = code.arg_count as usize;
+        let mut ops: Vec<Object> = locals.iter().take(argc.min(npos)).cloned().collect();
+        if argc > npos {
+            if let Some(Object::Tuple(rest)) = locals.get(npos + code.kwonly_count as usize) {
+                ops.extend(rest.iter().cloned());
+            }
+        }
+        act.new_init = Some(Box::new(NewInit {
+            ty: ty.clone(),
+            plan: self.instance_plan(ty),
+            ops,
+            kw: Vec::new(),
+            names: Object::None,
+        }));
+    }
+
     /// Finish an inline activation that left the quiet loop with `exit`
     /// (the `run_frame_lean_impl` epilogue): a return is done; anything
     /// else runs the rest of the activation in the general loop.
@@ -9629,6 +9681,7 @@ impl Interpreter {
         done: &mut InlineAct,
         exit: QuietExit,
     ) -> Result<Object, RuntimeError> {
+        self.settle_new_args(done);
         let exc_depth = done.exc_depth;
         let frame: &mut Frame = &mut done.frame;
         Self::sync_lazy_tb_lasti(done.act.shell.as_deref(), &frame.code, &exit);
@@ -24920,11 +24973,14 @@ impl Interpreter {
     ) -> Option<Result<Object, RuntimeError>> {
         let NewInit {
             ty,
-            plan,
+            plan: _,
             mut ops,
             mut kw,
             names: _,
         } = ni;
+        // (The plan as it is now: `__new__` may have given the class
+        // another `__init__`.)
+        let plan = self.instance_plan(&ty);
         let result = match made {
             inst @ Object::Instance(_)
                 if !plan.init_from_object
@@ -30731,6 +30787,78 @@ impl Interpreter {
         r
     }
 
+    /// `f(args)` where one path of `f`'s body is pure (see
+    /// [`code_is_part_leaf`]), evaluated in place while it keeps to that
+    /// path: a `__hash__` that returns the hash it stored, an `__eq__`
+    /// that converts only an operand of another class. `None`, having done
+    /// nothing, when it leaves the path. A code that left it many times in
+    /// a row is tried now and then: hashing a run of new objects works
+    /// each hash out once.
+    #[inline(never)]
+    fn part_leaf_call(
+        &self,
+        code: &CodeObject,
+        f: &crate::object::PyFunction,
+        args: &[*const Object],
+        depth: usize,
+    ) -> Option<Object> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const LIMIT: u32 = 64;
+        const EVERY: u32 = 16;
+        if crate::trace::any_observers_active()
+            || !Self::leaf_code_ok(code)
+            || args.len() != leaf_arity(code)
+        {
+            return None;
+        }
+        let ext = code_vm_ext(code)?;
+        let missed = ext.part_misses.load(Relaxed);
+        if missed >= LIMIT && missed % EVERY != 0 {
+            ext.part_misses
+                .store(missed.wrapping_add(1).max(LIMIT), Relaxed);
+            return None;
+        }
+        #[cfg(feature = "jit")]
+        let fast = self.leaf_site_native_as::<false, false>(code, ext, f, args, depth);
+        #[cfg(not(feature = "jit"))]
+        let fast = {
+            let _ = depth;
+            None
+        };
+        let r = match fast {
+            Some(r) => r,
+            None if Self::leaf_call_entry(code) => self.leaf_eval::<false, false>(code, f, args, 0),
+            None => None,
+        };
+        if r.is_none() {
+            ext.part_misses
+                .store(missed.wrapping_add(1).max(1), Relaxed);
+        } else if missed != 0 {
+            ext.part_misses.store(0, Relaxed);
+        }
+        r
+    }
+
+    /// `f(args)` evaluated in place, nothing stored: a pure leaf's body
+    /// whole, or the pure path of a code that has one (see
+    /// [`Self::part_leaf_call`]). The caller checked the recursion limit
+    /// and that the code is past its warm-up.
+    #[inline]
+    fn leaf_or_part_eval(
+        &self,
+        code: &CodeObject,
+        f: &crate::object::PyFunction,
+        args: &[*const Object],
+    ) -> Option<Object> {
+        if code_is_pure_leaf(code) {
+            return self.pure_leaf_eval::<false, false>(code, f, args);
+        }
+        if code.jit_hint.part_leaf() {
+            return self.part_leaf_call(code, f, args, crate::recursion::current_depth());
+        }
+        None
+    }
+
     /// [`Self::pure_leaf_eval`] for a constructor's leaf `__init__` on the
     /// fresh instance `args[0]` (see `leaf_run`'s `FRESH`): `None` may
     /// leave that instance half-initialized, for the caller to discard.
@@ -32573,6 +32701,7 @@ impl Interpreter {
         let cur_pc = frame.pc as usize;
         frame.pc = cur_pc as u32 + 1;
         let mut done = inl.pop().expect("checked above");
+        self.settle_new_args(&mut done);
         if depth == sw.entry_depth {
             sw.entry_dead = true;
         }
@@ -34391,13 +34520,13 @@ impl Interpreter {
         // SAFETY: GIL-serialized raw read of the function's code cell; `f`
         // keeps it alive.
         let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        if !code_is_pure_leaf(code)
+        if !code_is_part_leaf(code)
             || !pure_leaf_warm(code)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
             return None;
         }
-        let r = self.pure_leaf_eval::<false, false>(code, &f, &args)?;
+        let r = self.leaf_or_part_eval(code, &f, &args)?;
         let r = match r {
             Object::Bool(r) => r,
             // `a == b` where `a`'s method answers `NotImplemented` for a
@@ -39306,7 +39435,7 @@ impl Interpreter {
                 return Some(h);
             }
         }
-        if !code_is_pure_leaf(&code)
+        if !code_is_part_leaf(&code)
             || !pure_leaf_warm(&code)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
@@ -39323,7 +39452,7 @@ impl Interpreter {
             return None;
         }
         NEST.with(|n| n.set(nest + 1));
-        let r = self.pure_leaf_eval::<false, false>(&code, &f, &[std::ptr::from_ref(v)]);
+        let r = self.leaf_or_part_eval(&code, &f, &[std::ptr::from_ref(v)]);
         NEST.with(|n| n.set(nest));
         match r? {
             Object::Int(-1) => Some(-2),
@@ -39416,13 +39545,13 @@ impl Interpreter {
             "__eq__",
         )?;
         let code = f.code();
-        if !code_is_pure_leaf(&code)
+        if !code_is_part_leaf(&code)
             || !pure_leaf_warm(&code)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
             return None;
         }
-        let r = self.pure_leaf_eval::<false, false>(
+        let r = self.leaf_or_part_eval(
             &code,
             &f,
             &[std::ptr::from_ref(stored), std::ptr::from_ref(key)],
@@ -46123,6 +46252,16 @@ impl Interpreter {
         v: Object,
         i: Object,
     ) -> Result<(), RuntimeError> {
+        // (Compiled code runs a dict's read by a key with Python methods
+        // itself, at a site known to see one: see `h_subscr_dunder`.)
+        if matches!((&v, &i), (Object::Dict(_), Object::Instance(_))) {
+            if let Some(ext) = code_vm_ext_existing(&frame.code) {
+                let pc = (frame.pc as usize).wrapping_sub(1);
+                if !instance_site(ext, pc) {
+                    instance_site_note(ext, frame.code.instructions.len(), pc);
+                }
+            }
+        }
         // A dict subclass that keeps `dict.__getitem__` (`defaultdict`,
         // `Counter`, `OrderedDict`): CPython's `dict_subscript`, a native
         // lookup whose miss goes to the class's `__missing__` without
@@ -69776,7 +69915,38 @@ impl Interpreter {
             .map(|r| Ok(Object::Bool(r)))
     }
 
-    /// `a <op> b` of two plain instances inside a leaf evaluation at call
+    /// Whether the items `xs` and `ys` of two tuples (or, `lists`, lists)
+    /// are equal, inside a leaf evaluation at call nesting `nest`: each
+    /// pair settled natively, or as [`Self::leaf_compare_nested`] settles
+    /// one. `None` when a pair needs the full protocol.
+    #[inline(never)]
+    fn items_eq_nested(&self, xs: &[Object], ys: &[Object], lists: bool, nest: u8) -> Option<bool> {
+        if lists && xs.len() != ys.len() {
+            return Some(false);
+        }
+        for (x, y) in xs.iter().zip(ys) {
+            if x.is_same(y) {
+                continue;
+            }
+            let eq = match (x, y) {
+                (Object::Int(p), Object::Int(q)) => p == q,
+                (Object::Instance(_), Object::Instance(_)) => {
+                    self.leaf_compare_nested(x, y, CompareKind::Eq, nest)?
+                }
+                _ => match plain_compare_at(x, y, CompareKind::Eq, 1) {
+                    Some(eq) => eq,
+                    None => self.leaf_compare_nested(x, y, CompareKind::Eq, nest + 1)?,
+                },
+            };
+            if !eq {
+                return Some(false);
+            }
+        }
+        Some(xs.len() == ys.len())
+    }
+
+    /// `a <op> b` of two plain instances (or two tuples or lists, for `==`
+    /// and `!=`) inside a leaf evaluation at call
     /// nesting `nest` (`self != other` in `total_ordering`'s `__gt__`):
     /// the method [`Self::compare_dunder_target`] names, evaluated as a
     /// nested leaf call is, when it answers a bool. `None` (nothing run
@@ -69788,13 +69958,38 @@ impl Interpreter {
         op: CompareKind,
         nest: u8,
     ) -> Option<bool> {
-        if nest >= leaf_plan::NEST || !matches!(b, Object::Instance(_)) {
+        if nest >= leaf_plan::NEST {
+            return None;
+        }
+        // Two tuples or lists, item by item (`self.args == other.args`,
+        // the comparison most value classes' `__eq__` makes).
+        if matches!(op, CompareKind::Eq | CompareKind::NotEq) {
+            let (xs, ys): (&[Object], &[Object]) = match (a, b) {
+                (Object::Tuple(x), Object::Tuple(y)) => (x, y),
+                // SAFETY: reads ending with this call, during which nothing
+                // runs code that could change either list.
+                (Object::List(x), Object::List(y)) => unsafe { (x.peek()?, y.peek()?) },
+                _ => (&[], &[]),
+            };
+            if !matches!(a, Object::Instance(_)) {
+                if !matches!(
+                    (a, b),
+                    (Object::Tuple(_), Object::Tuple(_)) | (Object::List(_), Object::List(_))
+                ) {
+                    return None;
+                }
+                return self
+                    .items_eq_nested(xs, ys, matches!(a, Object::List(_)), nest)
+                    .map(|eq| eq == matches!(op, CompareKind::Eq));
+            }
+        }
+        if !matches!(b, Object::Instance(_)) {
             return None;
         }
         let (f, swap, invert) = Self::compare_dunder_target(a, b, op)?;
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        if !code_is_pure_leaf(code)
+        if !code_is_part_leaf(code)
             || !Self::leaf_code_ok(code)
             || leaf_arity(code) != 2
             || code.has_varkeywords
@@ -70261,7 +70456,9 @@ impl Interpreter {
                 if let Some(method) = self.cmp_method(x, "__eq__", globals) {
                     let r = self.call(&method, std::slice::from_ref(y), &[], globals)?;
                     if !r.is_same(&not_impl) {
-                        return Ok(Object::Bool(!r.is_truthy()));
+                        let truth = self.obj_truthy(&r, globals);
+                        self.release(r);
+                        return truth.map(|eq| Object::Bool(!eq));
                     }
                 }
             }
@@ -70451,7 +70648,9 @@ impl Interpreter {
         if let Some(method) = self.cmp_method(a, "__eq__", globals) {
             let r = self.call(&method, std::slice::from_ref(b), &[], globals)?;
             if !r.is_same(&not_impl) {
-                return Ok(Object::Bool(!r.is_truthy()));
+                let truth = self.obj_truthy(&r, globals);
+                self.release(r);
+                return truth.map(|eq| Object::Bool(!eq));
             }
         }
         Ok(not_impl)
@@ -70813,6 +71012,8 @@ impl Interpreter {
         arg: u32,
         v: Object,
     ) -> Result<Object, RuntimeError> {
+        // (An `__eq__` that ran for a `!=`: see [`COMPARE_INVERTED`].)
+        let inverted = arg & COMPARE_INVERTED != 0;
         let to_bool = arg & COMPARE_OP_TO_BOOL_FLAG != 0;
         // SAFETY: the compiler emits only `CompareKind`s under the flag.
         let kind: CompareKind =
@@ -70822,6 +71023,13 @@ impl Interpreter {
         let r = if v.is_same(&crate::vm_singletons::not_implemented()) {
             let globals = frame.globals.clone();
             self.rich_compare_rest(&a, &b, kind, &globals, true)
+        } else if let (true, Object::Bool(eq)) = (inverted, &v) {
+            Ok(Object::Bool(!eq))
+        } else if inverted {
+            let globals = frame.globals.clone();
+            let truth = self.obj_truthy(&v, &globals);
+            self.release(v);
+            truth.map(|eq| Object::Bool(!eq))
         } else {
             Ok(v)
         };
@@ -75168,23 +75376,23 @@ impl Interpreter {
             // there's no "or slices" ('abc'['def'] — test_userstring).
             (Object::Str(_) | Object::WStr(_), other) => Err(type_error(format!(
                 "string indices must be integers, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
             (Object::Bytes(_), other) => Err(type_error(format!(
                 "byte indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             (Object::ByteArray(_), other) => Err(type_error(format!(
                 "bytearray indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             (Object::Tuple(_), other) => Err(type_error(format!(
                 "tuple indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             (Object::List(_), other) => Err(type_error(format!(
                 "list indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             // CPython `PyObject_GetItem`: "'%.200s' object is not
             // subscriptable" with the container's `tp_name` — no mention of
@@ -75396,7 +75604,7 @@ impl Interpreter {
             }
             (Object::ByteArray(_), other) => Err(type_error(format!(
                 "bytearray indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             (Object::MemoryView(mv), Object::Int(i)) => {
                 // `mv[i] = x` writes through to the backing buffer (only a
@@ -75673,11 +75881,11 @@ impl Interpreter {
             // read path), not "does not support item assignment".
             (Object::List(_), other) => Err(type_error(format!(
                 "list indices must be integers or slices, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
             _ => Err(type_error(format!(
                 "'{}' object does not support item assignment",
-                container.type_name()
+                container.type_name_owned()
             ))),
         }
     }
@@ -75774,7 +75982,7 @@ impl Interpreter {
             }
             _ => Err(type_error(format!(
                 "'{}' object does not support item deletion",
-                container.type_name()
+                container.type_name_owned()
             ))),
         }
     }
@@ -81976,7 +82184,8 @@ impl Interpreter {
             // originally-called class — reuse the plan when it is the
             // same class (the overwhelmingly common case), otherwise
             // consult that class's own memoised plan.
-            let iplan = if Rc::ptr_eq(&icls, cls) {
+            // (A Python `__new__` may have given the class an `__init__`.)
+            let iplan = if Rc::ptr_eq(&icls, cls) && plan.user_new.is_none() {
                 plan.clone()
             } else {
                 self.instance_plan(&icls)
@@ -95192,6 +95401,13 @@ struct InlineAct {
     /// result goes on to the class's `__init__` as `type_call` runs it,
     /// not straight to the caller.
     new_init: Option<Box<NewInit>>,
+    /// The operands (the class included) of a constructor call whose
+    /// Python `__new__` this activation runs without a [`Self::new_init`]:
+    /// the class's `__init__` is `object`'s, so only an instance of a
+    /// subclass with an `__init__` of its own needs them, and they're
+    /// still in the frame's parameters, which the code never rebinds (see
+    /// `Interpreter::settle_new_args`). `0` for any other activation.
+    new_args: u32,
     /// A callee of this activation that an exception ended while both ran
     /// lazily (see `Interpreter::unwind_unseen`): its departed shell,
     /// whose caller link waits for this activation's own shell, and the
@@ -95359,6 +95575,7 @@ impl InlineAct {
             chain: None,
             lru: None,
             new_init: None,
+            new_args: 0,
             back_for: None,
             pending_tb: None,
         });
@@ -101608,6 +101825,9 @@ fn percent_format_leaf_mapping(template: &str, value: &Object) -> Option<String>
 enum PercentArgs<'a> {
     Positional(&'a [Object]),
     Mapping(&'a DictData),
+    /// The values another store answers by key (an instance's attributes,
+    /// as its `__dict__` maps them), each key asked once, in order.
+    Keys(&'a mut dyn FnMut(&str) -> Option<Object>),
 }
 
 /// `template % args` in one pass when every conversion is a plain `%s`,
@@ -101618,7 +101838,7 @@ enum PercentArgs<'a> {
 /// consumed: the text `percent_format_with` renders for that shape.
 /// `None` for anything else (the general path then renders it, or
 /// raises), including a mapping key the dictionary lacks.
-fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String> {
+fn percent_render_plain(template: &str, mut args: PercentArgs<'_>) -> Option<String> {
     let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len() + 32);
     let (mut i, mut lit, mut next) = (0, 0, 0);
@@ -101626,7 +101846,8 @@ fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String>
         let at = i + off;
         out.push_str(&template[lit..at]);
         let mut k = at + 1;
-        let v = match (bytes.get(k)?, &args) {
+        let held;
+        let v = match (bytes.get(k)?, &mut args) {
             (b'%', _) => {
                 out.push('%');
                 i = k + 1;
@@ -101641,6 +101862,16 @@ fn percent_render_plain(template: &str, args: PercentArgs<'_>) -> Option<String>
                 }
                 k = close + 1;
                 map.get(&crate::object::StrKey(key))?
+            }
+            (b'(', PercentArgs::Keys(find)) => {
+                let close = k + 1 + memchr::memchr(b')', &bytes[k + 1..])?;
+                let key = &template[k + 1..close];
+                if key.contains('(') {
+                    return None;
+                }
+                k = close + 1;
+                held = find(key)?;
+                &held
             }
             (_, PercentArgs::Positional(items)) => {
                 let v = items.get(next)?;
@@ -101855,9 +102086,19 @@ fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object)
     Some(k)
 }
 
+/// [`percent_render_plain`] of `template % inst.__dict__`, each value from
+/// `find`, without making the dict (a `LogRecord` rendered by its
+/// attributes).
+pub(crate) fn percent_render_attrs(
+    template: &str,
+    find: &mut dyn FnMut(&str) -> Option<Object>,
+) -> Option<String> {
+    percent_render_plain(template, PercentArgs::Keys(find))
+}
+
 /// [`percent_render_plain`] of `template % value` for an argument tuple,
 /// a lone scalar argument or an exact dict.
-fn percent_render_plain_value(template: &str, value: &Object) -> Option<String> {
+pub(crate) fn percent_render_plain_value(template: &str, value: &Object) -> Option<String> {
     let one;
     let items: &[Object] = match value {
         Object::Tuple(items) if !items.is_empty() => items,
@@ -106328,6 +106569,12 @@ struct CodeConstObjects {
     /// whose leaf shape its calls rarely take, a recursion) stops being
     /// tried, as each attempt costs about what the call does.
     leaf_tries: std::sync::atomic::AtomicU64,
+    /// The latest evaluations of this code's pure path that left it, in a
+    /// row (see `Interpreter::part_leaf_call`).
+    part_misses: std::sync::atomic::AtomicU32,
+    /// Whether the code never rebinds a parameter (see
+    /// [`code_keeps_params`]): `0` undecided, `1` no, `2` yes.
+    keeps_params: std::sync::atomic::AtomicU8,
     /// Per-instruction fused-pair kinds (see [`code_fast_pairs`]): `1`
     /// at a `LOAD_FAST` whose successor is another `LOAD_FAST`, `2` when
     /// it is a `STORE_FAST`, `3` and `4` for a branch on the local, the
@@ -109620,6 +109867,36 @@ pub(crate) fn inst_class_attr_quick(
     ))))
 }
 
+/// Where the shared table (see [`AttrMega`]) places the site's name in
+/// `inst`, whose class is at version `ver`: a position in its split
+/// values, or a `__slots__` member's with [`SLOT_FIELD`]. The table's
+/// place is a hint its own reads check by name, and may be one in the
+/// dict of an instance that has left the split layout; a site's entry is
+/// taken at its word, so only a place `inst` shows to be the class's
+/// (its shared names hold the name there) is given.
+pub(crate) fn mega_read_place(
+    code: &CodeObject,
+    inst: &PyInstance,
+    ver: u64,
+    name_idx: u32,
+) -> Option<u32> {
+    let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+        return None;
+    };
+    let ix = AttrMega::find(ver, name, MEGA_READ)?;
+    if ix & SLOT_FIELD != 0 {
+        return Some(ix);
+    }
+    // SAFETY: reads that run no code (see `GilCell::peek`).
+    let (split, at) = unsafe {
+        (
+            inst.split_field(ix as usize).is_some(),
+            inst.attr_peek_index(ix as usize),
+        )
+    };
+    (split && at.is_some_and(|(k, _)| slot_name_matches(code, name_idx, k))).then_some(ix)
+}
+
 /// `inst.name` for compiled code's read at a site with more receiver
 /// classes than its own entries hold (see [`AttrMega`]): the instance's
 /// own value at the place the shared table holds for the class version
@@ -111365,6 +111642,16 @@ const LEAF_BODY_MAX: usize = 128;
 /// [`body_pcs`] of code with at most [`LEAF_BODY_MAX`] instructions, into
 /// `out` without allocating: how many pcs.
 fn body_pcs_small(code: &CodeObject, out: &mut [u8; LEAF_BODY_MAX]) -> usize {
+    body_pcs_until(code, out, |_| false)
+}
+
+/// [`body_pcs_small`], no path followed past an instruction `stop` names
+/// (which isn't listed).
+fn body_pcs_until(
+    code: &CodeObject,
+    out: &mut [u8; LEAF_BODY_MAX],
+    stop: impl Fn(&weavepy_compiler::Instruction) -> bool,
+) -> usize {
     let ins = &code.instructions;
     let n = ins.len();
     debug_assert!(n <= LEAF_BODY_MAX);
@@ -111381,9 +111668,12 @@ fn body_pcs_small(code: &CodeObject, out: &mut [u8; LEAF_BODY_MAX]) -> usize {
             continue;
         }
         seen |= 1 << pc;
+        let i = ins[pc];
+        if stop(&i) {
+            continue;
+        }
         out[k] = pc as u8;
         k += 1;
-        let i = ins[pc];
         let next = pc + 1;
         let mut push = |t: usize| {
             work[top] = t.min(usize::from(u16::MAX)) as u16;
@@ -111621,12 +111911,76 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
         shape
     };
     ext.pure_leaf.store(shape, Relaxed);
-    if effect {
+    // Neither, or one that stores on some path, with a path of its own
+    // that is pure from the entry to a return: a memo's `if self._h is
+    // None: self._h = ...; return self._h`.
+    let part = !ok && structural && {
+        let mut buf = [0u8; LEAF_BODY_MAX];
+        let k = body_pcs_until(code, &mut buf, |i| !pure_op(i));
+        buf[..k]
+            .iter()
+            .any(|&pc| code.instructions[usize::from(pc)].op == OpCode::ReturnValue)
+    };
+    if part {
+        code.jit_hint.set_part_leaf(effect);
+    } else if effect {
         code.jit_hint.set_effect_leaf();
     } else {
         code.jit_hint.set_pure_leaf(ok);
     }
     ok
+}
+
+/// Set in a comparison's oparg, as its method's own activation carries it
+/// (see [`MethodOp::Compare`]), when the method is the `__eq__` that
+/// `object.__ne__` calls for a `!=`: its answer is inverted as it lands
+/// (`Interpreter::compare_finish`). No `COMPARE_OP` has it.
+pub(crate) const COMPARE_INVERTED: u32 = 1 << 16;
+
+/// Whether `code` leaves its parameters bound as the call bound them from
+/// start to end: no instruction stores, deletes or clears one, and none is
+/// a cell.
+#[cfg(feature = "jit")]
+pub(crate) fn code_keeps_params(ext: &CodeConstObjects, code: &CodeObject) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ext.keeps_params.load(Relaxed) {
+        0 => {}
+        r => return r == 2,
+    }
+    let n = code.arg_count
+        + code.kwonly_count
+        + u32::from(code.has_varargs)
+        + u32::from(code.has_varkeywords);
+    let kept = code.cellvars.is_empty()
+        && code.instructions.iter().all(|i| match i.op {
+            OpCode::StoreFast | OpCode::DeleteFast | OpCode::LoadFastAndClear => i.arg >= n,
+            // (Two locals in one argument: taken as a parameter's.)
+            OpCode::StoreFastLoadFast | OpCode::StoreFastStoreFast | OpCode::StoreFastMaybeNull => {
+                false
+            }
+            _ => true,
+        });
+    ext.keeps_params.store(1 + u8::from(kept), Relaxed);
+    kept
+}
+
+/// Whether an evaluation of `code` that stores nothing can finish: a pure
+/// leaf, or a code with a pure path (see `JitHint::part_leaf`), whose
+/// other paths decline it.
+#[inline]
+fn code_is_part_leaf(code: &CodeObject) -> bool {
+    code_is_pure_leaf(code) || code.jit_hint.part_leaf()
+}
+
+/// Whether a leaf that calls `code` evaluates it in place: a pure leaf, or
+/// a short code with a pure path (a memo's read). A long one runs better
+/// as compiled code, and so does its caller, which stops being a leaf for
+/// it (`argparse`'s `_check_help`, whose `_expand_help` returns early only
+/// for a help string without a `%`).
+#[inline]
+fn code_nests_as_leaf(code: &CodeObject) -> bool {
+    const SHORT: usize = 32;
+    code_is_pure_leaf(code) || (code.jit_hint.part_leaf() && code.instructions.len() <= SHORT)
 }
 
 /// Whether an effect leaf's body is the setter shape (`16`, see
@@ -112838,6 +113192,8 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 call_slots: SiteSlots::new(),
                 pure_leaf: std::sync::atomic::AtomicU8::new(0),
                 leaf_tries: std::sync::atomic::AtomicU64::new(0),
+                part_misses: std::sync::atomic::AtomicU32::new(0),
+                keeps_params: std::sync::atomic::AtomicU8::new(0),
                 dunders: std::sync::OnceLock::new(),
                 fast_pairs: std::sync::OnceLock::new(),
                 gen_fast: std::sync::atomic::AtomicU8::new(0),

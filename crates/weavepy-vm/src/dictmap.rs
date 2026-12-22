@@ -1605,6 +1605,23 @@ impl<V> Table<V> {
         out.into_iter().map(|p| unsafe { &*p }).collect()
     }
 
+    /// What a key added or removed changes: where the entries are, how
+    /// many there are and how many of them are tombstones, and the last
+    /// one's hash. Two equal stamps around a call that may have run any
+    /// code say the table holds the keys it did (as nearly as CPython's
+    /// own check, which compares the keys object's address and the one key
+    /// it stopped at).
+    #[inline]
+    pub fn stamp(&self) -> (usize, usize, u32, i64) {
+        let last = self.entries.last().map_or(0, |b| b.hash);
+        (
+            self.entries.as_ptr() as usize,
+            self.entries.len(),
+            self.dead,
+            last,
+        )
+    }
+
     /// The stored Python hash of the entry at `i`.
     #[inline]
     pub fn hash_at(&self, i: usize) -> Option<i64> {

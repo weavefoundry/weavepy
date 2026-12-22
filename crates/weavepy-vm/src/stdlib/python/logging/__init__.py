@@ -311,6 +311,9 @@ class LogRecord(object):
         """
         Initialize a logging record with interesting information.
         """
+        if _fill_record(self, name, level, pathname, lineno, msg, args,
+                        exc_info, func, sinfo):
+            return
         ct = time.time_ns()
         self.name = name
         self.msg = msg
@@ -720,6 +723,9 @@ class Formatter(object):
         called to format the event time. If there is exception information,
         it is formatted using formatException() and appended to the message.
         """
+        s = _format_record(self, record)
+        if s is not None:
+            return s
         record.message = record.getMessage()
         if self.usesTime():
             record.asctime = self.formatTime(record, self.datefmt)
@@ -2031,6 +2037,19 @@ else:
     for _name, _method in _log_methods(Logger):
         setattr(Logger, _name, _method)
     del _name, _method, _log_methods
+
+# Native steps for `LogRecord.__init__` and `Formatter.format`: each does
+# the plain case whole, and leaves anything else to the method's own body.
+try:
+    from _weave_collections import _log_natives
+    _fill_record, _format_record = _log_natives(globals())
+    del _log_natives
+except (ImportError, TypeError):
+    def _fill_record(*args):
+        return False
+
+    def _format_record(formatter, record):
+        return None
 
 #---------------------------------------------------------------------------
 # Configuration classes and functions

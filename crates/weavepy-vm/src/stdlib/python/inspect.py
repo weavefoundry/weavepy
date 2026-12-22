@@ -164,6 +164,7 @@ from keyword import iskeyword
 from operator import attrgetter
 from collections import namedtuple, OrderedDict
 from weakref import ref as make_weakref
+from _weave_collections import _static_attr
 
 # Create constants for the compiler flags in Include/code.h
 # We try to get them from dis to avoid duplication
@@ -1687,6 +1688,7 @@ def trace(context=1):
 # ------------------------------------------------ static version of getattr
 
 _sentinel = object()
+_undecided = object()
 _static_getmro = type.__dict__['__mro__'].__get__
 _get_dunder_dict_of_class = type.__dict__["__dict__"].__get__
 
@@ -1750,6 +1752,14 @@ def getattr_static(obj, attr, default=_sentinel):
        instead of instance members in some cases. See the
        documentation for details.
     """
+    found = _static_attr(obj, attr, _sentinel, _undecided)
+    if found is _sentinel:
+        if default is not _sentinel:
+            return default
+        raise AttributeError(attr)
+    if found is not _undecided:
+        return found
+
     instance_result = _sentinel
 
     objtype = type(obj)

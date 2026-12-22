@@ -3010,6 +3010,135 @@ fn asdict_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(asdict_value(obj, marker, 0, false).unwrap_or(Object::None))
 }
 
+/// `_static_attr(obj, name, missing, unknown)`: what
+/// `inspect.getattr_static(obj, name)` finds, `missing` where it raises
+/// `AttributeError`, and `unknown` for its Python body to answer: an
+/// object of another kind, a class or metaclass with a `__dict__` of its
+/// own making, a value on both the instance and its class that may be a
+/// data descriptor, or while a trace or profile hook watches.
+fn static_attr(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [obj, Object::Str(name), missing, unknown] = args else {
+        return Ok(args.last().cloned().unwrap_or(Object::None));
+    };
+    if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
+        return Ok(unknown.clone());
+    }
+    Ok(match static_attr_find(obj, name) {
+        Some(Some(v)) => v,
+        Some(None) => missing.clone(),
+        None => unknown.clone(),
+    })
+}
+
+/// [`static_attr`]'s answer: `None` when it has none.
+fn static_attr_find(obj: &Object, name: &crate::shared_value::SharedStr) -> Option<Option<Object>> {
+    let cls = match obj {
+        Object::Instance(inst) => {
+            let cls = inst.cls_raw();
+            if inst.native.get().is_some()
+                || cls.native_kind.get() != 0
+                || cls.c_ext_ptr.get() != 0
+                || !matches!(
+                    cls.lookup("__dict__"),
+                    None | Some(Object::SlotDescriptor(_))
+                )
+            {
+                return None;
+            }
+            // SAFETY: a read that runs no code, its value cloned before
+            // anything else does.
+            let own = unsafe {
+                match inst.dict.published() {
+                    Some(d) => d.peek()?.get(&crate::object::StrKey(name)).cloned(),
+                    None => inst.dict.split_peek()?.get(name).cloned(),
+                }
+            };
+            let shared = class_static_attr(cls, name)?;
+            return match (own, shared) {
+                (Some(v), None) => Some(Some(v)),
+                // (A function and a plain value are no data descriptors.)
+                (
+                    Some(v),
+                    Some(
+                        Object::Function(_)
+                        | Object::None
+                        | Object::Bool(_)
+                        | Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Str(_)
+                        | Object::Tuple(_)
+                        | Object::List(_)
+                        | Object::Dict(_),
+                    ),
+                ) => Some(Some(v)),
+                (Some(_), Some(_)) => None,
+                (None, shared) => Some(shared),
+            };
+        }
+        Object::Type(t) => {
+            if t.c_ext_ptr.get() != 0 {
+                return None;
+            }
+            let found = class_static_attr(t, name)?;
+            return if found.is_some() {
+                Some(found)
+            } else {
+                class_static_attr(&t.metaclass_or_type(), name)
+            };
+        }
+        Object::None
+        | Object::Bool(_)
+        | Object::Int(_)
+        | Object::Long(_)
+        | Object::Float(_)
+        | Object::Str(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::List(_)
+        | Object::Dict(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_) => crate::builtins::class_of(obj),
+        _ => return None,
+    };
+    class_static_attr(&cls, name)
+}
+
+/// `inspect`'s `_check_class(cls, name)`: the first entry `name` in the
+/// dictionaries along `cls`'s MRO; `None` when a metaclass on the way
+/// hides its classes' `__dict__`.
+fn class_static_attr(
+    cls: &crate::types::TypeObject,
+    name: &crate::shared_value::SharedStr,
+) -> Option<Option<Object>> {
+    let type_ = &crate::builtin_types::builtin_types().type_;
+    let mro = cls.mro.try_borrow().ok()?;
+    let mut plain = Rc::as_ptr(type_);
+    for entry in mro.iter() {
+        {
+            let meta = entry.metaclass.try_borrow().ok()?;
+            if let Some(meta) = meta.as_ref() {
+                if Rc::as_ptr(meta) != plain {
+                    let takes = meta.memo_verdict(crate::types::Verdict::TypeDictPlain, "", || {
+                        meta.c_ext_ptr.get() == 0
+                            && meta
+                                .lookup_with_owner("__dict__")
+                                .is_some_and(|(_, owner)| Rc::ptr_eq(&owner, type_))
+                    });
+                    if !takes {
+                        return None;
+                    }
+                    plain = Rc::as_ptr(meta);
+                }
+            }
+        }
+        let d = entry.dict.try_borrow().ok()?;
+        if let Some(v) = d.get(&crate::object::StrKey(name)) {
+            return Some(Some(v.clone()));
+        }
+    }
+    Some(None)
+}
+
 /// `_astuple_plain(obj, field_marker)`: `dataclasses.astuple(obj)` with
 /// the default `tuple` factory, as [`asdict_plain`] copies a tree for
 /// `asdict` (the same values and containers, each dataclass instance a
@@ -3348,12 +3477,14 @@ fn log_disabled(args: &[Object], level: i64) -> Option<Result<Object, RuntimeErr
             crate::object::py_str_hash("_cache"),
         )
     });
-    match inst.attr_get_hashed("disabled", disabled)? {
+    static DISABLED: crate::inst_dict::PosMemo = crate::inst_dict::PosMemo::new();
+    static CACHE: crate::inst_dict::PosMemo = crate::inst_dict::PosMemo::new();
+    match inst.attr_get_memo("disabled", disabled, &DISABLED)? {
         Object::Bool(true) => return Some(Ok(Object::None)),
         Object::Bool(false) => {}
         _ => return None,
     }
-    let Object::Dict(cache) = inst.attr_get_hashed("_cache", cache)? else {
+    let Object::Dict(cache) = inst.attr_get_memo("_cache", cache, &CACHE)? else {
         return None;
     };
     let cached = cache
@@ -3479,8 +3610,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ("_most_common_plain", most_common_plain),
             ("_asdict_plain", asdict_plain),
             ("_astuple_plain", astuple_plain),
+            ("_static_attr", static_attr),
             ("_log_methods", log_methods),
             ("_find_caller", find_caller),
+            ("_log_natives", crate::stdlib::logging_native::log_natives),
+            ("_toml_loads", crate::stdlib::toml_native::toml_loads),
+            (
+                "_pformat_plain",
+                crate::stdlib::pprint_native::pformat_plain,
+            ),
         ] {
             let b = Rc::new(BuiltinFn {
                 name,
@@ -3491,7 +3629,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             // The copy and the count ranking read plain values and decline
             // anything else: their bodies run no code, so compiled callers
             // call them in place (`copy.deepcopy`, `most_common(n)`).
-            if name != "_log_methods" && name != "_find_caller" {
+            if !matches!(
+                name,
+                "_log_methods" | "_find_caller" | "_log_natives" | "_toml_loads"
+            ) {
                 crate::leaf_builtins::register(&b);
             }
             d.insert(DictKey(Object::from_static(name)), Object::Builtin(b));

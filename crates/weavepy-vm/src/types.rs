@@ -320,6 +320,10 @@ pub(crate) enum Verdict {
     /// under it as their payloads do (see
     /// `Interpreter::plain_set_payload`).
     SetOpPlain = 37,
+    /// The metaclass takes `__dict__` from `type`: `inspect`'s static
+    /// lookup reads its classes' dictionaries (see
+    /// `stdlib::collections_native::static_attr`); `name` unused.
+    TypeDictPlain = 38,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

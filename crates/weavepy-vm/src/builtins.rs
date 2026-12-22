@@ -1760,7 +1760,7 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
             let i = match try_coerce_index_i64(index) {
                 Some(res) => res?,
                 None => {
-                    let t = index.type_name();
+                    let t = index.type_name_owned();
                     return Err(type_error(match recv {
                         Object::Str(_) | Object::WStr(_) => {
                             format!("string indices must be integers, not '{t}'")
@@ -15590,12 +15590,12 @@ fn list_index_arg(l_len: usize, idx: &Object, what: &str) -> Result<usize, Runti
             Some(res) => list_index_arg(l_len, &Object::Int(res?), what),
             None => Err(type_error(format!(
                 "list indices must be integers or slices, not {}",
-                idx.type_name()
+                idx.type_name_owned()
             ))),
         },
         _ => Err(type_error(format!(
             "list indices must be integers or slices, not {}",
-            idx.type_name()
+            idx.type_name_owned()
         ))),
     }
 }

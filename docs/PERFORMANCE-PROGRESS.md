@@ -11270,6 +11270,46 @@ branch and pull request.
     `xml.sax` parser's settings are stored without the interpreter.
   - Two old faults are fixed: `len(x, 1)` gave a length, and
     `d.keys() - [[]]` didn't raise `TypeError`.
+  - Batch 136 (2026-12-22) starts from whole programs in the style of
+    `logging`, `tomllib`, `pprint`, `sympy`, Django's templates, and
+    dependency solvers. A log record is made, formatted, and written in
+    native code while the program hasn't replaced the steps it stands for:
+    `log.info("hi %s %d", "x", i)` takes 33,300 instructions where it took
+    48,000 (CPython 3.14 takes 48,500), and a disabled `log.debug()` 319
+    where it took 1,219 (1,653).
+  - `tomllib` scans a document's plain statements, strings, numbers, and
+    arrays natively, and leaves everything else, errors included, to its
+    Python code: a benchmark document takes 15 million instructions where
+    it took 120 million (125 million). `pprint` lays the built-in
+    containers out natively while nobody has overridden its methods (3.8
+    million where it took 64 million; 47 million).
+  - A `__hash__` that returns the hash it stored, or an `__eq__` that
+    returns early, is evaluated in place on that path even though its other
+    paths store or call. A dictionary read with such a key takes 6,970
+    instructions where it took 12,100 (3,250). A wrapper that forwards
+    `*args` to an `lru_cache` function reads the cache in place (2,380
+    where it took 10,900; 2,560).
+  - `!=` calls a Python `__eq__` directly and inverts its answer. Tuples,
+    lists, and dictionaries whose items or keys have Python methods are
+    compared, stored to, and read without leaving compiled code, and so are
+    lookups that raise because the value isn't subscriptable (`5["a"]` in a
+    template's variable lookup).
+  - A `__new__` that returns an object it already had, or one of another
+    class, finishes in compiled code, and a class without an `__init__` no
+    longer keeps its arguments for one: a memoized constructor takes 1,620
+    instructions where it took 1,880 (1,510).
+  - In wall time in the container, the `sympy`-like program's iteration
+    went from 15.9 to 9.9 ms (CPython takes 3.4), the template program's
+    from 5.5 to 3.3 (2.0), and the decorator program's from 19.9 to 10.4
+    (4.3). These remain the widest gaps: with both compilers off, the
+    interpreter needs 2 to 3 times CPython's instructions and 3 to 5 times
+    its cycles on them.
+  - Five old faults are fixed. `time.gmtime(-1.5)` rounded toward zero. An
+    exception in the `__bool__` of what `__eq__` returned was lost in a
+    `!=`. An `__init__` that a class's `__new__` had just assigned didn't
+    run for that call. An index error named an instance's type `object`.
+    Adding keys of one hash to a dictionary took cubic time where their
+    `__eq__` was called.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

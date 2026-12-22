@@ -1787,7 +1787,7 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     let callee = unsafe { &*fp };
     // SAFETY: GIL-serialized raw read of the code cell.
     let ccode: &Rc<CodeObject> = unsafe { &*callee.code.as_ptr() };
-    if !crate::code_is_pure_leaf(ccode)
+    if !crate::code_nests_as_leaf(ccode)
         || !Interpreter::leaf_code_ok(ccode)
         || n != crate::leaf_arity(ccode)
         || ccode.has_varkeywords
@@ -2919,7 +2919,7 @@ impl Lower<'_> {
         })?;
         let f = crate::code_method_slot(fl.code, u32::from(pc))?.last_fn()?;
         let ccode = f.code();
-        if !crate::code_is_pure_leaf(&ccode)
+        if !crate::code_nests_as_leaf(&ccode)
             || !Interpreter::leaf_code_ok(&ccode)
             || crate::leaf_arity(&ccode) != usize::from(argc) + 1
             || ccode.has_varkeywords
@@ -3005,7 +3005,7 @@ impl Lower<'_> {
             return None;
         }
         let ccode = f.code();
-        if !crate::code_is_pure_leaf(&ccode)
+        if !crate::code_nests_as_leaf(&ccode)
             || !Interpreter::leaf_code_ok(&ccode)
             || crate::leaf_arity(&ccode) != usize::from(argc)
             || ccode.has_varkeywords

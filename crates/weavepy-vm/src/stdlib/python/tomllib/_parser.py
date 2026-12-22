@@ -15,6 +15,7 @@ from ._re import (
     match_to_localtime,
     match_to_number,
 )
+from _weave_collections import _toml_loads
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -141,8 +142,22 @@ def load(fp: IO[bytes], /, *, parse_float: ParseFloat = float) -> dict[str, Any]
     return loads(s, parse_float=parse_float)
 
 
+def _date_or_time(text: str) -> Any:
+    match = RE_DATETIME.match(text)
+    if match:
+        return match_to_datetime(match)
+    return match_to_localtime(RE_LOCALTIME.match(text))
+
+
 def loads(s: str, /, *, parse_float: ParseFloat = float) -> dict[str, Any]:  # noqa: C901
     """Parse TOML from a string."""
+
+    # A valid document of plain values is read natively; any other, one to
+    # raise about among them, by the code below.
+    if parse_float is float:
+        out = _toml_loads(s, _date_or_time)
+        if out is not None:
+            return out
 
     # The spec allows converting "\r\n" to "\n", even in string
     # literals. Let's do so to simplify parsing.

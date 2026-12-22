@@ -2064,6 +2064,21 @@ impl Interpreter {
         args: &[*const Object],
         depth: usize,
     ) -> Option<Option<Object>> {
+        self.leaf_site_native_as::<EFFECT, true>(code, ext, f, args, depth)
+    }
+
+    /// [`Self::leaf_site_native`], the hits and misses counted toward the
+    /// code's verdict with `NOTE` only.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn leaf_site_native_as<const EFFECT: bool, const NOTE: bool>(
+        &self,
+        code: &CodeObject,
+        ext: &CodeConstObjects,
+        f: &crate::object::PyFunction,
+        args: &[*const Object],
+        depth: usize,
+    ) -> Option<Option<Object>> {
         if code.jit_hint.lean_entries() <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
             || crate::trace::eval_frame_record_active()
         {
@@ -2075,7 +2090,8 @@ impl Interpreter {
         }
         let r = jit::run_compiled::<EFFECT>(self, code, ext, plan, f, args, depth)?
             .and_then(LeafRet::into_object);
-        if r.is_some() {
+        if !NOTE {
+        } else if r.is_some() {
             code.jit_hint.note_leaf_hit();
         } else {
             code.jit_hint.note_leaf_miss();
@@ -2682,7 +2698,7 @@ impl Interpreter {
                     // SAFETY: GIL-serialized raw read of the code cell.
                     let ccode: &Rc<CodeObject> = unsafe { &*callee.code.as_ptr() };
                     // (A positional call binds no `**kwargs` dictionary.)
-                    if !crate::code_is_pure_leaf(ccode)
+                    if !crate::code_nests_as_leaf(ccode)
                         || !Self::leaf_code_ok(ccode)
                         || n != crate::leaf_arity(ccode)
                         || ccode.has_varkeywords
@@ -3653,7 +3669,7 @@ impl Interpreter {
         // rebinds the getter or its code, or changes the class.
         let (f, fcode) = unsafe { slot.getter_peek(cls.attr_version.peek().key()) }?;
         if !Self::default_getattribute(cls)
-            || !crate::code_is_pure_leaf(fcode)
+            || !crate::code_is_part_leaf(fcode)
             || !Self::leaf_code_ok(fcode)
             || crate::leaf_arity(fcode) != 1
             || fcode.has_varkeywords
