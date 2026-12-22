@@ -8421,6 +8421,55 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 131 (2026-12-21) starts with Python callables that aren't plain
+    functions. `map` with a bound method, or with an instance whose class
+    defines `__call__`, takes the kept activation of batch 130, as do the
+    functions of `reduce`, `starmap` and `accumulate`: `map(self.m, a, b)`
+    takes 1,020 instructions an item where it took 3,034 (CPython 3.14's
+    721), `filter` over an instance 1,158 where it took 3,470 (941), and
+    `reduce` with a function that stores 880 where it took 1,963 (658).
+  - A class with a Python `__next__` steps in place under `zip`,
+    `enumerate`, `islice`, `chain`, `list`, `sum` and `in`, where each
+    adapter gave the whole loop to the general protocol: 1,810
+    instructions an item where it took 3,892 for `zip` (1,048), 1,459
+    where it took 3,453 for `enumerate` (1,041) and 1,277 where it took
+    1,933 for `islice` (942).
+  - A leaf that stores an attribute and reads it back (`self.n += 1;
+    return self.n`) takes the value from the store: 425 instructions where
+    it took 830 (864). The same lane had read such a value back past a
+    class's own `__getattribute__`; it asks now.
+  - `strftime` hands the directives a locale spells (`%a`, `%b`, `%p`,
+    `%c`) to the C library itself, where one of them sent the whole format
+    through `time.strftime` in Python: 5,149 instructions where it took
+    38,000 (19,110).
+  - `tokenize` pulls a line from `readline` when a token needs it, as
+    CPython's does, where it read the whole input before the first token.
+    `inspect.getsource`, which stops at the end of a function's block,
+    takes half the instructions it took, and a `readline` that raises or
+    blocks does so after the tokens before it.
+  - A `TextIOWrapper` keeps its state in its instance's dict, and each
+    line looked up some fifteen of its fields by name, several of them
+    twice. The fields' positions are now remembered, a line that the
+    decoded text already holds is cut out in one step, and a write that
+    fits joins the pending bytes in place. A `BufferedReader`'s line and
+    a `BufferedWriter`'s write have the same lanes. In instructions, over
+    a `BytesIO`: a line from a loop takes 1,233 where it took 7,546
+    (696), `readline()` 1,630 where it took 6,918 (813), a text write
+    1,490 where it took 8,429 (1,883), a buffered line 943 where it took
+    2,652 (564) and a buffered write 1,075 where it took 2,235 (711).
+  - Reading a pipe or a socket as text was quadratic: each chunk copied
+    all the text decoded so far. What has been read is dropped, and
+    `read()` takes the rest in one piece. Eight megabytes of lines from a
+    child process took 0.83 seconds and take 0.08 (0.06), and
+    `subprocess.run(..., text=True)` of them 0.70 and 0.06 (0.04).
+  - `zlib.compressobj` reuses the state of a finished compressor with the
+    same settings, where it cleared a new one of 256 KB: a small gzip file
+    takes 593,542 instructions where it took 814,818 (253,568).
+  - The tests for all this turned up three old wrong answers of
+    `TextIOWrapper`, now fixed. A closed stream went on giving the text it
+    had decoded, where CPython raises `ValueError`; `readline(size)`
+    ignored its size over a stream that can seek; and a `\r\n` that fell
+    across two chunks of a pipe could read as two line ends.
   - Batch 130 (2026-12-21) is about Python functions that native code
     calls once an item: a sort's or `min`'s key, `map`'s function,
     `re.sub`'s replacement, a class's `__lt__` under `sorted`. Such a call

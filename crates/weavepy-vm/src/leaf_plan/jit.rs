@@ -642,6 +642,10 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
             .pend
             .latest_to(unsafe { &*(p as *const Object) }, pc_name >> 16)
         {
+            // (Only through `object`'s own `__getattribute__`.)
+            if !inst.is_some_and(|i| Interpreter::default_getattribute(i.cls_raw())) {
+                return 1;
+            }
             let v = norm(v);
             c.put(v);
             return 0;

@@ -364,7 +364,7 @@ pub(crate) fn make_text_io_wrapper(
 /// `ValueError` once detached. Installed read-only so assignment is rejected.
 fn tw_buffer_get(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
-    tw_get(&inst, "buffer").ok_or_else(|| value_error("underlying buffer has been detached"))
+    tw_field(&inst, TwHot::Buffer).ok_or_else(|| value_error("underlying buffer has been detached"))
 }
 
 /// `TextIOWrapper.name` getter — delegates to the wrapped buffer's `name`
@@ -372,7 +372,7 @@ fn tw_buffer_get(args: &[Object]) -> Result<Object, RuntimeError> {
 /// the wrapper nor the buffer carries one.
 fn tw_name(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
-    let buffer = tw_get(&inst, "buffer")
+    let buffer = tw_field(&inst, TwHot::Buffer)
         .ok_or_else(|| crate::error::attribute_error("'name'".to_owned()))?;
     py_get_attr(&buffer, "name")
 }
@@ -1127,7 +1127,7 @@ fn bw_closed(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `TextIOWrapper.closed` — delegates to the wrapped buffer's `closed`.
 fn tw_closed(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
-    match tw_get(&inst, "buffer") {
+    match tw_field(&inst, TwHot::Buffer) {
         Some(buf) => py_get_attr(&buf, "closed"),
         None => Ok(Object::Bool(true)),
     }
@@ -1139,7 +1139,7 @@ fn tw_closed(args: &[Object]) -> Result<Object, RuntimeError> {
 /// object")` (`test_io.test_uninitialized`). A *detached* wrapper keeps its
 /// `encoding` (only `buffer` is removed), so this guard does not fire for it.
 fn tw_require_init(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
-    if !matches!(tw_get(inst, "_initialized"), Some(Object::Bool(true))) {
+    if !matches!(tw_field(inst, TwHot::Init), Some(Object::Bool(true))) {
         return Err(value_error("I/O operation on uninitialized object"));
     }
     Ok(())
@@ -1178,11 +1178,14 @@ fn tw_check_readable(inst: &crate::types::PyInstance) -> Result<(), RuntimeError
 /// Raise `ValueError` if the text layer (or its wrapped buffer) is closed —
 /// CPython's `CHECK_CLOSED` / `CHECK_INITIALIZED` guard on read/write methods.
 fn tw_check_open(inst: &crate::types::PyInstance, _what: &str) -> Result<(), RuntimeError> {
-    let closed = match tw_get(inst, "buffer") {
-        Some(buf) => py_get_attr(&buf, "closed")
-            .map(|c| c.is_truthy())
-            .unwrap_or(false),
-        None => true,
+    let closed = match tw_field(inst, TwHot::Buffer) {
+        Some(buf) => {
+            !stream_open(&buf)
+                && py_get_attr(&buf, "closed")
+                    .map(|c| c.is_truthy())
+                    .unwrap_or(false)
+        }
+        None => return Err(value_error("underlying buffer has been detached")),
     };
     if closed {
         return Err(value_error("I/O operation on closed file."));
@@ -1655,65 +1658,522 @@ fn tw_self(args: &[Object]) -> Result<Rc<crate::types::PyInstance>, RuntimeError
     }
 }
 
-/// The Python hash of a wrapper field name, remembered per thread by the
-/// literal's address (the names are a fixed set of literals, so the
-/// state reads and stores neither hash nor build a key each time).
+/// The Python hash of a wrapper field name and the position a wrapper's
+/// state last had it at, remembered per thread by the literal's address
+/// (the names are a fixed set of literals, so the state reads and stores
+/// neither hash nor build a key each time; a wrapper gains its fields in
+/// one order, so the position mostly holds for the next one too). `f`
+/// answers with the position to remember.
 #[inline]
-fn tw_name_hash(name: &str) -> i64 {
+fn tw_named<R>(name: &str, f: impl FnOnce(i64, usize) -> (usize, R)) -> R {
     const SLOTS: usize = 64;
+    type Slot = std::cell::Cell<(usize, usize, i64, usize)>;
     thread_local! {
-        static HASHES: std::cell::RefCell<[(usize, usize, i64); SLOTS]> =
-            const { std::cell::RefCell::new([(0, 0, 0); SLOTS]) };
+        static NAMES: [Slot; SLOTS] = const { [const { Slot::new((0, 0, 0, 0)) }; SLOTS] };
     }
     let key = (name.as_ptr() as usize, name.len());
     let ix = ((key.0 >> 3) ^ (key.0 >> 9) ^ key.1) & (SLOTS - 1);
-    HASHES
-        .try_with(|t| {
-            let Ok(mut t) = t.try_borrow_mut() else {
-                return crate::object::py_str_hash(name);
-            };
-            let slot = &mut t[ix];
-            if (slot.0, slot.1) == key {
-                return slot.2;
-            }
-            let hash = crate::object::py_str_hash(name);
-            *slot = (key.0, key.1, hash);
-            hash
-        })
-        .unwrap_or_else(|_| crate::object::py_str_hash(name))
+    let known = NAMES.try_with(|t| t[ix].get()).unwrap_or_default();
+    let (hash, pos) = if (known.0, known.1) == key {
+        (known.2, known.3)
+    } else {
+        (crate::object::py_str_hash(name), usize::MAX)
+    };
+    let (at, r) = f(hash, pos);
+    if at != pos {
+        let _ = NAMES.try_with(|t| t[ix].set((key.0, key.1, hash, at)));
+    }
+    r
+}
+
+/// Whether the entry at `pos` of a wrapper's state is the field `name`.
+#[inline]
+fn tw_at(d: &DictData, pos: usize, name: &str) -> bool {
+    d.get_index(pos).is_some_and(|(k, _)| match &k.0 {
+        Object::Str(s) => {
+            std::ptr::eq(s.as_ptr(), name.as_ptr()) && s.len() == name.len() || **s == *name
+        }
+        _ => false,
+    })
 }
 
 fn tw_get(inst: &crate::types::PyInstance, name: &str) -> Option<Object> {
-    let hash = tw_name_hash(name);
-    inst.dict_cell()
-        .borrow()
-        .get(&crate::object::StrKeyHashed { s: name, hash })
-        .cloned()
+    tw_named(name, |hash, pos| {
+        let d = inst.dict_cell().borrow();
+        let at = if tw_at(&d, pos, name) {
+            pos
+        } else {
+            match d.get_index_of(&crate::object::StrKeyHashed { s: name, hash }) {
+                Some(at) => at,
+                None => return (pos, None),
+            }
+        };
+        (at, d.get_index(at).map(|(_, v)| v.clone()))
+    })
 }
 
 fn tw_set(inst: &crate::types::PyInstance, name: &'static str, value: Object) {
-    let hash = tw_name_hash(name);
-    let probe = crate::object::StrKeyHashed { s: name, hash };
-    let mut d = inst.dict_cell().borrow_mut();
     // An existing field's value is replaced in place (the keys stay put);
     // the old value drops once the dict is released, since dropping it
     // can run a finalizer.
-    let old = match d.get_index_of(&probe) {
-        Some(i) => d
+    let old = tw_named(name, |hash, pos| {
+        let mut d = inst.dict_cell().borrow_mut();
+        let at = if tw_at(&d, pos, name) {
+            Some(pos)
+        } else {
+            d.get_index_of(&crate::object::StrKeyHashed { s: name, hash })
+        };
+        match at {
+            Some(at) => (
+                at,
+                d.map_mut_value_store()
+                    .get_index_mut(at)
+                    .map(|(_, slot)| std::mem::replace(slot, value)),
+            ),
+            None => {
+                d.insert_hashed(hash, DictKey(Object::from_static(name)), value);
+                (pos, None)
+            }
+        }
+    });
+    drop(old);
+}
+
+/// The fields a line's read or write goes through in a `TextIOWrapper` or
+/// a buffered stream, as indices into [`TW_HOT`].
+#[derive(Clone, Copy)]
+enum TwHot {
+    Init,
+    Buffer,
+    Newline,
+    DecBuf,
+    DecPos,
+    DecDone,
+    DecWstr,
+    Seen,
+    Pending,
+    Encoding,
+    LineBuffering,
+    WriteThrough,
+    Chunk,
+    Start,
+    // (A buffered stream's.)
+    Ok,
+    Raw,
+    BufSize,
+    ReadAhead,
+    WriteBuf,
+}
+
+const TW_HOT: [&str; 19] = [
+    "_initialized",
+    "buffer",
+    "newline",
+    "_dec_buf",
+    "_dec_pos",
+    "_dec_done",
+    "_dec_wstr",
+    "_newlines_seen",
+    "_pending",
+    "encoding",
+    "line_buffering",
+    "write_through",
+    "_CHUNK_SIZE",
+    "_start_of_stream",
+    "_ok",
+    "raw",
+    "_bufsize",
+    "_rdbuf",
+    "_wrbuf",
+];
+
+/// The [`TW_HOT`] fields' keys, which every wrapper's state shares (a key
+/// is told by its address), with their hashes.
+fn tw_hot_keys() -> &'static [(SharedStr, i64); TW_HOT.len()] {
+    static KEYS: std::sync::OnceLock<[(SharedStr, i64); TW_HOT.len()]> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        TW_HOT.map(|name| (SharedStr::from(name), crate::object::py_str_hash(name)))
+    })
+}
+
+/// Where a wrapper's state last had each of the [`TW_HOT`] fields.
+struct TwPlaces {
+    at: [u16; TW_HOT.len()],
+    keys: &'static [(SharedStr, i64); TW_HOT.len()],
+}
+
+impl TwPlaces {
+    /// `f` over the thread's places, kept for the next wrapper.
+    #[inline]
+    fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        thread_local! {
+            static AT: std::cell::Cell<[u16; TW_HOT.len()]> =
+                const { std::cell::Cell::new([0; TW_HOT.len()]) };
+        }
+        let mut places = TwPlaces {
+            at: AT.try_with(std::cell::Cell::get).unwrap_or_default(),
+            keys: tw_hot_keys(),
+        };
+        let r = f(&mut places);
+        let _ = AT.try_with(|at| at.set(places.at));
+        r
+    }
+
+    /// The position of `field` in the state `d`.
+    #[inline(always)]
+    fn of(&mut self, d: &DictData, field: TwHot) -> Option<usize> {
+        let at = usize::from(self.at[field as usize]);
+        let key = self.keys[field as usize].0.as_ptr();
+        match d.get_index(at) {
+            Some((DictKey(Object::Str(k)), _)) if std::ptr::eq(k.as_ptr(), key) => Some(at),
+            _ => self.find(d, field),
+        }
+    }
+
+    #[inline(never)]
+    fn find(&mut self, d: &DictData, field: TwHot) -> Option<usize> {
+        let (s, hash) = &self.keys[field as usize];
+        let at = d.get_index_of(&crate::object::StrKeyHashed { s, hash: *hash })?;
+        self.at[field as usize] = u16::try_from(at).ok()?;
+        Some(at)
+    }
+
+    #[inline(always)]
+    fn get<'a>(&mut self, d: &'a DictData, field: TwHot) -> Option<&'a Object> {
+        d.get_index(self.of(d, field)?).map(|(_, v)| v)
+    }
+}
+
+/// A hot field of the wrapper's state.
+fn tw_field(inst: &crate::types::PyInstance, field: TwHot) -> Option<Object> {
+    let d = inst.dict_cell().borrow();
+    TwPlaces::with(|at| at.get(&d, field).cloned())
+}
+
+/// Store a hot field of the wrapper's state, under its shared key where it
+/// has none yet.
+fn tw_put(inst: &crate::types::PyInstance, field: TwHot, value: Object) {
+    let mut d = inst.dict_cell().borrow_mut();
+    let old = TwPlaces::with(|at| match at.of(&d, field) {
+        Some(at) => d
             .map_mut_value_store()
-            .get_index_mut(i)
+            .get_index_mut(at)
             .map(|(_, slot)| std::mem::replace(slot, value)),
         None => {
-            d.insert_hashed(hash, DictKey(Object::from_static(name)), value);
+            let (key, hash) = &at.keys[field as usize];
+            d.insert_hashed(*hash, DictKey(Object::Str(key.clone())), value);
             None
         }
-    };
+    });
+    // (The old value drops once the dict is released, since dropping it
+    // can run a finalizer.)
     drop(d);
     drop(old);
 }
 
+/// Why a line or a write isn't taken in place.
+enum TwMiss {
+    /// The stream underneath isn't a native file: it goes on when its
+    /// `closed`, which may run code, says it's open.
+    Ask(Object),
+    /// The general path has it.
+    Other,
+}
+
+/// `f`, one attempt at a read or a write in place: told whether the stream
+/// underneath is known to be open, and made again once that has been asked
+/// of a stream which is no native file (as CPython's `CHECK_CLOSED` asks).
+#[inline(always)]
+fn tw_in_place<R>(
+    closed: fn(&Object) -> Result<bool, RuntimeError>,
+    mut f: impl FnMut(bool) -> Result<R, TwMiss>,
+) -> Option<R> {
+    match f(false) {
+        Ok(r) => Some(r),
+        Err(TwMiss::Other) => None,
+        Err(TwMiss::Ask(under)) => match closed(&under) {
+            Ok(false) => f(true).ok(),
+            _ => None,
+        },
+    }
+}
+
+/// Whether the stream `s` is open, where that can be told without running
+/// code: a native file, a stream that keeps `IOBase`'s own `closed` (a
+/// socket's), or a `BufferedReader` or `BufferedWriter` over one.
+fn stream_open(s: &Object) -> bool {
+    match s {
+        Object::File(f) => !f.is_closed(),
+        Object::Instance(i)
+            if is_class_at(i, &BUFFERED_READER_AT) || is_class_at(i, &BUFFERED_WRITER_AT) =>
+        {
+            let Ok(d) = i.dict_cell().try_borrow() else {
+                return false;
+            };
+            TwPlaces::with(|at| at.get(&d, TwHot::Raw)).is_some_and(|raw| match raw {
+                Object::File(f) => !f.is_closed(),
+                raw => py_closed_is_plain(raw) && matches!(py_closed(raw), Ok(false)),
+            })
+        }
+        s => py_closed_is_plain(s) && matches!(py_closed(s), Ok(false)),
+    }
+}
+
+fn tw_buffer_closed(buffer: &Object) -> Result<bool, RuntimeError> {
+    py_get_attr(buffer, "closed").map(|c| c.is_truthy())
+}
+
+/// `readline()` where the decoded text already holds the line up to a
+/// `\n` that ends it as it is, with no `\r` to translate or count before
+/// it: the usual line of a stream that has been read from. `None`, with
+/// nothing changed, for anything else.
+fn tw_line_ready(inst: &crate::types::PyInstance) -> Option<Object> {
+    tw_in_place(tw_buffer_closed, |open| tw_line_try(inst, open))
+}
+
+/// [`tw_line_ready`], once: `open` when the buffer is known to be.
+fn tw_line_try(inst: &crate::types::PyInstance, open: bool) -> Result<Object, TwMiss> {
+    let Ok(mut d) = inst.dict_cell().try_borrow_mut() else {
+        return Err(TwMiss::Other);
+    };
+    let line = TwPlaces::with(|at| {
+        // (The text first: a stream not read from yet has none.)
+        let (Object::Str(text), Object::Int(pos)) =
+            (at.get(&d, TwHot::DecBuf)?, at.get(&d, TwHot::DecPos)?)
+        else {
+            return None;
+        };
+        if !matches!(at.get(&d, TwHot::Init)?, Object::Bool(true))
+            || !matches!(at.get(&d, TwHot::DecWstr)?, Object::Bool(false))
+        {
+            return None;
+        }
+        match at.get(&d, TwHot::Buffer)? {
+            // (A file open for writing only has no line to give.)
+            Object::File(f) if !f.is_closed() && f.readable() => {}
+            Object::File(_) => return None,
+            other if open || stream_open(other) => {}
+            other => return Some(Err(TwMiss::Ask(other.clone()))),
+        }
+        let universal = match at.get(&d, TwHot::Newline)? {
+            Object::None => true,
+            Object::Str(s) if s.is_empty() => true,
+            Object::Str(s) if &**s == "\n" => false,
+            _ => return None,
+        };
+        let pos = usize::try_from(*pos).ok()?;
+        let rest = text.as_bytes().get(pos..)?;
+        let end = if universal {
+            memchr::memchr2(b'\n', b'\r', rest)
+        } else {
+            memchr::memchr(b'\n', rest)
+        }?;
+        if rest[end] != b'\n' {
+            return None;
+        }
+        if universal
+            && !matches!(at.get(&d, TwHot::Seen)?, Object::Int(seen) if seen & SEEN_LF != 0)
+        {
+            return None;
+        }
+        let end = pos + end + 1;
+        let line = Object::Str(SharedStr::from(text.get(pos..end)?));
+        let at = at.of(&d, TwHot::DecPos)?;
+        *d.map_mut_value_store().get_index_mut(at)?.1 = Object::Int(end as i64);
+        Some(Ok(line))
+    });
+    line.unwrap_or(Err(TwMiss::Other))
+}
+
+/// The `BufferedReader` and `BufferedWriter` classes' addresses (they live
+/// as long as the process).
+static BUFFERED_READER_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUFFERED_WRITER_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn is_class_at(inst: &crate::types::PyInstance, at: &std::sync::atomic::AtomicUsize) -> bool {
+    at.load(std::sync::atomic::Ordering::Relaxed) == std::ptr::from_ref(inst.cls_raw()) as usize
+}
+
+/// `readline()` of a `BufferedReader` whose read-ahead holds the whole
+/// line. `None`, with nothing changed, for anything else.
+fn bw_line_ready(inst: &crate::types::PyInstance) -> Option<Object> {
+    if !is_class_at(inst, &BUFFERED_READER_AT) {
+        return None;
+    }
+    tw_in_place(py_closed, |open| bw_line_try(inst, open))
+}
+
+/// [`bw_line_ready`], once: `open` when the raw stream is known to be.
+fn bw_line_try(inst: &crate::types::PyInstance, open: bool) -> Result<Object, TwMiss> {
+    let Ok(d) = inst.dict_cell().try_borrow() else {
+        return Err(TwMiss::Other);
+    };
+    let line = TwPlaces::with(|at| {
+        let Object::ByteArray(ahead) = at.get(&d, TwHot::ReadAhead)? else {
+            return None;
+        };
+        let mut ahead = ahead.try_borrow_mut().ok()?;
+        let unread = rd_unread(&ahead);
+        let n = memchr::memchr(b'\n', unread)? + 1;
+        if !matches!(at.get(&d, TwHot::Ok)?, Object::Bool(true)) {
+            return None;
+        }
+        match at.get(&d, TwHot::Raw)? {
+            Object::File(f) if !f.is_closed() => {}
+            Object::File(_) => return None,
+            other if open || stream_open(other) => {}
+            other => return Some(Err(TwMiss::Ask(other.clone()))),
+        }
+        let line = Object::new_bytes(&unread[..n]);
+        rd_take(&mut ahead, n);
+        Some(Ok(line))
+    });
+    line.unwrap_or(Err(TwMiss::Other))
+}
+
+/// How many threads are in a buffered stream's locked part (see
+/// [`BwWriteGuard`]).
+static BW_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `write(data)` of a `BufferedWriter` where the bytes join the pending
+/// ones with room to spare, no stream's lock held (one held over a slow
+/// flush or close has the write wait for it) and the GIL keeping it so.
+/// `None`, with nothing changed, for anything else.
+fn bw_write_pending(inst: &crate::types::PyInstance, data: &[u8]) -> Option<Object> {
+    if !is_class_at(inst, &BUFFERED_WRITER_AT)
+        || BW_LOCKED.load(std::sync::atomic::Ordering::Acquire) != 0
+        || crate::gil::free_threading_enabled()
+    {
+        return None;
+    }
+    tw_in_place(py_closed, |open| {
+        let Ok(d) = inst.dict_cell().try_borrow() else {
+            return Err(TwMiss::Other);
+        };
+        let n = TwPlaces::with(|at| {
+            let Object::ByteArray(pending) = at.get(&d, TwHot::WriteBuf)? else {
+                return None;
+            };
+            let mut pending = pending.try_borrow_mut().ok()?;
+            let Object::Int(size) = at.get(&d, TwHot::BufSize)? else {
+                return None;
+            };
+            if (pending.len() + data.len()) as i64 > *size
+                || !matches!(at.get(&d, TwHot::Ok)?, Object::Bool(true))
+            {
+                return None;
+            }
+            match at.get(&d, TwHot::Raw)? {
+                Object::File(f) if !f.is_closed() => {}
+                Object::File(_) => return None,
+                other if open || stream_open(other) => {}
+                other => return Some(Err(TwMiss::Ask(other.clone()))),
+            }
+            pending.extend_from_slice(data);
+            Some(Ok(Object::Int(data.len() as i64)))
+        });
+        n.unwrap_or(Err(TwMiss::Other))
+    })
+}
+
+/// Whether `inst` is a `TextIOWrapper` itself, whose iterator is the stream
+/// and steps by lines.
+#[inline]
+pub(crate) fn is_text_wrapper(inst: &crate::types::PyInstance) -> bool {
+    TEXT_WRAPPER_AT.load(std::sync::atomic::Ordering::Relaxed)
+        == std::ptr::from_ref(inst.cls_raw()) as usize
+}
+
+/// The `TextIOWrapper` class's address (it lives as long as the process).
+static TEXT_WRAPPER_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `next(t)` of a `TextIOWrapper` or a `BufferedReader` over a native file
+/// whose next line is at hand (see [`tw_line_ready`], [`bw_line_ready`]):
+/// it runs no code. `None`, with nothing changed, for anything else.
+#[inline]
+pub(crate) fn stream_line_step(inst: &crate::types::PyInstance) -> Option<Object> {
+    if is_text_wrapper(inst) {
+        tw_line_try(inst, false).ok()
+    } else if is_class_at(inst, &BUFFERED_READER_AT) {
+        bw_line_try(inst, false).ok()
+    } else {
+        None
+    }
+}
+
+/// `write(text)` where the encoded text is the string's own bytes and joins
+/// the pending ones without filling a chunk: the usual small write. `None`,
+/// with nothing changed, for anything else.
+fn tw_write_pending(inst: &crate::types::PyInstance, text: &SharedStr) -> Option<Object> {
+    tw_in_place(tw_buffer_closed, |open| tw_write_try(inst, text, open))
+}
+
+/// [`tw_write_pending`], once: `open` when the buffer is known to be.
+fn tw_write_try(
+    inst: &crate::types::PyInstance,
+    text: &SharedStr,
+    open: bool,
+) -> Result<Object, TwMiss> {
+    let Ok(mut d) = inst.dict_cell().try_borrow_mut() else {
+        return Err(TwMiss::Other);
+    };
+    let n = TwPlaces::with(|at| {
+        match at.get(&d, TwHot::Buffer)? {
+            Object::File(f) if !f.is_closed() => {}
+            Object::File(_) => return None,
+            other if open || stream_open(other) => {}
+            other => return Some(Err(TwMiss::Ask(other.clone()))),
+        }
+        if !matches!(at.get(&d, TwHot::Init)?, Object::Bool(true))
+            || matches!(at.get(&d, TwHot::DecDone), Some(Object::Bool(true)))
+            || !matches!(at.get(&d, TwHot::WriteThrough)?, Object::Bool(false))
+        {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        match at.get(&d, TwHot::Encoding)? {
+            Object::Str(e) => match &**e {
+                "utf-8" | "UTF-8" | "utf8" => {}
+                "ascii" | "latin-1" | "iso-8859-1" if bytes.is_ascii() => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+        let kept = match at.get(&d, TwHot::Newline)? {
+            Object::None => true,
+            Object::Str(s) => !s.starts_with('\r'),
+            _ => return None,
+        };
+        if !(kept && matches!(at.get(&d, TwHot::LineBuffering)?, Object::Bool(false)))
+            && memchr::memchr2(b'\n', b'\r', bytes).is_some()
+        {
+            return None;
+        }
+        let Object::Int(chunk) = at.get(&d, TwHot::Chunk)? else {
+            return None;
+        };
+        let Object::ByteArray(pending) = at.get(&d, TwHot::Pending)? else {
+            return None;
+        };
+        let mut pending = pending.try_borrow_mut().ok()?;
+        if (pending.len() + bytes.len()) as i64 >= *chunk {
+            return None;
+        }
+        // (Before the first bytes go in, where a missing field declines.)
+        let start = at.of(&d, TwHot::Start)?;
+        pending.extend_from_slice(bytes);
+        drop(pending);
+        if let Some((_, v)) = d.map_mut_value_store().get_index_mut(start) {
+            *v = Object::Bool(false);
+        }
+        Some(Ok(Object::Int(SharedStr::char_count(text) as i64)))
+    });
+    n.unwrap_or(Err(TwMiss::Other))
+}
+
 fn tw_encoding(inst: &crate::types::PyInstance) -> String {
-    match tw_get(inst, "encoding") {
+    match tw_field(inst, TwHot::Encoding) {
         Some(Object::Str(s)) => s.to_string(),
         _ => "utf-8".to_owned(),
     }
@@ -1732,7 +2192,7 @@ fn tw_errors(inst: &crate::types::PyInstance) -> String {
 /// so `TextIOWrapper(BufferedWriter(BytesIO()))` works like CPython's stack.
 #[allow(dead_code)]
 fn tw_buffer(inst: &crate::types::PyInstance) -> Result<Rc<PyFile>, RuntimeError> {
-    match tw_get(inst, "buffer") {
+    match tw_field(inst, TwHot::Buffer) {
         Some(obj) => resolve_raw_pyfile(&obj)
             .map_err(|_| crate::error::value_error("underlying buffer has been detached")),
         None => Err(crate::error::value_error(
@@ -1756,8 +2216,8 @@ fn resolve_locale_encoding(name: &str) -> String {
 }
 
 fn tw_buffer_target(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError> {
-    let buf =
-        tw_get(inst, "buffer").ok_or_else(|| value_error("underlying buffer has been detached"))?;
+    let buf = tw_field(inst, TwHot::Buffer)
+        .ok_or_else(|| value_error("underlying buffer has been detached"))?;
     // Address the *immediate* buffer, never reaching *through* an intermediate
     // `Buffered*` layer to the concrete `PyFile`. CPython's `TextIOWrapper`
     // calls `self.buffer.write/read/flush`, so a `TextIOWrapper(BufferedWriter(
@@ -1773,7 +2233,7 @@ fn resolve_raw_pyfile(obj: &Object) -> Result<Rc<PyFile>, RuntimeError> {
     match obj {
         Object::File(f) => Ok(f.clone()),
         Object::Instance(i) => {
-            let raw = tw_get(i, "raw")
+            let raw = tw_field(i, TwHot::Raw)
                 .ok_or_else(|| crate::error::value_error("raw stream unavailable"))?;
             resolve_raw_pyfile(&raw)
         }
@@ -1993,7 +2453,20 @@ fn build_iobase_family_inner() -> IoFamily {
     let buffered_reader = make_buffered("BufferedReader", buffered.clone());
     let buffered_writer = make_buffered("BufferedWriter", buffered.clone());
     let buffered_random = make_buffered("BufferedRandom", buffered.clone());
+    for (at, cls) in [
+        (&BUFFERED_READER_AT, &buffered_reader),
+        (&BUFFERED_WRITER_AT, &buffered_writer),
+    ] {
+        at.store(
+            Rc::as_ptr(cls) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let text_io_wrapper = make_text_io_wrapper(text.clone());
+    TEXT_WRAPPER_AT.store(
+        Rc::as_ptr(&text_io_wrapper) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let bytes_io = make_memory_stream(
         "BytesIO",
         buffered.clone(),
@@ -2696,7 +3169,7 @@ const RD_HEAD: usize = 8;
 /// whole by every call (a `readline` from a full buffer copied it three
 /// times).
 fn rd_cell(inst: &crate::types::PyInstance) -> Option<Rc<RefCell<Vec<u8>>>> {
-    match tw_get(inst, "_rdbuf") {
+    match tw_field(inst, TwHot::ReadAhead) {
         Some(Object::ByteArray(b)) => Some(b),
         _ => None,
     }
@@ -2770,7 +3243,7 @@ fn rdbuf_set(inst: &crate::types::PyInstance, data: &[u8]) {
             let mut v = Vec::with_capacity(RD_HEAD + data.len());
             rd_clear(&mut v);
             v.extend_from_slice(data);
-            tw_set(inst, "_rdbuf", Object::new_bytearray(v));
+            tw_put(inst, TwHot::ReadAhead, Object::new_bytearray(v));
         }
     }
 }
@@ -2791,7 +3264,7 @@ fn rdbuf_take_all(inst: &crate::types::PyInstance) -> Vec<u8> {
 /// The configured buffer size (`DEFAULT_BUFFER_SIZE` when not stored), used by
 /// the faithful `_pyio`-style buffered read/write algorithms.
 fn bw_buffer_size(inst: &crate::types::PyInstance) -> usize {
-    match tw_get(inst, "_bufsize") {
+    match tw_field(inst, TwHot::BufSize) {
         Some(Object::Int(n)) if n > 0 => n as usize,
         _ => BW_CHUNK,
     }
@@ -2802,7 +3275,7 @@ fn bw_buffer_size(inst: &crate::types::PyInstance) -> usize {
 /// appends to in place: as a `bytes` copied out and stored back, each small
 /// write copied everything pending several times.)
 fn wr_cell(inst: &crate::types::PyInstance) -> Option<Rc<RefCell<Vec<u8>>>> {
-    match tw_get(inst, "_wrbuf") {
+    match tw_field(inst, TwHot::WriteBuf) {
         Some(Object::ByteArray(b)) => Some(b),
         _ => None,
     }
@@ -2826,7 +3299,7 @@ fn wrbuf_set(inst: &crate::types::PyInstance, data: &[u8]) {
             v.clear();
             v.extend_from_slice(data);
         }
-        None => tw_set(inst, "_wrbuf", Object::new_bytearray(data.to_vec())),
+        None => tw_put(inst, TwHot::WriteBuf, Object::new_bytearray(data.to_vec())),
     }
 }
 
@@ -3060,18 +3533,18 @@ fn tw_buffer_tell(inst: &crate::types::PyInstance) -> Option<i64> {
 fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
     {
-        // Room for the dozen fields set below, so the dict doesn't grow
+        // Room for the fields set below and by a first read, so the dict doesn't grow
         // twice on the way.
         let mut d = inst.dict_cell().borrow_mut();
         if d.is_empty() {
-            d.reserve(12);
+            d.reserve(24);
         }
     }
     // CPython clears `self->ok` at the top of `__init__` and only sets it once
     // initialisation fully succeeds. A failed re-init (`test_initialization`:
     // `__init__(..., newline='xyzzy')`) therefore leaves the object
     // *uninitialised*, so a subsequent `read()` raises `ValueError`.
-    tw_set(&inst, "_initialized", Object::Bool(false));
+    tw_put(&inst, TwHot::Init, Object::Bool(false));
     let positional = &args[1..];
     let kw = |name: &str| {
         kwargs
@@ -3192,18 +3665,18 @@ fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         .or_else(|| kw("write_through"))
         .map(|v| v.is_truthy())
         .unwrap_or(false);
-    tw_set(&inst, "buffer", buffer);
-    tw_set(&inst, "encoding", Object::from_str(encoding.clone()));
+    tw_put(&inst, TwHot::Buffer, buffer);
+    tw_put(&inst, TwHot::Encoding, Object::from_str(encoding.clone()));
     tw_set(&inst, "errors", Object::from_str(errors));
-    tw_set(&inst, "newline", newline.unwrap_or(Object::None));
+    tw_put(&inst, TwHot::Newline, newline.unwrap_or(Object::None));
     // `newlines` starts `None` and is populated as terminators are read.
     tw_set(&inst, "newlines", Object::None);
     tw_set(&inst, "_detached", Object::Bool(false));
-    tw_set(&inst, "line_buffering", Object::Bool(line_buffering));
-    tw_set(&inst, "write_through", Object::Bool(write_through));
+    tw_put(&inst, TwHot::LineBuffering, Object::Bool(line_buffering));
+    tw_put(&inst, TwHot::WriteThrough, Object::Bool(write_through));
     // CPython's default text-layer read chunk (`_CHUNK_SIZE`); user-settable
     // and read back by `test_io.test_internal_buffer_size`.
-    tw_set(&inst, "_CHUNK_SIZE", Object::Int(8192));
+    tw_put(&inst, TwHot::Chunk, Object::Int(8192));
     // BOM-once bookkeeping: a fresh stream emits the BOM on the first write,
     // but an encoder constructed over a buffer already positioned past byte 0
     // (append mode, or `r+` after a prior write) must not (CPython's
@@ -3217,11 +3690,11 @@ fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
     } else {
         true
     };
-    tw_set(&inst, "_start_of_stream", Object::Bool(start_of_stream));
+    tw_put(&inst, TwHot::Start, Object::Bool(start_of_stream));
     // Fresh stream: no pending text-layer write bytes yet.
     tw_pending_set(&inst, Vec::new());
     // Initialisation fully succeeded — the object is now usable.
-    tw_set(&inst, "_initialized", Object::Bool(true));
+    tw_put(&inst, TwHot::Init, Object::Bool(true));
     Ok(Object::None)
 }
 
@@ -3244,7 +3717,7 @@ enum NewlineMode {
 }
 
 fn tw_newline_mode(inst: &crate::types::PyInstance) -> NewlineMode {
-    match tw_get(inst, "newline") {
+    match tw_field(inst, TwHot::Newline) {
         Some(Object::Str(s)) => match &*s {
             "" => NewlineMode::Passthrough,
             "\n" => NewlineMode::Lf,
@@ -3294,31 +3767,35 @@ fn tw_record_newlines(inst: &crate::types::PyInstance, src: &str) {
     if src.is_empty() {
         return;
     }
-    let mut mask = match tw_get(inst, "_newlines_seen") {
+    let mut mask = match tw_field(inst, TwHot::Seen) {
         Some(Object::Int(n)) => n,
         _ => 0,
     };
+    let known = mask;
     let b = src.as_bytes();
     let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'\r' => {
-                if i + 1 < b.len() && b[i + 1] == b'\n' {
-                    mask |= SEEN_CRLF;
-                    i += 2;
-                } else {
-                    mask |= SEEN_CR;
-                    i += 1;
-                }
-            }
-            b'\n' => {
-                mask |= SEEN_LF;
+    // (Each terminator seen is looked for no more.)
+    while mask != SEEN_CR | SEEN_LF | SEEN_CRLF {
+        let next = if mask & SEEN_LF != 0 {
+            memchr::memchr(b'\r', &b[i..])
+        } else {
+            memchr::memchr2(b'\n', b'\r', &b[i..])
+        };
+        let Some(at) = next.map(|n| n + i) else { break };
+        i = at + 1;
+        mask |= match (b[at], b.get(i)) {
+            (b'\r', Some(b'\n')) => {
                 i += 1;
+                SEEN_CRLF
             }
-            _ => i += 1,
-        }
+            (b'\r', _) => SEEN_CR,
+            _ => SEEN_LF,
+        };
     }
-    tw_set(inst, "_newlines_seen", Object::Int(mask));
+    if mask == known && mask != 0 {
+        return;
+    }
+    tw_put(inst, TwHot::Seen, Object::Int(mask));
     tw_set(inst, "newlines", newlines_value(mask));
 }
 
@@ -3326,8 +3803,13 @@ fn tw_record_newlines(inst: &crate::types::PyInstance, src: &str) {
 /// lone `\r` both become `\n`), stopping after `max_chars` output characters
 /// if given. Returns the translated text and the number of **source bytes**
 /// consumed so the caller can advance its cursor.
-fn translate_universal(s: &str, max_chars: Option<usize>) -> (String, usize) {
-    let mut out = String::new();
+fn translate_universal(s: &str, max_chars: Option<usize>) -> (std::borrow::Cow<'_, str>, usize) {
+    // (Text without a `\r` is its own translation.)
+    let (taken, len) = take_chars(s, max_chars);
+    if memchr::memchr(b'\r', taken.as_bytes()).is_none() {
+        return (std::borrow::Cow::Borrowed(taken), len);
+    }
+    let mut out = String::with_capacity(len);
     let mut out_count = 0usize;
     let mut consumed = 0usize;
     let mut iter = s.char_indices().peekable();
@@ -3352,7 +3834,7 @@ fn translate_universal(s: &str, max_chars: Option<usize>) -> (String, usize) {
             break;
         }
     }
-    (out, consumed)
+    (std::borrow::Cow::Owned(out), consumed)
 }
 
 /// Take up to `max_chars` characters from `s` verbatim (no newline
@@ -3374,41 +3856,17 @@ fn take_chars(s: &str, max_chars: Option<usize>) -> (&str, usize) {
 fn find_line(s: &str, mode: NewlineMode) -> (&str, usize) {
     let b = s.as_bytes();
     let span = match mode {
-        NewlineMode::Lf => b.iter().position(|&x| x == b'\n').map(|k| k + 1),
-        NewlineMode::Cr => b.iter().position(|&x| x == b'\r').map(|k| k + 1),
-        NewlineMode::CrLf => {
-            let mut i = 0;
-            let mut found = None;
-            while i + 1 < b.len() {
-                if b[i] == b'\r' && b[i + 1] == b'\n' {
-                    found = Some(i + 2);
-                    break;
-                }
-                i += 1;
-            }
-            found
-        }
+        NewlineMode::Lf => memchr::memchr(b'\n', b).map(|k| k + 1),
+        NewlineMode::Cr => memchr::memchr(b'\r', b).map(|k| k + 1),
+        NewlineMode::CrLf => memchr::memmem::find(b, b"\r\n").map(|k| k + 2),
         NewlineMode::Universal | NewlineMode::Passthrough => {
-            let mut i = 0;
-            let mut found = None;
-            while i < b.len() {
-                match b[i] {
-                    b'\n' => {
-                        found = Some(i + 1);
-                        break;
-                    }
-                    b'\r' => {
-                        found = Some(if i + 1 < b.len() && b[i + 1] == b'\n' {
-                            i + 2
-                        } else {
-                            i + 1
-                        });
-                        break;
-                    }
-                    _ => i += 1,
+            memchr::memchr2(b'\n', b'\r', b).map(|k| {
+                if b[k] == b'\r' && b.get(k + 1) == Some(&b'\n') {
+                    k + 2
+                } else {
+                    k + 1
                 }
-            }
-            found
+            })
         }
     };
     let end = span.unwrap_or(s.len());
@@ -3425,17 +3883,12 @@ fn find_line(s: &str, mode: NewlineMode) -> (&str, usize) {
 fn streaming_line_ready(s: &str, mode: NewlineMode) -> bool {
     let b = s.as_bytes();
     match mode {
-        NewlineMode::Lf => b.contains(&b'\n'),
-        NewlineMode::Cr => b.contains(&b'\r'),
-        NewlineMode::CrLf => b.windows(2).any(|w| w == b"\r\n"),
+        NewlineMode::Lf => memchr::memchr(b'\n', b).is_some(),
+        NewlineMode::Cr => memchr::memchr(b'\r', b).is_some(),
+        NewlineMode::CrLf => memchr::memmem::find(b, b"\r\n").is_some(),
+        // (A last `\r` may be half of a `\r\n`.)
         NewlineMode::Universal | NewlineMode::Passthrough => {
-            if b.contains(&b'\n') {
-                return true;
-            }
-            match b.iter().position(|&x| x == b'\r') {
-                Some(p) => p + 1 < b.len(),
-                None => false,
-            }
+            memchr::memchr2(b'\n', b'\r', b).is_some_and(|p| b[p] == b'\n' || p + 1 < b.len())
         }
     }
 }
@@ -3509,7 +3962,7 @@ fn tw_read_all_from_py(
     inst: &crate::types::PyInstance,
     buffer: &Object,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let chunk = match tw_get(inst, "_CHUNK_SIZE") {
+    let chunk = match tw_field(inst, TwHot::Chunk) {
         Some(Object::Int(n)) if n > 0 => n,
         _ => 8192,
     };
@@ -3553,7 +4006,7 @@ fn tw_read_all_from_py(
 }
 
 fn tw_ensure_decoded(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError> {
-    if matches!(tw_get(inst, "_dec_done"), Some(Object::Bool(true))) {
+    if matches!(tw_field(inst, TwHot::DecDone), Some(Object::Bool(true))) {
         return Ok(());
     }
     // A non-seekable stream (socket/pipe) is decoded *incrementally* — the
@@ -3615,12 +4068,15 @@ fn tw_ensure_decoded(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeE
     let _exempt = crate::stdlib::codecs_mod::io_text_exempt_guard();
     let text_obj = crate::stdlib::codecs_mod::decode_bytes_obj(&raw, &encoding, &errors)?;
     let is_wstr = matches!(text_obj, Object::WStr(_));
-    let text = crate::builtins::bridge_str_of(&text_obj).unwrap_or_default();
-    tw_set(inst, "_dec_buf", Object::from_str(text));
-    tw_set(inst, "_dec_wstr", Object::Bool(is_wstr));
-    tw_set(inst, "_dec_pos", Object::Int(0));
+    let text = match text_obj {
+        Object::Str(_) => text_obj,
+        _ => Object::from_str(crate::builtins::bridge_str_of(&text_obj).unwrap_or_default()),
+    };
+    tw_put(inst, TwHot::DecBuf, text);
+    tw_put(inst, TwHot::DecWstr, Object::Bool(is_wstr));
+    tw_put(inst, TwHot::DecPos, Object::Int(0));
     tw_set(inst, "_dec_start", Object::Int(start));
-    tw_set(inst, "_dec_done", Object::Bool(true));
+    tw_put(inst, TwHot::DecDone, Object::Bool(true));
     Ok(())
 }
 
@@ -3667,7 +4123,7 @@ fn tw_is_streaming(inst: &crate::types::PyInstance) -> bool {
 /// `True` once the underlying stream has reported EOF and the snapshot is
 /// complete (no more chunks will arrive).
 fn tw_dec_is_done(inst: &crate::types::PyInstance) -> bool {
-    matches!(tw_get(inst, "_dec_done"), Some(Object::Bool(true)))
+    matches!(tw_field(inst, TwHot::DecDone), Some(Object::Bool(true)))
 }
 
 /// Is the underlying buffer seekable? Probed through the buffer object's own
@@ -3676,7 +4132,7 @@ fn tw_dec_is_done(inst: &crate::types::PyInstance) -> bool {
 /// behaviour for in-memory and file streams (only a definite `False` opts into
 /// the incremental path).
 fn tw_buffer_seekable(inst: &crate::types::PyInstance) -> bool {
-    match tw_get(inst, "buffer") {
+    match tw_field(inst, TwHot::Buffer) {
         Some(buf) => match py_call(&buf, "seekable", &[]) {
             Ok(o) => o.is_truthy(),
             Err(_) => true,
@@ -3687,12 +4143,12 @@ fn tw_buffer_seekable(inst: &crate::types::PyInstance) -> bool {
 
 /// Initialise an empty incremental decode snapshot for a non-seekable stream.
 fn tw_init_stream(inst: &crate::types::PyInstance) {
-    tw_set(inst, "_dec_buf", Object::from_str(String::new()));
-    tw_set(inst, "_dec_pos", Object::Int(0));
-    tw_set(inst, "_dec_wstr", Object::Bool(false));
+    tw_put(inst, TwHot::DecBuf, Object::from_str(String::new()));
+    tw_put(inst, TwHot::DecPos, Object::Int(0));
+    tw_put(inst, TwHot::DecWstr, Object::Bool(false));
     tw_set(inst, "_dec_partial", Object::new_bytes(Vec::new()));
     tw_set(inst, "_dec_start", Object::Int(0));
-    tw_set(inst, "_dec_done", Object::Bool(false));
+    tw_put(inst, TwHot::DecDone, Object::Bool(false));
     tw_set(inst, "_dec_stream", Object::Bool(true));
 }
 
@@ -3703,14 +4159,13 @@ fn tw_init_stream(inst: &crate::types::PyInstance) {
 /// reports EOF. This is the streaming analogue of `tw_ensure_decoded`'s eager
 /// drain and is the key to `readline()` over sockets/pipes returning as soon as
 /// a line is available instead of blocking for an EOF that never comes.
-fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError> {
+///
+/// With `whole`, everything to the end of the stream in one read (`read()`).
+fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>, whole: bool) -> Result<(), RuntimeError> {
     if tw_dec_is_done(inst) {
         return Ok(());
     }
-    let chunk = match tw_get(inst, "_CHUNK_SIZE") {
-        Some(Object::Int(n)) if n > 0 => n as usize,
-        _ => 8192,
-    };
+    let chunk = (!whole).then(|| tw_chunk_size(inst));
     let raw: Vec<u8> = match tw_buffer_target(inst)? {
         RawTarget::Native(file) => {
             if matches!(
@@ -3724,18 +4179,22 @@ fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError
             // `read_bytes(Some(n))` performs exactly one backend read of up to
             // `n` bytes, so a pipe yields whatever is available without blocking
             // for the full chunk.
-            file.read_bytes(Some(chunk))?
+            file.read_bytes(chunk)?
         }
         RawTarget::Py(buffer) => {
-            let has_read1 = crate::vm_singletons::current_interpreter_ptr()
-                .map(|ptr| {
-                    // SAFETY: published by the enclosing VM frame on this thread.
-                    let interp = unsafe { &mut *ptr };
-                    interp.load_attr_public(&buffer, "read1").is_ok()
-                })
-                .unwrap_or(false);
+            let has_read1 = chunk.is_some()
+                && crate::vm_singletons::current_interpreter_ptr()
+                    .map(|ptr| {
+                        // SAFETY: published by the enclosing VM frame on this thread.
+                        let interp = unsafe { &mut *ptr };
+                        interp.load_attr_public(&buffer, "read1").is_ok()
+                    })
+                    .unwrap_or(false);
             let method = if has_read1 { "read1" } else { "read" };
-            let part_obj = py_call(&buffer, method, &[Object::Int(chunk as i64)])?;
+            let part_obj = match chunk {
+                Some(n) => py_call(&buffer, method, &[Object::Int(n as i64)])?,
+                None => py_call(&buffer, method, &[])?,
+            };
             match &part_obj {
                 Object::None => Vec::new(),
                 _ => match part_obj.as_bytes_view() {
@@ -3750,7 +4209,7 @@ fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError
             }
         }
     };
-    let eof = raw.is_empty();
+    let eof = whole || raw.is_empty();
     // Prepend any held-back partial multi-byte tail from the previous chunk.
     let mut combined = match tw_get(inst, "_dec_partial") {
         Some(o) => o.as_bytes_view().unwrap_or_default(),
@@ -3767,25 +4226,49 @@ fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError
     } else {
         utf8_complete_prefix_len(&combined)
     };
-    let (to_decode, leftover) = combined.split_at(safe);
+    // A `\r` at the chunk's end waits for what follows it, as CPython's
+    // newline decoder has it wait: with a `\n` next, the two are one line's
+    // end.
+    let wide = encoding.get(..5).is_some_and(|e| {
+        ["utf-1", "utf_1", "utf-3", "utf_3", "utf16", "utf32"]
+            .iter()
+            .any(|w| e.eq_ignore_ascii_case(w))
+    });
+    let held = !eof
+        && !wide
+        && combined[..safe].ends_with(b"\r")
+        && matches!(
+            tw_newline_mode(inst),
+            NewlineMode::Universal | NewlineMode::Passthrough
+        );
+    let (to_decode, leftover) = combined.split_at(safe - usize::from(held));
     // Text-model check happened at construction, not per read.
     let _exempt = crate::stdlib::codecs_mod::io_text_exempt_guard();
     let text_obj = crate::stdlib::codecs_mod::decode_bytes_obj(to_decode, &encoding, &errors)?;
     let is_wstr = matches!(text_obj, Object::WStr(_));
     let text = crate::builtins::bridge_str_of(&text_obj).unwrap_or_default();
     if !text.is_empty() {
-        let (buf, _pos) = tw_dec_state(inst);
-        let mut joined = String::with_capacity(buf.len() + text.len());
-        joined.push_str(&buf);
+        // The text already read goes (a long stream's buffer would copy it
+        // again for every chunk), counted in where the snapshot starts.
+        let (buf, pos) = tw_dec_state(inst);
+        let left = &buf[pos..];
+        let mut joined = String::with_capacity(left.len() + text.len());
+        joined.push_str(left);
         joined.push_str(&text);
-        tw_set(inst, "_dec_buf", Object::from_str(joined));
+        let start = match tw_get(inst, "_dec_start") {
+            Some(Object::Int(n)) => n,
+            _ => 0,
+        };
+        tw_put(inst, TwHot::DecBuf, Object::from_str(joined));
+        tw_put(inst, TwHot::DecPos, Object::Int(0));
+        tw_set(inst, "_dec_start", Object::Int(start + pos as i64));
     }
     if is_wstr {
-        tw_set(inst, "_dec_wstr", Object::Bool(true));
+        tw_put(inst, TwHot::DecWstr, Object::Bool(true));
     }
     tw_set(inst, "_dec_partial", Object::new_bytes(leftover));
     if eof {
-        tw_set(inst, "_dec_done", Object::Bool(true));
+        tw_put(inst, TwHot::DecDone, Object::Bool(true));
     }
     Ok(())
 }
@@ -3793,14 +4276,14 @@ fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>) -> Result<(), RuntimeError
 /// `True` when the active decode snapshot holds bridged lone surrogates, so
 /// read output must be un-bridged back into a `WStr`.
 fn tw_dec_is_wstr(inst: &crate::types::PyInstance) -> bool {
-    matches!(tw_get(inst, "_dec_wstr"), Some(Object::Bool(true)))
+    matches!(tw_field(inst, TwHot::DecWstr), Some(Object::Bool(true)))
 }
 
 /// Canonicalise a (possibly bridged) decoded-snapshot slice to a `str`/`WStr`
 /// output object, honouring whether the snapshot carries bridged surrogates.
-fn tw_dec_output(inst: &crate::types::PyInstance, s: String) -> Object {
+fn tw_dec_output(inst: &crate::types::PyInstance, s: &str) -> Object {
     if tw_dec_is_wstr(inst) {
-        crate::builtins::bridge_to_object(&s)
+        crate::builtins::bridge_to_object(s)
     } else {
         Object::from_str(s)
     }
@@ -3824,11 +4307,11 @@ fn tw_reset_decoded(inst: &crate::types::PyInstance) {
 }
 
 fn tw_dec_state(inst: &crate::types::PyInstance) -> (SharedStr, usize) {
-    let buf = match tw_get(inst, "_dec_buf") {
+    let buf = match tw_field(inst, TwHot::DecBuf) {
         Some(Object::Str(s)) => s,
         _ => SharedStr::from(""),
     };
-    let pos = match tw_get(inst, "_dec_pos") {
+    let pos = match tw_field(inst, TwHot::DecPos) {
         Some(Object::Int(n)) => n.max(0) as usize,
         _ => 0,
     };
@@ -3844,7 +4327,7 @@ fn tw_dec_state(inst: &crate::types::PyInstance) -> (SharedStr, usize) {
 /// fall back to the buffer's own offset (`test_io.test_seek_bom`). Without a
 /// snapshot it is simply the buffer's current offset.
 fn tw_byte_position(inst: &crate::types::PyInstance) -> Result<i64, RuntimeError> {
-    if matches!(tw_get(inst, "_dec_done"), Some(Object::Bool(true))) {
+    if matches!(tw_field(inst, TwHot::DecDone), Some(Object::Bool(true))) {
         let encoding = tw_encoding(inst);
         if crate::stdlib::codecs_mod::bom_continuation(&encoding).is_none() {
             let (buf, pos) = tw_dec_state(inst);
@@ -3852,6 +4335,10 @@ fn tw_byte_position(inst: &crate::types::PyInstance) -> Result<i64, RuntimeError
                 Some(Object::Int(n)) => n.max(0),
                 _ => 0,
             };
+            // (UTF-8 text is held as it was encoded.)
+            if encoding_is_utf8(&encoding) && !tw_dec_is_wstr(inst) {
+                return Ok(start + pos as i64);
+            }
             let errors = tw_errors(inst);
             // Text-model check happened at construction, not per operation.
             let _exempt = crate::stdlib::codecs_mod::io_text_exempt_guard();
@@ -3893,7 +4380,7 @@ fn tw_byte_position(inst: &crate::types::PyInstance) -> Result<i64, RuntimeError
 /// EOF and `tell()` keeps reporting the stale read cookie
 /// (`test_tempfile.test_text_newline_and_encoding`'s rollover check).
 fn tw_sync_for_write(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
-    if !matches!(tw_get(inst, "_dec_done"), Some(Object::Bool(true))) {
+    if !matches!(tw_field(inst, TwHot::DecDone), Some(Object::Bool(true))) {
         return Ok(());
     }
     let target = tw_byte_position(inst)?;
@@ -3910,6 +4397,11 @@ fn tw_sync_for_write(inst: &crate::types::PyInstance) -> Result<(), RuntimeError
 }
 
 fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [Object::Instance(inst), Object::Str(text)] = args {
+        if let Some(n) = tw_write_pending(inst, text) {
+            return Ok(n);
+        }
+    }
     let inst = tw_self(args)?;
     // A surrogate-bearing `str` (`WStr`, RFC 0040) keeps its raw code points
     // for the encoder so `errors='replace'`/`surrogateescape` see the lone
@@ -3971,7 +4463,7 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     // write to a stream not at byte 0 — use the BOM-less continuation codec.
     let effective_encoding = match bom_continuation(&encoding) {
         Some(cont) => {
-            let start = matches!(tw_get(&inst, "_start_of_stream"), Some(Object::Bool(true)));
+            let start = matches!(tw_field(&inst, TwHot::Start), Some(Object::Bool(true)));
             if start {
                 encoding.clone()
             } else {
@@ -4017,29 +4509,34 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     };
     // Any successful write leaves the stream past its start.
-    tw_set(&inst, "_start_of_stream", Object::Bool(false));
+    tw_put(&inst, TwHot::Start, Object::Bool(false));
     // CPython's C `TextIOWrapper` does not push every encoded write straight to
     // the buffer: it accumulates them in an internal `pending_bytes` buffer and
     // only flushes to `self.buffer` once the pending count reaches
     // `_CHUNK_SIZE`, on `line_buffering`/`write_through`, or an explicit
     // `flush()` (`_io_TextIOWrapper_write_impl`). `test_internal_buffer_size`
     // and `test_issue119506` pin this exactly.
-    let line_buffering = matches!(tw_get(&inst, "line_buffering"), Some(Object::Bool(true)));
-    let write_through = matches!(tw_get(&inst, "write_through"), Some(Object::Bool(true)));
+    let line_buffering = matches!(
+        tw_field(&inst, TwHot::LineBuffering),
+        Some(Object::Bool(true))
+    );
+    let write_through = matches!(
+        tw_field(&inst, TwHot::WriteThrough),
+        Some(Object::Bool(true))
+    );
     // `needflush` (a true buffer-level flush) fires for line buffering once the
     // text contains a recognised terminator.
     let needflush = line_buffering && has_newline;
     let bytes_len = bytes.len();
     let chunk = tw_chunk_size(&inst);
-    let pending = tw_pending_get(&inst);
+    let pending = tw_pending_len(&inst);
     // CPython caps a single concatenation at `chunk_size`: if appending the new
     // bytes would exceed it, flush the existing pending first and start a fresh
     // pending buffer with the new bytes (`_io_TextIOWrapper_write_impl`).
-    let count = if pending.is_empty() {
+    let count = if pending == 0 {
         tw_pending_set(&inst, bytes);
         bytes_len
-    } else if pending.len() + bytes_len > chunk {
-        tw_pending_set(&inst, pending);
+    } else if pending + bytes_len > chunk {
         tw_writeflush(&inst)?;
         // A reentrant `write()` invoked from inside `buffer.write()` during the
         // flush above (a buffer whose `write` calls back into the text layer)
@@ -4047,17 +4544,17 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
         // than the new bytes, so flush it out before installing them — otherwise
         // `tw_pending_set(bytes)` would clobber it and drop the reentrant write
         // (CPython's gh-119506 fix; `test_io.test_issue119506`).
-        while !tw_pending_get(&inst).is_empty() {
+        while tw_pending_len(&inst) != 0 {
             tw_writeflush(&inst)?;
         }
         tw_pending_set(&inst, bytes);
         bytes_len
     } else {
-        let mut p = pending;
-        p.extend_from_slice(&bytes);
-        let c = p.len();
-        tw_pending_set(&inst, p);
-        c
+        match tw_field(&inst, TwHot::Pending) {
+            Some(Object::ByteArray(p)) => p.borrow_mut().extend_from_slice(&bytes),
+            _ => tw_pending_set(&inst, bytes),
+        }
+        pending + bytes_len
     };
     if count >= chunk || needflush || write_through {
         tw_writeflush(&inst)?;
@@ -4075,21 +4572,31 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Int(text.chars().count() as i64))
 }
 
-/// The encoded `pending_bytes` not yet pushed to `self.buffer`.
-fn tw_pending_get(inst: &crate::types::PyInstance) -> Vec<u8> {
-    match tw_get(inst, "_pending") {
-        Some(o) => o.as_bytes_view().unwrap_or_default(),
-        None => Vec::new(),
+/// How many bytes of the encoded `pending_bytes` aren't yet pushed to
+/// `self.buffer`.
+fn tw_pending_len(inst: &crate::types::PyInstance) -> usize {
+    match tw_field(inst, TwHot::Pending) {
+        Some(Object::ByteArray(b)) => b.borrow().len(),
+        _ => 0,
     }
 }
 
+/// The pending bytes, taken: none are left.
+fn tw_pending_take(inst: &crate::types::PyInstance) -> Vec<u8> {
+    match tw_field(inst, TwHot::Pending) {
+        Some(Object::ByteArray(b)) => std::mem::take(&mut *b.borrow_mut()),
+        _ => Vec::new(),
+    }
+}
+
+/// (A `bytearray`, so that a write appends in place.)
 fn tw_pending_set(inst: &crate::types::PyInstance, v: Vec<u8>) {
-    tw_set(inst, "_pending", Object::new_bytes(v));
+    tw_put(inst, TwHot::Pending, Object::new_bytearray(v));
 }
 
 /// `_CHUNK_SIZE` — the text layer's write-flush threshold and read-chunk size.
 fn tw_chunk_size(inst: &crate::types::PyInstance) -> usize {
-    match tw_get(inst, "_CHUNK_SIZE") {
+    match tw_field(inst, TwHot::Chunk) {
         Some(Object::Int(n)) if n > 0 => n as usize,
         _ => 8192,
     }
@@ -4100,11 +4607,10 @@ fn tw_chunk_size(inst: &crate::types::PyInstance) -> usize {
 /// *before* the write so a reentrant `write` (a buffer whose `write` calls back
 /// into the text layer) starts from an empty pending buffer.
 fn tw_writeflush(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
-    let pending = tw_pending_get(inst);
+    let pending = tw_pending_take(inst);
     if pending.is_empty() {
         return Ok(());
     }
-    tw_pending_set(inst, Vec::new());
     match tw_buffer_target(inst)? {
         RawTarget::Native(file) => {
             // CPython's `TextIOWrapper` calls `self.buffer.write(bytes)`
@@ -4128,6 +4634,7 @@ fn tw_writeflush(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
 fn tw_read(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
     tw_require_init(&inst)?;
+    tw_check_open(&inst, "read")?;
     tw_check_readable(&inst)?;
     // The codec/newline are locked once a read has occurred (`reconfigure`).
     tw_set(&inst, "_read_started", Object::Bool(true));
@@ -4144,16 +4651,14 @@ fn tw_read(args: &[Object]) -> Result<Object, RuntimeError> {
     if tw_is_streaming(&inst) {
         match size {
             None => {
-                while !tw_dec_is_done(&inst) {
-                    tw_fill_chunk(&inst)?;
-                }
+                tw_fill_chunk(&inst, true)?;
             }
             Some(n) => loop {
                 let (buf, pos) = tw_dec_state(&inst);
-                if buf[pos..].chars().count() >= n || tw_dec_is_done(&inst) {
+                if n == 0 || buf[pos..].chars().nth(n - 1).is_some() || tw_dec_is_done(&inst) {
                     break;
                 }
-                tw_fill_chunk(&inst)?;
+                tw_fill_chunk(&inst, false)?;
             },
         }
     }
@@ -4163,19 +4668,32 @@ fn tw_read(args: &[Object]) -> Result<Object, RuntimeError> {
         NewlineMode::Universal => translate_universal(remaining, size),
         _ => {
             let (slice, c) = take_chars(remaining, size);
-            (slice.to_string(), c)
+            (std::borrow::Cow::Borrowed(slice), c)
         }
     };
     if matches!(mode, NewlineMode::Universal | NewlineMode::Passthrough) {
         tw_record_newlines(&inst, &remaining[..consumed]);
     }
-    tw_set(&inst, "_dec_pos", Object::Int((pos + consumed) as i64));
-    Ok(tw_dec_output(&inst, out))
+    tw_put(&inst, TwHot::DecPos, Object::Int((pos + consumed) as i64));
+    // (All of the text at once is the decoded string itself.)
+    if pos == 0
+        && matches!(&out, std::borrow::Cow::Borrowed(s) if s.len() == buf.len())
+        && !tw_dec_is_wstr(&inst)
+    {
+        return Ok(Object::Str(buf.clone()));
+    }
+    Ok(tw_dec_output(&inst, &out))
 }
 
 fn tw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [Object::Instance(inst)] = args {
+        if let Some(line) = tw_line_ready(inst) {
+            return Ok(line);
+        }
+    }
     let inst = tw_self(args)?;
     tw_require_init(&inst)?;
+    tw_check_open(&inst, "read")?;
     tw_check_readable(&inst)?;
     tw_set(&inst, "_read_started", Object::Bool(true));
     tw_ensure_decoded(&inst)?;
@@ -4203,7 +4721,7 @@ fn tw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
             if tw_dec_is_done(&inst) {
                 break;
             }
-            tw_fill_chunk(&inst)?;
+            tw_fill_chunk(&inst, false)?;
         }
     }
     let (buf, pos) = tw_dec_state(&inst);
@@ -4211,22 +4729,24 @@ fn tw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
     if full.is_empty() {
         return Ok(Object::from_str(String::new()));
     }
-    // Honour an explicit size cap on the streaming path (CPython `readline(size)`);
-    // the eager/seekable path keeps its prior behaviour of ignoring the cap.
-    let remaining: &str = match (tw_is_streaming(&inst), limit) {
-        (true, Some(lim)) => take_chars(full, Some(lim)).0,
-        _ => full,
-    };
-    let (line, consumed) = find_line(remaining, mode);
-    let out = match mode {
-        NewlineMode::Universal => translate_universal(line, None).0,
-        _ => line.to_string(),
+    // (A cap counts characters as they're given back, so a `\r\n` that
+    // becomes a `\n` counts once.)
+    let (out, consumed) = match mode {
+        NewlineMode::Universal => translate_universal(find_line(full, mode).0, limit),
+        _ => {
+            let capped = match limit {
+                Some(_) => take_chars(full, limit).0,
+                None => full,
+            };
+            let (line, consumed) = find_line(capped, mode);
+            (std::borrow::Cow::Borrowed(line), consumed)
+        }
     };
     if matches!(mode, NewlineMode::Universal | NewlineMode::Passthrough) {
-        tw_record_newlines(&inst, &remaining[..consumed]);
+        tw_record_newlines(&inst, &full[..consumed]);
     }
-    tw_set(&inst, "_dec_pos", Object::Int((pos + consumed) as i64));
-    Ok(tw_dec_output(&inst, out))
+    tw_put(&inst, TwHot::DecPos, Object::Int((pos + consumed) as i64));
+    Ok(tw_dec_output(&inst, &out))
 }
 
 fn tw_flush(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -4262,7 +4782,7 @@ fn tw_close(args: &[Object]) -> Result<Object, RuntimeError> {
     // error is raised with the flush error chained as its `__context__`; if only
     // the flush raised, the flush error propagates after the buffer is closed
     // (`test_close_error_on_close`/`test_flush_error_on_close`).
-    let buffer = match tw_get(&inst, "buffer") {
+    let buffer = match tw_field(&inst, TwHot::Buffer) {
         Some(b) => b,
         None => return Ok(Object::None),
     };
@@ -4311,7 +4831,7 @@ fn tw_seek(args: &[Object]) -> Result<Object, RuntimeError> {
     // start of the stream again (so the next write re-emits the BOM); any
     // other position suppresses it (CPython's seek `encoding_start_of_stream`).
     let at_start = matches!(&pos, Object::Int(0));
-    tw_set(&inst, "_start_of_stream", Object::Bool(at_start));
+    tw_put(&inst, TwHot::Start, Object::Bool(at_start));
     Ok(pos)
 }
 
@@ -4371,7 +4891,7 @@ fn tw_detach(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = tw_self(args)?;
     // CPython flushes the text layer before handing the buffer back.
     tw_flush(args)?;
-    let buffer = tw_get(&inst, "buffer")
+    let buffer = tw_field(&inst, TwHot::Buffer)
         .ok_or_else(|| value_error("underlying buffer has been detached"))?;
     tw_set(&inst, "_detached", Object::Bool(true));
     inst.dict_cell()
@@ -4630,7 +5150,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
     // --- apply ---
     if let Some(enc) = new_encoding {
         crate::stdlib::io_full::validate_text_encoding(&enc)?;
-        tw_set(&inst, "encoding", Object::from_str(enc.clone()));
+        tw_put(&inst, TwHot::Encoding, Object::from_str(enc.clone()));
         // A new codec restarts BOM bookkeeping (CPython rebuilds the encoder).
         // CPython's `_textiowrapper_fix_encoder_state` only *suppresses* the
         // restart-of-stream (and hence the BOM) when the stream is seekable and
@@ -4639,7 +5159,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         // (`test_io.test_reconfigure_write_non_seekable`). Resolve `seekable`
         // through the buffer object so a monkeypatched `seekable`/`seek` (the
         // test disables both) is honoured.
-        let seekable = tw_get(&inst, "buffer")
+        let seekable = tw_field(&inst, TwHot::Buffer)
             .map(|b| {
                 py_call(&b, "seekable", &[])
                     .map(|r| r.is_truthy())
@@ -4651,7 +5171,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         } else {
             true
         };
-        tw_set(&inst, "_start_of_stream", Object::Bool(at_start));
+        tw_put(&inst, TwHot::Start, Object::Bool(at_start));
         // `errors` defaults to "strict" when a new encoding is set without one.
         tw_set(
             &inst,
@@ -4663,13 +5183,17 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         tw_set(&inst, "errors", Object::from_str(err.clone()));
     }
     if let Some(nl) = new_newline {
-        tw_set(&inst, "newline", nl.map_or(Object::None, Object::from_str));
+        tw_put(
+            &inst,
+            TwHot::Newline,
+            nl.map_or(Object::None, Object::from_str),
+        );
     }
     if let Some(lb) = new_lb {
-        tw_set(&inst, "line_buffering", Object::Bool(lb));
+        tw_put(&inst, TwHot::LineBuffering, Object::Bool(lb));
     }
     if let Some(wt) = new_wt {
-        tw_set(&inst, "write_through", Object::Bool(wt));
+        tw_put(&inst, TwHot::WriteThrough, Object::Bool(wt));
     }
     Ok(Object::None)
 }
@@ -4794,7 +5318,7 @@ pub(crate) fn make_buffered(
 /// `AttributeError`, matching CPython's `buffered_raw` member descriptor.
 fn bw_raw_get(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
-    Ok(tw_get(&inst, "raw").unwrap_or(Object::None))
+    Ok(tw_field(&inst, TwHot::Raw).unwrap_or(Object::None))
 }
 
 /// `Buffered*.name` — forwards to the wrapped raw stream's `name`, raising
@@ -4802,16 +5326,16 @@ fn bw_raw_get(args: &[Object]) -> Result<Object, RuntimeError> {
 /// attribute lookup and lets the `AttributeError` propagate).
 fn bw_name(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
-    let raw =
-        tw_get(&inst, "raw").ok_or_else(|| crate::error::attribute_error("'name'".to_owned()))?;
+    let raw = tw_field(&inst, TwHot::Raw)
+        .ok_or_else(|| crate::error::attribute_error("'name'".to_owned()))?;
     py_get_attr(&raw, "name")
 }
 
 /// `Buffered*.mode` — forwards to the wrapped raw stream's `mode`.
 fn bw_mode(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
-    let raw =
-        tw_get(&inst, "raw").ok_or_else(|| crate::error::attribute_error("'mode'".to_owned()))?;
+    let raw = tw_field(&inst, TwHot::Raw)
+        .ok_or_else(|| crate::error::attribute_error("'mode'".to_owned()))?;
     py_get_attr(&raw, "mode")
 }
 
@@ -4867,7 +5391,10 @@ fn bw_is_writer(name: &str) -> bool {
 /// successful `__init__` raises `ValueError("I/O operation on uninitialized
 /// object.")` on every method (`test_uninitialized`/`test_initialization`).
 fn bw_check_init(inst: &crate::types::PyInstance) -> Result<(), RuntimeError> {
-    if tw_get(inst, "_ok").map(|o| o.is_truthy()).unwrap_or(false) {
+    if tw_field(inst, TwHot::Ok)
+        .map(|o| o.is_truthy())
+        .unwrap_or(false)
+    {
         Ok(())
     } else {
         Err(value_error("I/O operation on uninitialized object."))
@@ -4886,7 +5413,8 @@ fn bw_raw_closed(target: &RawTarget) -> bool {
 /// object (`__new__` only) from a detached one (`detach()` removed the raw).
 fn bw_target(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError> {
     bw_check_init(inst)?;
-    let raw = tw_get(inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+    let raw =
+        tw_field(inst, TwHot::Raw).ok_or_else(|| value_error("raw stream has been detached"))?;
     bw_raw_target(&raw)
 }
 
@@ -4894,7 +5422,8 @@ fn bw_target(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError>
 /// giving the raw stream it resolved (the read methods looked the wrapper's
 /// fields up three times over for the two checks and the stream).
 fn bw_open_raw(inst: &crate::types::PyInstance) -> Result<RawTarget, RuntimeError> {
-    let raw = tw_get(inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+    let raw =
+        tw_field(inst, TwHot::Raw).ok_or_else(|| value_error("raw stream has been detached"))?;
     let target = bw_raw_target(&raw)?;
     if bw_raw_closed(&target) {
         return Err(value_error("I/O operation on closed file."));
@@ -4987,6 +5516,7 @@ struct BwWriteGuard {
 impl Drop for BwWriteGuard {
     fn drop(&mut self) {
         let _ = self.lock.release();
+        BW_LOCKED.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -4996,6 +5526,7 @@ impl Drop for BwWriteGuard {
 /// the GIL (CPython's fast path).
 fn bw_acquire_write_lock(inst: &Rc<crate::types::PyInstance>) -> BwWriteGuard {
     let lock = bw_write_lock_handle(inst);
+    BW_LOCKED.fetch_add(1, std::sync::atomic::Ordering::Acquire);
     let me = crate::gil::current_thread_id();
     if !lock.try_acquire(me) {
         crate::gil::allow_threads_then(|| lock.acquire(me));
@@ -5037,7 +5568,7 @@ fn bw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
     let is_rwpair = clsname == "BufferedRWPair";
     // A failed (re)initialization leaves the object marked uninitialized, so a
     // subsequent `read`/`write` raises `ValueError` (`test_initialization`).
-    tw_set(&inst, "_ok", Object::Bool(false));
+    tw_put(&inst, TwHot::Ok, Object::Bool(false));
     let positional = &args[1..];
     let kw = |name: &str| {
         kwargs
@@ -5079,9 +5610,9 @@ fn bw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         if n <= 0 {
             return Err(value_error("buffer size must be strictly positive"));
         }
-        tw_set(&inst, "_bufsize", Object::Int(n));
+        tw_put(&inst, TwHot::BufSize, Object::Int(n));
     } else {
-        tw_set(&inst, "_bufsize", Object::Int(BW_CHUNK as i64));
+        tw_put(&inst, TwHot::BufSize, Object::Int(BW_CHUNK as i64));
     }
 
     // Capability validation, matching CPython's `__init__` (`OSError`).
@@ -5106,13 +5637,13 @@ fn bw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
             return Err(crate::error::os_error("\"raw\" argument must be writable."));
         }
     }
-    tw_set(&inst, "raw", raw);
+    tw_put(&inst, TwHot::Raw, raw);
     rdbuf_set(&inst, &[]);
     wrbuf_set(&inst, &[]);
     // Install a fresh per-instance lock (CPython's `self->lock`). Done last so
     // a re-`__init__` of a live wrapper resets the lock to a clean state.
     bw_install_write_lock(&inst);
-    tw_set(&inst, "_ok", Object::Bool(true));
+    tw_put(&inst, TwHot::Ok, Object::Bool(true));
     Ok(Object::None)
 }
 
@@ -5255,6 +5786,11 @@ fn bw_random_undo_readahead(inst: &crate::types::PyInstance) -> Result<(), Runti
 }
 
 fn bw_write(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [Object::Instance(inst), Object::Bytes(data)] = args {
+        if let Some(n) = bw_write_pending(inst, data) {
+            return Ok(n);
+        }
+    }
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
@@ -5278,8 +5814,8 @@ fn bw_write(args: &[Object]) -> Result<Object, RuntimeError> {
         bw_writer_target(&inst)?
     } else {
         // (Initialization was checked above.)
-        let raw =
-            tw_get(&inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+        let raw = tw_field(&inst, TwHot::Raw)
+            .ok_or_else(|| value_error("raw stream has been detached"))?;
         bw_raw_target(&raw)?
     };
     if bw_raw_closed(&target) {
@@ -5699,6 +6235,11 @@ fn bw_readinto1(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn bw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [Object::Instance(inst)] = args {
+        if let Some(line) = bw_line_ready(inst) {
+            return Ok(line);
+        }
+    }
     let inst = bw_self(args)?;
     let clsname = bw_typename(&inst);
     bw_check_init(&inst)?;
@@ -6169,7 +6710,8 @@ fn bw_detach(args: &[Object]) -> Result<Object, RuntimeError> {
     if bw_typename(&inst) == "BufferedRWPair" {
         return Err(unsupported_op("detach"));
     }
-    let raw = tw_get(&inst, "raw").ok_or_else(|| value_error("raw stream has been detached"))?;
+    let raw =
+        tw_field(&inst, TwHot::Raw).ok_or_else(|| value_error("raw stream has been detached"))?;
     // `_BufferedIOMixin.detach` flushes the pending write buffer first.
     if bw_is_writer(bw_typename(&inst)) {
         if let Ok(wt) = bw_writer_target(&inst) {
@@ -6205,7 +6747,7 @@ fn bw_del(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let open = matches!(bw_closed(args), Ok(c) if !c.is_truthy());
     if open {
-        if del_raw_chain_warns(tw_get(&inst, "raw")) {
+        if del_raw_chain_warns(tw_field(&inst, TwHot::Raw)) {
             let repr = match bw_repr(args) {
                 Ok(Object::Str(s)) => s.to_string(),
                 _ => format!("<_io.{}>", inst.cls().name),
@@ -6231,7 +6773,7 @@ fn tw_del(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let open = matches!(tw_closed(args), Ok(c) if !c.is_truthy());
     if open {
-        if del_raw_chain_warns(tw_get(&inst, "buffer")) {
+        if del_raw_chain_warns(tw_field(&inst, TwHot::Buffer)) {
             let repr = match tw_repr(args) {
                 Ok(Object::Str(s)) => s.to_string(),
                 _ => "<_io.TextIOWrapper>".to_owned(),
@@ -6274,7 +6816,7 @@ fn bw_repr(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = bw_self(args)?;
     let typename = format!("_io.{}", inst.cls().name);
     let name_obj = if bw_check_init(&inst).is_ok() {
-        tw_get(&inst, "raw").and_then(|raw| py_get_attr(&raw, "name").ok())
+        tw_field(&inst, TwHot::Raw).and_then(|raw| py_get_attr(&raw, "name").ok())
     } else {
         None
     };

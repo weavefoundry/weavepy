@@ -12780,6 +12780,61 @@ fn ascii_space_table() -> &'static [bool; 128] {
     TABLE.get_or_init(|| std::array::from_fn(|i| crate::unicode_case::is_space(i as u8 as char)))
 }
 
+/// The bytes of a text that may begin a space (see `space_at` in
+/// [`str_split_whitespace`]), found eight at a time.
+struct SpaceLeads<'a> {
+    b: &'a [u8],
+    base: usize,
+    /// The top bit of each of the eight bytes from `base` that may.
+    found: u64,
+}
+
+impl SpaceLeads<'_> {
+    /// The first such byte from `i` on, or the length. `i` never goes back.
+    #[inline]
+    fn at(&mut self, mut i: usize) -> usize {
+        loop {
+            if i >= self.base + 8 {
+                if i >= self.b.len() {
+                    return self.b.len();
+                }
+                self.base = i;
+                self.found = space_leads(self.b, i);
+            }
+            let left = self.found >> (8 * (i - self.base));
+            if left != 0 {
+                return i + left.trailing_zeros() as usize / 8;
+            }
+            i = self.base + 8;
+        }
+    }
+}
+
+/// The top bit of each byte in the eight from `at` that is at most `' '`,
+/// 0xC2 or 0xE0 through 0xE3 (0xE0 begins no space, and is one mask less
+/// this way).
+#[inline]
+fn space_leads(b: &[u8], at: usize) -> u64 {
+    const LOW: u64 = u64::MAX / 0xff * 0x7f;
+    const fn all(c: u8) -> u64 {
+        u64::MAX / 0xff * c as u64
+    }
+    let rest = &b[at..];
+    let x = match rest.first_chunk::<8>() {
+        Some(w) => u64::from_le_bytes(*w),
+        None => {
+            // (Past the end: a byte that begins nothing.)
+            let mut w = [0xff; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            u64::from_le_bytes(w)
+        }
+    };
+    // The top bit of each zero byte of `y`.
+    let zero = |y: u64| !(((y & LOW) + LOW) | y | LOW);
+    let low = !(((x & LOW) + all(0x5f)) | x) & !LOW;
+    low | zero(x ^ all(0xc2)) | zero((x & all(0xfc)) ^ all(0xe0))
+}
+
 fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
     use crate::unicode_case::is_space;
     // Presized: `collect()` over a filtered split carries no size hint.
@@ -12844,6 +12899,11 @@ fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
             _ => 0,
         }
     };
+    let mut stops = SpaceLeads {
+        b,
+        base: 0,
+        found: space_leads(b, 0),
+    };
     let mut i = 0;
     loop {
         while i < b.len() {
@@ -12860,8 +12920,9 @@ fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
             break;
         }
         let start = i;
+        i = stops.at(i + 1);
         while i < b.len() && space_at(i) == 0 {
-            i += 1;
+            i = stops.at(i + 1);
         }
         out.push(Object::Str(SharedStr::from(&s[start..i])));
         splits += 1;

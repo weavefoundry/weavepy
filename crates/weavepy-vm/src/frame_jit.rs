@@ -4300,6 +4300,11 @@ unsafe extern "C" fn h_for_iter_inst(
                 }
                 _ => {}
             }
+            // A text stream's next line (`for line in proc.stdout`).
+            if let Some(line) = crate::stdlib::io::stream_line_step(inst) {
+                out.write(line);
+                return 1;
+            }
             // An `xml.etree` element's iterator (`for e in elem`,
             // `elem.iter()`, `elem.itertext()`), likewise.
             match crate::stdlib::elementtree_native::for_step(inst) {
@@ -4339,6 +4344,30 @@ unsafe extern "C" fn h_for_iter_inst(
                     return 2;
                 }
                 _ => {}
+            }
+            // A Python `__next__`: frameless where it evaluates so (its
+            // bare `raise StopIteration` the end), else called through the
+            // core loop's lane (as `h_for_iter_rest` has it, past what a
+            // native iterator is asked first).
+            if !(*st).sw.is_null()
+                && Interpreter::instance_dunder_function(
+                    inst,
+                    crate::types::AttrKey::vm(crate::types::vm_key::NEXT_FN),
+                    "__next__",
+                )
+                .is_some()
+            {
+                return match (*(*st).interp).leaf_python_step(&*it, inst) {
+                    Some(Some(v)) => {
+                        out.write(v);
+                        1
+                    }
+                    Some(None) => {
+                        drop(it.read());
+                        2
+                    }
+                    None => for_iter_lane(&mut *st, it, pc),
+                };
             }
             // An `os.scandir` iterator (`for e in it`): its next entry,
             // its end closing it, as its `__next__` steps it.
@@ -4583,9 +4612,19 @@ unsafe fn for_iter_map_call(
         let [Object::Iter(c)] = iters.as_slice() else {
             return None;
         };
+        let called;
         let (f, recv) = match func {
             Object::Function(_) if crate::seqiter::callback_runs_code(func) => {
                 (func, &Object::Unbound)
+            }
+            // (An instance's Python `__call__`, the instance first.)
+            Object::Instance(inst) => {
+                let f = Interpreter::instance_call_function(inst)?;
+                if crate::seqiter::pure_callback_maybe(func) {
+                    return None;
+                }
+                called = Object::Function(f);
+                (&called, func)
             }
             Object::BoundMethod(bm)
                 if !bm.redispatch_descriptor
@@ -8435,7 +8474,8 @@ unsafe fn fresh_pair(st: *mut State, it: *mut Object) -> Option<(Object, Object)
             }
             Object::LazyIter(l) => crate::seqiter::lazy_pure_pair(l)
                 .or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
-                .or_else(|| (*(*st).interp).lazy_groupby_pair(l)),
+                .or_else(|| (*(*st).interp).lazy_groupby_pair(l))
+                .or_else(|| (*(*st).interp).lazy_python_pair(l)),
             _ => None,
         }
     }

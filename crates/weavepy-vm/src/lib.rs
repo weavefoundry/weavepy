@@ -22383,27 +22383,42 @@ impl Interpreter {
             return None;
         }
         // SAFETY: a view that runs no code, ended before any call.
-        let (f, c, filter) = match unsafe { l.state.peek() } {
+        let (func, c, filter) = match unsafe { l.state.peek() } {
             Some(LazyIterKind::Map {
-                func: Object::Function(f),
+                func,
                 iters,
                 strict: false,
             }) => match iters.as_slice() {
-                [Object::Iter(c)] => (f.clone(), c.clone(), false),
+                [Object::Iter(c)] => (func.clone(), c.clone(), false),
                 _ => return None,
             },
             Some(LazyIterKind::Filter {
-                func: Object::Function(f),
+                func,
                 source: Object::Iter(c),
-            }) => (f.clone(), c.clone(), true),
+            }) => (func.clone(), c.clone(), true),
             _ => return None,
+        };
+        // (A method, or an instance with a Python `__call__`: the function
+        // over the receiver first.)
+        let (f, recv) = match &func {
+            Object::Function(f) => (f.clone(), None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f.clone(), Some(&bm.receiver)),
+                _ => return None,
+            },
+            Object::Instance(inst) => (Self::instance_call_function(inst)?, Some(&func)),
+            _ => return None,
+        };
+        let call = |this: &mut Self, v: Object| match recv {
+            None => this.call_function1(&f, v),
+            Some(recv) => this.call_method1(&f, recv.clone(), v),
         };
         loop {
             let v = c.borrow_mut().pure_next()?;
             if !filter {
-                return Some(self.call_function1(&f, v).map(Some));
+                return Some(call(self, v).map(Some));
             }
-            let keep = match self.call_function1(&f, v.clone()) {
+            let keep = match call(self, v.clone()) {
                 Ok(r) => self.obj_truthy(&r, globals),
                 Err(e) => Err(e),
             };
@@ -22431,6 +22446,25 @@ impl Interpreter {
         // (The arguments' vector comes from the scratch pool, which the
         // bound call returns it to.)
         let mut args = self.pooled_scratch();
+        args.push(v);
+        self.call_python_owned(f, args, Vec::new())
+    }
+
+    /// [`Self::call_function1`] of a method's function over its receiver.
+    #[inline]
+    fn call_method1(
+        &mut self,
+        f: &Rc<PyFunction>,
+        recv: Object,
+        v: Object,
+    ) -> Result<Object, RuntimeError> {
+        #[cfg(feature = "jit")]
+        let (recv, v) = match self.lean_callback(f, [recv, v]) {
+            Ok(r) => return r,
+            Err([recv, v]) => (recv, v),
+        };
+        let mut args = self.pooled_scratch();
+        args.push(recv);
         args.push(v);
         self.call_python_owned(f, args, Vec::new())
     }
@@ -38133,7 +38167,9 @@ impl Interpreter {
     /// `type(inst).__call__` when it is a plain Python function, cached
     /// on the class under its attribute version.
     #[inline(never)]
-    fn instance_call_function(inst: &PyInstance) -> Option<Rc<crate::object::PyFunction>> {
+    pub(crate) fn instance_call_function(
+        inst: &PyInstance,
+    ) -> Option<Rc<crate::object::PyFunction>> {
         use crate::types::LeafAttrKind as K;
         let cls = inst.cls_raw();
         let key = crate::types::AttrKey::vm(crate::types::vm_key::CALL);
@@ -64034,7 +64070,33 @@ impl Interpreter {
             // ``__await__`` returns the coroutine itself, so driving it via
             // ``next()`` must advance it with ``send(None)`` like a generator.
             Object::Coroutine(_) => self.gen_method_send(iter, Object::None).map(Some),
+            // A Python `__next__` (cached on the class; it overrides a
+            // built-in iterator payload's): called with the instance,
+            // without a bound method.
+            Object::Instance(inst)
+                if seqiter_kind(inst).is_none()
+                    && Self::instance_dunder_function(
+                        inst,
+                        crate::types::AttrKey::vm(crate::types::vm_key::NEXT_FN),
+                        "__next__",
+                    )
+                    .is_some() =>
+            {
+                let f = Self::instance_dunder_function(
+                    inst,
+                    crate::types::AttrKey::vm(crate::types::vm_key::NEXT_FN),
+                    "__next__",
+                )
+                .expect("found above");
+                // (A warm pure or effect leaf evaluates in place.)
+                self.call_dunder_function(f, std::slice::from_ref(iter))
+                    .map(Some)
+            }
             Object::Instance(inst) => {
+                // (A text stream's next line.)
+                if let Some(line) = crate::stdlib::io::stream_line_step(inst) {
+                    return Ok(Some(line));
+                }
                 // An array's iterator (`next(it)`, `enumerate(a)`,
                 // `zip(a, b)`): the item read off the buffer in place, or
                 // the end, the iterator giving up its array as its
@@ -64752,7 +64814,7 @@ impl Interpreter {
                         return Ok(Some(r));
                     }
                 }
-                Ok(Some(self.call(&func, &call_args, &[], globals)?))
+                Ok(Some(self.callback_call(&func, call_args, globals)?))
             }
             Snap::Pairwise { source, old } => {
                 let Some(src) = source else {
@@ -64892,7 +64954,7 @@ impl Interpreter {
                     None => item,
                     Some(total) => match &func {
                         None => self.dispatch_binary_op(&total, &item, BinOpKind::Add, globals)?,
-                        Some(f) => self.call(f, &[total, item], &[], globals)?,
+                        Some(f) => self.callback_call(f, vec![total, item], globals)?,
                     },
                 };
                 if let LazyIterKind::Accumulate { total: t, .. } = &mut *l.state.borrow_mut() {

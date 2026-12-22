@@ -701,6 +701,18 @@ struct Builder<'a> {
     fixups: Vec<(usize, usize)>,
     /// The op index each bytecode instruction starts at.
     starts: Vec<u16>,
+    /// The last attribute store on this straight line of code, while its
+    /// registers hold what it stored: receiver, name, value (see
+    /// [`Builder::forwarded`]).
+    fresh: Option<(u8, u16, u8)>,
+    /// The registers whose attributes this straight line has read since
+    /// they were written (bit per register).
+    read: u32,
+    /// The register each one copies, itself for none (`self.n += 1` works
+    /// on a copy of `self`).
+    copies: [u8; REGS],
+    /// The ops `fresh`, `read` and `copies` account for.
+    seen: usize,
     /// One past the highest register handed out.
     top: std::cell::Cell<usize>,
 }
@@ -785,6 +797,79 @@ impl Builder<'_> {
         let dst = self.push_new()?;
         self.ops.push(Op::Const { dst, k });
         Some(())
+    }
+
+    /// Forget what the line of code up to here has shown: another path
+    /// may arrive, or its ops were rewritten.
+    fn forget(&mut self) {
+        (self.fresh, self.read, self.seen) = (None, 0, self.ops.len());
+        self.copies = std::array::from_fn(|r| r as u8);
+    }
+
+    /// The first register that holds what `r` does.
+    fn copied(&self, r: u8) -> u8 {
+        self.copies[usize::from(r)]
+    }
+
+    /// Bring `fresh`, `read` and `copies` up to the ops emitted since they
+    /// were.
+    fn account(&mut self) {
+        for op in &self.ops[self.seen.min(self.ops.len())..] {
+            let copies = self.copies;
+            let of = |r: u8| copies[usize::from(r)];
+            // (A read through a copy is one of what it copies.)
+            if let Op::Attr { src, .. } = *op {
+                self.read |= 1 << of(src);
+            }
+            for r in op.writes().into_iter().flatten() {
+                self.read &= !(1 << r);
+                for (q, c) in self.copies.iter_mut().enumerate() {
+                    if *c == r || q == usize::from(r) {
+                        *c = q as u8;
+                    }
+                }
+                if self
+                    .fresh
+                    .is_some_and(|(recv, _, val)| r == recv || r == val)
+                {
+                    self.fresh = None;
+                }
+            }
+            match *op {
+                Op::Move { dst, src } if of(src) != dst => {
+                    self.copies[usize::from(dst)] = of(src);
+                }
+                Op::Swap { a, b } => {
+                    let (x, y) = (of(a), of(b));
+                    if x != a && x != b {
+                        self.copies[usize::from(b)] = x;
+                    }
+                    if y != a && y != b {
+                        self.copies[usize::from(a)] = y;
+                    }
+                }
+                Op::StoreAttr {
+                    recv, val, name, ..
+                } => self.fresh = Some((of(recv), name, val)),
+                // (A call or a store into a container changes no
+                // attribute: a leaf's only stores are its own.)
+                _ => {}
+            }
+        }
+        self.seen = self.ops.len();
+    }
+
+    /// The register that holds what `src.name` reads, where the code just
+    /// stored it there (`self.n += 1`, `return self.n`): the value read
+    /// again is the one stored, no other attribute store between. Only
+    /// past a read of `src`'s attributes on the same path: one that went
+    /// through means the class keeps `object`'s `__getattribute__` (the
+    /// plan declines any other).
+    fn forwarded(&mut self, src: u8, name: u16) -> Option<u8> {
+        self.account();
+        let src = self.copied(src);
+        let (recv, n, val) = self.fresh?;
+        (recv == src && n == name && self.read & (1 << src) != 0).then_some(val)
     }
 
     /// Record a jump edge to bytecode `target` with the current state
@@ -1079,6 +1164,13 @@ impl Builder<'_> {
             }
             OpCode::LoadAttr => {
                 let src = self.pop()?;
+                if let Some(val) = self.forwarded(src, u16::try_from(arg).ok()?) {
+                    let dst = self.push_new()?;
+                    if dst != val {
+                        self.ops.push(Op::Move { dst, src: val });
+                    }
+                    return Some(true);
+                }
                 let dst = self.push_new()?;
                 self.ops.push(Op::Attr {
                     dst,
@@ -1106,7 +1198,10 @@ impl Builder<'_> {
                 if kind > CompareKind::GtE as u8 {
                     return None;
                 }
-                if !self.fuse_items_compare(pc, dst, a, b, kind) {
+                if self.fuse_items_compare(pc, dst, a, b, kind) {
+                    // (Ops accounted for were rewritten.)
+                    self.forget();
+                } else {
                     self.ops.push(Op::Compare { dst, a, b, kind });
                 }
             }
@@ -1429,6 +1524,8 @@ impl Builder<'_> {
             }
             OpCode::StoreAttr => {
                 let recv = self.pop()?;
+                self.account();
+                let recv = self.copied(recv);
                 let val = self.pop()?;
                 if let Some(names) = &mut self.stored {
                     if recv != 0 || names.contains(&arg) {
@@ -1475,6 +1572,9 @@ impl Builder<'_> {
                 live = true;
             }
             self.starts.push(u16::try_from(self.ops.len()).ok()?);
+            if self.targets.contains_key(&pc) {
+                self.forget();
+            }
             if !live {
                 // Unreachable code: nothing jumps here.
                 continue;
@@ -1488,6 +1588,7 @@ impl Builder<'_> {
                     // runs an unsupported instruction abandons).
                     self.ops.truncate(mark.0);
                     self.fixups.truncate(mark.1);
+                    self.forget();
                     self.ops.push(Op::Decline);
                     live = false;
                 }
@@ -1557,6 +1658,10 @@ pub(crate) fn build(code: &CodeObject, ext: &CodeConstObjects) -> Option<LeafPla
         assigned: (1u32 << nargs) - 1,
         targets: std::collections::HashMap::new(),
         fixups: Vec::new(),
+        fresh: None,
+        read: 0,
+        copies: std::array::from_fn(|r| r as u8),
+        seen: 0,
         starts: Vec::with_capacity(code.instructions.len()),
         top: std::cell::Cell::new(nl),
     }
@@ -3341,8 +3446,15 @@ impl Interpreter {
         let recv = unsafe { &*p };
         if EFFECT && pend.n > 0 {
             // A buffered store to this attribute, the latest.
+            // (Read back as the store left it only through `object`'s own
+            // `__getattribute__`: another one's answer is the full call's.)
             if let Some(v) = pend.latest_to(recv, name) {
-                return Some(norm(v));
+                return match recv {
+                    Object::Instance(inst) if Self::default_getattribute(inst.cls_raw()) => {
+                        Some(norm(v))
+                    }
+                    _ => None,
+                };
             }
         }
         match recv {

@@ -2876,15 +2876,52 @@ fn time_isoformat_spec(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(text_object(&out)))
 }
 
-/// `strftime` for the numeric directives (no locale involvement); any
-/// other directive declines. The result is UTF-8: literal text is copied
-/// byte for byte, and a directive is ASCII.
-fn strftime_numeric(
+/// `strftime` over the fields a `date`, a `time` (on the first day of
+/// 1900) or a `datetime` holds: numeric directives rendered here, a format
+/// with names of days or months or another of the locale's directives by
+/// the platform's `strftime`, as `_wrap_strftime` hands it over.
+fn strftime_text(
     y: i64,
     m: i64,
     d: i64,
     time: Option<(i64, i64, i64, i64)>,
-    tz: Option<&Tz>,
+    tz: &Tz,
+    fmt: &str,
+) -> Option<Object> {
+    if let Some(s) = strftime_numeric::<false>(y, m, d, time, tz, fmt) {
+        return Some(text_object(&s));
+    }
+    #[cfg(unix)]
+    {
+        if !fmt.is_ascii() || fmt.as_bytes().contains(&0) {
+            return None;
+        }
+        let left = strftime_numeric::<true>(y, m, d, time, tz, fmt)?;
+        let (hh, mm, ss, _) = time.unwrap_or((0, 0, 0, 0));
+        let yday = DAYS_BEFORE_MONTH[(m - 1) as usize] + i64::from(m > 2 && is_leap(y)) + d;
+        // (Sunday is 0 here, and the ordinal 7 a Sunday.)
+        let wday = ymd2ord(y, m, d) % 7;
+        let out = super::time::strftime_fields(
+            std::str::from_utf8(&left).ok()?,
+            [y, m, d, hh, mm, ss, wday, yday],
+        );
+        Some(crate::builtins::bridge_to_object(&out))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// The numeric directives of `fmt` (no locale involvement) rendered. With
+/// `REST` the locale's own are left in place for the platform's `strftime`
+/// to render, percent signs doubled; without, one of them declines, and
+/// any other directive does either way. The result is UTF-8: literal text
+/// is copied byte for byte, and a directive is ASCII.
+fn strftime_numeric<const REST: bool>(
+    y: i64,
+    m: i64,
+    d: i64,
+    time: Option<(i64, i64, i64, i64)>,
+    tz: &Tz,
     fmt: &str,
 ) -> Option<Vec<u8>> {
     let (hh, mm, ss, us) = time.unwrap_or((0, 0, 0, 0));
@@ -2922,8 +2959,13 @@ fn strftime_numeric(
             }
             b'F' => push_ymd(&mut out, y, m, d),
             b'T' => push_hms(&mut out, hh, mm, ss),
-            b'%' => out.push(b'%'),
-            b'z' => match tz? {
+            b'%' => {
+                out.push(b'%');
+                if REST {
+                    out.push(b'%');
+                }
+            }
+            b'z' => match tz {
                 Tz::Naive => {}
                 Tz::Fixed(off) => format_offset(&mut out, *off, b""),
             },
@@ -2932,15 +2974,43 @@ fn strftime_numeric(
                     return None;
                 }
                 i += 1;
-                match tz? {
+                match tz {
                     Tz::Naive => {}
                     Tz::Fixed(off) => format_offset(&mut out, *off, b":"),
                 }
+            }
+            // (A naive object's `%Z` is empty.)
+            b'Z' if matches!(tz, Tz::Naive) => {}
+            b'a' | b'A' | b'b' | b'B' | b'h' | b'p' | b'e' | b'D' | b'R' | b'U' | b'W' | b'V'
+            | b'u' | b'w'
+                if REST =>
+            {
+                out.extend_from_slice(&[b'%', k]);
+            }
+            // (Its century may need the zeros the platform leaves out, and
+            // the locale's own forms may name the zone.)
+            b'G' if REST && y > 1000 => out.extend_from_slice(b"%G"),
+            b'c' | b'x' | b'X' | b'r' if REST && matches!(tz, Tz::Naive) => {
+                out.extend_from_slice(&[b'%', k]);
             }
             _ => return None,
         }
     }
     Some(out)
+}
+
+/// `time.strftime`, on the first day of 1900 as `_pydatetime` has it.
+fn time_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x, Object::Str(fmt)] = a else {
+        return None;
+    };
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() {
+        return None;
+    }
+    let tz = tz_of(&f.tz, st)?;
+    strftime_text(1900, 1, 1, Some((f.hh, f.mm, f.ss, f.us)), &tz, fmt).map(Ok)
 }
 
 fn dt_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -2953,15 +3023,7 @@ fn dt_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     let tz = tz_at(&f, st)?;
-    let s = strftime_numeric(
-        f.y,
-        f.m,
-        f.d,
-        Some((f.hh, f.mm, f.ss, f.us)),
-        Some(&tz),
-        fmt,
-    )?;
-    Some(Ok(text_object(&s)))
+    strftime_text(f.y, f.m, f.d, Some((f.hh, f.mm, f.ss, f.us)), &tz, fmt).map(Ok)
 }
 
 fn date_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -2974,8 +3036,7 @@ fn date_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     // A date has no time or offset: `%z` formats as empty, like CPython.
-    let s = strftime_numeric(y, m, d, None, Some(&Tz::Naive), fmt)?;
-    Some(Ok(text_object(&s)))
+    strftime_text(y, m, d, None, &Tz::Naive, fmt).map(Ok)
 }
 
 fn digits(b: &[u8]) -> Option<i64> {
@@ -4081,6 +4142,12 @@ const SPECS: &[Spec] = &[
         kind: KIND_TIME,
         name: "__str__",
         fast: time_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "strftime",
+        fast: time_strftime,
         classmethod: false,
     },
     Spec {

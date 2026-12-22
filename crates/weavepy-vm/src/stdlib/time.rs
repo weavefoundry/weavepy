@@ -958,6 +958,24 @@ fn strftime_chunk(chunk: &str, tm: &libc::tm) -> String {
     }
 }
 
+/// `fmt`, an ASCII format with no `%Z`, rendered for a `date`, `time` or
+/// `datetime`'s fields as `time.strftime` renders it for their time tuple.
+#[cfg(unix)]
+pub(crate) fn strftime_fields(fmt: &str, [y, m, d, hh, mm, ss, wday, yday]: [i64; 8]) -> String {
+    // SAFETY: an all-zero `tm` is a valid one (its zone a null pointer).
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (y - 1900) as i32;
+    tm.tm_mon = (m - 1) as i32;
+    tm.tm_mday = d as i32;
+    tm.tm_hour = hh as i32;
+    tm.tm_min = mm as i32;
+    tm.tm_sec = ss as i32;
+    tm.tm_wday = wday as i32;
+    tm.tm_yday = (yday - 1) as i32;
+    tm.tm_isdst = -1;
+    strftime_chunk(fmt, &tm)
+}
+
 fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
     // A format string may carry lone surrogates: `_pydatetime._wrap_strftime`
     // splices the object's `%Z`/`%z`/`%f` values in *before* calling us, so a

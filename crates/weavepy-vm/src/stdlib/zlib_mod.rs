@@ -292,14 +292,7 @@ fn zlib_compress(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     // `compress(x)` and `compressobj().compress(x) + .flush()` produce
     // byte-identical output (`test_pair` asserts this equality).
     let key = (level, wbits);
-    let mut c = ONE_SHOT
-        .with(|s| s.borrow_mut().take())
-        .filter(|(k, _)| *k == key)
-        .map(|(_, mut c)| {
-            c.reset();
-            c
-        })
-        .unwrap_or_else(|| build_compress(level, wbits, &[]));
+    let mut c = spare_compress(level, wbits).unwrap_or_else(|| build_compress(level, wbits, &[]));
     let out = deflate_step(&mut c, &data, FlushCompress::None).and_then(|mut out| {
         out.extend(deflate_step(&mut c, &[], FlushCompress::Finish)?);
         Ok(out)
@@ -308,8 +301,19 @@ fn zlib_compress(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     Ok(Object::new_bytes(out?))
 }
 
+/// The compressor the last call with `level` and `wbits` left, reset.
+fn spare_compress(level: i64, wbits: i64) -> Option<Compress> {
+    let (key, mut c) = ONE_SHOT.with(|s| s.borrow_mut().take())?;
+    if key != (level, wbits) {
+        return None;
+    }
+    c.reset();
+    Some(c)
+}
+
 thread_local! {
-    /// The last one-shot `compress()`'s compressor and its `(level,
+    /// The last one-shot `compress()`'s compressor, or the last dead
+    /// `compressobj()`'s made without a dictionary, and its `(level,
     /// wbits)`: reset for the next call with the same parameters (zlib's
     /// `deflateReset`, the same stream a fresh one writes), instead of
     /// allocating and zeroing its window and tables again, which for a
@@ -351,6 +355,9 @@ fn zlib_decompress(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
 struct CompressState {
     c: Compress,
     done: bool,
+    /// The `(level, wbits)` it was made with, where it started from no
+    /// dictionary: what a later compressor can take it over for.
+    key: Option<(i64, i64)>,
 }
 
 struct DecompressState {
@@ -390,7 +397,16 @@ thread_local! {
 /// dies on another thread than its table's leaves it to the table's sweep.
 fn compress_died(inst: &PyInstance) {
     if let Some(id) = super::handle_table::handle_of(inst) {
-        let _ = COMPRESS_REG.try_with(|r| r.try_borrow_mut().map(|mut r| r.remove(id)));
+        let state = COMPRESS_REG.try_with(|r| r.try_borrow_mut().ok()?.remove(id));
+        // (Its window and tables are the next compressor's.)
+        if let Ok(Some(state)) = state {
+            if let Ok(CompressState {
+                c, key: Some(key), ..
+            }) = Rc::try_unwrap(state).map(RefCell::into_inner)
+            {
+                let _ = ONE_SHOT.try_with(|s| *s.borrow_mut() = Some((key, c)));
+            }
+        }
     }
 }
 
@@ -646,13 +662,21 @@ fn zlib_compressobj(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
     check_compress_wbits(wbits)?;
     let id = next_id();
     let inst = Rc::new(PyInstance::new(compress_class()));
+    let mut spare = if zdict.is_empty() {
+        spare_compress(level, wbits)
+    } else {
+        None
+    };
     COMPRESS_REG.with(|r| {
         r.borrow_mut().insert(
             id,
             &inst,
             CompressState {
-                c: build_compress(level, wbits, &zdict),
+                c: spare
+                    .take()
+                    .unwrap_or_else(|| build_compress(level, wbits, &zdict)),
                 done: false,
+                key: zdict.is_empty().then_some((level, wbits)),
             },
         );
     });

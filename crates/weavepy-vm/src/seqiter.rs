@@ -173,6 +173,174 @@ impl Interpreter {
         self.iter_step(it, globals)
     }
 
+    /// `func(*args)` for a native driver's callback of several arguments
+    /// (`map(f, xs, ys)`, `reduce`, `starmap`, `accumulate`): a Python
+    /// function or a method bound to one in the activation its last call
+    /// left (see [`Self::lean_callback`]), else the full call.
+    pub(crate) fn callback_call(
+        &mut self,
+        func: &Object,
+        args: Vec<Object>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Object, RuntimeError> {
+        #[cfg(feature = "jit")]
+        let args = {
+            let (f, recv) = match func {
+                Object::Function(f) => (Some(f), None),
+                Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                    Object::Function(f) => (Some(f), Some(&bm.receiver)),
+                    _ => (None, None),
+                },
+                _ => (None, None),
+            };
+            match f {
+                Some(f) => match (<[Object; 2]>::try_from(args), recv) {
+                    (Ok(args), None) => match self.lean_callback(f, args) {
+                        Ok(r) => return r,
+                        Err(args) => Vec::from(args),
+                    },
+                    (Ok([a, b]), Some(recv)) => match self.lean_callback(f, [recv.clone(), a, b]) {
+                        Ok(r) => return r,
+                        Err([_, a, b]) => vec![a, b],
+                    },
+                    (Err(args), None) => match <[Object; 3]>::try_from(args) {
+                        Ok(args) => match self.lean_callback(f, args) {
+                            Ok(r) => return r,
+                            Err(args) => Vec::from(args),
+                        },
+                        Err(args) => args,
+                    },
+                    (Err(args), Some(_)) => args,
+                },
+                None => args,
+            }
+        };
+        self.call(func, &args, &[], globals)
+    }
+
+    /// The next item of an adapter's source where taking it runs no code
+    /// that could reach the adapter: [`quiet_source_step`]'s, or that of
+    /// an instance whose class's Python `__next__` evaluates frameless
+    /// (see [`Self::leaf_python_step`]). `None`, nothing consumed, for
+    /// anything else, the end included (the source's full step answers
+    /// it). The caller holds no view of the adapter's state.
+    fn quiet_item(&self, src: &Object) -> Option<Object> {
+        match src {
+            Object::Instance(inst) => match self.leaf_python_step_with(src, inst, false) {
+                Some(v) => v,
+                None => quiet_source_step(src),
+            },
+            Object::Iter(_) => quiet_source_step(src),
+            _ => None,
+        }
+    }
+
+    /// The pair of a two-source `zip` or an `enumerate` over an instance
+    /// that iterates by a Python `__next__` (see [`Self::quiet_item`]),
+    /// the first item held where the second source needs the general step
+    /// (which finishes with it, as it holds an item it took before the
+    /// second ended). `None` for any other adapter.
+    pub(crate) fn lazy_python_pair(&self, l: &PyLazyIter) -> Option<(Object, Object)> {
+        let instance = |o: &Object| matches!(o, Object::Instance(_));
+        // SAFETY: the view ends with the copy, before anything steps.
+        let (a, b, x) = match unsafe { l.state.peek_mut() }? {
+            LazyIterKind::Zip {
+                iters,
+                strict: false,
+                held,
+                ..
+            } if held.len() <= 1 => match iters.as_slice() {
+                [a, b] if instance(a) || instance(b) => (a.clone(), b.clone(), held.pop()),
+                _ => return None,
+            },
+            LazyIterKind::Enumerate {
+                source,
+                count,
+                count_big: None,
+            } if instance(source) && *count < i64::MAX => {
+                let source = source.clone();
+                let v = self.quiet_item(&source)?;
+                // SAFETY: a view of its own: the step is over.
+                if let LazyIterKind::Enumerate { count, .. } = unsafe { l.state.peek_mut() }? {
+                    let i = *count;
+                    *count += 1;
+                    return Some((Object::Int(i), v));
+                }
+                return None;
+            }
+            _ => return None,
+        };
+        let x = match x {
+            Some(x) => x,
+            None => self.quiet_item(&a)?,
+        };
+        if let Some(y) = self.quiet_item(&b) {
+            return Some((x, y));
+        }
+        // SAFETY: as above.
+        if let LazyIterKind::Zip { held, .. } = unsafe { l.state.peek_mut() }? {
+            held.push(x);
+        }
+        None
+    }
+
+    /// The next item of an `islice` over an instance that iterates by a
+    /// Python `__next__`, or of a `chain` whose current source is one (see
+    /// [`Self::quiet_item`]). `None` for any other adapter, and for a step
+    /// the general one takes, past the items an `islice` skipped here.
+    #[inline(never)]
+    fn lazy_python_item(&self, l: &PyLazyIter) -> Option<Object> {
+        loop {
+            // SAFETY: the view ends with the copy, before anything steps.
+            let (src, skipping) = match unsafe { l.state.peek() }? {
+                LazyIterKind::Islice {
+                    source: source @ Object::Instance(_),
+                    next_idx,
+                    pos,
+                    stop,
+                    done: false,
+                    ..
+                } => {
+                    let skipping = pos < next_idx;
+                    if !skipping && stop.is_some_and(|s| *pos >= s) {
+                        return None;
+                    }
+                    (source.clone(), skipping)
+                }
+                LazyIterKind::Chain {
+                    active: Some(active @ Object::Instance(_)),
+                    ..
+                } => {
+                    let active = active.clone();
+                    return self.quiet_item(&active);
+                }
+                _ => return None,
+            };
+            let v = self.quiet_item(&src)?;
+            // SAFETY: a view of its own: the step is over.
+            let LazyIterKind::Islice {
+                next_idx,
+                pos,
+                stop,
+                step,
+                ..
+            } = unsafe { l.state.peek_mut() }?
+            else {
+                return None;
+            };
+            *pos += 1;
+            if skipping {
+                self.release_item(v);
+                continue;
+            }
+            *next_idx = next_idx.saturating_add(*step);
+            if let Some(s) = *stop {
+                *next_idx = (*next_idx).min(s);
+            }
+            return Some(v);
+        }
+    }
+
     /// `func(v)` for an adapter's callback: a pure callback in place (see
     /// [`Self::pure_callback`]), a plain function or a method over one
     /// bound directly, else a full call.
@@ -1198,11 +1366,11 @@ impl Interpreter {
             // warm), a pair it declines through the full call.
             let pair_fn = match &*l.state.borrow() {
                 LazyIterKind::Map {
-                    func: func @ Object::Function(_),
+                    func: func @ (Object::Function(_) | Object::BoundMethod(_)),
                     iters,
                     strict,
                     ..
-                } if pure_callback_maybe(func) => match iters.as_slice() {
+                } => match iters.as_slice() {
                     [first @ Object::Iter(x), Object::Iter(y)] if !Rc::ptr_eq(x, y) => {
                         Some((func.clone(), x.clone(), y.clone(), first.clone(), *strict))
                     }
@@ -1211,6 +1379,7 @@ impl Interpreter {
                 _ => None,
             };
             if let Some((func, x, y, first, strict)) = pair_fn {
+                let pure = pure_callback_maybe(&func);
                 if let Some(n) = x.try_borrow().ok().and_then(|c| c.remaining()) {
                     out.reserve(n);
                 }
@@ -1227,7 +1396,12 @@ impl Interpreter {
                             _ => break,
                         },
                     };
-                    let r = match self.pure_callback_fn(&func, &args, true) {
+                    let done = if pure {
+                        self.pure_callback_fn(&func, &args, true)
+                    } else {
+                        None
+                    };
+                    let r = match done {
                         Some(r) => {
                             let [a, c] = args;
                             self.release_item(a);
@@ -1235,7 +1409,7 @@ impl Interpreter {
                             Ok(r)
                         }
                         // (Both items are taken: the full call answers them.)
-                        None => self.call(&func, &args, &[], globals),
+                        None => self.callback_call(&func, Vec::from(args), globals),
                     };
                     match r {
                         Ok(r) => out.push(r),
@@ -1967,7 +2141,7 @@ impl Interpreter {
                 other => other,
             },
             Step::MapN(func, n, strict) => match self.seq_pull_all(l, n, strict, "map", globals) {
-                Ok(Some(args)) => self.call(&func, &args, &[], globals).map(Some),
+                Ok(Some(args)) => self.callback_call(&func, args, globals).map(Some),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),
             },
@@ -4751,8 +4925,15 @@ enum GenPred {
 /// pure leaf, ahead of the rest.
 #[inline(always)]
 pub(crate) fn callback_runs_code(func: &Object) -> bool {
-    let Object::Function(f) = func else {
-        return false;
+    let f = match func {
+        Object::Function(f) => f,
+        Object::BoundMethod(bm) => match &bm.function {
+            Object::Function(f) => f,
+            _ => return false,
+        },
+        // (Its class's Python `__call__`, whose verdict decides it.)
+        Object::Instance(_) => return !pure_callback_maybe(func),
+        _ => return false,
     };
     // SAFETY: a function's code is only replaced under the GIL, and the
     // reference ends here.
@@ -10571,8 +10752,17 @@ impl MapCall {
 /// one load where that verdict is recorded.
 #[inline]
 pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
+    let called;
     let f = match func {
         Object::Function(f) => f,
+        // (An instance called through its class's Python `__call__`.)
+        Object::Instance(inst) => match Interpreter::instance_call_function(inst) {
+            Some(f) => {
+                called = f;
+                &called
+            }
+            None => return true,
+        },
         Object::BoundMethod(bm) => match &bm.function {
             Object::Function(f) => f,
             _ => return true,
@@ -10834,6 +11024,10 @@ impl Interpreter {
             // the item's part, a plain read (so a caller that allows no
             // effects takes it too: `filter(attrgetter("ok"), rows)`).
             Object::Instance(inst) => {
+                // (A Python `__call__`: the leaf over the instance first.)
+                if let Some(f) = Self::instance_call_function(inst) {
+                    return self.call_pure_leaf_with(&f, Some(func), args);
+                }
                 let [a] = args else {
                     // (A `partial` takes any number: `reduce`'s pair.)
                     return if Self::is_plain_partial(inst) {
@@ -12335,9 +12529,26 @@ impl Interpreter {
             | LazyIterKind::Count { .. }
             | LazyIterKind::Cycle { .. } => match lazy_hot_step(st) {
                 Some(v) => Some(Some(v)),
-                None => itertools_pure_next(l),
+                None => match itertools_pure_next(l) {
+                    None => self.lazy_python_item(l).map(Some),
+                    r => r,
+                },
             },
-            LazyIterKind::Zip { .. } => lazy_pure_next(l),
+            LazyIterKind::Zip { .. } => match lazy_pure_next(l) {
+                None => self
+                    .lazy_python_pair(l)
+                    .map(|(a, b)| Some(Object::new_tuple_array([a, b]))),
+                r => r,
+            },
+            LazyIterKind::Enumerate {
+                source: Object::Instance(_),
+                ..
+            } => match self.lazy_core_next_rest(l) {
+                None => self
+                    .lazy_python_pair(l)
+                    .map(|(a, b)| Some(Object::new_tuple_array([a, b]))),
+                r => r,
+            },
             // (A Python function that can't run as a pure callback, one
             // that calls or stores say, declines here, past the rest's
             // frame.)

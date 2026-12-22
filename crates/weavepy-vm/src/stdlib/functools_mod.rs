@@ -2491,7 +2491,7 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
         let pair = [acc, x];
         match fast.and_then(|f| f(&pair)) {
             Some(r) => r,
-            None => interp.call(function, &pair, &[], &globals),
+            None => interp.callback_call(function, Vec::from(pair), &globals),
         }
     };
     // A tuple's items, or a list's read by index as its iterator reads
