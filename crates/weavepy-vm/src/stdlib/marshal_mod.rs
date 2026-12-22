@@ -23,6 +23,7 @@
 //! * `load(file)` / `loads(bytes)`.
 //! * `version` — the protocol version; 5 (RFC 0077 WS9).
 
+use crate::fasthash::{FxHashMap, FxHashSet};
 use crate::sync::Rc;
 use crate::sync::RefCell;
 
@@ -192,6 +193,12 @@ fn loads_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
         std::slice::from_ref(args.first().expect("checked above")),
     )?;
     let allow_code = allow_code_kw(kwargs, "loads")?;
+    // (A module from a `.pyc` WeavePy wrote: see `pycache`.)
+    if allow_code && bytes.first().is_some_and(|b| b & !FLAG_REF == TYPE_CODE) {
+        if let Some(code) = crate::pycache::from_native_tail(&bytes, None) {
+            return Ok(Object::Code(Rc::new(code)));
+        }
+    }
     let mut reader = MarshalReader::from_bytes(&bytes, allow_code);
     reader.read_value()
 }
@@ -534,7 +541,7 @@ impl MarshalWriter {
             let mut sub = MarshalWriter::new(self.version, self.allow_code);
             sub.plan = self.plan.as_ref().map(|p| CodePlan {
                 shared: Rc::clone(&p.shared),
-                refs: std::collections::HashMap::new(),
+                refs: FxHashMap::default(),
                 strings: Rc::clone(&p.strings),
             });
             sub.force_flag_next = true;
@@ -998,8 +1005,8 @@ impl ConstKey {
 /// occur more than once; `refs` the slot each flagged value was written
 /// at.
 struct CodePlan {
-    shared: Rc<std::collections::HashSet<ConstKey>>,
-    refs: std::collections::HashMap<ConstKey, u32>,
+    shared: Rc<FxHashSet<ConstKey>>,
+    refs: FxHashMap<ConstKey, u32>,
     strings: Rc<StringRules>,
 }
 
@@ -1019,10 +1026,10 @@ struct CodePlan {
 struct StringRules {
     /// Every identifier of the tree (parser-interned before any code
     /// object existed).
-    identifiers: std::collections::HashSet<String>,
+    identifiers: FxHashSet<String>,
     /// Non-name-character string values whose canonical object is
     /// interned.
-    interned_consts: std::collections::HashSet<String>,
+    interned_consts: FxHashSet<String>,
 }
 
 impl StringRules {
@@ -1048,10 +1055,15 @@ impl StringRules {
 static STARTUP_INTERNED: &str = include_str!("cpython314_startup_interned.txt");
 
 fn startup_interned(name: &str) -> bool {
-    STARTUP_INTERNED
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .any(|l| l == name)
+    static NAMES: std::sync::OnceLock<FxHashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            STARTUP_INTERNED
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect()
+        })
+        .contains(name)
 }
 
 impl CodePlan {
@@ -1066,7 +1078,7 @@ impl CodePlan {
                 .filter_map(|(v, interned)| interned.then_some(v))
                 .collect(),
         };
-        let mut counts: std::collections::HashMap<ConstKey, u32> = std::collections::HashMap::new();
+        let mut counts: FxHashMap<ConstKey, u32> = FxHashMap::default();
         Self::count_code(co, &strings, &mut counts);
         Self {
             shared: Rc::new(
@@ -1075,7 +1087,7 @@ impl CodePlan {
                     .filter_map(|(k, n)| (n > 1).then_some(k))
                     .collect(),
             ),
-            refs: std::collections::HashMap::new(),
+            refs: FxHashMap::default(),
             strings: Rc::new(strings),
         }
     }
@@ -1102,7 +1114,7 @@ impl CodePlan {
     /// `merge_consts_recursive`: a container already in the cache is
     /// replaced wholesale, so its elements are only merged (counted) the
     /// first time the container is seen.
-    fn count(key: ConstKey, counts: &mut std::collections::HashMap<ConstKey, u32>) {
+    fn count(key: ConstKey, counts: &mut FxHashMap<ConstKey, u32>) {
         let n = counts.entry(key.clone()).or_insert(0);
         *n += 1;
         if *n == 1 {
@@ -1115,7 +1127,7 @@ impl CodePlan {
     fn count_code(
         co: &Rc<CodeObject>,
         strings: &StringRules,
-        counts: &mut std::collections::HashMap<ConstKey, u32>,
+        counts: &mut FxHashMap<ConstKey, u32>,
     ) {
         let cp = co.to_cpython();
         let consts: Vec<Object> = co
@@ -1149,14 +1161,14 @@ impl CodePlan {
 /// The registration-order walk behind [`StringRules`].
 #[derive(Default)]
 struct Scan {
-    identifiers: std::collections::HashSet<String>,
+    identifiers: FxHashSet<String>,
     /// Value -> whether the first object registered for it is interned.
     /// Only non-name-character strings are tracked (the others are
     /// interned regardless).
-    canonical: std::collections::HashMap<String, bool>,
+    canonical: FxHashMap<String, bool>,
     /// `co_qualname` of every code object created so far (units finish,
     /// and `init_code` interns their qualname, in post-order).
-    qualnames_done: std::collections::HashSet<String>,
+    qualnames_done: FxHashSet<String>,
 }
 
 impl Scan {

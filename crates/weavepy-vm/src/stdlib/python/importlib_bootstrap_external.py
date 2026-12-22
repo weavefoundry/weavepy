@@ -525,7 +525,9 @@ def _code_to_timestamp_pyc(code, mtime=0, source_size=0):
     data.extend(_pack_uint32(0))
     data.extend(_pack_uint32(mtime))
     data.extend(_pack_uint32(source_size))
-    data.extend(marshal.dumps(code))
+    body = marshal.dumps(code)
+    data.extend(body)
+    data.extend(_imp._pyc_native_tail(code, body))
     return data
 
 
@@ -536,7 +538,9 @@ def _code_to_hash_pyc(code, source_hash, checked=True):
     data.extend(_pack_uint32(flags))
     assert len(source_hash) == 8
     data.extend(source_hash)
-    data.extend(marshal.dumps(code))
+    body = marshal.dumps(code)
+    data.extend(body)
+    data.extend(_imp._pyc_native_tail(code, body))
     return data
 
 

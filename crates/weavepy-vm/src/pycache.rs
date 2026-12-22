@@ -229,6 +229,110 @@ pub const CACHE_TAG: &str = weavepy_version::vconcat!(weavepy_version::CACHE_TAG
 
 const HEADER_LEN: usize = 16;
 
+// The native tail. After its marshal data, which is all another reader of a
+// `.pyc` looks at (`marshal.loads` ignores what follows the value it reads),
+// a file WeavePy writes holds the same code in `native_code` form. That form
+// reads back without CPython bytecode to transcode, and leaves each function's
+// body until the function first runs, where unmarshalling decodes them all
+// (most functions a module defines never run in a given program).
+//
+// The tail is the native bytes, the filename its code objects share, and a
+// footer: the lengths of the marshal data, the native bytes and the filename
+// and the format's version (four little-endian bytes each), a hash of
+// everything before the footer (eight), and a magic number (eight). The hash
+// ties the two forms together: a file whose marshal data was changed, or that
+// was cut short, reads as one with no tail.
+
+const TAIL_MAGIC: &[u8; 8] = b"WPYNtail";
+const TAIL_FOOTER_LEN: usize = 32;
+
+/// A hash of `bytes` that finds damage, not one that resists forgery (whoever
+/// can write a `.pyc` can write any code).
+fn tail_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        h = (h.rotate_left(29) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+    }
+    for &b in rest {
+        h = (h.rotate_left(29) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^ (h >> 32)
+}
+
+/// The native tail for `code`, whose marshal data is `data`. `None` for code
+/// the native form doesn't carry (see [`weavepy_compiler::native_code`]), or
+/// whose code objects name different files, which it doesn't record.
+pub(crate) fn native_tail(code: &CodeObject, data: &[u8]) -> Option<Vec<u8>> {
+    if !one_filename(code, &code.filename) {
+        return None;
+    }
+    let native = weavepy_compiler::native_code::encode(code)?;
+    let name = code.filename.as_bytes();
+    let lens = [data.len(), native.len(), name.len()];
+    let mut whole = Vec::with_capacity(lens.iter().sum::<usize>() + TAIL_FOOTER_LEN);
+    whole.extend_from_slice(data);
+    whole.extend_from_slice(&native);
+    whole.extend_from_slice(name);
+    let hash = tail_hash(&whole);
+    let mut tail = whole.split_off(data.len());
+    for len in lens {
+        tail.extend_from_slice(&u32::try_from(len).ok()?.to_le_bytes());
+    }
+    let version = u32::from(weavepy_compiler::native_code::VERSION);
+    tail.extend_from_slice(&version.to_le_bytes());
+    tail.extend_from_slice(&hash.to_le_bytes());
+    tail.extend_from_slice(TAIL_MAGIC);
+    Some(tail)
+}
+
+/// Whether `code` and every code object in it name the file `filename`.
+fn one_filename(code: &CodeObject, filename: &str) -> bool {
+    fn constant(c: &weavepy_compiler::Constant, filename: &str) -> bool {
+        match c {
+            weavepy_compiler::Constant::Code(inner) => one_filename(inner, filename),
+            weavepy_compiler::Constant::Tuple(items)
+            | weavepy_compiler::Constant::FrozenSet(items) => {
+                items.iter().all(|i| constant(i, filename))
+            }
+            _ => true,
+        }
+    }
+    *code.filename == *filename && code.constants.iter().all(|c| constant(c, filename))
+}
+
+/// The code of `data`, marshal data followed by a native tail, named as
+/// the file `filename` or, with `None`, as the file it was compiled as.
+/// `None` for anything else: marshal data alone, or a damaged file.
+pub(crate) fn from_native_tail(data: &[u8], filename: Option<&str>) -> Option<CodeObject> {
+    let (body, footer) = data.split_at(data.len().checked_sub(TAIL_FOOTER_LEN)?);
+    if &footer[24..] != TAIL_MAGIC {
+        return None;
+    }
+    let word = |i: usize| -> Option<usize> {
+        let w = u32::from_le_bytes(footer[4 * i..4 * i + 4].try_into().ok()?);
+        usize::try_from(w).ok()
+    };
+    let (marshal, native, name) = (word(0)?, word(1)?, word(2)?);
+    if word(3)? != usize::from(weavepy_compiler::native_code::VERSION)
+        || marshal.checked_add(native)?.checked_add(name)? != body.len()
+        || u64::from_le_bytes(footer[16..24].try_into().ok()?) != tail_hash(body)
+    {
+        return None;
+    }
+    let (native, name) = body[marshal..].split_at(native);
+    let filename = match filename {
+        Some(f) => f,
+        None => std::str::from_utf8(name).ok()?,
+    };
+    // (A copy: the code objects keep it, and not the file's other half.)
+    weavepy_compiler::native_code::decode_lazily(
+        weavepy_compiler::TableBuffer::new(Box::<[u8]>::from(native)),
+        filename,
+    )
+}
+
 /// Resolve the `__pycache__/<name>.<tag>[.opt-N].pyc` companion for a
 /// source file. CPython routes the cache to `<source_dir>/__pycache__/...`
 /// unless `sys.pycache_prefix` redirects elsewhere; we follow the
@@ -286,6 +390,9 @@ pub fn try_load(source_path: &Path, optimize: u8) -> Option<CodeObject> {
         return None;
     }
     let body = &bytes[HEADER_LEN..];
+    if let Some(code) = from_native_tail(body, Some(&source_path.to_string_lossy())) {
+        return Some(code);
+    }
     match marshal_mod::load_from_bytes(body).ok()? {
         Object::Code(c) => {
             let mut code = own_decoded_code(c);
@@ -371,6 +478,9 @@ pub fn try_write(source_path: &Path, code: &CodeObject, optimize: u8) {
     };
     if let Object::Bytes(b) = payload {
         bytes.extend_from_slice(&b);
+        if let Some(tail) = native_tail(code, &b) {
+            bytes.extend_from_slice(&tail);
+        }
     } else {
         return;
     }

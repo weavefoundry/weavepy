@@ -25279,6 +25279,36 @@ impl Interpreter {
         // runs at the `__init__` frame's exit there, a safe point this
         // shortcut doesn't have.
         if let Some(shape) = code_store_init(code) {
+            if shape.straight && !prove {
+                // SAFETY: the operands are on the stack; the lane takes
+                // each argument once if it answers and none otherwise,
+                // and what is left of the call is released once.
+                unsafe {
+                    let base = frame.stack.as_mut_ptr();
+                    let made = self.store_init_straight(
+                        ty,
+                        plan,
+                        init,
+                        shape,
+                        code,
+                        argc,
+                        missing,
+                        depth_cell,
+                        base.add(args),
+                    );
+                    if let Some(inst) = made {
+                        frame.stack.set_len(callee_slot);
+                        for k in callee_slot..args {
+                            let o = base.add(k).read();
+                            if !matches!(o, Object::Unbound) {
+                                self.release(o);
+                            }
+                        }
+                        frame.stack.push(inst);
+                        return true;
+                    }
+                }
+            }
             let n = argc.min(shape.uses.len().saturating_sub(1));
             if (1..=n)
                 .any(|j| shape.uses[j] == 0 && Self::last_reference(&frame.stack[args + j - 1]))
@@ -25416,6 +25446,26 @@ impl Interpreter {
             return None;
         }
         let missing = Self::missing_defaults(init, init_code, argc + 1)?;
+        if let Some(shape) = code_store_init(init_code).filter(|s| s.straight && argc <= 8) {
+            let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+            for (k, place) in args[..argc].iter_mut().enumerate() {
+                place.write(arg(k + 1));
+            }
+            // SAFETY: the first `argc` places were just written; they are
+            // the instance's now, or still this array's to release.
+            unsafe {
+                let at = args.as_ptr().cast::<Object>();
+                let made = self.store_init_straight(
+                    ty, &plan, init, shape, init_code, argc, missing, depth_cell, at,
+                );
+                if made.is_some() {
+                    return made;
+                }
+                for k in 0..argc {
+                    drop(at.add(k).read());
+                }
+            }
+        }
         self.store_init_build(
             ty,
             &plan,
@@ -25427,6 +25477,132 @@ impl Interpreter {
             depth_cell,
             |j, _| arg(j),
         )
+    }
+
+    /// [`Self::store_init_build`] for the commonest `__init__` of all,
+    /// `self.a = a; self.b = b` (see [`StoreInit::straight`]), of a class
+    /// whose plan proved the stores: store `k` fills the instance's value
+    /// `k` (or its slots' proved member), so each argument, or default,
+    /// goes there from where the call left it. `None` has taken none.
+    ///
+    /// # Safety
+    ///
+    /// The plan is `ty`'s at its current version and `store_init` holds
+    /// for it; `args` points at the call's `argc` arguments, all of which
+    /// an answer has moved out.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) unsafe fn store_init_straight(
+        &self,
+        ty: &Rc<TypeObject>,
+        plan: &crate::types::InstancePlan,
+        init: &crate::object::PyFunction,
+        shape: &StoreInit,
+        code: &CodeObject,
+        argc: usize,
+        missing: usize,
+        depth_cell: *const std::cell::Cell<usize>,
+        args: *const Object,
+    ) -> Option<Object> {
+        let n = shape.stores.len();
+        // (The general path's conditions, which explains them.)
+        if argc + missing != n
+            || n + 1 != code.arg_count as usize
+            || !matches!(plan.native, crate::types::NativeKind::Plain)
+            || ty.flags.is_builtin
+            || ty.native_kind.get() != 0
+            || ty.instances_need_finalize()
+            || crate::capi_watchers::dicts_active()
+            || crate::gil::free_threading_enabled()
+            // SAFETY: this thread's own depth cell.
+            || unsafe { (*depth_cell).get() } >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let laid_out = ty
+            .slot_layout
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|_| ty.declares_slots.get());
+        // Where the instance's values lie: the arguments themselves, when
+        // the stores take them all in order, or gathered here.
+        let mut gathered = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        let vals = if shape.in_order && missing == 0 {
+            args
+        } else {
+            let defaults = &init.defaults[init.defaults.len() - missing..];
+            for (place, &(_, src)) in gathered.iter_mut().zip(&shape.stores) {
+                let StoreSrc::Param(j) = src else {
+                    return None;
+                };
+                let j = j as usize;
+                // SAFETY: (both) a copy of a value that stays its owner's
+                // until the instance takes this one.
+                unsafe {
+                    let from = if j <= argc {
+                        args.add(j - 1)
+                    } else {
+                        &raw const defaults[j - argc - 1]
+                    };
+                    place.write(from.read());
+                }
+            }
+            gathered.as_ptr().cast::<Object>()
+        };
+        // SAFETY: `n` values, each moved into the instance once; an
+        // instance just made is unshared.
+        unsafe {
+            let inst = if let Some(layout) = laid_out {
+                let members = plan.slot_members.get().filter(|m| m.len() == n)?;
+                let inst = PyInstance::new_deferred(ty.clone());
+                let places = inst.slots.peek_mut()?.values_for_layout_mut(layout)?;
+                if members.iter().any(|&m| usize::from(m) >= places.len()) {
+                    return None;
+                }
+                for (k, &m) in members.iter().enumerate() {
+                    // (A fresh member is unset: nothing to drop.)
+                    let old = std::mem::replace(&mut places[usize::from(m)], vals.add(k).read());
+                    if old.tag() >= crate::object::PLAIN_TAGS {
+                        drop(old);
+                    } else {
+                        std::mem::forget(old);
+                    }
+                }
+                inst
+            } else {
+                let keys = ty.shared_keys.get().filter(|keys| keys.len() >= n)?;
+                let inst = PyInstance::new_deferred(ty.clone());
+                // (A recycled instance may carry a published `__dict__`,
+                // which then holds its attributes: the general path's.)
+                if inst.c_body.get() != 0 {
+                    return None;
+                }
+                if let Some(split) = inst.dict.split_cell().peek_mut() {
+                    split.reserve_for(|| ty.shared_keys.share(), keys.len());
+                }
+                if !inst.dict.split_peek_mut().is_some_and(|split| {
+                    split.fill_fresh(keys, || ty.shared_keys.share(), n, |k| vals.add(k).read())
+                }) {
+                    return None;
+                }
+                inst
+            };
+            // The defaults taken are the function's still, too.
+            if missing != 0 {
+                for d in &init.defaults[init.defaults.len() - missing..] {
+                    std::mem::forget(d.clone());
+                }
+            }
+            // The write barrier, once (the copies left behind say what the
+            // instance holds as well as its own).
+            if !std::slice::from_raw_parts(vals, n)
+                .iter()
+                .all(Object::is_gc_atomic)
+            {
+                inst.ensure_gc_tracked();
+            }
+            Some(Object::Instance(inst))
+        }
     }
 
     /// [`Self::core_store_init`]'s instance, its arguments from `arg(j,
@@ -109939,6 +110115,20 @@ struct MethodSlot(
     std::cell::UnsafeCell<Option<Box<PolyMethods>>>,
 );
 
+/// The code of the Python function the method load at `pc` of `code` last
+/// found on its receiver's class, if that is what it found.
+#[cfg(feature = "jit")]
+pub(crate) fn site_method_code(code: &CodeObject, pc: usize) -> Option<Rc<CodeObject>> {
+    let slot = code_vm_ext_existing(code)?.method_slot(pc)?;
+    // SAFETY: GIL-serialized; no `&mut` escapes `set`.
+    match unsafe { &*slot.0.get() } {
+        (_, MethodSlotFn::Py(f) | MethodSlotFn::Static(f)) => {
+            Some(f.upgrade()?.code.borrow().clone())
+        }
+        _ => None,
+    }
+}
+
 /// Earlier resolutions a polymorphic [`MethodSlot`] keeps.
 const POLY_METHODS: usize = 3;
 
@@ -111585,7 +111775,7 @@ fn code_recurses(code: &CodeObject) -> bool {
 
 /// Where a store-only `__init__`'s stored value comes from.
 #[derive(Clone, Copy)]
-enum StoreSrc {
+pub(crate) enum StoreSrc {
     /// The parameter at this position (`0` is the instance itself).
     Param(u32),
     /// This constant (an index into the code's constant objects).
@@ -111708,7 +111898,7 @@ fn store_init_cond(
 
 /// A *store-only* `__init__` (see [`code_store_init`]): its attribute
 /// stores into `self`, in order.
-struct StoreInit {
+pub(crate) struct StoreInit {
     /// Each store's `STORE_ATTR` pc and the value it stores.
     stores: Box<[(u32, StoreSrc)]>,
     /// How many stores take each parameter (a parameter's last use moves
@@ -111716,13 +111906,30 @@ struct StoreInit {
     uses: Box<[u8]>,
     /// Whether a store makes a fresh container.
     fresh: bool,
+    /// `self.a = a; self.b = b; ...`: every store takes a parameter, and
+    /// every parameter but `self` is taken once (see
+    /// [`Interpreter::store_init_straight`]).
+    pub(crate) straight: bool,
+    /// Whether they take them in the parameters' order, too.
+    in_order: bool,
+}
+
+/// Whether `stores` take the parameters after `self` once each, by their
+/// counts `uses` (see [`StoreInit::straight`]).
+fn straight_stores(stores: &[(u32, StoreSrc)], uses: &[u8]) -> bool {
+    !stores.is_empty()
+        && uses[0] == 0
+        && uses[1..].iter().all(|&n| n == 1)
+        && stores
+            .iter()
+            .all(|(_, src)| matches!(src, StoreSrc::Param(_)))
 }
 
 /// The store-only shape of `code`: a body that is nothing but
 /// `self.name = <parameter or constant>` statements followed by
 /// `return None` (`RESUME` aside), as most `__init__`s are. Cached in the
 /// code's extension.
-fn code_store_init(code: &CodeObject) -> Option<&StoreInit> {
+pub(crate) fn code_store_init(code: &CodeObject) -> Option<&StoreInit> {
     let ext = code_vm_ext(code)?;
     ext.store_init
         .get_or_init(|| store_init_shape(code).map(Box::new))
@@ -111764,6 +111971,10 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
                 }
                 let fresh = stores.iter().any(|&(_, src): &(u32, StoreSrc)| src.fresh());
                 return Some(StoreInit {
+                    straight: code.kwonly_count == 0 && straight_stores(&stores, &uses),
+                    in_order: stores.iter().enumerate().all(
+                        |(k, (_, src))| matches!(src, StoreSrc::Param(j) if *j as usize == k + 1),
+                    ),
                     stores: stores.into_boxed_slice(),
                     uses: uses.into_boxed_slice(),
                     fresh,
@@ -111790,6 +112001,8 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
                             stores: stores.into_boxed_slice(),
                             uses: uses.into_boxed_slice(),
                             fresh: true,
+                            straight: false,
+                            in_order: false,
                         });
                     }
                 }
@@ -112516,21 +112729,56 @@ fn spec_deferred() -> std::sync::MutexGuard<'static, std::collections::HashMap<u
     SPEC_DEFERRED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether `code` or a code object nested in its constants mentions
-/// `name` as a name or a string constant.
+/// Whether `code` or a code object nested in its constants reads or binds
+/// `name` as a variable, or has it as a string constant. (An attribute of
+/// that name is some other object's.)
+///
+/// A module just loaded has its functions' bodies still encoded, and
+/// this leaves them so unless the encoding holds `name`'s text somewhere.
 fn code_names_anywhere(code: &CodeObject, name: &str) -> bool {
-    fn constant_mentions(c: &Constant, name: &str) -> bool {
+    /// `seen` is the last encoding searched, by address, and whether it
+    /// holds the text.
+    fn scan(code: &CodeObject, name: &str, seen: &mut (usize, bool)) -> bool {
+        if let Some(buffer) = code.undecoded() {
+            let at = std::ptr::from_ref(buffer) as usize;
+            if seen.0 != at {
+                buffer.read(&mut |bytes| {
+                    *seen = (at, memchr::memmem::find(bytes, name.as_bytes()).is_some());
+                });
+            }
+            if *seen == (at, false) {
+                return false;
+            }
+        }
+        let used = code.names.iter().position(|n| n == name).is_some_and(|at| {
+            code.instructions.iter().any(|i| {
+                i.arg as usize == at
+                    && matches!(
+                        i.op,
+                        OpCode::LoadName
+                            | OpCode::LoadGlobal
+                            | OpCode::LoadGlobalPushNull
+                            | OpCode::LoadClassdictOrGlobal
+                            | OpCode::StoreName
+                            | OpCode::StoreGlobal
+                            | OpCode::DeleteName
+                            | OpCode::DeleteGlobal
+                    )
+            })
+        });
+        used || code.constants.iter().any(|c| constant(c, name, seen))
+    }
+    fn constant(c: &Constant, name: &str, seen: &mut (usize, bool)) -> bool {
         match c {
             Constant::Str(s) => s == name,
             Constant::Tuple(items) | Constant::FrozenSet(items) => {
-                items.iter().any(|c| constant_mentions(c, name))
+                items.iter().any(|c| constant(c, name, seen))
             }
-            Constant::Code(inner) => code_names_anywhere(inner, name),
+            Constant::Code(inner) => scan(inner, name, seen),
             _ => false,
         }
     }
-    code.names.iter().any(|n| n == name)
-        || code.constants.iter().any(|c| constant_mentions(c, name))
+    scan(code, name, &mut (0, false))
 }
 
 /// The function getset-slot keys, interned once: a fresh

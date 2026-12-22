@@ -359,6 +359,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             builtin("init_frozen", |_| Ok(Object::None)),
         );
         d.insert(
+            DictKey(Object::from_static("_pyc_native_tail")),
+            builtin("_pyc_native_tail", pyc_native_tail),
+        );
+        d.insert(
             DictKey(Object::from_static("_fix_co_filename")),
             builtin("_fix_co_filename", fix_co_filename),
         );
@@ -929,6 +933,18 @@ fn imp_source_hash(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bytes(SharedSlice::from(h.to_le_bytes().as_slice())))
 }
 
+/// `_imp._pyc_native_tail(code, data)`: what follows the marshal data
+/// `data` of `code` in a `.pyc` (see `pycache::native_tail`), maybe nothing.
+fn pyc_native_tail(args: &[Object]) -> Result<Object, RuntimeError> {
+    let tail = match args {
+        [Object::Code(code), data] => data
+            .as_bytes_view()
+            .and_then(|data| crate::pycache::native_tail(code, &data)),
+        _ => None,
+    };
+    Ok(Object::new_bytes(tail.unwrap_or_default()))
+}
+
 /// `_imp._fix_co_filename(code, source_path)` — CPython's
 /// `update_compiled_module`: after unmarshalling a `.pyc`, rewrite
 /// `co_filename` (recursively through nested code constants) to the
@@ -967,6 +983,10 @@ fn fix_co_filename_rec(code: &weavepy_compiler::CodeObject, path: &std::sync::Ar
             let f = std::ptr::addr_of!(code.filename).cast_mut();
             *f = path.clone();
         }
+    }
+    // (A body not decoded yet names the file its code object does by then.)
+    if !code.body_decoded() {
+        return;
     }
     for c in &code.constants {
         fix_constant_filename(c, path);

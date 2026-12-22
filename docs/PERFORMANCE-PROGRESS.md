@@ -8421,6 +8421,32 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 133 (2026-12-21) is about the first moments of a program. A
+    `.pyc` file ends with a copy of its code in the VM's own form, past
+    the part CPython reads, and an import decodes a function's body when
+    it's first called, where it decoded the whole module and translated
+    it. Importing a small module takes 155,000 to 183,000 instructions
+    where it took 254,000 to 282,000 (CPython 3.14's 320,000 to 330,000),
+    importing `argparse` 3.2 million where it took 18.2 million (4.6),
+    and a package of 60 modules 82 ms on the Mac where it took 127 to 152
+    (65 to 73).
+  - Tier 2 analyzes a function without a loop after 72 calls, where it
+    did after 24: most analyses end in a rejection, and they run on the
+    program's own thread. A program that parses its arguments once runs
+    5 percent fewer instructions from start to exit.
+  - A loop about to be compiled first has the functions, methods, and
+    constructors it calls compiled, at their next calls, and waits for
+    them once. A loop that got hot before its callee did called it the
+    general way for good, or wasn't compiled at all:
+    `if i % 4 == 0: t += sq(i)` takes 51 instructions an iteration where
+    it took 338 (930).
+  - An `__init__` that only stores its parameters
+    (`self.x = x; self.y = y`) hands them to the instance as one block,
+    once its class has proved the stores, where each construction looked
+    at every store's site again. A class of three attributes takes 1,107
+    instructions to make and drop where it took 1,485 (1,417), one with
+    `__slots__` 1,107 where it took 1,521 (1,335), and one with a default
+    1,392 where it took 1,538 (1,426).
   - Batch 132 (2026-12-21) is about `sqlite3` and more callbacks. A
     `sqlite3.Row` kept its values behind a handle in a global table, and
     each read went through a Python-level attribute; the row now holds

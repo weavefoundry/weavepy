@@ -1020,6 +1020,15 @@ impl CodeObject {
         unsafe { &*self.body.body.load(std::sync::atomic::Ordering::Acquire) }
     }
 
+    /// The encoding of the module this code is from, while its body is
+    /// still to be decoded.
+    pub fn undecoded(&self) -> Option<&TableBuffer> {
+        match &self.body.source {
+            Some((buffer, _)) if !self.body_decoded() => Some(buffer),
+            _ => None,
+        }
+    }
+
     /// Whether the body was decoded (or never needed decoding).
     pub fn body_decoded(&self) -> bool {
         !self
@@ -1239,7 +1248,8 @@ impl TableBuffer {
         self.0.bytes()
     }
 
-    fn read(&self, read: &mut dyn FnMut(&[u8])) {
+    /// Run `read` on the bytes (see [`CodeBytes::read`]).
+    pub fn read(&self, read: &mut dyn FnMut(&[u8])) {
         self.0.read(read);
     }
 }

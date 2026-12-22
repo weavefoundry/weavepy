@@ -1263,6 +1263,24 @@ unsafe fn ctor_store_lean(st: *mut State, slot: *mut Object, call: CallAt) -> bo
             return false;
         };
         let args = slot.add(2);
+        if let Some(shape) = crate::code_store_init(init_code).filter(|s| s.straight) {
+            if let Some(inst) = interp.store_init_straight(
+                ty,
+                plan,
+                init,
+                shape,
+                init_code,
+                argc,
+                missing,
+                s.depth_cell,
+                args,
+            ) {
+                // (The arguments are the instance's; the class is left.)
+                crate::drop_hot(std::ptr::replace(slot, inst));
+                s.len = call.start() + 1;
+                return true;
+            }
+        }
         let Some(inst) = interp.store_init_build(
             ty,
             plan,

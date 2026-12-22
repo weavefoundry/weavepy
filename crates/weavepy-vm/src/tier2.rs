@@ -612,6 +612,13 @@ struct CacheEntry {
     /// out, for code that waits (see [`analysis_due_at`]).
     analysis_spent: u64,
     analysis_floor: u64,
+    /// A compile of a caller found this code cold, and would serve its
+    /// calls better compiled: its next call compiles it (see [`want`]).
+    wanted: bool,
+    /// The caller's side: the [`Self::counter`] its next attempt waits
+    /// for, one that failed for a callee it then asked for (`0` if none
+    /// has: an attempt waits once).
+    awaiting: u32,
     /// OSR entries this code made (saturating), and requests at its region
     /// roots turned down as too short (see [`note_short_region`]).
     osr_runs: u32,
@@ -667,6 +674,8 @@ impl CacheEntry {
             tier: Tier::Cold,
             analysis_spent: 0,
             analysis_floor: 0,
+            wanted: false,
+            awaiting: 0,
             defer_osr: false,
             osr_failures: 0,
             backedges: 0,
@@ -1019,12 +1028,19 @@ pub(crate) fn note_frameless_calls(code: &CodeObject, n: u32) -> Option<bool> {
         match st.cache.get_mut(&std::ptr::from_ref(code)) {
             None => Some(true),
             Some(entry) if matches!(entry.tier, Tier::Cold) => {
-                let sized = if range_budget {
-                    size_budget(code).max(analysis_due_at(entry, code))
+                let sized = if entry.wanted {
+                    0
+                } else if range_budget {
+                    size_budget(code)
+                        .max(analysis_due_at(entry, code))
+                        .max(loop_free_calls(threshold))
                 } else {
                     0
                 };
                 entry.counter = entry.counter.saturating_add(n);
+                if entry.wanted {
+                    entry.counter = entry.counter.max(threshold);
+                }
                 let next = entry.counter.saturating_add(1);
                 let due = next >= threshold.max(sized) && compile_allowed(next, threshold);
                 if !due {
@@ -1179,6 +1195,48 @@ fn size_budget(code: &CodeObject) -> u32 {
         .saturating_mul(WORK_PER_INSTRUCTION)
 }
 
+/// The back edges a loop runs before it is compiled again for a callee it
+/// asked for (see [`want`]), and the calls a loop-free body takes.
+const CALLEE_WAIT: u32 = 32;
+const CALLEE_WAIT_CALLS: u32 = 4;
+
+/// The calls a callee has had when a loop asks for it.
+const WANTED_CALLS: u32 = 8;
+
+/// Have `code`, a loop's callee, compile at its next call. A callee's own
+/// count of calls says nothing of the loop: left to it, a loop hot before
+/// its callee was compiled to call it the general way for good, or not at
+/// all, since only a call's arguments say what the callee returns.
+fn want(cache: &mut CodeMap<Box<CacheEntry>>, sweep_at: &mut usize, code: &Rc<CodeObject>) {
+    let entry = cache_entry(cache, sweep_at, code);
+    if matches!(entry.tier, Tier::Cold) && !entry.wanted {
+        entry.wanted = true;
+        entry.calls = entry.calls.wrapping_add(code.jit_hint.lean_entries());
+        code.jit_hint.warm_next_lean(lean_warm_at());
+    }
+}
+
+/// The work that makes a code object hot (`WEAVEPY_JIT_THRESHOLD`).
+const DEFAULT_THRESHOLD: u32 = 50;
+
+/// The calls a loop-free body needs before tier 2 analyzes it
+/// (`WEAVEPY_T2_CALLS` overrides it, a tuning aid), unless a hot loop asks
+/// for it sooner (see [`want`]). An analysis costs some 200,000
+/// instructions, on the thread that runs the program, and most end in a
+/// rejection: at the lean path's 24 calls, the first parser `argparse`
+/// built spent a tenth of its time analyzing 73 methods to compile seven.
+/// Three times that saves most of it. Twenty times saves little more, and
+/// leaves bodies to the frame JIT that tier 2 runs better (a fifth more
+/// instructions for `deltablue`). A `threshold` below the default asks for
+/// compiles sooner, and gets them.
+fn loop_free_calls(threshold: u32) -> u32 {
+    if threshold < DEFAULT_THRESHOLD {
+        return 0;
+    }
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    u32::try_from(analysis_knob(&V, "WEAVEPY_T2_CALLS", 72)).unwrap_or(u32::MAX)
+}
+
 /// A tuning knob of the analysis budget, read once from the environment.
 fn analysis_knob(cell: &'static std::sync::OnceLock<u64>, var: &str, default: u64) -> u64 {
     *cell.get_or_init(|| {
@@ -1293,7 +1351,7 @@ impl JitState {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|n| *n > 0);
-        let threshold = explicit_threshold.unwrap_or(50);
+        let threshold = explicit_threshold.unwrap_or(DEFAULT_THRESHOLD);
         set_lean_warm_from_threshold(threshold);
         // RFC 0059 WS3 — must precede the first compile of a frame
         // containing calls. Registered unconditionally (it only stores a
@@ -1486,9 +1544,11 @@ impl JitState {
                         entry.calls = entry.calls.wrapping_add(1);
                     }
                     if entry.counter < self.threshold
+                        || entry.counter < entry.awaiting
                         || !compile_allowed(entry.counter, self.threshold)
                         || entry.counter < import_size_budget(code, admit_at(self.threshold))
                         || (self.range_budget
+                            && !entry.wanted
                             && entry.counter < size_budget(code).max(analysis_due_at(entry, code)))
                     {
                         return None;
@@ -1525,6 +1585,12 @@ impl JitState {
             } else {
                 u64::MAX
             };
+        }
+        if predecessor.is_none() && self.await_callees(code, probes) {
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.carved = carved;
+            }
+            return None;
         }
         crate::note_compile_event();
         // Threshold reached: compile (engine + cache borrowed disjointly).
@@ -2246,6 +2312,82 @@ impl JitState {
                 ..entry
             }
         })
+    }
+
+    /// Before `code` is compiled for the first time: whether functions it
+    /// has been calling are still cold, which this asks to compile at
+    /// their next calls (see [`want`]). The caller's attempt then waits
+    /// for them, once. What a call site compiles to depends on its callee:
+    /// a loop compiled first called it the general way for good, or wasn't
+    /// compiled at all, since only the callee's own compile, with a call's
+    /// arguments, says what it returns.
+    ///
+    /// Only for code that loops, or that such code asked for: any other's
+    /// calls gain too little.
+    fn await_callees(&mut self, code: &Rc<CodeObject>, probes: &mut VmProbes<'_>) -> bool {
+        use weavepy_compiler::OpCode;
+        let key = Rc::as_ptr(code).cast::<CodeObject>();
+        let loop_free = code.jit_hint.loop_free(code);
+        if !self.range_budget
+            || !self
+                .cache
+                .get(&key)
+                .is_some_and(|e| e.awaiting == 0 && (e.wanted || !loop_free))
+        {
+            return false;
+        }
+        let mut asked = false;
+        let mut names = Vec::new();
+        for (pc, ins) in code.instructions.iter().enumerate() {
+            let callee = match ins.op {
+                OpCode::LoadGlobal if !names.contains(&ins.arg) => {
+                    names.push(ins.arg);
+                    let Some(name) = code.names.get(ins.arg as usize) else {
+                        continue;
+                    };
+                    match (probes.resolve_obj)(name) {
+                        Some(Object::Function(f)) => f.code.borrow().clone(),
+                        Some(Object::Type(t)) => match (probes.class_ctor)(&t) {
+                            Some(ctor) => ctor.init_code,
+                            None => continue,
+                        },
+                        _ => continue,
+                    }
+                }
+                OpCode::LoadMethodAttr => match super::site_method_code(code, pc) {
+                    Some(callee) => callee,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if Rc::ptr_eq(&callee, code)
+                || callee.jit_hint.is_not_jitable()
+                || !callee.jit_hint.loop_free(&callee)
+                || !py_callee_ok(&callee)
+            {
+                continue;
+            }
+            // (One this code reaches seldom, or hasn't yet, isn't worth an
+            // analysis.)
+            let k = Rc::as_ptr(&callee).cast::<CodeObject>();
+            let (cold, counted) = match self.cache.get(&k) {
+                Some(e) => (matches!(e.tier, Tier::Cold) && !e.wanted, e.counter),
+                None => (true, 0),
+            };
+            if cold && counted.saturating_add(callee.jit_hint.lean_entries()) >= WANTED_CALLS {
+                want(&mut self.cache, &mut self.sweep_at, &callee);
+                asked = true;
+            }
+        }
+        if let Some(e) = self.cache.get_mut(&key).filter(|_| asked) {
+            e.awaiting = e.counter.saturating_add(CALLEE_WAIT).max(1);
+            if loop_free {
+                e.counter = e.awaiting;
+                code.jit_hint
+                    .warm_next_lean(lean_warm_at().saturating_sub(CALLEE_WAIT_CALLS));
+            }
+        }
+        asked
     }
 
     /// RFC 0073 WS4 — the compiled entry for a *parked* generator
@@ -4760,12 +4902,19 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
             } else {
                 0
             };
+            let sized = if entry.wanted {
+                0
+            } else if frame.code.jit_hint.loop_free(&frame.code) {
+                sized.max(loop_free_calls(threshold))
+            } else {
+                sized
+            };
             let need = if phase == CompilationPhase::Normal {
                 sized
             } else {
                 sized.max(interval.saturating_mul(IMPORT_THRESHOLD_FACTOR))
             };
-            if need > warm || phase != CompilationPhase::Normal {
+            if need > interval || phase != CompilationPhase::Normal {
                 entry.counter = entry.counter.saturating_add(interval);
                 if entry.counter < need {
                     let hint = &frame.code.jit_hint;
