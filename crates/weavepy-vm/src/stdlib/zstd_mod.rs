@@ -320,8 +320,9 @@ fn compress_step(
     end_op: zstd_sys::ZSTD_EndDirective,
 ) -> Result<Vec<u8>, RuntimeError> {
     let mut out = Vec::new();
+    // (zstd writes its output only: the buffer needs no zero-filling.)
     let chunk = unsafe { zstd_sys::ZSTD_CStreamOutSize() };
-    let mut buf = vec![0u8; chunk];
+    let mut buf = Vec::<u8>::with_capacity(chunk);
     let mut in_buf = zstd_sys::ZSTD_inBuffer {
         src: input.as_ptr().cast::<c_void>(),
         size: input.len(),
@@ -331,7 +332,7 @@ fn compress_step(
     loop {
         let mut out_buf = zstd_sys::ZSTD_outBuffer {
             dst: buf.as_mut_ptr().cast::<c_void>(),
-            size: buf.len(),
+            size: chunk,
             pos: 0,
         };
         let remaining = check_zstd(
@@ -340,7 +341,8 @@ fn compress_step(
             },
             "Unable to compress Zstandard data",
         )?;
-        out.extend_from_slice(&buf[..out_buf.pos]);
+        // SAFETY: zstd wrote the first `pos` bytes.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr(), out_buf.pos) });
         if remaining == 0 {
             break;
         }
@@ -376,11 +378,11 @@ fn decompress_step(
         pos: 0,
     };
     let mut frame_end = false;
-    let mut buf = vec![0u8; chunk];
+    let mut buf = Vec::<u8>::with_capacity(chunk);
     loop {
         let room = match limit {
-            Some(l) => l.saturating_sub(out.len()).min(buf.len()),
-            None => buf.len(),
+            Some(l) => l.saturating_sub(out.len()).min(chunk),
+            None => chunk,
         };
         let mut out_buf = zstd_sys::ZSTD_outBuffer {
             dst: buf.as_mut_ptr().cast::<c_void>(),
@@ -391,7 +393,8 @@ fn decompress_step(
             unsafe { zstd_sys::ZSTD_decompressStream(dctx, &raw mut out_buf, &raw mut in_buf) },
             "Unable to decompress Zstandard data",
         )?;
-        out.extend_from_slice(&buf[..out_buf.pos]);
+        // SAFETY: zstd wrote the first `pos` bytes.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr(), out_buf.pos) });
         if ret == 0 {
             // Frame complete; anything left in `in_buf` is trailing data.
             frame_end = true;

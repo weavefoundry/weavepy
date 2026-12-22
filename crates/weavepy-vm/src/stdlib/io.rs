@@ -3338,41 +3338,69 @@ fn raw_read(target: &RawTarget, n: Option<usize>) -> Result<Option<Vec<u8>>, Run
     }
 }
 
-/// How long a raw read's buffer a buffered wrapper keeps for the next one
-/// (see [`bw_fill_raw`]).
-const RD_SCRATCH_KEEP: usize = 1 << 20;
+/// How long a raw read's buffer a thread keeps for the next one (see
+/// [`py_raw_readinto`]).
+const RD_SCRATCH_KEEP: usize = 1 << 18;
 
-/// One `readinto` of up to `to_read` bytes from a Python raw stream `raw`
-/// for the wrapper `inst`, returning the bytes read, or `None` for "would
-/// block". The `bytearray` the raw fills is kept in the instance
-/// (`_rdscratch`) and handed out again while nothing else holds it, where
-/// each read zero-filled two fresh ones of the whole buffer size (128 KiB
-/// each for a line read from a socket's file).
-fn py_raw_readinto(
-    inst: &crate::types::PyInstance,
+thread_local! {
+    /// Buffers past reads from Python raw streams filled (see
+    /// [`py_raw_readinto`]): one for each level of streams over streams.
+    static RD_SCRATCH: crate::gil::ReleaseUnderGil<RefCell<Vec<Rc<RefCell<Vec<u8>>>>>> =
+        const { crate::gil::ReleaseUnderGil::new(RefCell::new(Vec::new())) };
+}
+
+/// How many of them a thread keeps.
+const RD_SCRATCH_LEVELS: usize = 3;
+
+/// One `readinto` of up to `to_read` bytes from a Python raw stream `raw`,
+/// returning the bytes read, or `None` for "would block". The `bytearray`
+/// the raw fills is kept by the thread and handed out again (with what the
+/// last read left in it, as CPython's buffer holds) once nothing else
+/// holds it, where each reader zero-filled one of the whole buffer size of
+/// its own, 128 KiB for a file of a few bytes.
+fn py_raw_readinto(raw: &Object, to_read: usize) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let free = |b: &Rc<RefCell<Vec<u8>>>| Rc::strong_count(b) == 1 && Rc::weak_count(b) == 0;
+    let kept = RD_SCRATCH.try_with(|k| {
+        let mut k = k.borrow_mut();
+        k.iter().position(free).map(|i| k.swap_remove(i))
+    });
+    let buf = match kept.ok().flatten() {
+        Some(b) => {
+            // (A longer one is cut, a shorter one zero-filled past what it
+            // has held.)
+            b.borrow_mut().resize(to_read, 0);
+            b
+        }
+        None => Rc::new(RefCell::new(vec![0u8; to_read])),
+    };
+    let r = raw_readinto_buf(raw, &buf, to_read);
+    // (One the raw kept, or a failed read's traceback still names, is free
+    // once that lets go; with no room, one still held goes.)
+    if to_read <= RD_SCRATCH_KEEP {
+        let gone = RD_SCRATCH.try_with(|k| {
+            let mut k = k.borrow_mut();
+            if k.len() < RD_SCRATCH_LEVELS {
+                k.push(buf);
+                return None;
+            }
+            let i = k.iter().position(|b| !free(b))?;
+            Some(std::mem::replace(&mut k[i], buf))
+        });
+        drop(gone);
+    }
+    r
+}
+
+/// [`py_raw_readinto`]'s read into `buf`, of `to_read` bytes.
+fn raw_readinto_buf(
     raw: &Object,
+    buf: &Rc<RefCell<Vec<u8>>>,
     to_read: usize,
 ) -> Result<Option<Vec<u8>>, RuntimeError> {
-    let kept = match tw_get(inst, "_rdscratch") {
-        // (The instance's count and this one: a raw that kept the last
-        // buffer, or a view of it, gets a fresh one.)
-        Some(Object::ByteArray(b)) if Rc::strong_count(&b) == 2 && b.try_borrow_mut().is_ok() => {
-            b.borrow_mut().resize(to_read, 0);
-            Some(Object::ByteArray(b))
-        }
-        _ => None,
+    let res = {
+        let buf = Object::ByteArray(buf.clone());
+        py_call(raw, "readinto", std::slice::from_ref(&buf))?
     };
-    let buf = match kept {
-        Some(buf) => buf,
-        None => {
-            let buf = Object::new_bytearray(vec![0u8; to_read]);
-            if to_read <= RD_SCRATCH_KEEP {
-                tw_set(inst, "_rdscratch", buf.clone());
-            }
-            buf
-        }
-    };
-    let res = py_call(raw, "readinto", std::slice::from_ref(&buf))?;
     if matches!(res, Object::None) {
         return Ok(None);
     }
@@ -3395,10 +3423,7 @@ fn py_raw_readinto(
             "raw readinto() returned invalid length {n} (should have been between 0 and {to_read})"
         )));
     }
-    let Object::ByteArray(b) = &buf else {
-        return Ok(Some(Vec::new()));
-    };
-    let b = b.borrow();
+    let b = buf.borrow();
     // (A raw that resized the buffer gave what is left of it.)
     Ok(Some(b[..(n as usize).min(b.len())].to_vec()))
 }
@@ -3425,11 +3450,7 @@ fn chain_cause(primary: RuntimeError, cause: RuntimeError) -> RuntimeError {
 /// actually read (`None` ⇒ the raw read would block). CPython's C buffered
 /// reader *always* refills via `raw.readinto` (never `raw.read`), so misbehaving
 /// raw streams are caught here (`test_misbehaved_io_read`, `test_bad_readinto_*`).
-fn bw_fill_raw(
-    inst: &crate::types::PyInstance,
-    target: &RawTarget,
-    to_read: usize,
-) -> Result<Option<Vec<u8>>, RuntimeError> {
+fn bw_fill_raw(target: &RawTarget, to_read: usize) -> Result<Option<Vec<u8>>, RuntimeError> {
     if to_read == 0 {
         return Ok(Some(Vec::new()));
     }
@@ -3439,7 +3460,7 @@ fn bw_fill_raw(
             data.truncate(to_read);
             Ok(Some(data))
         }
-        RawTarget::Py(raw) => py_raw_readinto(inst, raw, to_read),
+        RawTarget::Py(raw) => py_raw_readinto(raw, to_read),
     }
 }
 
@@ -5913,7 +5934,7 @@ fn bw_peek_fill(
     if have < want || have == 0 {
         let to_read = bufsize.saturating_sub(have);
         if to_read > 0 {
-            if let Some(current) = bw_fill_raw(inst, target, to_read)? {
+            if let Some(current) = bw_fill_raw(target, to_read)? {
                 if !current.is_empty() {
                     match rd_cell(inst) {
                         Some(b) => rd_push(&mut b.borrow_mut(), &current),
@@ -5970,7 +5991,7 @@ fn bw_read_unlocked(
     let wanted = bufsize.max(n);
     let mut last_none = false;
     while got < n {
-        match bw_fill_raw(inst, target, wanted)? {
+        match bw_fill_raw(target, wanted)? {
             None => {
                 last_none = true;
                 break;
@@ -6205,7 +6226,7 @@ fn bw_readinto_impl(args: &[Object], read1: bool) -> Result<Object, RuntimeError
         let bufsize = bw_buffer_size(&inst);
         if cap - written > bufsize {
             // Read directly into the caller's buffer.
-            match bw_fill_raw(&inst, &target, cap - written)? {
+            match bw_fill_raw(&target, cap - written)? {
                 None => break,
                 Some(tmp) if tmp.is_empty() => break,
                 Some(tmp) => {

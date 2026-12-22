@@ -327,6 +327,7 @@ impl CompiledFormat {
         let mut out = Vec::with_capacity(self.values);
         let mut pos = start;
         for f in &self.fields {
+            let at = pos;
             match f.code {
                 'x' => {
                     pos += f.count;
@@ -347,7 +348,37 @@ impl CompiledFormat {
                     out.push(Object::new_bytes(bytes));
                     pos += f.count;
                 }
+                // (A tar header's checksum reads 504 bytes twice.)
+                'B' => {
+                    let bytes = &buf[pos..pos + f.count];
+                    out.extend(bytes.iter().map(|&b| Object::Int(i64::from(b))));
+                    pos += f.count;
+                }
+                'b' => {
+                    let bytes = &buf[pos..pos + f.count];
+                    out.extend(bytes.iter().map(|&b| Object::Int(i64::from(b as i8))));
+                    pos += f.count;
+                }
                 code => {
+                    // A run of one common code, with the code known to the
+                    // loop.
+                    if f.count > 2 {
+                        let run = &buf[pos..];
+                        let e = self.endian;
+                        pos += match code {
+                            'H' => decode_run::<'H'>(run, e, f.count, &mut out),
+                            'h' => decode_run::<'h'>(run, e, f.count, &mut out),
+                            'I' => decode_run::<'I'>(run, e, f.count, &mut out),
+                            'i' => decode_run::<'i'>(run, e, f.count, &mut out),
+                            'q' => decode_run::<'q'>(run, e, f.count, &mut out),
+                            'd' => decode_run::<'d'>(run, e, f.count, &mut out),
+                            'f' => decode_run::<'f'>(run, e, f.count, &mut out),
+                            _ => 0,
+                        };
+                        if pos != at {
+                            continue;
+                        }
+                    }
                     for _ in 0..f.count {
                         let rest = &buf[pos..];
                         let (val, consumed) = match decode_plain(code, self.endian, rest) {
@@ -672,6 +703,23 @@ fn little_endian(endian: Endian) -> bool {
         Endian::Standard => true,
         Endian::Native => cfg!(target_endian = "little"),
     }
+}
+
+/// `count` items of the code `C` from the start of `buf`, which holds them
+/// all, pushed to `out`: the bytes they took.
+fn decode_run<const C: char>(
+    buf: &[u8],
+    endian: Endian,
+    count: usize,
+    out: &mut Vec<Object>,
+) -> usize {
+    let mut at = 0;
+    out.extend((0..count).map_while(|_| {
+        let (v, n) = decode_plain(C, endian, buf.get(at..)?)?;
+        at += n;
+        Some(v)
+    }));
+    at
 }
 
 /// [`decode_one`] for the fixed-width integers and floats, read straight

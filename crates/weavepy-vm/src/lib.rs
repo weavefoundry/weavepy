@@ -50319,8 +50319,23 @@ impl Interpreter {
                 return None;
             }
         }
-        let body = &code.instructions[blind.body as usize..blind.pop as usize];
         let consts: &[Object] = &ext.objects;
+        // SAFETY: the caller's contract; the analysis read the locals the
+        // short form names off this code.
+        if unsafe {
+            blind_short(
+                &blind,
+                frame.exc.as_deref_mut(),
+                locals,
+                consts,
+                stack,
+                depth,
+                len,
+            )
+        } {
+            return Some((depth, blind.end));
+        }
+        let body = &code.instructions[blind.body as usize..blind.pop as usize];
         // SAFETY: `locals` are the activation's (`frame`'s), which the
         // body's instructions name.
         let peak = if blind.wide {
@@ -104817,6 +104832,62 @@ pub(crate) struct BlindHandler {
     /// Whether the body reads a global, copies a value or stores into a
     /// dict (see [`Interpreter::blind_check_wide`]).
     wide: bool,
+    /// The body as one step, for the shapes most clauses have.
+    short: BlindShort,
+}
+
+/// A blind clause's body as one step of its activation (see
+/// `Interpreter::blind_short`).
+#[derive(Clone, Copy)]
+enum BlindShort {
+    /// Another shape: the body's instructions run one by one.
+    No,
+    /// `pass`, `continue`: nothing.
+    Nothing,
+    /// `n += 1` or `n -= 1` of an int, its small constant's sign included.
+    Count { local: u32, by: i64 },
+    /// `x = None`, `x = 0`: a constant.
+    Put { local: u32, konst: u32 },
+}
+
+/// A blind clause's `body` as a [`BlindShort`].
+fn blind_short_of(body: &[weavepy_compiler::Instruction]) -> BlindShort {
+    let mut ops = body
+        .iter()
+        .filter(|i| !matches!(i.op, OpCode::Nop | OpCode::NotTaken));
+    let four = [ops.next(), ops.next(), ops.next(), ops.next()];
+    if ops.next().is_some() {
+        return BlindShort::No;
+    }
+    match four {
+        [None, ..] => BlindShort::Nothing,
+        [Some(a), Some(b), None, None]
+            if a.op == OpCode::LoadConst && b.op == OpCode::StoreFast =>
+        {
+            BlindShort::Put {
+                local: b.arg,
+                konst: a.arg,
+            }
+        }
+        [Some(a), Some(b), Some(c), Some(d)]
+            if matches!(a.op, OpCode::LoadFast | OpCode::LoadFastBorrow)
+                && b.op == OpCode::LoadSmallInt
+                && c.op == OpCode::BinaryOp
+                && d.op == OpCode::StoreFast
+                && a.arg == d.arg =>
+        {
+            let by = i64::from(b.arg);
+            match c.arg & !weavepy_compiler::BINARY_OP_INPLACE_FLAG {
+                0 => BlindShort::Count { local: a.arg, by },
+                1 => BlindShort::Count {
+                    local: a.arg,
+                    by: -by,
+                },
+                _ => BlindShort::No,
+            }
+        }
+        _ => BlindShort::No,
+    }
 }
 
 /// The most instructions a blind clause's body runs.
@@ -105010,6 +105081,7 @@ pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHa
         bound,
         arith,
         wide,
+        short: blind_short_of(&code.instructions[body..pop]),
     })
 }
 
@@ -105133,6 +105205,65 @@ fn blind_dict_store(value: Object, cont: &Object, key: &Object) {
         crate::object::dict_mutation_event(cell);
     }
     drop(old);
+}
+
+/// `Interpreter::blind_catch`'s one step for a clause with a
+/// [`BlindShort`] body: the stack cut to the handler's `depth`, the step
+/// made and the name the exception is bound to unbound. `false` touched
+/// nothing (another body, or a local it can't answer for).
+///
+/// # Safety
+///
+/// As `Interpreter::blind_catch`'s; `blind` is a handler of `frame`'s code.
+#[inline]
+unsafe fn blind_short(
+    blind: &BlindHandler,
+    exc: Option<&mut FrameExc>,
+    locals: *mut Object,
+    consts: &[Object],
+    stack: *mut Object,
+    depth: usize,
+    len: usize,
+) -> bool {
+    // SAFETY: the caller's contract; nothing below runs code.
+    unsafe {
+        let next = match blind.short {
+            BlindShort::No => return false,
+            BlindShort::Nothing => None,
+            BlindShort::Count { local, by } => {
+                let Object::Int(v) = &*locals.add(local as usize) else {
+                    return false;
+                };
+                match v.checked_add(by) {
+                    Some(v) => Some((local, Object::Int(v))),
+                    None => return false,
+                }
+            }
+            BlindShort::Put { local, konst } => {
+                let Some(v) = consts.get(konst as usize) else {
+                    return false;
+                };
+                if !blind_store_stays(&*locals.add(local as usize)) {
+                    return false;
+                }
+                Some((local, v.clone()))
+            }
+        };
+        for i in (depth..len).rev() {
+            drop(stack.add(i).read());
+        }
+        if let Some(e) = exc {
+            e.pending_lasti = None;
+            e.cleanup_lasti = None;
+        }
+        if let Some((local, v)) = next {
+            drop(std::mem::replace(&mut *locals.add(local as usize), v));
+        }
+        if blind.bound != u32::MAX {
+            *locals.add(blind.bound as usize) = Object::Unbound;
+        }
+    }
+    true
 }
 
 /// `Interpreter::blind_catch`'s run-time check of a body that only moves

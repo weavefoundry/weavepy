@@ -3330,6 +3330,10 @@ pub(crate) struct BinopSite {
     /// next: `x`'s index, so that a `str` nothing else holds grows in
     /// place (see [`str_grow_local`]); `NO_GROW` otherwise.
     grow_local: u32,
+    /// Whether an instance's Python method answered here last: it's asked
+    /// first for the next instance, ahead of the native operands' shapes
+    /// (which it answers before whenever it answers at all).
+    method_first: std::sync::atomic::AtomicBool,
 }
 
 /// No local grows in place at a [`BinopSite`].
@@ -3390,6 +3394,16 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
         if !s.copies.is_empty() {
             h_copies(st, s.copies.as_ptr(), s.copies.len() as u64);
         }
+        if s.method_first.load(std::sync::atomic::Ordering::Relaxed) {
+            if matches!(&*(*st).stack.add(s.slot as usize), Object::Instance(_)) {
+                let r = h_binop_dunder(st, s.code, u64::from(s.pc), u64::from(s.slot), s.direct);
+                if r != CALL_DECLINED {
+                    return r;
+                }
+            }
+            s.method_first
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if s.grow_local != NO_GROW && str_grow_local(st, s) {
             return 0;
         }
@@ -3425,8 +3439,13 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
     // SAFETY: as `h_binop_site`'s.
     unsafe {
         if !s.direct.is_null() {
+            let left = matches!(&*(*st).stack.add(s.slot as usize), Object::Instance(_));
             let r = h_binop_dunder(st, s.code, u64::from(s.pc), u64::from(s.slot), s.direct);
             if r != CALL_DECLINED {
+                if left {
+                    s.method_first
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return r;
             }
             if let Some(r) = percent_rest(&mut *st, s) {
@@ -8974,19 +8993,94 @@ thread_local! {
     /// the full call runs instead ([`h_kernel_forget`]). The body ran
     /// once either way: without this, `"abc".index("z")` under a `try`
     /// built its `ValueError` twice, once for the kernel to drop.
-    static KERNEL_ERR: std::cell::Cell<Option<crate::RuntimeError>> =
+    static KERNEL_ERR: std::cell::Cell<Option<KernelErr>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// What a kernel that answered [`KERNEL_RAISED`] left.
+enum KernelErr {
+    /// The error its method's body raised.
+    Built(crate::RuntimeError),
+    /// The one it would raise, not built: a clause that can't observe it
+    /// needs none (see [`blind_raise`]).
+    Sure(SureErr),
+}
+
+/// An error a kernel knows from its operands alone.
+#[derive(Clone, Copy)]
+enum SureErr {
+    /// `[].pop()`.
+    PopEmpty,
+    /// `xs.remove(x)` of an `x` not in the list.
+    NotListed,
+}
+
+impl SureErr {
+    fn class(self) -> &'static crate::types::TypeObject {
+        let bt = crate::builtin_types::builtin_types();
+        match self {
+            Self::PopEmpty => &bt.index_error,
+            Self::NotListed => &bt.value_error,
+        }
+    }
+
+    fn build(self) -> crate::RuntimeError {
+        match self {
+            Self::PopEmpty => crate::error::index_error("pop from empty list"),
+            Self::NotListed => crate::error::value_error("list.remove(x): x not in list"),
+        }
+    }
+
+    /// A kernel's status that leaves this error for its caller.
+    fn left(self) -> u32 {
+        if KERNEL_ERR
+            .try_with(|c| c.set(Some(KernelErr::Sure(self))))
+            .is_ok()
+        {
+            KERNEL_RAISED
+        } else {
+            1
+        }
+    }
 }
 
 /// The error a kernel that answered [`KERNEL_RAISED`] left.
 fn kernel_err_take() -> Option<crate::RuntimeError> {
-    KERNEL_ERR.try_with(std::cell::Cell::take).ok().flatten()
+    match KERNEL_ERR.try_with(std::cell::Cell::take).ok().flatten()? {
+        KernelErr::Built(e) => Some(e),
+        KernelErr::Sure(e) => Some(e.build()),
+    }
+}
+
+/// The error a kernel left, raised by the instruction before `st.pc`, the
+/// stack `st.len` deep: with none built when a clause that can't observe
+/// it catches it. `false` when none was left.
+///
+/// # Safety
+///
+/// As [`blind_raise`]'s.
+unsafe fn kernel_err_raise(st: &mut State) -> bool {
+    let Some(e) = KERNEL_ERR.try_with(std::cell::Cell::take).ok().flatten() else {
+        return false;
+    };
+    let e = match e {
+        KernelErr::Built(e) => e,
+        KernelErr::Sure(e) => {
+            // SAFETY: the caller's contract.
+            if unsafe { blind_raise(st, e.class()) } {
+                return true;
+            }
+            e.build()
+        }
+    };
+    st.err = Some(e);
+    true
 }
 
 /// A kernel answered [`KERNEL_RAISED`] where the full call runs instead
 /// (an inlined body): its error dropped.
 unsafe extern "C" fn h_kernel_forget() {
-    drop(kernel_err_take());
+    let _ = KERNEL_ERR.try_with(std::cell::Cell::take);
 }
 
 /// A kernel answered [`KERNEL_RAISED`] at the `CALL` at `pc`, the frame's
@@ -8995,16 +9089,17 @@ unsafe extern "C" fn h_kernel_forget() {
 /// error in the state, past the call; `1` (no error kept) for the full
 /// call.
 unsafe extern "C" fn h_kernel_raised(st: *mut State, pc: u32, len: u32) -> u32 {
-    let Some(e) = kernel_err_take() else {
-        return 1;
-    };
     // SAFETY: the code passes its live state.
     unsafe {
         let st = &mut *st;
+        let was = (st.last, st.pc, st.len);
         st.last = pc as usize;
         st.pc = pc as usize + 1;
         st.len = len as usize;
-        st.err = Some(e);
+        if !kernel_err_raise(st) {
+            (st.last, st.pc, st.len) = was;
+            return 1;
+        }
     }
     RAISED
 }
@@ -9051,7 +9146,10 @@ unsafe fn run_body(
                 0
             }
             Err(e) => {
-                if KERNEL_ERR.try_with(|c| c.set(Some(e))).is_ok() {
+                if KERNEL_ERR
+                    .try_with(|c| c.set(Some(KernelErr::Built(e))))
+                    .is_ok()
+                {
                     KERNEL_RAISED
                 } else {
                     1
@@ -9163,8 +9261,11 @@ unsafe extern "C" fn k_list_pop(
         let Object::List(l) = &*recv else {
             return 1;
         };
-        let Some(v) = l.peek_mut().and_then(Vec::pop) else {
+        let Some(items) = l.peek_mut() else {
             return 1;
+        };
+        let Some(v) = items.pop() else {
+            return SureErr::PopEmpty.left();
         };
         out.write(v);
         0
@@ -9173,7 +9274,7 @@ unsafe extern "C" fn k_list_pop(
 
 /// `list.remove(x)` where every item up to the match compares with `x`
 /// without running code, and the removed item releases without running
-/// any: anything else (a miss's `ValueError` included) is declined.
+/// any: anything else is declined, a miss its `ValueError`.
 unsafe extern "C" fn k_list_remove(
     out: *mut Object,
     recv: *const Object,
@@ -9196,7 +9297,10 @@ unsafe extern "C" fn k_list_remove(
         {
             return 1;
         }
-        let (Some(i), Some(items)) = (at, l.peek_mut()) else {
+        let Some(i) = at else {
+            return SureErr::NotListed.left();
+        };
+        let Some(items) = l.peek_mut() else {
             return 1;
         };
         if i >= items.len() || !droppable(&items[i]) {
@@ -11721,7 +11825,10 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
                 match crate::core_bignum_op(a, b, kind) {
                     Ok(v) => Some(v),
                     Err(e) => {
-                        return if KERNEL_ERR.try_with(|c| c.set(Some(e))).is_ok() {
+                        return if KERNEL_ERR
+                            .try_with(|c| c.set(Some(KernelErr::Built(e))))
+                            .is_ok()
+                        {
                             KERNEL_RAISED
                         } else {
                             1
@@ -24451,6 +24558,63 @@ unsafe fn type_lane_direct(st: *mut State, pc: u64, len: usize, start: usize) ->
     }
 }
 
+/// `int(text)` or `float(text)` of an exact `str` at a `CALL` with its
+/// operands from `start` up a `lenu`-deep stack: parsed here, which runs no
+/// code, the number in the callee's slot (`Some(0)`) or its `ValueError`
+/// raised in place (`Some(RAISED)`), with none built for text no number is
+/// spelled with where a clause that can't observe it catches it. `None`
+/// touched nothing.
+///
+/// # Safety
+///
+/// As [`h_call`]'s.
+#[inline(never)]
+unsafe fn number_text_here(st: &mut State, pc: usize, start: usize, lenu: usize) -> Option<u32> {
+    // SAFETY: the caller's contract: the operands are initialized.
+    unsafe {
+        let base = st.stack.add(start);
+        if lenu != start + 3 || !matches!(&*base.add(1), Object::Unbound) {
+            return None;
+        }
+        let (Object::Type(t), Object::Str(text)) = (&*base, &*base.add(2)) else {
+            return None;
+        };
+        let bt = crate::builtin_types::builtin_types();
+        let float = Rc::ptr_eq(t, &bt.float_);
+        if !float && !Rc::ptr_eq(t, &bt.int_) {
+            return None;
+        }
+        let refused = crate::builtins::text_is_no_number(text, float);
+        let arg = base.add(2).read();
+        // (The type, a builtin, and the empty slot.)
+        crate::release_run(base, 2);
+        st.len = start;
+        st.pc = pc + 1;
+        st.last = pc;
+        if refused && blind_raise(st, &bt.value_error) {
+            crate::drop_hot(arg);
+            return Some(RAISED);
+        }
+        let r = if float {
+            crate::builtins::b_float_compat(std::slice::from_ref(&arg))
+        } else {
+            crate::builtins::int_from_text(&arg)
+        };
+        crate::drop_hot(arg);
+        Some(match r {
+            Ok(v) => {
+                base.write(v);
+                st.len = start + 1;
+                0
+            }
+            Err(e) => {
+                st.err = Some(e);
+                RAISED
+            }
+        })
+    }
+}
+
 /// `CALL` of a Python class: a class whose memoized plan proved its
 /// construction to be a store-only `__init__`'s stores runs them straight
 /// from here (`Interpreter::core_store_init`, as the core loop's
@@ -24520,26 +24684,9 @@ unsafe extern "C" fn h_call_ctor(
                 // (a literal that doesn't parse, `int("x1")`, or one with
                 // signs, spaces or underscores): parsed here, which runs
                 // no code, its `ValueError` raised in place.
-                if let [arg @ Object::Str(_)] = args {
-                    if first == start + 2
-                        && Rc::ptr_eq(t, &crate::builtin_types::builtin_types().int_)
-                    {
-                        let r = crate::builtins::int_from_text(arg);
-                        crate::release_run(s.stack.add(start), len as usize - start);
-                        s.len = start;
-                        match r {
-                            Ok(v) => {
-                                s.stack.add(start).write(v);
-                                s.len = start + 1;
-                                return 0;
-                            }
-                            Err(e) => {
-                                s.pc = pc as usize + 1;
-                                s.last = pc as usize;
-                                s.err = Some(e);
-                                return RAISED;
-                            }
-                        }
+                if first == start + 2 {
+                    if let Some(r) = number_text_here(s, pc as usize, start, len as usize) {
+                        return r;
                     }
                 }
                 // `list(it)`, `tuple(it)` ... of anything else: straight to
@@ -27509,6 +27656,10 @@ pub(crate) struct BuiltinSite {
     /// Python function (see [`len_call`]), or `mc(obj)` of a methodcaller
     /// whose method is (see [`methodcaller_direct`]); `0` none.
     direct: usize,
+    /// The [`OneArgDunder`] (its number and one) an instance's Python
+    /// method answered here last, asked first for the next instance; `0`
+    /// none.
+    method_first: std::sync::atomic::AtomicU8,
 }
 
 /// [`h_call`] at a site settled on a container's or string's leaf method
@@ -27568,14 +27719,16 @@ pub(crate) unsafe fn kernel_raise_in_place(
     pc: u64,
     lenu: usize,
 ) -> Option<u32> {
-    let e = kernel_err_take()?;
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller's contract; what a kernel left stays its caller's
+    // until taken here.
     unsafe {
+        let left = KERNEL_ERR.try_with(std::cell::Cell::take).ok().flatten()?;
         let start = lenu - site.argc - 2;
         crate::release_operands(&*s.interp, s.stack.add(start), lenu - start);
         s.len = start;
         s.pc = pc as usize + 1;
-        s.err = Some(e);
+        let _ = KERNEL_ERR.try_with(|c| c.set(Some(left)));
+        kernel_err_raise(s);
     }
     Some(RAISED)
 }
@@ -27695,6 +27848,17 @@ unsafe extern "C" fn h_call_leaf(
                 Some(&*site),
             );
         }
+        let first = (*site)
+            .method_first
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if first != 0 {
+            if let Some(r) = method_first_call(&mut *st, &*site, pc as usize, len as usize, first) {
+                return r;
+            }
+            (*site)
+                .method_first
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(r) = call_leaf_in_place(&mut *st, &*site, pc, len as usize) {
             return r;
         }
@@ -27717,10 +27881,49 @@ unsafe extern "C" fn h_call_leaf(
                 } else {
                     0
                 },
+                method_first: std::sync::atomic::AtomicU8::new(0),
             };
             return h_call_native(st, code, ext, pc, len, &raw const whole);
         }
         h_call(st, code, ext, pc, len)
+    }
+}
+
+/// [`len_call`] at a site whose last call an instance's Python method
+/// answered (`first`: [`BuiltinSite::method_first`]), ahead of the native
+/// values' shapes: `None` touched nothing (another callee, or no instance).
+///
+/// # Safety
+///
+/// As [`h_call_leaf`]'s, with a non-null switch.
+#[inline]
+unsafe fn method_first_call(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: usize,
+    lenu: usize,
+    first: u8,
+) -> Option<u32> {
+    // SAFETY: the caller's contract; the site takes one argument.
+    unsafe {
+        let start = lenu - 3;
+        let at = s.stack.add(start);
+        if !matches!(&*at, Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), site.f))
+            || !matches!(&*at.add(2), Object::Instance(_))
+        {
+            return None;
+        }
+        let which = [
+            OneArgDunder::Len,
+            OneArgDunder::Repr,
+            OneArgDunder::Abs,
+            OneArgDunder::Iter,
+            OneArgDunder::Format,
+            OneArgDunder::Hash,
+        ]
+        .into_iter()
+        .find(|&w| w as u8 + 1 == first)?;
+        len_call(s, site, pc, start, lenu, which)
     }
 }
 
@@ -27867,7 +28070,13 @@ unsafe fn call_leaf_in_place(
                     _ if b.name == "next" => OneArgDunder::Next,
                     _ => OneArgDunder::Repr,
                 };
-                return len_call(s, site, pc as usize, start, lenu, which);
+                let r = len_call(s, site, pc as usize, start, lenu, which);
+                // (A `__next__` steps frameless first, where it can.)
+                if r == Some(0) && which != OneArgDunder::Next {
+                    site.method_first
+                        .store(which as u8 + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return r;
             }
             match r {
                 None => {}
@@ -28899,6 +29108,12 @@ unsafe extern "C" fn h_call_type(
                 (None, Some(q)) => q(&*base.add(start + 2), &*base.add(start + 3)),
                 _ => None,
             };
+            // (`int(text)` or `float(text)` the quick one didn't take.)
+            if quick.is_none() && matches!(args, [Object::Str(_)]) {
+                if let Some(r) = number_text_here(s, pc as usize, start, lenu) {
+                    return r;
+                }
+            }
             // (A generator is no pure constructor's: `list(x for x in xs)`
             // goes straight to the lane below.)
             let gen_arg = matches!(args, [Object::Generator(_)])
@@ -39036,6 +39251,7 @@ impl<'a> Lower<'a> {
             raisable: !in_line,
             // (An inlined body's locals aren't in the state's array.)
             grow_local: if in_line { NO_GROW } else { grow_local },
+            method_first: std::sync::atomic::AtomicBool::new(false),
         });
         let c = self
             .b
@@ -43428,6 +43644,7 @@ impl<'a> Lower<'a> {
             via_call,
             lane,
             direct,
+            method_first: std::sync::atomic::AtomicU8::new(0),
         });
         self.held.push(f);
         let at = std::ptr::from_ref::<BuiltinSite>(&site).cast_mut().cast();

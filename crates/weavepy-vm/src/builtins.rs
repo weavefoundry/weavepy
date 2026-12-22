@@ -6068,6 +6068,22 @@ pub(crate) fn int_from_text(text: &Object) -> Result<Object, RuntimeError> {
     }
 }
 
+/// Whether `int(text)` (or `float(text)` with `float`) raises `ValueError`
+/// whatever else it holds: ASCII text that is empty or has a character no
+/// spelling of a number takes. (Not every malformed one: `1-2` is left to
+/// the parser.)
+pub(crate) fn text_is_no_number(text: &str, float: bool) -> bool {
+    text.is_empty()
+        || (text.is_ascii()
+            && text.bytes().any(|b| match b {
+                b'0'..=b'9' | b'+' | b'-' | b'_' => false,
+                b'.' | b'e' | b'E' if float => false,
+                // (`inf`, `infinity` and `nan`, in either case.)
+                _ if float && b"infatyINFATY".contains(&b) => false,
+                _ => b.is_ascii_graphic(),
+            }))
+}
+
 /// Parse the text of an `int(x, base)` call. `original` is the *original*
 /// argument object; its `repr()` is computed lazily and only when an
 /// `invalid literal` error is actually raised (so surrounding whitespace and
@@ -19438,8 +19454,14 @@ fn bytes_count(args: &[Object]) -> Result<Object, RuntimeError> {
             return Ok(Object::Int((end - start) as i64 + 1));
         }
         // Non-overlapping occurrences, like CPython's `stringlib_count`.
-        let n = memchr::memmem::find_iter(&data[start..end], &sub).count() as i64;
-        Ok(Object::Int(n))
+        // (One byte's are counted a vector at a time, where a match apiece
+        // cost a search: a tar header's `buf.count(NUL)`.)
+        let range = &data[start..end];
+        let n = match *sub {
+            [b] => memchr::memchr_iter(b, range).count(),
+            _ => memchr::memmem::find_iter(range, &sub).count(),
+        };
+        Ok(Object::Int(n as i64))
     })
 }
 

@@ -45,6 +45,10 @@ use weavepy_compiler::{BinOpKind, CodeObject, CompareKind};
 /// `fractions.Fraction.__str__` is both.)
 const WARM_RUNS: u32 = 2_500;
 
+/// Each object tag's register tag: `T_R` but for the scalars' (see
+/// [`Lower::norm`]).
+static NORM_TAGS: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+
 /// How deep callee plans are compiled in line.
 const INLINE_DEPTH: u8 = 2;
 
@@ -1562,6 +1566,27 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     if n > 8 {
         return 1;
     }
+    // A plain class (`return V(self.x + o.x)`), ahead of every builtin's
+    // shape: what a vector's or a node's operators call each time.
+    if let V::R(p) = reg(0) {
+        // SAFETY: as `norm`.
+        if let Object::Type(t) = unsafe { &*p } {
+            if !t.flags.is_builtin {
+                let mut copies = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+                // SAFETY: the registers' values, as below.
+                let made = unsafe { call_args(&reg, first, n, &mut copies) }
+                    .and_then(|args| c.interp.leaf_class_ctor(t, args))
+                    .and_then(|r| c.owned.own(r));
+                return match made {
+                    Some(v) => {
+                        c.put(v);
+                        0
+                    }
+                    None => 1,
+                };
+            }
+        }
+    }
     // The builtin this site called last (`s.lower()`, `round(x, 2)`):
     // straight to its body. One it declines is looked up again below, to
     // the same end.
@@ -1595,8 +1620,7 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         }
     }
     // (A builtin type's pure constructor half, as the plan's interpreter
-    // calls it: `list(self.items)`, `str(n)`; a plain class whose
-    // `__init__` only stores its arguments, `V(self.x + o.x)`.)
+    // calls it: `list(self.items)`, `str(n)`.)
     let mut ctor = None;
     let (fp, native) = match reg(0) {
         V::Fn(fp) => (fp, None),
@@ -1726,8 +1750,8 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                     .then(|| crate::seqiter::builtin_ctor_pure(t, args))
                     .flatten()
             }
-            (None, Some(t)) => c.interp.leaf_class_ctor(t, args),
-            (None, None) => None,
+            // (A plain class went above.)
+            (None, _) => None,
         };
         let Some(r) = r else {
             return 1;
@@ -1960,7 +1984,27 @@ struct FrameLower<'p> {
     /// it), or the one the plan was compiled for (the evaluation's own
     /// may be another with the same code).
     func: *const PyFunction,
+    /// What an earlier read of the frame proved of a receiver register.
+    known: Vec<Known>,
 }
+
+/// A receiver register's class version and values, as an [`Op::Attr`]
+/// proved them for the reads after it (`v.x * o.x + v.y * o.y`): a later
+/// read at a site whose entry has that version takes its value from there,
+/// past the receiver's own checks (see [`Lower::known_field`]).
+#[derive(Clone, Copy)]
+struct Known {
+    reg: u8,
+    /// Member slots, or split values.
+    slots: bool,
+    /// The class version ([`UNPROVEN`] when that read missed).
+    ver: Variable,
+    /// The slots' values, or the split values' block.
+    base: Variable,
+}
+
+/// A [`Known`] version no class has.
+const UNPROVEN: i64 = -1;
 
 struct Lower<'b> {
     b: FunctionBuilder<'b>,
@@ -2081,6 +2125,7 @@ impl Lower<'_> {
         cache: i64,
         effect: bool,
         slot_site: bool,
+        note: Option<Known>,
         miss: Block,
     ) -> (Value, Value) {
         let f = MemFlags::trusted();
@@ -2110,8 +2155,7 @@ impl Lower<'_> {
         // A site whose entry names a member slot reads it first, past none
         // of the split checks; one that has never read a member slot isn't
         // compiled to (the helper reads one otherwise).
-        let slots = l.slots_ok && slot_site;
-        let slot = if slots {
+        let slot = if slot_site {
             let slot = self.b.create_block();
             let split = self.b.create_block();
             let bit = self.b.ins().band_imm(idx, i64::from(SLOT_FIELD));
@@ -2152,6 +2196,15 @@ impl Lower<'_> {
         let off = self.b.ins().ishl_imm(idx, 4);
         let v = self.b.ins().iadd(block, off);
         let v = self.b.ins().iadd_imm(v, i64::from(l.split_values));
+        if let Some(k) = note {
+            let (ver, base) = if k.slots {
+                (self.b.ins().iconst(types::I64, UNPROVEN), block)
+            } else {
+                (ver, block)
+            };
+            self.b.def_var(k.ver, ver);
+            self.b.def_var(k.base, base);
+        }
         let v = if let Some(slot) = slot {
             let read = self.b.create_block();
             self.b.append_block_param(read, ptr);
@@ -2174,6 +2227,10 @@ impl Lower<'_> {
             let i = self.b.ins().band_imm(idx, i64::from(!SLOT_FIELD));
             let off = self.b.ins().ishl_imm(i, 4);
             let v = self.b.ins().iadd(vals, off);
+            if let Some(k) = note.filter(|k| k.slots) {
+                self.b.def_var(k.ver, ver);
+                self.b.def_var(k.base, vals);
+            }
             let vt = self.b.ins().uload8(types::I32, f, v, 0);
             let none = self
                 .b
@@ -2186,25 +2243,7 @@ impl Lower<'_> {
         } else {
             v
         };
-        // `norm`: the scalars by value, anything else by reference.
-        let vt = self.b.ins().uload8(types::I64, f, v, 0);
-        let word = self.b.ins().load(types::I64, f, v, 8);
-        let byte = self.b.ins().uload8(types::I64, f, v, 1);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        let mut rt = self.b.ins().iconst(types::I64, T_R as i64);
-        let mut rp = v;
-        for (tag, vtag, pay) in [
-            (l.tag_int, T_I, word),
-            (l.tag_float, T_F, word),
-            (l.tag_bool, T_B, byte),
-            (l.tag_none, T_N, zero),
-        ] {
-            let hit = self.b.ins().icmp_imm(IntCC::Equal, vt, i64::from(tag));
-            let tv = self.b.ins().iconst(types::I64, vtag as i64);
-            rt = self.b.ins().select(hit, tv, rt);
-            rp = self.b.ins().select(hit, pay, rp);
-        }
-        (rt, rp)
+        self.norm(l, v)
     }
 
     /// [`h_method`]'s cache in line, for the receiver register `(t, p)`: an
@@ -2674,7 +2713,7 @@ impl Lower<'_> {
             })
             .collect();
         let _ = ext;
-        FrameLower {
+        let mut fl = FrameLower {
             plan,
             code,
             fr,
@@ -2685,7 +2724,161 @@ impl Lower<'_> {
             ret,
             may_store,
             func,
+            known: Vec::new(),
+        };
+        // The registers some read of which finds its receiver proved.
+        for (i, op) in plan.ops.iter().enumerate() {
+            let Op::Attr { src: reg, pc, .. } = *op else {
+                continue;
+            };
+            let slots = Self::slot_site(code, pc);
+            if fl.known.iter().any(|k| k.reg == reg && k.slots == slots)
+                || !Self::proved_before(&fl, i)
+            {
+                continue;
+            }
+            let ver = self.b.declare_var(types::I64);
+            let base = self.b.declare_var(types::I64);
+            let none = self.b.ins().iconst(types::I64, UNPROVEN);
+            self.b.def_var(ver, none);
+            self.b.def_var(base, none);
+            fl.known.push(Known {
+                reg,
+                slots,
+                ver,
+                base,
+            });
         }
+        fl
+    }
+
+    /// Whether the interpreter has seen the attribute site at `pc` read a
+    /// member slot (it reads one in line too).
+    fn slot_site(code: &CodeObject, pc: u16) -> bool {
+        crate::tier2::published_obj_layout().is_some_and(|l| l.slots_ok)
+            && matches!(
+                code.caches.get(u32::from(pc)),
+                weavepy_compiler::InlineCache::LoadAttrSlot { .. }
+            )
+    }
+
+    /// Whether the attribute read at op `i` is only reached through an
+    /// earlier read of the same register and kind, with nothing between them that
+    /// could change the receiver or its values: no write of the register,
+    /// no store, no call and no `__dict__` taken.
+    fn proved_before(fl: &FrameLower<'_>, i: usize) -> bool {
+        let Some(&Op::Attr { src, pc, .. }) = fl.plan.ops.get(i) else {
+            return false;
+        };
+        for j in (0..i).rev() {
+            let op = fl.plan.ops[j];
+            // (A jump from before op `j` to past it goes around it.)
+            let around = fl.plan.ops[..j].iter().any(|o| {
+                matches!(*o, Op::BranchIf { target, .. }
+                    | Op::BranchNone { target, .. }
+                    | Op::Jump { target } if usize::from(target) > j && usize::from(target) <= i)
+            });
+            if around || op.writes().contains(&Some(src)) {
+                return false;
+            }
+            match op {
+                Op::Attr { name, .. }
+                    if fl
+                        .code
+                        .names
+                        .get(usize::from(name))
+                        .is_none_or(|n| n.starts_with("__")) =>
+                {
+                    return false
+                }
+                Op::Attr { src: s, pc: at, .. }
+                    if s == src && Self::slot_site(fl.code, at) == Self::slot_site(fl.code, pc) =>
+                {
+                    return true
+                }
+                Op::Call { .. } | Op::StoreAttr { .. } | Op::StoreItem { .. } => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The field at the site `cache` of a receiver an earlier read proved
+    /// (`known`), as register words; to `miss` where that read missed or
+    /// this site's entry is another class's or no such field.
+    fn known_field(
+        &mut self,
+        l: &weavepy_jit::ObjLayout,
+        known: Known,
+        cache: i64,
+        miss: Block,
+    ) -> (Value, Value) {
+        let f = MemFlags::trusted();
+        let ptr = self.ptr;
+        let ver = self.b.use_var(known.ver);
+        let base = self.b.use_var(known.base);
+        let at = self.b.ins().iconst(ptr, cache);
+        let want = self.b.ins().load(types::I64, f, at, FIELD_VER_OFFSET);
+        let idx = self.b.ins().uload32(f, at, FIELD_IDX_OFFSET);
+        let other = self.b.ins().icmp(IntCC::NotEqual, ver, want);
+        let v = if known.slots {
+            let bit = self.b.ins().band_imm(idx, i64::from(SLOT_FIELD));
+            let split = self.b.ins().icmp_imm(IntCC::Equal, bit, 0);
+            let bad = self.b.ins().bor(other, split);
+            self.miss_if(bad, miss);
+            let i = self.b.ins().band_imm(idx, i64::from(!SLOT_FIELD));
+            let off = self.b.ins().ishl_imm(i, 4);
+            let v = self.b.ins().iadd(base, off);
+            let vt = self.b.ins().uload8(types::I32, f, v, 0);
+            let none = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, vt, i64::from(l.tag_unbound));
+            self.miss_if(none, miss);
+            v
+        } else {
+            self.miss_if(other, miss);
+            let len = self.b.ins().uload32(f, base, l.split_len);
+            let absent = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+            self.miss_if(absent, miss);
+            let off = self.b.ins().ishl_imm(idx, 4);
+            let v = self.b.ins().iadd(base, off);
+            self.b.ins().iadd_imm(v, i64::from(l.split_values))
+        };
+        self.norm(l, v)
+    }
+
+    /// The object at `v` as register words: the scalars by value, anything
+    /// else by reference.
+    fn norm(&mut self, l: &weavepy_jit::ObjLayout, v: Value) -> (Value, Value) {
+        let f = MemFlags::trusted();
+        let table = NORM_TAGS.get_or_init(|| {
+            let mut t = [T_R as u8; 256];
+            for (tag, vtag) in [
+                (l.tag_int, T_I),
+                (l.tag_float, T_F),
+                (l.tag_bool, T_B),
+                (l.tag_none, T_N),
+            ] {
+                t[usize::from(tag)] = vtag as u8;
+            }
+            t
+        });
+        let tag = self.b.ins().uload8(types::I64, f, v, 0);
+        let at = self.b.ins().iconst(self.ptr, table.as_ptr() as i64);
+        let at = self.b.ins().iadd(at, tag);
+        let rt = self.b.ins().uload8(types::I64, f, at, 0);
+        let word = self.b.ins().load(types::I64, f, v, 8);
+        let byte = self.b.ins().uload8(types::I64, f, v, 1);
+        // (`None`'s payload is never read: see `value`.)
+        let is_ref = self.b.ins().icmp_imm(IntCC::Equal, rt, T_R as i64);
+        let rp = self.b.ins().select(is_ref, v, word);
+        let is_bool = self.b.ins().icmp_imm(IntCC::Equal, rt, T_B as i64);
+        let rp = self.b.ins().select(is_bool, byte, rp);
+        (rt, rp)
     }
 
     /// Lower every op of a frame into its blocks.
@@ -2927,13 +3120,23 @@ impl Lower<'_> {
                 self.b.append_block_param(done, types::I64);
                 if let Some(l) = crate::tier2::published_obj_layout() {
                     let slow = self.b.create_block();
-                    // A site the interpreter has seen read a member slot
-                    // reads one in line too.
-                    let slot_site = matches!(
-                        fl.code.caches.get(u32::from(pc)),
-                        weavepy_compiler::InlineCache::LoadAttrSlot { .. }
-                    );
-                    let (vt, vp) = self.inline_field(l, t, p, cache_at, effect, slot_site, slow);
+                    let slots = Self::slot_site(fl.code, pc);
+                    let of = |k: &&Known| k.reg == src && k.slots == slots;
+                    let known = fl.known.iter().find(of).copied();
+                    let (vt, vp) = match known {
+                        Some(k) if Self::proved_before(fl, i) => {
+                            self.known_field(l, k, cache_at, slow)
+                        }
+                        note => {
+                            // (Nothing known where this read misses.)
+                            if let Some(k) = note {
+                                let none = self.b.ins().iconst(types::I64, UNPROVEN);
+                                self.b.def_var(k.ver, none);
+                                self.b.def_var(k.base, none);
+                            }
+                            self.inline_field(l, t, p, cache_at, effect, slots, note, slow)
+                        }
+                    };
                     self.b.ins().jump(done, &[vt.into(), vp.into()]);
                     self.b.switch_to_block(slow);
                     if let Some(slot) = crate::code_stamp_slot(fl.code, u32::from(pc)) {

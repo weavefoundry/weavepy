@@ -776,7 +776,7 @@ fn lzma_compress_step(
     action: Action,
 ) -> Result<Vec<u8>, RuntimeError> {
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; super::bz2_mod::FIRST_CHUNK];
     let mut consumed = 0usize;
     loop {
         let (din, dout, end) = s.run(&input[consumed..], &mut buf, action)?;
@@ -792,6 +792,7 @@ fn lzma_compress_step(
         if din == 0 && dout == 0 {
             break;
         }
+        super::bz2_mod::next_chunk(&mut buf, dout);
     }
     Ok(out)
 }
@@ -806,7 +807,7 @@ fn lzma_decompress_step(
     limit: Option<usize>,
 ) -> Result<(Vec<u8>, usize, bool, bool), RuntimeError> {
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; super::bz2_mod::FIRST_CHUNK];
     let mut consumed = 0usize;
     let mut eof = false;
     let mut capped = false;
@@ -831,6 +832,7 @@ fn lzma_decompress_step(
         if din == 0 && dout == 0 {
             break;
         }
+        super::bz2_mod::next_chunk(&mut buf, dout);
     }
     Ok((out, consumed, eof, capped))
 }

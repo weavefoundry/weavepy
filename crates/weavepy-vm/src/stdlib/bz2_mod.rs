@@ -212,6 +212,20 @@ fn handle_of(args: &[Object]) -> Result<i64, RuntimeError> {
     }
 }
 
+/// The output buffer a (de)compression step starts with: most calls give
+/// a few bytes or fail at the header (`tarfile.open` tries each format on
+/// a file), and zero-filling 64 KiB cost more than they did.
+pub(super) const FIRST_CHUNK: usize = 4 * 1024;
+
+/// The buffer for the step after one that wrote `wrote` bytes to `buf`:
+/// 64 KiB once a call fills what it has.
+pub(super) fn next_chunk(buf: &mut Vec<u8>, wrote: usize) {
+    const FULL: usize = 64 * 1024;
+    if wrote == buf.len() && buf.len() < FULL {
+        *buf = vec![0u8; FULL];
+    }
+}
+
 /// Drive `Compress::compress` to completion for one call. `Action::Run`
 /// feeds data; `Action::Finish` finalises the stream.
 fn bz_compress_step(
@@ -220,7 +234,7 @@ fn bz_compress_step(
     action: Action,
 ) -> Result<Vec<u8>, RuntimeError> {
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; FIRST_CHUNK];
     let mut consumed = 0usize;
     loop {
         let before_in = c.total_in();
@@ -245,6 +259,7 @@ fn bz_compress_step(
         if din == 0 && dout == 0 {
             break;
         }
+        next_chunk(&mut buf, dout);
     }
     Ok(out)
 }
@@ -258,7 +273,7 @@ fn bz_decompress_step(
     limit: Option<usize>,
 ) -> Result<(Vec<u8>, usize, bool), RuntimeError> {
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; FIRST_CHUNK];
     let mut consumed = 0usize;
     let mut eof = false;
     loop {
@@ -290,6 +305,7 @@ fn bz_decompress_step(
         if din == 0 && dout == 0 {
             break;
         }
+        next_chunk(&mut buf, dout);
     }
     Ok((out, consumed, eof))
 }

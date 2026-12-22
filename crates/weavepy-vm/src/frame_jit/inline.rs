@@ -645,8 +645,13 @@ fn call_method_pc(code: &CodeObject, depths: &[i64], pc: usize, start: i64) -> O
 }
 
 /// The Python functions the `CALL` at `pc` has settled on, from what the
-/// core loop recorded, latest first: each function, and whether its self
-/// slot was filled.
+/// core loop recorded, the shortest first: each function, and whether its
+/// self slot was filled.
+///
+/// (Which of several classes a site met last is chance, and says nothing of
+/// which its loop meets most. Taken in that order, one long method the loop
+/// never ran could use up the budget that the others' own callees needed:
+/// `deltablue`'s runs fell into two groups, a fifth apart.)
 fn callees_at(
     code: &CodeObject,
     ext: &CodeConstObjects,
@@ -684,6 +689,9 @@ fn callees_at(
         if let Some((f, _, _, _)) = crate::dunder_seen(ext, pc) {
             seen.push((f, true, 0));
         }
+    }
+    if seen.len() > 1 {
+        seen.sort_by_key(|(f, _, _)| f.code().instructions.len());
     }
     seen
 }
@@ -3042,6 +3050,7 @@ impl<'a> Lower<'a> {
             // paths.)
             lane: None,
             direct: 0,
+            method_first: std::sync::atomic::AtomicU8::new(0),
         });
         self.held.push(f);
         let at = self

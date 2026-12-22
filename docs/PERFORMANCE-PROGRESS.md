@@ -8421,6 +8421,32 @@ branch and pull request.
     `isinstance(x, typing.Hashable)` at 1.42 (the alias's Python
     `__instancecheck__`); and `copy.deepcopy` of a dataclass at 1.21,
     spread over the module's Python code.
+  - Batch 134 (2026-12-21) starts with calls that fail. When nothing can
+    see the exception (`except ValueError: n += 1`), `int(s)` and
+    `float(s)` of text that is no number, and an empty or unmatched
+    `list.pop()` and `list.remove(x)`, reach the clause with none built,
+    and a clause body that passes, stores a constant, or counts runs in
+    one step. A failed `int(s)` takes 1,391 instructions where it took
+    4,396 (CPython 3.14's 6,915), `float(s)` 1,726 where it took 6,444
+    (5,027), and `[].pop()` 602 where it took 2,679 (2,018); a program
+    that sorts numbers from text this way ran at 1.35 times CPython's
+    time and now runs at 0.58.
+  - A compiled leaf method checks a receiver once for a run of attribute
+    reads (`self.x * o.x + self.y * o.y`), where each read checked it
+    again, and an operator, `abs()`, or `len()` that an instance's Python
+    method answered last asks the next instance's first. `abs(v)` of a
+    vector takes 1,454 instructions where it took 1,852 (2,033).
+  - A buffered reader over a Python raw stream borrows its thread's read
+    buffer, where each reader zero-filled 128 KiB of its own; `bz2`,
+    `lzma`, and `zstd` start with a small output buffer or one they don't
+    fill; and `struct` reads a run of one code, and `bytes.count` counts
+    one byte, without starting over at each. Writing and reading a small
+    tar file takes 1.37 million instructions where it took 3.31 million
+    (1.02).
+  - A call site that met several classes takes its shortest methods in
+    line first. The last one met came first before, and in some runs a
+    long method the loop never called used up the room its neighbors'
+    callees needed: `deltablue` ran 16 to 25 percent slower in those.
   - Batch 133 (2026-12-21) is about the first moments of a program. A
     `.pyc` file ends with a copy of its code in the VM's own form, past
     the part CPython reads, and an import decodes a function's body when
