@@ -1668,7 +1668,10 @@ def _validate_stmt(s):
 
 def _validate(tree):
     """CPython obj2ast + _PyAST_Validate over a user-supplied node tree."""
-    if not _ast._validate_fields(tree, AST, _SUM_TYPES):
+    if _ast._validate_fields(tree, AST, _SUM_TYPES):
+        if _ast._validate_nodes(tree, _NODE_TYPES):
+            return
+    else:
         _obj2ast_check(tree)
     cls = type(tree)
     if cls in (Module, Interactive):
@@ -2053,6 +2056,11 @@ def iter_child_nodes(node):
                     yield item
 
 
+# While these are the functions above, `walk` lists a node's children natively.
+_iter_fields = iter_fields
+_iter_child_nodes = iter_child_nodes
+
+
 def get_docstring(node, clean=True):
     """
     Return the docstring for the given node or None if no docstring can
@@ -2155,7 +2163,12 @@ def walk(node):
     todo = deque([node])
     while todo:
         node = todo.popleft()
-        todo.extend(iter_child_nodes(node))
+        children = None
+        if iter_child_nodes is _iter_child_nodes and iter_fields is _iter_fields:
+            children = _ast._children(node, AST)
+        if children is None:
+            children = iter_child_nodes(node)
+        todo.extend(children)
         yield node
 
 

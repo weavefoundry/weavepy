@@ -11310,6 +11310,49 @@ branch and pull request.
     run for that call. An index error named an instance's type `object`.
     Adding keys of one hash to a dictionary took cubic time where their
     `__eq__` was called.
+  - Batch 137 (2026-12-22) starts from the standard library's steady state,
+    89 calls measured against CPython 3.14. Pickling used to be native for
+    plain data only: one function, class, enumeration member, or object with
+    a `__reduce__` sent the whole value through the pickler written in
+    Python. The native pickler and unpickler now take every reduction,
+    `Pickler` and `Unpickler` objects, streams, and dispatch tables, and
+    call back only for hooks the program defines. `pickle.dump` of a mixed
+    value takes 59,000 instructions where it took 380,000 (CPython takes
+    35,900), `pickle.load` of it 37,400 where it took 552,000 (27,300), and
+    a function reads back in 10,900 where it took 306,000 (11,100).
+  - A run of an enumeration's plain members is made in one native step, with
+    the general code kept for members that need it. A class of 25 members
+    takes 1.24 million instructions where it took 2.87 million (1.29
+    million), and an `IntFlag` of 20 takes 1.46 million where it took 3.60
+    million (1.66 million).
+  - A tree handed to `compile()` is checked natively, and `ast.walk()` reads
+    a node's children natively: compiling a tree takes 7.24 million
+    instructions where it took 11.5 million (6.29 million), and walking it
+    6.42 million where it took 8.56 million (4.80 million). `marshal` reads
+    its input without copying it and hashes each constant once (10 to 14
+    percent fewer instructions); on code objects it still takes 6 to 9 times
+    CPython's.
+  - `all()`, `any()`, and `sum()` over a `map` of a plain expression look at
+    it once for the run (57,200 instructions to 28,900 for 100 items;
+    53,100), and a loop that unpacks a pair within a pair (`for i, (a, b) in
+    enumerate(zip(xs, ys))`) builds neither tuple (72,300 to 35,100;
+    87,600). `min()` over a list of tuples compares them in place (31,100 to
+    17,200; 30,900).
+  - Seven old faults are fixed. Batch 136 let a dictionary lookup miss a key
+    when a key's `__eq__` had cleared and refilled the dictionary during it
+    (a `KeyError`, or the key stored twice). Locks, contexts, and other
+    objects CPython refuses to pickle were pickled without an error. A
+    pickled `timezone` couldn't be loaded by CPython. `float.__new__(F,
+    "1.5")` of a subclass gave `0.0`, and the other immutable types'
+    `__new__` likewise ignored values their constructors convert or refuse,
+    so an `IntEnum` accepted `None`. A class inside a container ignored its
+    metaclass's `__repr__` (`[Color]` printed `<class '__main__.Color'>`).
+    `tuple(x, y)` and `list(x, y)` ignored the second argument. A built-in
+    module's name was a different string object from one read to the next.
+  - Over those 89 calls, the instructions average the same as CPython's, but
+    the cycles are 1.40 times as many (measured before this batch, on a
+    build without profile-guided optimization): the code each call touches
+    doesn't fit the second-level cache as CPython's does.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

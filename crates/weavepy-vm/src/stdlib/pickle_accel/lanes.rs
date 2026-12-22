@@ -121,11 +121,13 @@ impl Lane {
         let Ok(mro) = own.mro.try_borrow() else {
             return false;
         };
+        let Ok(engine) = cls.mro.try_borrow() else {
+            return false;
+        };
         for c in mro.iter() {
-            if Rc::ptr_eq(c, cls) {
-                self.approved.set(key.0);
-                self.approved_version.set(key.1);
-                return true;
+            // (The engine's own classes; another base may follow them.)
+            if engine.iter().any(|own| Rc::ptr_eq(c, own)) {
+                continue;
             }
             let Ok(dict) = c.dict.try_borrow() else {
                 return false;
@@ -138,7 +140,12 @@ impl Lane {
                 return false;
             }
         }
-        false
+        if !mro.iter().any(|c| Rc::ptr_eq(c, cls)) {
+            return false;
+        }
+        self.approved.set(key.0);
+        self.approved_version.set(key.1);
+        true
     }
 
     /// `pickler.dump(obj)`'s bytes and the objects it memoized, in memo

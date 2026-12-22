@@ -8771,6 +8771,208 @@ fn fused_pair_at(code: &CodeObject, pc: usize) -> bool {
         && pc + 2 < code.instructions.len()
 }
 
+/// How the `FOR_ITER` at `pc` of `code` unpacks a pair one of whose items
+/// is unpacked in turn, which [`h_for_iter_nested`] fuses.
+#[derive(Clone, Copy)]
+struct Nested {
+    /// The local the pair's first item is stored in (`for i, (a, b) in
+    /// enumerate(zip(xs, ys))`); `None` where the first item is the one
+    /// unpacked (`for (a, b), n in pairs.items()`).
+    local: Option<u32>,
+    /// How many items the inner unpacking takes.
+    n: u32,
+}
+
+impl Nested {
+    fn at(code: &CodeObject, pc: usize) -> Option<Nested> {
+        if !fused_pair_at(code, pc) {
+            return None;
+        }
+        let op = |pc: usize| code.instructions.get(pc).map(|i| (i.op, i.arg));
+        let nested = match (op(pc + 2)?, op(pc + 3)?) {
+            ((OpCode::UnpackSequence, n), _) => Nested { local: None, n },
+            // (A slot a cell shares may take a restored cell: the full
+            // store's.)
+            ((OpCode::StoreFast, i), (OpCode::UnpackSequence, n))
+                if Interpreter::shared_cell_index(code, i as usize).is_none() =>
+            {
+                Nested { local: Some(i), n }
+            }
+            _ => return None,
+        };
+        ((2..=3).contains(&nested.n) && nested.next(pc) < code.instructions.len()).then_some(nested)
+    }
+
+    /// Where the body goes on after the fused step at `pc`.
+    fn next(self, pc: usize) -> usize {
+        pc + 3 + usize::from(self.local.is_some())
+    }
+
+    /// How many values the fused step leaves on the stack.
+    fn pushed(self) -> usize {
+        self.n as usize + usize::from(self.local.is_none())
+    }
+}
+
+/// `FOR_ITER` fused with the two `UNPACK_SEQUENCE`s after it (see
+/// [`Nested`]), for an iterator at `it` whose next step is a pair and runs
+/// no code: `enumerate` over a list or tuple, or over a `zip` of two, such
+/// a `zip` itself, a dict's items, or a list or tuple of pairs. `0` with
+/// the inner items in `out` as their unpacking leaves them (the last
+/// lowest), and the pair's other item in the local at `local` (null: under
+/// them), no tuple built; anything else declined untouched: a loop's end,
+/// an inner item that isn't an exact tuple or list of `n`, a local whose
+/// value's release could run code.
+unsafe extern "C" fn h_for_iter_nested(
+    it: *mut Object,
+    out: *mut Object,
+    local: *mut Object,
+    n: u64,
+) -> u32 {
+    // SAFETY: the code passes an initialized slot with `n + 1` free ones
+    // above it, and its local's or null; nothing below runs code while the
+    // iterator is borrowed.
+    unsafe {
+        let n = n as usize;
+        if !local.is_null() && !(plain_scalar(&*local) || quiet_old(&*local)) {
+            return 3;
+        }
+        let store = |first: Object| drop(std::mem::replace(&mut *local, first));
+        let put = |a: &Object, b: &Object| {
+            let (one, many) = if local.is_null() { (b, a) } else { (a, b) };
+            let items = match many {
+                Object::Tuple(t) => &t[..],
+                Object::List(l) => match l.peek() {
+                    Some(xs) => &xs[..],
+                    None => return false,
+                },
+                _ => return false,
+            };
+            if items.len() != n {
+                return false;
+            }
+            let at = if local.is_null() {
+                out.write(crate::clone_hot(one));
+                out.add(1)
+            } else {
+                out
+            };
+            for (j, x) in items.iter().enumerate() {
+                at.add(n - 1 - j).write(crate::clone_hot(x));
+            }
+            if !local.is_null() {
+                store(crate::clone_hot(one));
+            }
+            true
+        };
+        let done = match &*it {
+            Object::Iter(rc) => {
+                let Some(iter) = rc.peek_mut() else {
+                    return 3;
+                };
+                match iter {
+                    PyIterator::DictKeys {
+                        kind: crate::object::DictViewKind::Items,
+                        index,
+                        dict: Some(d),
+                        len,
+                        watch,
+                        reverse: false,
+                        odict: None,
+                        ..
+                    } if !watch
+                        .as_ref()
+                        .is_some_and(crate::object::DictWatch::changed) =>
+                    {
+                        let Some(data) = d.peek().filter(|data| data.len() == *len) else {
+                            return 3;
+                        };
+                        let Some((k, v)) = data.get_index_dense(*index) else {
+                            return 3;
+                        };
+                        if !put(&k.0, v) {
+                            return 3;
+                        }
+                        // (The first step sets the watch, as the general
+                        // step does.)
+                        if watch.is_none() {
+                            *watch = Some(crate::object::DictWatch::new(d));
+                        }
+                        *index += 1;
+                        true
+                    }
+                    PyIterator::Enumerate {
+                        inner,
+                        count,
+                        count_big: None,
+                    } if !local.is_null() => {
+                        let (Some(src), Some(next)) = (inner.peek_mut(), count.checked_add(1))
+                        else {
+                            return 3;
+                        };
+                        let i = Object::Int(*count);
+                        if crate::seqiter::seq_cursor_with(src, |v| put(&i, v)) {
+                            *count = next;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    iter => crate::seqiter::seq_cursor_with(iter, |v| match v {
+                        Object::Tuple(t) => matches!(&t[..], [a, b] if put(a, b)),
+                        _ => false,
+                    }),
+                }
+            }
+            Object::LazyIter(l) => match l.state.peek_mut() {
+                Some(crate::object::LazyIterKind::Zip { iters, held, .. }) => {
+                    matches!(iters.as_slice(), [a, b]
+                        if held.is_empty()
+                            && crate::seqiter::seq_cursor_pair_with(a, b, put))
+                }
+                // (`enumerate(zip(xs, ys))`: the inner pair never made.)
+                Some(crate::object::LazyIterKind::Enumerate {
+                    source: Object::LazyIter(src),
+                    count,
+                    count_big: None,
+                }) if !local.is_null() && n == 2 && *count < i64::MAX => {
+                    let Some(crate::object::LazyIterKind::Zip { iters, held, .. }) =
+                        src.state.peek()
+                    else {
+                        return 3;
+                    };
+                    let taken = matches!(iters.as_slice(), [a, b]
+                    if held.is_empty()
+                        && crate::seqiter::seq_cursor_pair_with(a, b, |x, y| {
+                            out.write(crate::clone_hot(y));
+                            out.add(1).write(crate::clone_hot(x));
+                            true
+                        }));
+                    if taken {
+                        store(Object::Int(*count));
+                        *count += 1;
+                    }
+                    taken
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if done {
+            0
+        } else {
+            3
+        }
+    }
+}
+
+/// Whether the release of a local's old value `v` is a plain decrement: no
+/// counted value, or one another owner holds.
+#[inline]
+fn quiet_old(v: &Object) -> bool {
+    v.strong_word().is_none() || held_elsewhere(v)
+}
+
 /// Whether the `FOR_ITER` at `pc` of `code` unpacks three or four items
 /// (the `UNPACK_SEQUENCE` after it), which [`h_for_iter_tuple`] fuses:
 /// their count.
@@ -22976,6 +23178,18 @@ unsafe extern "C" fn h_subscr_dunder(
         if let Object::Instance(inst) = &*st.stack.add(slot) {
             if matches!(inst.native.get(), Some(Object::Dict(_))) {
                 let at = st.stack.add(slot);
+                // (One whose factory does, `defaultdict(int)`: the item or
+                // the new value here.)
+                if droppable(&*at) && droppable(&*at.add(1)) {
+                    if let Some(v) =
+                        crate::stdlib::collections_native::dd_native_item(inst, &*at.add(1))
+                    {
+                        crate::drop_hot_at(at.add(1));
+                        crate::drop_hot_at(at);
+                        at.write(v);
+                        return 0;
+                    }
+                }
                 // A `defaultdict`'s miss whose factory builds no value
                 // natively (`defaultdict(lambda: [])`, of a class, of a
                 // function): its native `__missing__` run here over the
@@ -28497,7 +28711,60 @@ unsafe extern "C" fn h_site_sum(st: *mut State, site: *const CallSite) -> u32 {
             }
             return call_status(st, c, 0);
         }
+        h_site_fold(st, site)
+    }
+}
+
+/// `CALL` of the global `any` or `all` (or `sum`, see [`h_site_sum`]) with
+/// one argument: a `map` of a Python function that is a pure leaf folded
+/// here (see `Interpreter::settled_map_fold`), where the call reached the
+/// fold through the native call's layers; anything else goes on to
+/// [`h_site_leaf`].
+unsafe extern "C" fn h_site_fold(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_leaf`'s; a one-argument `CALL` has three operands.
+    unsafe {
+        let c = &*site;
+        if matches!(&*(*st).stack.add(c.len as usize - 1), Object::LazyIter(_))
+            && !(*st).sw.is_null()
+            && map_fold_lane(&mut *st, &*c.site.cast::<BuiltinSite>(), c.len as usize - 3)
+        {
+            if c.last != NO_LAST {
+                (*st).last = c.last as usize;
+            }
+            return call_status(st, c, 0);
+        }
         h_site_leaf(st, site)
+    }
+}
+
+/// [`h_site_fold`]'s `map`, its call's three operands from `start`: the
+/// answer in place and `true`, or `false` with the operands in place.
+///
+/// # Safety
+///
+/// As `call_leaf_in_place`'s.
+#[inline(never)]
+unsafe fn map_fold_lane(s: &mut State, site: &BuiltinSite, start: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = s.stack;
+        let (Object::Builtin(b), Object::Unbound, Object::LazyIter(l)) = (
+            &*base.add(start),
+            &*base.add(start + 1),
+            &*base.add(start + 2),
+        ) else {
+            return false;
+        };
+        if !std::ptr::eq(Rc::as_ptr(b), site.f) {
+            return false;
+        }
+        let Some(v) = (*s.interp).settled_map_fold(l, b.name) else {
+            return false;
+        };
+        crate::release_operands(&*s.interp, base.add(start), 3);
+        base.add(start).write(v);
+        s.len = start + 1;
+        true
     }
 }
 
@@ -35555,6 +35822,10 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
                 // Past the `UNPACK_SEQUENCE` a fused step skips.
                 starts[pc + 2] = true;
             }
+            if let Some(nested) = Nested::at(code, pc) {
+                // And past the inner one.
+                starts[nested.next(pc)] = true;
+            }
             if ins.op == OpCode::ForIter {
                 // The loop exit past `END_FOR` / `POP_ITER`.
                 let mut to = t;
@@ -41503,6 +41774,34 @@ impl<'a> Lower<'a> {
         let it_slot = self.depth - 1;
         let it = self.slot_addr(it_slot);
         let out_slot = self.slot_addr(self.depth);
+        // A loop that unpacks one of a pair's items in turn (`for i, (a, b)
+        // in enumerate(zip(xs, ys))`): both unpackings, and the store
+        // between them, in the one step; any other step below. (Not in an
+        // inlined body, whose locals may lie elsewhere.)
+        if let (Some(nested), false) = (Nested::at(self.code, pc), self.inlining()) {
+            let local = match nested.local {
+                Some(i) => self.local_addr(i),
+                None => self.b.ins().iconst(self.ptr, 0),
+            };
+            let n = self.b.ins().iconst(types::I64, i64::from(nested.n));
+            let r = self
+                .call(
+                    h_for_iter_nested as *const () as usize,
+                    &[it, out_slot, local, n],
+                    true,
+                )
+                .expect("returns");
+            let nested_b = self.b.create_block();
+            let single = self.b.create_block();
+            self.b.ins().brif(r, single, &[], nested_b, &[]);
+            self.b.switch_to_block(nested_b);
+            let depth = self.depth;
+            self.depth += nested.pushed();
+            self.set_last(nested.next(pc) - 1);
+            self.goto(nested.next(pc));
+            self.depth = depth;
+            self.b.switch_to_block(single);
+        }
         // A loop that unpacks a pair (`for k, v in d.items()`): the pair
         // straight onto the stack, past the `UNPACK_SEQUENCE`, when the
         // step allows; any other step below.
@@ -44042,6 +44341,11 @@ impl<'a> Lower<'a> {
                     && std::ptr::eq(fast as *const (), crate::seqiter::sum_fast as *const ()) =>
             {
                 h_site_sum as *const () as usize
+            }
+            Some(LeafKind::Fast(_))
+                if in_core && argc == 1 && !f.binds_instance && matches!(f.name, "any" | "all") =>
+            {
+                h_site_fold as *const () as usize
             }
             Some(_) if in_core => h_site_leaf as *const () as usize,
             Some(_) => return None,

@@ -171,7 +171,7 @@ impl ModuleCache {
         }
         self.modules
             .borrow_mut()
-            .insert(DictKey(Object::from_str(full_name)), module);
+            .insert(DictKey(crate::stdlib::sys::intern_name(full_name)), module);
     }
 
     pub fn remove(&self, full_name: &str) {

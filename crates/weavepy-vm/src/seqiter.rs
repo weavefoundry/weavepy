@@ -708,6 +708,32 @@ impl Interpreter {
                 }
                 return (out.len() > taken).then_some(false);
             }
+            // `filter(f, xs)` over such a cursor likewise: a predicate that
+            // is a warm pure leaf (or reads one part of its item), or none.
+            #[cfg(feature = "jit")]
+            LazyIterKind::Filter {
+                func: func @ (Object::Function(_) | Object::None),
+                source: Object::Iter(c),
+            } => {
+                let (func, c) = (func.clone(), c.clone());
+                let taken = out.len();
+                match &func {
+                    Object::Function(f) => self.settled_filter_drain(f, &c, out),
+                    _ => {
+                        while let Some(v) = cursor_step_with(&c, |v| {
+                            scalar_truth(v).map(|keep| keep.then(|| crate::clone_hot(v)))
+                        }) {
+                            out.extend(v);
+                        }
+                    }
+                }
+                let src = Object::Iter(c);
+                if cursor_at_end(&src) && quiet_source(&src) {
+                    exhaust_cursor(&src);
+                    return Some(true);
+                }
+                return (out.len() > taken).then_some(false);
+            }
             // `list(g)` of a `groupby` group (`[(k, len(list(g))) for k, g
             // in groupby(words, key=len)]`): the general drain's own bulk
             // and pure-key steps, before the caller's frame is registered
@@ -840,19 +866,103 @@ impl Interpreter {
         c: &Rc<RefCell<PyIterator>>,
         out: &mut Vec<Object>,
     ) {
-        let Some(mut run) = self.settled_leaf(f) else {
-            return;
-        };
-        while let Some(v) = cursor_peek(c) {
-            let Some(r) = run.call(self, &v) else {
-                return;
-            };
-            if cursor_advance(c).is_none() {
-                return;
+        if let Some(mut run) = self.settled_leaf(f) {
+            while let Some(r) = cursor_step_with(c, |v| run.call(self, v)) {
+                out.push(r);
             }
-            drop(v);
-            out.push(r);
         }
+    }
+
+    /// `take` over the results of a `map` of a warm pure leaf (or of a
+    /// lambda that reads one part of its item) over one plain cursor, for
+    /// as long as it answers `Some(true)`: the function is looked at once,
+    /// not per item (`all(map(f, xs))`, `sum(map(f, xs))`). `take` runs no
+    /// code; the item whose result it declines (`None`) stays the cursor's.
+    /// So do the first item the leaf declines, the end and any other
+    /// adapter's items, all the caller's.
+    #[cfg(feature = "jit")]
+    pub(crate) fn settled_map_each(
+        &self,
+        l: &PyLazyIter,
+        mut take: impl FnMut(&Object) -> Option<bool>,
+    ) {
+        // SAFETY: a read that runs no code; the view ends here.
+        let (f, c) = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map {
+                func: Object::Function(f),
+                iters,
+                ..
+            }) => match iters.as_slice() {
+                [Object::Iter(c)] => (f.clone(), c.clone()),
+                _ => return,
+            },
+            _ => return,
+        };
+        let settled = self.settled_leaf(&f);
+        if let Some(mut run) = settled {
+            while cursor_step_with(&c, |v| take(&run.call(self, v)?)) == Some(true) {}
+        } else if let Some(shape) = crate::lambda_part(&f) {
+            if self.inline_calls_ok() {
+                let mut part = PartRead::new(shape);
+                while cursor_step_with(&c, |v| take(&part.read(v)?)) == Some(true) {}
+            }
+        }
+    }
+
+    /// `sum(map(f, xs))`, `any(...)` or `all(...)` (by `name`) of such a
+    /// `map` of a list's or tuple's items, whole: `None` leaves the call to
+    /// its general body, which goes on (from the start, for a sum) as if
+    /// nothing had run.
+    #[cfg(feature = "jit")]
+    pub(crate) fn settled_map_fold(&self, l: &PyLazyIter, name: &str) -> Option<Object> {
+        // SAFETY: a read that runs no code; the view ends here.
+        let src = match unsafe { l.state.peek() }? {
+            LazyIterKind::Map {
+                func: Object::Function(_),
+                iters,
+                strict: false,
+            } => match iters.as_slice() {
+                [src @ Object::Iter(_)] => src.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Object::Iter(c) = &src else {
+            return None;
+        };
+        // SAFETY: as above.
+        let at = *seq_cursor(unsafe { c.peek_mut() }?)?.1;
+        if name == "sum" {
+            // (A sum that stops short starts over: only where the end is
+            // sure to be taken here.)
+            if !quiet_source(&src) {
+                return None;
+            }
+            let mut total = 0i64;
+            self.settled_map_each(l, |r| {
+                let Object::Int(i) = r else {
+                    return None;
+                };
+                total = total.checked_add(*i)?;
+                Some(true)
+            });
+            if cursor_end_quietly(&src).is_some() {
+                return Some(Object::Int(total));
+            }
+            // SAFETY: as above.
+            *seq_cursor(unsafe { c.peek_mut() }?)?.1 = at;
+            return None;
+        }
+        let want_any = name == "any";
+        let mut found = false;
+        self.settled_map_each(l, |r| {
+            found = scalar_truth(r)? == want_any;
+            Some(!found)
+        });
+        if found {
+            return Some(Object::Bool(want_any));
+        }
+        cursor_end_quietly(&src).map(|_| Object::Bool(!want_any))
     }
 
     /// [`Self::settled_leaf_drain`] of a filter's predicate `f` (or of a
@@ -874,21 +984,15 @@ impl Interpreter {
                 None => return,
             },
         };
-        while let Some(v) = cursor_peek(c) {
+        while let Some(kept) = cursor_step_with(c, |v| {
             let r = match (&mut run, &mut part) {
-                (Some(run), _) => run.call(self, &v),
-                (None, Some(part)) => part.read(&v),
+                (Some(run), _) => run.call(self, v),
+                (None, Some(part)) => part.read(v),
                 (None, None) => None,
             };
-            let Some(keep) = r.and_then(|r| scalar_truth(&r)) else {
-                return;
-            };
-            if cursor_advance(c).is_none() {
-                return;
-            }
-            if keep {
-                out.push(v);
-            }
+            scalar_truth(&r?).map(|keep| keep.then(|| crate::clone_hot(v)))
+        }) {
+            out.extend(kept);
         }
     }
 
@@ -3560,6 +3664,9 @@ pub(crate) fn lazy_pure_pair(l: &PyLazyIter) -> Option<(Object, Object)> {
         if !*strict
             && matches!(a, Object::Iter(_) | Object::Instance(_))
             && matches!(b, Object::Iter(_) | Object::Instance(_))
+            // (A plain cursor at its end is `lazy_stop_quietly`'s to find,
+            // nothing held.)
+            && !cursor_at_end(b)
         {
             if let Some(x) = quiet_source_step(a) {
                 match quiet_source_step(b) {
@@ -5090,13 +5197,15 @@ pub(crate) fn lazy_stops_quietly(l: &Rc<PyLazyIter>) -> bool {
             held,
             distinct: _,
         } => {
-            let Some(first) = iters.first() else {
+            // (The first source at its end stops the step: those ahead of
+            // it are plain cursors with an item left, `zip(xs, xs[1:])`'s.)
+            let Some(k) = iters.iter().position(cursor_at_end) else {
                 return false;
             };
             // (A strict one's sources must all end together, or the
             // general step raises.)
             if !held.is_empty()
-                || !cursor_at_end(first)
+                || !iters[..k].iter().all(cursor_has_next)
                 || (*strict && !iters.iter().all(|i| cursor_at_end(i) && quiet_source(i)))
             {
                 return false;
@@ -5250,7 +5359,27 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
                 strict: true,
                 ..
             }) => zip_strict_end(iters),
-            Some(LazyIterKind::Zip { iters, .. }) => iters.first().is_some_and(exhaust),
+            // (The sources ahead of the one that ended each lose the item
+            // the step took from them, which they still hold.)
+            Some(LazyIterKind::Zip { iters, .. }) => {
+                let Some(k) = iters.iter().position(cursor_at_end) else {
+                    return false;
+                };
+                if !last && !quiet_sources(&iters[k..=k]) {
+                    return false;
+                }
+                for i in iters {
+                    if cursor_at_end(i) {
+                        exhaust_cursor(i);
+                        return true;
+                    }
+                    if let Object::Iter(c) = i {
+                        // SAFETY: a step that runs no code.
+                        let _ = unsafe { c.peek_mut() }.is_some_and(PyIterator::pure_skip);
+                    }
+                }
+                false
+            }
             Some(LazyIterKind::Accumulate { source, .. }) => exhaust(source),
             Some(LazyIterKind::Enumerate {
                 source: Object::LazyIter(src),
@@ -5496,6 +5625,16 @@ fn held_elsewhere(v: &Object) -> bool {
         && v.strong_word()
             // SAFETY: `v` owns a reference to the live allocation.
             .is_some_and(|w| unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1)
+}
+
+/// Whether `it` is a plain cursor with an item left, which it gives
+/// without running code.
+fn cursor_has_next(it: &Object) -> bool {
+    let Object::Iter(c) = it else {
+        return false;
+    };
+    // SAFETY: reads that run no code, ending with this call.
+    unsafe { c.peek() }.is_some_and(PyIterator::pure_has_next)
 }
 
 /// Whether `it` is a plain cursor (a tuple's, an unowned list's, a
@@ -8136,10 +8275,20 @@ pub(crate) fn seq_cursor_pair_ended(
 ) -> bool {
     use crate::object::PyIterator;
     let live = |c: &PyIterator| match c {
-        PyIterator::List { items, .. } => Rc::strong_count(items) > 1,
-        PyIterator::Tuple { items, .. } => crate::shared_value::ThinArc::strong_count(items) > 1,
+        // (Or a short one of scalars, `zip(xs, xs[1:])`'s slice.)
+        PyIterator::List { items, .. } => {
+            Rc::strong_count(items) > 1
+                // SAFETY: a read that runs no code.
+                || unsafe { items.peek() }.is_some_and(|v| short_and_plain(v))
+        }
+        PyIterator::Tuple { items, .. } => {
+            crate::shared_value::ThinArc::strong_count(items) > 1 || short_and_plain(items)
+        }
         _ => false,
     };
+    fn short_and_plain(v: &[Object]) -> bool {
+        v.len() <= 32 && v.iter().all(plain_value)
+    }
     if !live(ia) || !live(ib) {
         return false;
     }
@@ -8192,6 +8341,54 @@ pub(crate) fn seq_cursor_pair(
     *i += 1;
     *j += 1;
     Some(pair)
+}
+
+/// `f` of the next items of two distinct lists' or tuples' cursors, read
+/// where they lie, both stepped past once it answers `true`; `false`
+/// (neither stepped) otherwise, and for any other cursors. `f` runs no
+/// code.
+#[inline(always)]
+pub(crate) fn seq_cursor_pair_with(
+    a: &Object,
+    b: &Object,
+    f: impl FnOnce(&Object, &Object) -> bool,
+) -> bool {
+    let (Object::Iter(ca), Object::Iter(cb)) = (a, b) else {
+        return false;
+    };
+    if Rc::ptr_eq(ca, cb) {
+        return false;
+    }
+    // SAFETY: two distinct cells; nothing below runs code, and the views
+    // end with this call.
+    let (Some(ia), Some(ib)) = (unsafe { ca.peek_mut() }, unsafe { cb.peek_mut() }) else {
+        return false;
+    };
+    let (Some((xs, i)), Some((ys, j))) = (seq_cursor(ia), seq_cursor(ib)) else {
+        return false;
+    };
+    let (Some(x), Some(y)) = (xs.get(*i), ys.get(*j)) else {
+        return false;
+    };
+    if !f(x, y) {
+        return false;
+    }
+    *i += 1;
+    *j += 1;
+    true
+}
+
+/// [`seq_cursor_pair_with`] of one list's or tuple's cursor.
+#[inline(always)]
+pub(crate) fn seq_cursor_with(it: &mut PyIterator, f: impl FnOnce(&Object) -> bool) -> bool {
+    let Some((xs, i)) = seq_cursor(it) else {
+        return false;
+    };
+    if !xs.get(*i).is_some_and(f) {
+        return false;
+    }
+    *i += 1;
+    true
 }
 
 /// [`builtin_ctor_pure`]'s arms for the builtin types `builtin_types`
@@ -8953,6 +9150,22 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
                 }
             }
         }
+        // Tuples whose comparisons run no code (`min(pairs)`).
+        Object::Tuple(_) => {
+            let op = if want_max {
+                crate::CompareKind::Gt
+            } else {
+                crate::CompareKind::Lt
+            };
+            for x in rest {
+                if !matches!(x, Object::Tuple(_)) {
+                    return None;
+                }
+                if crate::plain_compare(x, best, op)? {
+                    best = x;
+                }
+            }
+        }
         _ => return None,
     }
     Some(Ok(best.clone()))
@@ -9485,7 +9698,14 @@ pub(crate) fn native_sort_keys(items: &[Object], key: &Object) -> Option<Vec<Obj
             // `key=d.__getitem__` or `key=d.get` of an exact dict
             // (`sorted(d, key=d.get)`): one view of its table, each item's
             // value found by the native probe.
-            if let Some(Object::Dict(d)) = recv {
+            // (Or of a `Counter`, a `defaultdict` or another subclass, whose
+            // `get`, and whose `__getitem__`'s hits, are its payload's.)
+            let table = match recv {
+                Some(Object::Dict(d)) => Some(d),
+                Some(r @ Object::Instance(_)) => Interpreter::plain_dict_payload(r),
+                _ => None,
+            };
+            if let Some(d) = table {
                 let get = matches!(kind, LeafKind::DictGet);
                 if get
                     || matches!(kind, LeafKind::Fast(f)
@@ -10239,6 +10459,14 @@ fn min_max_keyed(
         Object::List(l) => l.try_borrow().ok()?.clone(),
         Object::Tuple(t) => crate::object::cloned_vec(t),
         Object::Dict(d) => d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect(),
+        // (A `Counter`'s or a `defaultdict`'s keys, `max(counts,
+        // key=counts.get)`.)
+        Object::Instance(_) => {
+            let d = Interpreter::plain_dict_payload(iterable)?;
+            d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect()
+        }
+        Object::Set(s) => s.try_borrow().ok()?.iter().map(|k| k.0.clone()).collect(),
+        Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
         _ => return None,
     };
     if items.is_empty() {
@@ -10247,7 +10475,6 @@ fn min_max_keyed(
             d => Some(Ok(d.clone())),
         };
     }
-    let keys = native_sort_keys(&items, key)?;
     // (Whether `a` replaces the best so far `b`: strictly beyond it.)
     let beyond = |a: &Object, b: &Object| -> Option<bool> {
         Some(match (a, b) {
@@ -10273,17 +10500,33 @@ fn min_max_keyed(
                     x < y
                 }
             }
+            // (`key=lambda p: (counts[p], p)`: tuples whose comparison runs
+            // no code.)
+            (Object::Tuple(_), Object::Tuple(_)) => {
+                let op = if want_max {
+                    crate::CompareKind::Gt
+                } else {
+                    crate::CompareKind::Lt
+                };
+                crate::plain_compare(a, b, op)?
+            }
             _ => return None,
         })
     };
+    // (The first item's key has to be one of the plain kinds: a function's
+    // is looked at before it computes the rest.)
+    if matches!(key, Object::Function(_)) && items.len() > 1 {
+        let first = native_sort_keys(&items[..1], key)?;
+        beyond(&first[0], &first[0])?;
+    }
+    let keys = native_sort_keys(&items, key)?;
+    beyond(&keys[0], &keys[0])?;
     let mut best = 0;
     for i in 1..keys.len() {
         if beyond(&keys[i], &keys[best])? {
             best = i;
         }
     }
-    // (A lone item's key still has to be one of the plain kinds.)
-    beyond(&keys[0], &keys[0])?;
     Some(Ok(items[best].clone()))
 }
 
@@ -10757,7 +11000,7 @@ fn filter_seq_str_predicate(
     true
 }
 
-fn scalar_truth(v: &Object) -> Option<bool> {
+pub(crate) fn scalar_truth(v: &Object) -> Option<bool> {
     Some(match v {
         Object::Bool(b) => *b,
         Object::Int(i) => *i != 0,
@@ -10831,6 +11074,27 @@ fn cursor_pair_next(
     // (Promised just above.)
     let c = cy.pure_next().unwrap_or(Object::None);
     Some((a, c))
+}
+
+/// `f` of the plain cursor's next item, stepped past once `f` answers:
+/// `None`, nothing consumed, at the end or where `f` declines. `f` runs no
+/// code, so a list's or tuple's item is read where it lies.
+#[inline]
+pub(crate) fn cursor_step_with<R>(
+    c: &Rc<RefCell<PyIterator>>,
+    f: impl FnOnce(&Object) -> Option<R>,
+) -> Option<R> {
+    // SAFETY: a view of a cursor no code runs to reach.
+    let cur = unsafe { c.peek_mut() }?;
+    if let Some((xs, i)) = seq_cursor(cur) {
+        let r = f(xs.get(*i)?)?;
+        *i += 1;
+        return Some(r);
+    }
+    let v = cursor_peek(c)?;
+    let r = f(&v)?;
+    cursor_advance(c)?;
+    Some(r)
 }
 
 /// Step past the item [`cursor_peek`] found.

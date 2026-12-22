@@ -16,6 +16,8 @@
 //! effect of that reduction, the `__slotnames__` cache, is applied only after
 //! the whole graph has been encoded.
 
+pub(super) mod general;
+
 use num_traits::ToPrimitive;
 
 use super::classes;
@@ -174,6 +176,7 @@ impl Framer {
 
 /// The interpreter state that `save_global` and the reduction consult. It is
 /// produced on demand so that built-in data never pays for it.
+#[derive(Clone)]
 pub(super) struct InstanceContext {
     pub(super) modules: Rc<RefCell<DictData>>,
     pub(super) dispatch_table: Rc<RefCell<DictData>>,
@@ -425,6 +428,41 @@ fn identity(value: &Object) -> i64 {
         Object::Type(class) => Rc::as_ptr(class) as usize as i64,
         _ => object_identity(value),
     }
+}
+
+/// The slots of `instance` that hold something, by the names of `plan`, in
+/// `slots`.
+#[inline]
+fn slot_state(
+    instance: &PyInstance,
+    plan: &ClassPlan,
+    slots: &mut Vec<(Object, Object)>,
+) -> Option<()> {
+    if plan.slot_names.is_empty() {
+        return Some(());
+    }
+    let storage = instance.slots.borrow();
+    slots.try_reserve_exact(plan.slot_names.len()).ok()?;
+    for (index, name) in plan.slot_names.iter().enumerate() {
+        let Object::Str(text) = name else {
+            return None;
+        };
+        let repeated = slots
+            .iter()
+            .any(|(seen, _)| matches!(seen, Object::Str(seen) if seen == text));
+        if repeated {
+            continue;
+        }
+        // Storage usually holds the slots in declaration order.
+        let value = match storage.get_index(index) {
+            Some((DictKey(Object::Str(stored)), value)) if stored == text => Some(value),
+            _ => storage.get(text),
+        };
+        if let Some(value) = value {
+            slots.push((name.clone(), value.clone()));
+        }
+    }
+    Some(())
 }
 
 impl Encoder<'_> {
@@ -1103,29 +1141,7 @@ impl Encoder<'_> {
         }
         // (Nested instances take a new vector.)
         let mut slots = std::mem::take(&mut self.spare_slots);
-        if !plan.slot_names.is_empty() {
-            let storage = instance.slots.borrow();
-            slots.try_reserve_exact(plan.slot_names.len()).ok()?;
-            for (index, name) in plan.slot_names.iter().enumerate() {
-                let Object::Str(text) = name else {
-                    return None;
-                };
-                let repeated = slots
-                    .iter()
-                    .any(|(seen, _)| matches!(seen, Object::Str(seen) if seen == text));
-                if repeated {
-                    continue;
-                }
-                // Storage usually holds the slots in declaration order.
-                let value = match storage.get_index(index) {
-                    Some((DictKey(Object::Str(stored)), value)) if stored == text => Some(value),
-                    _ => storage.get(text),
-                };
-                if let Some(value) = value {
-                    slots.push((name.clone(), value.clone()));
-                }
-            }
-        }
+        slot_state(instance, &plan, &mut slots)?;
 
         self.save_class(&class, &plan, depth + 1)?;
         // `save(())`

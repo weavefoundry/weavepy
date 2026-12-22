@@ -215,17 +215,20 @@ class Pickler(_Pickler):
             # A pickler as its constructor left it, of a class that adds
             # nothing the native engine reads: the engine's bytes, and
             # the memo the dump leaves for the next one (`_PendingMemo`).
-            result = _native_dump(self, obj)
-            if result is not None:
-                data = result[0]
-                self._weavepy_active = True
-                try:
+            # (Its reductions, and the file's `write`, may run code that
+            # comes back here.)
+            self._weavepy_active = True
+            try:
+                result = _native_dump(self, obj)
+                if result is not None:
+                    data = result[0]
                     if len(data) <= _FRAME_TARGET:
                         self._file_write(data)
                     else:
                         _write_encoded(self._file_write, data)
-                finally:
-                    self._weavepy_active = False
+            finally:
+                self._weavepy_active = False
+            if result is not None:
                 objs = result[1]
                 if objs:
                     self.memo = _PendingMemo(objs)

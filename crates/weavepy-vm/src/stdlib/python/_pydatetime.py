@@ -1468,6 +1468,9 @@ class tzinfo:
             args = getinitargs()
         else:
             args = ()
+        if self.__class__ is timezone:
+            # The C class keeps its offset and name out of the state.
+            return (timezone, args, None)
         return (self.__class__, args, self.__getstate__())
 
 

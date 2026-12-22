@@ -83,6 +83,32 @@ pub(super) fn pure_get(dict: &DictData, name: &str) -> Option<Option<Object>> {
     }
 }
 
+/// A dictionary position at which a name was last found, for [`get_near`].
+pub(super) type Near = std::sync::atomic::AtomicU32;
+
+/// [`pure_get`] that looks at `near` first and leaves the position there: a
+/// module's names stay where they are, and one found in place needs no hash.
+/// (No other key of the dictionary can equal the one found.)
+pub(super) fn get_near(dict: &DictData, name: &str, near: &Near) -> Option<Option<Object>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some((key, value)) = dict.get_index(near.load(Relaxed) as usize) {
+        if matches!(&key.0, Object::Str(stored) if stored.as_ref() == name) {
+            return Some(Some(value.clone()));
+        }
+    }
+    let found = pure_get(dict, name)?;
+    if found.is_some() {
+        let at = dict.find_by_hash(
+            py_str_hash(name),
+            |key| matches!(&key.0, Object::Str(stored) if stored.as_ref() == name),
+        );
+        if let Some(at) = at.and_then(|at| u32::try_from(at).ok()) {
+            near.store(at, Relaxed);
+        }
+    }
+    Some(found)
+}
+
 fn is_heap_class(class: &TypeObject) -> bool {
     !class.flags.is_builtin
         && !class.flags.is_exception
@@ -207,6 +233,58 @@ pub(super) fn resolve_global(
             return None;
         };
         current = next;
+    }
+    Some(current)
+}
+
+/// [`resolve_global`] for any value: a function, a built-in or an object the
+/// module's dictionary holds under `qualname`, or a class or function a
+/// class on the way holds. (A function a class holds reads as itself.)
+pub(super) fn resolve_value(
+    modules: &RefCell<DictData>,
+    module: &str,
+    qualname: &str,
+) -> Option<Object> {
+    let module = pure_get(&modules.borrow(), module)??;
+    let dict = match &module {
+        Object::Module(module) if crate::object::module_class(module).is_none() => {
+            module.dict.clone()
+        }
+        Object::Instance(instance)
+            if Rc::ptr_eq(&instance.cls(), &builtin_types().module_)
+                && instance.native.get().is_none()
+                && instance.c_body.get() == 0 =>
+        {
+            instance.dict.get_shared()?
+        }
+        _ => return None,
+    };
+    let mut parts = qualname.split('.');
+    let first = parts.next()?;
+    // (What a module's type answers itself.)
+    if first.is_empty()
+        || matches!(
+            first,
+            "__dict__" | "__class__" | "__annotations__" | "__annotate__"
+        )
+    {
+        return None;
+    }
+    let mut current = pure_get(&dict.borrow(), first)??;
+    for part in parts {
+        let Object::Type(class) = &current else {
+            return None;
+        };
+        if part.is_empty()
+            || (part.starts_with("__") && part.ends_with("__"))
+            || !is_heap_class(class)
+            || !benign_metaclass(class)
+        {
+            return None;
+        }
+        current = class
+            .lookup(part)
+            .filter(|next| matches!(next, Object::Type(_) | Object::Function(_)))?;
     }
     Some(current)
 }

@@ -2093,52 +2093,49 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
             )));
         }
     }
-    // `str.__new__(cls, value[, encoding[, errors]])` on a subclass
-    // converts exactly like `str(value, …)` (CPython `unicode_new` calls
-    // `unicode_new_impl` then re-wraps in the subclass) — a non-str seed
-    // (`str.__new__(IntSeeded, 1)` from a mixed-in enum's
-    // `_new_member_`) must yield `'1'`, and bad `encoding`/`errors`
-    // arguments must raise str()'s own TypeError.
-    {
+    // A value type's `__new__(cls, value, ...)` on a subclass converts
+    // exactly like `T(value, ...)` and re-wraps the result (CPython's
+    // `long_subtype_new` and the others): only a value that is one already
+    // seeds the payload as it is. `str.__new__(IntSeeded, 1)`, a mixed-in
+    // enum's `_new_member_`, must yield `'1'`, `float.__new__(F, "1.5")` 1.5,
+    // and a value the constructor refuses its own error.
+    if args.len() > 1 && !cls.flags.is_builtin {
         let bt = builtin_types();
-        if cls.is_subclass_of(&bt.str_) && !Rc::ptr_eq(&cls, &bt.str_) && args.len() > 1 {
-            let needs_convert = args.len() > 2 || !matches!(args[1], Object::Str(_));
-            if needs_convert {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let s = interp.type_call_default(&bt.str_, &args[1..], &[])?;
-                    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), s)));
-                    crate::gc_trace::track(&inst);
-                    return Ok(inst);
-                }
-            }
-        }
-    }
-    // `int.__new__(cls, value[, base])` on a subclass converts exactly like
-    // `int(value[, base])` (CPython `long_new` builds the int, then
-    // `long_subtype_new` re-wraps it): pickletester's ComplexNewObj seeds
-    // from `('FACE', 16)` via `__getnewargs__`, and a str/bytes/float seed
-    // must coerce through the real constructor rather than default to 0.
-    {
-        let bt = builtin_types();
-        if cls.is_subclass_of(&bt.int_) && !Rc::ptr_eq(&cls, &bt.int_) && args.len() > 1 {
-            let needs_convert = args.len() > 2
-                || matches!(
-                    args[1],
-                    Object::Str(_) | Object::Bytes(_) | Object::ByteArray(_) | Object::Float(_)
-                );
-            if needs_convert {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let v = interp.type_call_default(&bt.int_, &args[1..], &[])?;
-                    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), v)));
-                    crate::gc_trace::track(&inst);
-                    return Ok(inst);
-                }
+        let kinds = seed_kinds(bt);
+        let base = facts.seed.map(|i| kinds[i]);
+        let is = |ty: &Rc<TypeObject>| base.is_some_and(|base| Rc::ptr_eq(base, ty));
+        let ready = args.len() == 2
+            && match &args[1] {
+                Object::Int(_) | Object::Long(_) | Object::Bool(_) => is(&bt.int_),
+                Object::Str(_) => is(&bt.str_),
+                Object::Float(_) => is(&bt.float_),
+                Object::Complex(_) => is(&bt.complex_),
+                Object::Bytes(_) => is(&bt.bytes_),
+                Object::Tuple(_) | Object::List(_) => is(&bt.tuple_),
+                Object::FrozenSet(_) => is(&bt.frozenset_),
+                _ => false,
+            };
+        let value_type = [
+            &bt.int_,
+            &bt.str_,
+            &bt.float_,
+            &bt.complex_,
+            &bt.bytes_,
+            &bt.tuple_,
+            &bt.frozenset_,
+        ]
+        .into_iter()
+        .any(is);
+        if value_type && !ready {
+            if let (Some(base), Some(ptr)) = (base, crate::vm_singletons::current_interpreter_ptr())
+            {
+                // SAFETY: published by an enclosing VM frame still live
+                // on this thread; the GIL keeps the access exclusive.
+                let interp = unsafe { &mut *ptr };
+                let value = interp.type_call_default(base, &args[1..], &[])?;
+                let inst = Object::Instance(Rc::new(PyInstance::with_native(cls, value)));
+                crate::gc_trace::track(&inst);
+                return Ok(inst);
             }
         }
     }

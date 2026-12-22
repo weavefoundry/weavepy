@@ -6,15 +6,18 @@
 //! Semantic validation and Rust-AST conversion still run afterward.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use crate::builtin_types::builtin_types;
 use crate::error::RuntimeError;
+use crate::fasthash::ObjectIdHasher;
 use crate::object::{DictData, LeafNameProbe, Object};
 use crate::sync::Rc;
 use crate::types::{PyInstance, TypeObject};
 
 struct Field {
     name: String,
+    hash: i64,
     required: bool,
     sum: Option<Rc<TypeObject>>,
 }
@@ -26,7 +29,11 @@ struct Shape {
 
 /// A name probe which cannot invoke an exotic key's equality method.
 fn field(dict: &DictData, name: &str) -> Option<Option<Object>> {
-    let probe = LeafNameProbe::new(name, crate::object::py_str_hash(name));
+    hashed_field(dict, name, crate::object::py_str_hash(name))
+}
+
+fn hashed_field(dict: &DictData, name: &str, hash: i64) -> Option<Option<Object>> {
+    let probe = LeafNameProbe::new(name, hash);
     let value = dict.get(&probe).cloned();
     (!probe.saw_exotic()).then_some(value)
 }
@@ -138,6 +145,7 @@ fn shape(cls: &TypeObject, sums: &[Rc<TypeObject>]) -> Option<Shape> {
         let (required, sum) = rule(value, sums)?;
         fields.push(Field {
             name: name.to_string(),
+            hash: crate::object::py_str_hash(name),
             required,
             sum,
         });
@@ -216,8 +224,8 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
     }
     // These caches live for one callback-free, GIL-held walk only. They never
     // hide class/schema mutations between compile calls or pin user classes.
-    let mut shapes = HashMap::new();
-    let mut states = HashMap::new();
+    let mut shapes: HashMap<_, _, BuildHasherDefault<ObjectIdHasher>> = HashMap::default();
+    let mut states: HashMap<_, _, BuildHasherDefault<ObjectIdHasher>> = HashMap::default();
     let mut work = vec![Work::Enter(root.clone(), 0)];
     let mut visited = 0usize;
     while let Some(item) = work.pop() {
@@ -253,7 +261,7 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
         }
         for item in &info.fields {
             let value = match dict.as_deref() {
-                Some(dict) => field(dict, &item.name)?,
+                Some(dict) => hashed_field(dict, &item.name, item.hash)?,
                 None => None,
             };
             let Some(value) = value.filter(|value| !matches!(value, Object::None)) else {
@@ -283,6 +291,94 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
         }
     }
     Some(())
+}
+
+/// `_ast._children(node, AST)`: the nodes `ast.iter_child_nodes(node)`
+/// yields, as a list, where reading the fields calls no Python code; None
+/// where it might.
+pub(super) fn children(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Instance(node), Object::Type(ast)] = args else {
+        return Ok(Object::None);
+    };
+    Ok(plain_children(node, ast).map_or(Object::None, Object::new_list))
+}
+
+fn plain_children(node: &PyInstance, ast: &TypeObject) -> Option<Vec<Object>> {
+    if crate::object::exotic_str_keys_possible() || ast.c_ext_ptr.get() != 0 {
+        return None;
+    }
+    let cls = node.cls();
+    if cls.c_ext_ptr.get() != 0
+        || !crate::Interpreter::default_getattribute(&cls)
+        || cls.lookup("__getattr__").is_some()
+    {
+        return None;
+    }
+    let Object::Tuple(names) = cls.lookup("_fields")? else {
+        return None;
+    };
+    let mut found = Vec::new();
+    let Some(dict) = node.dict.get() else {
+        // (A context or an operator has neither fields nor a dictionary.)
+        return names.is_empty().then_some(found);
+    };
+    let dict = dict.borrow();
+    if field(&dict, "_fields")?.is_some() {
+        return None;
+    }
+    // None: a value whose `__class__` could answer.
+    let is_node = |value: &Object| match value {
+        Object::Instance(inst) => {
+            let cls = inst.cls();
+            if cls.is_subclass_of(ast) {
+                return Some(true);
+            }
+            Rc::ptr_eq(&cls, &builtin_types().ellipsis_).then_some(false)
+        }
+        Object::None
+        | Object::Bool(_)
+        | Object::Int(_)
+        | Object::Long(_)
+        | Object::Float(_)
+        | Object::Complex(_)
+        | Object::Str(_)
+        | Object::WStr(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::FrozenSet(_)
+        | Object::Dict(_)
+        | Object::Set(_) => Some(false),
+        _ => None,
+    };
+    for name in names.iter() {
+        let Object::Str(name) = name else {
+            return None;
+        };
+        let probe = LeafNameProbe::new(name, crate::object::py_str_hash(name));
+        match dict.get(&probe) {
+            Some(Object::List(items)) => {
+                for item in items.borrow().iter() {
+                    match item {
+                        Object::List(_) => {}
+                        item if is_node(item)? => found.push(item.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            Some(value) => {
+                if is_node(value)? {
+                    found.push(value.clone());
+                }
+            }
+            None => {
+                // Only a None default, or nothing at all, reads as no node.
+                if probe.saw_exotic() || !matches!(cls.lookup(name), None | Some(Object::None)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(found)
 }
 
 pub(super) fn validate_fields(args: &[Object]) -> Result<Object, RuntimeError> {

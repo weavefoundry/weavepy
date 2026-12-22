@@ -3306,16 +3306,27 @@ fn subscr(owned: &mut Owned, a: V, b: V) -> Option<V> {
             }
             owned.own(crate::Interpreter::core_slice(cont, sl)?)
         }
-        (Object::Dict(d), V::I(_) | V::R(_)) => {
-            let int;
+        // (Any key that hashes and compares natively, a tuple's items
+        // included.)
+        (Object::Dict(d), _) => {
+            let scalar;
             let key = match b {
-                V::I(i) => {
-                    int = Object::Int(i);
-                    &int
-                }
                 // SAFETY: as above.
-                V::R(k) if matches!(unsafe { &*k }, Object::Str(_)) => unsafe { &*k },
-                _ => return None,
+                V::R(k) => unsafe { &*k },
+                V::I(i) => {
+                    scalar = Object::Int(i);
+                    &scalar
+                }
+                V::F(x) => {
+                    scalar = Object::Float(x);
+                    &scalar
+                }
+                V::B(x) => {
+                    scalar = Object::Bool(x);
+                    &scalar
+                }
+                V::N => &Object::None,
+                V::Fn(_) | V::Bi(_) | V::Null => return None,
             };
             let probe = crate::object::LeafProbe::new(key)?;
             let v: *const Object = unsafe { d.peek() }?.get(&probe)?;

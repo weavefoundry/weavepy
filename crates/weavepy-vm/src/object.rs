@@ -5719,9 +5719,11 @@ pub(crate) struct ReentrantProbe {
 /// `__hash__` surfaces here, and `test_setdefault_atomic` counts one call
 /// per operation). Python `__eq__` likewise only ever runs with no borrow
 /// held on `d`; if it re-enters and mutates the dict (its
-/// [`crate::dictmap::Table::stamp`] tells), the walk restarts against a
-/// fresh same-hash snapshot with prior comparison results memoised — the restart CPython's `lookdict` performs when it detects a
-/// mutated table (gh-140551, dict `test_clear_at_lookup`).
+/// [`crate::dictmap::Table::stamp`] tells, and whether the key just
+/// compared is still in its place), the walk restarts against a fresh
+/// same-hash snapshot with prior comparison results memoised — the restart
+/// CPython's `lookdict` performs when it detects a mutated table
+/// (gh-140551, dict `test_clear_at_lookup`).
 pub(crate) fn dict_reentrant_probe(
     d: &RefCell<DictData>,
     key: &Object,
@@ -5740,17 +5742,31 @@ pub(crate) fn dict_reentrant_probe(
         // Same-hash candidates, collected under a short borrow with a
         // never-matching predicate (no user code runs inside it).
         let mut cands: Vec<Object> = Vec::new();
+        let mut places: Vec<*const DictKey> = Vec::new();
         let stamp = {
             let m = d.borrow();
             let _ = m.find_by_hash(kh, |k| {
                 cands.push(k.0.clone());
+                places.push(k);
                 false
             });
             m.stamp()
         };
+        // (The stamp alone misses a table cleared and filled again in a
+        // block of the same address; the candidate, which `cands` holds,
+        // can't be another object.)
+        let in_place = |at: usize| {
+            let m = d.borrow();
+            m.stamp() == stamp && m.key_is_at(places[at], &cands[at])
+        };
         let mut mutated = false;
         let mut found = None;
         for (at, stored) in cands.iter().enumerate() {
+            if at > 0 && !in_place(at) {
+                memo.extend(cands[..at].iter().map(|c| (c.clone(), false)));
+                mutated = true;
+                break;
+            }
             // Identity and native-value equality never run user code.
             if stored.is_same(key) || stored.eq_value(key) {
                 found = Some(stored.clone());
@@ -5773,7 +5789,7 @@ pub(crate) fn dict_reentrant_probe(
             // Python `__eq__` (stored first, CPython's argument order) with
             // no borrow held; it may mutate `d` re-entrantly.
             let eq = key_cmp_scope(|| current_interp_eq(stored, key))?.unwrap_or(false);
-            if d.borrow().stamp() != stamp {
+            if !in_place(at) {
                 // Restart against a fresh snapshot, what is settled so far
                 // remembered.
                 memo.extend(cands[..at].iter().map(|c| (c.clone(), false)));
@@ -16435,7 +16451,28 @@ impl Object {
                     ),
                 }
             }
-            Object::Type(t) => format!("<class '{}'>", t.qualified_display_name()),
+            Object::Type(t) => {
+                // A metaclass's own `__repr__` (`EnumType`'s `<enum 'E'>`),
+                // as an instance's is run below.
+                if !t.metaclass_is_type() {
+                    if let (Some(method @ Object::BoundMethod(_)), Some(ptr)) = (
+                        crate::metaclass_method(self, "__repr__"),
+                        crate::vm_singletons::current_interpreter_ptr(),
+                    ) {
+                        if !crate::bound_is_native_builtin(&method, "__repr__") {
+                            // SAFETY: published by an enclosing VM frame still
+                            // live on this thread; the GIL keeps it exclusive.
+                            let interp = unsafe { &mut *ptr };
+                            let globals = interp.builtins_dict();
+                            match interp.call_object_with_globals(&method, &[], &[], &globals) {
+                                Ok(r) => return r.to_str(),
+                                Err(e) => stash_repr_error(e),
+                            }
+                        }
+                    }
+                }
+                format!("<class '{}'>", t.qualified_display_name())
+            }
             Object::Module(m) => match &m.filename {
                 // A module whose only identity is the `<frozen name>`
                 // pseudo-filename reprs as CPython's FrozenImporter
@@ -19174,8 +19211,12 @@ impl Object {
             });
             match &table[ix] {
                 Some((k, v)) if *k == key => v.clone(),
+                // (From `sys.intern`'s pool, as CPython interns its C code's
+                // identifiers, so that the text keeps one identity through
+                // replacements: `int.__module__ is str.__module__`, by
+                // which a pickler in Python tells what it has written.)
                 _ => {
-                    let v = SharedStr::from(s);
+                    let v = crate::stdlib::sys::intern_static(s);
                     table[ix] = Some((key, v.clone()));
                     v
                 }

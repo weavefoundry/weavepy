@@ -1599,6 +1599,39 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
         },
         _ => std::ptr::null(),
     };
+    // `isinstance(x, C)` (an `__eq__`'s first test, a filter's): the check
+    // on the operands where they lie, ahead of the argument copies and the
+    // kind lookups. (An instance of exactly `C` is one whatever its
+    // metaclass's `__instancecheck__`: CPython's `PyObject_IsInstance`
+    // answers that first too.)
+    if n == 2 && !bi.is_null() && c.interp.is_builtin_isinstance_fn(bi) {
+        let staged = match reg(first) {
+            V::R(_) => Object::None,
+            V::I(i) => Object::Int(i),
+            V::F(x) => Object::Float(x),
+            V::B(b) => Object::Bool(b),
+            V::N => Object::None,
+            V::Fn(_) | V::Bi(_) | V::Null => return 1,
+        };
+        let V::R(spec) = reg(first + 1) else {
+            return 1;
+        };
+        // SAFETY: as `norm`: the registers name live objects.
+        let hit = unsafe {
+            let obj = match reg(first) {
+                V::R(o) => &*o,
+                _ => &staged,
+            };
+            crate::frame_jit::isinstance_no_code(obj, &*spec)
+        };
+        return match hit {
+            Some(hit) => {
+                c.put(V::B(hit));
+                0
+            }
+            None => 1,
+        };
+    }
     if let (true, Some(kind)) = (
         !bi.is_null() && site.b.get() == bi as usize,
         site.kind.get(),
@@ -1640,23 +1673,6 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     // `hash(x)` of a value that hashes natively: its hash, with no call
     // (as the plan's interpreter takes it).
     if let Some((b, _)) = native {
-        // `isinstance(other, C)` of an instance of exactly `C` (an
-        // `__eq__`'s first test, true on every call that goes on): true,
-        // ahead of the argument copies and the general check. (An exact
-        // class is an instance of itself whatever its metaclass's
-        // `__instancecheck__`: CPython's `PyObject_IsInstance` answers
-        // that first too.)
-        if n == 2 && c.interp.is_builtin_isinstance_fn(b) {
-            if let (V::R(o), V::R(t)) = (reg(first), reg(first + 1)) {
-                // SAFETY: as `norm`: both registers name live objects.
-                if let (Object::Instance(inst), Object::Type(ty)) = unsafe { (&*o, &*t) } {
-                    if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(ty)) {
-                        c.put(V::B(true));
-                        return 0;
-                    }
-                }
-            }
-        }
         if n == 1 && c.interp.is_builtin_hash_fn(b) {
             if let Some(h) = super::hash_item(reg(first)) {
                 c.put(V::I(h));
@@ -1716,11 +1732,6 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
             return 1;
         };
         let r = match (native, ctor) {
-            // (`isinstance(other, C)`, an `__eq__`'s first test: straight to
-            // the check, past the method slot and kind lookups.)
-            (Some((b, _)), _) if n == 2 && c.interp.is_builtin_isinstance_fn(b) => {
-                Interpreter::leaf_isinstance(args)
-            }
             // (`d.get(k, default)`: the dict's native probe, past the
             // method slot and kind lookups.)
             (Some((b, rc)), _) => c

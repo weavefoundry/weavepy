@@ -12,6 +12,7 @@
 //! and fill `__slots__` members without reaching any Python hook.
 
 mod classes;
+mod decode_general;
 mod encode;
 mod lanes;
 
@@ -101,7 +102,9 @@ impl FunctionGuard {
 /// Module-level Python functions that the full engine calls for instances.
 struct ModuleFunctionsGuard {
     dict: Weak<RefCell<DictData>>,
-    functions: Vec<(&'static str, FunctionGuard)>,
+    /// Where `sys.modules` lists the module.
+    listed: classes::Near,
+    functions: Vec<(&'static str, classes::Near, FunctionGuard)>,
 }
 
 impl ModuleFunctionsGuard {
@@ -115,36 +118,37 @@ impl ModuleFunctionsGuard {
                 .iter()
                 .map(|name| {
                     let function = classes::pure_get(&dict, name)??;
-                    Some((*name, FunctionGuard::new(&function)?))
+                    Some((*name, classes::Near::new(0), FunctionGuard::new(&function)?))
                 })
                 .collect::<Option<Vec<_>>>()?
         };
         Some(Self {
             dict: Rc::downgrade(&module.dict),
+            listed: classes::Near::new(0),
             functions,
         })
     }
 
     fn holds(&self, dict: &DictData) -> bool {
-        self.functions.iter().all(|(name, guard)| {
-            matches!(classes::pure_get(dict, name), Some(Some(value)) if guard.holds(&value))
+        self.functions.iter().all(|(name, near, guard)| {
+            matches!(classes::get_near(dict, name, near), Some(Some(value)) if guard.holds(&value))
         })
     }
 }
 
-struct BuiltinGuard(Weak<BuiltinFn>);
+struct BuiltinGuard(Weak<BuiltinFn>, classes::Near);
 
 impl BuiltinGuard {
     fn new(dict: &DictData, name: &str) -> Option<Self> {
         let Object::Builtin(function) = classes::pure_get(dict, name)?? else {
             return None;
         };
-        Some(Self(Rc::downgrade(&function)))
+        Some(Self(Rc::downgrade(&function), classes::Near::new(0)))
     }
 
     fn holds(&self, dict: &DictData, name: &str) -> bool {
         matches!(
-            classes::pure_get(dict, name),
+            classes::get_near(dict, name, &self.1),
             Some(Some(Object::Builtin(function))) if Rc::as_ptr(&function) == self.0.as_ptr()
         )
     }
@@ -186,7 +190,8 @@ impl ImportGuard {
         if !self.intern.holds(&sys, "intern") {
             return None;
         }
-        let Object::Dict(modules) = classes::pure_get(&sys, "modules")?? else {
+        static MODULES: classes::Near = classes::Near::new(0);
+        let Object::Dict(modules) = classes::get_near(&sys, "modules", &MODULES)?? else {
             return None;
         };
         Some(modules)
@@ -234,7 +239,8 @@ impl LoadsInstances {
         // Each function still the one its module holds under its name, and
         // the module still the one `sys.modules` lists.
         let listed = |name: &str, guard: &ModuleFunctionsGuard| {
-            let Some(Some(Object::Module(module))) = classes::pure_get(&modules.borrow(), name)
+            let Some(Some(Object::Module(module))) =
+                classes::get_near(&modules.borrow(), name, &guard.listed)
             else {
                 return false;
             };
@@ -303,10 +309,14 @@ impl DumpsInstances {
         }
         // `save` reads the module's `dispatch_table`, and `save_global`
         // prefers a registered extension code to a class reference.
-        let Object::Dict(dispatch_table) = classes::pure_get(&pickle, "dispatch_table")?? else {
+        static NEAR: [classes::Near; 2] = [const { classes::Near::new(0) }; 2];
+        let Object::Dict(dispatch_table) = classes::get_near(&pickle, "dispatch_table", &NEAR[0])??
+        else {
             return None;
         };
-        let Object::Dict(extensions) = classes::pure_get(&pickle, "_extension_registry")?? else {
+        let Object::Dict(extensions) =
+            classes::get_near(&pickle, "_extension_registry", &NEAR[1])??
+        else {
             return None;
         };
         if !extensions.borrow().is_empty() {
@@ -316,14 +326,17 @@ impl DumpsInstances {
         // The function `name` of the module `sys.modules` lists as
         // `module`, when both are the guarded ones.
         let listed = |module: &str, guard: &ModuleFunctionsGuard, name: &str| -> Option<Object> {
-            let Object::Module(found) = classes::pure_get(&modules.borrow(), module)?? else {
+            let Object::Module(found) =
+                classes::get_near(&modules.borrow(), module, &guard.listed)??
+            else {
                 return None;
             };
             let dict = found.dict.borrow();
             if Rc::as_ptr(&found.dict) != guard.dict.as_ptr() || !guard.holds(&dict) {
                 return None;
             }
-            classes::pure_get(&dict, name)?
+            let near = guard.functions.iter().find(|(held, _, _)| *held == name);
+            classes::get_near(&dict, name, &near?.1)?
         };
         let (mut reconstructor, mut encode) = (None, None);
         if let Some([copyreg, codecs]) = &self.reduce {
@@ -331,11 +344,13 @@ impl DumpsInstances {
             // (The pickler calls `codecs.encode`, which must be the
             // function `_codecs` holds.)
             encode = listed("_codecs", codecs, "encode").filter(|encode| {
-                let Some(Some(Object::Module(codecs))) = classes::pure_get(&pickle, "codecs")
+                static NEAR: [classes::Near; 2] = [const { classes::Near::new(0) }; 2];
+                let Some(Some(Object::Module(codecs))) =
+                    classes::get_near(&pickle, "codecs", &NEAR[0])
                 else {
                     return false;
                 };
-                let held = classes::pure_get(&codecs.dict.borrow(), "encode");
+                let held = classes::get_near(&codecs.dict.borrow(), "encode", &NEAR[1]);
                 matches!(held, Some(Some(held)) if held.is_same(encode))
             });
         }
@@ -353,15 +368,19 @@ impl DumpsInstances {
 /// `pickle` module's own reference to that module (`pickle`: its
 /// namespace). `None` when either isn't a plain dictionary there.
 fn compat_mappings(pickle: &DictData, names: [&str; 2]) -> Option<[Rc<RefCell<DictData>>; 2]> {
-    let Object::Module(compat) = classes::pure_get(pickle, "_compat_pickle")?? else {
+    static COMPAT: classes::Near = classes::Near::new(0);
+    // (Two for each pair: what loads and what dumps read.)
+    static NEAR: [classes::Near; 4] = [const { classes::Near::new(0) }; 4];
+    let near = usize::from(names[0].starts_with("REVERSE")) * 2;
+    let Object::Module(compat) = classes::get_near(pickle, "_compat_pickle", &COMPAT)?? else {
         return None;
     };
     let compat = compat.dict.borrow();
-    let get = |name: &str| match classes::pure_get(&compat, name)?? {
+    let get = |at: usize| match classes::get_near(&compat, names[at], &NEAR[near + at])?? {
         Object::Dict(mapping) => Some(mapping),
         _ => None,
     };
-    Some([get(names[0])?, get(names[1])?])
+    Some([get(0)?, get(1)?])
 }
 
 struct UnpicklerGuard {
@@ -757,6 +776,7 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
     // Without the `sys`, `builtins`, and `pickle` modules, only built-in
     // data is decoded natively.
     let instances = LoadsInstances::new(modules);
+    let general_next = std::sync::atomic::AtomicU8::new(0);
     // Weak guards cannot create a hidden Rust-closure cycle through the
     // unpickler's Python functions and their module globals.
     Ok(Object::Builtin(Rc::new(BuiltinFn {
@@ -780,9 +800,18 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
             {
                 return Ok(Object::None);
             }
+            // (Made once: no code runs between the attempts that ask.)
+            let made = std::cell::OnceCell::new();
+            let context = || made.get_or_init(|| instances.as_ref()?.context()).clone();
+            // Streams like the last one, which the first decoder declined,
+            // go to the general one at once, a few at a time.
+            if ahead(&general_next) {
+                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports) {
+                    return Ok(loaded_result(loaded?, keep_memo));
+                }
+            }
             // A one-element tuple distinguishes a decoded None from a
             // request to use the existing unpickler.
-            let context = || instances.as_ref()?.context();
             let decoded = match data {
                 Object::Bytes(data) => decode_for(
                     data,
@@ -801,14 +830,15 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
                 ),
                 _ => None,
             };
+            if decoded.is_none() {
+                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports) {
+                    general_next.store(AHEAD, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(loaded_result(loaded?, keep_memo));
+                }
+            }
             Ok(match decoded {
                 None => Object::None,
-                Some((value, memo)) if keep_memo => {
-                    let memo = Object::new_list(memo);
-                    crate::gc_trace::track(&memo);
-                    Object::new_tuple_array([value, memo])
-                }
-                Some((value, _)) => Object::new_tuple_array([value]),
+                Some(loaded) => loaded_result(loaded, keep_memo),
             })
         }),
         call_kw: None,
@@ -993,6 +1023,7 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
     // Without the `sys`, `builtins`, `pickle`, and `copyreg` modules, only
     // built-in data is encoded natively.
     let instances = DumpsInstances::new(modules);
+    let general_next = std::sync::atomic::AtomicU8::new(0);
     Ok(Object::Builtin(Rc::new(BuiltinFn {
         name: "try_dumps",
         binds_instance: false,
@@ -1024,21 +1055,128 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
             if !guard.holds(class) {
                 return Ok(Object::None);
             }
-            let context = || instances.as_ref()?.context();
-            Ok(
-                match encode::encode_for(value, protocol, *fix_imports, &context, export, table) {
-                    None => Object::None,
-                    Some((data, memo)) if export => {
-                        let memo = Object::new_list(memo);
-                        crate::gc_trace::track(&memo);
-                        Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
+            // (Made once, as for the unpickler.)
+            let made = std::cell::OnceCell::new();
+            let context = || made.get_or_init(|| instances.as_ref()?.context()).clone();
+            let general = || {
+                let table = table.clone();
+                dump_generally(value, protocol, *fix_imports, &context, export, table)
+            };
+            let encoded = if protocol >= 4 && ahead(&general_next) {
+                general()?
+            } else {
+                match encode::encode_for(
+                    value,
+                    protocol,
+                    *fix_imports,
+                    &context,
+                    export,
+                    table.clone(),
+                ) {
+                    None if protocol >= 4 => {
+                        general_next.store(AHEAD, std::sync::atomic::Ordering::Relaxed);
+                        general()?
                     }
-                    Some((data, _)) => Object::Bytes(SharedSlice::from(data)),
-                },
-            )
+                    encoded => encoded,
+                }
+            };
+            Ok(match encoded {
+                None => Object::None,
+                Some((data, memo)) if export => {
+                    let memo = Object::new_list(memo);
+                    crate::gc_trace::track(&memo);
+                    Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
+                }
+                Some((data, _)) => Object::Bytes(SharedSlice::from(data)),
+            })
         }),
         call_kw: None,
     })))
+}
+
+/// How many calls go straight to the general engine after one that had to.
+const AHEAD: u8 = 15;
+
+/// Whether this call is one of those, which it uses up.
+#[inline]
+fn ahead(next: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let left = next.load(Relaxed);
+    if left != 0 {
+        next.store(left - 1, Relaxed);
+    }
+    left != 0
+}
+
+/// What `try_loads` returns for a decoded value: it alone, or with the memo.
+fn loaded_result((value, memo): (Object, Vec<Object>), keep_memo: bool) -> Object {
+    if !keep_memo {
+        return Object::new_tuple_array([value]);
+    }
+    let memo = Object::new_list(memo);
+    crate::gc_trace::track(&memo);
+    Object::new_tuple_array([value, memo])
+}
+
+/// The pickle of what the encoder declines (and with `export` the values
+/// memoized), by the pickler that calls the interpreter; `None` where that
+/// too leaves it to the Python one, before any code has run.
+#[cold]
+#[inline(never)]
+fn dump_generally(
+    value: &Object,
+    protocol: u8,
+    fix_imports: bool,
+    context: &dyn Fn() -> Option<encode::InstanceContext>,
+    export: bool,
+    table: Option<Rc<RefCell<DictData>>>,
+) -> Result<Option<(Vec<u8>, Vec<Object>)>, RuntimeError> {
+    let (Some(interp), Some(resolved)) =
+        (crate::vm_singletons::current_interpreter_ptr(), context())
+    else {
+        return Ok(None);
+    };
+    // SAFETY: published by the enclosing VM frame on this thread.
+    let interp = unsafe { &mut *interp };
+    encode::general::encode_general(
+        interp,
+        value,
+        protocol,
+        fix_imports,
+        resolved,
+        export,
+        table,
+    )
+    .map(Some)
+}
+
+/// What the stream `data` holds, and the memo's values, by the unpickler
+/// that calls the interpreter; `None` where that too leaves it to the
+/// Python one, before any code has run.
+#[cold]
+#[inline(never)]
+fn load_generally(
+    data: &Object,
+    guard: &UnpicklerGuard,
+    context: &dyn Fn() -> Option<DecodeContext>,
+    fix_imports: bool,
+) -> Option<Result<(Object, Vec<Object>), RuntimeError>> {
+    let interp = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: published by the enclosing VM frame on this thread.
+    let interp = unsafe { &mut *interp };
+    let validate = |opcodes: &Opcodes| guard.holds(opcodes);
+    match data {
+        // (`data` keeps the bytes, which don't change.)
+        Object::Bytes(bytes) => {
+            decode_general::decode_general(interp, bytes, fix_imports, validate, context)
+        }
+        // (The code that runs may change a bytearray: a copy.)
+        Object::ByteArray(bytes) => {
+            let copy = bytes.borrow().to_vec();
+            decode_general::decode_general(interp, &copy, fix_imports, validate, context)
+        }
+        _ => None,
+    }
 }
 
 const STACK_GLOBAL: u8 = 0x93;
@@ -1049,6 +1187,7 @@ const BUILD: u8 = b'b';
 const MAX_DEPTH: u32 = 128;
 
 /// `sys.modules`, produced on demand once a stream names a class.
+#[derive(Clone)]
 struct DecodeContext {
     modules: Rc<RefCell<DictData>>,
     /// `_compat_pickle`'s `NAME_MAPPING` and `IMPORT_MAPPING`, by which a

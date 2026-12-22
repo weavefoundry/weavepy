@@ -2754,6 +2754,36 @@ pub(crate) fn dd_missing_pure(
     Some(value)
 }
 
+/// `d[key]` of a `defaultdict` whose class keeps the native `__getitem__`
+/// and `__missing__` and whose factory builds its value natively: the item,
+/// or the new one stored as [`dd_missing_pure`] stores it, in one probe.
+/// `None`, touching nothing, for anything else.
+pub(crate) fn dd_native_item(inst: &crate::types::PyInstance, key: &Object) -> Option<Object> {
+    let Some(Object::Dict(d)) = inst.native.get() else {
+        return None;
+    };
+    // SAFETY: a view that ends with this test, which runs no code.
+    let native = matches!(
+        unsafe { inst.slots.peek() }?.get_hinted(0, "default_factory")?,
+        Object::Type(t) if t.flags.is_builtin
+    );
+    if !native
+        || !inst
+            .class_dunder(crate::types::Dunder::GetItem)
+            .dict_owner()
+    {
+        return None;
+    }
+    {
+        let probe = crate::object::LeafProbe::new(key)?;
+        // SAFETY: a read that runs no code, ending with this block.
+        if let Some(v) = unsafe { d.peek() }?.get_hot(&probe) {
+            return Some(crate::clone_hot(v));
+        }
+    }
+    dd_missing_pure(inst, d, key)
+}
+
 /// The native `__missing__` that `d[key]` of the `defaultdict` `inst`
 /// ends up calling: it has a factory, its payload misses `key` (one that
 /// hashes natively,

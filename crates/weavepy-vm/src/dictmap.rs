@@ -1608,9 +1608,10 @@ impl<V> Table<V> {
     /// What a key added or removed changes: where the entries are, how
     /// many there are and how many of them are tombstones, and the last
     /// one's hash. Two equal stamps around a call that may have run any
-    /// code say the table holds the keys it did (as nearly as CPython's
-    /// own check, which compares the keys object's address and the one key
-    /// it stopped at).
+    /// code, and the key it stopped at still in its place
+    /// ([`Self::key_is_at`]), say the table holds the keys it did, as
+    /// nearly as CPython's own check, which compares the keys object's
+    /// address and that key.
     #[inline]
     pub fn stamp(&self) -> (usize, usize, u32, i64) {
         let last = self.entries.last().map_or(0, |b| b.hash);
@@ -1620,6 +1621,16 @@ impl<V> Table<V> {
             self.dead,
             last,
         )
+    }
+
+    /// Whether the entry whose key was at `place` when this table had the
+    /// [`Self::stamp`] it has now still holds `key` itself. (`place` is only
+    /// compared, never read.)
+    pub fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool {
+        let offset = (place as usize).wrapping_sub(self.entries.as_ptr() as usize);
+        self.entries
+            .get(offset / std::mem::size_of::<Bucket<V>>())
+            .is_some_and(|b| std::ptr::eq(&raw const b.key, place) && b.key.0.is_same(key))
     }
 
     /// The stored Python hash of the entry at `i`.

@@ -40031,7 +40031,7 @@ impl Interpreter {
 
     /// Whether `cls`'s `__setattr__` is `object`'s, cached on the class
     /// under its attribute version.
-    fn default_setattr(cls: &TypeObject) -> bool {
+    pub(crate) fn default_setattr(cls: &TypeObject) -> bool {
         use crate::types::LeafAttrKind as K;
         let key = crate::types::AttrKey::vm(crate::types::vm_key::SETATTR);
         let ver = cls.attr_version.stamp();
@@ -41098,14 +41098,6 @@ impl Interpreter {
             None if probe.miss_is_exact() => Some(args.get(2).cloned().unwrap_or(Object::None)),
             None => None,
         }
-    }
-
-    /// `isinstance(obj, spec)` as the core loop's leaf arm answers it (an
-    /// exact class, an MRO, an ABC's cached verdict): `None` for the full
-    /// check.
-    #[inline]
-    pub(crate) fn leaf_isinstance(args: &[Object]) -> Option<Object> {
-        Self::core_isinstance(args)?.ok()
     }
 
     /// Whether a leaf plan register holds the builtin `hash`.
@@ -60106,6 +60098,10 @@ impl Interpreter {
                     }
                 }
             }
+            // (A Python function that is a warm pure leaf, looked at once
+            // while the totals are scalars.)
+            #[cfg(feature = "jit")]
+            self.settled_map_each(l, |x| total.add_scalar(x).then_some(true));
             // (A leaf builtin of two arguments over two such cursors, a
             // dot product's `map(mul, xs, ys)` or `starmap(mul, zip(xs,
             // ys))`: both items read, the half run, both stepped.)
@@ -60353,18 +60349,20 @@ impl Interpreter {
         // one is an exact number or string: comparing them runs no code
         // either, so nothing could tell them from keys taken one by one.
         let native_keys = key_fn.as_ref().and_then(|f| {
-            let scalar = |k: &Object| {
-                matches!(
-                    k,
-                    Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_)
-                )
-            };
             // (A tuple of them, `key=lambda p: (p.y, p.x)`, compares them
             // alone.)
-            crate::seqiter::native_sort_keys(&items, f).filter(|keys| {
-                keys.iter()
-                    .all(|k| scalar(k) || matches!(k, Object::Tuple(t) if t.iter().all(scalar)))
-            })
+            fn plain(k: &Object, depth: u32) -> bool {
+                match k {
+                    Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_) => true,
+                    Object::Tuple(t) if depth < 3 => t.iter().all(|x| plain(x, depth + 1)),
+                    _ => false,
+                }
+            }
+            // (The first alone, before the rest are computed: keys of any
+            // other kind are taken one by one.)
+            crate::seqiter::native_sort_keys(&items[..1], f).filter(|keys| plain(&keys[0], 0))?;
+            crate::seqiter::native_sort_keys(&items, f)
+                .filter(|keys| keys.iter().all(|k| plain(k, 0)))
         });
         let mut best_value = items[0].clone();
         let mut best_key = match &native_keys {
@@ -60460,6 +60458,19 @@ impl Interpreter {
         // A native adapter's items stepped and tested natively (see
         // `lazy_any_all`), the rest through the general loop.
         if let Object::LazyIter(l) = &args[0] {
+            // (A `map` of a Python function that is a warm pure leaf,
+            // looked at once.)
+            #[cfg(feature = "jit")]
+            {
+                let mut found = false;
+                self.settled_map_each(l, |r| {
+                    found = crate::seqiter::scalar_truth(r)? == want_any;
+                    Some(!found)
+                });
+                if found {
+                    return Ok(Object::Bool(want_any));
+                }
+            }
             while let Some(r) = self.lazy_any_all(l, want_any) {
                 match r {
                     Ok(answer) => return Ok(Object::Bool(answer)),
@@ -77916,6 +77927,16 @@ impl Interpreter {
                 return r;
             }
         }
+        if args.len() > 1 && ty.flags.is_builtin {
+            let bt = builtin_types();
+            if [&bt.tuple_, &bt.list_].iter().any(|t| Rc::ptr_eq(ty, t)) {
+                return Err(type_error(format!(
+                    "{} expected at most 1 argument, got {}",
+                    ty.name,
+                    args.len()
+                )));
+            }
+        }
         // CPython routes `str(x)` / `repr(x)` through dunders;
         // intercept the built-in classes here so that the
         // user's `__str__` / `__repr__` wins over the default
@@ -81922,7 +81943,7 @@ impl Interpreter {
                         ));
                     }
                     return Err(type_error(format!(
-                        "{}() does not accept keyword arguments",
+                        "{}() takes no keyword arguments",
                         cls.name
                     )));
                 }
@@ -87611,6 +87632,9 @@ impl Interpreter {
             if let Some(reduced) = self.reduce_newobj_plain(recv) {
                 return Ok(reduced);
             }
+            if let Some(name) = unreducible(recv) {
+                return Err(type_error(format!("cannot pickle '{name}' object")));
+            }
         }
         let helper_name = if proto >= 2 {
             "_reduce_newobj"
@@ -87666,7 +87690,7 @@ impl Interpreter {
         };
         // (A pure function of the class's attributes: memoized.)
         let default_shape = |cls: &TypeObject, slotted: bool| {
-            if has_slots(cls) != slotted {
+            if has_slots(cls) != slotted || unreducible_base(cls).is_some() {
                 return false;
             }
             if cls.lookup("__getnewargs_ex__").is_some() || cls.lookup("__getnewargs__").is_some() {
@@ -95194,6 +95218,57 @@ pub(crate) fn str_result(r: Object) -> Result<Object, RuntimeError> {
 
 /// A `__repr__` result `r` as `repr(obj)` takes it: a string (a `str`
 /// subclass's instance as it is), or the protocol's `TypeError`.
+/// The built-in class on `cls`'s MRO whose instances hold state that the
+/// default reduction can't see (a lock, a context, a match): CPython's
+/// `object.__reduce_ex__` refuses one, as its C struct is larger than what
+/// a `__dict__` and slots account for.
+fn unreducible_base(cls: &TypeObject) -> Option<&'static str> {
+    cls.mro.borrow().iter().find_map(|class| {
+        let (module, name) = match class.name.as_str() {
+            "lock" => ("_thread", "_thread.lock"),
+            "RLock" => ("_thread", "_thread.RLock"),
+            "local" => ("_thread", "_thread._local"),
+            "Context" => ("contextvars", "_contextvars.Context"),
+            "ContextVar" => ("contextvars", "_contextvars.ContextVar"),
+            "SimpleQueue" => ("_queue", "_queue.SimpleQueue"),
+            "Match" => ("re", "re.Match"),
+            "ReferenceType" => ("weakref", "weakref.ReferenceType"),
+            _ => return None,
+        };
+        let dict = class.dict.borrow();
+        matches!(dict.get(&crate::object::StrKey("__module__")),
+            Some(Object::Str(found)) if found.as_ref() == module)
+        .then_some(name)
+    })
+}
+
+/// The type name of an object the default reduction refuses (see
+/// [`unreducible_base`]), one whose class brings its own `__getstate__`
+/// aside.
+fn unreducible(value: &Object) -> Option<String> {
+    match value {
+        Object::Module(_) | Object::Frame(_) | Object::Cell(_) | Object::MappingProxy(_) => {
+            Some(crate::builtins::class_of(value).name.clone())
+        }
+        Object::Instance(instance) => {
+            let class = instance.cls();
+            let base = unreducible_base(&class)?;
+            // (The class lookup skips `object`'s own entry.)
+            if matches!(class.lookup("__getstate__"), Some(found)
+                if !matches!(&found, Object::Builtin(b) if b.name.contains("getstate")))
+            {
+                return None;
+            }
+            Some(if class.mro.borrow().len() == 2 {
+                base.to_owned()
+            } else {
+                class.name.clone()
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn repr_result(r: Object) -> Result<Object, RuntimeError> {
     if str_like_object(&r) {
         return Ok(r);
@@ -112085,15 +112160,6 @@ pub(crate) fn setitem_delegate_shape(code: &CodeObject) -> Option<(u32, Option<u
     }
 }
 
-/// `CONVERT_VALUE` (`arg`'s low bits: `1` for `!s`, `2` for `!r`) of the
-/// value at `top`, in place, for the exact scalars and strings whose
-/// conversion runs no Python (an f-string's pieces): `false` touches
-/// nothing.
-///
-/// # Safety
-///
-/// `top` is an initialized slot nothing else reads while this runs.
-#[inline]
 /// The repr of a list (`[`, `]`) or tuple (`(`, `)`) of `items` when each is
 /// a plain scalar (`None`, `bool`, `int`, `float`, `str`), whose reprs run no
 /// Python: `None` for anything else.
@@ -112123,6 +112189,15 @@ fn scalar_seq_repr(items: &[Object], open: char, close: char) -> Option<String> 
     Some(out)
 }
 
+/// `CONVERT_VALUE` (`arg`'s low bits: `1` for `!s`, `2` for `!r`) of the
+/// value at `top`, in place, for the exact scalars and strings whose
+/// conversion runs no Python (an f-string's pieces): `false` touches
+/// nothing.
+///
+/// # Safety
+///
+/// `top` is an initialized slot nothing else reads while this runs.
+#[inline]
 pub(crate) unsafe fn convert_in_place(top: *mut Object, arg: u32) -> bool {
     // SAFETY: the caller's contract.
     let v = match (arg & 0x03, unsafe { &*top }) {
@@ -124221,6 +124296,7 @@ print(sliced('é😀z', 2))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = r#"import _pickle
+import io
 import pickle
 import struct
 import gc
@@ -124251,9 +124327,14 @@ for protocol in (0, 1, 2, 3, 4, 5):
 
 cycle = []
 cycle.append(cycle)
-assert attempt(cycle) is None, 'encoder check 29: attempt(cycle) is None'
-assert attempt(object()) is None, 'encoder check 30: attempt(object()) is None'
-assert attempt('\ud800') is None, "encoder check 31: attempt('\\ud800') is None"
+# A cycle, an object that needs a reduction and a lone surrogate match the
+# Python writer's bytes.
+def reference(value, protocol=5):
+    out = io.BytesIO()
+    pickle._Pickler(out, protocol).dump(value)
+    return out.getvalue()
+for value in (cycle, object(), '\ud800'):
+    assert attempt(value) == reference(value), 'encoder check 31: ' + ascii(value)
 assert attempt(None, 6) is None, 'encoder check 32: attempt(None, 6) is None'
 assert native([], _pickle.Pickler, 5, True, object()) is None, 'encoder check 33: native([], _pickle.Pickler, 5, True, object()) is None'
 assert native([], _pickle.Pickler, 5, object(), None) is None, 'encoder check 34: native([], _pickle.Pickler, 5, object(), None) is None'
@@ -124392,7 +124473,8 @@ shared = []
 back = native(pickle.dumps([shared, shared], protocol=5))[0]
 assert back[0] is back[1]
 shared.append(shared)
-assert native(pickle.dumps(shared, protocol=5)) is None
+back = native(pickle.dumps(shared, protocol=5))[0]
+assert len(back) == 1 and back[0] is back
 
 original_float = _pickle.Unpickler.dispatch[ord("G")]
 def changed_float(self):

@@ -1464,6 +1464,24 @@ pub(crate) fn intern_name(name: &str) -> Object {
     })
 }
 
+/// The pooled string of a literal's text, or a fresh one while the pool is
+/// in use or its thread is exiting.
+pub(crate) fn intern_static(text: &'static str) -> SharedStr {
+    INTERN_POOL
+        .try_with(|pool| {
+            let mut map = pool.try_borrow_mut().ok()?;
+            if let Some(existing) = map.get(text) {
+                return Some(existing.clone());
+            }
+            let fresh = SharedStr::from(text);
+            map.insert(fresh.clone());
+            Some(fresh)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| SharedStr::from(text))
+}
+
 /// [`intern_name`] for a code object's name, through a per-thread memo
 /// of recent names by the pooled name's address: the names a module's
 /// code objects share (`self`, `append`) skip the pool's hash and probe.
