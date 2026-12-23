@@ -13,7 +13,6 @@
 //!    pointer, returning 0 on success or a negative number to
 //!    signal a parse failure.
 
-use std::collections::HashMap;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::sync::Mutex;
@@ -23,11 +22,37 @@ use weavepy_vm::object::Object;
 
 use crate::object::PyObject;
 
+/// The items of `args`, a tuple of ours, as C stores them. They are
+/// references the tuple owns, so one read from it is valid for as long as
+/// the tuple is.
+///
+/// # Safety
+/// `args` must be a live object, which isn't written to while the slice is
+/// in use.
+unsafe fn tuple_slots<'a>(args: *mut PyObject) -> Option<&'a [*mut PyObject]> {
+    if unsafe { (*args).ob_type } != crate::types::PyTuple_Type.as_ptr()
+        || !crate::object::is_weavepy_owned(args)
+    {
+        return None;
+    }
+    let n = unsafe { (*(args as *const crate::layout::PyVarObject)).ob_size }.max(0) as usize;
+    let to = args as *const crate::layout::PyTupleObject;
+    let base = unsafe { ptr::addr_of!((*to).ob_item) } as *const *mut PyObject;
+    Some(unsafe { std::slice::from_raw_parts(base, n) })
+}
+
 /// Inspect a tuple `args` at index `i`. Returns null if out of
 /// bounds (callers report a TypeError).
 fn item_at(args: *mut PyObject, i: i32) -> *mut PyObject {
     if args.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(items) = unsafe { tuple_slots(args) } {
+        let item = items.get(i as usize).copied().unwrap_or(ptr::null_mut());
+        if !item.is_null() {
+            unsafe { crate::object::Py_IncRef(item) };
+        }
+        return item;
     }
     let obj = unsafe { crate::object::clone_object(args) };
     let item = match obj {
@@ -42,6 +67,9 @@ fn item_at(args: *mut PyObject, i: i32) -> *mut PyObject {
 fn args_len(args: *mut PyObject) -> i32 {
     if args.is_null() {
         return 0;
+    }
+    if let Some(items) = unsafe { tuple_slots(args) } {
+        return items.len() as i32;
     }
     match unsafe { crate::object::clone_object(args) } {
         Object::Tuple(items) => items.len() as i32,
@@ -274,7 +302,8 @@ static TETHER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 /// owner pointer → references owned *by* that owner's C lifetime.
 /// See [`_WeavePy_Arg_Tether`].
-static TETHERED: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+static TETHERED: Mutex<Option<weavepy_vm::fasthash::FxHashMap<usize, Vec<usize>>>> =
+    Mutex::new(None);
 
 /// Transfer ownership of one reference on `arg` to `owner`'s C lifetime
 /// (RFC 0047, wave 5). The parse loop fetches each argument with a new
@@ -299,11 +328,16 @@ pub unsafe extern "C" fn _WeavePy_Arg_Tether(owner: *mut PyObject, arg: *mut PyO
         unsafe { crate::object::Py_DecRef(arg) };
         return;
     }
+    // A tuple's own item needs no other reference.
+    if unsafe { tuple_slots(owner) }.is_some_and(|items| items.contains(&arg)) {
+        unsafe { crate::object::Py_DecRef(arg) };
+        return;
+    }
     let Ok(mut guard) = TETHERED.lock() else {
         return;
     };
     guard
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(Default::default)
         .entry(owner as usize)
         .or_default()
         .push(arg as usize);
@@ -314,10 +348,14 @@ pub unsafe extern "C" fn _WeavePy_Arg_Tether(owner: *mut PyObject, arg: *mut PyO
 /// mirror free paths). The entries are moved out before any decref runs
 /// — a decref can recurse into a free path, which would otherwise
 /// deadlock on the map's mutex.
+#[inline]
 pub(crate) fn drop_tethered(owner: *mut PyObject) {
-    if TETHER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+    if TETHER_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        drop_tethered_slow(owner);
     }
+}
+
+fn drop_tethered_slow(owner: *mut PyObject) {
     let taken = {
         let Ok(mut guard) = TETHERED.lock() else {
             return;

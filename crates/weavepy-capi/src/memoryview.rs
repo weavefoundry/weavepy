@@ -302,7 +302,7 @@ pub unsafe extern "C" fn PyMemoryView_FromObjectAndFlags(
                     (-min_off) as usize,
                 )
             };
-            if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+            if env_flag!("WEAVEPY_TRACE_BUF") {
                 eprintln!(
                     "[WEAVEPY_TRACE_BUF]   FromObject aliased mv format={format:?} itemsize={view_itemsize} ndim={ndim} len={view_len} region_len={region_len} start={start} suboffsets={has_sub}"
                 );
@@ -696,7 +696,7 @@ pub unsafe extern "C" fn PyMemoryView_GET_BUFFER(mv: *mut PyObject) -> *mut Py_b
     });
     let internal_ptr = Box::into_raw(internal);
     let internal_ref = unsafe { &mut *internal_ptr };
-    if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+    if env_flag!("WEAVEPY_TRACE_BUF") {
         eprintln!(
             "[WEAVEPY_TRACE_BUF]   GET_BUFFER mv format={:?} itemsize={itemsize} ndim={ndim} len={len}",
             view.format.borrow()

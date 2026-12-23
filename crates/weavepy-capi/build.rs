@@ -337,6 +337,18 @@ fn main() {
                     env_var: "WEAVEPY_CAPI_GREENLETCONSUMER_EXTENSION",
                 });
             }
+            // `_calls.c`: calls in every convention, and a type whose
+            // operators, attributes and iteration are C functions.
+            build_extension(ExtensionBuild {
+                cc: &cc,
+                include_dirs: &stock_inc,
+                out_dir: &out_dir,
+                target_os: &target_os,
+                suffix,
+                src: &workspace_root.join("tests/capi_ext/_calls.c"),
+                name: "_calls",
+                env_var: "WEAVEPY_CAPI_CALLS_EXTENSION",
+            });
             // `_testbuffer.c` — RFC 0066 WS1: CPython's own
             // `Modules/_testbuffer.c`, verbatim — the PEP 3118 spec
             // exporter (`ndarray` with the full PyBUF flag matrix incl.

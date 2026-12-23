@@ -124,6 +124,14 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
     if t == TypeId::of::<PyInstance>() {
         // SAFETY: `T` is `PyInstance` (the cast drops no metadata).
         let inst = unsafe { Arc::from_raw(Arc::into_raw(arc).cast::<PyInstance>()) };
+        let inst = if inst.c_body.is_set() {
+            match crate::types::keep_for_c(Rc::from_arc(inst)) {
+                Ok(()) => return,
+                Err(inst) => Rc::into_arc(inst),
+            }
+        } else {
+            inst
+        };
         // A natively served `datetime` value: back to its pool (see
         // `stdlib::datetime_native::recycle`). With no weak reference the
         // last owner is the only one who can reach the class.
@@ -1090,10 +1098,51 @@ pub fn queue_cext_dropped(obj: &Object) {
             | Object::Generator(_)
             | Object::Coroutine(_)
             | Object::AsyncGenerator(_)
-    ) {
+    ) || drop_shows_nothing(obj)
+    {
         return;
     }
     queue_parked_drop(obj);
+}
+
+/// Whether the container `obj` can go at once: whatever is in it is a
+/// number, a string or the like, with no finalizer and no weak reference,
+/// or is held elsewhere too and stays.
+fn drop_shows_nothing(obj: &Object) -> bool {
+    if crate::gil::free_threading_enabled() {
+        return false;
+    }
+    // (`n`: as many references as the container could have to one item.)
+    fn stays(o: &Object, n: usize) -> bool {
+        match o {
+            Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Complex(_)
+            | Object::Str(_)
+            | Object::WStr(_)
+            | Object::Bytes(_) => true,
+            Object::Instance(rc) => Rc::strong_count(rc) > n,
+            Object::Type(rc) => Rc::strong_count(rc) > n,
+            Object::Function(rc) => Rc::strong_count(rc) > n,
+            Object::List(rc) => Rc::strong_count(rc) > n,
+            Object::Dict(rc) => Rc::strong_count(rc) > n,
+            _ => false,
+        }
+    }
+    match obj {
+        Object::Tuple(t) => t.iter().all(|o| stays(o, t.len())),
+        Object::List(l) => l
+            .try_borrow()
+            .is_ok_and(|l| l.iter().all(|o| stays(o, l.len()))),
+        Object::Dict(d) => d.try_borrow().is_ok_and(|d| {
+            let n = 2 * d.len();
+            d.iter().all(|(k, v)| stays(&k.0, n) && stays(v, n))
+        }),
+        _ => false,
+    }
 }
 
 /// As [`queue_cext_dropped`] but with **no kind filter**. Native side exits

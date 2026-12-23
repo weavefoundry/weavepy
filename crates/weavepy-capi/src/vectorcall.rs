@@ -189,7 +189,7 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
 
     // 1) Try the type's vectorcall slot.
     let slot = unsafe { PyVectorcall_Function(callable) };
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let nkw = if kwnames.is_null() {
             0
         } else {
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
         crate::errors::set_type_error("PyObject_VectorcallDict: NULL callable");
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         eprintln!("[TRACE_VCDICT] kwdict_null={}", kwdict.is_null());
     }
     let nargs = (nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET) as usize;
@@ -274,7 +274,7 @@ pub unsafe extern "C" fn PyVectorcall_Call(
         crate::errors::set_type_error("PyVectorcall_Call: NULL callable");
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         eprintln!("[TRACE_PYVCALL] kw_null={}", kw.is_null());
     }
     let func = unsafe { instance_vectorcall_func(callable) };
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     if method.is_null() {
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let mname = match unsafe { crate::object::clone_object(name) } {
             Object::Str(s) => s.to_string(),
             other => format!("{other:?}"),
@@ -330,7 +330,7 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
             );
         }
     }
-    let dbg = std::env::var_os("WEAVEPY_VCM_DBG").is_some();
+    let dbg = env_flag!("WEAVEPY_VCM_DBG");
     if dbg {
         let mname = match unsafe { crate::object::clone_object(name) } {
             Object::Str(s) => s.to_string(),

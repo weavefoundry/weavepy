@@ -221,7 +221,7 @@ pub fn load_extension_module(
         })));
     }
 
-    let trace_loader = std::env::var_os("WEAVEPY_TRACE_LOADER").is_some();
+    let trace_loader = env_flag!("WEAVEPY_TRACE_LOADER");
     if trace_loader {
         eprintln!("[LOADER] dlopen path={path:?} module={module_name}");
     }

@@ -112,6 +112,7 @@ pub unsafe extern "C" fn PyCapsule_New(
             obj: Object::None,
             user_data,
             destructor,
+            home: None,
         },
     });
     let raw = Box::into_raw(bx) as *mut PyObject;

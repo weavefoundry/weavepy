@@ -4806,7 +4806,9 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
         }
         Object::Code(c) => code_synthetic_attr(c, name),
         Object::Builtin(b) => match name {
-            "__name__" | "__qualname__" => Some(Object::from_static(b.name)),
+            "__name__" | "__qualname__" => {
+                Some(Object::from_static(crate::builtin_display_name(b.name)))
+            }
             // Mirror the LOAD_ATTR fast path (`Vm::load_attr`): a native
             // module's functions report their module (`os.getpid.__module__
             // == "os"`), falling back to `"builtins"` for un-attributed
@@ -4830,7 +4832,7 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                     let cls = class_of(&bm.receiver);
                     let mro: Vec<Rc<crate::types::TypeObject>> = cls.mro.borrow().clone();
                     let method_name = match &bm.function {
-                        Object::Builtin(b) => b.name,
+                        Object::Builtin(b) => crate::builtin_display_name(b.name),
                         _ => return None,
                     };
                     let key = DictKey(Object::from_static(method_name));
@@ -4845,7 +4847,9 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
             }
             "__name__" => match &bm.function {
                 Object::Function(f) => Some(Object::from_str(f.name.clone())),
-                Object::Builtin(b) => Some(Object::from_static(b.name)),
+                Object::Builtin(b) => {
+                    Some(Object::from_static(crate::builtin_display_name(b.name)))
+                }
                 _ => None,
             },
             "__code__" => match &bm.function {
@@ -11820,7 +11824,7 @@ fn pow_simple(base: &Object, exp: &Object) -> Result<Object, RuntimeError> {
             }
         }
         _ => Err(type_error(format!(
-            "unsupported operand type(s) for pow(): '{}' and '{}'",
+            "unsupported operand type(s) for ** or pow(): '{}' and '{}'",
             base.type_name(),
             exp.type_name()
         ))),

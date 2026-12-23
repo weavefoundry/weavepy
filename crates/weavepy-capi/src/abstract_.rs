@@ -107,7 +107,7 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
         }) {
             Some(Ok(s)) => return crate::object::into_owned(Object::from_str(s)),
             Some(Err(e)) => {
-                if std::env::var_os("WEAVEPY_TRACE_REPRERR").is_some() {
+                if env_flag!("WEAVEPY_TRACE_REPRERR") {
                     if let Object::Instance(i) = &obj {
                         let r = i.cls().lookup("__repr__");
                         eprintln!(
@@ -383,7 +383,7 @@ pub unsafe extern "C" fn PyObject_GetAttrString(
 }
 
 fn trace_resolved(key: &str, v: &Object) {
-    if std::env::var_os("WEAVEPY_TRACE_GETATTR").is_none() {
+    if !env_flag!("WEAVEPY_TRACE_GETATTR") {
         return;
     }
     let detail = match v {
@@ -399,7 +399,7 @@ fn trace_resolved(key: &str, v: &Object) {
 
 fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
     let obj = unsafe { crate::object::clone_object(o) };
-    if std::env::var_os("WEAVEPY_TRACE_GETATTR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_GETATTR") {
         let extra = match &obj {
             Object::Type(t) => {
                 let has = t.lookup(key).is_some();
@@ -886,7 +886,7 @@ unsafe fn sync_arg_container_sizes(args: *mut PyObject) {
     if args.is_null() {
         return;
     }
-    let trace = std::env::var_os("WEAVEPY_TRACE_SETSEED").is_some();
+    let trace = env_flag!("WEAVEPY_TRACE_SETSEED");
     match unsafe { crate::object::clone_object(args) } {
         Object::Tuple(items) => {
             if trace {
@@ -1007,7 +1007,7 @@ pub unsafe extern "C" fn PyObject_Call(
         }
     };
 
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let keys: Vec<&str> = kwarg_pairs.iter().map(|(k, _)| k.as_str()).collect();
         eprintln!(
             "[TRACE_CALL] target={} name={} nargs={} kwargs={:?} (kwptr_null={})",
@@ -1153,7 +1153,7 @@ fn invoke_callable(
             if let Some(call) = attr_lookup(&other, "__call__") {
                 invoke_callable_inner(call, args, kwargs)
             } else {
-                if std::env::var_os("WEAVEPY_TRACE_NOTCALL").is_some() {
+                if env_flag!("WEAVEPY_TRACE_NOTCALL") {
                     eprintln!(
                         "[NOTCALL] capi invoke_callable {} nargs={}\n{}",
                         type_name(&other),
@@ -1658,7 +1658,7 @@ pub unsafe extern "C" fn PyObject_RichCompare(
         crate::errors::set_type_error("bad argument to internal function");
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+    if env_flag!("WEAVEPY_CMP_BT") {
         let oa = unsafe { crate::object::clone_object(a) };
         let ob = unsafe { crate::object::clone_object(b) };
         let na = type_name(&oa);
@@ -1711,7 +1711,7 @@ pub unsafe extern "C" fn PyObject_RichCompare(
             5 => ">=",
             _ => "compare",
         };
-        if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+        if env_flag!("WEAVEPY_CMP_BT") {
             eprintln!(
                 "[CMP_BT] '{}' between '{}' and '{}'\n{:?}",
                 sym,
@@ -1994,7 +1994,7 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
     let _wpg = WpDepthGuard::enter("PyObject_RichCompareBool", a, b);
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
-    let _cmp_trace = std::env::var_os("WEAVEPY_TRACE_CMP").is_some();
+    let _cmp_trace = env_flag!("WEAVEPY_TRACE_CMP");
     if _cmp_trace {
         eprintln!(
             "[CMP] op={} a={:?}<{}> b={:?}<{}> a_id=0x{:x} b_id=0x{:x}",
@@ -2007,7 +2007,7 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
             b as usize,
         );
     }
-    if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+    if env_flag!("WEAVEPY_CMP_BT") {
         let na = type_name(&oa);
         let nb = type_name(&ob);
         if (na == "NoneType" || nb == "NoneType") && (na != nb) {
@@ -2250,7 +2250,7 @@ pub unsafe extern "C" fn PyObject_Length(o: *mut PyObject) -> PySsizeT {
     if let Some(n) = sequence_len(&obj) {
         return n;
     }
-    if std::env::var_os("WEAVEPY_LEN_DBG").is_some() {
+    if env_flag!("WEAVEPY_LEN_DBG") {
         eprintln!(
             "[LEN_DBG] PyObject_Length o={:p} obj_variant={} weavepy_owned={} mirror={}",
             o,
@@ -2605,6 +2605,12 @@ pub unsafe extern "C" fn PyObject_GetIter(o: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyIter_Next(it: *mut PyObject) -> *mut PyObject {
     if it.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(v) = unsafe { crate::object::own_iterator_step(it) } {
+        return crate::object::into_owned(v);
+    }
+    if let Some(item) = unsafe { crate::dunder_shim::static_next(it) } {
+        return item;
     }
     let obj = unsafe { crate::object::clone_object(it) };
     let r = crate::interp::with_interp_mut(|interp| interp.iter_next_object(obj));
@@ -2984,7 +2990,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
     } else {
         slot_b_raw
     };
-    if std::env::var_os("WEAVEPY_SLOTDBG").is_some() {
+    if env_flag!("WEAVEPY_SLOTDBG") {
         let nsa = unsafe { number_suite(a) };
         let base_a = unsafe {
             let tf = ta as *mut crate::layout::PyTypeObjectFull;
@@ -3473,7 +3479,7 @@ pub unsafe extern "C" fn PyNumber_Long(o: *mut PyObject) -> *mut PyObject {
                     return result;
                 }
             }
-            if std::env::var_os("WEAVEPY_DEBUG_INT").is_some() {
+            if env_flag!("WEAVEPY_DEBUG_INT") {
                 eprintln!(
                     "[PyNumber_Long] cannot convert to int: type={} debug={:?}",
                     other.type_name(),

@@ -768,7 +768,11 @@ impl fmt::Debug for Object {
             }
             Object::Range(r) => write!(f, "range({}, {}, {})", r.start, r.stop, r.step),
             Object::Function(func) => write!(f, "<function {}>", func.name),
-            Object::Builtin(b) => write!(f, "<built-in function {}>", b.name),
+            Object::Builtin(b) => write!(
+                f,
+                "<built-in function {}>",
+                crate::builtin_display_name(b.name)
+            ),
             Object::BoundMethod(bm) => write!(f, "<bound method {:?}>", bm.function),
             Object::Code(c) => write!(f, "<code object {}>", c.name),
             Object::Cell(c) => f.debug_tuple("Cell").field(&c.borrow()).finish(),
@@ -16363,10 +16367,16 @@ impl Object {
                             meta.name, meta.objclass.name
                         ),
                         DescrKind::StaticBuiltin => {
-                            format!("<built-in function {}>", b.name)
+                            format!(
+                                "<built-in function {}>",
+                                crate::builtin_display_name(b.name)
+                            )
                         }
                     },
-                    None => format!("<built-in function {}>", b.name),
+                    None => format!(
+                        "<built-in function {}>",
+                        crate::builtin_display_name(b.name)
+                    ),
                 }
             }
             // CPython `method_repr`: `<bound method qualname of repr(self)>`.
@@ -16387,8 +16397,8 @@ impl Object {
                     Object::Builtin(b) => {
                         return format!(
                             "<built-in method {} of {} object at 0x{:x}>",
-                            b.name,
-                            bm.receiver.type_name(),
+                            crate::builtin_display_name(b.name),
+                            bm.receiver.type_name_owned(),
                             crate::builtins::object_identity(&bm.receiver)
                         )
                     }

@@ -306,13 +306,13 @@ pub unsafe extern "C" fn PyUnicode_GetLength(o: *mut PyObject) -> PySsizeT {
     match unsafe { crate::object::clone_object_value(o) } {
         Object::Str(s) => {
             let n = s.chars().count() as PySsizeT;
-            if std::env::var_os("WEAVEPY_TRACE_UCS4").is_some() {
+            if env_flag!("WEAVEPY_TRACE_UCS4") {
                 eprintln!("[UCS4] GetLength({o:p}) = {n} value={s:?}");
             }
             n
         }
         other => {
-            if std::env::var_os("WEAVEPY_TRACE_UCS4").is_some() {
+            if env_flag!("WEAVEPY_TRACE_UCS4") {
                 eprintln!("[UCS4] GetLength({o:p}) NOT-STR kind={}", other.type_name());
             }
             crate::errors::set_type_error("expected str");

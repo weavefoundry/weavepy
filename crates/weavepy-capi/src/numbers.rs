@@ -350,13 +350,16 @@ pub unsafe extern "C" fn PyLong_AsLong(o: *mut PyObject) -> i64 {
         crate::errors::set_type_error("PyLong_AsLong: NULL");
         return -1;
     }
+    if let Some(i) = unsafe { small_long(o) } {
+        return i;
+    }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => i,
         Object::Bool(b) => i64::from(b),
         Object::Long(big) => match big.to_i64() {
             Some(v) => v,
             None => {
-                if std::env::var_os("WEAVEPY_TRACE_OVERFLOW").is_some() {
+                if env_flag!("WEAVEPY_TRACE_OVERFLOW") {
                     eprintln!(
                         "[WEAVEPY_TRACE_OVERFLOW] PyLong_AsLong overflow on value with {} bits\n{}",
                         big.bits(),
@@ -395,6 +398,9 @@ pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: *mut PyObject) -> u64 {
     if o.is_null() {
         crate::errors::set_type_error("PyLong_AsUnsignedLong: NULL");
         return u64::MAX;
+    }
+    if let Some(i @ 0..) = unsafe { small_long(o) } {
+        return i as u64;
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => {
@@ -498,6 +504,9 @@ pub unsafe extern "C" fn PyLong_AsDouble(o: *mut PyObject) -> f64 {
         crate::errors::set_type_error("PyLong_AsDouble: NULL");
         return -1.0;
     }
+    if let Some(i) = unsafe { small_long(o) } {
+        return i as f64;
+    }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => i as f64,
         // CPython raises OverflowError past the finite double range —
@@ -546,6 +555,9 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: *mut PyObject, overflow: *m
     if o.is_null() {
         crate::errors::set_type_error("PyLong_AsLongAndOverflow: NULL");
         return -1;
+    }
+    if let Some(i) = unsafe { small_long(o) } {
+        return i;
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => i,
@@ -794,11 +806,51 @@ pub(crate) fn checked_big_to_double(big: &num_bigint::BigInt) -> Option<f64> {
     }
 }
 
+/// The value of `o`, an exact `int` of one or two digits, read off its body.
+///
+/// # Safety
+/// `o` must be live.
+#[inline]
+unsafe fn small_long(o: *mut PyObject) -> Option<i64> {
+    use crate::layout;
+    if !std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyLong_Type.as_ptr()) {
+        return None;
+    }
+    let lo = o as *const layout::PyLongObject;
+    let tag = unsafe { (*lo).long_value.lv_tag };
+    let digits = unsafe { ptr::addr_of!((*lo).long_value.ob_digit) } as *const layout::digit;
+    let magnitude = match tag >> layout::PYLONG_NON_SIZE_BITS {
+        0 | 1 => i64::from(unsafe { *digits }),
+        2 => {
+            i64::from(unsafe { *digits })
+                | (i64::from(unsafe { *digits.add(1) }) << layout::PYLONG_SHIFT)
+        }
+        _ => return None,
+    };
+    Some(magnitude * (1 - (tag & 3) as i64))
+}
+
+/// The value of `o`, an exact `float`.
+///
+/// # Safety
+/// `o` must be live.
+#[inline]
+unsafe fn exact_double(o: *mut PyObject) -> Option<f64> {
+    std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyFloat_Type.as_ptr())
+        .then(|| unsafe { (*(o as *const crate::layout::PyFloatObject)).ob_fval })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: *mut PyObject) -> f64 {
     if o.is_null() {
         crate::errors::set_type_error("PyFloat_AsDouble: NULL");
         return -1.0;
+    }
+    if let Some(f) = unsafe { exact_double(o) } {
+        return f;
+    }
+    if let Some(i) = unsafe { small_long(o) } {
+        return i as f64;
     }
     match unsafe { crate::object::clone_object(o) } {
         // Strip any WeavePy NaN identity tag: C consumers (numpy array
@@ -812,7 +864,7 @@ pub unsafe extern "C" fn PyFloat_AsDouble(o: *mut PyObject) -> f64 {
             FloatProtocol::Value(v) => weavepy_vm::object::untag_nan(v),
             FloatProtocol::Raised => -1.0,
             FloatProtocol::NoProtocol => {
-                if std::env::var_os("WEAVEPY_TRACE_CONV").is_some() {
+                if env_flag!("WEAVEPY_TRACE_CONV") {
                     let owned = crate::object::is_weavepy_owned(o);
                     let variant = format!("{other:?}");
                     let short: String = variant.chars().take(80).collect();

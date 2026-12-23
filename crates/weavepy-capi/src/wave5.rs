@@ -371,7 +371,7 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevelObject(
             return ptr::null_mut();
         }
     };
-    let trace_imp = std::env::var_os("WEAVEPY_TRACE_IMPORT").is_some();
+    let trace_imp = env_flag!("WEAVEPY_TRACE_IMPORT");
     if trace_imp {
         let fl = if fromlist.is_null() {
             "<none>".to_string()

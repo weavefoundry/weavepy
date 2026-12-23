@@ -133,7 +133,7 @@ pub fn clear_thread_local() {
 /// previously-pending error.
 pub fn set_pending(ty: Option<Rc<TypeObject>>, value: Object) {
     let inst = exception_instance(ty, value);
-    if std::env::var_os("WEAVEPY_TRACE_RAISE").is_some() {
+    if env_flag!("WEAVEPY_TRACE_RAISE") {
         let name = match &inst {
             Object::Instance(i) => i.cls().name.clone(),
             _ => String::new(),
@@ -151,7 +151,10 @@ pub fn set_pending(ty: Option<Rc<TypeObject>>, value: Object) {
     // trace above this covers ValueError/TypeError/etc., which is how we locate
     // the C-API primitive that raises inside a compiled Cython call (e.g. a
     // spurious ValueError swallowed by `guess_datetime_format`'s `except`).
-    if let Some(needle) = std::env::var_os("WEAVEPY_TRACE_RAISE_ANY") {
+    if let Some(needle) = env_flag!("WEAVEPY_TRACE_RAISE_ANY")
+        .then(|| std::env::var_os("WEAVEPY_TRACE_RAISE_ANY"))
+        .flatten()
+    {
         let name = match &inst {
             Object::Instance(i) => i.cls().name.clone(),
             other => other.type_name_owned(),
@@ -381,7 +384,10 @@ pub fn set_type_error(msg: impl Into<String>) {
     // Diagnostic: when `WEAVEPY_TRACE_TYPEERR` is a substring of the message,
     // dump the Rust backtrace so we can see which C-API entry a C extension
     // called. Gated + off by default; costs nothing in the common path.
-    if let Some(needle) = std::env::var_os("WEAVEPY_TRACE_TYPEERR") {
+    if let Some(needle) = env_flag!("WEAVEPY_TRACE_TYPEERR")
+        .then(|| std::env::var_os("WEAVEPY_TRACE_TYPEERR"))
+        .flatten()
+    {
         if let Some(needle) = needle.to_str() {
             if !needle.is_empty() && msg.contains(needle) {
                 eprintln!(

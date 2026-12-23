@@ -176,7 +176,7 @@ fn fwd_call(
     args: &[Object],
     kwargs: &[(String, Object)],
 ) -> Result<Object, RuntimeError> {
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let keys: Vec<&str> = kwargs.iter().map(|(k, _)| k.as_str()).collect();
         eprintln!("[TRACE_FWDCALL] nargs={} kwargs={:?}", args.len(), keys);
     }

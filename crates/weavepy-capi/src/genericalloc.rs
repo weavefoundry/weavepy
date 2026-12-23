@@ -50,9 +50,13 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         crate::errors::set_runtime_error("PyType_GenericAlloc: NULL type");
         return ptr::null_mut();
     }
+    use crate::types::tyflag;
+    if crate::types::type_flags(ty).0 & tyflag::ALLOC_INLINE != 0 {
+        return inline_alloc(ty, nitems);
+    }
     crate::interp::ensure_initialised();
 
-    if std::env::var_os("WEAVEPY_TRACE_CTOR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CTOR") {
         eprintln!(
             "[CTOR] genericalloc name={} ty={:p} inline={} readied={} basicsize={} nitems={}",
             crate::types::ctor_trace_name(ty),
@@ -132,13 +136,11 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     // misclassified as a mirror by the type-keyed `is_mirror`. The zeroed
     // body reads as a safe empty container until initialised.
     if crate::types::is_inline_instance_type(ty) || crate::types::is_container_body_type(ty) {
-        let body = crate::instance::make_inline_instance(ty, nitems);
-        if body.is_null() {
-            crate::errors::set_runtime_error("PyType_GenericAlloc: type is not bridged");
-            return ptr::null_mut();
+        // (Every question above is about the type, which stays as it is.)
+        if !env_flag!("WEAVEPY_TRACE_CTOR") {
+            crate::types::note_type_flag(ty, tyflag::ALLOC_INLINE);
         }
-        unsafe { crate::object::Py_IncRef(ty as *mut PyObject) };
-        return body;
+        return inline_alloc(ty, nitems);
     }
 
     let basicsize = unsafe { (*ty).tp_basicsize };
@@ -235,6 +237,17 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         }
     }
     raw as *mut PyObject
+}
+
+/// An instance of `ty` with an inline body, its first reference C's.
+fn inline_alloc(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyObject {
+    let body = crate::instance::make_inline_instance(ty, nitems);
+    if body.is_null() {
+        crate::errors::set_runtime_error("PyType_GenericAlloc: type is not bridged");
+        return ptr::null_mut();
+    }
+    unsafe { crate::object::Py_IncRef(ty as *mut PyObject) };
+    body
 }
 
 /// True iff instances of `ty` are *type objects*: `ty` is `type` itself

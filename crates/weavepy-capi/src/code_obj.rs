@@ -464,7 +464,7 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
     funcname: *const c_char,
     firstlineno: c_int,
 ) -> *mut PyObject {
-    if std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_NULL") {
         let fname = if funcname.is_null() {
             "<null>".to_string()
         } else {

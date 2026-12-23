@@ -11353,6 +11353,41 @@ branch and pull request.
     the cycles are 1.40 times as many (measured before this batch, on a
     build without profile-guided optimization): the code each call touches
     doesn't fit the second-level cache as CPython's does.
+  - Batch 138 (2026-12-22) makes C extensions fast. An extension built
+    against CPython's headers reads WeavePy's objects through copies in
+    CPython's layout, and most calls used to cost 10 to 40 times what
+    CPython spends on them. Each question the bridge asks about a pointer
+    (is it ours, what is its type like) went through a lock and a hashed
+    table; those are now a few loads. Over 66 kinds of call, the median
+    falls from 24 times CPython's instructions to 4.5 times.
+  - An extension's functions, methods, and slots are called from compiled
+    code, where one such call used to leave the loop around it to the
+    interpreter. `f(x)` of a one-argument function takes 1,450 instructions
+    where it took 8,150 (CPython takes 330), a three-argument
+    `PyArg_ParseTuple` call 4,820 where it took 36,800 (1,190), and one that
+    raises 8,180 where it took 23,300 (1,720).
+  - A type's operators, subscripts, comparisons, `len()`, truth, `hash()`,
+    `float()`, iteration, and constructor go straight to its C slots.
+    `v + w` takes 3,570 instructions where it took 30,800 (530), `v == w`
+    1,450 where it took 10,900 (300), `v[0]` 1,840 where it took 15,200
+    (380), `Vec(1.0, 2.0)` 7,930 where it took 56,200 (1,190), and a loop
+    over 20 items of a C iterator 27,600 where it took 209,000 (4,070).
+  - The C copy of a list or dictionary of numbers and strings is kept after
+    the call and checked at the next one, not made again. Summing a
+    20-item list in C takes 3,980 instructions where it took 68,700
+    (1,090), and `PyDict_Next` over a dictionary 8,870 where it took
+    241,000 (1,860).
+  - Seven old faults are fixed. C code reading an int's digits directly saw
+    one wider than 128 bits cut to its low 128 (`2**128` read as 0). An
+    extension's function named like a built-in (`iter`, `len`) could run the
+    built-in in its place. An unbound method or slot called on an object of
+    another type (`Vec.norm(5)`) read that object as if it were a `Vec`; it
+    raises `TypeError` now. An object passed to an extension, alone or
+    inside a tuple, could stay alive until the program ended, and a value C
+    code deleted from a dictionary stayed alive with the dictionary. Error
+    messages showed an internal prefix before a function's name. And `x **
+    y` between types that don't support it names `** or pow()`, as CPython
+    does.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

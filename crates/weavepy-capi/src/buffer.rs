@@ -173,7 +173,7 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         return -1;
     }
     unsafe { *view = Py_buffer::zeroed() };
-    let trace = std::env::var_os("WEAVEPY_TRACE_BUF").is_some();
+    let trace = env_flag!("WEAVEPY_TRACE_BUF");
     if trace {
         let tn = unsafe {
             let ty = (*exporter).ob_type as *mut crate::layout::PyTypeObjectFull;
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut Py_buffer) {
     if exporter.is_null() {
         return;
     }
-    if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+    if env_flag!("WEAVEPY_TRACE_BUF") {
         eprintln!(
             "[WEAVEPY_TRACE_BUF] Release exp={exporter:p} ndim={} buf={:p}",
             v.ndim, v.buf,

@@ -175,6 +175,17 @@ pub fn module_of(obj: &Object) -> Option<&'static str> {
     BUILTIN_MODULE.read().get(&k).copied()
 }
 
+/// The name an extension's function is shown by in an error: its class and
+/// name for a method, its module and name for a module's function.
+pub fn qualified_name_of(b: &crate::object::BuiltinFn) -> Option<String> {
+    let k = std::ptr::from_ref(b).cast::<()>() as usize;
+    if let Some(m) = DESCR_META.read().get(&k) {
+        return Some(m.qualname.clone());
+    }
+    let module = *BUILTIN_MODULE.read().get(&k)?;
+    Some(format!("{module}.{}", crate::builtin_display_name(b.name)))
+}
+
 /// As [`module_of`] but keyed directly off a `BuiltinFn` handle — used by the
 /// dispatch loop's by-name builtin fast-paths to tell a real `builtins`
 /// function apart from a same-named accelerator (e.g. `_operator.pow` must

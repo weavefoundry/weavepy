@@ -10,6 +10,7 @@ use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::sync::Mutex;
 use weavepy_vm::fasthash::FxHashMap;
+use weavepy_vm::shared_value::SharedStr;
 use weavepy_vm::sync::Rc;
 use weavepy_vm::sync::RefCell;
 
@@ -67,44 +68,131 @@ static BORROWED_ITEM_CACHE: Mutex<Option<FxHashMap<usize, FxHashMap<isize, usize
 /// Process-global for the same cross-thread reasons as
 /// [`BORROWED_ITEM_CACHE`]; the box pointer is stored as `usize`.
 /// Two-level (dict → key → box) for the same O(1)-eviction reason.
-static DICT_BOX_CACHE: Mutex<Option<FxHashMap<usize, FxHashMap<String, (usize, Object)>>>> =
-    Mutex::new(None);
+static DICT_BOX_CACHE: Mutex<Option<FxHashMap<usize, DictBoxes>>> = Mutex::new(None);
 
-/// A stable cache key for a dict key object (matches `==`-equal keys, the
-/// dict contract numpy relies on for string / int / DType-class keys).
-pub(crate) fn dict_key_id(key: &Object) -> String {
+/// One dict's pinned boxes.
+#[derive(Default)]
+struct DictBoxes {
+    entries: FxHashMap<KeyId, EntryBoxes>,
+    /// One of them stands for something other than a plain value (see
+    /// [`is_plain`]), or did.
+    live: bool,
+}
+
+/// The boxes pinned for a dict's entry, that of its value and (for
+/// `PyDict_Next`) of its key: each with the native value it was minted from.
+#[derive(Default)]
+struct EntryBoxes {
+    value: Option<(usize, Object)>,
+    key: Option<(usize, Object)>,
+}
+
+/// Which of an entry's two boxes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Value,
+    Key,
+}
+
+impl EntryBoxes {
+    fn side(&mut self, side: Side) -> &mut Option<(usize, Object)> {
+        match side {
+            Side::Value => &mut self.value,
+            Side::Key => &mut self.key,
+        }
+    }
+}
+
+/// Whether `o` is a value whose release no program can observe, and that
+/// refers to no other object.
+fn is_plain(o: &Object) -> bool {
+    matches!(
+        o,
+        Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Complex(_)
+            | Object::Str(_)
+            | Object::WStr(_)
+            | Object::Bytes(_)
+    )
+}
+
+/// How many entries of the dict mirror `dict` have pinned boxes, if every
+/// box that belongs to it is of a plain value.
+pub(crate) fn plain_dict_boxes(dict: *mut PyObject) -> Option<usize> {
+    let key = dict as usize;
+    if !CACHE_OWNERS.contains(key) {
+        return Some(0);
+    }
+    if let Some(items) = BORROWED_ITEM_CACHE.lock().ok()?.as_ref() {
+        if items.contains_key(&key) {
+            return None;
+        }
+    }
+    let g = DICT_BOX_CACHE.lock().ok()?;
+    let boxes = g.as_ref()?.get(&key)?;
+    (!boxes.live).then_some(boxes.entries.len())
+}
+
+/// The containers that have an entry in [`BORROWED_ITEM_CACHE`] or
+/// [`DICT_BOX_CACHE`], so that freeing any other object asks neither.
+static CACHE_OWNERS: crate::ptrset::PtrBits = crate::ptrset::PtrBits::new();
+
+/// A dict entry's key as the box cache knows it: equal for `==`-equal
+/// keys, the dict contract numpy relies on for string, int and DType-class
+/// keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KeyId {
+    Str(SharedStr),
+    /// Python dict keys unify across the numeric tower (`d[2]`, `d[2.0]`,
+    /// and `d[True]`/`d[1]` all address one slot), so the borrowed-box
+    /// cache must too: pandas' `index.pyx` builds a position dict with an
+    /// `int` key and reads it back with the equal `float`, and two ids
+    /// would pin two diverging mirrors of the same list value.
+    Int(i64),
+    /// An integer past `i64` (or the equal float), as its digits.
+    Digits(String),
+    /// A foreign key is identified by its C pointer. Calling `.repr()`
+    /// here would re-enter the C side (`fwd_repr`, `PyObject_Repr`, the
+    /// type's `tp_repr`) while a `PyDict_GetItem` C frame is already
+    /// live, and when the resolved slot is our own `synth_tp_repr`
+    /// VM-forwarding bridge the round trip never terminates (numpy's
+    /// `discover_dtype_from_pyobject` keys its cache dict by *type
+    /// object*, which crashed `np.asarray(memoryview(...))` with a stack
+    /// overflow). Identity keying matches dict semantics for type
+    /// objects and any other foreign key that hashes by pointer.
+    Foreign(usize),
+    /// Any other key, by its text.
+    Repr(String),
+}
+
+/// `key`'s [`KeyId`].
+pub(crate) fn dict_key_id(key: &Object) -> KeyId {
     match key {
-        Object::Str(s) => format!("s\0{s}"),
-        // Python dict keys unify across the numeric tower (`d[2]`,
-        // `d[2.0]`, and `d[True]`/`d[1]` all address one slot), so the
-        // borrowed-box cache must too: pandas' `index.pyx` builds a
-        // position dict with an `int` key and reads it back with the
-        // equal `float` — two ids would pin two diverging mirrors of the
-        // same list value. Canonical form: the integer's decimal digits.
-        Object::Bool(b) => format!("i\0{}", i64::from(*b)),
-        Object::Int(_) | Object::Long(_) => format!("i\0{}", key.to_str()),
-        // An integral float shares the slot of the equal int; `{:.0}`
-        // prints the exact integer value of any integral f64 (they are
-        // all exactly representable), matching the int/Long rendering.
-        // Normalise `-0.0` to `0` (equal and hash-equal to `0`).
-        Object::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-            if *f == 0.0 {
-                "i\x000".to_owned()
-            } else {
-                format!("i\0{f:.0}")
+        Object::Str(s) => KeyId::Str(s.clone()),
+        Object::Bool(b) => KeyId::Int(i64::from(*b)),
+        Object::Int(i) => KeyId::Int(*i),
+        Object::Long(_) => {
+            let digits = key.to_str();
+            match digits.parse() {
+                Ok(i) => KeyId::Int(i),
+                Err(_) => KeyId::Digits(digits),
             }
         }
-        // A foreign key is identified by its C pointer. Calling `.repr()`
-        // here would re-enter the C side (`fwd_repr` → `PyObject_Repr` →
-        // the type's `tp_repr`) while a `PyDict_GetItem` C frame is already
-        // live — and when the resolved slot is our own `synth_tp_repr`
-        // VM-forwarding bridge the round trip never terminates (numpy's
-        // `discover_dtype_from_pyobject` keys its cache dict by *type
-        // object*, which crashed `np.asarray(memoryview(...))` with a stack
-        // overflow). Identity keying matches dict semantics for type
-        // objects and any other foreign key that hashes by pointer.
-        Object::Foreign(soul) => format!("f\0{:x}", soul.ptr),
-        other => format!("r\0{}", other.repr()),
+        // An integral float shares the slot of the equal int (the range
+        // is `i64`'s, whose upper end no float reaches from below).
+        Object::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+            if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(f) {
+                KeyId::Int(*f as i64)
+            } else {
+                KeyId::Digits(format!("{f:.0}"))
+            }
+        }
+        Object::Foreign(soul) => KeyId::Foreign(soul.ptr as usize),
+        other => KeyId::Repr(other.repr()),
     }
 }
 
@@ -115,44 +203,75 @@ pub(crate) fn dict_key_id(key: &Object) -> String {
 /// whether the slot still holds the same value (see [`dict_borrowed_box`]).
 pub(crate) fn dict_retain_value(
     dict: *mut PyObject,
-    key: String,
+    key: KeyId,
     value: *mut PyObject,
     value_obj: Object,
 ) {
     if value.is_null() {
         return;
     }
+    // An immortal box needs no pin; one that stood here before it has to go.
+    if crate::object::is_immortal_refcnt(unsafe { (*value).ob_refcnt }) {
+        dict_forget_value(dict, key);
+        return;
+    }
+    dict_retain_box(dict, key, Side::Value, value, value_obj);
+}
+
+/// [`dict_retain_value`] of either of an entry's boxes.
+fn dict_retain_box(
+    dict: *mut PyObject,
+    key: KeyId,
+    side: Side,
+    value: *mut PyObject,
+    value_obj: Object,
+) {
     unsafe { crate::object::Py_IncRef(value) };
+    CACHE_OWNERS.insert(dict as usize);
     let old = DICT_BOX_CACHE.lock().ok().and_then(|mut g| {
-        g.get_or_insert_with(FxHashMap::default)
+        let boxes = g
+            .get_or_insert_with(FxHashMap::default)
             .entry(dict as usize)
+            .or_default();
+        boxes.live |= !is_plain(&value_obj);
+        boxes
+            .entries
+            .entry(key)
             .or_default()
-            .insert(key, (value as usize, value_obj))
+            .side(side)
+            .replace((value as usize, value_obj))
     });
+    // (The same pointer stored again undoes the extra reference.)
     if let Some((old, _)) = old {
-        let old = old as *mut PyObject;
-        if old != value {
-            unsafe { crate::object::Py_DecRef(old) };
-        } else {
-            // Same pointer re-stored: undo the extra incref.
-            unsafe { crate::object::Py_DecRef(value) };
-        }
+        unsafe { crate::object::Py_DecRef(old as *mut PyObject) };
     }
 }
 
-/// The canonical value box for `dict[key]`, if one was stored through a
-/// C setter and is still live, paired with the native [`Object`] it was
-/// minted from. A *borrowed* reference (not incref'd).
-fn dict_cached_value(dict: *mut PyObject, key: &str) -> Option<(*mut PyObject, Object)> {
-    DICT_BOX_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .and_then(|m| m.get(&(dict as usize)))
-                .and_then(|slots| slots.get(key).cloned())
-        })
-        .map(|(p, obj)| (p as *mut PyObject, obj))
+/// The box pinned in `held`, if there is one and it still stands for
+/// `value`: a *borrowed* reference (not incref'd).
+fn still_for(held: Option<&(usize, Object)>, value: &Object) -> Option<*mut PyObject> {
+    let (p, of) = held?;
+    of.is_same(value).then_some(*p as *mut PyObject)
+}
+
+/// Let go of the box pinned for `dict[key]`'s value, which C code deleted.
+fn dict_forget_value(dict: *mut PyObject, key: KeyId) {
+    if !CACHE_OWNERS.contains(dict as usize) {
+        return;
+    }
+    let old = DICT_BOX_CACHE.lock().ok().and_then(|mut g| {
+        g.as_mut()?
+            .get_mut(&(dict as usize))?
+            .entries
+            .get_mut(&key)?
+            .value
+            .take()
+    });
+    // (Released past the lock: it may run code.)
+    if let Some((p, held)) = old {
+        unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+        drop(held);
+    }
 }
 
 /// Diagnostic: log `_engine`/`_cache` dict operations (RFC 0045 body-reuse
@@ -160,13 +279,14 @@ fn dict_cached_value(dict: *mut PyObject, key: &str) -> Option<(*mut PyObject, O
 fn engine_dict_trace(
     tag: &str,
     dict: *mut PyObject,
-    key_id: &str,
+    key: &Object,
     found: bool,
     boxp: *mut PyObject,
 ) {
     if !crate::mirror::body_trace_enabled() {
         return;
     }
+    let key_id = key.repr();
     if !key_id.contains("_engine") {
         return;
     }
@@ -175,12 +295,9 @@ fn engine_dict_trace(
     } else {
         unsafe { crate::object::debug_type_name(boxp) }
     };
-    let cached = dict_cached_value(dict, key_id)
-        .map(|(p, _)| p as usize)
-        .unwrap_or(0);
     eprintln!(
-        "[EDICT] {} dict=0x{:x} key={} found={} box=0x{:x} boxtype={} cached=0x{:x}",
-        tag, dict as usize, key_id, found, boxp as usize, ty, cached,
+        "[EDICT] {} dict=0x{:x} key={} found={} box=0x{:x} boxtype={}",
+        tag, dict as usize, key_id, found, boxp as usize, ty,
     );
 }
 
@@ -189,13 +306,15 @@ fn invalidate_dict_box_cache(container: *mut PyObject) {
     let key = container as usize;
     // O(1) eviction: remove the container's whole slot map. Collect-then-
     // drop so `Py_DecRef` never runs under the cache lock.
-    let drained: Option<FxHashMap<String, (usize, Object)>> = DICT_BOX_CACHE
+    let drained: Option<DictBoxes> = DICT_BOX_CACHE
         .lock()
         .ok()
         .and_then(|mut g| g.as_mut().and_then(|map| map.remove(&key)));
-    if let Some(slots) = drained {
-        for (_, (p, _)) in slots {
-            unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+    if let Some(boxes) = drained {
+        for (_, entry) in boxes.entries {
+            for (p, _held) in entry.value.into_iter().chain(entry.key) {
+                unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+            }
         }
     }
 }
@@ -223,6 +342,7 @@ pub(crate) fn intern_borrowed_at(
     // Mint outside the lock: `into_owned` can re-enter the C-API (and
     // this cache) through mirror seeding / dunder shims.
     let p = crate::object::into_owned(item);
+    CACHE_OWNERS.insert(ckey);
     if let Ok(mut g) = BORROWED_ITEM_CACHE.lock() {
         // A racing thread may have minted its own box first; keep the
         // existing entry (callers already hold `p` for this call) so the
@@ -245,8 +365,18 @@ pub(crate) fn intern_borrowed_at(
 /// Called from `free_box` when the container's refcount hits zero
 /// so a later allocation that lands at the same address starts
 /// with a clean slate.
+#[inline]
 pub(crate) fn invalidate_borrowed_cache(container: *mut crate::object::PyObject) {
+    if CACHE_OWNERS.contains(container as usize) {
+        invalidate_owner(container);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalidate_owner(container: *mut crate::object::PyObject) {
     let key = container as usize;
+    CACHE_OWNERS.remove(key);
     // O(1) eviction (see the cache doc comment): remove the container's
     // whole slot map. Collect-then-drop so we never hold the cache lock
     // while the recursive `Py_DecRef` walks back into the cache (the
@@ -261,14 +391,6 @@ pub(crate) fn invalidate_borrowed_cache(container: *mut crate::object::PyObject)
         }
     }
     invalidate_dict_box_cache(container);
-}
-
-/// True iff the container caches are still reachable. The caches are
-/// process `static`s now (RFC 0047: containers cross threads), so this
-/// only reports mutex poisoning — a panic mid-mutation, after which
-/// [`crate::object::free_box`] leaks rather than risks a double-free.
-pub(crate) fn caches_alive() -> bool {
-    BORROWED_ITEM_CACHE.lock().is_ok() && DICT_BOX_CACHE.lock().is_ok()
 }
 
 // ----------------------------------------------------------------
@@ -749,6 +871,22 @@ fn as_dict_rc(o: &Object) -> Option<Rc<RefCell<DictData>>> {
     }
 }
 
+/// [`as_dict_rc`] of the object behind `d`, which for a dict's own mirror
+/// is in its prefix.
+///
+/// # Safety
+/// `d` must be live.
+unsafe fn dict_of(d: *mut PyObject) -> Option<Rc<RefCell<DictData>>> {
+    if std::ptr::eq(unsafe { (*d).ob_type }, crate::types::PyDict_Type.as_ptr())
+        && crate::object::is_weavepy_owned(d)
+    {
+        if let Object::Dict(rc) = unsafe { &(*crate::mirror::prefix_of(d)).obj } {
+            return Some(rc.clone());
+        }
+    }
+    as_dict_rc(&unsafe { crate::object::clone_object(d) })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_New() -> *mut PyObject {
     crate::object::into_owned(Object::new_dict())
@@ -763,7 +901,7 @@ pub unsafe extern "C" fn PyDict_SetItem(
     if d.is_null() || k.is_null() || v.is_null() {
         return -1;
     }
-    match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    match unsafe { dict_of(d) } {
         Some(rc) => {
             let key = unsafe { crate::object::clone_object(k) };
             let val = unsafe { crate::object::clone_object(v) };
@@ -773,15 +911,15 @@ pub unsafe extern "C" fn PyDict_SetItem(
                     eprintln!(
                         "[LISTSYNC] PyDict_SetItem dict={:p} key={} rc=0x{:x} len={}",
                         d,
-                        key_id.escape_debug(),
+                        key.repr(),
                         weavepy_vm::sync::Rc::as_ptr(lrc) as usize,
                         lrc.borrow().len()
                     );
                 }
             }
+            engine_dict_trace("SET", d, &key, true, v);
             rc.borrow_mut().insert(DictKey(key), val.clone());
-            dict_retain_value(d, key_id.clone(), v, val);
-            engine_dict_trace("SET", d, &key_id, true, v);
+            dict_retain_value(d, key_id, v, val);
             unsafe { crate::mirror::sync_dict_ma_used(d) };
             0
         }
@@ -833,19 +971,19 @@ pub unsafe extern "C" fn PyDict_GetItem(d: *mut PyObject, k: *mut PyObject) -> *
     if d.is_null() || k.is_null() {
         return ptr::null_mut();
     }
-    match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    match unsafe { dict_of(d) } {
         Some(rc) => {
             let key = unsafe { crate::object::clone_object(k) };
-            let key_id = dict_key_id(&key);
-            let result = rc.borrow().get(&DictKey(key)).cloned();
+            let key = DictKey(key);
+            let result = rc.borrow().get(&key).cloned();
             match result {
                 Some(v) => {
-                    let bx = dict_borrowed_box(d, key_id.clone(), v);
-                    engine_dict_trace("GET", d, &key_id, true, bx);
+                    let bx = dict_borrowed_box(d, dict_key_id(&key.0), v);
+                    engine_dict_trace("GET", d, &key.0, true, bx);
                     bx
                 }
                 None => {
-                    engine_dict_trace("GET", d, &key_id, false, ptr::null_mut());
+                    engine_dict_trace("GET", d, &key.0, false, ptr::null_mut());
                     ptr::null_mut()
                 }
             }
@@ -858,59 +996,107 @@ pub unsafe extern "C" fn PyDict_GetItem(d: *mut PyObject, k: *mut PyObject) -> *
 /// box a C setter stored if one exists, otherwise a freshly minted box
 /// retained in the dict cache so it lives as long as the dict (the
 /// borrowed-reference contract). RFC 0046, wave 4.
-fn dict_borrowed_box(dict: *mut PyObject, key_id: String, value: Object) -> *mut PyObject {
-    if let Some((p, cached_obj)) = dict_cached_value(dict, &key_id) {
-        // Reuse the pinned box only while it still represents the value the
-        // slot *currently* holds. CPython's `PyDict_GetItem*` return a
-        // borrowed reference to the live value, so once a slot is rebound
-        // (e.g. a test monkeypatches a compiled module's global — the VM
-        // writes straight into `module.dict`, bypassing the C setter that
-        // seeded this cache) the old box is stale and must not be returned:
-        // Cython would otherwise keep reading the pre-patch value through
-        // `__Pyx_GetModuleGlobalName` → `_PyDict_GetItem_KnownHash`.
-        if cached_obj.is_same(&value) {
-            // A faithful-list box can be *stale*: several boxes share one
-            // native `Rc`, and an append routed through a sibling box only
-            // rewrote that sibling's `ob_item` (plus the shared `Rc`) — the
-            // VM→C flush that would repair this one only runs at a VM→C
-            // boundary, not within a single C call. A stock reader then
-            // consumes the short buffer through the `PyList_GET_ITEM`
-            // macro (pandas' `IndexEngine.get_indexer_non_unique` dropped
-            // the trailing duplicate positions). Re-publish from the
-            // shared `Rc` before handing the box back; the fingerprint
-            // gate makes the unmutated case cheap.
-            unsafe { crate::mirror::sync_list_ob_item(p) };
-            return p;
+fn dict_borrowed_box(dict: *mut PyObject, key: KeyId, value: Object) -> *mut PyObject {
+    if let Some(p) = crate::mirror::immortal_box(&value) {
+        return p;
+    }
+    if CACHE_OWNERS.contains(dict as usize) {
+        let held = DICT_BOX_CACHE.lock().ok().and_then(|g| {
+            let entry = g.as_ref()?.get(&(dict as usize))?.entries.get(&key)?;
+            still_for(entry.value.as_ref(), &value)
+        });
+        if let Some(p) = held {
+            return reuse_box(p);
         }
     }
+    dict_new_box(dict, key, Side::Value, value)
+}
+
+/// The pinned box `p`, which still represents the value its slot holds.
+///
+/// CPython's `PyDict_GetItem*` return a borrowed reference to the live value,
+/// so once a slot is rebound (e.g. a test monkeypatches a compiled module's
+/// global: the VM writes straight into `module.dict`, bypassing the C setter
+/// that seeded this cache) the old box is stale and must not be returned:
+/// Cython would otherwise keep reading the pre-patch value through
+/// `__Pyx_GetModuleGlobalName` → `_PyDict_GetItem_KnownHash`. ([`still_for`]
+/// answers only while the values are the same.)
+///
+/// A faithful-list box can be *stale*: several boxes share one native `Rc`,
+/// and an append routed through a sibling box only rewrote that sibling's
+/// `ob_item` (plus the shared `Rc`), and the VM-to-C flush that would repair
+/// this one only runs at a VM-to-C boundary, not within a single C call. A
+/// stock reader then consumes the short buffer through the `PyList_GET_ITEM`
+/// macro (pandas' `IndexEngine.get_indexer_non_unique` dropped the trailing
+/// duplicate positions). Re-publish from the shared `Rc` before handing the
+/// box back; the fingerprint gate makes the unmutated case cheap.
+fn reuse_box(p: *mut PyObject) -> *mut PyObject {
+    unsafe { crate::mirror::sync_list_ob_item(p) };
+    p
+}
+
+/// Mint a box for `value` and pin it for the dict's lifetime.
+fn dict_new_box(dict: *mut PyObject, key: KeyId, side: Side, value: Object) -> *mut PyObject {
     let value_obj = value.clone();
     if crate::mirror::listsync_trace_enabled() {
         if let Object::List(rc) = &value_obj {
             eprintln!(
-                "[LISTSYNC] dict_borrowed_box MISS dict={:p} key={} rc=0x{:x} len={}",
+                "[LISTSYNC] dict_borrowed_box MISS dict={:p} key={:?} rc=0x{:x} len={}",
                 dict,
-                key_id.escape_debug(),
+                key,
                 weavepy_vm::sync::Rc::as_ptr(rc) as usize,
                 rc.borrow().len()
             );
         }
     }
     let p = crate::object::into_owned(value);
-    // `dict_retain_value` increfs; balance the `into_owned` +1 so the
+    if p.is_null() {
+        return p;
+    }
+    // `dict_retain_box` increfs; balance the `into_owned` +1 so the
     // cache holds exactly one reference (released when the dict is freed).
     // Replacing a stale entry drops the previous box's cache reference.
-    dict_retain_value(dict, key_id, p, value_obj);
+    dict_retain_box(dict, key, side, p, value_obj);
     unsafe { crate::object::Py_DecRef(p) };
     p
 }
 
-/// A *borrowed* box for a dict *key*, pinned for the dict's lifetime like
-/// [`dict_borrowed_box`] but under a private namespace so a key box never
-/// collides with the value box stored under the same `key_id`. Used by
-/// [`PyDict_Next`], whose key reference is borrowed and which Cython's
-/// vectorcall kwargs path immediately increfs.
-fn dict_borrowed_key_box(dict: *mut PyObject, key_id: String, key: Object) -> *mut PyObject {
-    dict_borrowed_box(dict, format!("\u{0}__key__\u{0}{key_id}"), key)
+/// *Borrowed* boxes of a dict's entry, its key's and its value's, pinned for
+/// the dict's lifetime like [`dict_borrowed_box`]'s. Used by [`PyDict_Next`],
+/// whose references are borrowed and which Cython's vectorcall kwargs path
+/// immediately increfs.
+fn dict_entry_boxes(
+    dict: *mut PyObject,
+    key: Object,
+    value: Object,
+) -> (*mut PyObject, *mut PyObject) {
+    let mut k = crate::mirror::immortal_box(&key);
+    let mut v = crate::mirror::immortal_box(&value);
+    if let (Some(k), Some(v)) = (k, v) {
+        return (k, v);
+    }
+    let id = dict_key_id(&key);
+    if CACHE_OWNERS.contains(dict as usize) {
+        if let Ok(g) = DICT_BOX_CACHE.lock() {
+            let entry = g
+                .as_ref()
+                .and_then(|m| m.get(&(dict as usize)))
+                .and_then(|b| b.entries.get(&id));
+            if let Some(entry) = entry {
+                k = k.or_else(|| still_for(entry.key.as_ref(), &key));
+                v = v.or_else(|| still_for(entry.value.as_ref(), &value));
+            }
+        }
+    }
+    let k = match k {
+        Some(p) => reuse_box(p),
+        None => dict_new_box(dict, id.clone(), Side::Key, key),
+    };
+    let v = match v {
+        Some(p) => reuse_box(p),
+        None => dict_new_box(dict, id, Side::Value, value),
+    };
+    (k, v)
 }
 
 /// `_PyDict_GetItem_KnownHash(dict, key, hash)` — a private dict lookup
@@ -953,8 +1139,10 @@ pub unsafe extern "C" fn PyDict_DelItem(d: *mut PyObject, k: *mut PyObject) -> c
     }
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
-            let key = unsafe { crate::object::clone_object(k) };
-            if rc.borrow_mut().shift_remove(&DictKey(key)).is_some() {
+            let key = DictKey(unsafe { crate::object::clone_object(k) });
+            let gone = rc.borrow_mut().shift_remove(&key);
+            if gone.is_some() {
+                dict_forget_value(d, dict_key_id(&key.0));
                 unsafe { crate::mirror::sync_dict_ma_used(d) };
                 0
             } else {
@@ -974,11 +1162,10 @@ pub unsafe extern "C" fn PyDict_DelItemString(d: *mut PyObject, k: *const c_char
     let key = unsafe { CStr::from_ptr(k) }.to_string_lossy().into_owned();
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
-            if rc
-                .borrow_mut()
-                .shift_remove(&DictKey(Object::from_str(key)))
-                .is_some()
-            {
+            let key = DictKey(Object::from_str(key));
+            let gone = rc.borrow_mut().shift_remove(&key);
+            if gone.is_some() {
+                dict_forget_value(d, dict_key_id(&key.0));
                 unsafe { crate::mirror::sync_dict_ma_used(d) };
                 0
             } else {
@@ -997,14 +1184,13 @@ pub unsafe extern "C" fn PyDict_Contains(d: *mut PyObject, k: *mut PyObject) -> 
     let obj = unsafe { crate::object::clone_object(d) };
     match as_dict_rc(&obj) {
         Some(rc) => {
-            let key = unsafe { crate::object::clone_object(k) };
-            let key_id = dict_key_id(&key);
-            let has = rc.borrow().contains_key(&DictKey(key));
-            engine_dict_trace("CONTAINS", d, &key_id, has, ptr::null_mut());
+            let key = DictKey(unsafe { crate::object::clone_object(k) });
+            let has = rc.borrow().contains_key(&key);
+            engine_dict_trace("CONTAINS", d, &key.0, has, ptr::null_mut());
             i32::from(has)
         }
         None => {
-            if std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+            if env_flag!("WEAVEPY_TRACE_NULL") {
                 eprintln!(
                     "[WEAVEPY_TRACE_NULL] PyDict_Contains: d is not a dict, got {}",
                     obj.type_name()
@@ -1020,7 +1206,7 @@ pub unsafe extern "C" fn PyDict_Size(d: *mut PyObject) -> PySsizeT {
     if d.is_null() {
         return -1;
     }
-    match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    match unsafe { dict_of(d) } {
         Some(rc) => rc.borrow().len() as PySsizeT,
         None => -1,
     }
@@ -1036,7 +1222,7 @@ pub unsafe extern "C" fn PyDict_Next(
     if d.is_null() || ppos.is_null() {
         return 0;
     }
-    let dict = match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    let dict = match unsafe { dict_of(d) } {
         Some(rc) => rc,
         None => return 0,
     };
@@ -1054,7 +1240,7 @@ pub unsafe extern "C" fn PyDict_Next(
             .map(|(k, v)| (k.0.clone(), v.clone()))
     };
     match entry {
-        Some((key_obj, val_obj)) => {
+        Some((key_obj, mut val_obj)) => {
             // CPython's `PyDict_Next` hands back *borrowed* references the
             // dict keeps alive — the caller may then `Py_INCREF` them (as
             // Cython's `__Pyx_PyVectorcall_FastCallDict_kw` does for the
@@ -1062,14 +1248,22 @@ pub unsafe extern "C" fn PyDict_Next(
             // borrowed-box cache for the dict's lifetime; never hand back a
             // box we immediately free (that was a use-after-free that
             // crashed `Generator.integers`).
-            let key_id = dict_key_id(&key_obj);
-            unsafe {
-                *ppos = pos + 1;
-                if !pkey.is_null() {
-                    *pkey = dict_borrowed_key_box(d, key_id.clone(), key_obj);
-                }
+            unsafe { *ppos = pos + 1 };
+            if pkey.is_null() {
                 if !pvalue.is_null() {
-                    *pvalue = dict_borrowed_box(d, key_id, val_obj);
+                    let id = dict_key_id(&key_obj);
+                    unsafe { *pvalue = dict_borrowed_box(d, id, val_obj) };
+                }
+                return 1;
+            }
+            if pvalue.is_null() {
+                val_obj = Object::None;
+            }
+            let (k, v) = dict_entry_boxes(d, key_obj, val_obj);
+            unsafe {
+                *pkey = k;
+                if !pvalue.is_null() {
+                    *pvalue = v;
                 }
             }
             1
@@ -1111,7 +1305,7 @@ pub unsafe extern "C" fn PyDict_Values(d: *mut PyObject) -> *mut PyObject {
             // dangles — a use-after-free that surfaces as a NULL `ob_type`
             // read deep in ufunc dispatch (`promote_and_get_info_and_ufuncimpl`).
             // The cache keeps each box alive until the dict itself is freed.
-            let pairs: Vec<(String, Object)> = rc
+            let pairs: Vec<(KeyId, Object)> = rc
                 .borrow()
                 .iter()
                 .map(|(k, v)| (dict_key_id(&k.0), v.clone()))
@@ -1190,7 +1384,7 @@ pub unsafe extern "C" fn PyDict_Copy(d: *mut PyObject) -> *mut PyObject {
     if d.is_null() {
         return ptr::null_mut();
     }
-    match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    match unsafe { dict_of(d) } {
         Some(rc) => {
             let new_d: DictData = rc.borrow().clone();
             crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(new_d))))
@@ -1220,14 +1414,14 @@ pub unsafe extern "C" fn PyDict_Merge(
         crate::errors::set_runtime_error("PyDict_Merge: NULL argument");
         return -1;
     }
-    let dst = match as_dict_rc(&unsafe { crate::object::clone_object(a) }) {
+    let dst = match unsafe { dict_of(a) } {
         Some(rc) => rc,
         None => {
             crate::errors::set_type_error("expected dict");
             return -1;
         }
     };
-    let src_dict = match as_dict_rc(&unsafe { crate::object::clone_object(b) }) {
+    let src_dict = match unsafe { dict_of(b) } {
         Some(rc) => rc,
         None => {
             crate::errors::set_type_error("expected dict");
@@ -1252,7 +1446,7 @@ pub unsafe extern "C" fn PyDict_Clear(d: *mut PyObject) -> c_int {
     if d.is_null() {
         return -1;
     }
-    match as_dict_rc(&unsafe { crate::object::clone_object(d) }) {
+    match unsafe { dict_of(d) } {
         Some(rc) => {
             rc.borrow_mut().clear();
             unsafe { crate::mirror::sync_dict_ma_used(d) };
@@ -1315,7 +1509,7 @@ fn seed_set(data: &mut SetData, iterable: *mut PyObject) {
         // list/tuple came back empty — e.g. pandas' `Timedelta(days=1)` kwarg
         // validation does `set(kwargs)` over a dict.
         other => {
-            if std::env::var_os("WEAVEPY_TRACE_SETSEED").is_some() {
+            if env_flag!("WEAVEPY_TRACE_SETSEED") {
                 eprintln!(
                     "[WEAVEPY_TRACE_SETSEED] seed_set general-iter over {}",
                     other.type_name()

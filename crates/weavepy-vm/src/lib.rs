@@ -72,6 +72,7 @@ pub mod linejump;
 pub mod malloc_stats;
 pub mod object;
 pub mod proc_init;
+mod ptrmap;
 pub mod py_errno;
 pub mod pycache;
 pub mod rare_events;
@@ -2830,6 +2831,21 @@ impl Interpreter {
         result
     }
 
+    /// Release the references extension code dropped on this thread, once no
+    /// call into an extension is left that may hold a borrowed pointer into
+    /// one of them. The end of the outermost call does so before its caller,
+    /// often compiled code, sees the pending work.
+    #[inline]
+    pub fn release_cext_drops(&self) {
+        if crate::vm_singletons::has_pending_cext_drops()
+            && !crate::vm_singletons::cext_call_active()
+        {
+            for dropped in crate::vm_singletons::drain_pending_cext_drops() {
+                self.release(dropped);
+            }
+        }
+    }
+
     /// Release `dropped`: CPython's `Py_DECREF` at the end of a binding.
     /// Objects die by reference count (the collector and the weakref
     /// registry hold no strong references), so this is a plain drop, plus
@@ -5367,13 +5383,8 @@ impl Interpreter {
                 // with no extension frame live is the first moment they can
                 // go (`has_pending_cext_drops` is the cheap probe, so it
                 // comes first).
-                if hot & crate::hot_gates::PENDING_CEXT != 0
-                    && crate::vm_singletons::has_pending_cext_drops()
-                    && !crate::vm_singletons::cext_call_active()
-                {
-                    for dropped in crate::vm_singletons::drain_pending_cext_drops() {
-                        self.release(dropped);
-                    }
+                if hot & crate::hot_gates::PENDING_CEXT != 0 {
+                    self.release_cext_drops();
                 }
                 // RFC 0040 (WS7): surface any "unclosed file" `ResourceWarning`
                 // queued by a `PyFile` destructor since the previous instruction.
@@ -6295,6 +6306,9 @@ impl Interpreter {
     /// `ctypes/__init__.py`, so skip those machinery frames from the
     /// top to report the frame of the *user* code that made the call.
     pub fn capi_current_py_frame(&self) -> Option<Rc<PyFrame>> {
+        // (A native call from compiled code leaves its caller's frame on
+        // the pending list.)
+        crate::builtins::sync_frame_spine();
         let idx = {
             let stack = self.frame_stack.borrow();
             let mut found = None;
@@ -20063,8 +20077,9 @@ impl Interpreter {
                     return matches!(recv, Object::Type(_)).then_some(true);
                 }
                 // Calling a method body on any receiver is what the full
-                // handler's dispatch does for these names.
-                if native_call_ic_safe(b.name) {
+                // handler's dispatch does for these names, and for an
+                // extension type's method (which checks its receiver).
+                if native_call_ic_safe(b.name) || is_extension_fn(b.name) {
                     return Some(false);
                 }
                 // `super().__init__(...)` in an exception class's own
@@ -22319,6 +22334,12 @@ impl Interpreter {
         // call with the activation waiting, its `StopIteration` the end.
         let source = match frame.stack.last() {
             Some(it @ (Object::LazyIter(_) | Object::File(_))) => it.clone(),
+            Some(it)
+                if Self::is_ext(it)
+                    && matches!(it, Object::Instance(i) if i.native.get().is_none()) =>
+            {
+                it.clone()
+            }
             // `enumerate(f)` over a file (or `StringIO`), likewise.
             // SAFETY: reads that run no code.
             Some(it @ Object::Iter(rc))
@@ -39103,6 +39124,312 @@ impl Interpreter {
         }
     }
 
+    /// Whether `o` is an instance of a C extension type (its body is a C
+    /// struct), whose operators are that type's slots.
+    #[inline(always)]
+    pub(crate) fn is_ext(o: &Object) -> bool {
+        matches!(o, Object::Instance(i) if i.c_body.is_set())
+    }
+
+    /// The native `name` special method of `o`'s class when `o` is an
+    /// extension type's instance ([`Self::is_ext`]) with no native payload
+    /// and the class takes the method from a C slot or method, rather than
+    /// from Python code or from a built-in base; remembered per class
+    /// version at `key` (one of `types::vm_key`'s `EXT_` block). `None`
+    /// while something observes calls.
+    fn ext_slot(o: &Object, key: u32, name: &str) -> Option<Rc<crate::object::BuiltinFn>> {
+        use crate::types::LeafAttrKind as K;
+        let Object::Instance(inst) = o else {
+            return None;
+        };
+        if !inst.c_body.is_set()
+            || inst.native.get().is_some()
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let key = crate::types::AttrKey::vm(key);
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::BuiltinMethod(b)) => return Some(b.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        if crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let found = match cls.lookup_with_owner(name) {
+            Some((Object::Builtin(b), owner))
+                if !owner.flags.is_builtin && b.binds_instance && !builtin_needs_interp(b.name) =>
+            {
+                Some(b)
+            }
+            _ => None,
+        };
+        let kind = found
+            .as_ref()
+            .map_or(K::Other, |b| K::BuiltinMethod(b.clone()));
+        cls.leaf_attrs.set(key, ver, kind);
+        found
+    }
+
+    /// The body of the special method `b` ([`Self::ext_slot`]'s) on `args`,
+    /// the instance first.
+    #[inline]
+    fn ext_call(b: &crate::object::BuiltinFn, args: &[Object]) -> Result<Object, RuntimeError> {
+        match b.call_kw.as_ref() {
+            Some(call_kw) => call_kw(args, &[]),
+            None => (b.call)(args),
+        }
+    }
+
+    /// `args[0] op args[1]` where one is an extension type's instance whose
+    /// C slot CPython's `binary_op1` calls, and that slot's answer is final:
+    /// the left operand's over an instance of its own class or over a plain
+    /// number, string or `None` (which know nothing of the class), or the
+    /// right one's under a plain number. `None` touches nothing.
+    #[inline(never)]
+    pub(crate) fn ext_binary(
+        args: &[Object],
+        op: BinOpKind,
+    ) -> Option<Result<Object, RuntimeError>> {
+        use crate::types::vm_key;
+        let [a, b] = args else {
+            return None;
+        };
+        let (dunder, rdunder) = binop_dunders(op);
+        let k = op as u32;
+        let r = if Self::is_ext(a) {
+            let final_answer = match (a, b) {
+                (Object::Instance(ia), Object::Instance(ib)) => {
+                    std::ptr::eq(ia.cls_raw(), ib.cls_raw())
+                }
+                _ => matches!(
+                    b,
+                    Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Bool(_)
+                        | Object::Str(_)
+                        | Object::None
+                ),
+            };
+            if !final_answer {
+                return None;
+            }
+            let f = Self::ext_slot(a, vm_key::EXT_BINOP + k, dunder)?;
+            Self::ext_call(&f, args)
+        } else {
+            if !matches!(a, Object::Int(_) | Object::Float(_) | Object::Bool(_)) {
+                return None;
+            }
+            let f = Self::ext_slot(b, vm_key::EXT_RBINOP + k, rdunder)?;
+            Self::ext_call(&f, &[b.clone(), a.clone()])
+        };
+        Some(match r {
+            Ok(v) if v.is_same(&crate::vm_singletons::not_implemented()) => {
+                Err(type_error(format!(
+                    "unsupported operand type(s) for {}: '{}' and '{}'",
+                    operator_shown(op),
+                    a.type_name_owned(),
+                    b.type_name_owned()
+                )))
+            }
+            r => r,
+        })
+    }
+
+    /// [`Self::ext_binary`] on the operands as compiled code holds them,
+    /// else the full operator (`inplace` its augmented form).
+    #[cfg(feature = "jit")]
+    pub(crate) fn ext_binary_op(
+        &mut self,
+        args: &[Object],
+        op: BinOpKind,
+        inplace: bool,
+    ) -> Result<Object, RuntimeError> {
+        if !inplace {
+            if let Some(r) = Self::ext_binary(args, op) {
+                return r;
+            }
+        }
+        let globals = self.builtins.clone();
+        if inplace {
+            self.dispatch_inplace_op(&args[0], &args[1], op, &globals)
+        } else {
+            self.dispatch_binary_op(&args[0], &args[1], op, &globals)
+        }
+    }
+
+    /// The comparison of `args[0]`, an extension type's instance, by its
+    /// class's C slot, against an instance of its own class or a plain
+    /// number, string or `None`; past an answer of `NotImplemented`, by the
+    /// rest of the protocol. `None` touches nothing.
+    #[inline(never)]
+    pub(crate) fn ext_compare(
+        &mut self,
+        args: &[Object],
+        op: CompareKind,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let [a, b] = args else {
+            return None;
+        };
+        let ours = match (a, b) {
+            (Object::Instance(ia), Object::Instance(ib)) => {
+                std::ptr::eq(ia.cls_raw(), ib.cls_raw())
+            }
+            _ => matches!(
+                b,
+                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_) | Object::None
+            ),
+        };
+        if !ours {
+            return None;
+        }
+        let (dunder, _) = cmp_dunder(op);
+        let f = Self::ext_slot(a, crate::types::vm_key::EXT_CMP + op as u32, dunder)?;
+        Some(match Self::ext_call(&f, args) {
+            Ok(v) if v.is_same(&crate::vm_singletons::not_implemented()) => {
+                self.rich_compare_rest(a, b, op, globals, true)
+            }
+            r => r,
+        })
+    }
+
+    /// [`Self::ext_compare`] on the operands as compiled code holds them,
+    /// else the full comparison; with `truth` the answer's truth value.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ext_compare_op(
+        &mut self,
+        args: &[Object],
+        op: CompareKind,
+        truth: bool,
+    ) -> Result<Object, RuntimeError> {
+        let globals = self.builtins.clone();
+        let r = match self.ext_compare(args, op, &globals) {
+            Some(r) => r?,
+            None => self.rich_compare_obj(&args[0], &args[1], op, &globals)?,
+        };
+        if truth && !matches!(r, Object::Bool(_)) {
+            return self.obj_truthy(&r, &globals).map(Object::Bool);
+        }
+        Ok(r)
+    }
+
+    /// `+v`, `-v` or `~v` (a `UNARY_OP`'s `kind`) of an extension type's
+    /// instance, by its class's C slot. `None` touches nothing.
+    pub(crate) fn ext_unary(v: &Object, kind: u32) -> Option<Result<Object, RuntimeError>> {
+        let name = match kind {
+            0 => "__pos__",
+            1 => "__neg__",
+            3 => "__invert__",
+            _ => return None,
+        };
+        let f = Self::ext_slot(v, crate::types::vm_key::EXT_UNARY + kind, name)?;
+        Some(Self::ext_call(&f, std::slice::from_ref(v)))
+    }
+
+    /// Whether [`Self::ext_unary`] answers for `v`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn has_ext_unary(v: &Object, kind: u32) -> bool {
+        let name = match kind {
+            0 => "__pos__",
+            1 => "__neg__",
+            3 => "__invert__",
+            _ => return false,
+        };
+        Self::ext_slot(v, crate::types::vm_key::EXT_UNARY + kind, name).is_some()
+    }
+
+    /// The slot [`Self::ext_one`] calls for `which` of `v`, and whether it's
+    /// `__len__` answering for a truth test.
+    #[inline]
+    fn ext_one_slot(v: &Object, which: ExtOne) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
+        use crate::types::vm_key;
+        if !Self::is_ext(v) {
+            return None;
+        }
+        let name = match which {
+            ExtOne::Truth => {
+                if let Some(f) = Self::ext_slot(v, vm_key::EXT_BOOL, "__bool__") {
+                    return Some((f, false));
+                }
+                let Object::Instance(inst) = v else {
+                    return None;
+                };
+                let key = crate::types::AttrKey::vm(vm_key::EXT_NO_BOOL);
+                if !Self::class_lacks(inst.cls_raw(), key, "__bool__") {
+                    return None;
+                }
+                return Some((Self::ext_one_slot(v, ExtOne::Len)?.0, true));
+            }
+            ExtOne::Len => "__len__",
+            ExtOne::Abs => "__abs__",
+            ExtOne::Iter => "__iter__",
+            ExtOne::Hash => "__hash__",
+            ExtOne::Repr => "__repr__",
+        };
+        let f = Self::ext_slot(v, vm_key::EXT_ONE + which as u32, name)?;
+        Some((f, false))
+    }
+
+    /// Whether [`Self::ext_one`] answers for `v`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn has_ext_one(v: &Object, which: ExtOne) -> bool {
+        Self::ext_one_slot(v, which).is_some()
+    }
+
+    /// `len(v)` (a truth test, `abs(v)`, `iter(v)`, `hash(v)` or `repr(v)`,
+    /// as `which` says) of an extension type's instance, by its class's C
+    /// slot. `None` touches nothing.
+    pub(crate) fn ext_one(
+        &mut self,
+        v: &Object,
+        which: ExtOne,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let (f, by_len) = Self::ext_one_slot(v, which)?;
+        let r = match Self::ext_call(&f, std::slice::from_ref(v)) {
+            Ok(r) => r,
+            e => return Some(e),
+        };
+        Some(match which {
+            ExtOne::Truth if by_len => coerce_len_result(r).map(|n| Object::Bool(n != 0)),
+            ExtOne::Truth => match r {
+                Object::Bool(_) => Ok(r),
+                other => Err(type_error(format!(
+                    "__bool__ should return bool, returned {}",
+                    other.type_name()
+                ))),
+            },
+            ExtOne::Len => coerce_len_result(r).map(Object::Int),
+            ExtOne::Abs => Ok(r),
+            ExtOne::Iter => iter_result(r),
+            ExtOne::Hash => self.normalize_hash_result(r),
+            ExtOne::Repr => repr_result(r),
+        })
+    }
+
+    /// The next item of an extension type's iterator, as
+    /// [`Self::iter_step`] gives it. `None` touches nothing.
+    pub(crate) fn ext_next(it: &Object) -> Option<Result<Option<Object>, RuntimeError>> {
+        let f = Self::ext_slot(it, crate::types::vm_key::EXT_NEXT, "__next__")?;
+        crate::types::ext_next().and_then(|step| step(&f, it))
+    }
+
+    /// `args[0][args[1]]` of an extension type's instance, by its class's C
+    /// slot. `None` touches nothing.
+    pub(crate) fn ext_getitem(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+        let f = Self::ext_slot(&args[0], crate::types::vm_key::EXT_GETITEM, "__getitem__")?;
+        Some(Self::ext_call(&f, args))
+    }
+
+    /// `args[0][args[1]] = args[2]`, as [`Self::ext_getitem`].
+    pub(crate) fn ext_setitem(args: &[Object]) -> Option<Result<(), RuntimeError>> {
+        let f = Self::ext_slot(&args[0], crate::types::vm_key::EXT_SETITEM, "__setitem__")?;
+        Some(Self::ext_call(&f, args).map(drop))
+    }
+
     /// The leaf half (see `leaf_builtins::register_fast`) of `inst`'s
     /// `__setitem__` when the class resolves it to a built-in base's own
     /// (an `OrderedDict`'s), cached on the class under its attribute
@@ -46245,8 +46572,10 @@ impl Interpreter {
         i: Object,
     ) -> Result<(), RuntimeError> {
         // (Compiled code runs a dict's read by a key with Python methods
-        // itself, at a site known to see one: see `h_subscr_dunder`.)
-        if matches!((&v, &i), (Object::Dict(_), Object::Instance(_))) {
+        // itself, at a site known to see one, and an extension type's
+        // subscript: see `h_subscr_dunder`.)
+        let ext_recv = Self::is_ext(&v);
+        if ext_recv || matches!((&v, &i), (Object::Dict(_), Object::Instance(_))) {
             if let Some(ext) = code_vm_ext_existing(&frame.code) {
                 let pc = (frame.pc as usize).wrapping_sub(1);
                 if !instance_site(ext, pc) {
@@ -46254,6 +46583,28 @@ impl Interpreter {
                 }
             }
         }
+        let (v, i) = if ext_recv {
+            let args = [v, i];
+            if let Some(r) = Self::ext_getitem(&args) {
+                let [v, i] = args;
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.release(i);
+                        self.release(v);
+                        return Err(e);
+                    }
+                };
+                frame.push(r);
+                self.release(i);
+                self.release(v);
+                return Ok(());
+            }
+            let [v, i] = args;
+            (v, i)
+        } else {
+            (v, i)
+        };
         // A dict subclass that keeps `dict.__getitem__` (`defaultdict`,
         // `Counter`, `OrderedDict`): CPython's `dict_subscript`, a native
         // lookup whose miss goes to the class's `__missing__` without
@@ -46470,6 +46821,21 @@ impl Interpreter {
         target: Object,
         i: Object,
     ) -> Result<(), RuntimeError> {
+        // An extension type's own store.
+        let (value, target, i) = if Self::is_ext(&target) {
+            let args = [target, i, value];
+            if let Some(r) = Self::ext_setitem(&args) {
+                let [target, i, value] = args;
+                self.release(i);
+                self.release(target);
+                self.release(value);
+                return r;
+            }
+            let [target, i, value] = args;
+            (value, target, i)
+        } else {
+            (value, target, i)
+        };
         // A dict subclass that keeps `dict.__setitem__` stores into its
         // native payload directly (memoized per class version).
         if let Object::Instance(inst) = &target {
@@ -53123,7 +53489,7 @@ impl Interpreter {
                     // it live, serving the text after the signature
                     // line (RFC 0075 WS8).
                     if let Some(raw) = crate::descr_registry::live_c_doc_of(obj) {
-                        let bare = b.name.strip_prefix("_capi:").unwrap_or(b.name);
+                        let bare = builtin_display_name(b.name);
                         return Ok(c_doc_without_signature(bare, &raw)
                             .map(Object::from_str)
                             .unwrap_or(Object::None));
@@ -53205,7 +53571,7 @@ impl Interpreter {
                     // derives `__text_signature__` solely from the
                     // current `ml_doc` (RFC 0075 WS8).
                     if let Some(raw) = crate::descr_registry::live_c_doc_of(obj) {
-                        let bare = b.name.strip_prefix("_capi:").unwrap_or(b.name);
+                        let bare = builtin_display_name(b.name);
                         return Ok(internal_doc_text_signature(bare, &raw)
                             .map(Object::from_str)
                             .unwrap_or(Object::None));
@@ -53377,7 +53743,7 @@ impl Interpreter {
                     if let Object::Builtin(b) = &bm.function {
                         let cls = crate::builtins::class_of(&bm.receiver);
                         let mro: Vec<Rc<TypeObject>> = cls.mro.borrow().clone();
-                        let key = DictKey(Object::from_static(b.name));
+                        let key = DictKey(Object::from_static(builtin_display_name(b.name)));
                         for t in mro.iter() {
                             if t.dict.borrow().contains_key(&key) {
                                 return Ok(Object::Type(t.clone()));
@@ -55129,8 +55495,8 @@ impl Interpreter {
                 }
                 if !kwargs.is_empty() {
                     return Err(type_error(format!(
-                        "{}() takes no keyword arguments",
-                        b.name
+                        "{} takes no keyword arguments",
+                        builtin_function_str(b)
                     )));
                 }
                 return (b.call)(args);
@@ -56825,6 +57191,9 @@ impl Interpreter {
         // class's method; for a *class* it's the metaclass's
         // (`len(SomeEnum)` → `EnumType.__len__`). A plain Python method is
         // called with the instance, with no bound method built for it.
+        if let Some(n) = self.ext_one(v, ExtOne::Len) {
+            return n;
+        }
         if let Object::Instance(inst) = v {
             if let Some(f) = Self::instance_dunder_function(
                 inst,
@@ -57801,6 +58170,9 @@ impl Interpreter {
             }
         }
         if let Object::Instance(_) = v {
+            if let Some(r) = self.ext_one(v, ExtOne::Truth) {
+                return r.map(|b| matches!(b, Object::Bool(true)));
+            }
             // Issue #35712 / gh-79893: evaluating `NotImplemented` in a
             // boolean context is a TypeError since 3.14 (a
             // DeprecationWarning in 3.9-3.13) -- test_builtin
@@ -58140,6 +58512,14 @@ impl Interpreter {
                 // an overflow check). A plain Python `__float__`
                 // (`Fraction`'s) is called with the instance, no bound method
                 // built for it.
+                if let Some(f) = Self::ext_slot(
+                    other,
+                    crate::types::vm_key::EXT_FLOAT,
+                    "__float__",
+                ) {
+                    let r = Self::ext_call(&f, std::slice::from_ref(other))?;
+                    return self.check_float_result(other, r);
+                }
                 if let Object::Instance(inst) = other {
                     if let Some(f) = Self::instance_dunder_function(
                         inst,
@@ -62964,6 +63344,11 @@ impl Interpreter {
             let inner = (**inner).clone();
             return self.subscr_get_public(&inner, i);
         }
+        if Self::is_ext(v) {
+            if let Some(r) = Self::ext_getitem(&[v.clone(), i.clone()]) {
+                return r;
+            }
+        }
         if let Object::Instance(inst) = v {
             // A plain Python `__getitem__`: called with the instance, with
             // no bound method built for it.
@@ -63098,6 +63483,16 @@ impl Interpreter {
         value: Object,
     ) -> Result<(), RuntimeError> {
         let g = self.builtins.clone();
+        let value = if Self::is_ext(target) {
+            let args = [target.clone(), i.clone(), value];
+            if let Some(r) = Self::ext_setitem(&args) {
+                return r;
+            }
+            let [_, _, value] = args;
+            value
+        } else {
+            value
+        };
         if let Object::Instance(inst) = target {
             if let Some(f) = Self::instance_dunder_function(
                 inst,
@@ -63938,6 +64333,9 @@ impl Interpreter {
                 self.call(&method, &[], &[], globals)
             }
             Object::Instance(_) => {
+                if let Some(it) = self.ext_one(v, ExtOne::Iter) {
+                    return it;
+                }
                 // An array (`enumerate(a)`, `iter(a)`): the iterator its
                 // `__iter__` makes, built with no Python code running
                 // (which a tracer would see run).
@@ -64479,6 +64877,116 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::iter_step`] of the instance `inst` (`iter`) whose class's
+    /// `__next__`, if any, is none of those it steps directly.
+    fn instance_step(
+        &mut self,
+        iter: &Object,
+        inst: &Rc<PyInstance>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        // (A text stream's next line.)
+        if let Some(line) = crate::stdlib::io::stream_line_step(inst) {
+            return Ok(Some(line));
+        }
+        // An array's iterator (`next(it)`, `enumerate(a)`,
+        // `zip(a, b)`): the item read off the buffer in place, or
+        // the end, the iterator giving up its array as its
+        // `__next__` does, without a `StopIteration` raised.
+        use crate::stdlib::struct_mod::{array_for_step, ArrayStep};
+        match array_for_step(inst, true) {
+            ArrayStep::Item(v) => return Ok(Some(v)),
+            ArrayStep::End(array) => {
+                self.release(array);
+                return Ok(None);
+            }
+            ArrayStep::Other => {}
+        }
+        // An `xml.etree` element's or a deque's iterator with an
+        // item left, likewise.
+        if let crate::stdlib::elementtree_native::ForStep::Item(v) =
+            crate::stdlib::elementtree_native::for_step(inst)
+        {
+            return Ok(Some(v));
+        }
+        if let crate::stdlib::collections_native::DequeStep::Item(v) =
+            crate::stdlib::collections_native::deque_for_step(inst)
+        {
+            return Ok(Some(v));
+        }
+        // A `csv.reader`'s record read straight off its line
+        // (`list(reader)`), or its end, without its `__next__`'s
+        // state probes and `StopIteration`.
+        if let Some(step) = crate::stdlib::csv_mod::reader_for_step(inst) {
+            return Ok(step);
+        }
+        // A legacy sequence's iterator steps with no frame of its
+        // own.
+        if let Some(rev) = seqiter_kind(inst) {
+            if let Some(r) = self.seqiter_next(inst, rev) {
+                return r;
+            }
+        }
+        // A Python `__next__` (cached on the class; it overrides a
+        // built-in iterator payload's): called with the instance,
+        // without a bound method.
+        if let Some(f) = Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::NEXT_FN),
+            "__next__",
+        ) {
+            // (A warm pure or effect leaf evaluates in place.)
+            return self
+                .call_dunder_function(f, std::slice::from_ref(iter))
+                .map(Some);
+        }
+        // A registered native leaf `__next__` (the class cache the
+        // core loop's `FOR_ITER` uses): called directly.
+        if !crate::gil::free_threading_enabled() && !crate::trace::any_observers_active() {
+            if let Some(b) = self.core_leaf_next_ptr(inst) {
+                // SAFETY: the cache (and the class) keep the builtin
+                // alive through the call, whose body runs no Python.
+                let b = unsafe { &*b };
+                return (b.call)(std::slice::from_ref(iter)).map(Some);
+            }
+        }
+        // A native `__next__` (an `io.StringIO`'s line), found once
+        // per class version.
+        if !crate::trace::any_observers_active() {
+            if let Some(b) = Self::instance_native_next(inst) {
+                return match b.call_kw.as_ref() {
+                    Some(ckw) => ckw(std::slice::from_ref(iter), &[]),
+                    None => (b.call)(std::slice::from_ref(iter)),
+                }
+                .map(Some);
+            }
+        }
+        if let Some(r) = instance_native_dunder(iter, "__next__", None) {
+            return r.map(Some);
+        }
+        if let Some(method) = instance_method(iter, "__next__") {
+            self.call(&method, &[], &[], globals).map(Some)
+        } else if let Some(native) = inst.native.get().filter(|n| {
+            // A subclass of a built-in iterator type
+            // (`class MyEnum(enumerate)`) inherits the C-level
+            // `__next__`: advance the wrapped iterator payload
+            // (a native iterator, or the lazy `_seqtools`
+            // wrapper used for VM-driven sources).
+            matches!(
+                n,
+                Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_)
+            ) || instance_method(n, "__next__").is_some()
+        }) {
+            let native = native.clone();
+            self.iter_step(&native, globals)
+        } else {
+            Err(type_error(format!(
+                "'{}' object is not an iterator",
+                iter.type_name_owned()
+            )))
+        }
+    }
+
     /// [`Self::iter_next`] as a direct call of `iter`'s `tp_iternext`, what
     /// `next()`, `yield from` and most native iterators do with their
     /// sources: a `StopIteration` that says something (a finished
@@ -64496,6 +65004,10 @@ impl Interpreter {
             // ``__await__`` returns the coroutine itself, so driving it via
             // ``next()`` must advance it with ``send(None)`` like a generator.
             Object::Coroutine(_) => self.gen_method_send(iter, Object::None).map(Some),
+            Object::Instance(inst) if inst.c_body.is_set() => match Self::ext_next(iter) {
+                Some(r) => r,
+                None => self.instance_step(iter, inst, globals),
+            },
             // A Python `__next__` (cached on the class; it overrides a
             // built-in iterator payload's): called with the instance,
             // without a bound method.
@@ -64518,108 +65030,7 @@ impl Interpreter {
                 self.call_dunder_function(f, std::slice::from_ref(iter))
                     .map(Some)
             }
-            Object::Instance(inst) => {
-                // (A text stream's next line.)
-                if let Some(line) = crate::stdlib::io::stream_line_step(inst) {
-                    return Ok(Some(line));
-                }
-                // An array's iterator (`next(it)`, `enumerate(a)`,
-                // `zip(a, b)`): the item read off the buffer in place, or
-                // the end, the iterator giving up its array as its
-                // `__next__` does, without a `StopIteration` raised.
-                use crate::stdlib::struct_mod::{array_for_step, ArrayStep};
-                match array_for_step(inst, true) {
-                    ArrayStep::Item(v) => return Ok(Some(v)),
-                    ArrayStep::End(array) => {
-                        self.release(array);
-                        return Ok(None);
-                    }
-                    ArrayStep::Other => {}
-                }
-                // An `xml.etree` element's or a deque's iterator with an
-                // item left, likewise.
-                if let crate::stdlib::elementtree_native::ForStep::Item(v) =
-                    crate::stdlib::elementtree_native::for_step(inst)
-                {
-                    return Ok(Some(v));
-                }
-                if let crate::stdlib::collections_native::DequeStep::Item(v) =
-                    crate::stdlib::collections_native::deque_for_step(inst)
-                {
-                    return Ok(Some(v));
-                }
-                // A `csv.reader`'s record read straight off its line
-                // (`list(reader)`), or its end, without its `__next__`'s
-                // state probes and `StopIteration`.
-                if let Some(step) = crate::stdlib::csv_mod::reader_for_step(inst) {
-                    return Ok(step);
-                }
-                // A legacy sequence's iterator steps with no frame of its
-                // own.
-                if let Some(rev) = seqiter_kind(inst) {
-                    if let Some(r) = self.seqiter_next(inst, rev) {
-                        return r;
-                    }
-                }
-                // A Python `__next__` (cached on the class; it overrides a
-                // built-in iterator payload's): called with the instance,
-                // without a bound method.
-                if let Some(f) = Self::instance_dunder_function(
-                    inst,
-                    crate::types::AttrKey::vm(crate::types::vm_key::NEXT_FN),
-                    "__next__",
-                ) {
-                    // (A warm pure or effect leaf evaluates in place.)
-                    return self
-                        .call_dunder_function(f, std::slice::from_ref(iter))
-                        .map(Some);
-                }
-                // A registered native leaf `__next__` (the class cache the
-                // core loop's `FOR_ITER` uses): called directly.
-                if !crate::gil::free_threading_enabled() && !crate::trace::any_observers_active() {
-                    if let Some(b) = self.core_leaf_next_ptr(inst) {
-                        // SAFETY: the cache (and the class) keep the builtin
-                        // alive through the call, whose body runs no Python.
-                        let b = unsafe { &*b };
-                        return (b.call)(std::slice::from_ref(iter)).map(Some);
-                    }
-                }
-                // A native `__next__` (an `io.StringIO`'s line), found once
-                // per class version.
-                if !crate::trace::any_observers_active() {
-                    if let Some(b) = Self::instance_native_next(inst) {
-                        return match b.call_kw.as_ref() {
-                            Some(ckw) => ckw(std::slice::from_ref(iter), &[]),
-                            None => (b.call)(std::slice::from_ref(iter)),
-                        }
-                        .map(Some);
-                    }
-                }
-                if let Some(r) = instance_native_dunder(iter, "__next__", None) {
-                    return r.map(Some);
-                }
-                if let Some(method) = instance_method(iter, "__next__") {
-                    self.call(&method, &[], &[], globals).map(Some)
-                } else if let Some(native) = inst.native.get().filter(|n| {
-                    // A subclass of a built-in iterator type
-                    // (`class MyEnum(enumerate)`) inherits the C-level
-                    // `__next__`: advance the wrapped iterator payload
-                    // (a native iterator, or the lazy `_seqtools`
-                    // wrapper used for VM-driven sources).
-                    matches!(
-                        n,
-                        Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_)
-                    ) || instance_method(n, "__next__").is_some()
-                }) {
-                    let native = native.clone();
-                    self.iter_step(&native, globals)
-                } else {
-                    Err(type_error(format!(
-                        "'{}' object is not an iterator",
-                        iter.type_name_owned()
-                    )))
-                }
-            }
+            Object::Instance(inst) => self.instance_step(iter, inst, globals),
             // A file *is* its own iterator (CPython `file.__next__`): `next(f)`
             // yields the next line and raises `ValueError` on a closed stream
             // (`test_io.test_io_after_close`).
@@ -68222,7 +68633,27 @@ impl Interpreter {
                     return r;
                 }
             }
-            if let Some(method) = instance_method(a, op.inplace_dunder()) {
+            // (An extension type's own slot, called directly; most have
+            // none.)
+            let mut method = None;
+            let k = op as u32;
+            if let Some(f) =
+                Self::ext_slot(a, crate::types::vm_key::EXT_IBINOP + k, op.inplace_dunder())
+            {
+                let r = Self::ext_call(&f, &[a.clone(), b.clone()])?;
+                if !r.is_same(&crate::vm_singletons::not_implemented()) {
+                    return Ok(r);
+                }
+            } else if !(inst.c_body.is_set()
+                && Self::class_lacks(
+                    inst.cls_raw(),
+                    crate::types::AttrKey::vm(crate::types::vm_key::IBINOP + k),
+                    op.inplace_dunder(),
+                ))
+            {
+                method = instance_method(a, op.inplace_dunder());
+            }
+            if let Some(method) = method {
                 let not_impl = crate::vm_singletons::not_implemented();
                 let r = self.call(&method, std::slice::from_ref(b), &[], globals)?;
                 if !r.is_same(&not_impl) {
@@ -68540,7 +68971,7 @@ impl Interpreter {
         // failure message ("unsupported operand type(s) for **=: …").
         match self.dispatch_binary_op(a, b, op, globals) {
             Err(e) if is_type_error(&e) => {
-                let plain = format!("unsupported operand type(s) for {}:", op.as_str());
+                let plain = format!("unsupported operand type(s) for {}:", operator_shown(op));
                 let msg = match &e {
                     RuntimeError::PyException(pe) => pe.message(),
                     RuntimeError::Internal(s) => s.clone(),
@@ -68590,6 +69021,13 @@ impl Interpreter {
                 let a2 = ua.unwrap_or_else(|| a.clone());
                 let b2 = ub.unwrap_or_else(|| b.clone());
                 return self.dispatch_binary_op(&a2, &b2, op, globals);
+            }
+        }
+        // An extension type's operand: its C slot, called with no bound
+        // method built.
+        if Self::is_ext(a) || Self::is_ext(b) {
+            if let Some(r) = Self::ext_binary(&[a.clone(), b.clone()], op) {
+                return r;
             }
         }
         // (Operands whose instances have no native payload, of classes
@@ -68662,7 +69100,7 @@ impl Interpreter {
             }
             return Err(type_error(format!(
                 "unsupported operand type(s) for {}: '{}' and '{}'",
-                op.as_str(),
+                operator_shown(op),
                 a.type_name_owned(),
                 b.type_name_owned()
             )));
@@ -68925,7 +69363,7 @@ impl Interpreter {
         if a_declined && b_declined {
             return Err(type_error(format!(
                 "unsupported operand type(s) for {}: '{}' and '{}'",
-                op.as_str(),
+                operator_shown(op),
                 a.type_name_owned(),
                 b.type_name_owned()
             )));
@@ -69678,6 +70116,11 @@ impl Interpreter {
         // the probes below. A `NotImplemented` answer goes on past the
         // forward call, as the lane further down does.
         if let Object::Instance(ia) = a {
+            if ia.c_body.is_set() {
+                if let Some(r) = self.ext_compare(&[a.clone(), b.clone()], op, globals) {
+                    return r;
+                }
+            }
             if ia.native.get().is_none()
                 && matches!(
                     b,
@@ -76138,8 +76581,8 @@ impl Interpreter {
                     && builtin_takes_no_keywords(b.name)
                 {
                     return Err(type_error(format!(
-                        "{}() takes no keyword arguments",
-                        b.name
+                        "{} takes no keyword arguments",
+                        builtin_function_str(b)
                     )));
                 }
                 // The hottest interpreter-aware builtins by one `match` (a
@@ -77474,8 +77917,8 @@ impl Interpreter {
                     // `id(1, **{'foo': 1})` → "id() takes no keyword
                     // arguments" (test_extcall).
                     return Err(type_error(format!(
-                        "{}() takes no keyword arguments",
-                        b.name
+                        "{} takes no keyword arguments",
+                        builtin_function_str(b)
                     )));
                 }
                 (b.call)(args)
@@ -82015,6 +82458,30 @@ impl Interpreter {
                 "type.__new__() takes exactly 3 arguments ({} given)",
                 args.len()
             )));
+        }
+
+        // An extension type's constructor: its two C slots, called at once.
+        if let Some(Object::Builtin(new)) = &plan.user_new {
+            let init = match &plan.init_fn {
+                Some(_) if plan.init_from_object => Some(None),
+                Some(Object::Builtin(b)) => Some(Some(b)),
+                Some(_) => None,
+                None => Some(None),
+            };
+            if let (Some(init), Some(construct), false) = (
+                init,
+                crate::types::ext_construct(),
+                crate::trace::any_observers_active(),
+            ) {
+                match construct(&cls, new, init, args, kwargs) {
+                    Some(Ok(crate::types::ExtBuilt::Done(obj))) => return Ok(obj),
+                    Some(Ok(crate::types::ExtBuilt::Made(obj))) => {
+                        return self.init_constructed(&cls, &plan, obj, args, kwargs);
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => {}
+                }
+            }
         }
 
         let instance = match &plan.user_new {
@@ -95345,6 +95812,18 @@ pub(crate) fn truth_result(r: Object, from_len: bool) -> Result<bool, RuntimeErr
     }
 }
 
+/// What [`Interpreter::ext_one`] asks of an extension type's instance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExtOne {
+    /// Its truth: `__bool__`, or `__len__` where the class has none.
+    Truth,
+    Len,
+    Abs,
+    Iter,
+    Hash,
+    Repr,
+}
+
 /// `__iter__`'s result `v` as `GET_ITER` takes it: an instance without
 /// `__next__` is the `TypeError` `Interpreter::make_iter` raises.
 pub(crate) fn iter_result(v: Object) -> Result<Object, RuntimeError> {
@@ -98385,13 +98864,25 @@ pub(crate) fn bound_is_native_builtin(method: &Object, name: &str) -> bool {
     false
 }
 
+/// [`callable_function_str`] of a native function: an extension's by its
+/// qualified name (`numpy.dot()`, `Vec.nrm()`), as CPython shows it.
+pub fn builtin_function_str(b: &crate::object::BuiltinFn) -> String {
+    let name = builtin_display_name(b.name);
+    if is_extension_fn(b.name) {
+        if let Some(qualified) = descr_registry::qualified_name_of(b) {
+            return format!("{qualified}()");
+        }
+    }
+    format!("{name}()")
+}
+
 /// CPython's `PyObject_FunctionStr`: the display form a call-site error
 /// uses for its callable — `module.qualname()` for Python functions,
 /// `name()` for builtins and classes, and `repr(obj)` as the fallback
 /// (`None(**h)` → "None argument after ** must be a mapping, …").
 pub(crate) fn callable_function_str(callable: &Object) -> Option<String> {
     match callable {
-        Object::Builtin(b) => Some(format!("{}()", b.name)),
+        Object::Builtin(b) => Some(builtin_function_str(b)),
         Object::Function(f) => {
             let qual = f
                 .slot("__qualname__")
@@ -103159,6 +103650,18 @@ fn format_missing_arguments(func_name: &str, kind: &str, names: &[&str]) -> Stri
     format!("{func_name}() missing {count} required {kind} argument{plural}: {joined}")
 }
 
+/// What the internal name of an extension module's function or method
+/// starts with: the dispatch knows many builtins by name, and an
+/// extension's own `len` or `sorted` isn't one of them.
+pub const EXTENSION_FN: &str = "_capi:";
+
+/// Whether `name` is the internal name of an extension module's function or
+/// method, which the C-API layer runs.
+#[inline]
+pub(crate) fn is_extension_fn(name: &str) -> bool {
+    name.starts_with(EXTENSION_FN)
+}
+
 /// The user-visible `__name__`/`__qualname__` for a builtin. Internal
 /// builtins registered under a dotted sentinel (e.g. the `str.format`
 /// method as `.format`, or `gc.collect` as `.gc.collect`) report their
@@ -103168,6 +103671,10 @@ pub fn builtin_display_name(name: &'static str) -> &'static str {
     // Interception sentinels (`__vm:exec`, `__vm:eval`, …) surface
     // their Python-visible name (`exec.__name__ == 'exec'`).
     if let Some(rest) = name.strip_prefix("__vm:") {
+        return rest;
+    }
+    // An extension module's function or method (see [`is_extension_fn`]).
+    if let Some(rest) = name.strip_prefix(EXTENSION_FN) {
         return rest;
     }
     // Generator-family sentinels carry internal names; surface the
@@ -105084,6 +105591,14 @@ fn tsdbg() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_TSDBG").is_some())
 }
 
+/// `op` as the message about operands that don't support it names it.
+fn operator_shown(op: BinOpKind) -> &'static str {
+    match op {
+        BinOpKind::Pow => "** or pow()",
+        _ => op.as_str(),
+    }
+}
+
 /// The `TypeError` of a `BINARY_OP` of `op` (augmented when `inplace`)
 /// whose method returned `NotImplemented` for two instances of `cls`.
 fn binop_type_error(
@@ -105093,9 +105608,12 @@ fn binop_type_error(
     right: &TypeObject,
 ) -> RuntimeError {
     type_error(format!(
-        "unsupported operand type(s) for {}{}: '{}' and '{}'",
-        op.as_str(),
-        if inplace { "=" } else { "" },
+        "unsupported operand type(s) for {}: '{}' and '{}'",
+        if inplace {
+            format!("{}=", op.as_str())
+        } else {
+            operator_shown(op).to_owned()
+        },
         left.name,
         right.name
     ))
@@ -106226,10 +106744,13 @@ fn builtin_fn_lane_ok(name: &'static str) -> bool {
 
 /// [`builtin_fn_lane_ok`] without the memo.
 fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
-    matches!(
-        name,
-        // builtins
-        "abs" | "aiter" | "all" | "anext" | "any" | "ascii" | "bin" | "callable" | "chr"
+    // (An extension's function: what it calls in the C API that reads a
+    // frame makes the frame stack whole itself.)
+    is_extension_fn(name)
+        || matches!(
+            name,
+            // builtins
+            "abs" | "aiter" | "all" | "anext" | "any" | "ascii" | "bin" | "callable" | "chr"
             | "delattr" | "divmod" | "format" | "getattr" | "hasattr" | "hash" | "hex" | "id"
             | "isinstance" | "issubclass" | "iter" | "len" | "max" | "min" | "next" | "oct"
             | "ord" | "pow" | "print" | "repr" | "round" | "setattr" | "sorted" | "sum"
@@ -106375,7 +106896,7 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // `_iterencode` (which may call `object_hook`, `default` and the
             // like, through the interpreter's reentrant calls)
             | "scanner" | "encoder"
-    )
+        )
 }
 
 fn is_super_callable(obj: &Object) -> bool {
@@ -114386,7 +114907,7 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         // hot-path cost.
         return Err(type_error(format!(
             "unsupported operand type(s) for {}: '{}' and '{}'",
-            op.as_str(),
+            operator_shown(op),
             a.type_name_owned(),
             b.type_name_owned()
         )));
@@ -114825,7 +115346,7 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
                 };
             Err(type_error(format!(
                 "unsupported operand type(s) for {}: '{}' and '{}'{hint}",
-                op.as_str(),
+                operator_shown(op),
                 orig_name(a_was_bool, &a),
                 orig_name(b_was_bool, &b)
             )))
@@ -116675,7 +117196,7 @@ fn complex_arith(
         }
         _ => Err(type_error(format!(
             "unsupported operand type(s) for {}: 'complex' and 'complex'",
-            op.as_str()
+            operator_shown(op)
         ))),
     }
 }

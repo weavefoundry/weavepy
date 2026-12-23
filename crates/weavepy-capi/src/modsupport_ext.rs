@@ -13,7 +13,6 @@ use weavepy_vm::object::{DictData, DictKey, Object, PyModule};
 use weavepy_vm::sync::Rc;
 
 use crate::object::{PyObject, PySsizeT};
-use crate::types::PyTypeObject;
 
 // ---------------------------------------------------------------------------
 // Module def / state registries
@@ -466,62 +465,4 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
         return core::ptr::null();
     }
     buf as *const *mut PyObject
-}
-
-// ---------------------------------------------------------------------------
-// METH_METHOD dispatch support
-// ---------------------------------------------------------------------------
-
-/// Invoke a `METH_METHOD | METH_FASTCALL | METH_KEYWORDS` C function
-/// (`PyCMethod`): `(self, defining_class, args, nargs, kwnames)`.
-/// The defining class is late-bound (the heap type pointer exists only
-/// after the method dict is assembled) via an `AtomicUsize` cell shared
-/// by all methods of the type — see `assemble_type_dict`.
-pub(crate) unsafe fn call_meth_method(
-    func: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-    self_ptr: *mut PyObject,
-    defining_class: *mut PyTypeObject,
-    args: &[Object],
-    kwargs: &[(String, Object)],
-) -> *mut PyObject {
-    let mut argv: Vec<*mut PyObject> = Vec::with_capacity(args.len() + kwargs.len());
-    {
-        let _pin = crate::mirror::enter_arg_pin();
-        for a in args {
-            argv.push(crate::object::into_owned(a.clone()));
-        }
-        for (_, v) in kwargs {
-            argv.push(crate::object::into_owned(v.clone()));
-        }
-    }
-    let nargs = args.len() as PySsizeT;
-    let kwnames: *mut PyObject = if kwargs.is_empty() {
-        core::ptr::null_mut()
-    } else {
-        let names: Vec<Object> = kwargs
-            .iter()
-            .map(|(k, _)| Object::from_str(k.as_str()))
-            .collect();
-        let _intern = crate::mirror::enter_intern_scope();
-        crate::object::into_owned(Object::new_tuple(names))
-    };
-    #[allow(clippy::missing_transmute_annotations)]
-    let cmethod: unsafe extern "C" fn(
-        *mut PyObject,
-        *mut PyTypeObject,
-        *const *mut PyObject,
-        PySsizeT,
-        *mut PyObject,
-    ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-    let argv_ptr = argv.as_ptr();
-    let result = crate::interp::ensure_active(|| unsafe {
-        cmethod(self_ptr, defining_class, argv_ptr, nargs, kwnames)
-    });
-    for &a in &argv {
-        unsafe { crate::object::Py_DecRef(a) };
-    }
-    if !kwnames.is_null() {
-        unsafe { crate::object::Py_DecRef(kwnames) };
-    }
-    result
 }

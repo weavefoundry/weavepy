@@ -1247,6 +1247,23 @@ pub(crate) mod vm_key {
     /// iter(self.name)`, see `Interpreter::wrapped_sequence`); the answer
     /// "no" is in `TypeObject::wrap_no`.
     pub(crate) const WRAP_ITER: u32 = 212;
+    /// The native special methods an extension type's class resolves (its
+    /// C slots' shims), for `Interpreter::ext_slot`: per binary operator
+    /// (sixteen each) the forward, reflected and in-place method, per
+    /// comparison (eight), then one each.
+    pub(crate) const EXT_BINOP: u32 = 224;
+    pub(crate) const EXT_RBINOP: u32 = 240;
+    pub(crate) const EXT_IBINOP: u32 = 256;
+    pub(crate) const EXT_CMP: u32 = 272;
+    pub(crate) const EXT_UNARY: u32 = 280;
+    pub(crate) const EXT_GETITEM: u32 = 284;
+    pub(crate) const EXT_SETITEM: u32 = 285;
+    pub(crate) const EXT_NEXT: u32 = 286;
+    pub(crate) const EXT_BOOL: u32 = 287;
+    pub(crate) const EXT_NO_BOOL: u32 = 288;
+    pub(crate) const EXT_FLOAT: u32 = 289;
+    /// Per `ExtOne`, from here.
+    pub(crate) const EXT_ONE: u32 = 290;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -1869,6 +1886,9 @@ pub struct TypeObject {
     /// so the drift is adopted the moment Python asks for the class of
     /// the class.
     pub c_ext_ptr: Cell<usize>,
+    /// The `PyTypeObject*` the C bridge resolved this class to, else 0.
+    /// The bridge fills it in; a class's C type never changes.
+    pub c_type_ptr: Cell<usize>,
     /// Memoised exception-family membership for this type's MRO (see
     /// `Interpreter::build_exception_instance`), packed as
     /// `attr_version << 10 | flags << 1 | 1`; `0` = not yet computed.
@@ -2335,6 +2355,7 @@ impl TypeObject {
             immutable: Cell::new(false),
             frozen_heap_type: Cell::new(false),
             c_ext_ptr: Cell::new(0),
+            c_type_ptr: Cell::new(0),
             exc_families: Cell::new(0),
         });
         let mro = compute_c3(&ty, &bases, name)?;
@@ -3848,33 +3869,30 @@ pub struct CBody(Cell<bool>);
 
 /// The body pointers of the instances whose [`CBody`] flag is set, by the
 /// flag's address.
-fn c_bodies() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, usize>> {
-    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
-        std::sync::OnceLock::new();
-    TABLE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+static C_BODIES: crate::ptrmap::PtrMap = crate::ptrmap::PtrMap::new();
+
+/// (Two instances' flags are never closer than the map's keys may be: an
+/// instance's allocation also holds its two counts.)
+const _: () = assert!(
+    std::mem::size_of::<PyInstance>() + 2 * std::mem::size_of::<usize>()
+        >= crate::ptrmap::KEY_SPACING
+);
 
 impl CBody {
     /// The body pointer (`0` when the instance has no faithful body).
     #[inline]
     pub fn get(&self) -> usize {
         if self.0.get() {
-            self.get_slow()
+            C_BODIES.get(std::ptr::from_ref(self) as usize)
         } else {
             0
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn get_slow(&self) -> usize {
-        c_bodies()
-            .get(&(std::ptr::from_ref(self) as usize))
-            .copied()
-            .unwrap_or(0)
+    /// Whether the instance has a body.
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.0.get()
     }
 
     /// Record the body pointer this instance now owns (`0` forgets it).
@@ -3883,11 +3901,11 @@ impl CBody {
         let key = std::ptr::from_ref(self) as usize;
         if p == 0 {
             if self.0.get() {
-                c_bodies().remove(&key);
+                C_BODIES.set(key, 0);
                 self.0.set(false);
             }
         } else {
-            c_bodies().insert(key, p);
+            C_BODIES.set(key, p);
             self.0.set(true);
         }
     }
@@ -3910,6 +3928,77 @@ static INSTANCE_BODY_FREE: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock:
 /// Idempotent — a second registration is ignored.
 pub fn register_instance_body_free(f: fn(usize)) {
     let _ = INSTANCE_BODY_FREE.set(f);
+}
+
+/// What asks the C-API layer to keep an instance whose last reference in
+/// the VM is going: `Err` gives the instance back, `Ok` says a C extension
+/// holds references to its body, which the instance now belongs to.
+type BodyKeep = fn(usize, Rc<PyInstance>) -> Result<(), Rc<PyInstance>>;
+static INSTANCE_BODY_KEEP: std::sync::OnceLock<BodyKeep> = std::sync::OnceLock::new();
+
+/// Register the hook [`keep_for_c`] calls. Idempotent.
+pub fn register_instance_body_keep(f: BodyKeep) {
+    let _ = INSTANCE_BODY_KEEP.set(f);
+}
+
+/// What an extension type's constructor made: an instance whose C
+/// `tp_init` ran too, or what its `tp_new` returned when that is for the
+/// general path to initialise.
+#[derive(Debug)]
+pub enum ExtBuilt {
+    Done(Object),
+    Made(Object),
+}
+
+/// Calls `cls` through the C slots behind its `__new__` and (unless it's
+/// `object`'s) its `__init__`, with one argument tuple for both, as
+/// CPython's `type_call` does. `None` if either isn't a C slot.
+type ExtConstruct = fn(
+    &Rc<TypeObject>,
+    &Rc<crate::object::BuiltinFn>,
+    Option<&Rc<crate::object::BuiltinFn>>,
+    &[Object],
+    &[(String, Object)],
+) -> Option<Result<ExtBuilt, crate::error::RuntimeError>>;
+static EXT_CONSTRUCT: std::sync::OnceLock<ExtConstruct> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's constructor. Idempotent.
+pub fn register_ext_construct(f: ExtConstruct) {
+    let _ = EXT_CONSTRUCT.set(f);
+}
+
+pub(crate) fn ext_construct() -> Option<ExtConstruct> {
+    EXT_CONSTRUCT.get().copied()
+}
+
+/// Steps an extension type's iterator through the C slot behind its class's
+/// `__next__`: `Ok(None)` is an end it had nothing to say about, which takes
+/// no `StopIteration` to tell. `None` if that isn't a C slot.
+type ExtNext = fn(
+    &Rc<crate::object::BuiltinFn>,
+    &Object,
+) -> Option<Result<Option<Object>, crate::error::RuntimeError>>;
+static EXT_NEXT: std::sync::OnceLock<ExtNext> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's step. Idempotent.
+pub fn register_ext_next(f: ExtNext) {
+    let _ = EXT_NEXT.set(f);
+}
+
+pub(crate) fn ext_next() -> Option<ExtNext> {
+    EXT_NEXT.get().copied()
+}
+
+/// The last reference to `inst`, which has a C body, is going: a reference
+/// an extension took with the inlined `Py_INCREF`, to a pointer it was lent,
+/// is one the VM never saw, and keeps the instance alive as it does in
+/// CPython.
+#[cold]
+pub(crate) fn keep_for_c(inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
+    match INSTANCE_BODY_KEEP.get() {
+        Some(keep) => keep(inst.c_body.get(), inst),
+        None => Err(inst),
+    }
 }
 
 /// Slot values stored separately from an instance's `__dict__`.

@@ -33,15 +33,12 @@
 //!   [`crate::mirror::native_of`] resolves the pointer back to *the same*
 //!   instance without owning it.
 //! * While **C holds at least one reference** (the body's `ob_refcnt` is
-//!   positive) the [`STRONG`] map pins the instance with a real `Rc`, so a
+//!   positive) the prefix's `obj` pins the instance with a real `Rc`, so a
 //!   pointer handed to C never dangles even if the VM drops its last
 //!   reference first. When C's refcount reaches zero
 //!   ([`release_c_ownership`]) that pin is dropped; the block survives as
 //!   long as the VM still references the instance, and is reclaimed with
 //!   the instance otherwise.
-
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 use weavepy_vm::object::Object;
 use weavepy_vm::sync::Rc;
@@ -50,29 +47,23 @@ use weavepy_vm::types::PyInstance;
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
 
-/// C-side ownership of inline instances: `body pointer -> Rc<PyInstance>`.
-///
-/// An entry exists exactly while the body's C refcount is positive —
-/// i.e. while a C extension holds a reference. It is the strong edge
-/// that keeps the native instance (and therefore its faithful body)
-/// alive for C even after the VM has dropped its last reference. The
-/// [`MirrorPrefix`](crate::mirror::MirrorPrefix)'s back-reference is a
-/// `Weak`, so this map is the *only* strong C→instance link and there
-/// is no ownership cycle.
-///
-/// Process-global (RFC 0047, wave 5): an instance pinned on the importing
-/// thread is released from whichever `threading.Thread` drops the last C
-/// reference, so a per-thread map would leak the pin (and, worse, let a
-/// worker misroute the body's free). Guard is a plain `Mutex`; every
-/// mutation drops removed values *after* the lock is released because
-/// dropping an `Rc<PyInstance>` can re-enter this map.
-static STRONG: Mutex<Option<HashMap<usize, Rc<PyInstance>>>> = Mutex::new(None);
+// The pin that keeps an instance alive for C is the prefix's own `obj`
+// field, which holds the instance exactly while the body's C refcount is
+// positive. It is the strong edge that keeps the native instance (and
+// therefore its faithful body) alive for C even after the VM has dropped its
+// last reference; the prefix's other link, `inst`, is a `Weak`, so there is
+// no ownership cycle. A pin is always moved out of the prefix before it's
+// dropped, since dropping the last `Rc` runs `PyInstance::drop` and the free
+// hook, which frees the prefix.
 
 /// Install the VM hook that frees an instance's faithful body when the
 /// instance is collected (RFC 0045, wave 3). Idempotent; called from
 /// [`crate::interp::ensure_initialised`].
 pub fn install() {
     weavepy_vm::types::register_instance_body_free(free_instance_body_hook);
+    weavepy_vm::types::register_instance_body_keep(crate::object::keep_instance_for_c);
+    weavepy_vm::types::register_ext_construct(crate::dunder_shim::construct);
+    weavepy_vm::types::register_ext_next(crate::dunder_shim::step);
     // RFC 0076 WS1: let `sys.getrefcount` discount clones held only by
     // the pin caches (parked identity boxes, dead scalar/tuple pins).
     weavepy_vm::gc_trace::register_pin_clone_count(crate::object::pin_clone_count_hook);
@@ -86,7 +77,7 @@ pub fn install() {
 /// On the **first** crossing the body is allocated `tp_basicsize` bytes
 /// wide (its `ob_refcnt` starts at 1, representing C's borrow) and
 /// recorded in `inst.c_body`; subsequent crossings return that same
-/// pointer. Either way C's borrow is pinned in [`STRONG`] for the
+/// pointer. Either way C's borrow is pinned in the prefix for the
 /// lifetime of the reference, and the returned pointer carries one C
 /// reference the caller owns.
 pub fn instance_body_out(inst: &Rc<PyInstance>, ty: *mut PyTypeObject) -> *mut PyObject {
@@ -149,7 +140,7 @@ pub fn instance_body_out(inst: &Rc<PyInstance>, ty: *mut PyTypeObject) -> *mut P
 /// ujson serializer walked `FrozenList`'s payload bytes as a pointer
 /// array and segfaulted on `to_json(orient="table")`.
 ///
-/// Same identity / caching / [`STRONG`]-pinning contract as
+/// Same identity / caching / pinning contract as
 /// [`instance_body_out`]. Returns `None` when `ty` is not a registered
 /// container-body type — the caller falls through to the identity box.
 pub fn container_body_out(inst: &Rc<PyInstance>, ty: *mut PyTypeObject) -> Option<*mut PyObject> {
@@ -227,7 +218,9 @@ pub fn make_inline_instance(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyO
     // `dict.__init__` then demands a real dict payload on the instance.
     let inst = {
         let bt = weavepy_vm::builtin_types::builtin_types();
-        let native: Option<Object> = if cls.is_subclass_of(&bt.dict_) {
+        let native: Option<Object> = if !crate::types::has_container_base(ty, &cls) {
+            None
+        } else if cls.is_subclass_of(&bt.dict_) {
             Some(Object::Dict(weavepy_vm::sync::Rc::new(
                 weavepy_vm::sync::RefCell::new(weavepy_vm::object::DictData::default()),
             )))
@@ -282,11 +275,98 @@ fn attach_body(inst: &Rc<PyInstance>, ty: *mut PyTypeObject, body_bytes: usize) 
     body
 }
 
-/// Pin the instance in [`STRONG`] under `body`. The previous value (if
-/// any) is dropped *after* the borrow is released — dropping an
-/// `Rc<PyInstance>` can run `PyInstance::drop` → the free hook → back
-/// into [`STRONG`], which would otherwise re-borrow it mutably.
-fn strong_pin(body: *mut PyObject, inst: &Rc<PyInstance>) {
+/// The pointer C has of a value for the length of one call, whose caller
+/// holds the value.
+///
+/// An instance that has a pointer of its own and that C has no other
+/// reference to is lent as it is: nothing has to pin it, since it outlives
+/// the call. Any other value
+/// crosses as [`crate::object::into_owned`] has it.
+pub(crate) struct Lent<'a> {
+    ptr: *mut PyObject,
+    unpinned: Option<&'a Rc<PyInstance>>,
+}
+
+impl<'a> Lent<'a> {
+    #[inline]
+    pub(crate) fn new(value: &'a Object) -> Self {
+        if let Object::Instance(inst) = value {
+            if inst.c_body.is_set() && !weavepy_vm::gil::free_threading_enabled() {
+                let ptr = inst.c_body.get() as *mut PyObject;
+                let head = unsafe { &mut *ptr };
+                if head.ob_refcnt <= 0 && (is_inline(head) || crate::object::box_has_home(ptr)) {
+                    head.ob_refcnt = 1;
+                    return Self {
+                        ptr,
+                        unpinned: Some(inst),
+                    };
+                }
+            }
+        }
+        Self {
+            ptr: crate::object::into_owned(value.clone()),
+            unpinned: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> *mut PyObject {
+        self.ptr
+    }
+
+    /// The pointer, and whether it's for [`Self::give_back`] to release
+    /// rather than `Py_DecRef`.
+    pub(crate) fn into_raw(self) -> (*mut PyObject, bool) {
+        let lent = std::mem::ManuallyDrop::new(self);
+        (lent.ptr, lent.unpinned.is_some())
+    }
+
+    /// Release `ptr`, which was lent unpinned for `value`.
+    pub(crate) fn give_back(ptr: *mut PyObject, value: &'a Object) {
+        let unpinned = match value {
+            Object::Instance(inst) => Some(inst),
+            _ => None,
+        };
+        drop(Self { ptr, unpinned });
+    }
+}
+
+#[inline]
+fn is_inline(head: &PyObject) -> bool {
+    crate::types::type_flags(head.ob_type).0 & crate::types::tyflag::INLINE != 0
+}
+
+impl Drop for Lent<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let Some(inst) = self.unpinned else {
+            unsafe { crate::object::Py_DecRef(self.ptr) };
+            return;
+        };
+        let head = unsafe { &mut *self.ptr };
+        head.ob_refcnt -= 1;
+        if head.ob_refcnt > 0 {
+            // C kept a reference, which holds the instance from now on.
+            if is_inline(head) {
+                strong_pin(self.ptr, inst);
+            } else {
+                crate::object::pin_box(self.ptr, Some(inst));
+            }
+            return;
+        }
+        head.ob_refcnt = 0;
+        if !is_inline(head) {
+            crate::object::pin_box(self.ptr, None);
+        }
+        crate::containers::invalidate_borrowed_cache(self.ptr);
+        crate::argparse::drop_tethered(self.ptr);
+    }
+}
+
+/// Pin the instance in the prefix of its body. The previous value (if
+/// any) is dropped last — dropping an `Rc<PyInstance>` can run
+/// `PyInstance::drop` → the free hook, which reads the prefix.
+pub(crate) fn strong_pin(body: *mut PyObject, inst: &Rc<PyInstance>) {
     if crate::mirror::body_trace_enabled() {
         let tn = unsafe { crate::object::debug_type_name(body) };
         if tn.contains("Engine") || tn.contains("BlockManager") {
@@ -294,15 +374,13 @@ fn strong_pin(body: *mut PyObject, inst: &Rc<PyInstance>) {
             eprintln!("[PIN] body=0x{:x} type={} refcnt={}", body as usize, tn, rc);
         }
     }
-    let previous = STRONG.lock().ok().and_then(|mut g| {
-        g.get_or_insert_with(HashMap::new)
-            .insert(body as usize, inst.clone())
-    });
+    let pre = unsafe { crate::mirror::prefix_of(body) };
+    let previous = unsafe { std::mem::replace(&mut (*pre).obj, Object::Instance(inst.clone())) };
     drop(previous);
 }
 
 /// End C's borrow of an inline instance body (RFC 0045): its C refcount
-/// has reached zero. Drops the [`STRONG`] pin — the block itself is owned
+/// has reached zero. Drops the pin — the block itself is owned
 /// by the instance and is freed when the instance is collected (which may
 /// happen synchronously here, if the VM also holds no further reference).
 ///
@@ -320,16 +398,9 @@ pub unsafe fn release_c_ownership(p: *mut PyObject) {
             );
         }
     }
-    // Take the pin out *before* dropping it: dropping the last `Rc` runs
-    // `PyInstance::drop`, which calls the free hook, which touches
-    // `STRONG` again — so the lock must already be released. (`Mutex`,
-    // unlike the old thread-local `RefCell`, would deadlock rather than
-    // panic on re-entry — same discipline, harder failure.)
-    let pinned = STRONG
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&(p as usize))));
-    if pinned.is_some() {
+    let pre = unsafe { crate::mirror::prefix_of(p) };
+    let pinned = unsafe { std::mem::replace(&mut (*pre).obj, Object::None) };
+    if matches!(pinned, Object::Instance(_)) {
         // C just dropped what may be this instance's last program-visible
         // reference; the plain `Rc` drop below reclaims it then (running
         // `tp_dealloc` through the free hook), as CPython's would.
@@ -402,13 +473,17 @@ thread_local! {
 
 /// Called by the absorbing `tp_free` paths: record that the extension's
 /// `tp_dealloc` explicitly released `body` (see [`BODY_FREE_CONSENT`]).
-pub(crate) fn note_body_free_consented(body: usize) {
-    let _ = BODY_FREE_CONSENT.try_with(|c| {
-        let (ptr, _) = c.get();
-        if ptr == body {
-            c.set((ptr, true));
-        }
-    });
+/// Whether `body` is the one being released.
+pub(crate) fn note_body_free_consented(body: usize) -> bool {
+    BODY_FREE_CONSENT
+        .try_with(|c| {
+            let ours = c.get().0 == body;
+            if ours {
+                c.set((body, true));
+            }
+            ours
+        })
+        .unwrap_or(false)
 }
 
 /// VM hook: free an instance's faithful body when the instance is
@@ -426,37 +501,18 @@ fn free_instance_body_hook(body: usize) {
         let tn = unsafe { crate::object::debug_type_name(p) };
         eprintln!("[FREE-HOOK] body=0x{body:x} type={tn}");
     }
-    // RFC 0046 (wave 4): a *non-inline* instance's `c_body` holds a plain
-    // identity `PyObjectBox`, not a faithful mirror body. That box is owned
-    // by C's refcount and reclaimed by `free_box` (which clears `c_body`
-    // first), so the box's strong payload pins the instance and this hook
-    // can only see it if some future refactor breaks that invariant. Guard
-    // defensively: routing a non-body through the faithful free path below
-    // would read a mirror prefix that does not exist. `free_box` frees it
-    // correctly instead. `is_instance_body` only reads `ob_type`, so it is
-    // sound on a live box.
+    // A *non-inline* instance's `c_body` holds a plain identity
+    // `PyObjectBox`, not a faithful mirror body.
     if !unsafe { crate::mirror::is_instance_body(p) } {
-        unsafe { crate::object::free_box(p) };
+        unsafe { crate::object::free_instance_box(p) };
         return;
     }
     // The instance only reaches `Drop` once its strong count is zero, and
-    // a live `STRONG` pin *is* a strong count — so no pin can remain here.
-    //
-    // A poisoned mutex means a panic already aborted a mutation mid-flight;
-    // bail without freeing rather than compound the damage.
-    match STRONG
-        .lock()
-        .map(|mut g| g.as_mut().and_then(|m| m.remove(&body)))
-    {
-        Ok(stale) => {
-            debug_assert!(
-                stale.is_none(),
-                "RFC 0045: instance collected while C still owned its body"
-            );
-            drop(stale);
-        }
-        Err(_) => return,
-    }
+    // the prefix's pin *is* a strong count — so no pin can remain here.
+    debug_assert!(
+        matches!(unsafe { &(*crate::mirror::prefix_of(p)).obj }, Object::None),
+        "RFC 0045: instance collected while C still owned its body"
+    );
 
     // RFC 0075 WS9: the body's C refcount can be positive here even though
     // the pin is gone. The pin tracks references acquired through *our*

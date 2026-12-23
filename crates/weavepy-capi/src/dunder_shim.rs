@@ -22,12 +22,16 @@
 //! decoded [`SlotTable`], it returns a vector of `(name, Object)`
 //! pairs to insert into the type's dict.
 
+use crate::instance::Lent;
 use std::os::raw::c_int;
 use weavepy_vm::shared_value::SharedStr;
 
 use weavepy_vm::error::{type_error, RuntimeError};
 use weavepy_vm::object::{BuiltinFn, DictKey, Object};
 use weavepy_vm::sync::Rc;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::object::PyObject;
 use crate::slottable::{self as ids, SlotPtr, SlotTable};
@@ -63,6 +67,55 @@ type NewFunc = unsafe extern "C" fn(
     *mut PyObject,
 ) -> *mut PyObject;
 
+/// The type whose slots a set of shims calls: its name, and the cell its
+/// pointer is stored in once the type exists.
+#[derive(Clone, Debug)]
+struct ShimOwner {
+    name: SharedStr,
+    class: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for ShimOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.name.fmt(f)
+    }
+}
+
+impl ShimOwner {
+    /// The pointer of `args[0]`, the instance whose slot is to be called (a
+    /// new reference): the slot reads its fields without asking what it is,
+    /// so anything but an instance of the type is refused here, as
+    /// CPython's slot wrapper refuses it.
+    fn receiver<'a>(&self, args: &'a [Object], name: &str) -> Result<Lent<'a>, RuntimeError> {
+        let Some(slf) = args.first() else {
+            return Err(type_error(format!(
+                "descriptor '{name}' of '{self}' object needs an argument"
+            )));
+        };
+        let lent = Lent::new(slf);
+        if crate::module::receiver_ok(self.class.load(Ordering::Relaxed), lent.ptr(), slf) {
+            return Ok(lent);
+        }
+        Err(type_error(format!(
+            "descriptor '{name}' requires a '{self}' object but received a '{}'",
+            slf.type_name_owned()
+        )))
+    }
+}
+
+/// Refuse a call with other than `n` arguments past the instance, as
+/// CPython's `check_num_args` words it.
+fn check_num_args(args: &[Object], n: usize) -> Result<(), RuntimeError> {
+    if args.len() == n + 1 || args.is_empty() {
+        return Ok(());
+    }
+    Err(type_error(format!(
+        "expected {n} argument{}, got {}",
+        if n == 1 { "" } else { "s" },
+        args.len() - 1
+    )))
+}
+
 // ----------------------------------------------------------------
 // Dunder synthesis.
 // ----------------------------------------------------------------
@@ -73,10 +126,14 @@ type NewFunc = unsafe extern "C" fn(
 pub fn install_dunder_shims(
     table: &SlotTable,
     type_name: String,
+    defining_class: Arc<AtomicUsize>,
     new_null_raises: bool,
 ) -> Vec<(String, Object)> {
     let mut out = Vec::new();
-    let name = SharedStr::from(type_name.as_str());
+    let name = ShimOwner {
+        name: SharedStr::from(type_name.as_str()),
+        class: defining_class,
+    };
 
     // Numeric protocol → __add__ / __sub__ / __mul__ / __matmul__ / …
     install_binary(&mut out, table, ids::Py_nb_add, "__add__", &name);
@@ -343,7 +400,7 @@ pub fn install_dunder_shims(
 fn install_buffer_dunders(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     if table.get(ids::Py_bf_getbuffer).is_null() {
         return;
@@ -371,11 +428,11 @@ fn install_buffer_dunders(
                 }
             },
         };
-        let self_p = crate::object::into_owned(args[0].clone());
+        let slf = tn.receiver(args, "__buffer__")?;
+        let self_p = slf.ptr();
         let raw = crate::interp::ensure_active(|| unsafe {
             crate::memoryview::PyMemoryView_FromObjectAndFlags(self_p, flags)
         });
-        unsafe { crate::object::Py_DecRef(self_p) };
         unwrap_pyobject(raw)
     };
     out.push((
@@ -416,7 +473,7 @@ fn install_unary(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -427,8 +484,8 @@ fn install_unary(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: UnaryFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
-        invoke_unary(func, self_p)
+        let slf = primary_self(args, static_name, &tn)?;
+        invoke_unary(func, &slf)
     };
     out.push((
         mname,
@@ -446,7 +503,7 @@ fn install_binary(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -458,7 +515,7 @@ fn install_binary(
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: BinaryFunc = unsafe { slot.cast() };
         let (a, b) = binary_args(args, static_name, &tn)?;
-        invoke_binary(func, a, b)
+        invoke_binary(func, &a, &b)
     };
     out.push((
         mname,
@@ -483,7 +540,7 @@ fn install_binary_reflected(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -494,8 +551,8 @@ fn install_binary_reflected(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: BinaryFunc = unsafe { slot.cast() };
-        let (self_p, other_p) = binary_args(args, static_name, &tn)?;
-        invoke_binary(func, other_p, self_p)
+        let (slf, other) = binary_args(args, static_name, &tn)?;
+        invoke_binary(func, &other, &slf)
     };
     out.push((
         mname,
@@ -513,7 +570,7 @@ fn install_ternary(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -530,7 +587,8 @@ fn install_ternary(
                 args.len()
             )));
         }
-        let self_p = crate::object::into_owned(args[0].clone());
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let b_p = crate::object::into_owned(args[1].clone());
         let c_p = if args.len() == 3 {
             crate::object::into_owned(args[2].clone())
@@ -540,13 +598,11 @@ fn install_ternary(
         };
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, b_p, c_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(b_p);
             crate::object::Py_DecRef(c_p);
         }
         unwrap_pyobject(raw)
     };
-    let _ = tn;
     out.push((
         mname,
         Object::Builtin(Rc::new(BuiltinFn {
@@ -572,7 +628,7 @@ fn install_ternary_reflected(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -584,13 +640,12 @@ fn install_ternary_reflected(
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: TernaryFunc = unsafe { slot.cast() };
         // Bound as (self, other); reflected power computes `other ** self`.
-        let (self_p, other_p) = binary_args(args, static_name, &tn)?;
+        let (slf, other) = binary_args(args, static_name, &tn)?;
+        let (self_p, other_p) = (slf.ptr(), other.ptr());
         let none = crate::singletons::none_ptr();
         unsafe { crate::object::Py_IncRef(none) };
         let raw = crate::interp::ensure_active(|| unsafe { func(other_p, self_p, none) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
-            crate::object::Py_DecRef(other_p);
             crate::object::Py_DecRef(none);
         }
         unwrap_pyobject(raw)
@@ -611,7 +666,7 @@ fn install_inquiry(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -622,12 +677,13 @@ fn install_inquiry(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: Inquiry = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let r = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::Bool(r != 0))
     };
     out.push((
@@ -646,7 +702,7 @@ fn install_lenfunc(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -657,12 +713,13 @@ fn install_lenfunc(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: LenFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let n = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         if n < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::Int(n as i64))
     };
     out.push((
@@ -681,7 +738,7 @@ fn install_ssize_arg(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -692,18 +749,13 @@ fn install_ssize_arg(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: SsizeArgFunc = unsafe { slot.cast() };
-        if args.len() != 2 {
-            return Err(type_error(format!(
-                "{static_name}() takes 2 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 1)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let idx = match &args[1] {
             Object::Int(i) => *i as isize,
             Object::Bool(b) => isize::from(*b),
             _ => {
-                unsafe { crate::object::Py_DecRef(self_p) };
                 return Err(type_error(format!(
                     "{}.{} requires int index",
                     tn, static_name
@@ -711,7 +763,6 @@ fn install_ssize_arg(
             }
         };
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, idx) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         unwrap_pyobject(raw)
     };
     out.push((
@@ -730,7 +781,7 @@ fn install_ssize_obj_arg(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -741,18 +792,13 @@ fn install_ssize_obj_arg(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: SsizeObjArgProc = unsafe { slot.cast() };
-        if args.len() != 3 {
-            return Err(type_error(format!(
-                "{static_name}() takes 3 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 2)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let idx = match &args[1] {
             Object::Int(i) => *i as isize,
             Object::Bool(b) => isize::from(*b),
             _ => {
-                unsafe { crate::object::Py_DecRef(self_p) };
                 return Err(type_error(format!(
                     "{}.{} requires int index",
                     tn, static_name
@@ -762,12 +808,12 @@ fn install_ssize_obj_arg(
         let value_p = crate::object::into_owned(args[2].clone());
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, idx, value_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(value_p);
         }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -786,7 +832,7 @@ fn install_obj_obj(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -797,15 +843,13 @@ fn install_obj_obj(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: ObjObjProc = unsafe { slot.cast() };
-        let (a, b) = binary_args(args, static_name, &tn)?;
+        let (slf, other) = binary_args(args, static_name, &tn)?;
+        let (a, b) = (slf.ptr(), other.ptr());
         let r = crate::interp::ensure_active(|| unsafe { func(a, b) });
-        unsafe {
-            crate::object::Py_DecRef(a);
-            crate::object::Py_DecRef(b);
-        }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::Bool(r != 0))
     };
     out.push((
@@ -824,7 +868,7 @@ fn install_obj_obj_arg(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -835,25 +879,20 @@ fn install_obj_obj_arg(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: ObjObjArgProc = unsafe { slot.cast() };
-        if args.len() != 3 {
-            return Err(type_error(format!(
-                "{static_name}() takes 3 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 2)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let key_p = crate::object::into_owned(args[1].clone());
         let val_p = crate::object::into_owned(args[2].clone());
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, key_p, val_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(key_p);
             crate::object::Py_DecRef(val_p);
         }
-        let _ = tn;
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -875,7 +914,7 @@ fn install_delitem(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
     slot_id: c_int,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -884,24 +923,19 @@ fn install_delitem(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: ObjObjArgProc = unsafe { slot.cast() };
-        if args.len() != 2 {
-            return Err(type_error(format!(
-                "__delitem__() takes 2 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 1)?;
+        let slf = tn.receiver(args, "__delitem__")?;
+        let self_p = slf.ptr();
         let key_p = crate::object::into_owned(args[1].clone());
         let r =
             crate::interp::ensure_active(|| unsafe { func(self_p, key_p, std::ptr::null_mut()) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(key_p);
         }
-        let _ = tn;
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -920,7 +954,7 @@ fn install_repr(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -931,9 +965,9 @@ fn install_repr(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: ReprFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         unwrap_pyobject(raw)
     };
     out.push((
@@ -952,7 +986,7 @@ fn install_get_iter(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -963,9 +997,9 @@ fn install_get_iter(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: GetIterFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         unwrap_pyobject(raw)
     };
     out.push((
@@ -984,7 +1018,7 @@ fn install_iter_next(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -994,43 +1028,124 @@ fn install_iter_next(
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
-        let func: IterNextFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
-        if raw.is_null() {
-            // CPython convention: a NULL return without an exception
-            // means StopIteration.
-            if let Some(p) = crate::errors::take_pending() {
-                return Err(crate::errors::to_runtime_error(p));
-            }
-            return Err(weavepy_vm::error::RuntimeError::PyException(
-                weavepy_vm::error::PyException::new(weavepy_vm::builtin_types::make_exception(
-                    "StopIteration",
-                    String::new(),
-                )),
-            ));
-        }
-        let out = unsafe { crate::object::clone_object(raw) };
-        unsafe { crate::object::Py_DecRef(raw) };
-        Ok(out)
+        check_num_args(args, 0)?;
+        // CPython convention: a NULL return without an exception means
+        // StopIteration.
+        iter_step(slot, &tn, static_name, args)?.ok_or_else(|| {
+            weavepy_vm::error::RuntimeError::PyException(weavepy_vm::error::PyException::new(
+                weavepy_vm::builtin_types::make_exception("StopIteration", String::new()),
+            ))
+        })
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    let known: &'static IterSlot = Box::leak(Box::new((slot, type_name.clone())));
+    NEXT_OF.add(
+        Rc::as_ptr(&shim) as usize,
+        1,
+        Some(std::ptr::from_ref(known) as usize),
+    );
+    std::mem::forget(shim.clone());
+    note_static_next(type_name.class.load(Ordering::Relaxed), slot);
+    out.push((mname, Object::Builtin(shim)));
+}
+
+/// The `tp_iternext` of each static type that has one of its own, by the
+/// type's address: such a type never changes.
+static STATIC_NEXT: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+/// (`class` is 0 for a type made from a spec, whose pointer isn't known
+/// yet.)
+fn note_static_next(class: usize, slot: SlotPtr) {
+    let ours = [
+        crate::builtin_slots::tp_iternext_bridge as *const (),
+        crate::types::synth_tp_iternext as *const (),
+        crate::abstract_::PyIter_Next as *const (),
+    ];
+    if class != 0 && !ours.contains(&slot.0.cast_const().cast()) {
+        STATIC_NEXT.add(class, 1, Some(slot.0 as usize));
+    }
+}
+
+/// The next item of an instance of a static extension type, for C code
+/// that asks: its `tp_iternext` called as CPython's `PyIter_Next` calls
+/// it. `None` for any other iterator.
+///
+/// # Safety
+/// `it` must be a valid `PyObject*`.
+pub(crate) unsafe fn static_next(it: *mut PyObject) -> Option<*mut PyObject> {
+    let (flags, slot) = STATIC_NEXT.get(unsafe { (*it).ob_type } as usize);
+    if flags == 0 {
+        return None;
+    }
+    let next: IterNextFunc = unsafe { SlotPtr(slot as *mut std::os::raw::c_void).cast() };
+    let item = unsafe { next(it) };
+    if item.is_null()
+        && crate::errors::pending().is_some()
+        && unsafe { crate::errors::PyErr_ExceptionMatches(crate::errors::PyExc_StopIteration) } != 0
+    {
+        unsafe { crate::errors::PyErr_Clear() };
+    }
+    Some(item)
+}
+
+/// A `tp_iternext` and the type it's of.
+type IterSlot = (SlotPtr, ShimOwner);
+
+/// The [`IterSlot`] behind each `__next__` shim, as [`SLOT_OF`] keeps them.
+static NEXT_OF: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+/// See [`weavepy_vm::types::register_ext_next`].
+pub(crate) fn step(
+    shim: &Rc<BuiltinFn>,
+    it: &Object,
+) -> Option<Result<Option<Object>, RuntimeError>> {
+    let (flags, known) = NEXT_OF.get(Rc::as_ptr(shim) as usize);
+    if flags == 0 {
+        return None;
+    }
+    // SAFETY: leaked by `install_iter_next`.
+    let (slot, owner) = unsafe { &*(known as *const IterSlot) };
+    Some(iter_step(
+        *slot,
+        owner,
+        "__next__",
+        std::slice::from_ref(it),
+    ))
+}
+
+/// The `tp_iternext` `slot` called on `args[0]`: `None` at the end, unless
+/// the slot raised a `StopIteration` of its own.
+fn iter_step(
+    slot: SlotPtr,
+    owner: &ShimOwner,
+    name: &'static str,
+    args: &[Object],
+) -> Result<Option<Object>, RuntimeError> {
+    let func: IterNextFunc = unsafe { slot.cast() };
+    let slf = owner.receiver(args, name)?;
+    let self_p = slf.ptr();
+    let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
+    if raw.is_null() {
+        let raised = crate::errors::take_pending().map(crate::errors::to_runtime_error);
+        crate::interp::release_drops();
+        return raised.map_or(Ok(None), Err);
+    }
+    let out = unsafe { crate::object::clone_object(raw) };
+    unsafe { crate::object::Py_DecRef(raw) };
+    crate::interp::release_drops();
+    Ok(Some(out))
 }
 
 fn install_richcmp(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
     slot_id: c_int,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1048,25 +1163,18 @@ fn install_richcmp(
         let tn = type_name.clone();
         let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
             let func: RichCmpFunc = unsafe { slot.cast() };
-            let (a, b) = binary_args(args, static_name, &tn)?;
+            let (slf, other) = binary_args(args, static_name, &tn)?;
+            let (a, b) = (slf.ptr(), other.ptr());
             // TEMP diagnostic: catch dangling operands before numpy derefs them.
-            if std::env::var_os("WEAVEPY_RCMP_DIAG").is_some() {
+            if env_flag!("WEAVEPY_RCMP_DIAG") {
                 wp_rcmp_diag(&args[0], a, "self");
                 wp_rcmp_diag(&args[1], b, "other");
                 if (a as usize) <= 0x10000 || (b as usize) <= 0x10000 {
                     eprintln!("[RCMP-BAD] skipping func call to avoid crash");
-                    unsafe {
-                        crate::object::Py_DecRef(a);
-                        crate::object::Py_DecRef(b);
-                    }
                     return Ok(weavepy_vm::vm_singletons::not_implemented());
                 }
             }
             let raw = crate::interp::ensure_active(|| unsafe { func(a, b, op) });
-            unsafe {
-                crate::object::Py_DecRef(a);
-                crate::object::Py_DecRef(b);
-            }
             unwrap_pyobject(raw)
         };
         out.push((
@@ -1086,7 +1194,7 @@ fn install_call(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1096,12 +1204,11 @@ fn install_call(
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
     let tname_pos: &'static str = Box::leak(type_name.to_string().into_boxed_str());
     let tname_kw = tname_pos;
+    let (tn, tn_kw) = (type_name.clone(), type_name.clone());
     let f_pos = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: TernaryFunc = unsafe { slot.cast() };
-        if args.is_empty() {
-            return Err(type_error(format!("{static_name}() requires self")));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         // RFC 0047 (wave 5): argument scalars mint through the canonical
         // pin cache — the callee may store a pointer borrowed (pandas'
         // khash keys); see `mirror::ScalarPinKey`.
@@ -1110,10 +1217,9 @@ fn install_call(
         let kw: *mut PyObject = std::ptr::null_mut();
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(arg_tuple);
         }
-        if raw.is_null() && std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+        if raw.is_null() && env_flag!("WEAVEPY_TRACE_NULL") {
             eprintln!("[WEAVEPY_TRACE_NULL] __call__ NULL from type {tname_pos}");
         }
         unwrap_pyobject(raw)
@@ -1121,19 +1227,16 @@ fn install_call(
     let f_kw =
         move |args: &[Object], kwargs: &[(String, Object)]| -> Result<Object, RuntimeError> {
             let func: TernaryFunc = unsafe { slot.cast() };
-            if args.is_empty() {
-                return Err(type_error(format!("{static_name}() requires self")));
-            }
-            let self_p = crate::object::into_owned(args[0].clone());
+            let slf = tn_kw.receiver(args, static_name)?;
+            let self_p = slf.ptr();
             let arg_tuple = crate::mirror::args_tuple_out(Object::new_tuple(args[1..].to_vec()));
             let kw_p = kwds_ptr(kwargs);
             let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
             unsafe {
-                crate::object::Py_DecRef(self_p);
                 crate::object::Py_DecRef(arg_tuple);
                 crate::object::Py_DecRef(kw_p);
             }
-            if raw.is_null() && std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+            if raw.is_null() && env_flag!("WEAVEPY_TRACE_NULL") {
                 eprintln!("[WEAVEPY_TRACE_NULL] __call__ NULL from type {tname_kw}");
             }
             unwrap_pyobject(raw)
@@ -1156,7 +1259,7 @@ fn install_init(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1164,55 +1267,52 @@ fn install_init(
     }
     let mname = name.to_owned();
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
-    let _ = type_name;
+    let (tn, tn_kw) = (type_name.clone(), type_name.clone());
     let f_pos = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: InitProc = unsafe { slot.cast() };
-        if args.is_empty() {
-            return Err(type_error(format!("{static_name}() requires self")));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
         // No keyword arguments → CPython hands `tp_init` a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(arg_tuple);
         }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     let f_kw =
         move |args: &[Object], kwargs: &[(String, Object)]| -> Result<Object, RuntimeError> {
             let func: InitProc = unsafe { slot.cast() };
-            if args.is_empty() {
-                return Err(type_error(format!("{static_name}() requires self")));
-            }
-            let self_p = crate::object::into_owned(args[0].clone());
+            let slf = tn_kw.receiver(args, static_name)?;
+            let self_p = slf.ptr();
             let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
             let kw_p = kwds_ptr(kwargs);
             let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
             unsafe {
-                crate::object::Py_DecRef(self_p);
                 crate::object::Py_DecRef(arg_tuple);
                 crate::object::Py_DecRef(kw_p);
             }
             if r < 0 {
                 return Err(take_pending_or_default());
             }
+            crate::interp::release_drops();
             Ok(Object::None)
         };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f_pos),
-            call_kw: Some(Box::new(f_kw)),
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f_pos),
+        call_kw: Some(Box::new(f_kw)),
+    });
+    if name == "__init__" {
+        note_slot(&shim, slot);
+    }
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_hash(
@@ -1220,7 +1320,7 @@ fn install_hash(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1231,12 +1331,13 @@ fn install_hash(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: HashFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let h = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         if h == -1 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::Int(h as i64))
     };
     out.push((
@@ -1255,7 +1356,7 @@ fn install_getattro(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1281,20 +1382,14 @@ fn install_getattro(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: GetAttroFunc = unsafe { slot.cast() };
-        if args.len() != 2 {
-            return Err(type_error(format!(
-                "{static_name}() takes 2 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 1)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, name_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(name_p);
         }
-        let _ = tn;
         unwrap_pyobject(raw)
     };
     out.push((
@@ -1313,7 +1408,7 @@ fn install_setattro(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1330,27 +1425,23 @@ fn install_setattro(
     }
     let mname = name.to_owned();
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
-    let _ = type_name;
+    let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: SetAttroFunc = unsafe { slot.cast() };
-        if args.len() != 3 {
-            return Err(type_error(format!(
-                "{static_name}() takes 3 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 2)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
         let val_p = crate::object::into_owned(args[2].clone());
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, name_p, val_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(name_p);
             crate::object::Py_DecRef(val_p);
         }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -1372,7 +1463,7 @@ fn install_delattro(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1388,26 +1479,22 @@ fn install_delattro(
     }
     let mname = name.to_owned();
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
-    let _ = type_name;
+    let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: SetAttroFunc = unsafe { slot.cast() };
-        if args.len() != 2 {
-            return Err(type_error(format!(
-                "{static_name}() takes 2 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 1)?;
+        let slf = tn.receiver(args, static_name)?;
+        let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
         let r =
             crate::interp::ensure_active(|| unsafe { func(self_p, name_p, std::ptr::null_mut()) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(name_p);
         }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -1429,7 +1516,7 @@ fn install_descr_get(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
     slot_id: c_int,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1438,10 +1525,8 @@ fn install_descr_get(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: DescrGetFunc = unsafe { slot.cast() };
-        if args.is_empty() {
-            return Err(type_error(format!("{tn}.__get__() requires self")));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        let slf = tn.receiver(args, "__get__")?;
+        let self_p = slf.ptr();
         let obj_p = match args.get(1) {
             Some(Object::None) | None => std::ptr::null_mut(),
             Some(o) => crate::object::into_owned(o.clone()),
@@ -1452,7 +1537,6 @@ fn install_descr_get(
         };
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, obj_p, type_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             if !obj_p.is_null() {
                 crate::object::Py_DecRef(obj_p);
             }
@@ -1478,7 +1562,7 @@ fn install_descr_set(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
     slot_id: c_int,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1487,24 +1571,20 @@ fn install_descr_set(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: DescrSetFunc = unsafe { slot.cast() };
-        if args.len() != 3 {
-            return Err(type_error(format!(
-                "{tn}.__set__() takes 3 args ({} given)",
-                args.len()
-            )));
-        }
-        let self_p = crate::object::into_owned(args[0].clone());
+        check_num_args(args, 2)?;
+        let slf = tn.receiver(args, "__set__")?;
+        let self_p = slf.ptr();
         let obj_p = crate::object::into_owned(args[1].clone());
         let val_p = crate::object::into_owned(args[2].clone());
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, obj_p, val_p) });
         unsafe {
-            crate::object::Py_DecRef(self_p);
             crate::object::Py_DecRef(obj_p);
             crate::object::Py_DecRef(val_p);
         }
         if r < 0 {
             return Err(take_pending_or_default());
         }
+        crate::interp::release_drops();
         Ok(Object::None)
     };
     out.push((
@@ -1525,7 +1605,7 @@ fn install_anext(
     table: &SlotTable,
     slot_id: c_int,
     name: &str,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
 ) {
     let slot = table.get(slot_id);
     if slot.is_null() {
@@ -1536,9 +1616,9 @@ fn install_anext(
     let tn = type_name.clone();
     let f = move |args: &[Object]| -> Result<Object, RuntimeError> {
         let func: IterNextFunc = unsafe { slot.cast() };
-        let self_p = primary_self(args, static_name, &tn)?;
+        let slf = primary_self(args, static_name, &tn)?;
+        let self_p = slf.ptr();
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
-        unsafe { crate::object::Py_DecRef(self_p) };
         if raw.is_null() {
             if let Some(p) = crate::errors::take_pending() {
                 return Err(crate::errors::to_runtime_error(p));
@@ -1616,11 +1696,100 @@ fn effective_new_slot(type_ptr: *mut crate::types::PyTypeObject, captured: SlotP
     }
 }
 
+/// The C slot behind each `__new__` and `__init__` shim, by the shim's
+/// address, which is never used again: the shims noted here are kept.
+static SLOT_OF: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+fn note_slot(shim: &Rc<BuiltinFn>, slot: SlotPtr) {
+    SLOT_OF.add(Rc::as_ptr(shim) as usize, 1, Some(slot.0 as usize));
+    std::mem::forget(shim.clone());
+}
+
+fn slot_of(shim: &Rc<BuiltinFn>, name: &str) -> Option<SlotPtr> {
+    if shim.name != name {
+        return None;
+    }
+    match SLOT_OF.get(Rc::as_ptr(shim) as usize) {
+        (0, _) => None,
+        (_, slot) => Some(SlotPtr(slot as *mut std::os::raw::c_void)),
+    }
+}
+
+/// See [`weavepy_vm::types::register_ext_construct`].
+pub(crate) fn construct(
+    cls: &Rc<weavepy_vm::types::TypeObject>,
+    new: &Rc<BuiltinFn>,
+    init: Option<&Rc<BuiltinFn>>,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Option<Result<weavepy_vm::types::ExtBuilt, RuntimeError>> {
+    use weavepy_vm::types::ExtBuilt;
+    let captured = slot_of(new, "__new__")?;
+    if captured.0.is_null() {
+        return None;
+    }
+    let init = match init {
+        Some(b) => Some(slot_of(b, "__init__")?),
+        None => None,
+    };
+    let ty = class_ptr(cls);
+    let func: NewFunc = unsafe { effective_new_slot(ty, captured).cast() };
+    let arg_tuple = crate::object::into_owned(Object::new_tuple(args.to_vec()));
+    let kw = kwds_ptr(kwargs);
+    let (raw, ran) = crate::interp::ensure_active(|| unsafe {
+        let raw = func(ty, arg_tuple, kw);
+        // (An instance of another class has its own `tp_init`.)
+        match init {
+            Some(init) if !raw.is_null() && std::ptr::eq((*raw).ob_type, ty) => {
+                let init: InitProc = init.cast();
+                (raw, Some(init(raw, arg_tuple, kw)))
+            }
+            _ => (raw, None),
+        }
+    });
+    unsafe {
+        crate::object::Py_DecRef(arg_tuple);
+        if !kw.is_null() {
+            crate::object::Py_DecRef(kw);
+        }
+    }
+    Some(match ran {
+        Some(r) if r < 0 => {
+            let err = take_pending_or_default();
+            unsafe { crate::object::Py_DecRef(raw) };
+            crate::interp::release_drops();
+            Err(err)
+        }
+        Some(_) => unwrap_pyobject(raw).map(ExtBuilt::Done),
+        None => unwrap_pyobject(raw).map(ExtBuilt::Made),
+    })
+}
+
+/// `cls`'s *canonical* C `PyTypeObject*`: the registered static, heap or
+/// readied pointer, exactly as `crate::object::into_owned(Object::Type)`
+/// resolves it. A bare `install_user_type` would mint a fresh generic mirror
+/// that drops the real type's `tp_basicsize`/inline-storage/`tp_alloc`
+/// setup, so a faithful `tp_new` (e.g. the datetime shells') would allocate a
+/// plain box and write the subclass's inline fields over the box payload (RFC
+/// 0029: pandas `_NaT.__new__(NaTType, …)`).
+fn class_ptr(cls: &Rc<weavepy_vm::types::TypeObject>) -> *mut crate::types::PyTypeObject {
+    crate::types::type_ptr_for_class(cls)
+        .or_else(|| crate::types::synth_type_for_class(cls))
+        .unwrap_or_else(|| crate::types::install_user_type(cls))
+}
+
+fn cls_ptr(arg: &Object, tn: &ShimOwner) -> Result<*mut crate::types::PyTypeObject, RuntimeError> {
+    match arg {
+        Object::Type(t) => Ok(class_ptr(t)),
+        _ => Err(type_error(format!("{tn}.__new__(X): X is not a type"))),
+    }
+}
+
 fn install_new(
     out: &mut Vec<(String, Object)>,
     table: &SlotTable,
     slot_id: c_int,
-    type_name: &SharedStr,
+    type_name: &ShimOwner,
     new_null_raises: bool,
 ) {
     let slot = table.get(slot_id);
@@ -1656,25 +1825,6 @@ fn install_new(
         ));
         return;
     }
-    fn cls_ptr(
-        arg: &Object,
-        tn: &SharedStr,
-    ) -> Result<*mut crate::types::PyTypeObject, RuntimeError> {
-        match arg {
-            // Resolve `cls` to its *canonical* C `PyTypeObject*` — the
-            // registered static / heap / readied pointer — exactly as
-            // `crate::object::into_owned(Object::Type)` does. A bare
-            // `install_user_type` would mint a fresh generic mirror that
-            // drops the real type's `tp_basicsize`/inline-storage/`tp_alloc`
-            // setup, so a faithful `tp_new` (e.g. the datetime shells') would
-            // allocate a plain box and write the subclass's inline fields over
-            // the box payload (RFC 0029: pandas `_NaT.__new__(NaTType, …)`).
-            Object::Type(t) => Ok(crate::types::type_ptr_for_class(t)
-                .or_else(|| crate::types::synth_type_for_class(t))
-                .unwrap_or_else(|| crate::types::install_user_type(t))),
-            _ => Err(type_error(format!("{tn}.__new__(X): X is not a type"))),
-        }
-    }
     let tn = type_name.clone();
     let f_pos = move |args: &[Object]| -> Result<Object, RuntimeError> {
         if slot.0.is_null() {
@@ -1682,7 +1832,7 @@ fn install_new(
                 "{tn}.__new__: tp_new slot is NULL (unbound base constructor)"
             )));
         }
-        if std::env::var_os("WEAVEPY_TRACE_NEW").is_some() {
+        if env_flag!("WEAVEPY_TRACE_NEW") {
             let a0 = match args.first() {
                 Some(Object::Type(t)) => format!("Type({})", t.name),
                 Some(other) => format!("{:?}", std::mem::discriminant(other)),
@@ -1717,7 +1867,7 @@ fn install_new(
                     "{tn_kw}.__new__: tp_new slot is NULL (unbound base constructor)"
                 )));
             }
-            if std::env::var_os("WEAVEPY_TRACE_NEW").is_some() {
+            if env_flag!("WEAVEPY_TRACE_NEW") {
                 eprintln!(
                     "[NEW-KW] type={tn_kw:?} slot={:p} nargs={}",
                     slot.0,
@@ -1740,33 +1890,27 @@ fn install_new(
             }
             unwrap_pyobject(raw)
         };
-    out.push((
-        "__new__".to_owned(),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__new__",
-            binds_instance: false,
-            call: Box::new(f_pos),
-            call_kw: Some(Box::new(f_kw)),
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: "__new__",
+        binds_instance: false,
+        call: Box::new(f_pos),
+        call_kw: Some(Box::new(f_kw)),
+    });
+    note_slot(&shim, slot);
+    out.push(("__new__".to_owned(), Object::Builtin(shim)));
 }
 
 // ----------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------
 
-fn primary_self(
-    args: &[Object],
+fn primary_self<'a>(
+    args: &'a [Object],
     name: &'static str,
-    type_name: &SharedStr,
-) -> Result<*mut PyObject, RuntimeError> {
-    if args.is_empty() {
-        return Err(type_error(format!(
-            "{}.{}() requires self",
-            type_name, name
-        )));
-    }
-    Ok(crate::object::into_owned(args[0].clone()))
+    owner: &ShimOwner,
+) -> Result<Lent<'a>, RuntimeError> {
+    check_num_args(args, 0)?;
+    owner.receiver(args, name)
 }
 
 /// TEMP diagnostic: describe an operand and its marshalled pointer,
@@ -1813,41 +1957,23 @@ fn wp_rcmp_diag(obj: &Object, p: *mut PyObject, role: &str) {
     eprintln!("[RCMP-BAD] {role} obj={kind} p=0x{pv:x} refcnt={rc} ty={tyname}");
 }
 
-fn binary_args(
-    args: &[Object],
+fn binary_args<'a>(
+    args: &'a [Object],
     name: &'static str,
-    type_name: &SharedStr,
-) -> Result<(*mut PyObject, *mut PyObject), RuntimeError> {
-    if args.len() != 2 {
-        return Err(type_error(format!(
-            "{}.{}() takes 2 args ({} given)",
-            type_name,
-            name,
-            args.len()
-        )));
-    }
-    Ok((
-        crate::object::into_owned(args[0].clone()),
-        crate::object::into_owned(args[1].clone()),
-    ))
+    owner: &ShimOwner,
+) -> Result<(Lent<'a>, Lent<'a>), RuntimeError> {
+    check_num_args(args, 1)?;
+    let slf = owner.receiver(args, name)?;
+    Ok((slf, Lent::new(&args[1])))
 }
 
-fn invoke_unary(func: UnaryFunc, self_p: *mut PyObject) -> Result<Object, RuntimeError> {
-    let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
-    unsafe { crate::object::Py_DecRef(self_p) };
+fn invoke_unary(func: UnaryFunc, slf: &Lent<'_>) -> Result<Object, RuntimeError> {
+    let raw = crate::interp::ensure_active(|| unsafe { func(slf.ptr()) });
     unwrap_pyobject(raw)
 }
 
-fn invoke_binary(
-    func: BinaryFunc,
-    a: *mut PyObject,
-    b: *mut PyObject,
-) -> Result<Object, RuntimeError> {
-    let raw = crate::interp::ensure_active(|| unsafe { func(a, b) });
-    unsafe {
-        crate::object::Py_DecRef(a);
-        crate::object::Py_DecRef(b);
-    }
+fn invoke_binary(func: BinaryFunc, a: &Lent<'_>, b: &Lent<'_>) -> Result<Object, RuntimeError> {
+    let raw = crate::interp::ensure_active(|| unsafe { func(a.ptr(), b.ptr()) });
     unwrap_pyobject(raw)
 }
 
@@ -1857,14 +1983,17 @@ fn unwrap_pyobject(raw: *mut PyObject) -> Result<Object, RuntimeError> {
     }
     let obj = unsafe { crate::object::clone_object(raw) };
     unsafe { crate::object::Py_DecRef(raw) };
+    crate::interp::release_drops();
     Ok(obj)
 }
 
 fn take_pending_or_default() -> RuntimeError {
     if let Some(p) = crate::errors::take_pending() {
-        crate::errors::to_runtime_error(p)
+        let err = crate::errors::to_runtime_error(p);
+        crate::interp::release_drops();
+        err
     } else {
-        if std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+        if env_flag!("WEAVEPY_TRACE_NULL") {
             eprintln!(
                 "[WEAVEPY_TRACE_NULL] C slot returned NULL with no exception set\n{}",
                 std::backtrace::Backtrace::force_capture()
