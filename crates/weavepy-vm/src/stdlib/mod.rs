@@ -68,6 +68,7 @@ pub mod bz2_mod;
 pub mod cmath_mod;
 pub mod codecs_engine;
 pub mod codecs_mod;
+pub(crate) mod copy_native;
 pub mod csv_mod;
 pub mod datetime_accel;
 pub mod datetime_mod;

@@ -1472,6 +1472,37 @@ impl<V> Table<V> {
         true
     }
 
+    /// [`Self::push_native`], growing the table where that needs room.
+    #[inline(always)]
+    pub fn push_native_growing(
+        &mut self,
+        pos: usize,
+        hash: i64,
+        key: impl FnOnce() -> DictKey,
+        value: impl FnOnce() -> V,
+    ) {
+        let i = self.entries.len();
+        let room = i != self.entries.capacity()
+            && if self.is_small() {
+                i < SMALL
+            } else {
+                (i + 1) * 3 <= self.nslots() * 2 && i < IX_MASK as usize - 1
+            };
+        if room {
+            let pushed = self.push_native(pos, hash, key, value);
+            debug_assert!(pushed);
+        } else {
+            self.push_growing_native(pos, hash, key(), value());
+        }
+    }
+
+    /// [`Self::push_native_growing`]'s growth.
+    #[cold]
+    #[inline(never)]
+    fn push_growing_native(&mut self, pos: usize, hash: i64, key: DictKey, value: V) {
+        self.push_at(pos, hash, key, value);
+    }
+
     /// The value of entry `i`, which a [`Self::find_native`] of the
     /// caller's found.
     ///

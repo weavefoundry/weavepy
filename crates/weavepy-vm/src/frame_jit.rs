@@ -404,6 +404,11 @@ pub(crate) struct State {
     /// [`blind_raise`]), the state at the instruction after the clause:
     /// [`h_catch`] has nothing left to do.
     pub(crate) caught: bool,
+    /// What was tried already of the raise under way, for [`h_catch`] not
+    /// to try it again: `1` [`blind_raise`], `2` [`catch_seen`]. (Left
+    /// behind by a raise that didn't come, it costs the next one a
+    /// shortcut.)
+    pub(crate) tried: u8,
 }
 
 const S_LOCALS: i32 = 0;
@@ -1239,6 +1244,13 @@ impl Slot {
                 _ => Prune::None,
             },
         }
+    }
+
+    /// Whether the code has run at all: its sites have seen what it does.
+    fn has_run(&self) -> bool {
+        self.native.get().is_some()
+            || self.heat.load(Ordering::Relaxed) > 0
+            || self.calls.load(Ordering::Relaxed) > 0
     }
 
     /// Count one activation, back edge or generator step of code without
@@ -2444,7 +2456,7 @@ fn tags() -> Option<Tags> {
             &dict,
             Vec::new(),
             Vec::new(),
-            Vec::new(),
+            crate::object::Closure::default(),
             None,
         )
     };
@@ -6264,6 +6276,7 @@ unsafe fn lazy_armed_resume(
             outer_lazy: outer,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         });
         let nested = interp.recs.top();
         interp.recs.set_top(nested.add(1));
@@ -7165,6 +7178,7 @@ unsafe fn lazy_state(
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         }
     }
 }
@@ -7896,6 +7910,7 @@ pub(crate) unsafe fn core_lazy_resume(
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         };
         let st = &mut st;
         let arg = frame.code.instructions[pc].arg;
@@ -22269,6 +22284,7 @@ unsafe fn run_switched_directly(st: &mut State) -> bool {
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         };
         interp.recs.set_top(nested.add(1));
         let status = native.run(&mut cst);
@@ -22459,6 +22475,7 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         };
         interp.recs.set_top(nested.add(1));
         let outer = interp.lazy_top.get();
@@ -27083,6 +27100,7 @@ unsafe fn direct_run_pushed(
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         };
         interp.recs.set_top(nested.add(1));
         let status = native.run_direct(&mut cst, from);
@@ -27850,12 +27868,12 @@ unsafe extern "C" fn h_call(
         let start = len - argc - 2;
         // A generator expression's `CALL 0`: its pending generator takes
         // the iterator, and is the result (see `Interpreter::make_genexp`).
-        if argc == 0
-            && matches!(&*base.add(start), Object::Generator(_))
-            && Interpreter::finish_genexp_at(base.add(start))
-        {
-            st.len = start + 1;
-            return 0;
+        if argc == 0 && matches!(&*base.add(start), Object::Generator(_) | Object::Code(_)) {
+            interp.settle_deferred_genexp(&*st.frame, base.add(start));
+            if Interpreter::finish_genexp_at(base.add(start)) {
+                st.len = start + 1;
+                return 0;
+            }
         }
         // (`xs.extend(d)` of a wrapper instance: what it iterates, ahead of
         // every shape below. A class's call has its own helpers' hooks.)
@@ -34094,7 +34112,7 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
         // the exception (see `blind_raise`): a built-in class is never
         // instantiated, and an instance nothing else holds is released
         // after the clause's body with no context or traceback given it.
-        if n == 1 {
+        if n == 1 && st.tried & 1 == 0 {
             let cls: Option<*const crate::types::TypeObject> = match &*st.stack.add(len - 1) {
                 Object::Instance(i) if Rc::strong_count(i) == 1 => Some(i.cls_raw()),
                 Object::Type(t) => Some(Rc::as_ptr(t)),
@@ -34112,10 +34130,31 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
             }
         }
         let cause = (n == 2).then(|| st.stack.add(len - 1).read());
-        let arg = st.stack.add(len - n).read();
+        let mut arg = st.stack.add(len - n).read();
         let interp = &mut *st.interp.cast_mut();
         // (The frame holds its globals for the raise.)
         let globals = &(*st.frame).globals;
+        // An instance raised while nothing is handled (no context to chain),
+        // caught here.
+        if n == 1 && matches!(arg, Object::Instance(_)) && interp.exc_info_len() == 0 {
+            st.len = len - 1;
+            st.pc = pc as usize + 1;
+            let mut again = false;
+            match catch_seen(st, arg, &mut again) {
+                Ok(()) => return RAISED,
+                Err(back) if again => {
+                    // Raised again by a handler that let it pass.
+                    let mut pe = crate::error::PyException::new(back);
+                    pe.suppress_tb_once = true;
+                    pe.context_settled = true;
+                    st.err = Some(crate::RuntimeError::PyException(pe));
+                    st.tried = 2;
+                    return RAISED;
+                }
+                Err(back) => arg = back,
+            }
+            st.tried |= 2;
+        }
         let raised = interp
             .instantiate_raised_class(arg, globals)
             .and_then(|arg| Interpreter::normalize_exception(arg, cause))
@@ -34359,6 +34398,7 @@ unsafe fn blind_raise(st: &mut State, cls: &crate::types::TypeObject) -> bool {
             st.pc as u32 - 1,
             cls,
         ) else {
+            st.tried |= 1;
             return false;
         };
         st.len = len;
@@ -34382,6 +34422,7 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         // A clause that ignores its exception, already run (see
         // `blind_raise`): what its body released may have queued a
         // finalizer.
+        let tried = std::mem::take(&mut st.tried);
         if st.caught {
             st.caught = false;
             return if (*st.maybe_dead).get() { MARKED } else { 0 };
@@ -34392,16 +34433,19 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         // A record's callee nothing looked at yet, with no handler for the
         // raise: its call's end unwinds it as it stands (see
         // `records::raise_unseen`).
-        if !st.lazy.is_null()
-            && st.in_rec
-            && !st.gen_lazy
-            && st.inl_call.is_null()
-            && st.pc != 0
-            && crate::find_handler(&(&*st.frame).code.exception_table, st.pc as u32 - 1).is_none()
-        {
+        let leaves = |st: &State| {
+            !st.lazy.is_null()
+                && st.in_rec
+                && !st.gen_lazy
+                && st.inl_call.is_null()
+                && st.pc != 0
+                && crate::find_handler(&(&*st.frame).code.exception_table, st.pc as u32 - 1)
+                    .is_none()
+        };
+        if leaves(st) {
             return RAISED;
         }
-        if st.inl_call.is_null() && st.pc != 0 {
+        if st.inl_call.is_null() && st.pc != 0 && tried & 1 == 0 {
             if let Some(r) = blind_caught(st) {
                 return r;
             }
@@ -34409,6 +34453,35 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         let Some(mut err) = st.err.take() else {
             return RAISED;
         };
+        // A clause that names its class plainly.
+        if st.inl_call.is_null() && st.pc != 0 && tried & 2 == 0 {
+            if let crate::RuntimeError::PyException(exc) = &mut err {
+                (*st.interp).chain_fresh_exception(exc);
+                let instance = std::mem::replace(&mut exc.instance, Object::None);
+                let mut again = exc.suppress_tb_once;
+                let raised = st.pc;
+                match catch_seen(st, instance, &mut again) {
+                    Ok(()) => {
+                        st.caught = false;
+                        return if (*st.maybe_dead).get() { MARKED } else { 0 };
+                    }
+                    Err(instance) => exc.instance = instance,
+                }
+                if st.pc != raised {
+                    // A handler it went through raised it again.
+                    exc.suppress_tb_once = true;
+                    exc.context_settled = true;
+                    st.err = Some(err);
+                    if leaves(st) {
+                        return RAISED;
+                    }
+                    if let Some(r) = blind_caught(st) {
+                        return r;
+                    }
+                    err = st.err.take().expect("the raise under way");
+                }
+            }
+        }
         // A record's callee that runs lazily catches without registering.
         if !st.lazy.is_null()
             && st.in_rec
@@ -34454,6 +34527,201 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
                 RAISED
             }
         }
+    }
+}
+
+/// The traceback entry of a record's callee that runs lazily and raised at
+/// `raise_pc` (its line `line`), which registers nothing (see
+/// [`catch_pending`]).
+///
+/// # Safety
+///
+/// As [`catch_pending`]'s.
+unsafe fn pending_entry(st: &mut State, line: u32, raise_pc: u32) -> crate::object::PyTraceback {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let code = &(*st.frame).code;
+        let act = &mut *st.lazy;
+        let pending = match &act.pending_tb {
+            Some(p) if crate::object::PendingTb::is_for(p, code) => p.clone(),
+            _ => {
+                // (One the activation recorded before stays with its
+                // entries: none outlives the record's return.)
+                let p = crate::object::PendingTb::new(code.clone());
+                if let Some(old) = act.pending_tb.replace(p.clone()) {
+                    debug_assert!(!crate::object::PendingTb::is_held(&old));
+                }
+                p
+            }
+        };
+        // The record's return goes through its rare fields from here (see
+        // `records::DirectRec::extra_allows_clean`).
+        records::mark_rare(st);
+        crate::object::PyTraceback::new_pending(pending, line, raise_pc)
+    }
+}
+
+/// The exception `exc`, raised by the instruction before `st.pc` (its
+/// context settled, its traceback without this frame), caught by a clause
+/// of the running activation that names its class plainly: the traceback
+/// entry linked, the stack cut and the exception made the handled one, as
+/// the raise and the handler's own `PUSH_EXC_INFO`, name lookups and
+/// `CHECK_EXC_MATCH` would, and the state left after the match, marked
+/// caught for the raise's status to reach [`h_catch`]. The handlers on the
+/// way that only let it pass (one with no clause for it, a clause's
+/// cleanup) are gone through here too.
+///
+/// `again`: a bare `raise` or a handler's own re-raise, which adds no
+/// traceback entry. `Err` gives the exception back, uncaught: nothing
+/// touched, or, if `again` was set meanwhile, the state past the re-raise
+/// that ended the last handler gone through.
+///
+/// # Safety
+///
+/// `st` is a live state synced past the raising instruction, its stack
+/// written out, and `exc` an exception's instance.
+#[inline(never)]
+unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<(), Object> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if st.sw.is_null()
+            || st.pc == 0
+            || !st.inl_call.is_null()
+            || crate::trace::any_observers_active()
+        {
+            return Err(exc);
+        }
+        let Object::Instance(inst) = &exc else {
+            return Err(exc);
+        };
+        let cls: *const crate::types::TypeObject = inst.cls_raw();
+        let frame = &mut *st.frame;
+        let interp = &mut *st.interp.cast_mut();
+        let lazy = !st.lazy.is_null();
+        let mut raise_pc = st.pc as u32 - 1;
+        let mut ready = false;
+        while let Some((handler, on)) = interp.catching_clause(frame, st.locals, raise_pc, &*cls) {
+            let depth = handler.depth as usize;
+            if st.len < depth || depth + 2 > st.cap {
+                break;
+            }
+            if let crate::Caught::Tail(t) = &on {
+                // A value that dies here would see the exception handled.
+                let held = if t.unbind == u32::MAX {
+                    interp.exc_info_held()
+                } else {
+                    match &*st.locals.add(t.unbind as usize) {
+                        Object::Instance(i) => Rc::strong_count(i) > 1,
+                        v => matches!(v, Object::None | Object::Unbound),
+                    }
+                };
+                if !held {
+                    break;
+                }
+            }
+            if !ready {
+                if lazy {
+                    let act = &*st.lazy;
+                    if !st.in_rec
+                        || st.gen_lazy
+                        || st.wait_pc != usize::MAX
+                        || !st.fold.is_null()
+                        || act.lazy_coro
+                        || act.chain.is_some()
+                        || frame.py_frame.is_some()
+                    {
+                        break;
+                    }
+                }
+                frame.stack.set_len(st.len);
+                frame.pc = st.pc as u32;
+                if !lazy {
+                    settle(st);
+                    let sw = &mut *st.sw;
+                    *sw.last = st.last;
+                    if !std::ptr::eq(sw.cur, st.frame) {
+                        break;
+                    }
+                }
+                ready = true;
+            }
+            if matches!(on, crate::Caught::Clause(_)) && interp.quiet_caught_yields(st.snap_gen) {
+                break;
+            }
+            // (A re-raise's frame was seen when it was first raised.)
+            if !*again {
+                let line = frame
+                    .code
+                    .linetable
+                    .get(raise_pc as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let entry = if lazy {
+                    pending_entry(st, line, raise_pc)
+                } else {
+                    let sw = &mut *st.sw;
+                    let at = (*sw.inl).len();
+                    let mut tmp = None;
+                    let (_, _, shell) = sw.activation(at, &mut tmp);
+                    let shell = &mut *shell.cast::<crate::QuietShell<'_>>();
+                    interp.seen_entry(frame, shell, raise_pc, line)
+                };
+                crate::Interpreter::link_traceback(&exc, entry);
+            }
+            while frame.stack.len() > depth {
+                frame.stack.pop();
+            }
+            let kept = frame.exc.as_mut().and_then(|rare| {
+                rare.cleanup_lasti = None;
+                rare.pending_lasti.take()
+            });
+            let (first, next) = match on {
+                crate::Caught::Clause(body) => {
+                    let prev = interp.exc_info_push(exc.clone());
+                    frame.stack.push(prev);
+                    frame.stack.push(exc);
+                    frame.pc = body;
+                    st.pc = body as usize;
+                    st.len = depth + 2;
+                    st.last = body as usize - 1;
+                    if !lazy {
+                        *(*st.sw).last = st.last;
+                    }
+                    st.caught = true;
+                    return Ok(());
+                }
+                crate::Caught::Missed(first, next) => (first, next),
+                crate::Caught::Tail(t) => {
+                    if t.unbind == u32::MAX {
+                        interp.exc_info_drop();
+                    } else {
+                        let slot = &mut *st.locals.add(t.unbind as usize);
+                        let old = std::mem::replace(slot, Object::Unbound);
+                        interp.release(old);
+                    }
+                    (kept.unwrap_or(raise_pc), t.again)
+                }
+            };
+            // The handler's own `RERAISE` (see `h_reraise`).
+            *again = true;
+            frame.exc_mut().pending_lasti = Some(first);
+            frame.pc = next + 1;
+            raise_pc = next;
+            st.pc = next as usize + 1;
+            st.len = depth;
+            st.last = next as usize;
+            if !lazy {
+                *(*st.sw).last = st.last;
+                if crate::find_handler(&frame.code.exception_table, next).is_none() {
+                    let sw = &mut *st.sw;
+                    let at = (*sw.inl).len();
+                    let mut tmp = None;
+                    let (_, _, shell) = sw.activation(at, &mut tmp);
+                    interp.seen_at(frame, &mut *shell.cast::<crate::QuietShell<'_>>(), first);
+                }
+            }
+        }
+        Err(exc)
     }
 }
 
@@ -34506,25 +34774,8 @@ unsafe fn catch_pending(
                 .get(raise_pc as usize)
                 .copied()
                 .unwrap_or(0);
-            let pending = match &act.pending_tb {
-                Some(p) if crate::object::PendingTb::is_for(p, &frame.code) => p.clone(),
-                _ => {
-                    // (One the activation recorded before stays with its
-                    // entries: none outlives the record's return.)
-                    let p = crate::object::PendingTb::new(frame.code.clone());
-                    if let Some(old) = act.pending_tb.replace(p.clone()) {
-                        debug_assert!(!crate::object::PendingTb::is_held(&old));
-                    }
-                    p
-                }
-            };
-            crate::Interpreter::link_traceback(
-                &exc,
-                crate::object::PyTraceback::new_pending(pending, line, raise_pc),
-            );
-            // The record's return goes through its rare fields from here
-            // (see `records::DirectRec::extra_allows_clean`).
-            records::mark_rare(st);
+            let entry = pending_entry(st, line, raise_pc);
+            crate::Interpreter::link_traceback(&exc.instance, entry);
         }
         crate::Interpreter::enter_handler(frame, exc, handler, raise_pc);
         st.pc = frame.pc as usize;
@@ -34693,24 +34944,25 @@ unsafe extern "C" fn h_make_function_attrs(
             }
             drop(gen);
         }
+        if !ops[..k].iter().all(|v| matches!(v, Object::Tuple(_))) {
+            return 1;
+        }
         let mut defaults = Vec::new();
-        let mut closure = Vec::new();
+        let mut closure = crate::object::Closure::default();
+        // (The tuples' items live on in the function, which keeps the
+        // closure's tuple itself.)
         for j in 0..k {
-            let Object::Tuple(items) = &*at.add(k - 1 - j) else {
-                return 1;
+            let Object::Tuple(items) = at.add(k - 1 - j).read() else {
+                unreachable!("checked above")
             };
             match code.instructions[pc + 1 + j].arg {
                 0x01 => defaults = items.iter().cloned().collect(),
-                _ => closure = items.iter().cloned().collect(),
+                _ => closure = items.into(),
             }
         }
         let Object::Code(fn_code) = at.add(k).read() else {
             unreachable!("checked above")
         };
-        // (The tuples' items live on in the function.)
-        for j in 0..k {
-            drop(at.add(j).read());
-        }
         let frame = &*(*st).frame;
         let f = crate::new_function(
             fn_code,
@@ -36281,6 +36533,11 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
                 if to < n {
                     starts[to] = true;
                 }
+                // And where an `any()` or `all()` loop's answer is decided,
+                // past its `POP_ITER`.
+                if let Some(at) = inline::decided_at(code, pc) {
+                    starts[at] = true;
+                }
             }
         }
         if next < n && (target.is_some() || !native_at(code, pc)) {
@@ -36397,6 +36654,13 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         if let Some(b) = crate::blind_handler(code, h) {
             if (b.end as usize + 1) < n {
                 starts[b.end as usize + 1] = true;
+            }
+        }
+        // (And one whose clause takes it, after the match: see
+        // `catch_seen`.)
+        for c in &crate::handling(code, h).clauses {
+            if (c.body as usize) < n {
+                starts[c.body as usize] = true;
             }
         }
     }
@@ -37976,6 +38240,9 @@ impl<'a> Lower<'a> {
         self.depth = self.depth_at(start) as usize;
         self.last_pc = None;
         self.bound.iter_mut().for_each(|b| *b = false);
+        if self.rest_block(start) {
+            return;
+        }
         if self.never_ran[start] {
             // The core loop runs it, as it ran it before (or never). (An
             // entry from native code counts toward a later compile, see
@@ -38047,6 +38314,14 @@ impl<'a> Lower<'a> {
         }
         if let Some(r) = self.inline_gate(pc, ins.op) {
             return r;
+        }
+        // A generator expression lowered in line at its `CALL 0`: its code
+        // stands in for its function until then.
+        if let Some((code, last)) = self.genexp_region(pc) {
+            self.push(Item::Const(code));
+            self.set_last(last);
+            self.skip_to = Some(last);
+            return true;
         }
         let cont = match ins.op {
             OpCode::Nop
@@ -38617,59 +38892,7 @@ impl<'a> Lower<'a> {
             }
             OpCode::LoadDeref if self.inlining() => return self.inline_load_deref(pc, ins.arg),
             OpCode::LoadDeref => {
-                let s = self.depth;
-                let dst = self.slot_addr(s);
-                let slow = self.b.create_block();
-                let done = self.b.create_block();
-                if let Some(cl) = self.tags.cell_layout {
-                    // The cell's value in line: its index in range, the
-                    // cell not mutably borrowed (nor cells shared), and
-                    // its value bound.
-                    let frame = self.b.ins().load(self.ptr, FLAGS, self.st, S_FRAME);
-                    let cells = self.b.ins().load(self.ptr, FLAGS, frame, cl.frame_cells);
-                    let len = self.b.ins().load(types::I64, FLAGS, cells, cl.vec_len);
-                    let outside = self.b.ins().icmp_imm(
-                        IntCC::UnsignedLessThanOrEqual,
-                        len,
-                        i64::from(ins.arg),
-                    );
-                    self.branch_out(outside, slow);
-                    let items = self.b.ins().load(self.ptr, FLAGS, cells, cl.vec_ptr);
-                    let cell = self
-                        .b
-                        .ins()
-                        .load(self.ptr, FLAGS, items, 8 * ins.arg as i32);
-                    let flag = self
-                        .b
-                        .ins()
-                        .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
-                    let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
-                    self.branch_out(unguarded, slow);
-                    let borrow = self.b.ins().load(types::I32, FLAGS, cell, cl.borrow);
-                    let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
-                    self.branch_out(held, slow);
-                    let value = self.b.ins().iadd_imm(cell, i64::from(cl.value));
-                    let tag = self.tag_at(value);
-                    let unbound =
-                        self.b
-                            .ins()
-                            .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.unbound));
-                    self.branch_out(unbound, slow);
-                    self.copy_value(dst, value);
-                    self.b.ins().jump(done, &[]);
-                } else {
-                    self.b.ins().jump(slow, &[]);
-                }
-                self.b.switch_to_block(slow);
-                let i = self.b.ins().iconst(types::I64, i64::from(ins.arg));
-                let r = self
-                    .call(h_load_deref as *const () as usize, &[self.st, i, dst], true)
-                    .expect("returns");
-                let out = self.exit_with(pc, &[], INTERP);
-                self.branch_out(r, out);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
-                self.push(Item::Mem(s));
+                self.load_cell(pc, ins.arg);
                 true
             }
             OpCode::GetIter => {
@@ -39391,7 +39614,8 @@ impl<'a> Lower<'a> {
     /// body: its resume can't raise from here (its calls are the general
     /// loop's).
     fn is_gen(&self) -> bool {
-        self.code.is_generator || self.code.is_coroutine || self.code.is_async_generator
+        (self.code.is_generator || self.code.is_coroutine || self.code.is_async_generator)
+            && !self.inlining()
     }
 
     /// Whether a builtin method's kernel run in line here, should it raise,
@@ -41600,6 +41824,60 @@ impl<'a> Lower<'a> {
         done
     }
 
+    /// Push the value of the running frame's cell `cell` (`LOAD_DEREF`, for
+    /// the instruction at `pc`): in line where the cell's layout is known.
+    fn load_cell(&mut self, pc: usize, cell: u32) {
+        let s = self.depth;
+        let dst = self.slot_addr(s);
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        if let Some(cl) = self.tags.cell_layout {
+            // The cell's value in line: its index in range, the
+            // cell not mutably borrowed (nor cells shared), and
+            // its value bound.
+            let frame = self.b.ins().load(self.ptr, FLAGS, self.st, S_FRAME);
+            let cells = self.b.ins().load(self.ptr, FLAGS, frame, cl.frame_cells);
+            let len = self.b.ins().load(types::I64, FLAGS, cells, cl.vec_len);
+            let outside =
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(cell));
+            self.branch_out(outside, slow);
+            let items = self.b.ins().load(self.ptr, FLAGS, cells, cl.vec_ptr);
+            let cell = self.b.ins().load(self.ptr, FLAGS, items, 8 * cell as i32);
+            let flag = self
+                .b
+                .ins()
+                .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
+            let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
+            self.branch_out(unguarded, slow);
+            let borrow = self.b.ins().load(types::I32, FLAGS, cell, cl.borrow);
+            let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
+            self.branch_out(held, slow);
+            let value = self.b.ins().iadd_imm(cell, i64::from(cl.value));
+            let tag = self.tag_at(value);
+            let unbound = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.unbound));
+            self.branch_out(unbound, slow);
+            self.copy_value(dst, value);
+            self.b.ins().jump(done, &[]);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+        self.b.switch_to_block(slow);
+        let i = self.b.ins().iconst(types::I64, i64::from(cell));
+        let r = self
+            .call(h_load_deref as *const () as usize, &[self.st, i, dst], true)
+            .expect("returns");
+        let out = self.exit_with(pc, &[], INTERP);
+        self.branch_out(r, out);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.push(Item::Mem(s));
+    }
+
     /// `LIST_APPEND` through [`h_list_append`] (the value leaves the stack
     /// into the list `arg` below it).
     fn list_append(&mut self, pc: usize, arg: usize) -> bool {
@@ -41607,69 +41885,7 @@ impl<'a> Lower<'a> {
         // stack first) when the list is on the frame's stack.
         if self.slot_on_stack(self.depth - 1 - arg) && !self.inlining() {
             let list = self.slot_addr(self.depth - 1 - arg);
-            let vi = self.pop();
-            let slot = self.depth;
-            let (value, own) = self.ref_or_own(vi, slot);
-            // A list with room, its cell not borrowed (nor cells shared),
-            // as the helper peeks it: the value written past its last
-            // item, in a loop.
-            let done = self.b.create_block();
-            if let (Some(l), false, true) = (
-                self.tags.seq_layout,
-                cfg!(debug_assertions),
-                in_loop(self.code, pc),
-            ) {
-                let helper_b = self.b.create_block();
-                let tag = self.tag_at(list);
-                let other = self
-                    .b
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.list));
-                self.branch_out(other, helper_b);
-                let flag = self
-                    .b
-                    .ins()
-                    .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
-                let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
-                self.branch_out(unguarded, helper_b);
-                let obj = self.b.ins().load(self.ptr, FLAGS, list, 8);
-                let borrow = self.b.ins().load(types::I32, FLAGS, obj, l.list_borrow);
-                self.branch_out(borrow, helper_b);
-                let len = self.b.ins().load(types::I64, FLAGS, obj, l.list_len);
-                let cap = self.b.ins().load(types::I64, FLAGS, obj, l.list_cap);
-                let full = self
-                    .b
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
-                self.branch_out(full, helper_b);
-                let buf = self.b.ins().load(self.ptr, FLAGS, obj, l.list_ptr);
-                let byte = self.b.ins().ishl_imm(len, 4);
-                let dst = self.b.ins().iadd(buf, byte);
-                if own {
-                    self.copy16(dst, value);
-                } else {
-                    self.copy_value(dst, value);
-                }
-                let len = self.b.ins().iadd_imm(len, 1);
-                self.b.ins().store(FLAGS, len, obj, l.list_len);
-                self.b.ins().jump(done, &[]);
-                self.b.set_cold_block(helper_b);
-                self.b.switch_to_block(helper_b);
-            }
-            let owned = self.b.ins().iconst(types::I32, i64::from(own));
-            let r = self
-                .call(
-                    h_list_append_ref as *const () as usize,
-                    &[list, value, owned],
-                    true,
-                )
-                .expect("returns");
-            let restore = if own { Item::Mem(slot) } else { vi };
-            let out = self.exit_with(pc, &[restore], INTERP);
-            self.branch_out(r, out);
-            self.b.ins().jump(done, &[]);
-            self.b.switch_to_block(done);
-            self.set_last(pc);
+            self.append_to(pc, list, h_list_append_ref as *const () as usize);
             return true;
         }
         self.flush();
@@ -41683,6 +41899,72 @@ impl<'a> Lower<'a> {
         self.depth -= 1;
         self.set_last(pc);
         true
+    }
+
+    /// Append the value atop the stack to the list at the address `list`
+    /// (a stack slot on the frame's stack), the value read where it lies:
+    /// in line in a loop, or through `helper` (as [`h_list_append_ref`]),
+    /// whose decline leaves at `pc` with the value back.
+    fn append_to(&mut self, pc: usize, list: Value, helper: usize) {
+        let vi = self.pop();
+        let slot = self.depth;
+        let (value, own) = self.ref_or_own(vi, slot);
+        // A list with room, its cell not borrowed (nor cells shared),
+        // as the helper peeks it: the value written past its last
+        // item, in a loop.
+        let done = self.b.create_block();
+        if let (Some(l), false, true) = (
+            self.tags.seq_layout,
+            cfg!(debug_assertions),
+            in_loop(self.code, pc),
+        ) {
+            let helper_b = self.b.create_block();
+            let tag = self.tag_at(list);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.list));
+            self.branch_out(other, helper_b);
+            let flag = self
+                .b
+                .ins()
+                .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
+            let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
+            self.branch_out(unguarded, helper_b);
+            let obj = self.b.ins().load(self.ptr, FLAGS, list, 8);
+            let borrow = self.b.ins().load(types::I32, FLAGS, obj, l.list_borrow);
+            self.branch_out(borrow, helper_b);
+            let len = self.b.ins().load(types::I64, FLAGS, obj, l.list_len);
+            let cap = self.b.ins().load(types::I64, FLAGS, obj, l.list_cap);
+            let full = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+            self.branch_out(full, helper_b);
+            let buf = self.b.ins().load(self.ptr, FLAGS, obj, l.list_ptr);
+            let byte = self.b.ins().ishl_imm(len, 4);
+            let dst = self.b.ins().iadd(buf, byte);
+            if own {
+                self.copy16(dst, value);
+            } else {
+                self.copy_value(dst, value);
+            }
+            let len = self.b.ins().iadd_imm(len, 1);
+            self.b.ins().store(FLAGS, len, obj, l.list_len);
+            self.b.ins().jump(done, &[]);
+            self.b.set_cold_block(helper_b);
+            self.b.switch_to_block(helper_b);
+        }
+        let owned = self.b.ins().iconst(types::I32, i64::from(own));
+        let r = self
+            .call(helper, &[list, value, owned], true)
+            .expect("returns");
+        let restore = if own { Item::Mem(slot) } else { vi };
+        let out = self.exit_with(pc, &[restore], INTERP);
+        self.branch_out(r, out);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.set_last(pc);
     }
 
     /// Whether stack slot `s` holds its value on the frame's stack (not a
@@ -44246,6 +44528,9 @@ impl<'a> Lower<'a> {
             return false;
         }
         if let Some(plan) = self.plan_at(pc) {
+            if plan[0].is_genexp() {
+                return self.inline_genexp(pc, &plan[0]);
+            }
             return self.inline_call(pc, argc, plan);
         }
         if self.inlining() {

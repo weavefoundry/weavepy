@@ -4794,13 +4794,7 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                         Some(Object::Dict(Rc::new(RefCell::new(d))))
                     }
                 }
-                "__closure__" => {
-                    if f.closure.is_empty() {
-                        Some(Object::None)
-                    } else {
-                        Some(Object::tuple_from_slice(&f.closure))
-                    }
-                }
+                "__closure__" => Some(f.closure.object().clone()),
                 _ => None,
             }
         }

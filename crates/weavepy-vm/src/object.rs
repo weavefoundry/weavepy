@@ -6753,7 +6753,7 @@ pub struct PyFunction {
     pub defaults: crate::compact_vec::CompactVec<Object>,
     pub kw_defaults: crate::compact_vec::CompactVec<(String, Object)>,
     /// Closure cells matching `code.freevars` in order.
-    pub closure: crate::compact_vec::CompactVec<Object>,
+    pub closure: Closure,
     /// `__dict__` for arbitrary attribute assignment on the
     /// function — e.g. `@functools.wraps`, `@abstractmethod`'s
     /// `__isabstractmethod__`, or any decorator that stashes
@@ -6815,6 +6815,53 @@ const _: () = assert!(std::mem::size_of::<PyFunction>() <= 176);
 #[derive(Debug, Clone)]
 pub struct LazySlots(pub Option<Object>);
 
+/// A function's closure: the tuple of cells it was made with, as CPython's
+/// `func_closure` is, or `None`.
+#[derive(Debug, Clone)]
+pub struct Closure(Object);
+
+impl Closure {
+    /// The closure as `__closure__` gives it: the tuple, or `None`.
+    pub fn object(&self) -> &Object {
+        &self.0
+    }
+}
+
+impl Default for Closure {
+    fn default() -> Self {
+        Self(Object::None)
+    }
+}
+
+impl std::ops::Deref for Closure {
+    type Target = [Object];
+
+    #[inline]
+    fn deref(&self) -> &[Object] {
+        match &self.0 {
+            Object::Tuple(cells) => cells,
+            _ => &[],
+        }
+    }
+}
+
+impl From<SharedTuple> for Closure {
+    #[inline]
+    fn from(cells: SharedTuple) -> Self {
+        if cells.is_empty() {
+            Self::default()
+        } else {
+            Self(Object::Tuple(cells))
+        }
+    }
+}
+
+impl From<Vec<Object>> for Closure {
+    fn from(cells: Vec<Object>) -> Self {
+        TupleStorage::from_vec(cells).into()
+    }
+}
+
 /// A dying PyFunction clears the weak references watching it.
 impl Drop for PyFunction {
     fn drop(&mut self) {
@@ -6823,9 +6870,14 @@ impl Drop for PyFunction {
         // The closure goes the last cell first, as CPython's tuple does.
         if !self.closure.is_empty() {
             drop(self.closure_cells.take());
-            while let Some(cell) = self.closure.pop() {
-                drop(cell);
+            if let Object::Tuple(cells) = &mut self.closure.0 {
+                if let Some(cells) = crate::shared_value::ThinArc::get_mut(cells) {
+                    for cell in cells.iter_mut().rev() {
+                        drop(std::mem::replace(cell, Object::None));
+                    }
+                }
             }
+            drop(std::mem::take(&mut self.closure));
         }
     }
 }

@@ -11441,6 +11441,44 @@ branch and pull request.
     `type`, and `gettimeout()` didn't say it was non-blocking. And a local
     that a compiled loop could have assigned, but hadn't, read as 0 after
     the loop, where it's an `UnboundLocalError`.
+  - Batch 140 (2026-12-23) goes after what the suite was slowest at:
+    copying objects, generator expressions, and exceptions. Instructions
+    are in the container, with CPython 3.14's in parentheses.
+  - `copy.deepcopy(x)` and `copy.copy(x)` copy whole trees natively when
+    every object in them is copied by the default rules: numbers, strings,
+    functions, classes, the built-in containers, enumeration members, and
+    instances of ordinary classes. One object with a `__deepcopy__`, a
+    `__reduce__`, slots, or an entry in `copyreg` sends the tree to the
+    Python code, as does a memo given by the caller. An instance takes
+    3,770 instructions where it took 33,700 (31,500), and the suite's
+    `deepcopy` 8.8 ms where it took 147 (96).
+  - A generator expression that `any`, `all`, `sum`, `min`, `max`, `set`,
+    `tuple`, or `list` consumes on the spot runs in the caller's compiled
+    code, with no generator made. `any(x == q for x in xs)` over one item
+    takes 883 instructions where it took 2,671 (2,181), and `tuple(...)`
+    over ten 3,155 where it took 5,469 (5,636).
+  - A function that tests its arguments and returns early, before a body
+    too large to compile into its callers, has those tests compiled into
+    them; the call is made only when none returns. With the generator
+    expressions, `nqueens` takes 0.71 of the time it took.
+  - An exception caught by a clause that names its class reaches the clause
+    in one step, and passes handlers that don't take it, and the cleanup at
+    the end of those that raise again, without running their instructions.
+    `raise KeyError(i) from e` in a handler, caught outside it, takes 7,440
+    instructions where it took 9,130 (3,830), a bare `raise` 3,800 where it
+    took 4,920 (2,340), and a second clause's catch 3,230 where it took
+    3,880 (1,820). These still trail CPython.
+  - A loop that builds a list, dictionary, or set on each turn and does
+    little arithmetic stays out of the optimizing compiler, which held on
+    to each container until it had a thousand. Building a list per turn
+    takes 111 ms where it took 172 (160), and a dictionary's first keys are
+    stored in place even when its table has to grow.
+  - 3,750 random functions of nested `try`, `except`, `finally`, `with`,
+    and loops gave CPython's log of handlers, tracebacks, contexts, and
+    finalizers in three compiler modes.
+  - One old fault is fixed: `set(f(x) for x in xs)` called `__hash__` only
+    after the generator had finished, where CPython calls it for each item
+    as it comes.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

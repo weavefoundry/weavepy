@@ -277,6 +277,7 @@ impl DirectRecs {
                     outer_lazy: 0,
                     fold: std::ptr::null(),
                     caught: false,
+                    tried: 0,
                 },
                 frame: std::ptr::null_mut(),
                 locals: std::ptr::null_mut(),
@@ -853,7 +854,7 @@ unsafe extern "C" fn enter_more(
             (*rec.st.lazy).owns_cells = true;
             rec.extra = true;
             rec.st.clean = false;
-            let fresh = crate::fresh_cells(&*fp, code_rc, &mut *rec.locals);
+            let fresh = crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, &mut *rec.locals);
             std::ptr::write(&raw mut (*rec.frame).cells, fresh);
         } else {
             std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
@@ -1071,7 +1072,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             (*rec.st.lazy).owns_cells = true;
             rec.extra = true;
             rec.st.clean = false;
-            let fresh = crate::fresh_cells(&*fp, code_rc, &mut *rec.locals);
+            let fresh = crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, &mut *rec.locals);
             std::ptr::write(&raw mut (*rec.frame).cells, fresh);
         } else {
             std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
@@ -2414,7 +2415,7 @@ pub(super) unsafe fn enter(
                 // (Its parameters that are cells move into them.)
                 rec.extra = true;
                 rec.st.clean = false;
-                crate::fresh_cells(&*fp, code_rc, locals)
+                crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, locals)
             } else {
                 crate::borrowed_rc((*fp).lean_cells_ref(code_rc).expect("checked by the call"))
             };
@@ -2657,6 +2658,80 @@ unsafe fn release_keeping_varkw(interp: &Interpreter, frame: &mut crate::Frame) 
     }
 }
 
+/// The rest of a call whose function's opening tests ran in line in its
+/// caller (see `inline::h_inline_rest`): the function, `held` or in the
+/// slot `call` says, bound as a direct call's callee over the locals at
+/// `from`, which move, and run through its body `native` from the
+/// instruction `pc`, no operands on its stack. Its return is finished as a
+/// direct call's (see [`h_direct_leave`]).
+///
+/// # Safety
+///
+/// `s` is the caller's live state and a level is free; `code` is the
+/// function's, `native` its body, which `from` holds the locals for, and
+/// `native` enters at `pc`. With `held` the callable's slot is free.
+pub(super) unsafe fn enter_rest(
+    s: &mut State,
+    native: &super::Native,
+    code: &Rc<CodeObject>,
+    held: Option<Object>,
+    from: *mut Object,
+    call: CallAt,
+    pc: usize,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *s.interp.cast_mut();
+        let rec = &mut *interp.recs.top();
+        if rec.st.lazy.is_null() {
+            rec.take_slot(interp);
+        }
+        let nlocals = code.varnames.len();
+        let locals: &mut Vec<Object> = &mut *rec.locals;
+        // (Its values went at the last return.)
+        locals.set_len(0);
+        let room = native.need().max(nlocals);
+        if (rec.room as usize) < room {
+            rec.grow(room);
+        }
+        let dc = &*s.depth_cell;
+        dc.set(dc.get() + 1);
+        crate::move_objects(from, rec.st.locals, nlocals);
+        (*rec.locals).set_len(nlocals);
+        let slot = s.stack.add(call.start());
+        if let Some(f) = held {
+            slot.write(f);
+        }
+        let Object::Function(f) = &*slot else {
+            unreachable!("a site's callable is a function");
+        };
+        let fp = Rc::as_ptr(f);
+        rec.write_handles(fp, code);
+        let cells = if code.cellvars.is_empty() {
+            crate::borrowed_rc(
+                (*fp)
+                    .lean_cells_ref(code)
+                    .unwrap_or_else(|| crate::object::empty_cells_ref()),
+            )
+        } else {
+            // Its parameters that are cells move into them (see
+            // [`enter_more`]).
+            (*rec.st.lazy).owns_cells = true;
+            rec.extra = true;
+            rec.st.clean = false;
+            crate::fresh_cells(&interp.spare_cells, &*fp, code, &mut *rec.locals)
+        };
+        std::ptr::write(&raw mut (*rec.frame).cells, cells);
+        rec.arm(s, call, interp);
+        rec.st.pc = pc;
+        rec.st.at_start = 0;
+        interp.recs.set_top(std::ptr::from_mut(rec).add(1));
+        let status = native.run_direct(&mut rec.st, pc);
+        rec.st.at_start = 1;
+        h_direct_leave(s, &raw mut rec.st, status)
+    }
+}
+
 /// [`h_direct_leave`] for a local whose last reference goes, the first `n`
 /// still to release.
 #[cold]
@@ -2730,6 +2805,9 @@ unsafe fn left_slowly(s: &mut State, rec: &mut DirectRec, status: u32) -> u32 {
             if let Some(r) = ctor_left(s, rec) {
                 return r;
             }
+            if let Some(r) = cells_left(s, rec) {
+                return r;
+            }
         }
         let status = rec.unpack(status);
         if status == super::INTERP {
@@ -2792,23 +2870,90 @@ unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
         rec.st.stack.write(act.init_inst.take()?);
         rec.extra = false;
         rec.st.clean = true;
+        Some(finish_left(s, rec))
+    }
+}
+
+/// [`left_slowly`] for a function with cell variables that returned with
+/// nothing else to do: [`leave`]'s clean finish, the emptied cell vector
+/// kept for the next such call (see `Interpreter::spare_cells`). `None`
+/// touched nothing.
+///
+/// # Safety
+///
+/// As [`ctor_left`]'s.
+#[inline(always)]
+unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
+    const MAX_KEPT_CELLS: usize = 16;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *s.interp.cast_mut();
+        if rec.st.lazy.is_null() || rec.st.len != 1 {
+            return None;
+        }
+        let act = &mut *rec.st.lazy;
+        if !act.owns_cells
+            || act.init_inst.is_some()
+            || act.back_for.is_some()
+            || act
+                .pending_tb
+                .as_ref()
+                .is_some_and(crate::object::PendingTb::is_held)
+            || act.new_init.is_some()
+            || act.new_args != 0
+            || act.lru.is_some()
+            || (*rec.frame).locals.is_shared()
+            || interp.countdown_out(2)
+            || crate::hot_gates::loop_gen() != rec.st.snap_gen
+        {
+            return None;
+        }
+        interp.lazy_top.set(rec.outer);
+        let frame = &mut *rec.frame;
+        frame.stack.set_len(0);
+        crate::release_activation_locals(frame, true);
+        act.owns_cells = false;
+        let mut cells = std::ptr::read(&raw const frame.cells);
+        if Rc::get_mut(&mut cells).is_some_and(|c| c.capacity() <= MAX_KEPT_CELLS) {
+            interp.spare_cells.set(Some(cells));
+        }
+        let dc = &*s.depth_cell;
+        dc.set(dc.get() - 1);
+        rec.extra = false;
+        rec.st.clean = true;
+        Some(finish_left(s, rec))
+    }
+}
+
+/// The end of [`ctor_left`] and [`cells_left`]: the callee's frame emptied,
+/// its result, on its stack, takes the call's slot, and the function is
+/// released as [`h_direct_leave`] releases it.
+///
+/// # Safety
+///
+/// As [`ctor_left`]'s.
+#[inline(always)]
+unsafe fn finish_left(s: &mut State, rec: &mut DirectRec) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *s.interp.cast_mut();
         let slot = s.stack.add(rec.call.start());
         if !matches!(&*slot, Object::Function(_))
             || crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES != 0
         {
-            return Some(finish_rest(s, rec));
+            return finish_rest(s, rec);
         }
         // (A function's second word is its count's address; the class
         // holds it.)
         let word = &**slot.cast::<*const std::sync::atomic::AtomicUsize>().add(1);
         if crate::sync::release_gates() != 0 {
             if !crate::rc::release_unless_last(word) {
-                return Some(finish_rest(s, rec));
+                return finish_rest(s, rec);
             }
         } else {
             let c = word.load(std::sync::atomic::Ordering::Relaxed);
             if c == 1 {
-                return Some(finish_rest(s, rec));
+                return finish_rest(s, rec);
             }
             word.store(c - 1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2816,10 +2961,10 @@ unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
         interp.gil_countdown -= 1;
         interp.recs.set_top(std::ptr::from_mut(rec));
         if (*s.maybe_dead).get() && s.inl_call.is_null() {
-            return Some(finalizers_after(s, rec.call, interp));
+            return finalizers_after(s, rec.call, interp);
         }
         s.len = rec.call.start() + 1;
-        Some(0)
+        0
     }
 }
 

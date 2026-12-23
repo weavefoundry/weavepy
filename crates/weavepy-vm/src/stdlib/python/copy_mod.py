@@ -54,9 +54,9 @@ import weakref
 from copyreg import dispatch_table
 
 try:
-    from _weave_collections import _deepcopy_plain
+    from _weave_collections import _copy_plain, _deepcopy_plain
 except ImportError:
-    _deepcopy_plain = None
+    _copy_plain = _deepcopy_plain = None
 
 class Error(Exception):
     pass
@@ -77,6 +77,12 @@ def copy(x):
     if cls in _copy_builtin_containers:
         return cls.copy(x)
 
+    # A plain class's instance, copied natively as the code below copies it
+    # (anything else comes back None).
+    if _copy_plain is not None:
+        y = _copy_plain(x, dispatch_table)
+        if y is not None:
+            return y
 
     if issubclass(cls, type):
         # treat it as a regular class:
@@ -125,10 +131,11 @@ def deepcopy(x, memo=None, _nil=[]):
     if cls in _atomic_types:
         return x
 
-    # A tree of plain dicts, lists and tuples over atoms, copied natively
-    # as the table below copies it (anything else comes back None).
-    if memo is None and (cls is dict or cls is list or cls is tuple) and _deepcopy_plain is not None:
-        y = _deepcopy_plain(x)
+    # A tree of the built-in containers and plain classes' instances over
+    # atoms, copied natively as the code below copies it (anything else
+    # comes back None).
+    if memo is None and _deepcopy_plain is not None:
+        y = _deepcopy_plain(x, dispatch_table, _deepcopy_dispatch)
         if y is not None:
             return y
 

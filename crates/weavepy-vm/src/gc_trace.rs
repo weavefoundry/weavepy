@@ -3599,9 +3599,7 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
             for (_, v) in &f.kw_defaults {
                 visit.visit(v);
             }
-            for cell in &f.closure {
-                visit.visit(cell);
-            }
+            visit.visit(f.closure.object());
             // The lean call paths cache the closure's cells as a frame
             // `cells` vector (`PyFunction::closure_cells`): a second strong
             // handle on every cell, owned by this function. Unvisited, it

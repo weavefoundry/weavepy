@@ -324,6 +324,12 @@ pub(crate) enum Verdict {
     /// lookup reads its classes' dictionaries (see
     /// `stdlib::collections_native::static_attr`); `name` unused.
     TypeDictPlain = 38,
+    /// `copy` copies the class's instances with nothing of the program's
+    /// called (see `stdlib::copy_native`); `name` unused.
+    PlainCopy = 39,
+    /// The class's instances are an enumeration's members, their own
+    /// copies (see `stdlib::copy_native`); `name` unused.
+    EnumCopy = 40,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

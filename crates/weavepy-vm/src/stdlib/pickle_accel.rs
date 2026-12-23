@@ -11,7 +11,7 @@
 //! proves that the unpickler would call `object.__new__`, update `__dict__`,
 //! and fill `__slots__` members without reaching any Python hook.
 
-mod classes;
+pub(super) mod classes;
 mod decode_general;
 mod encode;
 mod lanes;

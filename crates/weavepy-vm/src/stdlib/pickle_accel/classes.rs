@@ -51,7 +51,7 @@ const METACLASS_HOOKS: &[&str] = &[
 /// Process-wide state under which native class handling is never attempted:
 /// class dictionaries with keys whose comparison can run Python code, audit
 /// hooks that observe `pickle.find_class`, and dictionary or type watchers.
-pub(super) fn ambient_state_is_plain() -> bool {
+pub(in crate::stdlib) fn ambient_state_is_plain() -> bool {
     !crate::object::exotic_str_keys_possible()
         && !crate::trace::any_audit_active()
         && !crate::capi_watchers::types_active()
@@ -119,7 +119,7 @@ fn is_heap_class(class: &TypeObject) -> bool {
 /// Accept a class whose MRO holds only ordinary heap classes and `object`,
 /// none of which defines one of `hooks` or replaces the `__dict__` getset.
 /// Returns whether instances have a `__dict__`.
-pub(super) fn plain_layout(class: &Rc<TypeObject>, hooks: &[&str]) -> Option<bool> {
+pub(in crate::stdlib) fn plain_layout(class: &Rc<TypeObject>, hooks: &[&str]) -> Option<bool> {
     let types = builtin_types();
     let mro = class.mro.borrow();
     let (object, heap) = mro.split_last()?;
@@ -146,7 +146,7 @@ pub(super) fn plain_layout(class: &Rc<TypeObject>, hooks: &[&str]) -> Option<boo
 /// Accept `type` itself, or a heap metaclass that cannot intercept attribute
 /// access, hashing, or comparison of its classes. Every value in such a
 /// metaclass must be a kind that is never a data descriptor.
-pub(super) fn benign_metaclass(class: &TypeObject) -> bool {
+pub(in crate::stdlib) fn benign_metaclass(class: &TypeObject) -> bool {
     let types = builtin_types();
     let Some(meta) = class.metaclass.borrow().clone() else {
         return true;

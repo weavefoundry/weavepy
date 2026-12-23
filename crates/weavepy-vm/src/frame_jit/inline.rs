@@ -60,6 +60,9 @@ use super::{
 use super::{fill_method_cache, MethodCache, MC_VER};
 use weavepy_codegen::types;
 
+mod genexp;
+pub(super) use genexp::decided_at;
+
 /// How many callees deep a site's inlining goes.
 const MAX_LEVELS: usize = 3;
 /// The longest callee inlined, in instructions.
@@ -148,6 +151,9 @@ pub(crate) struct InlineSite {
     /// activation built for it gives its result's truth (see
     /// `crate::MethodOp::Contains`).
     contains: Option<bool>,
+    /// A generator expression's body (see [`genexp`]): what its exits need
+    /// to build the generator.
+    genexp: Option<Box<genexp::Site>>,
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
@@ -221,7 +227,7 @@ pub(super) struct Plan {
     layout: FnLayout,
     /// The function, and how a `BINARY_OP` site calls it, for an operator
     /// method.
-    func: Rc<crate::object::PyFunction>,
+    func: Option<Rc<crate::object::PyFunction>>,
     dunder: Option<Dunder>,
     /// A `LOAD_ATTR` site's `property` getter: the class version it was
     /// resolved under, and where the property holds it.
@@ -237,6 +243,26 @@ pub(super) struct Plan {
     /// can fuse with the load: a class method's call fills its self slot
     /// with the class, which the fused call's guards don't take.
     bound_to_receiver: bool,
+    /// A generator expression's body, run where its generator would have
+    /// been made and drained (see [`genexp`]).
+    genexp: Option<Box<genexp::Shape>>,
+    /// For a function of which only the opening tests run in line: what
+    /// becomes of each block, by its first instruction (see
+    /// [`opening_tests`]).
+    parts: Option<Vec<Part>>,
+}
+
+/// What becomes of a block of a function whose opening tests alone run in
+/// line (see [`opening_tests`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// It runs in line.
+    Here,
+    /// The function's own compiled code takes the call over there (see
+    /// [`h_inline_rest`]).
+    Rest,
+    /// Only the function's own code gets there.
+    Gone,
 }
 
 /// The instruction an operator method's site is.
@@ -377,6 +403,11 @@ fn dunder_plan(
 }
 
 impl Plan {
+    /// The callee's function (a generator expression's body has none).
+    fn func(&self) -> &Rc<crate::object::PyFunction> {
+        self.func.as_ref().expect("a callee's function")
+    }
+
     fn inner_at(&self, pc: usize) -> Option<&[Plan]> {
         self.inner
             .iter()
@@ -389,6 +420,9 @@ impl Plan {
 #[derive(Default)]
 pub(super) struct Plans {
     calls: Vec<(usize, Vec<Plan>)>,
+    /// The runs of instructions that make the functions of the generator
+    /// expressions lowered in line (see [`genexp::Region`]).
+    regions: Vec<genexp::Region>,
     /// The stack capacity the code needs for them.
     pub(super) need: usize,
     /// How many instructions of callees they lower.
@@ -402,6 +436,139 @@ impl Plans {
             .find(|(k, _)| *k == pc)
             .map(|(_, p)| p.as_slice())
     }
+}
+
+/// The most instructions of a function's opening tests that run in line.
+const MAX_OPENING: usize = 24;
+
+/// The opening tests of a function that doesn't run in line whole: the
+/// blocks from its start up to its early returns (`if key in done: return`),
+/// when all they do runs in line. A call that returns there makes no frame;
+/// any other goes on in the function's own compiled code from the block it
+/// got to, with nothing run twice. What becomes of each block, or why the
+/// function has no such return.
+fn opening_tests(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    depths: &[i64],
+    starts: &[bool],
+    never_ran: &[bool],
+) -> Result<Vec<Part>, &'static str> {
+    let ins = &code.instructions;
+    let n = ins.len();
+    // (A call's descriptor has 13 bits for an instruction.)
+    if n >= 1 << 13 {
+        return Err("too long for a call");
+    }
+    let in_line = |pc: usize| match ins[pc].op {
+        // (A parameter the function's closures share is still the argument
+        // here: its cell is made when the function's own code takes over.)
+        OpCode::MakeCell => super::prologue_cell(code, pc),
+        OpCode::LoadDeref if !code.cellvars.is_empty() => {
+            own_cell_parameter(code, ext, ins[pc].arg).is_some()
+        }
+        OpCode::ForIter | OpCode::GetIter | OpCode::JumpBackward | OpCode::PopIter => false,
+        OpCode::LoadAttr => !crate::property_site(ext, pc),
+        OpCode::BinaryOp | OpCode::CompareOp | OpCode::BinarySubscr => {
+            !crate::instance_site(ext, pc)
+        }
+        OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp => !crate::dunder_known(ext, pc),
+        OpCode::Call => {
+            let argc = ins[pc].arg as usize;
+            depths[pc] >= argc as i64 + 2
+                && (builtin_in_line(ext, pc, argc)
+                    || type_test(ext, pc, argc)
+                    || !callees_at(code, ext, depths, pc).is_empty())
+        }
+        op => inline_op(op),
+    };
+    let mut parts = vec![Part::Gone; n];
+    let mut order = Vec::new();
+    let mut work = std::collections::VecDeque::from([0]);
+    let mut left = MAX_OPENING;
+    // (Every jump here goes forward: a block's successors come after it.)
+    let ways = |start: usize| -> (usize, [Option<usize>; 2]) {
+        let end = (start + 1..n).find(|&k| starts[k]).unwrap_or(n);
+        let last = ins[end - 1];
+        let to = matches!(
+            last.op,
+            OpCode::JumpForward
+                | OpCode::PopJumpIfFalse
+                | OpCode::PopJumpIfTrue
+                | OpCode::PopJumpIfNone
+                | OpCode::PopJumpIfNotNone
+        )
+        .then(|| end + last.arg as usize);
+        let next = !matches!(last.op, OpCode::JumpForward | OpCode::ReturnValue);
+        (end, [to, next.then_some(end)])
+    };
+    while let Some(start) = work.pop_front() {
+        if parts[start] != Part::Gone {
+            continue;
+        }
+        let (end, to) = ways(start);
+        if never_ran[start] || end - start > left || !(start..end).all(in_line) {
+            parts[start] = Part::Rest;
+            continue;
+        }
+        parts[start] = Part::Here;
+        left -= end - start;
+        order.push(start);
+        for t in to.into_iter().flatten() {
+            if t >= n || !starts[t] {
+                return Err("an odd jump");
+            }
+            work.push_back(t);
+        }
+    }
+    // Only what leads to a return is worth its room.
+    order.sort_unstable();
+    let mut leads = vec![false; n];
+    for &start in order.iter().rev() {
+        let (end, to) = ways(start);
+        leads[start] =
+            ins[end - 1].op == OpCode::ReturnValue || to.into_iter().flatten().any(|t| leads[t]);
+        if !leads[start] {
+            parts[start] = Part::Rest;
+        }
+    }
+    // (What only blocks past the tests lead to is the function's own.)
+    let mut met = vec![false; n];
+    met[0] = true;
+    for &start in &order {
+        if met[start] && parts[start] == Part::Here {
+            for t in ways(start).1.into_iter().flatten() {
+                met[t] = true;
+            }
+        }
+    }
+    for pc in 0..n {
+        if !met[pc] {
+            parts[pc] = Part::Gone;
+        }
+        // (The call goes on with no operands.)
+        if parts[pc] == Part::Rest && depths[pc] != 0 {
+            return Err("operands past the tests");
+        }
+    }
+    if parts[0] != Part::Here {
+        return Err("no early return");
+    }
+    Ok(parts)
+}
+
+/// The parameter whose value a call of `code` moves into its cell `i`, if
+/// the cell is a parameter's.
+fn own_cell_parameter(code: &CodeObject, ext: &CodeConstObjects, i: u32) -> Option<u32> {
+    let slot = *ext.cell_args.get(i as usize)?;
+    (slot < code.arg_count + code.kwonly_count).then_some(slot)
+}
+
+/// Whether the `CALL` of `argc` arguments at `pc` settled on `type(x)`.
+fn type_test(ext: &CodeConstObjects, pc: usize, argc: usize) -> bool {
+    argc == 1
+        && crate::call_site_type(ext, pc)
+            .is_some_and(|t| Rc::ptr_eq(&t, &crate::builtin_types::builtin_types().type_))
 }
 
 /// The instructions that run in an inlined body (anything else leaves
@@ -719,8 +886,8 @@ pub(super) fn plan(
         .iter()
         .enumerate()
         .filter(|&(pc, i)| {
-            // (A generator's body takes its calls in line, not a property's
-            // getter or an operator's method.)
+            // (A generator's body takes its calls and generator expressions in
+            // line, not a property's getter or an operator's method.)
             let plain = !code.is_generator;
             (plain
                 && matches!(
@@ -742,6 +909,7 @@ pub(super) fn plan(
                     && i.op == OpCode::StoreAttr
                     && depths[pc] >= 2
                     && crate::property_site_setter(ext, pc).is_some())
+                || (i.op == OpCode::MakeFunction && i.arg == 0)
                 || (matches!(i.op, OpCode::Call | OpCode::CallKw)
                     && call_start(code, ext, pc, depths[pc]) >= 0
                     && crate::await_send_after(code, pc).is_none())
@@ -762,6 +930,19 @@ pub(super) fn plan(
     let mut path = vec![std::ptr::from_ref(code) as usize];
     for (_, pc) in sites {
         let i = ins[pc];
+        if i.op == OpCode::MakeFunction {
+            match genexp::plan(code, ext, depths, pc, &mut left) {
+                Ok((call, region, p)) => {
+                    note(code, call, "inlined", &p.code.qualname);
+                    plans.need = plans.need.max(region.depth + 1 + p.need);
+                    plans.calls.push((call, vec![p]));
+                    plans.regions.push(region);
+                }
+                Err("") => {}
+                Err(why) => note(code, pc, why, "generator expression"),
+            }
+            continue;
+        }
         if i.op == OpCode::LoadAttr {
             match getter_plan(ext, pc, &mut path, &mut left) {
                 Ok(p) => {
@@ -816,7 +997,7 @@ pub(super) fn plan(
             if chosen.len() >= MAX_POLY && callee.instructions.len() > TINY_BODY {
                 continue;
             }
-            match admit(
+            match admit_call(
                 &f,
                 &callee,
                 has_self,
@@ -829,7 +1010,11 @@ pub(super) fn plan(
                 Ok(mut p) => {
                     p.classes = classes.max(1);
                     p.bound_to_receiver = classes > 0;
-                    note(code, pc, "inlined", &callee.qualname);
+                    let how = match p.parts {
+                        Some(_) => "opening tests inlined",
+                        None => "inlined",
+                    };
+                    note(code, pc, how, &callee.qualname);
                     let start = call_start(code, ext, pc, depths[pc]) as usize;
                     plans.need = plans.need.max(start + 2 + p.need);
                     chosen.push(p);
@@ -935,7 +1120,25 @@ fn callee_never_ran(code: &CodeObject, ext: &CodeConstObjects, starts: &[bool]) 
             )
         });
         if let Some(first) = sites.next() {
-            if !resolved(first) && sites.all(|k| !resolved(k)) {
+            // (A block that one that ran goes on into with no branch ran too:
+            // a builtin's method read as an attribute, `add = xs.append`,
+            // leaves its site nothing.)
+            let before = (0..start).rev().find(|&k| starts[k]).unwrap_or(0);
+            let flows = !cold[before]
+                && !matches!(
+                    ins[start - 1].op,
+                    OpCode::JumpForward
+                        | OpCode::JumpBackward
+                        | OpCode::ReturnValue
+                        | OpCode::RaiseVarargs
+                        | OpCode::Reraise
+                        | OpCode::PopJumpIfFalse
+                        | OpCode::PopJumpIfTrue
+                        | OpCode::PopJumpIfNone
+                        | OpCode::PopJumpIfNotNone
+                        | OpCode::ForIter
+                );
+            if !flows && !resolved(first) && sites.all(|k| !resolved(k)) {
                 cold[start] = true;
             }
         }
@@ -957,12 +1160,50 @@ fn admit(
     path: &mut Vec<usize>,
     budget: &mut usize,
 ) -> Result<Plan, &'static str> {
+    admit_part(f, callee, has_self, argc, names, poly, path, budget, false)
+}
+
+/// [`admit`] for a `CALL`'s callee, whose opening tests run in line where
+/// the whole of it doesn't (see [`opening_tests`]).
+#[allow(clippy::too_many_arguments)]
+fn admit_call(
+    f: &Rc<crate::object::PyFunction>,
+    callee: &Rc<CodeObject>,
+    has_self: bool,
+    argc: usize,
+    names: Option<&[Object]>,
+    poly: bool,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Result<Plan, &'static str> {
+    admit(f, callee, has_self, argc, names, poly, path, budget).or_else(|why| {
+        admit_part(f, callee, has_self, argc, names, poly, path, budget, true).map_err(|part| {
+            note(callee, 0, part, "opening tests");
+            why
+        })
+    })
+}
+
+/// [`admit`], or with `opening` the callee's opening tests alone (see
+/// [`opening_tests`]).
+#[allow(clippy::too_many_arguments)]
+fn admit_part(
+    f: &Rc<crate::object::PyFunction>,
+    callee: &Rc<CodeObject>,
+    has_self: bool,
+    argc: usize,
+    names: Option<&[Object]>,
+    poly: bool,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+    opening: bool,
+) -> Result<Plan, &'static str> {
     let code: &CodeObject = callee;
     let n = code.instructions.len();
-    if n > MAX_BODY {
+    if n > MAX_BODY && !opening {
         return Err("too long");
     }
-    if n > *budget {
+    if n > *budget && !opening {
         return Err("over budget");
     }
     if path.len() > MAX_LEVELS {
@@ -995,7 +1236,12 @@ fn admit(
     if kw_map.is_none() && kwonly > 0 && !Interpreter::kwonly_defaults_cover(f, code) {
         return Err("keyword-only defaults");
     }
-    if !code.cellvars.is_empty() || f.lean_cells_ref(code).is_none() {
+    let cells = if code.cellvars.is_empty() {
+        f.lean_cells_ref(code).is_some()
+    } else {
+        opening && crate::closure_cells_ok(f, code)
+    };
+    if !cells {
         return Err("cells");
     }
     if code.wire.as_ref().is_some_and(|w| w.exec_error.is_some()) {
@@ -1042,6 +1288,26 @@ fn admit(
     }
     let starts = block_starts(code, &depths);
     let never_ran = callee_never_ran(code, ext, &starts);
+    let parts = if opening {
+        Some(opening_tests(code, ext, &depths, &starts, &never_ran)?)
+    } else {
+        None
+    };
+    let mut lowered = vec![parts.is_none(); n];
+    if let Some(parts) = &parts {
+        let mut here = false;
+        for pc in 0..n {
+            if starts[pc] {
+                here = parts[pc] == Part::Here;
+            }
+            lowered[pc] = here;
+        }
+    }
+    let whole = n;
+    let n = lowered.iter().filter(|&&l| l).count();
+    if n > *budget {
+        return Err("over budget");
+    }
     let nlocals = code.varnames.len();
     let mut stored = vec![false; nlocals];
     let mut inner = Vec::new();
@@ -1050,16 +1316,16 @@ fn admit(
     *budget -= n;
     let mut pc = 0;
     let mut result = Ok(());
-    while pc < n {
-        if starts[pc] && never_ran[pc] {
+    while pc < whole {
+        if starts[pc] && (never_ran[pc] || !lowered[pc]) {
             pc += 1;
-            while pc < n && !starts[pc] {
+            while pc < whole && !starts[pc] {
                 pc += 1;
             }
             continue;
         }
         let ins = code.instructions[pc];
-        let mut leaves = !inline_op(ins.op);
+        let mut leaves = !inline_op(ins.op) && !(opening && ins.op == OpCode::MakeCell);
         match ins.op {
             OpCode::StoreFast | OpCode::DeleteFast | OpCode::LoadFastAndClear => {
                 if let Some(s) = stored.get_mut(ins.arg as usize) {
@@ -1116,7 +1382,9 @@ fn admit(
                             continue;
                         }
                         let n = call_argc(code, ext, pc);
-                        if let Ok(mut p) = admit(&g, &c, self_slot, n, names, poly, path, budget) {
+                        if let Ok(mut p) =
+                            admit_call(&g, &c, self_slot, n, names, poly, path, budget)
+                        {
                             p.classes = classes.max(1);
                             p.bound_to_receiver = classes > 0;
                             let start = nlocals + call_start(code, ext, pc, depths[pc]) as usize;
@@ -1138,6 +1406,7 @@ fn admit(
                     // and no Python function may be a class's.)
                     let poly = callees.len() > 1;
                     leaves = callees.is_empty()
+                        && !type_test(ext, pc, ins.arg as usize)
                         && matches!(
                             code.caches.get(pc as u32),
                             weavepy_compiler::InlineCache::Empty
@@ -1151,7 +1420,7 @@ fn admit(
                         if c.is_generator || c.is_coroutine || c.is_async_generator {
                             leaves = true;
                         }
-                        if let Ok(mut p) = admit(
+                        if let Ok(mut p) = admit_call(
                             &g,
                             &c,
                             self_slot,
@@ -1191,7 +1460,12 @@ fn admit(
         *budget += n;
         return Err(why);
     }
-    let top = depths.iter().copied().max().unwrap_or(0).max(0) as usize;
+    let top = (0..whole)
+        .filter(|&pc| lowered[pc])
+        .map(|pc| depths[pc])
+        .max()
+        .unwrap_or(0)
+        .max(0) as usize;
     Ok(Plan {
         code: callee.clone(),
         need: (nlocals + top + 4).max(inner_need),
@@ -1206,12 +1480,14 @@ fn admit(
         stored,
         inner,
         layout: FnLayout::of(f),
-        func: f.clone(),
+        func: Some(f.clone()),
         dunder: None,
         getter: None,
         store: false,
         classes: 1,
         bound_to_receiver: false,
+        genexp: None,
+        parts,
     })
 }
 
@@ -1305,7 +1581,23 @@ pub(super) struct InlineFrame<'a> {
     /// through one (see [`h_inline_left`]).
     left: Option<Block>,
     ret: Block,
+    /// Where a generator expression's yield that decides its `any()` or
+    /// `all()` goes, and the stack's depth there (see [`genexp`]).
+    decided: Option<(Block, usize)>,
+    /// Where the function's own code takes the call over, at the
+    /// instruction it's passed (see [`opening_tests`]).
+    rest: Option<Block>,
     saved: Saved<'a>,
+}
+
+/// The blocks a body's lowering leaves for its caller to fill.
+struct BodyEnds {
+    /// Its return's, the result on the body's operand stack.
+    ret: Block,
+    /// A generator expression's (see `InlineFrame::decided`).
+    decided: Option<(Block, usize)>,
+    /// See `InlineFrame::rest`.
+    rest: Option<Block>,
 }
 
 /// A caller's lowering state, while a callee's body lowers.
@@ -1547,7 +1839,12 @@ impl<'a> Lower<'a> {
         if !self.inlining() {
             return None;
         }
-        if !inline_op(op) {
+        if op == OpCode::YieldValue {
+            return Some(self.genexp_yield(pc));
+        }
+        // (See `opening_tests`.)
+        let cell = op == OpCode::MakeCell && super::prologue_cell(self.code, pc);
+        if !inline_op(op) && !cell {
             self.exit(INTERP, pc);
             return Some(false);
         }
@@ -1747,7 +2044,7 @@ impl<'a> Lower<'a> {
                 self.method_caches.push(cache);
             }
             let addrs: Vec<i64> = caches.iter().map(|&c| c as i64).collect();
-            notes.entries.push((Rc::as_ptr(&plan.func), caches));
+            notes.entries.push((Rc::as_ptr(plan.func()), caches));
             self.vs.clear();
             self.depth = start;
             self.last_pc = call_last;
@@ -1956,7 +2253,7 @@ impl<'a> Lower<'a> {
             borrowed: Vec::new(),
             method: no_callable.then(|| {
                 (
-                    borrowed_function(&plan.func),
+                    borrowed_function(plan.func()),
                     plan.dunder
                         .filter(|d| matches!(d.op, DunderOp::Binary | DunderOp::Reflected))
                         .map(|d| d.arg),
@@ -1972,6 +2269,7 @@ impl<'a> Lower<'a> {
                 .dunder
                 .filter(|d| d.op == DunderOp::Contains)
                 .map(|d| d.arg == 1),
+            genexp: None,
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -2054,30 +2352,9 @@ impl<'a> Lower<'a> {
                 (other, wrong)
             }
         };
-        let gen_addr = self
-            .b
-            .ins()
-            .iconst(ptr, crate::hot_gates::loop_gen_ptr() as i64);
-        let g = self.b.ins().load(types::I64, FLAGS, gen_addr, 0);
-        let snap = self.b.ins().load(types::I64, FLAGS, self.st, S_SNAP);
-        let moved = self.b.ins().icmp(IntCC::NotEqual, g, snap);
-        let sw = self.b.ins().load(ptr, FLAGS, self.st, S_SW);
-        let calls_ok = self.b.ins().uload8(types::I32, FLAGS, sw, SW_CALLS_OK);
-        let no_calls = self.b.ins().icmp_imm(IntCC::Equal, calls_ok, 0);
-        // The ordinary call's `RecursionError` check, for every level.
-        let dc = self.b.ins().load(ptr, FLAGS, self.st, S_DEPTH);
-        let d = self.b.ins().load(types::I64, FLAGS, dc, 0);
-        let d = self.b.ins().iadd_imm(d, self.inl.len() as i64 + 1);
-        let limit_at = self
-            .b
-            .ins()
-            .iconst(ptr, crate::recursion::recursion_limit_ptr() as i64);
-        let limit = self.b.ins().load(types::I64, FLAGS, limit_at, 0);
-        let deep = self.b.ins().icmp(IntCC::SignedGreaterThan, d, limit);
+        let barred = self.run_barred();
         let bad = self.b.ins().bor(other, wrong);
-        let bad = self.b.ins().bor(bad, moved);
-        let bad = self.b.ins().bor(bad, no_calls);
-        let bad = self.b.ins().bor(bad, deep);
+        let bad = self.b.ins().bor(bad, barred);
         self.branch_out(bad, slow);
         // The defaults (`__defaults__` may have been rebound).
         if let Some(map) = &plan.kw_map {
@@ -2200,6 +2477,89 @@ impl<'a> Lower<'a> {
         site.borrowed = borrowed;
         self.inline_sites.push(site);
 
+        let BodyEnds { ret, rest, .. } =
+            self.run_body(plan, 0, site_at, start, base, method_at, places, values);
+        if let Some(rest) = rest {
+            self.inline_rest(rest, pc, site_at, start, join);
+        }
+
+        // The return: the locals released last to first and the callable, as
+        // an activation's return releases them, the result in the callable's
+        // slot.
+        self.b.switch_to_block(ret);
+        for (i, &own) in owned.iter().enumerate().rev() {
+            if own {
+                let at = self.slot_addr(first + i);
+                self.release_slot(at);
+            }
+        }
+        let at = self.slot_addr(start);
+        if method_at.is_none() {
+            self.release_slot(at);
+        }
+        let src = self.slot_addr(base);
+        self.vs.clear();
+        if plan.store {
+            // (A store leaves nothing: the setter's result goes.)
+            self.release_slot(src);
+            self.depth = start;
+        } else {
+            self.copy16(at, src);
+            self.depth = start + 1;
+        }
+        self.set_last(pc);
+        self.check_released(pc + 1);
+        self.b.ins().jump(join, &[]);
+    }
+
+    /// Whether no body may run in line now, whatever its site's guards say:
+    /// the loop generation moved, the switch takes no calls, or the ordinary
+    /// call's `RecursionError` is due at this level.
+    fn run_barred(&mut self) -> Value {
+        let ptr = self.ptr;
+        let gen_addr = self
+            .b
+            .ins()
+            .iconst(ptr, crate::hot_gates::loop_gen_ptr() as i64);
+        let g = self.b.ins().load(types::I64, FLAGS, gen_addr, 0);
+        let snap = self.b.ins().load(types::I64, FLAGS, self.st, S_SNAP);
+        let moved = self.b.ins().icmp(IntCC::NotEqual, g, snap);
+        let sw = self.b.ins().load(ptr, FLAGS, self.st, S_SW);
+        let calls_ok = self.b.ins().uload8(types::I32, FLAGS, sw, SW_CALLS_OK);
+        let no_calls = self.b.ins().icmp_imm(IntCC::Equal, calls_ok, 0);
+        // The ordinary call's `RecursionError` check, for every level.
+        let dc = self.b.ins().load(ptr, FLAGS, self.st, S_DEPTH);
+        let d = self.b.ins().load(types::I64, FLAGS, dc, 0);
+        let d = self.b.ins().iadd_imm(d, self.inl.len() as i64 + 1);
+        let limit_at = self
+            .b
+            .ins()
+            .iconst(ptr, crate::recursion::recursion_limit_ptr() as i64);
+        let limit = self.b.ins().load(types::I64, FLAGS, limit_at, 0);
+        let deep = self.b.ins().icmp(IntCC::SignedGreaterThan, d, limit);
+        let bad = self.b.ins().bor(moved, no_calls);
+        self.b.ins().bor(bad, deep)
+    }
+
+    /// Lower `plan`'s body from the instruction at `entry`, its guards and
+    /// arguments done, going on in the caller's terms: the blocks it goes to
+    /// from there, still to be filled.
+    #[allow(clippy::too_many_arguments)]
+    fn run_body(
+        &mut self,
+        plan: &'a Plan,
+        entry: usize,
+        site_at: i64,
+        start: usize,
+        base: usize,
+        method_at: Option<i64>,
+        places: Vec<Place>,
+        values: Vec<Option<Item>>,
+    ) -> BodyEnds {
+        let ptr = self.ptr;
+        let nested = self.inlining();
+        let code: &'a CodeObject = &plan.code;
+        let nlocals = plan.nlocals;
         // The body, in the callee's terms.
         let ext = crate::code_vm_ext(code).expect("checked by the plan");
         self.held_codes.push(plan.code.clone());
@@ -2216,12 +2576,14 @@ impl<'a> Lower<'a> {
         };
         let ret = self.b.create_block();
         let n = code.instructions.len();
+        let gone = |pc: usize| plan.parts.as_ref().is_some_and(|p| p[pc] == Part::Gone);
         let blocks: Vec<Option<Block>> = plan
             .starts
             .iter()
-            .map(|&s| s.then(|| self.b.create_block()))
+            .enumerate()
+            .map(|(pc, &s)| (s && !gone(pc)).then(|| self.b.create_block()))
             .collect();
-        let entry = blocks[0].expect("a body starts at its start");
+        let entry = blocks[entry].expect("a body starts at its start");
         let saved = Saved {
             code: std::mem::replace(&mut self.code, code),
             ext: std::mem::replace(&mut self.ext, ext),
@@ -2255,6 +2617,8 @@ impl<'a> Lower<'a> {
             exit_block,
             left: None,
             ret,
+            decided: None,
+            rest: None,
             saved,
         });
         self.b.ins().jump(entry, &[]);
@@ -2279,6 +2643,7 @@ impl<'a> Lower<'a> {
         }
         // Back in the caller's terms.
         let frame = self.inl.pop().expect("pushed above");
+        let (decided, rest) = (frame.decided, frame.rest);
         let saved = frame.saved;
         self.code = saved.code;
         self.ext = saved.ext;
@@ -2310,31 +2675,76 @@ impl<'a> Lower<'a> {
                 .expect("returns");
             self.b.ins().return_(&[r]);
         }
+        BodyEnds { ret, decided, rest }
+    }
 
-        // The return: the locals released last to first and the callable, as
-        // an activation's return releases them, the result in the callable's
-        // slot.
-        self.b.switch_to_block(ret);
-        for (i, &own) in owned.iter().enumerate().rev() {
-            if own {
-                let at = self.slot_addr(first + i);
-                self.release_slot(at);
+    /// Whether the block at `start` of the body being lowered is where its
+    /// function's own code takes the call over: it's filled, then.
+    pub(super) fn rest_block(&mut self, start: usize) -> bool {
+        let Some(f) = self.inl.last() else {
+            return false;
+        };
+        if f.plan.parts.as_ref().is_none_or(|p| p[start] != Part::Rest) {
+            return false;
+        }
+        let rest = match f.rest {
+            Some(rest) => rest,
+            None => {
+                let rest = self.b.create_block();
+                self.b.append_block_param(rest, types::I64);
+                self.inl.last_mut().expect("checked above").rest = Some(rest);
+                rest
             }
-        }
-        let at = self.slot_addr(start);
-        if method_at.is_none() {
-            self.release_slot(at);
-        }
-        let src = self.slot_addr(base);
+        };
+        let pc = self.b.ins().iconst(types::I64, start as i64);
+        self.b.ins().jump(rest, &[pc.into()]);
+        true
+    }
+
+    /// Fill `rest` (see `InlineFrame::rest`) for the body at `site_at` of the
+    /// `CALL` at `pc`, its callable at `start`: the rest of the call by the
+    /// function's own code, going on to `join` with the result in the
+    /// callable's slot.
+    fn inline_rest(&mut self, rest: Block, pc: usize, site_at: i64, start: usize, join: Block) {
+        self.b.switch_to_block(rest);
         self.vs.clear();
-        if plan.store {
-            // (A store leaves nothing: the setter's result goes.)
-            self.release_slot(src);
-            self.depth = start;
+        self.depth = start;
+        let from = self.b.block_params(rest)[0];
+        let site = self.b.ins().iconst(self.ptr, site_at);
+        let call_at = match self.inl.last() {
+            Some(f) => {
+                let call = Box::new(InlineCall {
+                    site: f.site as *const InlineSite,
+                    start,
+                    pc,
+                    levels: self.inl.len(),
+                });
+                let at = std::ptr::from_ref::<InlineCall>(&call) as i64;
+                self.inline_calls.push(call);
+                at
+            }
+            None => 0,
+        };
+        let call_at = self.b.ins().iconst(self.ptr, call_at);
+        let r = self
+            .call(
+                h_inline_rest as *const () as usize,
+                &[self.st, site, call_at, from],
+                true,
+            )
+            .expect("returns");
+        let ran = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.ins().brif(r, other, &[], ran, &[]);
+        self.b.switch_to_block(other);
+        if self.inlining() {
+            // (The frames were built, and the core loop goes on with them.)
+            self.b.ins().return_(&[r]);
         } else {
-            self.copy16(at, src);
-            self.depth = start + 1;
+            self.leave(r);
         }
+        self.b.switch_to_block(ran);
+        self.depth = start + 1;
         self.set_last(pc);
         self.check_released(pc + 1);
         self.b.ins().jump(join, &[]);
@@ -2343,7 +2753,7 @@ impl<'a> Lower<'a> {
     /// Whether a function a body's guards found by its class no longer runs
     /// the body's code (`__code__` was reassigned, which moves no version).
     fn code_swapped(&mut self, plan: &Plan, handle: u64) -> Value {
-        let obj = borrowed_function(&plan.func);
+        let obj = borrowed_function(plan.func());
         // SAFETY: an `Object` is 16 bytes, its second word the payload.
         let word = unsafe { std::ptr::from_ref::<Object>(&obj).cast::<[u64; 2]>().read() }[1];
         let at = self.b.ins().iconst(self.ptr, word as i64);
@@ -2377,7 +2787,7 @@ impl<'a> Lower<'a> {
         self.branch_out(other, slow);
         // (The class holds the property under this version.)
         let (_, cell) = plan.getter.expect("checked by the caller");
-        let obj = borrowed_function(&plan.func);
+        let obj = borrowed_function(plan.func());
         // SAFETY: an `Object` is 16 bytes, its second word the payload.
         let word = unsafe { std::ptr::from_ref::<Object>(&obj).cast::<[u64; 2]>().read() }[1];
         let at = self.b.ins().iconst(ptr, cell);
@@ -2868,6 +3278,9 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
+        if self.inl.last().is_some_and(|f| f.plan.genexp.is_some()) {
+            return self.genexp_return(ret);
+        }
         self.flush();
         // A comparison's or a membership test's answer that isn't a `bool`
         // (`NotImplemented` among them) is the core loop's to settle: the
@@ -2986,6 +3399,15 @@ impl<'a> Lower<'a> {
     /// `LOAD_DEREF` in an inlined body: the cell its function's closure
     /// holds, through [`h_inline_deref`].
     pub(super) fn inline_load_deref(&mut self, pc: usize, i: u32) -> bool {
+        if let Some(cell) = self.genexp_cell(i) {
+            self.load_cell(pc, cell);
+            return true;
+        }
+        if !self.code.cellvars.is_empty() {
+            // (See `opening_tests`.)
+            let slot = own_cell_parameter(self.code, self.ext, i);
+            return self.load_fast(pc, slot.expect("checked by the plan"));
+        }
         let s = self.depth;
         let dst = self.slot_addr(s);
         let callee = self.inline_callable();
@@ -3226,13 +3648,7 @@ unsafe extern "C" fn h_inline_call(
         };
         // A Python call can change the classes the bodies' functions came
         // from: it holds them.
-        let mut at = (*call).site;
-        while !at.is_null() {
-            if let Some((held, _)) = &(*at).method {
-                std::mem::forget(Object::clone(held));
-            }
-            at = (*at).parent;
-        }
+        hold_methods((*call).site);
         dc.set(depth + (*call).levels);
         s.inl_call = call;
         s.inl_gone = false;
@@ -3240,16 +3656,7 @@ unsafe extern "C" fn h_inline_call(
         // aren't its yet.
         (*s.frame).stack.set_len(root_site((*call).site).start);
         let r = direct_call::<false>(s, pc, start, len, &mut *site, None, None);
-        let mut at = (*call).site;
-        while !at.is_null() {
-            if let Some((held, _)) = &(*at).method {
-                match &**held {
-                    Object::Function(f) if crate::rc::try_release_shared(Rc::as_ptr(f)) => {}
-                    other => drop(std::ptr::read(other)),
-                }
-            }
-            at = (*at).parent;
-        }
+        release_methods((*call).site);
         if s.inl_gone {
             return r.unwrap_or(RELOAD);
         }
@@ -3269,6 +3676,126 @@ unsafe extern "C" fn h_inline_call(
                 }
                 CALL_DECLINED
             }
+        }
+    }
+}
+
+/// An inlined body whose function had only its opening tests lowered (see
+/// [`opening_tests`]) got past them, to the instruction `pc`, with no
+/// operands: the function's own compiled code takes the call over there,
+/// bound as a direct call's callee with the body's locals. `call` is the
+/// `CALL` in the body around it, null at the outermost level. `0` the result
+/// in the callable's slot, anything else as a direct call's status.
+unsafe extern "C" fn h_inline_rest(
+    st: *mut State,
+    site: *const InlineSite,
+    call: *const InlineCall,
+    pc: u64,
+) -> u32 {
+    // SAFETY: the code passes its live state, whose stack holds the body's
+    // values where its site says, and sites that live as long as it does.
+    unsafe {
+        let s = &mut *st;
+        let own = &*site;
+        let pc = pc as usize;
+        let code: &Rc<CodeObject> = &own.code;
+        let interp = &*s.interp;
+        let ext = crate::code_vm_ext(code);
+        let native = ext.and_then(|e| e.frame_jit.get(own.nlocals)).filter(|n| {
+            n.enters_at(pc)
+                && !interp.recs.full()
+                && crate::hot_gates::loop_gen() == s.snap_gen
+                && (*s.sw).calls_ok
+        });
+        let Some(native) = native else {
+            // (Closer to a body of its own, if it has none.)
+            if let Some(ext) = ext {
+                ext.frame_jit.warm_switched(code, ext, own.nlocals);
+            }
+            return leave_body(s, site, 0, pc, usize::MAX, super::INTERP);
+        };
+        let base = s.stack;
+        for &(home, place) in &own.borrowed {
+            let src: *const Object = match place {
+                Place::Stack(at) => base.add(at),
+                Place::Root(j) => s.locals.add(j as usize),
+                Place::At(a) => a as *const Object,
+                Place::Temp(_) => unreachable!("settled before a call"),
+            };
+            base.add(home).write(crate::clone_hot(&*src));
+        }
+        let root_last = own.root_last.get();
+        let last = (call.is_null() && root_last != NO_LAST).then_some(root_last as usize);
+        let nested = !call.is_null();
+        // What the frame holds while the callee runs, and the frames around
+        // it that aren't built (see `h_inline_call`).
+        let dc = &*s.depth_cell;
+        let depth = dc.get();
+        if nested {
+            hold_methods((*call).site);
+            dc.set(depth + (*call).levels);
+            s.inl_call = call;
+            s.inl_gone = false;
+            (*s.frame).stack.set_len(root_site(site).start);
+        }
+        let held = own.method.as_ref().map(|(f, _)| Object::clone(f));
+        let r = super::records::enter_rest(
+            s,
+            native,
+            code,
+            held,
+            base.add(own.first),
+            super::records::CallAt::new(own.call_pc, own.start, 0, last),
+            pc,
+        );
+        if nested {
+            release_methods((*call).site);
+            if s.inl_gone {
+                return r;
+            }
+            s.inl_call = std::ptr::null();
+            dc.set(depth);
+        }
+        r
+    }
+}
+
+/// Hold the functions of the bodies around `site`, it included, over a
+/// Python call, which can change the classes they came from.
+///
+/// # Safety
+///
+/// `site` is a live site.
+unsafe fn hold_methods(site: *const InlineSite) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let mut at = site;
+        while !at.is_null() {
+            if let Some((held, _)) = &(*at).method {
+                std::mem::forget(Object::clone(held));
+            }
+            at = (*at).parent;
+        }
+    }
+}
+
+/// The end of [`hold_methods`].
+///
+/// # Safety
+///
+/// As its, `site`'s functions held.
+unsafe fn release_methods(site: *const InlineSite) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let mut at = site;
+        while !at.is_null() {
+            if let Some((held, _)) = &(*at).method {
+                match &**held {
+                    Object::Function(f) if crate::rc::try_release_shared(Rc::as_ptr(f)) => {}
+                    other => drop(std::ptr::read(other)),
+                }
+            }
+            at = (*at).parent;
         }
     }
 }
@@ -3515,6 +4042,30 @@ unsafe extern "C" fn h_release(at: *const Object) {
     unsafe { crate::release_run(at, 1) }
 }
 
+/// The namespaces of the body whose callable is at `callee`: a function's,
+/// or for a generator expression's, whose code or list lies there, the
+/// running frame's (none where a class body's own is in the way).
+#[inline(always)]
+unsafe fn body_namespaces<'s>(
+    st: *const State,
+    callee: *const Object,
+) -> Option<(
+    &'s Rc<crate::sync::RefCell<crate::object::DictData>>,
+    &'s Rc<crate::sync::RefCell<crate::object::DictData>>,
+)> {
+    // SAFETY: the caller's contract: the callable outlives the body.
+    unsafe {
+        if let Object::Function(f) = &*callee {
+            return Some((&f.globals, &f.builtins));
+        }
+        let frame = &*(*st).frame;
+        frame
+            .rare
+            .is_none()
+            .then(|| (&frame.globals, &frame.builtins))
+    }
+}
+
 /// `LOAD_GLOBAL` at `site` of the body of the function at `callee`: `0` the
 /// value in the site's slot, or a status (see `LEFT_INTERP`).
 #[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
@@ -3529,17 +4080,17 @@ unsafe extern "C" fn h_inline_global(
     // whose `value` an entry their stamps prove unmoved.
     unsafe {
         let c = &*site;
-        if let Object::Function(f) = &*callee {
+        if let Some((globals, builtins)) = body_namespaces(st, callee) {
             let stamp = |data: u64| {
                 (data as *const u8)
                     .add(DICT_STAMP as usize)
                     .cast::<u64>()
                     .read()
             };
-            if std::ptr::from_ref(&f.globals).cast::<u64>().read() == c.globals
+            if std::ptr::from_ref(globals).cast::<u64>().read() == c.globals
                 && stamp(c.gdata) == c.gstamp
                 && (c.builtins == 0
-                    || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
+                    || (std::ptr::from_ref(builtins).cast::<u64>().read() == c.builtins
                         && stamp(c.bdata) == c.bstamp
                         && !(*(*st).interp).globals_missing_gate()))
             {
@@ -3547,7 +4098,7 @@ unsafe extern "C" fn h_inline_global(
                 (*st).stack.add(c.len as usize).write(crate::clone_hot(v));
                 return 0;
             }
-            if inline_global_miss(st, f, site) {
+            if inline_global_miss(st, globals, builtins, site) {
                 return 0;
             }
         }
@@ -3575,20 +4126,20 @@ unsafe extern "C" fn h_inline_global_attr(
     // SAFETY: as `h_inline_global`'s.
     unsafe {
         let c = &*site;
-        if let Object::Function(f) = &*callee {
+        if let Some((globals, builtins)) = body_namespaces(st, callee) {
             let stamp = |data: u64| {
                 (data as *const u8)
                     .add(DICT_STAMP as usize)
                     .cast::<u64>()
                     .read()
             };
-            let hit = std::ptr::from_ref(&f.globals).cast::<u64>().read() == c.globals
+            let hit = std::ptr::from_ref(globals).cast::<u64>().read() == c.globals
                 && stamp(c.gdata) == c.gstamp
                 && (c.builtins == 0
-                    || (std::ptr::from_ref(&f.builtins).cast::<u64>().read() == c.builtins
+                    || (std::ptr::from_ref(builtins).cast::<u64>().read() == c.builtins
                         && stamp(c.bdata) == c.bstamp
                         && !(*(*st).interp).globals_missing_gate()));
-            if hit || inline_global_miss(st, f, site) {
+            if hit || inline_global_miss(st, globals, builtins, site) {
                 let c = &*site;
                 let at = (*st).stack.add(c.len as usize);
                 let v = &*(c.value as *const Object);
@@ -3622,10 +4173,12 @@ unsafe extern "C" fn h_inline_global_attr(
 #[inline(never)]
 unsafe fn inline_global_miss(
     st: *mut State,
-    f: &crate::object::PyFunction,
+    globals: &Rc<crate::sync::RefCell<crate::object::DictData>>,
+    builtins: &Rc<crate::sync::RefCell<crate::object::DictData>>,
     site: *mut GlobalCache,
 ) -> bool {
-    // SAFETY: as `h_inline_global`'s; the function is held by its caller.
+    // SAFETY: as `h_inline_global`'s; the namespaces are held by the body's
+    // function or frame.
     unsafe {
         let c = &mut *site;
         let code = &*(c.code as *const CodeObject);
@@ -3638,8 +4191,8 @@ unsafe fn inline_global_miss(
             return false;
         };
         let probe = crate::object::StrKey(name.as_str());
-        let (gdict, bdict) = (f.globals.as_ptr(), f.builtins.as_ptr());
-        let (Some(g), Some(b)) = (f.globals.peek(), f.builtins.peek()) else {
+        let (gdict, bdict) = (globals.as_ptr(), builtins.as_ptr());
+        let (Some(g), Some(b)) = (globals.peek(), builtins.peek()) else {
             return false;
         };
         let g_stamp = (*gdict).mutation_stamp();
@@ -3653,12 +4206,12 @@ unsafe fn inline_global_miss(
             },
         };
         c.value = 0;
-        c.globals = std::ptr::from_ref(&f.globals).cast::<u64>().read();
+        c.globals = std::ptr::from_ref(globals).cast::<u64>().read();
         c.gstamp = g_stamp;
         c.gdata = gdict as u64;
         (c.builtins, c.bstamp, c.bdata) = if builtin {
             (
-                std::ptr::from_ref(&f.builtins).cast::<u64>().read(),
+                std::ptr::from_ref(builtins).cast::<u64>().read(),
                 b_stamp,
                 bdict as u64,
             )
@@ -3979,7 +4532,20 @@ unsafe fn leave_body(
     // SAFETY: the callers' contract.
     unsafe {
         note_exit(site);
+        if stats::enabled() && root_site(site).exits.get() <= 3 {
+            let code = &(*site).code;
+            let ops = std::slice::from_raw_parts(st.stack.add((*site).base), depth);
+            let kinds: Vec<&str> = ops.iter().map(Object::type_name).collect();
+            eprintln!(
+                "frame jit inline: {} left at {pc} ({} of {kinds:?}), status {status}",
+                code.qualname,
+                code.instructions[pc].op.name()
+            );
+        }
         crate::burst_stats::note_call(crate::burst_stats::CALL_INLINE_EXIT);
+        if let Some(g) = &(*site).genexp {
+            return genexp::leave(st, &*site, g, depth, pc, status);
+        }
         bind_levels(st, site, depth, pc, false);
         let sw = &mut *st.sw;
         *sw.last = last;
@@ -4088,15 +4654,19 @@ unsafe fn bind_levels(
             std::ptr::write(&raw mut fr.code, code_rc.clone());
             std::ptr::write(&raw mut fr.globals, crate::borrowed_rc(&(*fp).globals));
             std::ptr::write(&raw mut fr.builtins, crate::borrowed_rc(&(*fp).builtins));
-            std::ptr::write(
-                &raw mut fr.cells,
+            act.owns_cells = !code_rc.cellvars.is_empty();
+            let cells = if act.owns_cells {
+                // (Its parameters that are cells move into them.)
+                let locals = fr.locals.storage();
+                crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, locals)
+            } else {
                 crate::borrowed_rc(
                     (*fp)
                         .lean_cells_ref(code_rc)
                         .unwrap_or_else(|| crate::object::empty_cells_ref()),
-                ),
-            );
-            act.owns_cells = false;
+                )
+            };
+            std::ptr::write(&raw mut fr.cells, cells);
             // A setter's result is dropped when it returns.
             if s.store {
                 act.op = Some(crate::MethodOp::Store);
@@ -4195,6 +4765,13 @@ pub(super) unsafe fn spill(st: &mut State) -> *mut crate::Frame {
         // exit: a callee that registers call after call, one that raises
         // or catches, costs the site its place.)
         note_exit(call.site);
+        if stats::enabled() && root_site(call.site).exits.get() <= 3 {
+            let code = &(*call.site).code;
+            eprintln!(
+                "frame jit inline: {}'s callee at {} registered",
+                code.qualname, call.pc
+            );
+        }
         let count = call.start - (*call.site).base;
         bind_levels(st, call.site, count, call.pc + 1, true)
     }

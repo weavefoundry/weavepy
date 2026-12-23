@@ -1410,7 +1410,7 @@ fn analyze_admitted(
     if unpacks_pairs(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("tuple-target loop"));
     }
-    if steps_objects(&tfunc) {
+    if steps_objects(&tfunc) || builds_containers(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
     }
     if chases_pointers(&tfunc) {
@@ -1629,6 +1629,64 @@ fn steps_objects(tfunc: &TFunc) -> bool {
         }
         _ => false,
     })
+}
+
+/// Whether `tfunc` has an innermost loop that makes a container each turn
+/// (`x = [i, i]`) with little typed work beside it, there or elsewhere in
+/// the function. The activation holds each container it makes until it
+/// leaves, about a thousand turns on, so every one is made in memory no
+/// cache holds: `x = [i, i, i]` took 270 cycles a turn against the frame
+/// JIT's 167, which has given the last one back by then, for much the same
+/// instructions.
+fn builds_containers(tfunc: &TFunc) -> bool {
+    use crate::ir::{TOp, TTerm};
+    if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let loops: Vec<(usize, usize)> = tfunc
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let back = |t: usize| (t <= i).then_some(t);
+            let top = match b.term {
+                TTerm::Jump(t) => back(t),
+                TTerm::BranchFalse {
+                    target,
+                    fallthrough,
+                }
+                | TTerm::BranchTrue {
+                    target,
+                    fallthrough,
+                } => back(target).into_iter().chain(back(fallthrough)).min(),
+                _ => None,
+            };
+            top.map(|top| (top, i))
+        })
+        .collect();
+    let count = |from: usize, to: usize| {
+        let (mut builds, mut typed) = (0, 0);
+        for s in tfunc.blocks[from..=to].iter().flat_map(|b| &b.stmts) {
+            match s.op {
+                TOp::BuildList { .. } | TOp::BuildMap { .. } | TOp::BuildSet { .. } => builds += 1,
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => {
+                    typed += call_weight();
+                }
+                op if op.is_typed_work() => typed += 1,
+                _ => {}
+            }
+        }
+        (builds, typed)
+    };
+    let Some(last) = tfunc.blocks.len().checked_sub(1) else {
+        return false;
+    };
+    let (_, all) = count(0, last);
+    all < PAIR_LOOP_TYPED_WORK
+        && loops.iter().any(|&(top, end)| {
+            let inner = |&(t, e): &(usize, usize)| t > top && e <= end;
+            !loops.iter().any(inner) && count(top, end).0 > 0
+        })
 }
 
 /// The typed work a loop over an opaque iterator needs in its own blocks

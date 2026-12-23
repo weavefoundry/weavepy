@@ -1207,6 +1207,10 @@ pub struct Interpreter {
     /// with it unshared, emptied, for the next one (see
     /// [`Self::spare_or_empty_varkw`] and `frame_jit::records::keep_varkw`).
     pub(crate) spare_varkw: std::cell::Cell<Option<Rc<RefCell<DictData>>>>,
+    /// The emptied cell vector of the last direct call of a function with
+    /// cell variables that returned with it unshared, for the next one (see
+    /// [`fresh_cells`] and `frame_jit::records::cells_left`).
+    pub(crate) spare_cells: SpareCells,
     /// The items the frame JIT's in-place unpacking took from an iterator
     /// (held here with them) before a step it couldn't take, when it left
     /// the instruction to the interpreter: [`Self::pull_for_unpack`] of
@@ -1507,6 +1511,7 @@ impl Default for Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
+            spare_cells: SpareCells::new(None),
             unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -1689,6 +1694,7 @@ impl Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
+            spare_cells: SpareCells::new(None),
             unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -6743,7 +6749,7 @@ impl Interpreter {
     /// `PUSH_EXC_INFO`'s entry: push `exc` as the handled exception and
     /// return the previous one (`None` for none), under
     /// [`Self::exc_info_len`]'s contract (the push runs no code).
-    #[inline]
+    #[inline(always)]
     fn exc_info_push(&self, exc: Object) -> Object {
         // SAFETY: see `exc_info_len`; nothing here re-enters.
         let handled = unsafe { &mut *self.exc_info_stack.as_ptr() };
@@ -8589,6 +8595,7 @@ impl Interpreter {
                 outer_lazy: 0,
                 fold: std::ptr::null(),
                 caught: false,
+                tried: 0,
             };
             let status = native.run_direct(&mut st, pc);
             self.quiet_native_left(roots, &mut sw, &mut st, status, snap_gen)
@@ -9099,7 +9106,9 @@ impl Interpreter {
         };
         if !code.cellvars.is_empty() {
             // SAFETY: a bound slot's locals storage is its own.
-            let cells = fresh_cells(f, &code, unsafe { act.frame.locals.storage() });
+            let cells = fresh_cells(&self.spare_cells, f, &code, unsafe {
+                act.frame.locals.storage()
+            });
             return self
                 .inline_bind_with(frame, shell, pc, act, code, callable, guard, cells, true);
         }
@@ -15076,6 +15085,7 @@ impl Interpreter {
                             outer_lazy: 0,
                             fold: std::ptr::null(),
                             caught: false,
+                            tried: 0,
                         });
                         nst.len = len;
                         nst.pc = pc;
@@ -18069,13 +18079,25 @@ impl Interpreter {
                         // (see `Self::make_genexp`).
                         // SAFETY: `len >= argc + 2`: the call's operands.
                         if argc == 0
-                            && matches!(unsafe { &*base.add(len - 2) }, Object::Generator(_))
-                            && unsafe { Self::finish_genexp_at(base.add(len - 2)) }
+                            && matches!(
+                                unsafe { &*base.add(len - 2) },
+                                Object::Generator(_) | Object::Code(_)
+                            )
                         {
-                            len -= 1;
-                            last = pc;
-                            pc += 1;
-                            continue;
+                            // SAFETY: as above.
+                            let made =
+                                unsafe { self.settle_deferred_genexp(frame, base.add(len - 2)) };
+                            // SAFETY: as above.
+                            if unsafe { Self::finish_genexp_at(base.add(len - 2)) } {
+                                len -= 1;
+                                last = pc;
+                                pc += 1;
+                                continue;
+                            }
+                            // (Its function, called as any other.)
+                            if made {
+                                continue;
+                            }
                         }
                         // A `functools.lru_cache` wrapper's call: a cache hit
                         // in place, a miss's function in the wrapper's place.
@@ -21521,7 +21543,7 @@ impl Interpreter {
             act.owns_cells = cells && !code_rc.cellvars.is_empty();
             let frame_cells = if act.owns_cells {
                 // (Its parameters that are cells move into them.)
-                fresh_cells(&*fp, code_rc, fr.locals.storage())
+                fresh_cells(&self.spare_cells, &*fp, code_rc, fr.locals.storage())
             } else if cells {
                 borrowed_rc((*fp).lean_cells_ref(code_rc).expect("checked by the call"))
             } else {
@@ -26991,8 +27013,7 @@ impl Interpreter {
 
     /// `d[k] = value()` of an exact dict by a key that compares natively
     /// (as [`Self::dict_get_hot`] reads): a present key's value replaced,
-    /// or a new key added where the table has room (the full arm grows
-    /// it). The displaced value (`None` for a new key), for the caller to
+    /// or a new key added. The displaced value (`None` for a new key), for the caller to
     /// release after it (`drop_hot`: it was checked droppable); `None`
     /// declines, having touched nothing.
     ///
@@ -27022,9 +27043,7 @@ impl Interpreter {
             (_, Err(_)) if matches!(k, Object::Tuple(_)) => return None,
             (hash, Err(pos)) => {
                 // (A stamped access, as every dict store makes.)
-                if !d.push_native(pos, hash, || DictKey(clone_hot(k)), value) {
-                    return None;
-                }
+                d.push_native_growing(pos, hash, || DictKey(clone_hot(k)), value);
                 crate::object::dict_mutation_event(cell);
                 return Some(Object::None);
             }
@@ -35717,7 +35736,7 @@ impl Interpreter {
                         continue;
                     }
                     let mut defaults: Option<Vec<Object>> = None;
-                    let mut closure: Option<Vec<Object>> = None;
+                    let mut closure: Option<crate::object::Closure> = None;
                     let mut k = 0;
                     while let (Some(next), Some(value)) = (
                         instrs.get(pc + 1 + k),
@@ -35727,15 +35746,13 @@ impl Interpreter {
                         else {
                             break;
                         };
-                        let field = match next.arg {
-                            0x01 => &mut defaults,
-                            0x08 => &mut closure,
+                        match next.arg {
+                            0x01 if defaults.is_none() => {
+                                defaults = Some(items.iter().cloned().collect());
+                            }
+                            0x08 if closure.is_none() => closure = Some(items.clone().into()),
                             _ => break,
-                        };
-                        if field.is_some() {
-                            break;
                         }
-                        *field = Some(items.iter().cloned().collect());
                         k += 1;
                     }
                     let Some(Object::Code(code)) = stack.pop() else {
@@ -47800,6 +47817,15 @@ impl Interpreter {
                         frame.stack.len()
                     ))
                 })?;
+                if argc == 0
+                    && self_slot > 0
+                    && matches!(frame.stack[self_slot - 1], Object::Code(_))
+                {
+                    // SAFETY: the callee's slot and the one above it.
+                    let at = unsafe { frame.stack.as_mut_ptr().add(self_slot - 1) };
+                    // SAFETY: as above.
+                    unsafe { self.settle_deferred_genexp(frame, at) };
+                }
                 let r = if matches!(frame.stack[self_slot], Object::Unbound) {
                     frame.stack.remove(self_slot);
                     self.dispatch_call(frame, cache_pc, argc)
@@ -50798,6 +50824,140 @@ impl Interpreter {
         Some(peak)
     }
 
+    /// Whether an `except` clause that names its classes in the `nnames`
+    /// instructions from `names` on takes an exception of the class `cls`,
+    /// as its `CHECK_EXC_MATCH` answers. `None` when that isn't known
+    /// without a lookup by name, or raises. Runs nothing.
+    ///
+    /// # Safety
+    ///
+    /// `locals` are the running activation's (`frame`'s) and `ext` its
+    /// code's.
+    #[inline]
+    unsafe fn clause_takes(
+        &self,
+        frame: &Frame,
+        ext: &CodeConstObjects,
+        locals: *const Object,
+        names: u32,
+        nnames: u32,
+        cls: &crate::types::TypeObject,
+    ) -> Option<bool> {
+        let code: &CodeObject = &frame.code;
+        if frame
+            .rare
+            .as_ref()
+            .is_some_and(|r| r.builtins_obj.is_some())
+        {
+            return None;
+        }
+        // Every name is looked up and checked, as `CHECK_EXC_MATCH`
+        // checks a tuple's every item.
+        let base = &builtin_types().base_exception;
+        let mut matched = false;
+        for pc in names..names + nnames {
+            let ins = code.instructions[pc as usize];
+            let named = match ins.op {
+                OpCode::LoadGlobal => self.global_peek(frame, ext, pc as usize, ins.arg)?,
+                // SAFETY: a read between two instructions.
+                OpCode::LoadDeref => unsafe { frame.cells.get(ins.arg as usize)?.peek() }?.clone(),
+                // SAFETY: one of the activation's fast locals.
+                _ => unsafe { &*locals.add(ins.arg as usize) }.clone(),
+            };
+            let Object::Type(t) = named else {
+                return None;
+            };
+            if std::ptr::eq(cls, Rc::as_ptr(&t)) {
+                matched = true;
+                continue;
+            }
+            if !t.flags.is_exception && !t.is_subclass_of(base) {
+                return None;
+            }
+            matched = matched || cls.is_subclass_of(&t);
+        }
+        Some(matched)
+    }
+
+    /// Where an exception of the class `cls` raised at `raise_pc` of
+    /// `frame` goes on, and the handler that says so. `None` when none
+    /// covers the raise, or it isn't known without running the handler's
+    /// own instructions.
+    ///
+    /// # Safety
+    ///
+    /// `locals` are the running activation's (`frame`'s).
+    pub(crate) unsafe fn catching_clause(
+        &self,
+        frame: &Frame,
+        locals: *const Object,
+        raise_pc: u32,
+        cls: &crate::types::TypeObject,
+    ) -> Option<(ExcHandler, Caught)> {
+        let code: &CodeObject = &frame.code;
+        let ext = code_vm_ext(code)?;
+        let idx = code
+            .exception_table
+            .iter()
+            .position(|h| raise_pc >= h.start && raise_pc < h.end)?;
+        let all = ext.clauses.get_or_init(|| {
+            code.exception_table
+                .iter()
+                .map(|h| handling(code, h))
+                .collect()
+        });
+        let h = all.get(idx)?;
+        for c in &h.clauses {
+            // SAFETY: per the caller.
+            if unsafe { self.clause_takes(frame, ext, locals, c.names, c.nnames, cls) }? {
+                return Some((code.exception_table[idx], Caught::Clause(c.body)));
+            }
+        }
+        let on = match h.tail {
+            Some(tail) => Caught::Tail(tail),
+            None if h.miss != u32::MAX => Caught::Missed(h.miss, h.miss_again),
+            None => return None,
+        };
+        Some((code.exception_table[idx], on))
+    }
+
+    /// The handled exception on top, for a cleanup that pops it: whether
+    /// something else holds it too, so that nothing dies with the pop.
+    pub(crate) fn exc_info_held(&self) -> bool {
+        // SAFETY: see `exc_info_len`; the read runs nothing.
+        match unsafe { (*self.exc_info_stack.as_ptr()).last() } {
+            Some(Object::Instance(i)) => Rc::strong_count(i) > 1,
+            _ => false,
+        }
+    }
+
+    /// As [`Self::exc_info_pop`], the exception held elsewhere.
+    pub(crate) fn exc_info_drop(&mut self) {
+        if let Some(top) = self.exc_info_pop() {
+            self.release(top);
+        }
+    }
+
+    /// The traceback entry of a registered activation that raised at
+    /// `raise_pc` (its line `line`), its shell pushed if it waits.
+    pub(crate) fn seen_entry(
+        &mut self,
+        frame: &mut Frame,
+        shell: &mut QuietShell<'_>,
+        raise_pc: u32,
+        line: u32,
+    ) -> PyTraceback {
+        self.seen_at(frame, shell, raise_pc);
+        self.traceback_entry(frame, raise_pc, line)
+    }
+
+    /// The activation registered, its shell at `pc`.
+    pub(crate) fn seen_at(&mut self, frame: &mut Frame, shell: &mut QuietShell<'_>, pc: u32) {
+        self.flush_lean(frame, shell)
+            .lasti
+            .store(pc, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// An exception of class `cls`, raised by the instruction at
     /// `raise_pc` of `frame` with `len` slots left on its stack, caught by
     /// a clause that can't observe it (see [`blind_handler`]) when nothing
@@ -50843,41 +51003,8 @@ impl Interpreter {
             return None;
         }
         if blind.nnames != 0 {
-            if frame
-                .rare
-                .as_ref()
-                .is_some_and(|r| r.builtins_obj.is_some())
-            {
-                return None;
-            }
-            // Every name is looked up and checked, as `CHECK_EXC_MATCH`
-            // checks a tuple's every item.
-            let base = &builtin_types().base_exception;
-            let mut matched = false;
-            for pc in blind.names..blind.names + blind.nnames {
-                let ins = code.instructions[pc as usize];
-                let named = match ins.op {
-                    OpCode::LoadGlobal => self.global_peek(frame, ext, pc as usize, ins.arg)?,
-                    // SAFETY: a read between two instructions.
-                    OpCode::LoadDeref => {
-                        unsafe { frame.cells.get(ins.arg as usize)?.peek() }?.clone()
-                    }
-                    // SAFETY: one of the activation's fast locals.
-                    _ => unsafe { &*locals.add(ins.arg as usize) }.clone(),
-                };
-                let Object::Type(t) = named else {
-                    return None;
-                };
-                if std::ptr::eq(cls, Rc::as_ptr(&t)) {
-                    matched = true;
-                    continue;
-                }
-                if !t.flags.is_exception && !t.is_subclass_of(base) {
-                    return None;
-                }
-                matched = matched || cls.is_subclass_of(&t);
-            }
-            if !matched {
+            // SAFETY: per the caller.
+            if !unsafe { self.clause_takes(frame, ext, locals, blind.names, blind.nnames, cls) }? {
                 return None;
             }
         }
@@ -51255,7 +51382,10 @@ impl Interpreter {
             exc.suppress_tb_once = false;
         } else {
             exc.traced = true;
-            Self::link_traceback(exc, PyTraceback::new_lazy(shell.clone(), lineno, raise_pc));
+            Self::link_traceback(
+                &exc.instance,
+                PyTraceback::new_lazy(shell.clone(), lineno, raise_pc),
+            );
         }
         shell
     }
@@ -51498,6 +51628,12 @@ impl Interpreter {
     /// Python code can walk `exc.__traceback__`.
     fn append_traceback(&self, exc: &mut PyException, frame: &mut Frame, lasti: u32, lineno: u32) {
         exc.traced = true;
+        let new_tb = self.traceback_entry(frame, lasti, lineno);
+        Self::link_traceback(&exc.instance, new_tb);
+    }
+
+    /// [`Self::append_traceback`]'s entry.
+    fn traceback_entry(&self, frame: &mut Frame, lasti: u32, lineno: u32) -> PyTraceback {
         // The Python-visible frame for this entry must be *this* frame's
         // snapshot. Generator-family frames cache theirs (stable identity
         // across resumes) but are not necessarily on `frame_stack` when an
@@ -51507,7 +51643,7 @@ impl Interpreter {
         // out-of-range `tb_lasti` values that made `traceback`'s
         // `_get_code_position` StopIterate (RFC 0054: asyncio cancellation
         // tracebacks crashed `format_exc` with PEP 479 RuntimeError).
-        let new_tb = match &frame.py_frame {
+        match &frame.py_frame {
             Some(py_frame) => PyTraceback::new(py_frame.clone(), lineno, lasti, None),
             None => {
                 // This activation's shell: the traceback must reference
@@ -51570,14 +51706,13 @@ impl Interpreter {
                     }
                 }
             }
-        };
-        Self::link_traceback(exc, new_tb);
+        }
     }
 
-    /// Make `new_tb` the head of `exc`'s traceback, the chain so far under
-    /// it.
+    /// Make `new_tb` the head of the exception `exc`'s traceback, the chain
+    /// so far under it.
     #[inline]
-    fn link_traceback(exc: &PyException, new_tb: PyTraceback) {
+    pub(crate) fn link_traceback(exc: &Object, new_tb: PyTraceback) {
         let new_tb = Rc::new(new_tb);
         // CPython chains outward: the catching frame ends up at the
         // *head*; `tb_next` walks toward the raise site. Each
@@ -51585,7 +51720,7 @@ impl Interpreter {
         // existing chain.
         // One probe of the slot table: replace an existing chain's head in
         // place, else add the slot.
-        if let Object::Instance(inst) = &exc.instance {
+        if let Object::Instance(inst) = exc {
             let new_tb = Object::Traceback(new_tb);
             inst.note_slot_store(&new_tb);
             let mut slots = inst.slots.borrow_mut();
@@ -53265,10 +53400,7 @@ impl Interpreter {
                         return Ok(Object::Dict(Rc::new(RefCell::new(d))));
                     }
                     "__closure__" => {
-                        if f.closure.is_empty() {
-                            return Ok(Object::None);
-                        }
-                        return Ok(Object::tuple_from_slice(&f.closure));
+                        return Ok(f.closure.object().clone());
                     }
                     "__annotations__" => {
                         // PEP 649 (`function___annotations___get_impl`):
@@ -59915,7 +60047,11 @@ impl Interpreter {
 
     /// Whether `f` is the function `qualname` of the frozen stdlib module
     /// `module` (its globals' `__name__`).
-    fn stdlib_fn_is(f: &crate::object::PyFunction, module: &str, qualname: &str) -> bool {
+    pub(crate) fn stdlib_fn_is(
+        f: &crate::object::PyFunction,
+        module: &str,
+        qualname: &str,
+    ) -> bool {
         // SAFETY: GIL-serialized raw read of the function's code cell.
         let code: &CodeObject = unsafe { &*f.code.as_ptr() };
         code.qualname == qualname
@@ -78564,11 +78700,83 @@ impl Interpreter {
         Some(r.inspect(|obj| self.record_alloc(obj)))
     }
 
+    /// The generator `it` walks: `it` itself, or what follows the items that
+    /// compiled code took from one before it left the rest to its consumer
+    /// (a chain of the two, see `frame_jit::inline::genexp`), which are its
+    /// first items.
+    fn generator_rest(it: &Object) -> Option<(Vec<Object>, Rc<PyGenerator>)> {
+        use crate::object::{LazyIterKind, PyIterator};
+        let l = match it {
+            Object::Generator(g) => return Some((Vec::new(), g.clone())),
+            Object::LazyIter(l) => l,
+            _ => return None,
+        };
+        let mut state = l.state.try_borrow_mut().ok()?;
+        let LazyIterKind::Chain {
+            source: source @ Some(_),
+            active: active @ Some(_),
+        } = &mut *state
+        else {
+            return None;
+        };
+        let gen = match source.as_ref()? {
+            Object::Iter(i) => match &*i.try_borrow().ok()? {
+                PyIterator::Tuple { items, index: 0 } if items.len() == 1 => match &items[0] {
+                    Object::Generator(g) => g.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let taken = match active.as_ref()? {
+            Object::Iter(i) => match &*i.try_borrow().ok()? {
+                PyIterator::List {
+                    items,
+                    index: 0,
+                    owner: None,
+                } => items.try_borrow().ok()?.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (*source, *active) = (None, None);
+        Some((taken, gen))
+    }
+
     /// `set(it)` or `frozenset(it)` of an iterable only the interpreter
     /// can drive (a generator, a `zip`/`map`/`filter` view, an instance's
     /// `__iter__`, RFC 0033).
     fn set_from_vm_iter(&mut self, it: &Object, is_set: bool) -> Result<Object, RuntimeError> {
         let globals = self.builtins.clone();
+        // A generator's yields are hashed as they come: what its body does
+        // next can depend on a Python `__hash__` or `__eq__`, and one that
+        // can't be hashed ends the walk there.
+        if let Some((taken, gen)) = Self::generator_rest(it) {
+            let set = Rc::new(RefCell::new(
+                crate::object::SetData::with_capacity_and_hasher(
+                    taken.len(),
+                    crate::fasthash::FxBuildHasher,
+                ),
+            ));
+            let made = Object::Set(set.clone());
+            for v in taken {
+                crate::builtins::set_add(&[made.clone(), v])?;
+            }
+            let sink =
+                (!crate::builtins::set_ops_deferred()).then(|| FoldSink::AddTo(Rc::as_ptr(&set)));
+            while let Some(v) = self.gen_drain_next(&gen, sink, false)? {
+                crate::builtins::set_add(&[made.clone(), v])?;
+            }
+            if !is_set {
+                let out = std::mem::take(&mut *set.borrow_mut());
+                return Ok(Object::FrozenSet(Rc::new(
+                    crate::object::FrozenSetObj::new(out),
+                )));
+            }
+            gc_trace::track_built(&made);
+            return Ok(made);
+        }
         let items = self.collect_iterable(it, &globals)?;
         // Admit each element like CPython's `set_add_entry`: an unhashable
         // element (a list out of a generator, e.g. pandas' `should_cache`
@@ -84066,7 +84274,7 @@ impl Interpreter {
         snap_gen: u64,
     ) -> Result<Object, RuntimeError> {
         // SAFETY: the pool's storage, this activation's alone.
-        let cells = fresh_cells(f, code, unsafe { &mut *locals.as_ptr() });
+        let cells = fresh_cells(&self.spare_cells, f, code, unsafe { &mut *locals.as_ptr() });
         // SAFETY: `f` outlives the frame, and `cells`' count is left for
         // the frame's handle, which gives it back below.
         let mut frame = unsafe { self.lean_frame(f, code.clone(), locals, &cells) };
@@ -84230,7 +84438,12 @@ impl Interpreter {
                 // (Fresh cells are the frame's own until it is done.)
                 let cells = match cells {
                     Some(cells) => borrowed_rc(cells),
-                    None => fresh_cells(f, &frame.code, &mut *frame.locals.shared().as_ptr()),
+                    None => fresh_cells(
+                        &self.spare_cells,
+                        f,
+                        &frame.code,
+                        &mut *frame.locals.shared().as_ptr(),
+                    ),
                 };
                 std::ptr::write(&raw mut frame.cells, cells);
             }
@@ -84399,6 +84612,7 @@ impl Interpreter {
                 outer_lazy: 0,
                 fold: std::ptr::null(),
                 caught: false,
+                tried: 0,
             };
             let status = native.run_direct(&mut st, 0);
             if status == frame_jit::DIRECT_RET
@@ -85435,6 +85649,89 @@ impl Interpreter {
             Some(_) => return None,
         };
         Some((self.make_genexp(code, closure, globals, builtins)?, k))
+    }
+
+    /// A generator running `code`, suspended with `frame` (its yields so
+    /// far taken by compiled code that ran its body in line).
+    pub(crate) fn suspended_generator(code: &Rc<CodeObject>, frame: Box<Frame>) -> Object {
+        let kind = crate::object::CoroutineKind::Generator;
+        let gen = match crate::object::pooled_generator(kind, Object::Code(code.clone()), frame) {
+            Ok(gen) => gen,
+            Err((gen_code, frame)) => {
+                let gen = Rc::new(PyGenerator::new(kind, gen_code, frame));
+                Self::set_frame_gen_owner(&gen);
+                gen
+            }
+        };
+        {
+            let mut state = gen.state().borrow_mut();
+            if let GeneratorState::Created(frame) =
+                std::mem::replace(&mut *state, GeneratorState::Running)
+            {
+                *state = GeneratorState::Suspended(frame);
+            }
+        }
+        let obj = Object::Generator(gen);
+        gc_trace::track_generator(&obj);
+        obj
+    }
+
+    /// The `CALL 0` of a generator expression whose compiled code was to
+    /// run its body in line, and left first: the callee at stack slot `at`
+    /// is its code still (a code object called with a self slot, which no
+    /// Python call makes), and becomes what its `MAKE_FUNCTION` would have
+    /// made in `frame`, a pending generator (see [`Self::make_genexp`]) or
+    /// a function. Whether it was that; any other callee is untouched.
+    ///
+    /// # Safety
+    ///
+    /// `at` and the slot above it are initialized.
+    #[inline]
+    pub(crate) unsafe fn settle_deferred_genexp(&self, frame: &Frame, at: *mut Object) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe {
+            if !matches!(&*at, Object::Code(_)) || matches!(&*at.add(1), Object::Unbound) {
+                return false;
+            }
+            self.make_deferred_genexp(frame, at)
+        }
+    }
+
+    /// [`Self::settle_deferred_genexp`] once the slot is known to hold a
+    /// code object.
+    #[inline(never)]
+    unsafe fn make_deferred_genexp(&self, frame: &Frame, at: *mut Object) -> bool {
+        // SAFETY: the caller's contract.
+        let Object::Code(code) = (unsafe { &*at }) else {
+            return false;
+        };
+        let outer: &CodeObject = &frame.code;
+        let mut closure = Vec::with_capacity(code.freevars.len());
+        for name in &code.freevars {
+            let cell = (outer.cellvars.iter().chain(&outer.freevars))
+                .position(|n| n == name)
+                .and_then(|i| frame.cells.get(i));
+            let Some(cell) = cell else {
+                return false;
+            };
+            closure.push(Object::Cell(cell.clone()));
+        }
+        let made = self
+            .make_genexp(code, &closure, &frame.globals, &frame.builtins)
+            .unwrap_or_else(|| {
+                new_function(
+                    code.clone(),
+                    &frame.globals,
+                    &frame.builtins,
+                    Vec::new(),
+                    Vec::new(),
+                    closure.into(),
+                    None,
+                )
+            });
+        // SAFETY: as above. (A code object's release runs no Python code.)
+        drop(unsafe { std::mem::replace(&mut *at, made) });
+        true
     }
 
     /// Whether `obj` is a generator expression's pending generator (see
@@ -97021,14 +97318,18 @@ fn closure_cells_ok(f: &PyFunction, code: &CodeObject) -> bool {
 /// The cells of a call of `f` running `code`, which has cell variables,
 /// as `make_frame` builds them: a fresh cell per cell variable, holding
 /// the bound local of that name (moved out of `locals`) or nothing, then
-/// `f`'s closure cells (checked by [`closure_cells_ok`]).
+/// `f`'s closure cells (checked by [`closure_cells_ok`]). In `spare`'s
+/// vector, an empty one, if it has one.
 fn fresh_cells(
+    spare: &SpareCells,
     f: &PyFunction,
     code: &CodeObject,
     locals: &mut [Object],
 ) -> Rc<Vec<Rc<RefCell<Object>>>> {
-    let mut cells: Vec<Rc<RefCell<Object>>> =
-        Vec::with_capacity(code.cellvars.len() + code.freevars.len());
+    let count = code.cellvars.len() + code.freevars.len();
+    let mut made = spare.take().unwrap_or_default();
+    let cells = Rc::get_mut(&mut made).expect("a spare vector has one owner");
+    cells.reserve(count);
     let args: &[u32] = code_vm_ext(code).map_or(&[], |ext| &ext.cell_args);
     for &slot in args {
         let initial = locals
@@ -97039,14 +97340,17 @@ fn fresh_cells(
         cells.push(Rc::new(RefCell::new(initial)));
     }
     if crate::stdlib::tracemalloc_real::is_tracking() {
-        crate::stdlib::tracemalloc_real::track_new_cells(&cells);
+        crate::stdlib::tracemalloc_real::track_new_cells(cells);
     }
     cells.extend(f.closure.iter().filter_map(|c| match c {
         Object::Cell(c) => Some(c.clone()),
         _ => None,
     }));
-    Rc::new(cells)
+    made
 }
+
+/// An empty vector of cells nothing else holds, or none.
+pub(crate) type SpareCells = std::cell::Cell<Option<Rc<Vec<Rc<RefCell<Object>>>>>>;
 
 /// The `LOAD_GLOBAL` of a function of `self` alone whose whole body is
 /// `return g(self.name)` (`LOAD_GLOBAL g; PUSH_NULL; LOAD_FAST self;
@@ -106326,6 +106630,146 @@ unsafe fn blind_check_arith(
     Some(peak)
 }
 
+/// An `except X:` or `except X as e:` clause: the classes it names, as a
+/// [`BlindHandler`]'s, and the instruction after its match, which finds the
+/// stack at the handler's depth with the exception handled before and the
+/// caught one atop.
+#[derive(Clone, Copy)]
+pub(crate) struct ExceptClause {
+    names: u32,
+    nnames: u32,
+    pub(crate) body: u32,
+}
+
+/// The end of a handler's cleanup: `e = None; del e` of the name an
+/// `except X as e:` clause bound, or the handled exception popped
+/// (`POP_EXCEPT`), and the exception raised again with the offset it was
+/// first raised at.
+#[derive(Clone, Copy)]
+pub(crate) struct Tail {
+    /// The local it unbinds, for the first kind (`u32::MAX`: the second).
+    pub(crate) unbind: u32,
+    /// Its `RERAISE`.
+    pub(crate) again: u32,
+}
+
+/// What a handler does first, as far as that is plain.
+#[derive(Default)]
+pub(crate) struct Handling {
+    /// The clauses it tries in turn, from its first, as far as each names
+    /// its classes plainly.
+    pub(crate) clauses: Box<[ExceptClause]>,
+    /// Where it raises an exception again that none of its clauses takes,
+    /// when those are all it has, and that `RERAISE`'s own handler, a
+    /// [`Tail`] that pops the exception, ends (`u32::MAX`: unknown).
+    miss: u32,
+    miss_again: u32,
+    tail: Option<Tail>,
+}
+
+/// Where an exception raised in an activation goes on.
+pub(crate) enum Caught {
+    /// To a clause that takes it: the instruction after its match.
+    Clause(u32),
+    /// Out of a handler with no clause for it, whose end raised it again
+    /// at the second offset; the first is the raise's it kept.
+    Missed(u32, u32),
+    /// Through a cleanup.
+    Tail(Tail),
+}
+
+/// The [`Tail`] the handler `h` of `code` is, if it is one.
+fn handler_tail(code: &CodeObject, h: &ExcHandler) -> Option<Tail> {
+    if !h.push_lasti {
+        return None;
+    }
+    let at = h.handler as usize;
+    let ins = |k: usize| code.instructions.get(at + k).copied();
+    let (first, second) = (ins(0)?, ins(1)?);
+    if first.op == OpCode::CopyTop && first.arg == 3 && second.op == OpCode::PopExcept {
+        let last = ins(2)?;
+        return (last.op == OpCode::Reraise && last.arg == 1).then_some(Tail {
+            unbind: u32::MAX,
+            again: at as u32 + 2,
+        });
+    }
+    let (third, last) = (ins(2)?, ins(3)?);
+    let none = first.op == OpCode::LoadConst
+        && matches!(
+            code.constants.get(first.arg as usize),
+            Some(weavepy_compiler::Constant::None)
+        );
+    (none
+        && second.op == OpCode::StoreFast
+        && third.op == OpCode::DeleteFast
+        && second.arg == third.arg
+        && last.op == OpCode::Reraise
+        && last.arg == 1)
+        .then_some(Tail {
+            unbind: second.arg,
+            again: at as u32 + 3,
+        })
+}
+
+/// What the handler `h` of `code` does first.
+pub(crate) fn handling(code: &CodeObject, h: &ExcHandler) -> Handling {
+    let mut all = Handling {
+        miss: u32::MAX,
+        miss_again: u32::MAX,
+        tail: handler_tail(code, h),
+        ..Handling::default()
+    };
+    let op = |pc: usize| code.instructions.get(pc).map(|i| i.op);
+    let mut pc = h.handler as usize;
+    if h.push_lasti || op(pc) != Some(OpCode::PushExcInfo) {
+        return all;
+    }
+    let mut found = Vec::new();
+    pc += 1;
+    while found.len() < 8 {
+        let names = pc;
+        while matches!(
+            op(pc),
+            Some(
+                OpCode::LoadGlobal | OpCode::LoadDeref | OpCode::LoadFast | OpCode::LoadFastBorrow
+            )
+        ) {
+            pc += 1;
+        }
+        let nnames = pc - names;
+        if nnames > 1 {
+            if op(pc) != Some(OpCode::BuildTuple) || code.instructions[pc].arg as usize != nnames {
+                break;
+            }
+            pc += 1;
+        }
+        if nnames == 0
+            || op(pc) != Some(OpCode::CheckExcMatch)
+            || op(pc + 1) != Some(OpCode::PopJumpIfFalse)
+        {
+            break;
+        }
+        found.push(ExceptClause {
+            names: names as u32,
+            nnames: nnames as u32,
+            body: pc as u32 + 2,
+        });
+        // (The next clause, where a mismatch jumps.)
+        pc += 2 + code.instructions[pc + 1].arg as usize;
+    }
+    if !found.is_empty() && op(pc) == Some(OpCode::Reraise) && code.instructions[pc].arg == 0 {
+        let end = find_handler(&code.exception_table, pc as u32);
+        if let Some(tail) = end.and_then(|t| handler_tail(code, t)) {
+            if tail.unbind == u32::MAX {
+                all.miss = pc as u32;
+                all.miss_again = tail.again;
+            }
+        }
+    }
+    all.clauses = found.into();
+    all
+}
+
 /// [`blind_handler`] of each of `code`'s handlers, decided once (`ext` is
 /// `code`'s).
 #[inline]
@@ -107186,6 +107630,9 @@ struct CodeConstObjects {
     /// Which of the code's handlers ignore their exception (see
     /// [`blind_handlers`]), by exception-table entry.
     blind: std::sync::OnceLock<Box<[Option<BlindHandler>]>>,
+    /// What each of the code's handlers does first (see [`handling`]), by
+    /// exception-table entry.
+    clauses: std::sync::OnceLock<Box<[Handling]>>,
     /// RFC 0077 WS4: the resolved method per `LoadAttrMethod` site (see
     /// [`MethodSlot`]). Allocated on the first method-shape hit in this
     /// code object.
@@ -113828,6 +114275,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                     .collect(),
                 site_ranks: std::sync::OnceLock::new(),
                 blind: std::sync::OnceLock::new(),
+                clauses: std::sync::OnceLock::new(),
                 method_slots: SiteSlots::new(),
                 stamp_slots: SiteSlots::new(),
                 attr_poly: SiteSlots::new(),
@@ -114027,7 +114475,7 @@ fn set_function_attribute(func: Object, value: Object, flag: u32) -> Result<Obje
             }
             0x08 => {
                 if let Object::Tuple(items) = value {
-                    f.closure = items.iter().cloned().collect();
+                    f.closure = items.into();
                 }
             }
             // PEP 649 (RFC 0077 WS10): `MAKE_FUNCTION_ANNOTATE`
@@ -114082,10 +114530,10 @@ fn make_function(
             ))
         }
     };
-    let mut closure: Vec<Object> = Vec::new();
+    let mut closure = crate::object::Closure::default();
     if flags & 0x08 != 0 {
         if let Object::Tuple(items) = pop()? {
-            closure = items.iter().cloned().collect();
+            closure = items.into();
         }
     }
     // Flag 0x04 — annotations dict produced by the compiler from
@@ -114130,7 +114578,7 @@ fn new_function(
     builtins: &Rc<RefCell<DictData>>,
     defaults: Vec<Object>,
     kw_defaults: Vec<(String, Object)>,
-    closure: Vec<Object>,
+    closure: crate::object::Closure,
     annotations: Option<Object>,
 ) -> Object {
     // Function getset slots live *outside* `__dict__` (`f.__dict__`
@@ -114159,7 +114607,7 @@ fn new_function(
         builtins: builtins.clone(),
         defaults: defaults.into(),
         kw_defaults: kw_defaults.into(),
-        closure: closure.into(),
+        closure,
         attrs: RefCell::new(None),
         slots_raw: crate::sync::OnceBox::new(),
         slot_seed: RefCell::new(Some(crate::object::LazySlots(module))),
@@ -114535,8 +114983,7 @@ fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<
         "__code__" => Some(Object::Code(f.code())),
         "__globals__" => Some(Object::Dict(f.globals.clone())),
         "__builtins__" => Some(Object::Dict(f.builtins.clone())),
-        "__closure__" if f.closure.is_empty() => Some(Object::None),
-        "__closure__" => Some(Object::tuple_from_slice(&f.closure)),
+        "__closure__" => Some(f.closure.object().clone()),
         // (Laid down on the first read, as the full read does:
         // `functools.update_wrapper` reads every wrapper's.)
         "__dict__" => {

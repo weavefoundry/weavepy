@@ -454,6 +454,12 @@ impl SplitValues {
         }
     }
 
+    /// The name and value at position `i`.
+    #[inline]
+    pub fn entry(&self, i: usize) -> Option<(&DictKey, &Object)> {
+        Some((self.keys()?.get(i)?, self.values().get(i)?))
+    }
+
     /// [`Self::values`], writable.
     #[inline(always)]
     fn values_mut(&mut self) -> &mut [Object] {

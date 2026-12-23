@@ -1348,6 +1348,7 @@ impl Interpreter {
                         outer_lazy: 0,
                         fold: fold.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                         caught: false,
+                        tried: 0,
                     });
                     nst.len = len;
                     nst.pc = pc;
@@ -1829,6 +1830,7 @@ impl Interpreter {
             outer_lazy: 0,
             fold: std::ptr::null(),
             caught: false,
+            tried: 0,
         };
         // SAFETY: the body's activation state, as `gen_fast_step` holds it.
         unsafe {
@@ -2666,6 +2668,7 @@ impl Interpreter {
                 outer_lazy: 0,
                 fold: std::ptr::null(),
                 caught: false,
+                tried: 0,
             });
             let status = native.enter(&mut st);
             if status == crate::frame_jit::DIRECT_YIELD {
