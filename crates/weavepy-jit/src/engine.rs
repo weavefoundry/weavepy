@@ -12,7 +12,7 @@ use weavepy_codegen::{types, AbiParam, ExtFuncData, FuncRef, FuncTarget, Functio
 
 use crate::analyze::{JitVerdict, Probes};
 use crate::ir::{
-    ArithKind, AttrSiteMeta, CalleeSpanMeta, CompSavedMeta, GlobalGuard, IterLoopMeta,
+    ArithKind, AttrSiteMeta, BufKind, CalleeSpanMeta, CompSavedMeta, GlobalGuard, IterLoopMeta,
     ListLoopMeta, MathFunc, MathGuardMeta, MethodSiteMeta, MethodSpanMeta, OsrEntry, RangeLoopMeta,
     ResolvedGlobal, StrMethod, TFunc, TOp, TTerm,
 };
@@ -48,6 +48,8 @@ pub struct CompiledFrame {
     /// (interleaved with [`Self::range_loops`] by `live_from` when
     /// rebuilding the interpreter stack).
     pub list_loops: Vec<ListLoopMeta>,
+    /// See [`TFunc::buf_slots`].
+    pub buf_slots: Vec<(u32, crate::ir::BufKind)>,
     /// RFC 0071 WS4 — rewritten opaque-iterator loops, ascending
     /// `live_from` (the pinned iterator object rebuilds directly onto
     /// the interpreter stack).
@@ -168,31 +170,71 @@ impl DirectLeaf {
 }
 
 /// A method body a guarded call site runs in line (see
-/// [`InlineMethod::of`]): its operations, which read only the call's
-/// scalar arguments, constants and scalar fields of `self` and of its
-/// object arguments, and compute a scalar result. Nothing it does is
-/// observable, so any surprise (a receiver of another class, a field of
-/// another lane or position, an overflow, a zero divisor) restarts the call
-/// through the method helper.
+/// [`InlineMethod::of`]): its blocks, which read only the call's scalar
+/// arguments, constants, fields of `self` and of its object arguments, and
+/// items of the containers such fields hold, store scalars over such fields
+/// and items, and give a scalar result or `None`. It stores only once
+/// nothing more can go wrong, so any surprise (a receiver of another class,
+/// a field of another lane or position, an overflow, a zero divisor, an
+/// index out of range) restarts the call through the method helper.
 #[derive(Clone, Debug)]
 pub struct InlineMethod {
-    pub(crate) ops: Vec<TOp>,
-    pub(crate) n_locals: u32,
+    pub(crate) blocks: Vec<InlineBlock>,
+    /// The lane of each local.
+    pub(crate) locals: Vec<Option<JitType>>,
+    /// The locals the body assigns.
+    pub(crate) assigned: Vec<u32>,
     /// The lanes of the parameters after `self`: scalars, and objects whose
     /// fields the body reads.
     pub(crate) params: Vec<JitType>,
-    pub(crate) ret: JitType,
-    /// Per field read (the body's attribute site), the attribute's name
-    /// and lane, the parameter it's read off, and where the receiver's
-    /// class keeps it (see [`Self::with_fields`]).
+    /// The result's lane (`None` for a body that returns `None`).
+    pub(crate) ret: Option<JitType>,
+    /// Per field access (the body's attribute site), the attribute's name
+    /// and lane, whether it's a store, the parameter it's an access of, and
+    /// where the receiver's class keeps it (see [`Self::with_fields`]).
     pub(crate) field_names: Vec<String>,
     pub(crate) field_lanes: Vec<JitType>,
+    pub(crate) field_store: Vec<bool>,
     pub(crate) field_recv: Vec<u32>,
     pub(crate) field_at: Vec<FieldAt>,
     /// Per parameter (`self` first), the class version an object argument
     /// whose fields the body reads must have (`0` for none; the site's
     /// method guard checks `self`'s class).
     pub(crate) recv_ver: Vec<u64>,
+}
+
+/// One block of an [`InlineMethod`]; its successors come after it.
+#[derive(Clone, Debug)]
+pub(crate) struct InlineBlock {
+    pub(crate) ops: Vec<TOp>,
+    pub(crate) term: InlineTerm,
+}
+
+/// How an [`InlineBlock`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineTerm {
+    /// With the scalar on top, or with `None`.
+    Return,
+    ReturnNone,
+    Jump(usize),
+    /// On the truth of the scalar on top.
+    Branch {
+        yes: usize,
+        no: usize,
+    },
+    /// The method helper runs the call from its start.
+    Restart,
+}
+
+impl InlineTerm {
+    fn successors(self) -> impl Iterator<Item = usize> {
+        let (a, b) = match self {
+            InlineTerm::Jump(t) => (Some(t), None),
+            InlineTerm::Branch { yes, no } => (Some(yes), Some(no)),
+            _ => (None, None),
+        };
+        a.into_iter().chain(b)
+    }
 }
 
 /// Where an in-line method body finds one field of its receiver, an
@@ -249,32 +291,59 @@ fn inline_op_ok(op: TOp) -> bool {
     )
 }
 
+/// Operations that can follow an in-line body's stores: nothing in them
+/// can miss, and nothing in them reads what was stored.
+fn inline_op_sure(op: TOp) -> bool {
+    matches!(
+        op,
+        TOp::PushConstInt(_)
+            | TOp::PushConstFloat(_)
+            | TOp::PushConstBool(_)
+            | TOp::LoadLocal(_)
+            | TOp::StoreLocal(_)
+            | TOp::FloatArith(ArithKind::Add | ArithKind::Sub | ArithKind::Mul)
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_)
+            | TOp::Pop
+    )
+}
+
 impl InlineMethod {
-    /// The most operations an in-line body may hold.
-    const MAX_OPS: usize = 32;
+    /// The most operations and blocks an in-line body may hold.
+    const MAX_OPS: usize = 48;
+    const MAX_BLOCKS: usize = 8;
 
     /// `tfunc`, a method's analysis with its `arg_count` parameters
     /// (`self` included) typed as one call site passes them, as an in-line
-    /// body: one block returning a scalar, no guards, loops or calls, every
-    /// local a scalar except `self` and object parameters, which only feed
-    /// scalar field reads (no stores) straight off the instances, and every
-    /// other operation pure scalar work.
+    /// body: a few blocks, each reached only from those before it, that
+    /// return a scalar or `None`; no guards, loops or calls; every local a
+    /// scalar except `self` and object parameters, which only feed field
+    /// accesses straight on the instances; and every other operation
+    /// scalar work or an access of an item of a field's container.
     #[must_use]
     pub fn of(tfunc: &TFunc, arg_count: u32) -> Option<InlineMethod> {
         let scalar = |t: JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
-        let [block] = tfunc.blocks.as_slice() else {
-            return None;
+        let ret = match tfunc.ret_lane {
+            Some(t) if scalar(t) && !tfunc.ret_none => Some(t),
+            None if tfunc.ret_none => None,
+            _ => return None,
         };
-        let ret = tfunc.ret_lane.filter(|&t| scalar(t))?;
         let n = arg_count as usize;
         // An object local: `self`, or a parameter typed as one.
         let object =
             |s: usize| s < n && matches!(tfunc.local_types.get(s), Some(None | Some(JitType::Obj)));
+        let field = |lane: JitType, buf: Option<BufKind>| {
+            scalar(lane)
+                || matches!(
+                    lane,
+                    JitType::ListInt | JitType::ListFloat | JitType::ListBool
+                )
+                || (lane == JitType::Obj && buf.is_some())
+        };
         let shape_ok = tfunc.entry_block == 0
-            && block.entry_stack.is_empty()
-            && block.stmts.len() <= Self::MAX_OPS
-            && matches!(block.term, TTerm::Return)
-            && !tfunc.ret_none
+            && tfunc.blocks.len() <= Self::MAX_BLOCKS
+            && tfunc.blocks.iter().all(|b| b.entry_stack.is_empty())
+            && tfunc.blocks.iter().map(|b| b.stmts.len()).sum::<usize>() <= Self::MAX_OPS
             && n >= 1
             && tfunc.local_types.len() >= n
             && matches!(tfunc.local_types[0], None | Some(JitType::Obj))
@@ -305,11 +374,14 @@ impl InlineMethod {
             && tfunc.attr_sites.iter().all(|s| {
                 object(s.slot as usize)
                     && s.path.is_empty()
-                    && !s.store
                     && !s.new_key
                     && s.ctor.is_none()
                     && s.self_ctor.is_none()
-                    && scalar(s.lane)
+                    && if s.store {
+                        scalar(s.lane)
+                    } else {
+                        field(s.lane, s.buf)
+                    }
             });
         if !shape_ok {
             return None;
@@ -318,31 +390,163 @@ impl InlineMethod {
             .iter()
             .map(|t| t.filter(|&t| scalar(t) || t == JitType::Obj))
             .collect::<Option<Vec<_>>>()?;
-        let ops_ok = block.stmts.iter().all(|st| match st.op {
-            // Only `self` and object parameters are objects, and only a
-            // field read consumes one (no other operation accepts the
-            // object lane); they're never rebound.
-            TOp::LoadLocal(s) => (s as usize) < tfunc.local_types.len(),
-            TOp::StoreLocal(s) => !object(s as usize) && (s as usize) < tfunc.local_types.len(),
-            TOp::AttrGet { site, out } => {
-                tfunc.attr_sites.get(site as usize).map(|s| s.lane) == Some(out)
-            }
+        // Only `self` and object parameters are objects, and only a field
+        // access consumes one (no other operation accepts the object
+        // lane); they're never rebound. A field's container is consumed by
+        // an item access alone, for the same reason.
+        let local = |s: u32| (s as usize) < tfunc.local_types.len();
+        let op_ok = |op: TOp| match op {
+            TOp::LoadLocal(s) => local(s),
+            TOp::StoreLocal(s) => !object(s as usize) && local(s),
+            TOp::AttrGet { site, out } => tfunc
+                .attr_sites
+                .get(site as usize)
+                .is_some_and(|s| s.lane == out && !s.store),
+            TOp::AttrSet { site } => tfunc.attr_sites.get(site as usize).is_some_and(|s| s.store),
+            TOp::ListGet { elem } => scalar(elem),
+            TOp::ListSet | TOp::BufGet { .. } | TOp::BufSet { .. } => true,
             op => inline_op_ok(op),
-        });
-        if !ops_ok {
+        };
+        let mut blocks = Vec::with_capacity(tfunc.blocks.len());
+        for (i, block) in tfunc.blocks.iter().enumerate() {
+            if !block.stmts.iter().all(|st| op_ok(st.op)) {
+                return None;
+            }
+            let term = match block.term {
+                TTerm::Return if ret.is_some() => InlineTerm::Return,
+                TTerm::ReturnNone if ret.is_none() => InlineTerm::ReturnNone,
+                TTerm::Jump(t) => InlineTerm::Jump(t),
+                TTerm::BranchFalse {
+                    target,
+                    fallthrough,
+                } => InlineTerm::Branch {
+                    yes: fallthrough,
+                    no: target,
+                },
+                TTerm::BranchTrue {
+                    target,
+                    fallthrough,
+                } => InlineTerm::Branch {
+                    yes: target,
+                    no: fallthrough,
+                },
+                TTerm::Deopt { .. } => InlineTerm::Restart,
+                _ => return None,
+            };
+            if term.successors().any(|t| t <= i || t >= tfunc.blocks.len()) {
+                return None;
+            }
+            blocks.push(InlineBlock {
+                ops: block.stmts.iter().map(|st| st.op).collect(),
+                term,
+            });
+        }
+        let assigned = {
+            let mut slots: Vec<u32> = blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .filter_map(|op| match op {
+                    TOp::StoreLocal(s) => Some(*s),
+                    _ => None,
+                })
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            slots
+        };
+        if assigned
+            .iter()
+            .any(|&s| !tfunc.local_types[s as usize].is_some_and(scalar))
+        {
             return None;
         }
-        Some(InlineMethod {
-            ops: block.stmts.iter().map(|st| st.op).collect(),
-            n_locals: tfunc.n_locals,
+        let body = InlineMethod {
+            blocks,
+            locals: tfunc.local_types.clone(),
+            assigned,
             params,
             ret,
             field_names: tfunc.attr_sites.iter().map(|s| s.name.clone()).collect(),
             field_lanes: tfunc.attr_sites.iter().map(|s| s.lane).collect(),
+            field_store: tfunc.attr_sites.iter().map(|s| s.store).collect(),
             field_recv: tfunc.attr_sites.iter().map(|s| s.slot).collect(),
             field_at: vec![FieldAt::Unknown; tfunc.attr_sites.len()],
             recv_ver: vec![0; n],
-        })
+        };
+        (body.locals_defined(n) && body.stores_last()).then_some(body)
+    }
+
+    /// Whether every local the body reads is one of its `n` parameters or
+    /// was stored on each path to the read.
+    fn locals_defined(&self, n: usize) -> bool {
+        let mut at: Vec<Option<Vec<bool>>> = vec![None; self.blocks.len()];
+        at[0] = Some((0..self.locals.len()).map(|s| s < n).collect());
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(mut have) = at[i].take() else {
+                continue;
+            };
+            for op in &block.ops {
+                match *op {
+                    TOp::LoadLocal(s) if !have[s as usize] => return false,
+                    TOp::StoreLocal(s) => have[s as usize] = true,
+                    _ => {}
+                }
+            }
+            for t in block.term.successors() {
+                match &mut at[t] {
+                    Some(old) => old.iter_mut().zip(&have).for_each(|(o, h)| *o &= *h),
+                    none => *none = Some(have.clone()),
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the body's stores can wait for the end of their block with
+    /// nothing after that able to miss, and nothing reading what one of
+    /// them would have changed (a read of a field stored through the same
+    /// parameter takes the stored value instead).
+    fn stores_last(&self) -> bool {
+        let mut stored = vec![false; self.blocks.len()];
+        for (i, block) in self.blocks.iter().enumerate() {
+            if stored[i]
+                && !(block.ops.iter().all(|&op| inline_op_sure(op))
+                    && block.term != InlineTerm::Restart)
+            {
+                return false;
+            }
+            let mut fields: Vec<(usize, JitType)> = Vec::new();
+            let mut items = false;
+            // The lane of each value the block computes isn't tracked: a
+            // stored field's own lane is what a later read must want.
+            for op in &block.ops {
+                match *op {
+                    TOp::AttrSet { site } => {
+                        let site = site as usize;
+                        fields.push((site, self.field_lanes[site]));
+                    }
+                    TOp::ListSet | TOp::BufSet { .. } => items = true,
+                    TOp::ListGet { .. } | TOp::BufGet { .. } if items => return false,
+                    TOp::AttrGet { site, out } => {
+                        let site = site as usize;
+                        let stale = fields.iter().any(|&(s, lane)| {
+                            self.field_names[s] == self.field_names[site]
+                                && (self.field_recv[s] != self.field_recv[site] || lane != out)
+                        });
+                        if stale {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if stored[i] || items || !fields.is_empty() {
+                for t in block.term.successors() {
+                    stored[t] = true;
+                }
+            }
+        }
+        true
     }
 
     /// The names of the fields the body reads, by attribute site.
@@ -355,6 +559,12 @@ impl InlineMethod {
     #[must_use]
     pub fn field_lanes(&self) -> &[JitType] {
         &self.field_lanes
+    }
+
+    /// Whether the body stores each field, by attribute site.
+    #[must_use]
+    pub fn field_stores(&self) -> &[bool] {
+        &self.field_store
     }
 
     /// The parameter (`0` for `self`) each field is read off, by attribute
@@ -808,6 +1018,27 @@ impl JitEngine {
                 "math sin/cos (no helper registered)",
             ));
         }
+        for b in &tfunc.blocks {
+            for st in &b.stmts {
+                let missing = match st.op {
+                    TOp::MathIntrinsic(
+                        f @ (MathFunc::Exp | MathFunc::Log | MathFunc::Tan | MathFunc::Atan),
+                    ) => runtime::math_unary_helper_addr(f) == 0,
+                    TOp::StrOrd | TOp::StrOrdAt | TOp::StrChr => {
+                        runtime::str_ord_helper_addr() == 0
+                    }
+                    TOp::BufGet { .. } | TOp::BufSet { .. } | TOp::BufLen { .. } => {
+                        runtime::buf_items_helper_addr() == 0
+                    }
+                    _ => false,
+                };
+                if missing {
+                    return Err(JitVerdict::UnsupportedOpcode(
+                        "typed builtin (no helper registered)",
+                    ));
+                }
+            }
+        }
         // RFC 0074 — the frame-coverage helpers (obj globals, the
         // opaque-call lane, dynamic attributes, generic/pair
         // iteration, str %-format and slice), checked as a group.
@@ -992,6 +1223,7 @@ impl JitEngine {
         let has_loop = tfunc.blocks.iter().enumerate().any(|(bi, b)| match b.term {
             TTerm::ForRange { .. }
             | TTerm::ForList { .. }
+            | TTerm::ForLists { .. }
             | TTerm::ForIter { .. }
             | TTerm::ForIterPair { .. } => true,
             TTerm::Jump(t) => t <= bi,
@@ -1038,6 +1270,7 @@ impl JitEngine {
             global_guards: tfunc.global_guards.clone(),
             range_loops: tfunc.range_loops.clone(),
             list_loops: tfunc.list_loops.clone(),
+            buf_slots: tfunc.buf_slots.clone(),
             iter_loops: tfunc.iter_loops.clone(),
             comp_saved: tfunc.comp_saved.clone(),
             comp_target_slots: tfunc.comp_target_slots.clone(),
@@ -1145,6 +1378,20 @@ fn analyze_admitted(
     if calls_dynamically(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("dynamic call (loop-free)"));
     }
+    // An attribute's list or buffer, read once: pinning it costs a body
+    // without a loop more than native code saves it (`def get(self, i):
+    // return self.items[i]` ran at 860 instructions a call against the
+    // frame JIT's 280).
+    if !has_loop(&tfunc)
+        && tfunc
+            .attr_sites
+            .iter()
+            .any(|s| s.buf.is_some() || s.lane.is_list())
+    {
+        return Err(JitVerdict::UnsupportedOpcode(
+            "attribute container (loop-free)",
+        ));
+    }
     if mostly_generic(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("mostly generic operations"));
     }
@@ -1226,14 +1473,7 @@ fn indexes_objects(tfunc: &TFunc) -> bool {
                 {
                     typed += call_weight();
                 }
-                TOp::IntArith(_)
-                | TOp::FloatArith(_)
-                | TOp::IntTrueDiv
-                | TOp::IntCmp(_)
-                | TOp::FloatCmp(_)
-                | TOp::IntNeg
-                | TOp::FloatNeg
-                | TOp::IntInvert => typed += 1,
+                op if op.is_typed_work() => typed += 1,
                 _ => {}
             }
         }
@@ -1312,14 +1552,7 @@ fn chases_pointers(tfunc: &TFunc) -> bool {
                 {
                     typed += call_weight();
                 }
-                TOp::IntArith(_)
-                | TOp::FloatArith(_)
-                | TOp::IntTrueDiv
-                | TOp::IntCmp(_)
-                | TOp::FloatCmp(_)
-                | TOp::IntNeg
-                | TOp::FloatNeg
-                | TOp::IntInvert => typed += 1,
+                op if op.is_typed_work() => typed += 1,
                 _ => {}
             }
         }
@@ -1359,14 +1592,7 @@ fn steps_objects(tfunc: &TFunc) -> bool {
                 {
                     call_weight()
                 }
-                TOp::IntArith(_)
-                | TOp::FloatArith(_)
-                | TOp::IntTrueDiv
-                | TOp::IntCmp(_)
-                | TOp::FloatCmp(_)
-                | TOp::IntNeg
-                | TOp::FloatNeg
-                | TOp::IntInvert => 1,
+                op if op.is_typed_work() => 1,
                 _ => 0,
             })
             .sum()
@@ -1537,19 +1763,12 @@ fn attr_bound(tfunc: &TFunc) -> bool {
                 if tfunc
                     .attr_sites
                     .get(site as usize)
-                    .is_some_and(|s| s.in_line) => {}
+                    .is_some_and(|s| s.in_line || s.buf.is_some() || s.lane.is_list()) => {}
             TOp::AttrGet { .. }
             | TOp::AttrSet { .. }
             | TOp::DynAttrGet { .. }
             | TOp::DynAttrSet { .. } => attrs += 1,
-            TOp::IntArith(_)
-            | TOp::FloatArith(_)
-            | TOp::IntTrueDiv
-            | TOp::IntCmp(_)
-            | TOp::FloatCmp(_)
-            | TOp::IntNeg
-            | TOp::FloatNeg
-            | TOp::IntInvert => typed += 1,
+            op if op.is_typed_work() => typed += 1,
             _ => {}
         }
     }
@@ -1589,14 +1808,7 @@ fn call_bound(tfunc: &TFunc) -> bool {
                 calls += 1;
             }
             TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => typed += weight,
-            TOp::IntArith(_)
-            | TOp::FloatArith(_)
-            | TOp::IntTrueDiv
-            | TOp::IntCmp(_)
-            | TOp::FloatCmp(_)
-            | TOp::IntNeg
-            | TOp::FloatNeg
-            | TOp::IntInvert => typed += 1,
+            op if op.is_typed_work() => typed += 1,
             _ => {}
         }
     }
@@ -1630,14 +1842,7 @@ fn getter_bound(tfunc: &TFunc, getter_site: &mut dyn FnMut(u32) -> bool) -> bool
         match st.op {
             TOp::DynAttrGet { .. } => reads += usize::from(getter_site(st.pc)),
             TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => typed += weight,
-            TOp::IntArith(_)
-            | TOp::FloatArith(_)
-            | TOp::IntTrueDiv
-            | TOp::IntCmp(_)
-            | TOp::FloatCmp(_)
-            | TOp::IntNeg
-            | TOp::FloatNeg
-            | TOp::IntInvert => typed += 1,
+            op if op.is_typed_work() => typed += 1,
             _ => {}
         }
     }
@@ -1673,14 +1878,7 @@ fn method_bound(tfunc: &TFunc) -> bool {
             TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => {
                 typed += call_weight();
             }
-            TOp::IntArith(_)
-            | TOp::FloatArith(_)
-            | TOp::IntTrueDiv
-            | TOp::IntCmp(_)
-            | TOp::FloatCmp(_)
-            | TOp::IntNeg
-            | TOp::FloatNeg
-            | TOp::IntInvert => typed += 1,
+            op if op.is_typed_work() => typed += 1,
             _ => {}
         }
     }

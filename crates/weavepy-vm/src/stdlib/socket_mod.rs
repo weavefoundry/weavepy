@@ -1557,7 +1557,18 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     // module-wide default timeout, and a non-None default puts the fd in
     // non-blocking mode right away (testDefaultTimeout / the accept
     // inheritance dance in socket.py's accept()).
-    let timeout = (*default_timeout().lock()).map(Duration::from_secs_f64);
+    // (`SOCK_NONBLOCK` in the type asks for a timeout of zero instead, and
+    // neither flag is part of the type the socket reports.)
+    #[cfg(target_os = "linux")]
+    let asked = kind & libc::SOCK_NONBLOCK != 0;
+    #[cfg(not(target_os = "linux"))]
+    let asked = false;
+    let kind = plain_sock_type(kind);
+    let timeout = if asked {
+        Some(Duration::ZERO)
+    } else {
+        (*default_timeout().lock()).map(Duration::from_secs_f64)
+    };
     if timeout.is_some() {
         let _ = inner.set_nonblocking(true);
         mirror_timeout_sockopts(&inner, timeout);
@@ -4843,6 +4854,13 @@ fn default_socketpair_family() -> i32 {
     }
 }
 
+/// A socket type without the flags Linux takes along with it.
+fn plain_sock_type(kind: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    let kind = kind & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC);
+    kind
+}
+
 /// A genuine `socketpair(2)` — the connected AF_UNIX pair that carries
 /// `SCM_RIGHTS` ancillary data for fd passing.
 #[cfg(unix)]
@@ -4862,7 +4880,7 @@ fn unix_socketpair(family: i32, sock_type: i32, proto: i32) -> Result<Object, Ru
         let state = Rc::new(RefCell::new(SocketState {
             inner: Some(sock),
             family,
-            kind: sock_type,
+            kind: plain_sock_type(sock_type),
             proto,
             timeout: None,
             blocking: true,

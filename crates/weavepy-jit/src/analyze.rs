@@ -27,10 +27,11 @@ use weavepy_compiler::{
 };
 
 use crate::ir::{
-    ArithKind, AttrSiteMeta, BlockId, CalleeSpanMeta, CmpKind, CompSavedMeta, CtorFieldSrc,
-    GlobalGuard, IterLoopMeta, ListLoopMeta, MathFunc, MathGuardMeta, MethodRet, MethodSiteMeta,
-    MethodSpanMeta, OsrEntry, RangeLoopMeta, ResolvedGlobal, SliceOrigin, StrMethod, TBlock, TFunc,
-    TOp, TStmt, TTerm, UNBOX_FLOAT_ARITH, UNBOX_FLOAT_CMP, UNBOX_FLOAT_EXACT,
+    AdapterKind, ArithKind, AttrSiteMeta, BlockId, BufKind, BufSrc, CalleeSpanMeta, CmpKind,
+    CompSavedMeta, CtorFieldSrc, GlobalGuard, IntRound, IterLane, IterLoopMeta, ListLoopMeta,
+    MathFunc, MathGuardMeta, MethodRet, MethodSiteMeta, MethodSpanMeta, OsrEntry, PureFn,
+    RangeLoopMeta, RangeStep, ResolvedGlobal, SliceOrigin, StrMethod, TBlock, TFunc, TOp, TStmt,
+    TTerm, MAX_ZIP, UNBOX_FLOAT_ARITH, UNBOX_FLOAT_CMP, UNBOX_FLOAT_EXACT,
 };
 use crate::value::JitType;
 
@@ -271,13 +272,12 @@ pub struct Probes<'a> {
     /// writes them from here, since the code that assigned them never
     /// runs natively.
     pub local: &'a mut dyn FnMut(u32) -> Option<JitType>,
-    /// The lane of the live loop iterator at interpreter-stack index
-    /// `depth` in the requesting activation: `Int` for a unit-step
-    /// `range` iterator, a list lane for a plain list iterator, `Obj`
-    /// for any other iterator, `None` when the slot holds no iterator.
+    /// What the live loop iterator at interpreter-stack index `depth` in
+    /// the requesting activation steps, `None` when the slot holds no
+    /// iterator.
     /// Consulted only for an OSR-only loop that contains
     /// [`Self::entry_pc`] (so the stack is that loop's own).
-    pub stack_iter: &'a mut dyn FnMut(u32) -> Option<JitType>,
+    pub stack_iter: &'a mut dyn FnMut(u32, u32) -> Option<IterLane>,
     /// The element lanes of local `slot`'s live value in the requesting
     /// activation when it's a list or tuple of 2-tuples (a sparse row
     /// of `(index, weight)` pairs): each component is `Int` or `Float`
@@ -285,6 +285,12 @@ pub struct Probes<'a> {
     /// `for a, b in <local>:` loop's variable lanes; the step helper
     /// re-validates every element, so it's only a prediction.
     pub pairs: &'a mut dyn FnMut(u32) -> Option<(JitType, JitType)>,
+    /// How the object reached by walking `path` from local `slot` (or the
+    /// global of a name index with [`PY_CALLEE_GLOBAL`] set) holds its
+    /// items, when compiled code can index it directly (see
+    /// [`TOp::BufGet`]). The code asks again for the items' address before
+    /// it uses it, so it's only a prediction.
+    pub buf: &'a mut dyn FnMut(u32, &[String]) -> Option<BufKind>,
     /// The pc the requesting activation stands at (a loop header for an
     /// OSR request, `0` for a fresh call), `None` without an activation.
     pub entry_pc: Option<u32>,
@@ -376,7 +382,8 @@ struct Plan {
     nop: HashSet<usize>,
     /// `CALL` pcs → (values to pop, cur slot, stop slot). One popped
     /// value means `range(stop)` (cur seeds to 0); two means
-    /// `range(start, stop)`.
+    /// `range(start, stop)`; three, that the step goes into the slot after
+    /// the stop's.
     calls: HashMap<usize, (u8, u32, u32)>,
     /// `FOR_ITER` pcs → (cur slot, stop slot, loop variable slot).
     headers: HashMap<usize, (u32, u32, u32)>,
@@ -477,8 +484,40 @@ struct Plan {
     /// pc. A side exit between them rebuilds the callee (a span like a
     /// `len` callee's).
     range_spans: HashMap<usize, usize>,
+    /// The tuple-target loops over `enumerate(..)` or `zip(..)` stepped as
+    /// indexed lists (see [`TTerm::ForLists`]), by their `FOR_ITER` pc.
+    adapters: HashMap<usize, AdapterLoop>,
     /// Synthetic slots appended after the code object's real locals.
     n_synth: u32,
+}
+
+/// One loop of [`Plan::adapters`]. Its arguments stay ordinary stack
+/// values, taken into the loop's slots at the `GET_ITER`; the callee's
+/// load, the `CALL`, the unpack and the stores erase. One whose arguments
+/// aren't all lists demotes the callee's name, and the loop is planned
+/// again over the real iterator.
+#[derive(Debug, Clone, Copy)]
+struct AdapterLoop {
+    kind: AdapterKind,
+    /// The callee's name index.
+    name: u32,
+    seq_slot: u32,
+    /// The elements' variables, a list each.
+    var_slots: [u32; MAX_ZIP],
+    /// `enumerate`'s counter variable.
+    count_slot: Option<u32>,
+}
+
+impl AdapterLoop {
+    /// The list lanes inference settled on, or `None` before it has.
+    fn lanes(&self, local_types: &[Option<JitType>]) -> Option<[JitType; MAX_ZIP]> {
+        let mut out = [JitType::Unknown; MAX_ZIP];
+        for k in 0..self.kind.lists() {
+            let slot = AdapterKind::list_slot(self.seq_slot, k);
+            out[k as usize] = local_types.get(slot as usize).copied().flatten()?;
+        }
+        Some(out)
+    }
 }
 
 /// RFC 0074 WS3 — a statically recognized tuple-target loop source
@@ -651,8 +690,9 @@ pub fn analyze_with_probes(
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut |_, _| None,
         entry_pc: None,
         carve_env: false,
         carved: None,
@@ -687,8 +727,9 @@ pub fn analyze_for_ret(
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut |_, _| None,
         entry_pc: None,
         carve_env: false,
         carved: None,
@@ -875,6 +916,34 @@ fn stmt_start(code: &CodeObject, p: usize, for_setup: bool) -> Option<usize> {
         q -= 1;
     }
     (q > 0).then_some(q)
+}
+
+/// Where the `raise` statement ending at `pc` starts, when it computes its
+/// exception in a straight line (`raise ValueError(f"bad {x}")`).
+fn raise_start(code: &CodeObject, pc: usize) -> Option<usize> {
+    let ins = &code.instructions;
+    if ins[pc].op != OpCode::RaiseVarargs || ins[pc].arg == 0 {
+        return None;
+    }
+    // Backward until what the statement consumes has been pushed.
+    let mut want = ins[pc].arg as i32;
+    for q in (0..pc).rev() {
+        let arg = ins[q].arg as i32;
+        want -= match ins[q].op {
+            OpCode::Nop => 0,
+            OpCode::LoadConst => 1,
+            OpCode::LoadMethodAttr => 1,
+            OpCode::BinarySubscr | OpCode::CompareOp => -1,
+            OpCode::ConvertValue => 0,
+            OpCode::FormatValue => -i32::from(arg & 4 != 0),
+            OpCode::BuildString | OpCode::BuildTuple => 1 - arg,
+            _ => bound_expr_effect(code, ins[q])?,
+        };
+        if want == 0 {
+            return (q > 0).then_some(q);
+        }
+    }
+    None
 }
 
 /// The region carving state (see [`analyze_impl`]): loops whose code
@@ -1448,6 +1517,13 @@ fn analyze_once(
         .map(|&q| q as u32)
         .collect();
     plan.cold.extend(exits.iter().copied());
+    // A `raise` statement ends native code before it builds its exception.
+    // (Not a cold exit to the embedder: one taken often is a deopt.)
+    let raises: Vec<usize> = (0..n)
+        .filter_map(|pc| raise_start(code, pc))
+        .filter(|q| !plan.cold.contains(q))
+        .collect();
+    plan.cold.extend(raises.iter().copied());
 
     let raw = build_blocks(code, &plan.cold, &leaders)?;
     let block0 = block_index_at(&raw, 0);
@@ -1535,6 +1611,9 @@ fn analyze_once(
     for &seq in plan.passthrough.keys() {
         local_types[seq as usize] = Some(JitType::Obj);
     }
+    // RFC 0073 WS1 — constructor provenance: populated by the fixpoint,
+    // read (converged) by the emission pass.
+    let mut ctor = CtorState::default();
     // An OSR-only root's iterator was set up by code that stays
     // interpreted: type its synthetic slots from the shape (a counted
     // range) or from the live iterator the requesting activation holds
@@ -1545,6 +1624,32 @@ fn analyze_once(
         if let Some(&(cur, stop, _)) = plan.headers.get(&head) {
             local_types[cur as usize] = Some(JitType::Int);
             local_types[stop as usize] = Some(JitType::Int);
+            let slots = plan.loops.iter().find(|l| l.cur_slot == cur);
+            if let Some(RangeStep::Slot(step)) = slots.map(|l| l.step) {
+                local_types[step as usize] = Some(JitType::Int);
+            }
+        } else if let Some(&ad) = plan.adapters.get(&head) {
+            let inside = probes
+                .entry_pc
+                .is_some_and(|pc| head <= pc as usize && pc as usize <= loops[k].end);
+            if !inside {
+                continue;
+            }
+            local_types[ad.seq_slot as usize + 1] = Some(JitType::Int);
+            for j in 0..ad.kind.lists() {
+                match (probes.stack_iter)(Region::depth(loops, k), j) {
+                    Some(IterLane::Lane(lane)) if lane.is_list() => {
+                        let slot = AdapterKind::list_slot(ad.seq_slot, j);
+                        local_types[slot as usize] = Some(lane);
+                    }
+                    Some(IterLane::Buf(kind)) => {
+                        let slot = AdapterKind::list_slot(ad.seq_slot, j);
+                        ctor.buf_iter.insert(slot, kind);
+                        local_types[slot as usize] = Some(JitType::Obj);
+                    }
+                    _ => return Err(JitVerdict::CalleeEscapes(ad.name)),
+                }
+            }
         } else if let Some(&(seq, idx, _)) = plan.iter_headers.get(&head) {
             if plan.pair_headers.contains_key(&head) {
                 local_types[seq as usize] = Some(JitType::Obj);
@@ -1556,12 +1661,17 @@ fn analyze_once(
             if !inside {
                 continue;
             }
-            match (probes.stack_iter)(Region::depth(loops, k)) {
-                Some(lane) if lane.is_list() => {
+            match (probes.stack_iter)(Region::depth(loops, k), 0) {
+                Some(IterLane::Lane(lane)) if lane.is_list() => {
                     local_types[seq as usize] = Some(lane);
                     local_types[idx as usize] = Some(JitType::Int);
                 }
-                Some(JitType::Obj | JitType::Int) => {
+                Some(IterLane::Buf(kind)) => {
+                    ctor.buf_iter.insert(seq, kind);
+                    local_types[seq as usize] = Some(JitType::Obj);
+                    local_types[idx as usize] = Some(JitType::Int);
+                }
+                Some(IterLane::Lane(JitType::Obj | JitType::Int)) => {
                     local_types[seq as usize] = Some(JitType::Obj);
                 }
                 _ => {}
@@ -1592,9 +1702,6 @@ fn analyze_once(
         }
     }
     let mut ret = RetInfo::default();
-    // RFC 0073 WS1 — constructor provenance: populated by the fixpoint,
-    // read (converged) by the emission pass.
-    let mut ctor = CtorState::default();
     let mut entry_stacks: Vec<Option<Vec<SE>>> = vec![None; raw.len()];
     let entry_raw = block0;
     for &r in &roots {
@@ -1908,6 +2015,7 @@ fn analyze_once(
                 .copied()
                 .flatten()
                 .is_some_and(JitType::is_list)
+                || ctor.buf_iter.contains_key(&l.seq_slot)
         })
         .map(|l| ListLoopMeta {
             interp_depth: depth_of(l.live_from),
@@ -1917,7 +2025,10 @@ fn analyze_once(
     let iter_loops: Vec<IterLoopMeta> = plan
         .list_loops
         .iter()
-        .filter(|l| local_types.get(l.seq_slot as usize).copied().flatten() == Some(JitType::Obj))
+        .filter(|l| {
+            local_types.get(l.seq_slot as usize).copied().flatten() == Some(JitType::Obj)
+                && !ctor.buf_iter.contains_key(&l.seq_slot)
+        })
         .map(|l| {
             let pass = plan.passthrough.get(&l.seq_slot).copied();
             IterLoopMeta {
@@ -1958,20 +2069,34 @@ fn analyze_once(
         }
     }
 
+    let n_params = code.arg_count
+        + code.kwonly_count
+        + u32::from(code.has_varargs)
+        + u32::from(code.has_varkeywords);
+    let unset_locals = (n_params..code.varnames.len() as u32)
+        .filter(|&s| local_types[s as usize].is_some() && !livein_vec.contains(&s))
+        .collect();
     Ok(TFunc {
         n_locals,
         local_types,
         livein_locals: livein_vec,
+        unset_locals,
         max_stack: out.max_stack,
         blocks,
         entry_block,
         global_guards: plan.guards,
         range_loops,
         list_loops,
+        buf_slots: ctor
+            .buf_iter
+            .iter()
+            .map(|(&slot, &kind)| (slot, kind))
+            .collect(),
         iter_loops,
         comp_saved,
         cold_exits: {
-            let mut v: Vec<u32> = plan.cold.iter().map(|&pc| pc as u32).collect();
+            let cold = plan.cold.iter().filter(|q| !raises.contains(q));
+            let mut v: Vec<u32> = cold.map(|&pc| pc as u32).collect();
             v.sort_unstable();
             v
         },
@@ -2248,6 +2373,7 @@ fn plan_rewrite(
                 live_from: i as u32,
                 live_to: live_to.min(loops[k].end + 1) as u32,
                 interp_depth: 0,
+                kind: AdapterKind::List,
             });
             plan.passthrough.insert(seq_slot, Region::depth(loops, k));
             continue;
@@ -2274,6 +2400,36 @@ fn plan_rewrite(
             } else {
                 exit + 1
             };
+        if let Some((shape, callee, start_pc)) = adapter_prefix(code, &plan, demote, &targets, i) {
+            let seq_slot = n_real + plan.n_synth;
+            plan.n_synth += shape.kind.lists() + 1;
+            plan.adapters.insert(i, AdapterLoop { seq_slot, ..shape });
+            let name = code.names[ins[callee].arg as usize].to_string();
+            if !plan.guards.iter().any(|g| g.name == name) {
+                plan.guards.push(GlobalGuard {
+                    name,
+                    expect: plan.globals[&ins[callee].arg],
+                });
+            }
+            let targets_end = i + 1 + ins[i + 1].arg as usize;
+            plan.nop.extend([callee, callee + 1, i - 2, exit]);
+            plan.nop.extend(start_pc);
+            plan.nop.extend(i + 1..=targets_end);
+            if exit + 1 < n && matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
+                plan.nop.insert(exit + 1);
+            }
+            plan.range_spans.insert(callee, i - 2);
+            plan.get_iter.insert(i - 1, (seq_slot, seq_slot + 1));
+            plan.list_loops.push(ListLoopMeta {
+                seq_slot,
+                idx_slot: seq_slot + 1,
+                live_from: i as u32,
+                live_to: iter_live_to as u32,
+                interp_depth: 0,
+                kind: shape.kind,
+            });
+            continue;
+        }
         // RFC 0074 WS3 — the tuple-target shape (`for a, b in it:`):
         // `GET_ITER; FOR_ITER; UNPACK_SEQUENCE 2; STORE_FAST a;
         // STORE_FAST b`. The unpack and both stores erase — the
@@ -2336,6 +2492,7 @@ fn plan_rewrite(
                 live_from: i as u32,
                 live_to: iter_live_to as u32,
                 interp_depth: 0,
+                kind: AdapterKind::List,
             });
             continue;
         }
@@ -2347,7 +2504,9 @@ fn plan_rewrite(
         // Recognize the counted `range` shape first — walk the prefix
         // backwards: GET_ITER, CALL k, k simple args, PUSH_NULL,
         // LOAD_GLOBAL <range>.
-        if let Some((callee, push_null, step_nop, pops)) = range_prefix(code, &plan, &targets, i) {
+        if let Some((callee, push_null, step, step_nop, pops)) =
+            range_prefix(code, &plan, &targets, i)
+        {
             let name = code.names[ins[callee].arg as usize].to_string();
             if !plan.guards.iter().any(|g| g.name == name) {
                 plan.guards.push(GlobalGuard {
@@ -2359,6 +2518,10 @@ fn plan_rewrite(
             let cur_slot = n_real + plan.n_synth;
             let stop_slot = cur_slot + 1;
             plan.n_synth += 2;
+            let step = step.map_or(RangeStep::Slot(stop_slot + 1), RangeStep::Const);
+            if pops == 3 {
+                plan.n_synth += 1;
+            }
             if let Some(step_pc) = step_nop {
                 plan.nop.insert(step_pc);
             }
@@ -2374,7 +2537,7 @@ fn plan_rewrite(
             plan.calls.insert(i - 2, (pops, cur_slot, stop_slot));
             // Bounds that can leave native code (an overflow, a guard)
             // rebuild the erased `range` and its null marker there.
-            if !simple_bounds(code, push_null + 1, i - 2) {
+            if pops == 3 || !simple_bounds(code, push_null + 1, i - 2) {
                 plan.range_spans.insert(callee, i - 2);
             }
             plan.headers.insert(i, (cur_slot, stop_slot, var_slot));
@@ -2382,6 +2545,7 @@ fn plan_rewrite(
             plan.loops.push(RangeLoopMeta {
                 cur_slot,
                 stop_slot,
+                step,
                 live_from: i as u32,
                 live_to: iter_live_to as u32,
                 interp_depth: 0,
@@ -2418,6 +2582,7 @@ fn plan_rewrite(
                 live_from: i as u32,
                 live_to: iter_live_to as u32,
                 interp_depth: 0,
+                kind: AdapterKind::List,
             });
             continue;
         }
@@ -2497,6 +2662,7 @@ fn plan_rewrite(
                 live_from: (i - 4) as u32,
                 live_to: i as u32,
                 interp_depth: 0,
+                kind: AdapterKind::List,
             });
             plan.list_loops.push(ListLoopMeta {
                 seq_slot,
@@ -2504,6 +2670,7 @@ fn plan_rewrite(
                 live_from: i as u32,
                 live_to: iter_live_to as u32,
                 interp_depth: 0,
+                kind: AdapterKind::List,
             });
             plan.comp_acc.insert(i - 2, acc_lane_slot);
             plan.comp_headers.insert(
@@ -2791,6 +2958,27 @@ fn plan_rewrite(
         }
     }
 
+    // `q, r = divmod(a, b)`: the unpack erases with the tuple (see
+    // [`PureFn::DivMod`]).
+    for (i, item) in ins.iter().enumerate().skip(4) {
+        if item.op == OpCode::UnpackSequence
+            && item.arg == 2
+            && ins[i - 1].op == OpCode::Call
+            && ins[i - 1].arg == 2
+            && !targets.contains(i)
+        {
+            let callee = call_args_start(code, i - 1).and_then(|at| at.checked_sub(2));
+            if callee.is_some_and(|c| {
+                ins[c].op == OpCode::LoadGlobal
+                    && !demote.contains(&ins[c].arg)
+                    && plan.globals.get(&ins[c].arg)
+                        == Some(&ResolvedGlobal::PureBuiltin(PureFn::DivMod))
+            }) {
+                plan.nop.insert(i);
+            }
+        }
+    }
+
     // Burnable globals: every LOAD_GLOBAL that is not a recognized range
     // callee must resolve to a scalar constant or a callable Python
     // function (RFC 0059 WS3), and needs an identity guard either way.
@@ -2798,8 +2986,15 @@ fn plan_rewrite(
     // identity-guarded object-lane pin (the obj-global probe assigns
     // the token and grades the lane); only a name that doesn't resolve
     // at all still disqualifies the frame.
+    let raises: Vec<(usize, usize)> = (0..ins.len())
+        .filter_map(|pc| Some((raise_start(code, pc)?, pc)))
+        .collect();
     for (i, item) in ins.iter().enumerate() {
         if !matches!(item.op, OpCode::LoadGlobal) || plan.nop.contains(&i) {
+            continue;
+        }
+        // (Native code stops before a `raise` statement's own loads.)
+        if raises.iter().any(|&(from, to)| (from..to).contains(&i)) {
             continue;
         }
         let resolved = plan.globals[&item.arg];
@@ -2809,7 +3004,16 @@ fn plan_rewrite(
         // value is then plain, and a `CALL` on it dispatches through
         // the opaque-call lane.
         match resolved {
-            _ if demote.contains(&item.arg) => {
+            // (So does a typed builtin that is ever a value rather than
+            // the callee of a plain call: `isinstance(x, int)`.)
+            _ if demote.contains(&item.arg)
+                || (matches!(resolved, ResolvedGlobal::PureBuiltin(_))
+                    && ins.iter().enumerate().any(|(k, other)| {
+                        other.op == OpCode::LoadGlobal
+                            && other.arg == item.arg
+                            && ins.get(k + 1).is_none_or(|n| n.op != OpCode::PushNull)
+                    })) =>
+            {
                 let name = &code.names[item.arg as usize];
                 let Some((token, lane)) = obj_global(name) else {
                     FAIL_PC.with(|c| c.set(Some(i)));
@@ -2828,6 +3032,7 @@ fn plan_rewrite(
             | ResolvedGlobal::ConstBool(_)
             | ResolvedGlobal::LenBuiltin
             | ResolvedGlobal::MathGlobal(_)
+            | ResolvedGlobal::PureBuiltin(_)
             | ResolvedGlobal::PyFunc { .. }
             | ResolvedGlobal::MathModule => {
                 let name = &code.names[item.arg as usize];
@@ -2889,15 +3094,15 @@ fn plan_rewrite(
 /// Recognize the counted-`range` prefix of the `FOR_ITER` at `i`
 /// (RFC 0058 WS4): `LOAD_GLOBAL <range>, PUSH_NULL, k simple args,
 /// CALL k, GET_ITER`, with no jump landing inside the prefix or on the
-/// fused store. Returns `(callee pc, push_null pc, erased step pc,
-/// bound pops)` on a match, `None` when the shape doesn't apply (the
+/// fused store. Returns `(callee pc, push_null pc, constant step, its
+/// erased pc, bound pops)` on a match, `None` when the shape doesn't apply (the
 /// caller then tries the list-loop shape).
 fn range_prefix(
     code: &CodeObject,
     plan: &Plan,
     targets: &JumpTargets,
     i: usize,
-) -> Option<(usize, usize, Option<usize>, u8)> {
+) -> Option<(usize, usize, Option<i64>, Option<usize>, u8)> {
     let ins = &code.instructions;
     if i < 2 || !matches!(ins[i - 1].op, OpCode::GetIter) || !matches!(ins[i - 2].op, OpCode::Call)
     {
@@ -2932,25 +3137,29 @@ fn range_prefix(
     if args_start < 2 {
         return None;
     }
-    // An explicit step is only allowed as the constant 1; it is erased
-    // so the call effectively becomes `range(start, stop)`.
+    // A constant step is erased, so the call effectively becomes
+    // `range(start, stop)`; any other is a third bound.
     let mut pops = k as u8;
     let mut step_nop = None;
+    let mut step = Some(1);
     if k == 3 {
         let step_pc = i - 3;
-        let step_is_one = match ins[step_pc].op {
-            OpCode::LoadSmallInt => ins[step_pc].arg == 1,
-            OpCode::LoadConst => matches!(
-                code.constants.get(ins[step_pc].arg as usize),
-                Some(Constant::Int(1))
-            ),
-            _ => false,
+        step = match ins[step_pc].op {
+            OpCode::LoadSmallInt => Some(i64::from(ins[step_pc].arg)),
+            OpCode::LoadConst => match code.constants.get(ins[step_pc].arg as usize) {
+                Some(Constant::Int(k)) => Some(*k),
+                _ => return None,
+            },
+            _ => None,
         };
-        if !step_is_one {
+        if step == Some(0) {
             return None;
         }
-        step_nop = Some(step_pc);
-        pops = 2;
+        // (The constant is a whole bound: nothing before it needs it.)
+        if step.is_some() {
+            step_nop = Some(step_pc);
+            pops = 2;
+        }
     }
     let push_null = args_start - 1;
     if !matches!(ins[push_null].op, OpCode::PushNull) {
@@ -2969,7 +3178,122 @@ fn range_prefix(
     if targets.any_in(callee + 1, i + 1, i) {
         return None;
     }
-    Some((callee, push_null, step_nop, pops))
+    Some((callee, push_null, step, step_nop, pops))
+}
+
+/// Where the arguments of the `CALL` at `call` start, walking back over
+/// the instructions [`bound_expr_effect`] knows, slices, and any constant;
+/// `None` for anything else among them.
+fn call_args_start(code: &CodeObject, call: usize) -> Option<usize> {
+    let ins = &code.instructions;
+    let effect = |x: weavepy_compiler::Instruction| match x.op {
+        OpCode::BinarySlice => Some(-2),
+        OpCode::LoadConst => Some(1),
+        _ => bound_expr_effect(code, x),
+    };
+    let argc = ins[call].arg as i32;
+    let mut acc = 0;
+    let mut at = call;
+    while acc != argc {
+        at = at.checked_sub(1)?;
+        acc += effect(ins[at])?;
+    }
+    let mut depth = 0;
+    for &arg in &ins[at..call] {
+        depth += effect(arg)?;
+        if depth <= 0 {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// Recognize `for a, b in zip(xs, ys):` and `for i, x in enumerate(xs):`
+/// at the `FOR_ITER` at `i`: the callee canonical and not demoted, the
+/// arguments any expressions of the kinds [`bound_expr_effect`] knows and
+/// slices, the targets distinct locals, and no jump into any of it but the
+/// header. Returns the loop (its slots yet to be numbered), the callee's
+/// load pc and the erased constant start's, if there is one.
+fn adapter_prefix(
+    code: &CodeObject,
+    plan: &Plan,
+    demote: &HashSet<u32>,
+    targets: &JumpTargets,
+    i: usize,
+) -> Option<(AdapterLoop, usize, Option<usize>)> {
+    let ins = &code.instructions;
+    if i < 5
+        || ins[i - 1].op != OpCode::GetIter
+        || ins[i - 2].op != OpCode::Call
+        || ins.get(i + 1)?.op != OpCode::UnpackSequence
+    {
+        return None;
+    }
+    let width = ins[i + 1].arg as usize;
+    if !(2..=MAX_ZIP).contains(&width) {
+        return None;
+    }
+    let mut vars = [u32::MAX; MAX_ZIP];
+    for (k, var) in vars.iter_mut().enumerate().take(width) {
+        let store = ins.get(i + 2 + k)?;
+        if store.op != OpCode::StoreFast {
+            return None;
+        }
+        *var = store.arg;
+    }
+    if (1..width).any(|k| vars[..k].contains(&vars[k])) {
+        return None;
+    }
+    let argc = ins[i - 2].arg as i32;
+    let at = call_args_start(code, i - 2)?;
+    let callee = at.checked_sub(2)?;
+    if ins[callee].op != OpCode::LoadGlobal
+        || ins[callee + 1].op != OpCode::PushNull
+        || demote.contains(&ins[callee].arg)
+        || targets.any_in(callee + 1, i + 1 + width, i)
+    {
+        return None;
+    }
+    let name = ins[callee].arg;
+    let (kind, count_slot, var_slots, start_pc) = match (plan.globals.get(&name)?, argc) {
+        (ResolvedGlobal::ZipBuiltin, 2..) if argc as usize == width => {
+            (AdapterKind::Zip(width as u8), None, vars, None)
+        }
+        (ResolvedGlobal::EnumerateBuiltin, 1 | 2) if width == 2 => {
+            let (start, start_pc) = if argc == 1 {
+                (0, None)
+            } else {
+                let x = ins[i - 3];
+                let start = match x.op {
+                    OpCode::LoadSmallInt => i64::from(x.arg),
+                    OpCode::LoadConst => match code.constants.get(x.arg as usize)? {
+                        // (Far from where the count could overflow.)
+                        Constant::Int(v) if v.unsigned_abs() < 1 << 40 => *v,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                (start, Some(i - 3))
+            };
+            let mut elem = [u32::MAX; MAX_ZIP];
+            elem[0] = vars[1];
+            (
+                AdapterKind::Enumerate { start },
+                Some(vars[0]),
+                elem,
+                start_pc,
+            )
+        }
+        _ => return None,
+    };
+    let shape = AdapterLoop {
+        kind,
+        name,
+        seq_slot: 0,
+        var_slots,
+        count_slot,
+    };
+    Some((shape, callee, start_pc))
 }
 
 /// The stack effect (pushes less pops) of an instruction a counted
@@ -3324,6 +3648,8 @@ fn entry_unassigned_reads(blocks: &[TBlock], entry: BlockId) -> Vec<u32> {
                 _ => {}
             }
         }
+        // (What a `ForLists` defines on its body edge, the first.)
+        let mut more: Vec<u32> = Vec::new();
         // (successor, extra defs on that edge)
         let succs: [Option<(BlockId, [Option<u32>; 2])>; 2] = match blocks[b].term {
             TTerm::Jump(t) => [Some((t, [None, None])), None],
@@ -3359,6 +3685,20 @@ fn entry_unassigned_reads(blocks: &[TBlock], entry: BlockId) -> Vec<u32> {
                 Some((body, [Some(var_slot), None])),
                 Some((exit, [None, None])),
             ],
+            TTerm::ForLists {
+                n,
+                var_slots,
+                count,
+                body,
+                exit,
+                ..
+            } => {
+                for &v in &var_slots[..usize::from(n)] {
+                    more.push(v);
+                }
+                more.extend(count.map(|c| c.0));
+                [Some((body, [None, None])), Some((exit, [None, None]))]
+            }
             // RFC 0074 WS3 — the pair loop defines both variables on
             // its body edge.
             TTerm::ForIterPair {
@@ -3375,9 +3715,10 @@ fn entry_unassigned_reads(blocks: &[TBlock], entry: BlockId) -> Vec<u32> {
                 [None, None]
             }
         };
-        for (t, extra) in succs.into_iter().flatten() {
+        for (edge, (t, extra)) in succs.into_iter().flatten().enumerate() {
             let mut out = cur.clone();
-            for v in extra.into_iter().flatten() {
+            let more = if edge == 0 { &more[..] } else { &[] };
+            for v in extra.into_iter().flatten().chain(more.iter().copied()) {
                 out.insert(v);
             }
             let changed = match &mut ins[t] {
@@ -3407,26 +3748,6 @@ fn entry_unassigned_reads(blocks: &[TBlock], entry: BlockId) -> Vec<u32> {
 /// DFS over the terminator edges of every block (all compiled blocks
 /// are reachable by construction).
 fn has_native_cycle(blocks: &[TBlock]) -> bool {
-    fn succs(term: &TTerm) -> [Option<BlockId>; 2] {
-        match term {
-            TTerm::Jump(b) => [Some(*b), None],
-            TTerm::BranchFalse {
-                target,
-                fallthrough,
-            }
-            | TTerm::BranchTrue {
-                target,
-                fallthrough,
-            } => [Some(*target), Some(*fallthrough)],
-            TTerm::ForRange { body, exit, .. }
-            | TTerm::ForList { body, exit, .. }
-            | TTerm::ForIter { body, exit, .. }
-            | TTerm::ForIterPair { body, exit, .. } => [Some(*body), Some(*exit)],
-            TTerm::Return | TTerm::ReturnNone | TTerm::Yield { .. } | TTerm::Deopt { .. } => {
-                [None, None]
-            }
-        }
-    }
     // 0 = unvisited, 1 = on the DFS stack, 2 = done.
     let mut color = vec![0u8; blocks.len()];
     for start in 0..blocks.len() {
@@ -3437,7 +3758,7 @@ fn has_native_cycle(blocks: &[TBlock]) -> bool {
         let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
         color[start] = 1;
         while let Some(&(b, next)) = stack.last() {
-            let ss = succs(&blocks[b].term);
+            let ss = blocks[b].term.successors();
             if next >= ss.len() {
                 color[b] = 2;
                 stack.pop();
@@ -3713,6 +4034,8 @@ enum MarkKind {
     /// A `math` intrinsic bound to a global (see
     /// [`ResolvedGlobal::MathGlobal`]); spans like `Len`.
     MathGlobal(MathFunc),
+    /// A builtin with typed forms (see [`PureFn`]); spans like `Len`.
+    Pure(PureFn),
 }
 
 /// A `LOAD_GLOBAL`-resolved Python callee riding the *abstract* stack
@@ -3773,6 +4096,9 @@ struct CtorState {
     /// captured (when the iterable was a direct local load), so the
     /// loop header can bind the loop variable's element provenance.
     iter_src: HashMap<u32, u32>,
+    /// Synthetic seq slot → the kind of container the loop steps, when it
+    /// isn't a list (the slot then rides the object lane).
+    buf_iter: HashMap<u32, BufKind>,
     /// RFC 0073 WS2 — synthetic seq slot → the trained *key lane* of
     /// a dict iterable (`for k in d:`). The loop rides the opaque-
     /// iterator machinery over a materialized `DictKeys` iterator;
@@ -3961,6 +4287,8 @@ struct SE {
     /// carries this hint: each operand is guarded exactly like the
     /// integral-peer case, so a miss resumes at the operation itself.
     num_hint: bool,
+    /// The name index of the obj-global the value was loaded from.
+    global: Option<u32>,
 }
 
 impl SE {
@@ -3981,6 +4309,7 @@ impl SE {
             elem_of: None,
             str_method: None,
             num_hint: false,
+            global: None,
         }
     }
 
@@ -4287,6 +4616,32 @@ fn infer_block(
             // helper re-validates each element and a lane surprise
             // deopts with the element preserved; a body that needs a
             // different lane conflicts here and stays interpreted.
+            if let Some(ad) = plan.adapters.get(&last) {
+                if let Some(count) = ad.count_slot {
+                    set_local(local_types, count, JitType::Int, changed)?;
+                }
+                for k in 0..ad.kind.lists() {
+                    let slot = AdapterKind::list_slot(ad.seq_slot, k);
+                    let Some(lane) = local_types.get(slot as usize).copied().flatten() else {
+                        continue;
+                    };
+                    let elem = ctor
+                        .buf_iter
+                        .get(&slot)
+                        .map(|k| k.elem())
+                        .or_else(|| lane.elem_lane())
+                        .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
+                    let var = ad.var_slots[k as usize];
+                    if elem == JitType::Obj {
+                        if let Some(&src) = ctor.iter_src.get(&slot) {
+                            if src != var {
+                                ctor.elems.entry(var).or_insert(src);
+                            }
+                        }
+                    }
+                    set_local(local_types, var, elem, changed)?;
+                }
+            }
             if let Some(&(seq_slot, _idx, var)) = plan.iter_headers.get(&last) {
                 if let Some(lane) = local_types.get(seq_slot as usize).copied().flatten() {
                     if let Some(&var2) = plan.pair_headers.get(&last) {
@@ -4313,6 +4668,8 @@ fn infer_block(
                             .unwrap_or_else(|| (settled(var), settled(var2)));
                         set_local(local_types, var, e1, changed)?;
                         set_local(local_types, var2, e2, changed)?;
+                    } else if let Some(kind) = ctor.buf_iter.get(&seq_slot) {
+                        set_local(local_types, var, kind.elem(), changed)?;
                     } else if lane == JitType::Obj {
                         // RFC 0073 WS2 — a dict-keys loop's variable
                         // wears the trained key lane; other opaque
@@ -4647,6 +5004,9 @@ fn step_abstract(
         }
         set_local(local_types, cur, JitType::Int, changed)?;
         set_local(local_types, stop, JitType::Int, changed)?;
+        if pops == 3 {
+            set_local(local_types, stop + 1, JitType::Int, changed)?;
+        }
         return Ok(());
     }
     if let Some(&(pops, _)) = plan.list_range.get(&i) {
@@ -4704,6 +5064,48 @@ fn step_abstract(
                 .get_iter
                 .get(&i)
                 .ok_or(JitVerdict::UnsupportedOpcode("GET_ITER (unplanned)"))?;
+            if let Some(ad) = plan.adapters.get(&(i + 1)) {
+                for k in (0..ad.kind.lists()).rev() {
+                    let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
+                    let other = JitVerdict::CalleeEscapes(ad.name);
+                    if !v.is_plain() {
+                        return Err(other);
+                    }
+                    let slot = AdapterKind::list_slot(seq_slot, k);
+                    if let Some(kind) = steppable(code, &v, probes) {
+                        settle_buf(&v, kind, local_types, changed)?;
+                        set_local(local_types, slot, JitType::Obj, changed)?;
+                        ctor.buf_iter.insert(slot, kind);
+                        continue;
+                    }
+                    if v.ty.is_representable() && !v.ty.is_list() {
+                        return Err(other);
+                    }
+                    let lane = if v.ty.is_list() {
+                        v.ty
+                    } else {
+                        let elem = match resolve_list_container(&v, local_types, changed, probes) {
+                            Ok(elem) => elem,
+                            Err(_) => return Err(other),
+                        };
+                        let Some(elem) = elem else {
+                            // A local that holds something else, or one a
+                            // later iteration may type.
+                            if v.src.is_some_and(|s| (probes.obj)(s)) {
+                                return Err(other);
+                            }
+                            continue;
+                        };
+                        JitType::list_of(elem).ok_or(other)?
+                    };
+                    if let Some(src) = v.src {
+                        ctor.iter_src.entry(slot).or_insert(src);
+                    }
+                    set_local(local_types, slot, lane, changed)?;
+                }
+                set_local(local_types, idx_slot, JitType::Int, changed)?;
+                return Ok(());
+            }
             let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
             if !v.is_plain() {
                 return Err(JitVerdict::UnsupportedOpcode("GET_ITER (marker operand)"));
@@ -4802,6 +5204,15 @@ fn step_abstract(
                 set_local(local_types, seq_slot, JitType::Obj, changed)?;
                 return Ok(());
             }
+            // A buffer, or a tuple of numbers: stepped by an index, as a
+            // list is.
+            if let Some(kind) = steppable(code, &v, probes) {
+                settle_buf(&v, kind, local_types, changed)?;
+                set_local(local_types, seq_slot, JitType::Obj, changed)?;
+                set_local(local_types, idx_slot, JitType::Int, changed)?;
+                ctor.buf_iter.insert(seq_slot, kind);
+                return Ok(());
+            }
             // RFC 0071 WS4 — an object-lane iterable takes the
             // *opaque-iterator* path: the seq slot wears `Obj` (the
             // runtime capture verifies `iter(x) is x` and deopts
@@ -4897,7 +5308,10 @@ fn step_abstract(
             // graded lane (an identity-guarded pin at runtime); a
             // callee use flows into the opaque-call lane at `CALL`.
             if let Some(&(_token, lane)) = plan.obj_globals.get(&ins.arg) {
-                stack.push(SE::known(lane));
+                stack.push(SE {
+                    global: Some(ins.arg),
+                    ..SE::known(lane)
+                });
                 return Ok(());
             }
             let ty = match plan.globals.get(&ins.arg) {
@@ -4940,7 +5354,24 @@ fn step_abstract(
                             arg_count: 1,
                             min_args: 1,
                             is_self: false,
-                            ret: Some(JitType::Float),
+                            ret: Some(func.ret()),
+                            ctor: false,
+                            load_pc: i as u32,
+                            interp_depth: 0,
+                        }),
+                        ..SE::known(JitType::Unknown)
+                    });
+                    return Ok(());
+                }
+                Some(&ResolvedGlobal::PureBuiltin(func)) => {
+                    stack.push(SE {
+                        callee: Some(CalleeMark {
+                            kind: MarkKind::Pure(func),
+                            token: ins.arg,
+                            arg_count: 4,
+                            min_args: 1,
+                            is_self: false,
+                            ret: None,
                             ctor: false,
                             load_pc: i as u32,
                             interp_depth: 0,
@@ -5140,14 +5571,16 @@ fn step_abstract(
             let (a, b) = resolve_pair(a, b, local_types, changed);
             // Two native container elements (`q[0] + q[-1]`): both
             // operands are guarded as integers at emission.
-            let res = if hinted && a.ty == JitType::Obj && b.ty == JitType::Obj {
+            let res = if repeats_buffer(code, i, &a, &b, probes) {
+                JitType::Obj
+            } else if hinted && a.ty == JitType::Obj && b.ty == JitType::Obj {
                 bin_result_type(kind, JitType::Int, JitType::Int)?
             } else {
                 match bin_result_type(kind, a.ty, b.ty) {
                     Ok(t) => t,
                     // No typed lane: the interpreter's own dispatch runs it
                     // (`TOp::DynBinary`), producing an object.
-                    Err(_) if dyn_op_ok(a.ty, b.ty) => JitType::Obj,
+                    Err(_) if dyn_op_ok(a.ty, b.ty) => dyn_binary_lane(kind, a.ty, b.ty),
                     Err(e) => return Err(e),
                 }
             };
@@ -5554,7 +5987,26 @@ fn step_abstract(
             // RFC 0069 WS2 — a burned-in math intrinsic: one operand,
             // `float` (an integral operand promotes with the guarded
             // exact-range conversion, like mixed arithmetic).
-            if let MarkKind::Math(_) | MarkKind::MathGlobal(_) = mark.kind {
+            if let MarkKind::Pure(func) = mark.kind {
+                if args.iter().any(|a| !a.ty.is_representable()) {
+                    // (Transient, as an intrinsic's operand is.)
+                    stack.push(SE::known(JitType::Unknown));
+                    return Ok(());
+                }
+                let lanes: Vec<JitType> = args.iter().rev().map(|a| a.ty).collect();
+                let Some(ty) = func.ret(&lanes) else {
+                    return Err(escape_verdict(code, &[&f], "builtin (operand lanes)"));
+                };
+                if func == PureFn::DivMod {
+                    if !plan.nop.contains(&(i + 1)) {
+                        return Err(escape_verdict(code, &[&f], "divmod (its tuple)"));
+                    }
+                    stack.push(SE::known(ty));
+                }
+                stack.push(SE::known(ty));
+                return Ok(());
+            }
+            if let MarkKind::Math(func) | MarkKind::MathGlobal(func) = mark.kind {
                 if argc != 1 {
                     return Err(JitVerdict::UnsupportedOpcode("math (arity)"));
                 }
@@ -5569,7 +6021,7 @@ fn step_abstract(
                 // Untyped-with-src stays transient: the operand could
                 // legitimately be int or float, so nothing is pinned
                 // here; emission bails if it never resolves.
-                stack.push(SE::known(JitType::Float));
+                stack.push(SE::known(func.ret()));
                 return Ok(());
             }
             // Positional arity within the defaults window (RFC 0069
@@ -5596,6 +6048,8 @@ fn step_abstract(
                             let lty = JitType::list_of(elem)
                                 .ok_or(JitVerdict::UnsupportedOpcode("len (elem lane)"))?;
                             set_local(local_types, slot, lty, changed)?;
+                        } else if let Some(kind) = buf_container(code, arg, probes) {
+                            settle_buf(arg, kind, local_types, changed)?;
                         } else if (probes.dict)(slot).is_some() {
                             // RFC 0073 WS2 — `len(d)` on an exact dict.
                             set_local(local_types, slot, JitType::Dict, changed)?;
@@ -5789,6 +6243,17 @@ fn step_abstract(
                 }
                 stack.push(SE::known(pv));
                 return Ok(());
+            }
+            // The numbers of a buffer or tuple, read directly.
+            if matches!(idx.ty, JitType::Int | JitType::Obj | JitType::Unknown) {
+                if let Some(kind) = buf_container(code, &cont, probes) {
+                    if !idx.ty.is_representable() {
+                        check_subscr_index(&idx, local_types, changed)?;
+                    }
+                    settle_buf(&cont, kind, local_types, changed)?;
+                    stack.push(SE::known(kind.elem()));
+                    return Ok(());
+                }
             }
             // An index on another lane than `int` (an object guarded as an
             // `int` for a sequence, or anything else for the generic
@@ -6154,6 +6619,18 @@ fn step_abstract(
                 check_dict_key(&idx, pk, local_types, changed)?;
                 return Ok(());
             }
+            if matches!(idx.ty, JitType::Int | JitType::Obj | JitType::Unknown) {
+                if let Some(kind) = buf_container(code, &cont, probes).filter(|k| k.writable()) {
+                    if !idx.ty.is_representable() {
+                        check_subscr_index(&idx, local_types, changed)?;
+                    }
+                    settle_buf(&cont, kind, local_types, changed)?;
+                    if let (JitType::Unknown, Some(slot)) = (val.ty, val.src) {
+                        set_local(local_types, slot, kind.elem(), changed)?;
+                    }
+                    return Ok(());
+                }
+            }
             if idx.ty.is_representable() && idx.ty != JitType::Int {
                 let list_elem = if idx.ty == JitType::Obj && !cont.ty.is_representable() {
                     resolve_list_container(&cont, local_types, changed, probes).unwrap_or(None)
@@ -6447,7 +6924,7 @@ fn infer_math_load(
             arg_count: 1,
             min_args: 1,
             is_self: false,
-            ret: Some(JitType::Float),
+            ret: Some(func.ret()),
             ctor: false,
             load_pc,
             interp_depth: 0,
@@ -6501,7 +6978,7 @@ fn emit_math_load(
             arg_count: 1,
             min_args: 1,
             is_self: false,
-            ret: Some(JitType::Float),
+            ret: Some(func.ret()),
             ctor: false,
             load_pc,
             interp_depth,
@@ -6580,7 +7057,7 @@ fn infer_load_attr(
     };
     let names = probes.paths.names(path);
     let probed = match (probes.attr)(slot, &names, name, false) {
-        Some(l) if l != JitType::Unknown => Some(l),
+        Some(l) if l != JitType::Unknown => Some(loaded_lane(code, i, l)),
         _ => None,
     };
     let lane = match probed {
@@ -6644,6 +7121,63 @@ fn infer_load_attr(
         ..SE::known(lane)
     });
     Ok(())
+}
+
+/// The lane an attribute load at `i` gives a value the probe found on
+/// `lane`: a list keeps its own only where a typed access is what uses it
+/// (see [`container_use`]), and is any object elsewhere.
+fn loaded_lane(code: &CodeObject, i: usize, lane: JitType) -> JitType {
+    if lane.is_list() && !container_use(code, i) {
+        JitType::Obj
+    } else {
+        lane
+    }
+}
+
+/// Whether what the instruction at `i` loads is used as a container right
+/// after: indexed, stored into, iterated, appended to, measured, or put in
+/// a local.
+fn container_use(code: &CodeObject, i: usize) -> bool {
+    let ins = &code.instructions;
+    // How many values stand over the loaded one, itself counted.
+    let mut depth = 1i32;
+    for (q, &x) in ins.iter().enumerate().skip(i + 1).take(24) {
+        match x.op {
+            OpCode::Nop => continue,
+            OpCode::GetIter | OpCode::StoreFast if depth == 1 => return true,
+            // (`self.xs[i] += v` copies the list and the index.)
+            OpCode::CopyTop if depth == 2 && x.arg == 2 => return true,
+            OpCode::BinarySubscr | OpCode::StoreSubscr if depth == 2 => return true,
+            OpCode::LoadAttr | OpCode::LoadMethodAttr if depth == 1 => {
+                return code
+                    .names
+                    .get(x.arg as usize)
+                    .is_some_and(|n| n == "append");
+            }
+            OpCode::Call if depth == 1 => {
+                // `len(self.xs)`: the callee and its null under the one
+                // argument, whose load is an attribute's of a local.
+                return x.arg == 1
+                    && q == i + 1
+                    && i >= 3
+                    && ins[i - 2].op == OpCode::PushNull
+                    && ins[i - 3].op == OpCode::LoadGlobal
+                    && code
+                        .names
+                        .get(ins[i - 3].arg as usize)
+                        .is_some_and(|n| n == "len");
+            }
+            _ => {}
+        }
+        match bound_expr_effect(code, x) {
+            Some(effect) => depth += effect,
+            None => return false,
+        }
+        if depth < 1 {
+            return false;
+        }
+    }
+    false
 }
 
 /// A generic list can box native scalars on append. Typed lists keep
@@ -6845,6 +7379,99 @@ fn defer_method_guard(stmts: &mut [TStmt], load_pc: u32) -> bool {
     false
 }
 
+/// How a container operand of `code` holds its items, when compiled code
+/// can index it directly (see [`Probes::buf`]).
+///
+/// A tuple's numbers are a property of the value, not of its type, so one
+/// in a local counts only where nothing in a loop assigns the local: a
+/// `for row in rows:` over rows of ints and floats would leave compiled
+/// code at every other row.
+fn buf_container(code: &CodeObject, cont: &SE, probes: &mut Probes<'_>) -> Option<BufKind> {
+    if cont.ty == JitType::Bytes {
+        return Some(BufKind::Bytes);
+    }
+    if !matches!(cont.ty, JitType::Obj | JitType::Unknown) {
+        return None;
+    }
+    if let Some(name) = cont.global {
+        return (probes.buf)(PY_CALLEE_GLOBAL | name, &[]);
+    }
+    let (slot, path) = obj_recv_ref(cont.ty, cont.src, cont.path, probes.paths)?;
+    let names = probes.paths.names(path);
+    let kind = (probes.buf)(slot, &names)?;
+    if kind.is_tuple() && assigned_in_loop(code, slot) {
+        return None;
+    }
+    Some(kind)
+}
+
+/// [`buf_container`] of what a loop is about to step.
+fn steppable(code: &CodeObject, v: &SE, probes: &mut Probes<'_>) -> Option<BufKind> {
+    buf_container(code, v, probes).filter(|k| k.steps())
+}
+
+/// Whether an instruction inside a loop of `code` stores local `slot`.
+fn assigned_in_loop(code: &CodeObject, slot: u32) -> bool {
+    let ins = &code.instructions;
+    ins.iter().enumerate().any(|(i, x)| {
+        x.op == OpCode::StoreFast
+            && x.arg == slot
+            && ins.iter().enumerate().skip(i).any(|(j, back)| {
+                back.op == OpCode::JumpBackward
+                    && backward_target(j, back.arg).is_some_and(|to| to <= i)
+            })
+    })
+}
+
+/// An emission-time operand's lane and where it's from, as inference has
+/// them.
+fn se_of(cont: &ESlot) -> SE {
+    SE {
+        src: cont.src,
+        path: cont.path,
+        global: cont.global,
+        ..SE::known(cont.ty)
+    }
+}
+
+/// [`buf_container`] of an emission-time operand, and where it's from.
+fn buf_operand(
+    code: &CodeObject,
+    plan: &Plan,
+    cont: &ESlot,
+    probes: &mut Probes<'_>,
+) -> Option<(BufKind, BufSrc)> {
+    let kind = buf_container(code, &se_of(cont), probes)?;
+    let src = match (cont.global, cont.path, cont.src) {
+        (Some(name), ..) => plan
+            .obj_globals
+            .get(&name)
+            .map_or(BufSrc::Other, |&(token, _)| BufSrc::Global(token)),
+        (None, None, Some(slot)) => BufSrc::Local(slot),
+        _ => BufSrc::Other,
+    };
+    Some((kind, src))
+}
+
+/// Type the untyped local a [`buf_container`] operand came from.
+fn settle_buf(
+    cont: &SE,
+    kind: BufKind,
+    local_types: &mut [Option<JitType>],
+    changed: &mut bool,
+) -> Result<(), JitVerdict> {
+    if let (JitType::Unknown, None, None, Some(slot)) = (cont.ty, cont.path, cont.global, cont.src)
+    {
+        let lane = if kind == BufKind::Bytes {
+            JitType::Bytes
+        } else {
+            JitType::Obj
+        };
+        set_local(local_types, slot, lane, changed)?;
+    }
+    Ok(())
+}
+
 /// The burned `__getitem__` resolution for a subscript container on the
 /// object lane (or an untyped local): the root local and the embedder's
 /// method probe, when the class resolves the dunder to a native leaf
@@ -6905,6 +7532,37 @@ fn fuse_float_result(stmts: &mut [TStmt], pc: u32) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// Whether `a op b` at `i`, an object by an integer, isn't a number's
+/// arithmetic after all: the object is a buffer now, or the local the
+/// result goes into holds one (`buf = self.pad * n`).
+fn repeats_buffer(code: &CodeObject, i: usize, a: &SE, b: &SE, probes: &mut Probes<'_>) -> bool {
+    let object = match integer_operand_guard(a.ty, b.ty) {
+        Some(0) => b,
+        Some(_) => a,
+        None => return false,
+    };
+    buf_container(code, object, probes).is_some()
+        || code
+            .instructions
+            .get(i + 1)
+            .is_some_and(|x| x.op == OpCode::StoreFast && (probes.buf)(x.arg, &[]).is_some())
+}
+
+/// The lane of a [`TOp::DynBinary`]'s result: an object, but for the
+/// operators whose operands' lanes settle its type.
+fn dyn_binary_lane(kind: ArithKind, a: JitType, b: JitType) -> JitType {
+    match (kind, a, b) {
+        (ArithKind::Mul, seq @ (JitType::Bytes | JitType::Str), n)
+        | (ArithKind::Mul, n, seq @ (JitType::Bytes | JitType::Str))
+            if n.is_integral() =>
+        {
+            seq
+        }
+        (ArithKind::Add, JitType::Bytes, JitType::Bytes) => JitType::Bytes,
+        _ => JitType::Obj,
     }
 }
 
@@ -7131,6 +7789,8 @@ struct ESlot {
     str_method: Option<StrMethodMark>,
     /// See [`SE::num_hint`].
     num_hint: bool,
+    /// See [`SE::global`].
+    global: Option<u32>,
 }
 
 impl ESlot {
@@ -7150,6 +7810,7 @@ impl ESlot {
             const_slice: false,
             str_method: None,
             num_hint: false,
+            global: None,
         }
     }
 
@@ -7422,7 +8083,45 @@ fn emit_block(
                 TTerm::ForRange {
                     cur_slot,
                     stop_slot,
+                    step: plan
+                        .loops
+                        .iter()
+                        .find(|l| l.cur_slot == cur_slot)
+                        .map_or(RangeStep::Const(1), |l| l.step),
                     var_slot,
+                    body: compact[&block_succ(b, 0)],
+                    exit: compact[&block_succ(b, 1)],
+                }
+            } else if let Some(ad) = plan.adapters.get(&last) {
+                let lanes = ad
+                    .lanes(local_types)
+                    .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
+                let n = ad.kind.lists();
+                let mut elems = [JitType::Unknown; MAX_ZIP];
+                let mut bufs = [None; MAX_ZIP];
+                for k in 0..n as usize {
+                    let slot = AdapterKind::list_slot(ad.seq_slot, k as u32);
+                    bufs[k] = ctor.buf_iter.get(&slot).copied();
+                    elems[k] = bufs[k]
+                        .map(BufKind::elem)
+                        .or_else(|| lanes[k].elem_lane())
+                        .filter(|e| e.is_representable())
+                        .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
+                }
+                seed_entry(emit_entries, block_succ(b, 0), &stack);
+                seed_entry(emit_entries, block_succ(b, 1), &stack);
+                let start = match ad.kind {
+                    AdapterKind::Enumerate { start } => start,
+                    _ => 0,
+                };
+                TTerm::ForLists {
+                    seq_slot: ad.seq_slot,
+                    n: n as u8,
+                    var_slots: ad.var_slots,
+                    elems,
+                    bufs,
+                    count: ad.count_slot.map(|slot| (slot, start)),
+                    pc: last as u32,
                     body: compact[&block_succ(b, 0)],
                     exit: compact[&block_succ(b, 1)],
                 }
@@ -7440,7 +8139,8 @@ fn emit_block(
                     .ok_or(JitVerdict::TypeUnknown)?;
                 seed_entry(emit_entries, block_succ(b, 0), &stack);
                 seed_entry(emit_entries, block_succ(b, 1), &stack);
-                if lane == JitType::Obj {
+                let buf = ctor.buf_iter.get(&seq_slot).copied();
+                if lane == JitType::Obj && buf.is_none() {
                     let elem = local_types
                         .get(var_slot as usize)
                         .copied()
@@ -7480,14 +8180,15 @@ fn emit_block(
                         }
                     }
                 } else {
-                    let elem = lane.elem_lane().ok_or(JitVerdict::UnsupportedOpcode(
-                        "FOR_ITER (unsupported iterable)",
-                    ))?;
+                    let elem = buf.map(BufKind::elem).or_else(|| lane.elem_lane()).ok_or(
+                        JitVerdict::UnsupportedOpcode("FOR_ITER (unsupported iterable)"),
+                    )?;
                     TTerm::ForList {
                         seq_slot,
                         idx_slot,
                         var_slot,
                         elem,
+                        buf,
                         pc: last as u32,
                         body: compact[&block_succ(b, 0)],
                         exit: compact[&block_succ(b, 1)],
@@ -7686,6 +8387,42 @@ fn emit_instr(
     if plan.range_spans.contains_key(&i) {
         range_depths.insert(i, plan.hidden_at(i) + stack.len() as u32);
     }
+    // An `enumerate` or `zip` whose arguments the loop takes: rebuilt while
+    // they're evaluated.
+    if let (OpCode::Call, Some(ad)) = (ins.op, plan.adapters.get(&(i + 2))) {
+        // (Before an erased constant start, which the interpreter then
+        // loads.)
+        let started =
+            matches!(ad.kind, AdapterKind::Enumerate { .. }) && plan.nop.contains(&(i - 1));
+        let pc = pc - u32::from(started);
+        let n = ad.kind.lists();
+        for k in 0..n {
+            let slot = AdapterKind::list_slot(ad.seq_slot, k);
+            if let Some(&kind) = ctor.buf_iter.get(&slot) {
+                let depth = (n - 1 - k) as u8;
+                stmts.push(TStmt {
+                    pc,
+                    op: TOp::GuardBuf { kind, depth },
+                });
+            }
+        }
+        let callee = plan
+            .range_spans
+            .iter()
+            .find(|&(_, &call)| call == i)
+            .map(|(&callee, _)| callee)
+            .ok_or(JitVerdict::UnsupportedOpcode("CALL (adapter span)"))?;
+        let interp_depth = range_depths
+            .get(&callee)
+            .copied()
+            .ok_or(JitVerdict::UnsupportedOpcode("CALL (adapter span)"))?;
+        len_spans.push(CalleeSpanMeta {
+            token: code.instructions[callee].arg,
+            live_from: callee as u32,
+            live_to: i as u32 + 1,
+            interp_depth,
+        });
+    }
     // RFC 0058 WS4 — rewritten range-loop pcs (RFC 0071 WS4 adds the
     // list-loop fused store, performed by the `ForList` terminator).
     if plan.nop.contains(&i)
@@ -7709,9 +8446,15 @@ fn emit_instr(
         }
         // Stack is [.., start?, stop]; store the bounds into the
         // synthetic slots (one arg seeds `cur` with 0).
+        if pops == 3 {
+            // (Its zero is the `ValueError` the interpreter raises.)
+            push(TOp::GuardNonZero, None, stack, stmts);
+            stack.pop().ok_or(JitVerdict::StackUnderflow)?;
+            push(TOp::StoreLocal(stop_slot + 1), None, stack, stmts);
+        }
         stack.pop().ok_or(JitVerdict::StackUnderflow)?;
         push(TOp::StoreLocal(stop_slot), None, stack, stmts);
-        if pops == 2 {
+        if pops >= 2 {
             stack.pop().ok_or(JitVerdict::StackUnderflow)?;
         } else {
             push(TOp::PushConstInt(0), Some(JitType::Int), stack, stmts);
@@ -7755,6 +8498,40 @@ fn emit_instr(
                 .get_iter
                 .get(&i)
                 .ok_or(JitVerdict::UnsupportedOpcode("GET_ITER (unplanned)"))?;
+            if let Some(ad) = plan.adapters.get(&(i + 1)) {
+                let lanes = ad
+                    .lanes(local_types)
+                    .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
+                for k in (0..ad.kind.lists()).rev() {
+                    let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
+                    let slot = AdapterKind::list_slot(seq_slot, k);
+                    let fits = if ctor.buf_iter.contains_key(&slot) {
+                        matches!(v.ty, JitType::Obj | JitType::Bytes)
+                    } else {
+                        v.ty == lanes[k as usize]
+                    };
+                    if !fits {
+                        return Err(JitVerdict::CalleeEscapes(ad.name));
+                    }
+                    push(TOp::StoreLocal(slot), None, stack, stmts);
+                }
+                push(TOp::PushConstInt(0), Some(JitType::Int), stack, stmts);
+                stack.pop();
+                push(TOp::StoreLocal(idx_slot), None, stack, stmts);
+                return Ok(());
+            }
+            if let Some(&kind) = ctor.buf_iter.get(&seq_slot) {
+                push(TOp::GuardBuf { kind, depth: 0 }, None, stack, stmts);
+                let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
+                if !matches!(v.ty, JitType::Obj | JitType::Bytes) {
+                    return Err(JitVerdict::TypeUnknown);
+                }
+                push(TOp::StoreLocal(seq_slot), None, stack, stmts);
+                push(TOp::PushConstInt(0), Some(JitType::Int), stack, stmts);
+                stack.pop();
+                push(TOp::StoreLocal(idx_slot), None, stack, stmts);
+                return Ok(());
+            }
             // RFC 0071 WS4 — the opaque-iterator capture: the runtime
             // helper verifies `iter(x) is x` (deopting otherwise) and
             // the pin lands in the seq slot; the idx slot is unused.
@@ -7797,6 +8574,9 @@ fn emit_instr(
             // helper).
             if let Some(&(token, lane)) = plan.obj_globals.get(&ins.arg) {
                 push(TOp::PushGlobalObj { token, lane }, Some(lane), stack, stmts);
+                if let Some(top) = stack.last_mut() {
+                    top.global = Some(ins.arg);
+                }
                 return Ok(());
             }
             let (op, ty) = match plan.globals.get(&ins.arg) {
@@ -7846,7 +8626,25 @@ fn emit_instr(
                             arg_count: 1,
                             min_args: 1,
                             is_self: false,
-                            ret: Some(JitType::Float),
+                            ret: Some(func.ret()),
+                            ctor: false,
+                            load_pc: pc,
+                            interp_depth: n_iters + stack.len() as u32,
+                        }),
+                        ..ESlot::val(JitType::Unknown)
+                    });
+                    return Ok(());
+                }
+                Some(&ResolvedGlobal::PureBuiltin(func)) => {
+                    let n_iters = plan.hidden_at(i);
+                    stack.push(ESlot {
+                        callee: Some(CalleeMark {
+                            kind: MarkKind::Pure(func),
+                            token: ins.arg,
+                            arg_count: 4,
+                            min_args: 1,
+                            is_self: false,
+                            ret: None,
                             ctor: false,
                             load_pc: pc,
                             interp_depth: n_iters + stack.len() as u32,
@@ -8040,8 +8838,22 @@ fn emit_instr(
             let kind = bin_kind(ins.arg)?;
             let b_hint = stack.last().is_some_and(|s| s.num_hint);
             let hinted = b_hint || (stack.len() >= 2 && stack[stack.len() - 2].num_hint);
+            let boxed = match stack.as_slice() {
+                [.., a, b] => repeats_buffer(code, i, &se_of(a), &se_of(b), probes),
+                _ => false,
+            };
             let mut b = pop_val(stack)?;
             let mut a = pop_val(stack)?;
+            if boxed {
+                *max_call_args = (*max_call_args).max(2);
+                push(
+                    TOp::DynBinary { arg: ins.arg },
+                    Some(JitType::Obj),
+                    stack,
+                    stmts,
+                );
+                return Ok(());
+            }
             // Two native container elements (see `SE::num_hint`): the top
             // operand is guarded (or its producer fused) like the
             // integral-peer case below, then the lower one at depth 1.
@@ -8152,7 +8964,7 @@ fn emit_instr(
                         *max_call_args = (*max_call_args).max(2);
                         push(
                             TOp::DynBinary { arg: ins.arg },
-                            Some(JitType::Obj),
+                            Some(dyn_binary_lane(kind, a, b)),
                             stack,
                             stmts,
                         );
@@ -8443,6 +9255,7 @@ fn emit_instr(
                     }
                     Err(v) => return Err(v),
                 };
+            let lane = loaded_lane(code, i, lane);
             stack.pop();
             let site = attr_sites.len() as u32;
             // RFC 0073 WS1 (element residue) — an exemplar-resolved
@@ -8464,6 +9277,7 @@ fn emit_instr(
                 self_ctor: self_site,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             });
             push(TOp::AttrGet { site, out: lane }, Some(lane), stack, stmts);
@@ -8471,6 +9285,10 @@ fn emit_instr(
             if lane == JitType::Obj {
                 if let Some(last) = stack.last_mut() {
                     last.path = probes.paths.seg(path, slot, name);
+                    let last = *last;
+                    if container_use(code, i) {
+                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes);
+                    }
                 }
             }
         }
@@ -8683,6 +9501,7 @@ fn emit_instr(
                     }
                     Err(v) => return Err(v),
                 };
+            let lane = loaded_lane(code, i, lane);
             stack.pop();
             let site = attr_sites.len() as u32;
             // RFC 0073 WS1 (element residue) — see the `LOAD_ATTR`
@@ -8702,6 +9521,7 @@ fn emit_instr(
                 self_ctor: self_site,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             });
             push(TOp::AttrGet { site, out: lane }, Some(lane), stack, stmts);
@@ -8709,6 +9529,10 @@ fn emit_instr(
             if lane == JitType::Obj {
                 if let Some(last) = stack.last_mut() {
                     last.path = probes.paths.seg(path, slot, name);
+                    let last = *last;
+                    if container_use(code, i) {
+                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes);
+                    }
                 }
             }
             stack.push(ESlot {
@@ -8857,6 +9681,7 @@ fn emit_instr(
                 self_ctor: None,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             });
             // Native stack order matches the interpreter: value below,
@@ -8873,6 +9698,7 @@ fn emit_instr(
             if stack.len() < argc + 2 {
                 return Err(JitVerdict::StackUnderflow);
             }
+            let measured = stack.last().copied();
             let mut arg_tys: Vec<JitType> = Vec::with_capacity(argc);
             for _ in 0..argc {
                 arg_tys.push(pop_val(stack)?);
@@ -9117,11 +9943,67 @@ fn emit_instr(
             // operand (an integral operand converts exactly — i64 →
             // f64 is correctly rounded for the whole lane, matching
             // the interpreter's conversion).
+            if let MarkKind::Pure(func) = mark.kind {
+                if arg_tys.iter().any(|t| !t.is_representable()) {
+                    return Err(JitVerdict::TypeUnknown);
+                }
+                let lanes: Vec<JitType> = arg_tys.iter().rev().copied().collect();
+                let ret = func
+                    .ret(&lanes)
+                    .ok_or(JitVerdict::UnsupportedOpcode("builtin (operand lanes)"))?;
+                len_spans.push(CalleeSpanMeta {
+                    token: mark.token,
+                    live_from: mark.load_pc,
+                    live_to: pc + 1,
+                    interp_depth: mark.interp_depth,
+                });
+                let float = lanes[0] == JitType::Float;
+                let op = match func {
+                    PureFn::Abs if float => TOp::MathIntrinsic(MathFunc::Fabs),
+                    PureFn::Abs => TOp::IntAbs,
+                    PureFn::Min | PureFn::Max => TOp::MinMax {
+                        max: func == PureFn::Max,
+                        n: lanes.len() as u8,
+                        float,
+                    },
+                    PureFn::Int if float => TOp::FloatToInt(IntRound::Trunc),
+                    PureFn::Round if float => TOp::FloatToInt(IntRound::Nearest),
+                    PureFn::Int | PureFn::Round => TOp::AsInt,
+                    // (`float(x)` of a float is itself.)
+                    PureFn::Float if float => {
+                        stack.push(ESlot::val(ret));
+                        return Ok(());
+                    }
+                    PureFn::Float => TOp::IntToFloatTos { guarded: false },
+                    PureFn::Ord => {
+                        // `ord(s[i])`: no string in between.
+                        if let Some(last) = stmts.last_mut() {
+                            if last.op == TOp::StrGetItem {
+                                last.op = TOp::StrOrdAt;
+                                stack.push(ESlot::val(ret));
+                                return Ok(());
+                            }
+                        }
+                        TOp::StrOrd
+                    }
+                    PureFn::Chr => TOp::StrChr,
+                    PureFn::DivMod => {
+                        push(TOp::IntDivMod, Some(ret), stack, stmts);
+                        stack.push(ESlot::val(ret));
+                        return Ok(());
+                    }
+                };
+                push(op, Some(ret), stack, stmts);
+                return Ok(());
+            }
             if let MarkKind::Math(func) | MarkKind::MathGlobal(func) = mark.kind {
                 if argc != 1 {
                     return Err(JitVerdict::UnsupportedOpcode("math (arity)"));
                 }
-                if arg_tys[0].is_integral() {
+                // An integer's floor or ceiling is itself, however large.
+                let whole = func.ret() == JitType::Int && arg_tys[0].is_integral();
+                if whole {
+                } else if arg_tys[0].is_integral() {
                     stack.push(ESlot::val(arg_tys[0]));
                     push(TOp::IntToFloatTos { guarded: false }, None, stack, stmts);
                     stack.pop();
@@ -9129,11 +10011,15 @@ fn emit_instr(
                     // Guarded as a float, or an exact int converted (the
                     // function's own conversion); a miss resumes at CALL.
                     stack.push(ESlot::val(JitType::Obj));
-                    if !fuse_float_result(stmts, pc) {
+                    if func.ret() == JitType::Int || !fuse_float_result(stmts, pc) {
                         push(
                             TOp::UnboxFloat {
                                 depth: 0,
-                                promote: UNBOX_FLOAT_ARITH,
+                                promote: if func.ret() == JitType::Int {
+                                    UNBOX_FLOAT_EXACT
+                                } else {
+                                    UNBOX_FLOAT_ARITH
+                                },
                             },
                             None,
                             stack,
@@ -9155,7 +10041,12 @@ fn emit_instr(
                 } else {
                     math_spans.push(span);
                 }
-                push(TOp::MathIntrinsic(func), Some(JitType::Float), stack, stmts);
+                let op = if whole {
+                    TOp::AsInt
+                } else {
+                    TOp::MathIntrinsic(func)
+                };
+                push(op, Some(func.ret()), stack, stmts);
                 return Ok(());
             }
             // Positional arity within the defaults window (RFC 0069
@@ -9168,12 +10059,15 @@ fn emit_instr(
             // WS6) — no real call, no deopt-able argument window
             // (only loads can produce a pinned value).
             if mark.kind == MarkKind::Len {
-                let op = if arg_tys[0].is_list() {
+                let buf = measured
+                    .filter(|_| matches!(arg_tys[0], JitType::Obj | JitType::Bytes))
+                    .and_then(|top| buf_operand(code, plan, &top, probes));
+                let op = if let Some((kind, src)) = buf {
+                    TOp::BufLen { kind, src }
+                } else if arg_tys[0].is_list() {
                     TOp::ListLen
                 } else if arg_tys[0] == JitType::Str {
                     TOp::StrLen
-                } else if arg_tys[0] == JitType::Bytes {
-                    TOp::BytesLen
                 } else if arg_tys[0] == JitType::Dict {
                     // RFC 0073 WS2 — `len(d)` on a pinned exact dict.
                     TOp::DictLen
@@ -9888,6 +10782,18 @@ fn emit_instr(
                 return Ok(());
             }
             let mut idx = idx;
+            if matches!(idx, JitType::Int | JitType::Obj) {
+                if let Some((kind, src)) = buf_operand(code, plan, &cont_slot, probes) {
+                    if idx == JitType::Obj {
+                        stack.push(cont_slot);
+                        stack.push(idx_slot);
+                        push(TOp::UnboxInt { depth: 0 }, None, stack, stmts);
+                        stack.truncate(stack.len() - 2);
+                    }
+                    push(TOp::BufGet { kind, src }, Some(kind.elem()), stack, stmts);
+                    return Ok(());
+                }
+            }
             if idx == JitType::Obj && subscr_speculates_int(cont) {
                 // A sequence index is guarded as an exact `int`; a miss
                 // resumes at the subscript with both operands.
@@ -9900,11 +10806,6 @@ fn emit_instr(
             }
             if idx != JitType::Int {
                 dyn_get!();
-            }
-            // RFC 0071 WS6 — `bytes[i]` through the registered helper.
-            if cont == JitType::Bytes {
-                push(TOp::BytesGetItem, Some(JitType::Int), stack, stmts);
-                return Ok(());
             }
             // A native container element (see the inference arm): the
             // site records the burned `__getitem__` resolution under its
@@ -9965,6 +10866,41 @@ fn emit_instr(
             for s in &stack[n - 3..] {
                 if !s.is_plain() {
                     return Err(JitVerdict::UnsupportedOpcode("CALL (callee escapes)"));
+                }
+            }
+            if matches!(idx, JitType::Int | JitType::Obj) {
+                let to = stack[n - 2];
+                if let Some((kind, src)) =
+                    buf_operand(code, plan, &to, probes).filter(|(k, _)| k.writable())
+                {
+                    let fits = val.is_integral()
+                        || val == JitType::Obj
+                        || (val == JitType::Float && kind.elem() == JitType::Float);
+                    if fits {
+                        // (An object index or value is guarded as a number
+                        // first; a miss resumes at the store.)
+                        if idx == JitType::Obj {
+                            push(TOp::UnboxInt { depth: 0 }, None, stack, stmts);
+                        }
+                        if val == JitType::Obj {
+                            push(
+                                if kind.elem() == JitType::Float {
+                                    TOp::UnboxFloat {
+                                        depth: 2,
+                                        promote: UNBOX_FLOAT_EXACT,
+                                    }
+                                } else {
+                                    TOp::UnboxInt { depth: 2 }
+                                },
+                                None,
+                                stack,
+                                stmts,
+                            );
+                        }
+                        stack.truncate(n - 3);
+                        push(TOp::BufSet { kind, src }, None, stack, stmts);
+                        return Ok(());
+                    }
                 }
             }
             if idx == JitType::Obj && cont.is_list() {

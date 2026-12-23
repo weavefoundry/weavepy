@@ -466,7 +466,7 @@ pub(crate) struct Native {
     depths: Box<[i64]>,
     need: usize,
     /// The caches the code addresses.
-    _caches: Caches,
+    caches: Caches,
     /// Where each pc enters (see [`ROUTE_NONE`]): the code addresses it.
     route: Box<[u32]>,
     /// By pc: the instructions of the blocks left to the core loop for
@@ -519,6 +519,142 @@ struct Caches {
     calls: Vec<Box<CallSite>>,
     /// The instance native method calls' sites.
     inst_methods: Vec<Box<InstMethodSite>>,
+    /// The loops tier 2 may take over (see [`LoopHand`]).
+    loops: Vec<Box<LoopHand>>,
+}
+
+/// A loop of this code that tier 2 may run instead: the code's back edges
+/// ask it now and then (each time the GIL countdown runs out at one, so
+/// for nothing in between), and once it has run the loop to advantage,
+/// each entry of the loop goes to it after one iteration.
+///
+/// Which of the two compilers takes a function is settled early, on the
+/// first loops that get hot: one that starts by building its tables, with
+/// loops tier 2 has no lanes for, and then runs a numeric kernel over them
+/// was the frame JIT's from then on, kernel included.
+pub(crate) struct LoopHand {
+    /// Whether the loop's entries go to tier 2 (the code reads it).
+    ready: AtomicBool,
+    /// The countdowns that ran out at the loop's back edges since it was
+    /// last asked for, and how many ask.
+    samples: AtomicU32,
+    due: AtomicU32,
+    /// The times tier 2 had no answer yet, or turned an entry down.
+    waits: AtomicU8,
+    head: u32,
+    /// The loop's length in instructions.
+    body: u32,
+}
+
+/// The countdowns run out at a loop's back edges (each stands for some
+/// [`crate::gil::GIL_CHECK_INTERVAL`] back edges and calls) before tier 2
+/// is first asked to take the loop, and how many times it is asked.
+const HAND_OVER_AFTER: u32 = 24;
+const HAND_OVER_ASKS: u8 = 4;
+
+/// The bytecode instructions a run of a loop in tier 2 must be worth to
+/// have the loop's next entry go there too: the hand-off and the way back
+/// cost some 4,000 machine instructions, and tier 2 saves 5 to 15 of them
+/// a bytecode instruction.
+const HAND_OVER_WORK: u64 = 1_000;
+
+impl LoopHand {
+    fn wants(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+            || self.samples.load(Ordering::Relaxed) >= self.due.load(Ordering::Relaxed)
+    }
+
+    fn never(&self) {
+        self.ready.store(false, Ordering::Relaxed);
+        self.due.store(u32::MAX, Ordering::Relaxed);
+        self.samples.store(0, Ordering::Relaxed);
+    }
+
+    /// Tier 2 was asked for the loop, and ran it (`ran`) or didn't.
+    fn answered(&self, ran: bool, now: crate::tier2::LoopEntry) {
+        use crate::tier2::LoopEntry;
+        self.samples.store(0, Ordering::Relaxed);
+        match now {
+            LoopEntry::Taken(trips)
+                if ran && trips.saturating_mul(u64::from(self.body)) >= HAND_OVER_WORK =>
+            {
+                self.waits.store(0, Ordering::Relaxed);
+                self.ready.store(true, Ordering::Relaxed);
+            }
+            LoopEntry::Never => self.never(),
+            _ => {
+                self.ready.store(false, Ordering::Relaxed);
+                let waits = self.waits.load(Ordering::Relaxed) + 1;
+                if waits >= HAND_OVER_ASKS {
+                    return self.never();
+                }
+                self.waits.store(waits, Ordering::Relaxed);
+                let due = self.due.load(Ordering::Relaxed);
+                self.due.store(due.saturating_mul(4), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Whether tier 2 may take a loop of `code` from its native form: a plain
+/// function's that it hasn't turned down.
+fn hands_loops_over(code: &CodeObject) -> bool {
+    let hint = &code.jit_hint;
+    !(code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || hint.is_not_jitable()
+        || hint.named_scope(code)
+        || crate::tier2::jit_off_for_process())
+}
+
+/// How many instructions the loop of `code` headed at `head` has.
+fn loop_length(code: &CodeObject, head: usize) -> u32 {
+    let mut ins = code.instructions.iter().enumerate().skip(head);
+    let last = ins
+        .rfind(|(pc, i)| {
+            i.op == OpCode::JumpBackward && (pc + 1).saturating_sub(i.arg as usize) == head
+        })
+        .map(|(pc, _)| pc);
+    last.map_or(1, |pc| (pc + 1 - head) as u32)
+}
+
+/// The headers of the loops of `code`.
+fn loop_heads(code: &CodeObject) -> Vec<usize> {
+    let ins = code.instructions.iter().enumerate();
+    let mut heads: Vec<usize> = ins
+        .filter(|(_, i)| i.op == OpCode::JumpBackward)
+        .map(|(pc, i)| (pc + 1).saturating_sub(i.arg as usize))
+        .collect();
+    heads.sort_unstable();
+    heads.dedup();
+    heads
+}
+
+/// The back edges and calls since tier 2 was last asked for the loop of
+/// `code` headed at `head`.
+pub(crate) fn loop_edges(code: &CodeObject, head: u32) -> u32 {
+    let native = crate::code_vm_ext(code).and_then(|e| e.frame_jit.current());
+    let samples = native
+        .and_then(|n| n.loop_hand(head))
+        .map_or(1, |l| l.samples.load(Ordering::Relaxed));
+    samples.saturating_mul(crate::gil::GIL_CHECK_INTERVAL)
+}
+
+/// Tier 2's answer for the loop of `code` headed at `head`, which the
+/// code's native form asked it to take (see [`LoopHand`]).
+pub(crate) fn loop_answered(code: &CodeObject, head: u32, ran: bool) {
+    let now = crate::tier2::loop_entry(code, head);
+    if stats::enabled() {
+        eprintln!(
+            "frame jit: {} loop at {head} handed to tier 2: ran {ran}, {now:?}",
+            code.qualname
+        );
+    }
+    let native = crate::code_vm_ext(code).and_then(|e| e.frame_jit.current());
+    if let Some(hand) = native.and_then(|n| n.loop_hand(head)) {
+        hand.answered(ran, now);
+    }
 }
 
 impl Caches {
@@ -543,6 +679,7 @@ impl Caches {
         self.method_notes.append(&mut other.method_notes);
         self.held_codes.append(&mut other.held_codes);
         self.inst_methods.append(&mut other.inst_methods);
+        self.loops.append(&mut other.loops);
     }
 }
 
@@ -618,6 +755,18 @@ impl Native {
     pub(crate) unsafe fn enter(&self, st: &mut State) -> u32 {
         // SAFETY: the caller's contract; not compiled in chunks.
         unsafe { (self.func)(st) }
+    }
+
+    fn loop_hand(&self, head: u32) -> Option<&LoopHand> {
+        let mut loops = self.caches.loops.iter();
+        loops.find(|l| l.head == head).map(|l| &**l)
+    }
+
+    /// Whether tier 2 is to be asked for the loop headed at `head`, whose
+    /// back edge the core loop runs (see [`LoopHand`]).
+    #[inline(never)]
+    pub(crate) fn hands_over(&self, head: usize) -> bool {
+        u32::try_from(head).is_ok_and(|h| self.loop_hand(h).is_some_and(LoopHand::wants))
     }
 
     /// The stack capacity the code needs.
@@ -3334,6 +3483,53 @@ pub(crate) struct BinopSite {
     /// first for the next instance, ahead of the native operands' shapes
     /// (which it answers before whenever it answers at all).
     method_first: std::sync::atomic::AtomicBool,
+    /// Whether the operands were numbers past the machine's last time (big
+    /// ints, complex numbers), which [`number_site`] then takes first
+    /// ([`WIDE`]), or not ([`NOT_WIDE`]); `0` before the first run.
+    wide: std::sync::atomic::AtomicU8,
+}
+
+/// [`BinopSite::wide`]'s values.
+const WIDE: u8 = 1;
+const NOT_WIDE: u8 = 2;
+
+/// `BINARY_OP` at a site whose operands were big ints or complex numbers
+/// last time, ahead of the copies: a local's or a constant's operand is
+/// read where it lies (no reference taken and given up), and the result
+/// takes the box of a temporary operand where nothing else holds it.
+/// `false`, touching nothing, for any other operands.
+///
+/// # Safety
+///
+/// As [`h_binop_site`]'s.
+#[inline]
+unsafe fn number_site(st: *mut State, s: &BinopSite) -> bool {
+    // SAFETY: the site's operands are on the stack, or in the locals and
+    // constants its copies name, bound.
+    unsafe {
+        let out = (*st).stack.add(s.slot as usize);
+        let mut from: [*const Object; 2] = [out, out.add(1)];
+        let mut owned = 3;
+        for it in &s.copies {
+            let k = it.slot.wrapping_sub(s.slot) as usize;
+            if k > 1 {
+                return false;
+            }
+            from[k] = if it.local == COPY_CONST {
+                it.konst
+            } else {
+                (*st).locals.add(it.local as usize)
+            };
+            owned &= !(1 << k);
+        }
+        let op: BinOpKind = std::mem::transmute(s.arg as u8);
+        if matches!(&*from[0], Object::Complex(_)) || matches!(&*from[1], Object::Complex(_)) {
+            return crate::complex_here(out, from[0], from[1], owned, op);
+        }
+        matches!(&*from[0], Object::Int(_) | Object::Long(_))
+            && matches!(&*from[1], Object::Int(_) | Object::Long(_))
+            && crate::wide_int_here(out, from[0], from[1], owned, op)
+    }
 }
 
 /// No local grows in place at a [`BinopSite`].
@@ -3391,8 +3587,29 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
     // free or hold the operands, with room above.
     unsafe {
         let s = &*site;
+        let wide = s.wide.load(std::sync::atomic::Ordering::Relaxed);
+        if wide == WIDE {
+            if number_site(st, s) {
+                return 0;
+            }
+            s.wide.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         if !s.copies.is_empty() {
             h_copies(st, s.copies.as_ptr(), s.copies.len() as u64);
+        }
+        if wide == 0 {
+            let at = (*st).stack.add(s.slot as usize);
+            let big = |o: &Object| matches!(o, Object::Complex(_) | Object::Long(_));
+            let ints = |o: &Object| matches!(o, Object::Int(_));
+            let (a, b) = (&*at, &*at.add(1));
+            s.wide.store(
+                if big(a) || big(b) || (ints(a) && ints(b)) {
+                    WIDE
+                } else {
+                    NOT_WIDE
+                },
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         if s.method_first.load(std::sync::atomic::Ordering::Relaxed) {
             let at = (*st).stack.add(s.slot as usize);
@@ -11116,6 +11333,21 @@ unsafe fn subscr_fast(
                     }
                 }
             }
+            Object::Bytes(xs) => {
+                let Some(i) = index(xs.len()) else {
+                    return 1;
+                };
+                Object::Int(i64::from(xs[i]))
+            }
+            Object::ByteArray(xs) => {
+                let Some(xs) = xs.peek() else {
+                    return 1;
+                };
+                let Some(i) = index(xs.len()) else {
+                    return 1;
+                };
+                Object::Int(i64::from(xs[i]))
+            }
             _ => return 1,
         };
         if owned & 2 != 0 {
@@ -11587,6 +11819,15 @@ unsafe fn store_subscr_fast(
         // `subscr_fast`).
         let c = match c {
             Object::Instance(inst) => {
+                // An array's item at a plain index (a number stored: what
+                // the store owns releases as numbers do).
+                if let (Object::Int(i), 0, Object::Int(_) | Object::Float(_)) =
+                    (k, owned & 2, &*val)
+                {
+                    if crate::stdlib::struct_mod::array_store_lane(inst, *i, &*val).is_some() {
+                        return 0;
+                    }
+                }
                 let plain_key = matches!(k, Object::Str(_) | Object::Int(_));
                 // A built-in base's own `__setitem__` with a leaf half (an
                 // `OrderedDict`'s), which takes any key it probes natively
@@ -11656,6 +11897,22 @@ unsafe fn store_subscr_fast(
                     return 1;
                 }
                 std::mem::replace(&mut xs[i as usize], value())
+            }
+            (Object::ByteArray(xs), Object::Int(i)) => {
+                // (A value that is no byte raises in the full path.)
+                let Object::Int(v) = &*val else {
+                    return 1;
+                };
+                let (Ok(v), Some(xs)) = (u8::try_from(*v), xs.peek_mut()) else {
+                    return 1;
+                };
+                let n = xs.len() as i64;
+                let i = if *i < 0 { *i + n } else { *i };
+                if i < 0 || i >= n {
+                    return 1;
+                }
+                xs[i as usize] = v;
+                Object::None
             }
             // Any key the leaf probe hashes and compares natively (a `str`,
             // an `int`, a tuple of them, or an object keyed by identity:
@@ -12326,6 +12583,10 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             // division by zero say, is kept for the caller to raise, so
             // that it's built once).
             (Object::Int(_) | Object::Long(_), Object::Int(_) | Object::Long(_)) => {
+                if crate::wide_int_here(at, at, at.add(1), 3, kind) {
+                    return 0;
+                }
+                let (a, b) = (&*at, &*at.add(1));
                 match crate::core_bignum_op(a, b, kind) {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -12353,7 +12614,10 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             }
             // Complex arithmetic (an exact `complex` with a number).
             (Object::Complex(_), _) | (_, Object::Complex(_)) => {
-                crate::complex_binop_fast(a, b, kind)
+                if crate::complex_here(at, at, at.add(1), 3, kind) {
+                    return 0;
+                }
+                crate::complex_binop_fast(&*at, &*at.add(1), kind)
             }
             // A list's `+=` extends it in place (`list.__iadd__`), and is
             // the list itself (`a += a` too: the items are copied first).
@@ -24970,6 +25234,19 @@ unsafe extern "C" fn h_countdown(countdown: *mut u32) -> u32 {
     0
 }
 
+/// [`h_countdown`] at a back edge of a loop tier 2 may take: `0` also when
+/// it is to be asked (see [`LoopHand`]).
+unsafe extern "C" fn h_loop_countdown(countdown: *mut u32, hand: *const LoopHand) -> u32 {
+    // SAFETY: the code passes its state's countdown pointer and its own
+    // loop's record.
+    let (n, hand) = unsafe { (h_countdown(countdown), &*hand) };
+    hand.samples.fetch_add(1, Ordering::Relaxed);
+    if hand.wants() {
+        return 0;
+    }
+    n
+}
+
 /// [`type_lane_direct`]'s `list(x)` or `tuple(x)` (operands from
 /// `start` to `len`) of a plain instance whose `__iter__`, with any
 /// `__len__`, evaluates as a pure leaf (see
@@ -35574,6 +35851,7 @@ fn lower_range(
                 binops: std::mem::take(&mut lower.binop_sites),
                 calls: std::mem::take(&mut lower.call_sites),
                 inst_methods: std::mem::take(&mut lower.inst_methods),
+                loops: std::mem::take(&mut lower.loop_hands),
             },
         };
         if done {
@@ -35811,7 +36089,7 @@ impl Parts {
             ops: self.ops,
             depths: self.depths,
             need: self.need,
-            _caches: self.caches,
+            caches: self.caches,
             route: self.route,
             seen: self.cold.iter().map(|_| AtomicBool::new(false)).collect(),
             cold: self.cold,
@@ -36292,6 +36570,12 @@ struct Lower<'a> {
     /// The instance native method calls' sites (see [`InstMethodSite`]).
     #[allow(clippy::vec_box)]
     inst_methods: Vec<Box<InstMethodSite>>,
+    /// The loops tier 2 may take over, the headers of the code's loops, and
+    /// whether any may be (see [`LoopHand`]).
+    #[allow(clippy::vec_box)]
+    loop_hands: Vec<Box<LoopHand>>,
+    loop_heads: Vec<usize>,
+    hands_over: bool,
     /// The flushes' lists (see [`h_copies`]).
     copies: Vec<Box<[CopyItem]>>,
     /// Whether the instruction being lowered is hot code (see
@@ -36561,6 +36845,9 @@ impl<'a> Lower<'a> {
             attr_sites: Vec::new(),
             method_sites: Vec::new(),
             inst_methods: Vec::new(),
+            loop_hands: Vec::new(),
+            loop_heads: loop_heads(code),
+            hands_over: hands_loops_over(code),
             copies: Vec::new(),
             hot: false,
             truth_sites: Vec::new(),
@@ -37261,6 +37548,9 @@ impl<'a> Lower<'a> {
     /// Jump to the block starting at `pc`, the virtual stack written out.
     fn goto(&mut self, pc: usize) {
         self.flush();
+        if self.last_pc.is_some_and(|last| last < pc) {
+            self.enter_loop(pc);
+        }
         match self.blocks.get(pc).copied().flatten() {
             Some(b) => {
                 // The block finds the last instruction in the state.
@@ -37271,6 +37561,53 @@ impl<'a> Lower<'a> {
             None if self.starts.get(pc).copied().unwrap_or(false) => self.exit(CHAIN, pc),
             None => self.exit(INTERP, pc),
         }
+    }
+
+    /// The record of the loop headed at `head`, if tier 2 may take it (see
+    /// [`LoopHand`]).
+    fn loop_hand(&mut self, head: usize) -> Option<*const LoopHand> {
+        if self.inlining() || !self.hands_over {
+            return None;
+        }
+        let head = u32::try_from(head).ok()?;
+        if let Some(l) = self.loop_hands.iter().find(|l| l.head == head) {
+            return Some(std::ptr::from_ref(&**l));
+        }
+        if crate::tier2::carved_loop_for_code(self.code, head as usize) {
+            return None;
+        }
+        self.loop_hands.push(Box::new(LoopHand {
+            ready: AtomicBool::new(false),
+            samples: AtomicU32::new(0),
+            due: AtomicU32::new(HAND_OVER_AFTER),
+            waits: AtomicU8::new(0),
+            head,
+            body: loop_length(self.code, head as usize),
+        }));
+        self.loop_hands.last().map(|l| std::ptr::from_ref(&**l))
+    }
+
+    /// The jump on to `pc` may enter a loop: one tier 2 runs asks for it at
+    /// its first back edge, where the countdown runs out.
+    fn enter_loop(&mut self, pc: usize) {
+        if !self.hands_over || !self.loop_heads.contains(&pc) {
+            return;
+        }
+        let Some(hand) = self.loop_hand(pc) else {
+            return;
+        };
+        let at = self.b.ins().iconst(self.ptr, hand as i64);
+        let offset = std::mem::offset_of!(LoopHand, ready) as i32;
+        let ready = self.b.ins().load(types::I8, FLAGS, at, offset);
+        let (set, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(set);
+        self.b.ins().brif(ready, set, &[], on, &[]);
+        self.b.switch_to_block(set);
+        let countdown = self.b.ins().load(self.ptr, FLAGS, self.st, S_COUNTDOWN);
+        let one = self.b.ins().iconst(types::I32, 1);
+        self.b.ins().store(FLAGS, one, countdown, 0);
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
     }
 
     // ---- operands ----
@@ -37920,9 +38257,19 @@ impl<'a> Lower<'a> {
                 let low = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, c, 1);
                 self.b.ins().brif(low, refill, &[], go, &[c.into()]);
                 self.b.switch_to_block(refill);
-                let n = self
-                    .call(h_countdown as *const () as usize, &[countdown], true)
-                    .expect("returns");
+                let hand = self.loop_hand(next.saturating_sub(ins.arg as usize));
+                let n = match hand {
+                    Some(hand) => {
+                        let hand = self.b.ins().iconst(self.ptr, hand as i64);
+                        self.call(
+                            h_loop_countdown as *const () as usize,
+                            &[countdown, hand],
+                            true,
+                        )
+                    }
+                    None => self.call(h_countdown as *const () as usize, &[countdown], true),
+                };
+                let n = n.expect("returns");
                 self.b.ins().brif(n, go, &[n.into()], out, &[]);
                 self.b.switch_to_block(go);
                 let c = self.b.block_params(go)[0];
@@ -40150,6 +40497,7 @@ impl<'a> Lower<'a> {
             // (An inlined body's locals aren't in the state's array.)
             grow_local: if in_line { NO_GROW } else { grow_local },
             method_first: std::sync::atomic::AtomicBool::new(false),
+            wide: std::sync::atomic::AtomicU8::new(0),
         });
         let c = self
             .b

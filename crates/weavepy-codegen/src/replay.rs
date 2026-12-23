@@ -184,6 +184,7 @@ impl W {
             Op::Fabs => self.u8(21),
             Op::Sqrt => self.u8(22),
             Op::FcvtFromSint => self.u8(23),
+            Op::FcvtToSint => self.u8(31),
             Op::CallIndirect(s) => {
                 self.u8(24);
                 self.u32(s.0);
@@ -389,6 +390,7 @@ impl R<'_> {
             28 => Op::Brif(self.edge()?, self.edge()?),
             29 => Op::BrTable(JumpTable(self.u32()?)),
             30 => Op::Return,
+            31 => Op::FcvtToSint,
             _ => return None,
         })
     }

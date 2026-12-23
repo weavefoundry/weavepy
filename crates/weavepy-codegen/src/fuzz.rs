@@ -302,11 +302,17 @@ fn generate(seed: u64) -> Function {
                             2 => b.ins().fmul(fx, fy),
                             _ => b.ins().fneg(fx),
                         };
-                        if rng.below(2) == 0 {
-                            let c = b.ins().fcmp(rng.pick(&FLOAT_CCS), r, fy);
-                            b.ins().uextend(types::I64, c)
-                        } else {
-                            b.ins().bitcast(types::I64, F, r)
+                        match rng.below(3) {
+                            0 => {
+                                let c = b.ins().fcmp(rng.pick(&FLOAT_CCS), r, fy);
+                                b.ins().uextend(types::I64, c)
+                            }
+                            1 => {
+                                let half = b.ins().f64const(0.5);
+                                let r = b.ins().fmul(r, half);
+                                b.ins().fcvt_to_sint(r)
+                            }
+                            _ => b.ins().bitcast(types::I64, F, r),
                         }
                     }
                     14 if rng.below(2) == 0 => {
@@ -594,6 +600,7 @@ fn interpret(f: &Function, args: &[i64], mem: &mut [u8; MEM]) -> i64 {
                 Op::Fabs => Some(fl(arg(0)).abs().to_bits() as i64),
                 Op::Sqrt => Some(fl(arg(0)).sqrt().to_bits() as i64),
                 Op::FcvtFromSint => Some((norm(ty(a[0]), arg(0)) as f64).to_bits() as i64),
+                Op::FcvtToSint => Some(fl(arg(0)) as i64),
                 Op::CallIndirect(sig) => {
                     let n = dfg.sigs[sig.index()].params.len();
                     let xs: Vec<i64> = (1..=n).map(arg).collect();

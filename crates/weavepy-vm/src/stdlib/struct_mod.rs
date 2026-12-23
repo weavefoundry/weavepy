@@ -2140,9 +2140,11 @@ pub(crate) fn array_contains_leaf(
     Some(found)
 }
 
-/// The addresses of the native `__getitem__` and `__len__` installed on
-/// the array class, and the class version both were last found at.
+/// The addresses of the native `__getitem__`, `__setitem__` and `__len__`
+/// installed on the array class, and the class version all were last
+/// found at.
 static ARRAY_GETITEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ARRAY_SETITEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ARRAY_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ARRAY_GETITEM_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2154,7 +2156,9 @@ static ARRAY_GETITEM_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 ///
 /// No code runs while the views are held.
 #[inline(always)]
-unsafe fn array_native_view(inst: &crate::types::PyInstance) -> Option<(u8, &[u8])> {
+unsafe fn array_native_buf(
+    inst: &crate::types::PyInstance,
+) -> Option<(u8, &Rc<crate::sync::RefCell<Vec<u8>>>)> {
     use std::sync::atomic::Ordering::Relaxed;
     let cls = inst.cls_raw();
     if std::ptr::from_ref(cls) as usize != ARRAY_CLASS.load(Relaxed) {
@@ -2178,8 +2182,65 @@ unsafe fn array_native_view(inst: &crate::types::PyInstance) -> Option<(u8, &[u8
     let [typecode] = code.as_bytes() else {
         return None;
     };
-    // SAFETY: as above.
-    Some((*typecode, unsafe { buf.peek() }?))
+    Some((*typecode, buf))
+}
+
+/// [`array_native_buf`]'s typecode and buffer.
+///
+/// # Safety
+///
+/// No code runs while the view is held.
+#[inline(always)]
+unsafe fn array_native_view(inst: &crate::types::PyInstance) -> Option<(u8, &[u8])> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (typecode, buf) = array_native_buf(inst)?;
+        Some((typecode, buf.peek()?))
+    }
+}
+
+/// How compiled code indexes an instance of the `array` class itself,
+/// while its item methods are the native ones: `None` for anything else,
+/// or for a typecode it has no loads for (`f`, `u`, `w`).
+#[cfg(feature = "jit")]
+pub(crate) fn array_buf_kind(inst: &crate::types::PyInstance) -> Option<weavepy_jit::BufKind> {
+    use weavepy_jit::BufKind;
+    // SAFETY: nothing runs code below.
+    let (typecode, _) = unsafe { array_native_buf(inst) }?;
+    let wide = array_item_size(typecode)? == 8;
+    Some(match typecode {
+        b'b' => BufKind::I8,
+        b'B' => BufKind::U8,
+        b'h' => BufKind::I16,
+        b'H' => BufKind::U16,
+        b'i' | b'l' | b'q' if !wide => BufKind::I32,
+        b'I' | b'L' | b'Q' if !wide => BufKind::U32,
+        b'l' | b'q' => BufKind::I64,
+        b'L' | b'Q' => BufKind::U64,
+        b'd' => BufKind::F64,
+        _ => return None,
+    })
+}
+
+/// The address and count of the items of such an array, if it holds them
+/// as `kind`.
+///
+/// # Safety
+///
+/// No code runs while the address is held.
+#[cfg(feature = "jit")]
+pub(crate) unsafe fn array_buf_items(
+    inst: &crate::types::PyInstance,
+    kind: weavepy_jit::BufKind,
+) -> Option<(*const u8, usize)> {
+    if array_buf_kind(inst)? != kind {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    let (typecode, buf) = unsafe { array_native_buf(inst) }?;
+    let buf = unsafe { buf.peek_mut() }?;
+    let len = buf.len() / array_item_size(typecode)?;
+    Some((buf.as_mut_ptr().cast_const(), len))
 }
 
 /// `len(a)` of an instance of the `array` class itself while its
@@ -2208,6 +2269,40 @@ pub(crate) fn array_index_lane(inst: &crate::types::PyInstance, index: i64) -> O
     array_item_at(typecode, buf, usize::try_from(at).ok()?)?
 }
 
+/// `a[i] = v` of an instance of the `array` class itself while its
+/// `__setitem__` is the native one, for a plain index in range and a
+/// plain number the item holds. `None`, touching nothing, for anything
+/// else.
+#[inline]
+pub(crate) fn array_store_lane(
+    inst: &crate::types::PyInstance,
+    index: i64,
+    value: &Object,
+) -> Option<()> {
+    // SAFETY: nothing runs code below, and the buffer is no other
+    // borrow's (`peek_mut` checks).
+    let (typecode, buf) = unsafe { array_native_buf(inst) }?;
+    let buf = unsafe { buf.peek_mut() }?;
+    let mut packed = [0u8; 8];
+    let size = match (typecode, value) {
+        (b'd', Object::Float(v)) => {
+            packed = v.to_ne_bytes();
+            8
+        }
+        _ => array_item_write(typecode, value, &mut packed)?,
+    };
+    let at = if index < 0 {
+        index.checked_add((buf.len() / size) as i64)?
+    } else {
+        index
+    };
+    let off = usize::try_from(at).ok()?.checked_mul(size)?;
+    buf.get_mut(off..)?
+        .get_mut(..size)?
+        .copy_from_slice(&packed[..size]);
+    Some(())
+}
+
 #[cold]
 #[inline(never)]
 fn array_getitem_still_native(cls: &crate::types::TypeObject, ver: u64) -> Option<()> {
@@ -2219,6 +2314,7 @@ fn array_getitem_still_native(cls: &crate::types::TypeObject, ver: u64) -> Optio
     if ver == 0
         || crate::gil::free_threading_enabled()
         || !native("__getitem__", ARRAY_GETITEM.load(Relaxed))
+        || !native("__setitem__", ARRAY_SETITEM.load(Relaxed))
         || !native("__len__", ARRAY_LEN.load(Relaxed))
     {
         return None;
@@ -2698,6 +2794,11 @@ fn array_iter_class_slow(
 /// (over `a` at index 0), built with no Python code running. `None` for
 /// anything else.
 pub(crate) fn array_iter_lane(v: &Object) -> Option<Object> {
+    array_iter_at(v, 0)
+}
+
+/// [`array_iter_lane`]'s iterator, at `index`.
+pub(crate) fn array_iter_at(v: &Object, index: i64) -> Option<Object> {
     use std::sync::atomic::Ordering::Relaxed;
     let Object::Instance(inst) = v else {
         return None;
@@ -2718,7 +2819,8 @@ pub(crate) fn array_iter_lane(v: &Object) -> Option<Object> {
         None => array_iter_class_slow(inst, ver)?,
     };
     let layout = it_cls.own_slot_layout()?.clone();
-    let slots = crate::types::SlotStorage::from_layout_array(layout, [v.clone(), Object::Int(0)]);
+    let slots =
+        crate::types::SlotStorage::from_layout_array(layout, [v.clone(), Object::Int(index)]);
     let obj = Object::Instance(Rc::new(crate::types::PyInstance::with_slots(it_cls, slots)));
     crate::gc_trace::track(&obj);
     Some(obj)
@@ -2831,6 +2933,23 @@ unsafe fn array_iter_peek(it: &crate::types::PyInstance) -> Option<(Object, &mut
     let buf = unsafe { buf.peek() }?;
     let v = array_item_at(*typecode, buf, usize::try_from(*i).ok()?)??;
     Some((v, i))
+}
+
+/// The array an array iterator steps and the index it is at, when its
+/// class keeps the native step; `None` for one that has ended.
+#[cfg(feature = "jit")]
+pub(crate) fn array_iter_source(it: &crate::types::PyInstance) -> Option<(Object, usize)> {
+    if !array_iter_class_ok(it) {
+        return None;
+    }
+    let layout = it.cls_raw().own_slot_layout()?;
+    // SAFETY: a read that runs no code and keeps nothing.
+    match unsafe { it.slots.peek() }?.values_for_layout(layout)? {
+        [array @ Object::Instance(_), Object::Int(i)] => {
+            Some((array.clone(), usize::try_from(*i).ok()?))
+        }
+        _ => None,
+    }
 }
 
 /// Whether [`array_for_step`] would give `it`'s next item (not its end)
@@ -3414,6 +3533,9 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         if let ("__getitem__", Object::Builtin(b)) = (name, &method) {
             ARRAY_GETITEM.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let ("__setitem__", Object::Builtin(b)) = (name, &method) {
+            ARRAY_SETITEM.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);
         }
         if let ("__len__", Object::Builtin(b)) = (name, &method) {
             ARRAY_LEN.store(Rc::as_ptr(b) as usize, std::sync::atomic::Ordering::Relaxed);

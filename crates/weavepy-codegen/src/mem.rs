@@ -188,8 +188,12 @@ impl CodeArena {
     /// address, valid until the arena drops.
     pub fn install(&mut self, code: &Code) -> Result<*const u8, Error> {
         let len = code.len().max(1);
+        #[cfg(target_arch = "x86_64")]
+        let align = crate::x64::code_align();
+        #[cfg(not(target_arch = "x86_64"))]
+        let align = 16;
         if self.rwx {
-            let start = (self.at + 15) & !15;
+            let start = self.at.next_multiple_of(align);
             // (Code with displacements goes in the near region only.)
             if self.at == 0 || start + len > self.end || (!self.near && !code.relocs.is_empty()) {
                 let size = len.max(self.next).next_multiple_of(sys::page());
@@ -206,7 +210,7 @@ impl CodeArena {
                 }
             }
             if self.rwx && (self.near || code.relocs.is_empty()) {
-                let start = (self.at + 15) & !15;
+                let start = self.at.next_multiple_of(align);
                 let bytes = code.placed(start)?;
                 crate::dump(&bytes);
                 self.at = start + len;

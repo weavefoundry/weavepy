@@ -78,6 +78,30 @@ fn lazy(kind: LazyIterKind) -> Object {
     Object::LazyIter(Rc::new(PyLazyIter::new(kind)))
 }
 
+/// The `zip` over `iters` as they stand (tier 2 rebuilding the one a
+/// compiled loop stands for).
+pub(crate) fn zip_over(iters: Vec<Object>) -> Object {
+    lazy(LazyIterKind::Zip {
+        iters,
+        strict: false,
+        result: None,
+        spare: None,
+        held: Vec::new(),
+        distinct: None,
+    })
+}
+
+/// `enumerate`'s object over the instance iterator `source`, its next
+/// count `count`.
+#[cfg(feature = "jit")]
+pub(crate) fn enumerate_over(source: Object, count: i64) -> Object {
+    lazy(LazyIterKind::Enumerate {
+        source,
+        count,
+        count_big: None,
+    })
+}
+
 /// `map(func, it)` over one iterator already made.
 #[cfg(feature = "jit")]
 pub(crate) fn lazy_map1(func: Object, it: Object) -> Object {

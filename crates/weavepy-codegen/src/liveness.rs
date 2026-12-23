@@ -11,6 +11,8 @@ pub(crate) struct Analysis {
     /// The reachable blocks in emission order: the hot ones in layout
     /// order, then the cold ones.
     pub order: Vec<Block>,
+    /// How many of them are hot.
+    pub hot: usize,
     /// The block whose only edge enters each block, when a single-edge block
     /// takes its register state from it (see [`Analysis::inherits`]).
     pub single_pred: Vec<u32>,
@@ -200,6 +202,7 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
         .copied()
         .filter(|&b| reach[b.index()] && !is_cold[b.index()])
         .collect();
+    let hot = order.len();
     order.extend(
         func.layout
             .iter()
@@ -373,6 +376,7 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
 
     Analysis {
         order,
+        hot,
         single_pred,
         uses,
         gidx,

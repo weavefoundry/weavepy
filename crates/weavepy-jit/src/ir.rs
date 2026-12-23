@@ -77,15 +77,23 @@ pub enum CmpKind {
 /// native instructions. `Sqrt` lowers to the code generator's `sqrt`; `Sin`/
 /// `Cos` call the registered libm-backed helpers (bit-identical to
 /// what the interpreter's `math` module computes); `Fabs` lowers to
-/// `fabs`. Domain surprises (negative `sqrt` operand, non-finite
-/// `sin`/`cos` input) deopt *before* the operation so the interpreter
-/// re-executes the call and raises the exact `ValueError`.
+/// `fabs`, the libm `exp`, `log`, `tan` and `atan`, and `floor` and
+/// `ceil` (whose result is an `int`). Domain surprises (a negative
+/// `sqrt` operand, a non-finite `sin` input, an `exp` past the range)
+/// deopt so the interpreter re-executes the call and raises the exact
+/// error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MathFunc {
     Sqrt,
     Sin,
     Cos,
     Fabs,
+    Exp,
+    Log,
+    Tan,
+    Atan,
+    Floor,
+    Ceil,
 }
 
 impl MathFunc {
@@ -98,9 +106,99 @@ impl MathFunc {
             "sin" => Some(MathFunc::Sin),
             "cos" => Some(MathFunc::Cos),
             "fabs" => Some(MathFunc::Fabs),
+            "exp" => Some(MathFunc::Exp),
+            "log" => Some(MathFunc::Log),
+            "tan" => Some(MathFunc::Tan),
+            "atan" => Some(MathFunc::Atan),
+            "floor" => Some(MathFunc::Floor),
+            "ceil" => Some(MathFunc::Ceil),
             _ => None,
         }
     }
+
+    /// The result's lane.
+    #[must_use]
+    pub fn ret(self) -> JitType {
+        match self {
+            MathFunc::Floor | MathFunc::Ceil => JitType::Int,
+            _ => JitType::Float,
+        }
+    }
+}
+
+/// A builtin whose call on typed operands is plain arithmetic (or one
+/// string helper) and never a real call: `abs(x)`, `min(a, b)`, `int(x)`
+/// of a float and their like. A call it has no typed form for (an object
+/// operand, a keyword, another arity) demotes the name to the
+/// opaque-call lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PureFn {
+    Abs,
+    Min,
+    Max,
+    Int,
+    Float,
+    Round,
+    Ord,
+    Chr,
+    /// `divmod(a, b)` of ints unpacked where it's made (`q, r = ..`): two
+    /// results, the quotient on top, and no tuple.
+    DivMod,
+}
+
+impl PureFn {
+    /// Map a builtin's name to its typed form.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<PureFn> {
+        Some(match name {
+            "abs" => PureFn::Abs,
+            "min" => PureFn::Min,
+            "max" => PureFn::Max,
+            "int" => PureFn::Int,
+            "float" => PureFn::Float,
+            "round" => PureFn::Round,
+            "ord" => PureFn::Ord,
+            "chr" => PureFn::Chr,
+            "divmod" => PureFn::DivMod,
+            _ => return None,
+        })
+    }
+
+    /// The result's lane for operands on `args` lanes, or `None` for a
+    /// call without a typed form.
+    #[must_use]
+    pub fn ret(self, args: &[JitType]) -> Option<JitType> {
+        use JitType::{Bool, Float, Int, Str};
+        match (self, args) {
+            (PureFn::Abs, [Int | Bool]) => Some(Int),
+            (PureFn::Abs, [Float]) => Some(Float),
+            // (Operands of one lane: the result is one of them.)
+            (PureFn::Min | PureFn::Max, [first @ (Int | Float), rest @ ..])
+                if (1..=3).contains(&rest.len()) && rest.iter().all(|t| t == first) =>
+            {
+                Some(*first)
+            }
+            (PureFn::Int | PureFn::Round, [Int | Bool | Float])
+            | (PureFn::DivMod, [Int | Bool, Int | Bool]) => Some(Int),
+            (PureFn::Float, [Int | Bool | Float]) => Some(Float),
+            (PureFn::Ord, [Str]) => Some(Int),
+            (PureFn::Chr, [Int]) => Some(Str),
+            _ => None,
+        }
+    }
+}
+
+/// How [`TOp::FloatToInt`] rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntRound {
+    /// Toward zero (`int(x)`).
+    Trunc,
+    /// Down (`math.floor(x)`).
+    Floor,
+    /// Up (`math.ceil(x)`).
+    Ceil,
+    /// To the nearest, ties to even (`round(x)`).
+    Nearest,
 }
 
 /// RFC 0069 WS1 — how a burned-in method call's result is typed. A
@@ -302,6 +400,42 @@ pub enum TOp {
     /// (the enclosing math span rebuilds the `[func, null]` pair the
     /// interpreter holds below the argument) and raises exactly.
     MathIntrinsic(MathFunc),
+    /// `abs(x)` of an `Int` (the most negative one deopts).
+    IntAbs,
+    /// `b[i]` of a container holding its items as `kind`: pops the index
+    /// and the pin, pushes the number. An index out of range and a
+    /// container of another kind deopt, with both operands.
+    BufGet { kind: BufKind, src: BufSrc },
+    /// `b[i] = v` (operands `[v, pin, i]`), deopting before the store as
+    /// [`TOp::BufGet`] does, or for a value the item can't hold.
+    BufSet { kind: BufKind, src: BufSrc },
+    /// `len(b)`: pops the pin, pushes the item count.
+    BufLen { kind: BufKind, src: BufSrc },
+    /// Deopt unless the pinned container `depth` below the top holds its
+    /// items as `kind` (a loop is about to step it), leaving it.
+    GuardBuf { kind: BufKind, depth: u8 },
+    /// Deopt if the `int` on top is zero (a `range` step), leaving it.
+    GuardNonZero,
+    /// `divmod(a, b)` of ints: pops both, pushes the remainder and then the
+    /// quotient. A zero divisor and the one overflow deopt.
+    IntDivMod,
+    /// `min(a, b, ..)` or `max(a, b, ..)` of `n` operands of one scalar
+    /// lane: the first of the least (or greatest), as the builtin's scan
+    /// keeps it.
+    MinMax { max: bool, n: u8, float: bool },
+    /// `int(x)`, `round(x)`, `math.floor(x)` or `math.ceil(x)` of a
+    /// `Float`; one no machine int holds (and a NaN) deopts.
+    FloatToInt(IntRound),
+    /// `int(b)` of a `Bool`: the same bits on the `Int` lane (an `Int`
+    /// stays one).
+    AsInt,
+    /// `ord(s)` of a pinned `str` of one character (another length
+    /// deopts).
+    StrOrd,
+    /// `ord(s[i])` with no string made in between.
+    StrOrdAt,
+    /// `chr(i)`: a pinned one-character `str`.
+    StrChr,
     /// RFC 0070 WS1 — `x is None` / `x is not None` on a nullable
     /// object lane: pops the `Obj` value (machine value: pin index, or
     /// `-1` for `None`) and pushes the `bool` result. Purely native —
@@ -374,16 +508,6 @@ pub enum TOp {
     /// *character* count (the helper counts scalar values, matching
     /// `str.__len__`). Negative status (pin miss) deopts at this pc.
     StrLen,
-    /// RFC 0071 WS6 — `len(b)` on a pinned `bytes`: like [`Self::StrLen`]
-    /// but the byte count.
-    BytesLen,
-    /// RFC 0071 WS6 — `BINARY_SUBSCR` on a pinned `bytes` with an `int`
-    /// index: pops the index and the pin, calls the registered
-    /// `wpjit_bytes_get` helper (bounds-checked, negative index
-    /// normalized), and pushes the byte as an `Int`. Out of range
-    /// deopts at this pc and the interpreter re-executes the subscript
-    /// to raise exactly.
-    BytesGetItem,
     /// RFC 0073 WS2 — `d[k]` on a pinned exact `dict`: pops the key
     /// (`key` lane: `Int` bits, or a `Str` pin) and the dict pin, and
     /// calls the registered `wpjit_dict_get` helper. A hit whose value
@@ -754,14 +878,17 @@ pub enum TTerm {
         target: BlockId,
         fallthrough: BlockId,
     },
-    /// RFC 0058 WS4 — a recognized `FOR_ITER` over a unit-step `range`,
-    /// rewritten to an i64 counted loop over two synthetic local slots.
+    /// RFC 0058 WS4 — a recognized `FOR_ITER` over a `range`,
+    /// rewritten to an i64 counted loop over two synthetic local slots
+    /// (three with a step that isn't a constant).
     /// If `cur < stop`: store `cur` into `var_slot`, bump `cur`, and
     /// branch to `body`; else branch to `exit`. `cur < stop <= i64::MAX`
-    /// makes the unit-step increment provably overflow-free.
+    /// makes the unit-step increment provably overflow-free; a wider one
+    /// past the lane's end stops at `stop`.
     ForRange {
         cur_slot: u32,
         stop_slot: u32,
+        step: RangeStep,
         var_slot: u32,
         body: BlockId,
         exit: BlockId,
@@ -785,9 +912,33 @@ pub enum TTerm {
         var_slot: u32,
         /// The element lane (`var_slot`'s lane).
         elem: JitType,
+        /// The kind of container it steps, when not a list.
+        buf: Option<BufKind>,
         /// The `FOR_ITER` pc — the deopt resume point on an
         /// element-shape surprise (the interpreter re-executes the
         /// step on the rebuilt iterator).
+        pc: u32,
+        body: BlockId,
+        exit: BlockId,
+    },
+    /// A tuple-target loop over lists stepped by one index (`for i, x in
+    /// enumerate(xs)`, `for a, b in zip(xs, ys)`): [`Self::ForList`]'s
+    /// step for each of the `n` lists in turn, ending at the first that
+    /// has run out; no iterator, tuple or count object is made. Nothing
+    /// is stored before every element is read, so a surprise in any
+    /// deopts at the header with the iterator rebuilt where it stood.
+    ForLists {
+        /// The first list's slot, the index's, and the other lists' (see
+        /// [`AdapterKind`]).
+        seq_slot: u32,
+        n: u8,
+        /// The elements' variables and their lanes.
+        var_slots: [u32; MAX_ZIP],
+        elems: [JitType; MAX_ZIP],
+        /// The kind of each container that isn't a list.
+        bufs: [Option<BufKind>; MAX_ZIP],
+        /// `enumerate`'s counter variable and its start.
+        count: Option<(u32, i64)>,
         pc: u32,
         body: BlockId,
         exit: BlockId,
@@ -866,6 +1017,32 @@ pub enum TTerm {
     Deopt { pc: u32 },
 }
 
+impl TTerm {
+    /// The blocks it goes on to (a yield's continuation is an entry of its
+    /// own).
+    pub(crate) fn successors(&self) -> [Option<BlockId>; 2] {
+        match self {
+            TTerm::Jump(b) => [Some(*b), None],
+            TTerm::BranchFalse {
+                target,
+                fallthrough,
+            }
+            | TTerm::BranchTrue {
+                target,
+                fallthrough,
+            } => [Some(*target), Some(*fallthrough)],
+            TTerm::ForRange { body, exit, .. }
+            | TTerm::ForList { body, exit, .. }
+            | TTerm::ForLists { body, exit, .. }
+            | TTerm::ForIter { body, exit, .. }
+            | TTerm::ForIterPair { body, exit, .. } => [Some(*body), Some(*exit)],
+            TTerm::Return | TTerm::ReturnNone | TTerm::Yield { .. } | TTerm::Deopt { .. } => {
+                [None, None]
+            }
+        }
+    }
+}
+
 /// A basic block: a static entry-stack shape, a straight-line body, and
 /// a terminator.
 #[derive(Clone, Debug, PartialEq)]
@@ -901,6 +1078,9 @@ pub enum ResolvedGlobal {
     /// [`TOp::MathIntrinsic`] like the `math.sqrt` attribute form, the
     /// global's identity guard standing in for the module guard.
     MathGlobal(MathFunc),
+    /// A builtin with typed forms (see [`PureFn`]), called or not as its
+    /// operands' lanes allow.
+    PureBuiltin(PureFn),
     /// The canonical builtin `list`: `list(range(...))` over simple
     /// integer bounds lowers to [`TOp::ListFromRange`] (a fresh pinned
     /// `int` list, never a real call). Any other use burns as an
@@ -915,6 +1095,8 @@ pub enum ResolvedGlobal {
     /// iterable's probed lane). The per-step lane tags re-validate at
     /// runtime, so the certification is a prediction like every burn.
     EnumerateBuiltin,
+    /// The canonical builtin `zip`, for the same recognizer.
+    ZipBuiltin,
     /// RFC 0059 WS3 — a plain Python function, callable natively through
     /// the `wpjit_call_py` helper. `token` indexes the embedder's callee
     /// table (parallel to resolution order); `arg_count` is the callee's
@@ -1076,6 +1258,10 @@ pub struct AttrSiteMeta {
     /// one), filled in beside [`Self::slot_member`]. An admission rule's
     /// input only: the lowering decides per access.
     pub in_line: bool,
+    /// The kind of container the attribute holds, where one of the
+    /// function's typed item accesses can take it (a list has its own
+    /// lane instead).
+    pub buf: Option<BufKind>,
     /// The embedder's guard for the site, where it holds a position: the
     /// receiver's class version, the split-values index (or, marked
     /// [`crate::runtime::SLOT_FIELD`], the member slot's position) and
@@ -1389,6 +1575,7 @@ pub struct RangeLoopMeta {
     pub cur_slot: u32,
     /// Synthetic slot holding the exclusive stop bound.
     pub stop_slot: u32,
+    pub step: RangeStep,
     /// First pc (the `FOR_ITER`) at which the iterator is live.
     pub live_from: u32,
     /// The `END_FOR` pc; the iterator is dead from here on.
@@ -1401,6 +1588,61 @@ pub struct RangeLoopMeta {
     /// accumulator, and whatever expression stack surrounds the
     /// comprehension. Filled during emission.
     pub interp_depth: u32,
+}
+
+/// The step of a rewritten `range` loop, never zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeStep {
+    Const(i64),
+    /// The synthetic slot that holds it.
+    Slot(u32),
+}
+
+/// The most lists a [`TTerm::ForLists`] loop steps.
+pub(crate) const MAX_ZIP: usize = 4;
+
+/// The iterator a rewritten list loop stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterKind {
+    /// The list's own (`for x in xs`).
+    List,
+    /// `enumerate(xs, start)`.
+    Enumerate { start: i64 },
+    /// `zip` of this many lists; those past the first are in the slots
+    /// after the index's.
+    Zip(u8),
+}
+
+impl AdapterKind {
+    /// How many lists the loop steps.
+    #[must_use]
+    pub fn lists(self) -> u32 {
+        match self {
+            Self::List | Self::Enumerate { .. } => 1,
+            Self::Zip(n) => u32::from(n),
+        }
+    }
+
+    /// The slot of the `k`th list of a loop whose first is in `seq_slot`
+    /// (the index follows it).
+    #[must_use]
+    pub fn list_slot(seq_slot: u32, k: u32) -> u32 {
+        if k == 0 {
+            seq_slot
+        } else {
+            seq_slot + 1 + k
+        }
+    }
+}
+
+/// What a live loop iterator steps, as the embedder's probe sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterLane {
+    /// `Int` for a `range`'s, a list lane for a plain list's, `Obj` for
+    /// any other iterator's.
+    Lane(JitType),
+    /// A container of this kind.
+    Buf(BufKind),
 }
 
 /// RFC 0071 WS4 — deopt-reconstruction metadata for one rewritten
@@ -1421,6 +1663,8 @@ pub struct ListLoopMeta {
     /// RFC 0073 WS1 — interpreter-stack depth of the rebuilt
     /// iterator (see [`RangeLoopMeta::interp_depth`]).
     pub interp_depth: u32,
+    /// What the rebuilt iterator is.
+    pub kind: AdapterKind,
 }
 
 /// RFC 0071 WS4 — deopt-reconstruction metadata for one rewritten
@@ -1479,6 +1723,9 @@ pub struct TFunc {
     /// written). The VM type-guards and packs exactly these before
     /// entering native code.
     pub livein_locals: Vec<u32>,
+    /// The managed locals that aren't bound yet at function entry: all but
+    /// the parameters and the synthetic slots.
+    pub unset_locals: Vec<u32>,
     /// Maximum abstract operand-stack depth, for sizing the deopt spill
     /// buffer.
     pub max_stack: u32,
@@ -1494,6 +1741,9 @@ pub struct TFunc {
     /// for deopt stack reconstruction (interleaved with
     /// [`Self::range_loops`] by `live_from` when rebuilding).
     pub list_loops: Vec<ListLoopMeta>,
+    /// The list loops' slots that hold a container other than a list,
+    /// with its kind.
+    pub buf_slots: Vec<(u32, BufKind)>,
     /// RFC 0071 WS4 — rewritten *opaque-iterator* loops, ascending
     /// `live_from`, for deopt stack reconstruction (interleaved with
     /// the other loop kinds by `live_from` when rebuilding).
@@ -1610,7 +1860,162 @@ pub struct TFunc {
     pub ret_none: bool,
 }
 
+/// How an object compiled code indexes directly holds its items (see
+/// [`TOp::BufGet`]): the machine numbers of a `bytes`, `bytearray`,
+/// `array.array` or contiguous byte `memoryview`, or the numbers of a
+/// tuple holding only ints or only floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufKind {
+    Bytes,
+    ByteArray,
+    /// A byte view compiled code only reads.
+    View,
+    /// A writable byte view.
+    ViewMut,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    /// (An item past the signed range leaves compiled code.)
+    U64,
+    F64,
+    TupleInt,
+    TupleFloat,
+}
+
+impl BufKind {
+    const ALL: [BufKind; 15] = [
+        BufKind::Bytes,
+        BufKind::ByteArray,
+        BufKind::View,
+        BufKind::ViewMut,
+        BufKind::I8,
+        BufKind::U8,
+        BufKind::I16,
+        BufKind::U16,
+        BufKind::I32,
+        BufKind::U32,
+        BufKind::I64,
+        BufKind::U64,
+        BufKind::F64,
+        BufKind::TupleInt,
+        BufKind::TupleFloat,
+    ];
+
+    /// The number the header helper takes for this kind.
+    #[must_use]
+    pub fn code(self) -> i64 {
+        self as i64
+    }
+
+    #[must_use]
+    pub fn from_code(code: i64) -> Option<BufKind> {
+        Self::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+
+    /// The lane of an item read.
+    #[must_use]
+    pub fn elem(self) -> JitType {
+        match self {
+            BufKind::F64 | BufKind::TupleFloat => JitType::Float,
+            _ => JitType::Int,
+        }
+    }
+
+    #[must_use]
+    pub fn writable(self) -> bool {
+        !matches!(
+            self,
+            BufKind::Bytes | BufKind::View | BufKind::TupleInt | BufKind::TupleFloat
+        )
+    }
+
+    #[must_use]
+    pub fn is_tuple(self) -> bool {
+        matches!(self, BufKind::TupleInt | BufKind::TupleFloat)
+    }
+
+    /// Whether a loop steps this kind in line: one whose iterator the
+    /// embedder rebuilds from the container and an index.
+    #[must_use]
+    pub fn steps(self) -> bool {
+        !matches!(self, BufKind::View | BufKind::ViewMut)
+    }
+
+    /// The base-2 logarithm of an item's size.
+    #[must_use]
+    pub fn shift(self) -> i64 {
+        match self {
+            BufKind::I16 | BufKind::U16 => 1,
+            BufKind::I32 | BufKind::U32 => 2,
+            BufKind::I64 | BufKind::U64 | BufKind::F64 => 3,
+            BufKind::TupleInt | BufKind::TupleFloat => 4,
+            _ => 0,
+        }
+    }
+
+    /// The least and greatest value of an int kind narrower than an item
+    /// of the int lane.
+    #[must_use]
+    pub fn range(self) -> Option<(i64, i64)> {
+        match self {
+            BufKind::Bytes
+            | BufKind::ByteArray
+            | BufKind::View
+            | BufKind::ViewMut
+            | BufKind::U8 => Some((0, 255)),
+            BufKind::I8 => Some((-128, 127)),
+            BufKind::I16 => Some((-32768, 32767)),
+            BufKind::U16 => Some((0, 65535)),
+            BufKind::I32 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            BufKind::U32 => Some((0, i64::from(u32::MAX))),
+            BufKind::U64 => Some((0, i64::MAX)),
+            _ => None,
+        }
+    }
+}
+
+/// Where a [`TOp::BufGet`]'s container was loaded from: its header is kept
+/// under that name (see `ListHead`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufSrc {
+    Local(u32),
+    /// An obj-global's token.
+    Global(u32),
+    /// An attribute of a local, by its number in the function's table of
+    /// them (lowering's own).
+    Attr(u32),
+    /// A value computed in place.
+    Other,
+}
+
 impl TOp {
+    /// Whether this is arithmetic or a comparison on unboxed operands: the
+    /// work that repays a loop's boxed steps in the admission rules.
+    #[must_use]
+    pub fn is_typed_work(self) -> bool {
+        matches!(
+            self,
+            TOp::IntArith(_)
+                | TOp::FloatArith(_)
+                | TOp::IntTrueDiv
+                | TOp::IntCmp(_)
+                | TOp::FloatCmp(_)
+                | TOp::IntNeg
+                | TOp::FloatNeg
+                | TOp::IntInvert
+                | TOp::IntAbs
+                | TOp::IntDivMod
+                | TOp::BufGet { .. }
+                | TOp::BufSet { .. }
+                | TOp::MinMax { .. }
+                | TOp::FloatToInt(_)
+        )
+    }
+
     /// `true` for operations that can take a side exit (deopt) and so
     /// need their abstract stack spilled at their pc.
     #[must_use]
@@ -1636,7 +2041,18 @@ impl TOp {
                 | TOp::CallMethod { .. }
                 | TOp::ObjGetItem { .. }
                 | TOp::GuardMethod { .. }
+                | TOp::GuardBuf { .. }
                 | TOp::MathIntrinsic(_)
+                | TOp::GuardNonZero
+                | TOp::IntAbs
+                | TOp::IntDivMod
+                | TOp::BufGet { .. }
+                | TOp::BufSet { .. }
+                | TOp::BufLen { .. }
+                | TOp::FloatToInt(_)
+                | TOp::StrOrd
+                | TOp::StrOrdAt
+                | TOp::StrChr
                 | TOp::FloatArith(ArithKind::FloorDiv | ArithKind::Mod | ArithKind::Pow)
                 | TOp::ListGet { .. }
                 | TOp::ListSet
@@ -1651,8 +2067,6 @@ impl TOp {
                 | TOp::StrEq { .. }
                 | TOp::IsObj { .. }
                 | TOp::StrLen
-                | TOp::BytesLen
-                | TOp::BytesGetItem
                 | TOp::DictGet { .. }
                 | TOp::DictSet { .. }
                 | TOp::DictDel { .. }

@@ -81,13 +81,19 @@ fn two_arg_range_and_unit_step_analyze() {
 }
 
 #[test]
-fn non_unit_step_stays_interpreted() {
-    let err = analyze_fn(
-        "def k(n):\n    s = 0\n    for i in range(0, n, 2):\n        s = s + i\n    return s\n",
-        &mut range_only,
-    )
-    .unwrap_err();
-    assert!(matches!(err, JitVerdict::UnsupportedOpcode(_)), "{err:?}");
+fn constant_step_analyzes_and_a_zero_step_stays_interpreted() {
+    let analyze = |step: &str| {
+        analyze_fn(
+            &format!("def k(n):\n    s = 0\n    for i in range(0, n, {step}):\n        s = s + i\n    return s\n"),
+            &mut range_only,
+        )
+    };
+    for step in ["2", "-3"] {
+        let tfunc = analyze(step).expect("a constant step should be jitable");
+        assert_eq!(tfunc.range_loops.len(), 1);
+    }
+    let zero = analyze("0");
+    assert!(zero.is_err(), "{zero:?}");
 }
 
 #[test]

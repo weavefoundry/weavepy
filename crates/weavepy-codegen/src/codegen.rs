@@ -12,6 +12,10 @@
 //! and a call saves the values in registers it clobbers that are used
 //! after it.
 //!
+//! In a loop, the values it uses come first: at its header, and when a
+//! register has to be emptied, a value only the code after or around the
+//! loop reads goes to its slot before one the loop does (see [`Loops`]).
+//!
 //! A handful of values used in most blocks (the frame JIT's state and
 //! frame pointers) are *pinned*: kept in callee-saved registers for the
 //! whole function.
@@ -19,6 +23,7 @@
 use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, NOREG};
 use crate::ir::{condcodes::FloatCC, Alu, Block, Function, Inst, Op, Type, Value, ValueDef};
 use crate::liveness::{analyze, successors, Analysis, NO_BLOCK};
+use crate::loops::Loops;
 use crate::Error;
 
 const NONE: u32 = u32::MAX;
@@ -91,6 +96,10 @@ impl VState {
 struct Gen<'f, A: Asm> {
     f: &'f Function,
     an: Analysis,
+    loops: Loops,
+    /// Each value's register to be in when it's passed back to its loop's
+    /// header, if known.
+    hint: Vec<Reg>,
     a: A,
     abi: &'static Abi,
     // By value.
@@ -176,6 +185,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     let abi = A::abi(conv).ok_or(Error::Unsupported("the function's calling convention"))?;
     let t0 = std::time::Instant::now();
     let an = analyze(f);
+    let loops = Loops::find(f, &an, an.hot);
     let t_an = t0.elapsed();
     let nv = f.dfg.values.len();
     let nb = f.dfg.blocks.len();
@@ -224,6 +234,8 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         srcs: Vec::new(),
         sig_locs: vec![None; f.dfg.sigs.len()],
         an,
+        loops,
+        hint: vec![NOREG; nv],
     };
     g.out = g.outgoing_area()?;
     g.layout_slots();
@@ -245,6 +257,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
             t_gen.saturating_sub(t_an)
         );
     }
+    g.a.hot(false);
     g.a.bind(g.epi);
     let frame = Frame {
         saved: g.used & g.callee_saved,
@@ -587,15 +600,24 @@ impl<A: Asm> Gen<'_, A> {
             return Ok(r);
         }
         let regs = if float { A::FLOAT_REGS } else { A::INT_REGS };
-        let mut best: Option<(u32, Reg)> = None;
+        let mut best: Option<((u32, u32, bool), Reg)> = None;
         for &r in regs {
             let held = self.holds[r as usize];
             if held == NONE || (self.pinned | self.locked) & bit(r) != 0 {
                 continue;
             }
-            let n = self.vs[held as usize].next;
-            if best.is_none_or(|(bn, _)| n > bn) {
-                best = Some((n, r));
+            // (Of the values used after the block, the one the loops
+            // around it need least; then one that is saved already.)
+            let st = &self.vs[held as usize];
+            let out = if st.next == LIVEOUT {
+                let g = self.an.gidx[held as usize];
+                self.loops.levels_out(self.cur, g)
+            } else {
+                0
+            };
+            let key = (st.next, out, st.home);
+            if best.is_none_or(|(b, _)| key > b) {
+                best = Some((key, r));
             }
         }
         let (_, r) = best.ok_or(Error::Internal("out of registers"))?;
@@ -722,17 +744,23 @@ impl<A: Asm> Gen<'_, A> {
         }
         let float = self.ty(v).is_float();
         let across = next != NONE && self.calls_after[k] != NONE && next > self.calls_after[k];
-        let r = match prefer {
-            Some(p)
-                if self.holds[p as usize] == NONE
-                    && (A::INT_REGS.contains(&p) || A::FLOAT_REGS.contains(&p))
-                    && self.pinned & bit(p) == 0
-                    && is_float(p) == float
-                    && (!across || self.callee_saved & bit(p) != 0) =>
-            {
-                p
+        let suits = |g: &Self, p: Reg| {
+            p != NOREG
+                && g.holds[p as usize] == NONE
+                && (A::INT_REGS.contains(&p) || A::FLOAT_REGS.contains(&p))
+                && g.pinned & bit(p) == 0
+                && is_float(p) == float
+                && (!across || g.callee_saved & bit(p) != 0)
+        };
+        let hint = self.hint[v.index()];
+        let r = if suits(self, hint) && self.locked & bit(hint) == 0 {
+            self.used |= bit(hint);
+            hint
+        } else {
+            match prefer {
+                Some(p) if suits(self, p) => p,
+                _ => self.alloc(float, across)?,
             }
-            _ => self.alloc(float, across)?,
         };
         self.track(v, r, false, next);
         Ok(r)
@@ -743,13 +771,14 @@ impl<A: Asm> Gen<'_, A> {
     /// The registers `b`'s parameters arrive in (chosen, the first time,
     /// from those not in `avoid`).
     fn param_regs(&mut self, b: Block, avoid: u64) -> Vec<Reg> {
-        self.fill_param_regs(b, avoid);
+        self.fill_param_regs(b, avoid, &[]);
         self.params[b.index()].clone()
     }
 
     /// Decide `b`'s parameter registers (see [`Self::param_regs`]) if they
-    /// aren't yet, into `self.params`.
-    fn fill_param_regs(&mut self, b: Block, avoid: u64) {
+    /// aren't yet, into `self.params`: where the first edge's `args` are, if
+    /// it needs them no more.
+    fn fill_param_regs(&mut self, b: Block, avoid: u64, args: &[Value]) {
         if !self.params[b.index()].is_empty() || self.f.dfg.blocks[b.index()].params.is_empty() {
             return;
         }
@@ -768,7 +797,31 @@ impl<A: Asm> Gen<'_, A> {
             Vec::new()
         };
         let pool_has = |r: Reg| A::INT_REGS.contains(&r) || A::FLOAT_REGS.contains(&r);
-        let regs: Vec<Reg> = self.f.dfg.blocks[b.index()]
+        let saved = self.loops.headed_by(b).is_some_and(|h| h.calls());
+        // The registers the arguments are in, for the parameters that can
+        // stay there.
+        let mut stay = vec![NOREG; self.f.dfg.blocks[b.index()].params.len()];
+        for (i, (&p, &a)) in self.f.dfg.blocks[b.index()]
+            .params
+            .iter()
+            .zip(args)
+            .enumerate()
+        {
+            let (st, want) = (&self.vs[a.index()], &mut stay[i]);
+            if st.tracked
+                && st.reg != NOREG
+                && taken & bit(st.reg) == 0
+                && pool_has(st.reg)
+                && self.vs[p.index()].pin == NOREG
+                && is_float(st.reg) == self.ty(p).is_float()
+                && !self.loops.headed_by(b).is_some_and(|h| h.passes(p))
+                && (!saved || self.callee_saved & bit(st.reg) != 0)
+            {
+                *want = st.reg;
+                taken |= bit(st.reg);
+            }
+        }
+        let mut regs: Vec<Reg> = self.f.dfg.blocks[b.index()]
             .params
             .iter()
             .enumerate()
@@ -783,15 +836,21 @@ impl<A: Asm> Gen<'_, A> {
                         return r;
                     }
                 }
-                let pool = if self.ty(p).is_float() {
-                    A::FLOAT_REGS
-                } else {
-                    A::INT_REGS
-                };
+                if stay[i] != NOREG {
+                    self.used |= bit(stay[i]);
+                    return stay[i];
+                }
+                let float = self.ty(p).is_float();
+                let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
+                let head = self.loops.headed_by(b);
+                if head.is_some_and(|h| h.passes(p)) {
+                    return NOREG;
+                }
+                // (Callee-saved ones last, or first for a loop that calls.)
                 let r = pool
                     .iter()
                     .copied()
-                    .find(|&r| taken & bit(r) == 0 && self.callee_saved & bit(r) == 0)
+                    .find(|&r| taken & bit(r) == 0 && (self.callee_saved & bit(r) != 0) == saved)
                     .or_else(|| pool.iter().copied().find(|&r| taken & bit(r) == 0));
                 // (Past the registers, a parameter arrives in its slot.)
                 let Some(r) = r else { return NOREG };
@@ -802,6 +861,51 @@ impl<A: Asm> Gen<'_, A> {
                 r
             })
             .collect();
+        if let Some(head) = self.loops.headed_by(b) {
+            // The parameters that only pass through the loop take the
+            // registers it leaves over.
+            for float in [false, true] {
+                let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
+                let room = pool.iter().filter(|&&r| self.pinned & bit(r) == 0).count();
+                let kept = pool.iter().filter(|&&r| avoid & bit(r) != 0);
+                let through = kept.filter(|&&r| {
+                    let v = self.holds[r as usize];
+                    v != NONE && !head.uses(self.an.gidx[v as usize])
+                });
+                let mut spare = head.spare(float, room).saturating_sub(through.count());
+                let params = &self.f.dfg.blocks[b.index()].params;
+                for (&p, r) in params.iter().zip(&mut regs) {
+                    if spare == 0 {
+                        break;
+                    }
+                    if *r != NOREG || self.ty(p).is_float() != float || !head.passes(p) {
+                        continue;
+                    }
+                    let free = pool.iter().rev().find(|&&r| taken & bit(r) == 0);
+                    let Some(&free) = free else { break };
+                    taken |= bit(free);
+                    self.used |= bit(free);
+                    *r = free;
+                    spare -= 1;
+                }
+            }
+            // What each back edge passes had best be made in place.
+            for &l in head.latches() {
+                let Some(&last) = self.f.dfg.blocks[l.index()].insts.last() else {
+                    continue;
+                };
+                let edges = match &self.f.dfg.insts[last.index()].op {
+                    Op::Jump(e) => [Some(*e), None],
+                    Op::Brif(t, e) => [Some(*t), Some(*e)],
+                    _ => [None, None],
+                };
+                for e in edges.into_iter().flatten().filter(|e| e.block == b) {
+                    for (&a, &r) in self.f.dfg.slice(e.args).iter().zip(&regs) {
+                        self.hint[a.index()] = r;
+                    }
+                }
+            }
+        }
         self.params[b.index()] = regs;
     }
 
@@ -934,6 +1038,7 @@ impl<A: Asm> Gen<'_, A> {
             }
         }
         self.done[b.index()] = true;
+        self.a.hot(self.loops.holds(b));
         self.a.bind(self.labels[b.index()]);
         let f = self.f;
         let insts = &f.dfg.blocks[b.index()].insts;
@@ -1299,6 +1404,14 @@ impl<A: Asm> Gen<'_, A> {
                 self.a.fcvt_from_sint(from, d.ty, r, a);
                 self.unused(v, dn(self, 0));
             }
+            Op::FcvtToSint => {
+                let a = self.use_reg(args[0])?;
+                self.consume(inst, at);
+                let v = self.res(inst, 0);
+                let r = self.def(v, k, dn(self, 0), None)?;
+                self.a.fcvt_to_sint(r, a);
+                self.unused(v, dn(self, 0));
+            }
             Op::CallIndirect(sig) => self.call(inst, k, at, rat, *sig, None)?,
             Op::Call(fr) => {
                 let data = f.dfg.funcs[fr.index()];
@@ -1322,7 +1435,9 @@ impl<A: Asm> Gen<'_, A> {
                     None => {
                         let ty = self.ty(cond);
                         let r = self.use_reg(cond)?;
-                        self.a.test(ty, r);
+                        if !self.a.zero_flag(ty, r) {
+                            self.a.test(ty, r);
+                        }
                         Ok(Cond::Ne)
                     }
                 };
@@ -1430,7 +1545,11 @@ impl<A: Asm> Gen<'_, A> {
         let v = self.res(inst, 0);
         if self.fuses(v, k) {
             self.consume(inst, at);
-            self.a.cmp(ty, a, b);
+            let known =
+                matches!(c, Cond::Eq | Cond::Ne) && b == Opnd::I(0) && self.a.zero_flag(ty, a);
+            if !known {
+                self.a.cmp(ty, a, b);
+            }
             self.pending = Some(Pending::Int(c, v));
             return Ok(());
         }
@@ -1661,33 +1780,59 @@ impl<A: Asm> Gen<'_, A> {
                 }
                 canon.push((v, r, self.vs[v.index()].home));
             }
-            // Room for the parameters: values beyond it start in their slots.
+            // Room for the parameters, and for what a loop needs besides:
+            // values beyond it start in their slots, the ones the loop
+            // doesn't use first.
             for float in [false, true] {
                 let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
                 let need = self.f.dfg.blocks[t.index()]
                     .params
                     .iter()
-                    .filter(|&&p| self.ty(p).is_float() == float && self.vs[p.index()].pin == NOREG)
+                    .filter(|&&p| {
+                        self.ty(p).is_float() == float
+                            && self.vs[p.index()].pin == NOREG
+                            && !self.loops.headed_by(t).is_some_and(|h| h.passes(p))
+                    })
                     .count();
                 let mut free = pool
                     .iter()
                     .filter(|&&r| (avoid | self.pinned) & bit(r) == 0)
                     .count();
-                for e in canon.iter_mut() {
-                    if free >= need {
-                        break;
+                // (A loop's own values come first: the ones that only live
+                // through it keep the registers it leaves over.)
+                let mut over = 0;
+                if let Some(head) = self.loops.headed_by(t) {
+                    let room = pool.iter().filter(|&&r| self.pinned & bit(r) == 0);
+                    let through = canon.iter().filter(|e| {
+                        e.1 != NOREG
+                            && is_float(e.1) == float
+                            && !head.uses(self.an.gidx[e.0.index()])
+                    });
+                    let spare = head.spare(float, room.count());
+                    over = through.count().saturating_sub(spare);
+                }
+                for through in [true, false] {
+                    for e in canon.iter_mut() {
+                        if free >= need && over == 0 {
+                            break;
+                        }
+                        let (v, r, home) = *e;
+                        if r == NOREG || is_float(r) != float {
+                            continue;
+                        }
+                        let head = self.loops.headed_by(t);
+                        if through && !head.is_some_and(|h| !h.uses(self.an.gidx[v.index()])) {
+                            continue;
+                        }
+                        if !home {
+                            let off = self.slot(v);
+                            moves.push((Dst::Sp(off), Src::R(r)));
+                        }
+                        *e = (v, NOREG, true);
+                        avoid &= !bit(r);
+                        free += 1;
+                        over = over.saturating_sub(1);
                     }
-                    let (v, r, home) = *e;
-                    if r == NOREG || is_float(r) != float {
-                        continue;
-                    }
-                    if !home {
-                        let off = self.slot(v);
-                        moves.push((Dst::Sp(off), Src::R(r)));
-                    }
-                    *e = (v, NOREG, true);
-                    avoid &= !bit(r);
-                    free += 1;
                 }
             }
             self.canon[t.index()] = Some(canon);
@@ -1726,7 +1871,7 @@ impl<A: Asm> Gen<'_, A> {
         args: &[Value],
         moves: &mut Vec<Mv>,
     ) -> Result<(), Error> {
-        self.fill_param_regs(t, avoid);
+        self.fill_param_regs(t, avoid, args);
         let regs = std::mem::take(&mut self.params[t.index()]);
         let r = self.param_moves(t, &regs, args, moves);
         self.params[t.index()] = regs;

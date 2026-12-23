@@ -499,6 +499,11 @@ impl FuncInstBuilder<'_, '_> {
         self.b.push1(Op::FcvtFromSint, &[x], ty)
     }
 
+    /// The `f64` `x`, in range, toward zero to an `i64`.
+    pub fn fcvt_to_sint(self, x: Value) -> Value {
+        self.b.push1(Op::FcvtToSint, &[x], types::I64)
+    }
+
     pub fn call(self, f: FuncRef, args: &[Value]) -> Inst {
         let sig = self.b.func.dfg.funcs[f.index()].sig;
         let rets: Vec<Type> = self.b.func.dfg.sigs[sig.index()]

@@ -11388,6 +11388,59 @@ branch and pull request.
     messages showed an internal prefix before a function's name. And `x **
     y` between types that don't support it names `** or pow()`, as CPython
     does.
+  - Batch 139 (2026-12-23) widens what the optimizing compiler takes. Its
+    loops used to be over ints, floats, and lists held in locals; a loop
+    that called `min()`, read `self.xs[i]`, or indexed a `bytearray` ran in
+    the general compiled code, two to five times faster than CPython at
+    best. Instructions below are per turn of the loop, with CPython 3.14's
+    in parentheses.
+  - `min`, `max`, `abs`, `round`, `divmod`, `ord`, `chr`, `len`, `int`,
+    `float`, `bool`, the common `math` functions, `range` with any step, and
+    loops over lists, tuples, `bytes`, `bytearray`, `array.array`,
+    `enumerate`, and `zip` run in line. `bytes`, `bytearray`,
+    `array.array`, and lists of bools are read and written in place. A turn
+    with a `min()` and a `max()` takes 20 instructions where it took 652
+    (992), one with a `divmod()` 43 where it took 741 (1,137), a CRC table
+    step 39 where it took 204 (1,479), a sieve over a `bytearray` 66 where
+    it took 851 (770), and a zipped pair of `bytes` 27 where it took 553
+    (434).
+  - A container held in an attribute (`self.xs`, `self.grid.cells`) is
+    looked up once and checked again only after something that could have
+    replaced it: `self.xs[i] += v` takes 48 instructions where it took 265
+    (634), and `len(self.xs)` 18 where it took 247 (538).
+  - A method with branches, loops of statements over attributes, or a
+    `raise` it seldom reaches is compiled into its caller, and the receiver
+    is checked once for the run of its uses. `o.get(i)` over a list
+    attribute takes 46 instructions where it took 1,115 (1,019), and a
+    linear congruential generator's step 41 where it took 359 (1,950).
+  - A function whose first loops had settled in the general compiled code
+    used to stay there. It now hands a later loop that gets hot to the
+    optimizing compiler, when the loop runs long enough to pay for the
+    move: the matrix product benchmark takes 159 ms where it took 277 (308).
+  - The register allocator knows which blocks loop. A value an inner loop
+    only passes along gives up its register before the loop, not inside it,
+    and a value going around keeps the register it came in with. The inner
+    loop of a triple nested sum went from 29 instructions and 10 memory
+    accesses to 19 and none.
+  - On Intel's 2015 to 2019 processors, a branch that crosses or ends at a
+    32-byte boundary makes the processor decode that code again on every
+    turn, so a small loop's speed depended on where its code fell: the same
+    20 instructions took 1.2 ns a turn or 2.2. Branches in loops now keep
+    clear of those boundaries on the processors that need it, and the
+    triple nested sum takes 109 ms where it took 166.
+  - 60,000 random programs over attribute containers, methods, buffers, and
+    stepped ranges gave CPython's results in all three compiler modes.
+  - The allocator hands out the block freed last. mimalloc keeps freed
+    blocks apart until the rest of the page has been used, so a program
+    that makes and drops small objects walked through the whole page, with
+    a cache miss for each object. The suite in `tools/pybench` takes 1.6
+    percent less time, `exceptions` 7 percent, and `nqueens` 5. The change
+    is one function in a vendored copy, `vendor/libmimalloc-sys`.
+  - Two old faults are fixed. On Linux, a socket opened with
+    `SOCK_NONBLOCK` or `SOCK_CLOEXEC` in its type reported those flags in
+    `type`, and `gettimeout()` didn't say it was non-blocking. And a local
+    that a compiled loop could have assigned, but hadn't, read as 0 after
+    the loop, where it's an `UnboundLocalError`.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

@@ -1097,6 +1097,10 @@ pub struct Interpreter {
     /// chains keep the ~[`crate::gil::GIL_CHECK_INTERVAL`]-opcode
     /// checkpoint cadence.
     gil_countdown: u32,
+    /// The back edge the core loop stopped at asks tier 2 for its loop on
+    /// behalf of the frame JIT's code (see `frame_jit::LoopHand`).
+    #[cfg(feature = "jit")]
+    loop_asked: bool,
     /// While a lean resume runs on behalf of a consumer that drains the
     /// generator (`sum()`, `list()`, see [`FoldSink`]): the generator's
     /// frame (its address) and the consumer's sink. The core loop folds
@@ -1472,6 +1476,8 @@ impl Default for Interpreter {
             scratch_pool: ThreadCell::new(Vec::new()),
             kw_scratch_pool: ThreadCell::new(Vec::new()),
             gil_countdown: crate::gil::GIL_CHECK_INTERVAL,
+            #[cfg(feature = "jit")]
+            loop_asked: false,
             sum_fold: None,
             fuse_off: false,
             quiet_off: crate::hot_gates::env_flags::no_quiet(),
@@ -1650,6 +1656,8 @@ impl Interpreter {
             scratch_pool: ThreadCell::new(Vec::new()),
             kw_scratch_pool: ThreadCell::new(Vec::new()),
             gil_countdown: crate::gil::GIL_CHECK_INTERVAL,
+            #[cfg(feature = "jit")]
+            loop_asked: false,
             sum_fold: None,
             fuse_off: false,
             quiet_off: crate::hot_gates::env_flags::no_quiet(),
@@ -8209,6 +8217,10 @@ impl Interpreter {
         // needed). Native code fires no trace events, so OSR is
         // gated on observers exactly like the fresh-entry path.
         #[cfg(feature = "jit")]
+        if std::mem::take(&mut self.loop_asked) && !crate::trace::any_observers_active() {
+            return self.ask_tier2(frame);
+        }
+        #[cfg(feature = "jit")]
         if crate::tier2::note_backedge(&frame.code) && !crate::trace::any_observers_active() {
             match crate::tier2::try_enter_osr(self, frame) {
                 crate::tier2::JitEntry::Ran(v) => {
@@ -8230,6 +8242,26 @@ impl Interpreter {
             }
         }
         Ok(StepOutcome::Continue)
+    }
+
+    /// Hand the loop `frame` is at the header of to tier 2, for the frame
+    /// JIT's code (see `frame_jit::LoopHand`).
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn ask_tier2(&mut self, frame: &mut Frame) -> Result<StepOutcome, RuntimeError> {
+        let (code, head) = (frame.code.clone(), frame.pc);
+        crate::tier2::note_loop_heat(&code, frame_jit::loop_edges(&code, head as u32));
+        let entry = crate::tier2::try_enter_osr(self, frame);
+        let ran = !matches!(entry, crate::tier2::JitEntry::Skip);
+        frame_jit::loop_answered(&code, head as u32, ran);
+        match entry {
+            crate::tier2::JitEntry::Ran(v) => Ok(StepOutcome::Return(v)),
+            crate::tier2::JitEntry::Raised(err) => Err(err),
+            crate::tier2::JitEntry::Yielded(v) => Ok(StepOutcome::Yield(v)),
+            crate::tier2::JitEntry::Deopt | crate::tier2::JitEntry::Skip => {
+                Ok(StepOutcome::Continue)
+            }
+        }
     }
 
     /// The quiet loop proper: run instructions back to back until one
@@ -16513,6 +16545,17 @@ impl Interpreter {
                         }
                         #[cfg(feature = "jit")]
                         if crate::tier2::backedge_due(&frame.code) {
+                            break Some(CoreExit::Stop(LeafStop::Step));
+                        }
+                        // The native code left here for tier 2 to take the
+                        // loop (see `frame_jit::LoopHand`).
+                        #[cfg(feature = "jit")]
+                        if NATIVE
+                            && native.is_some_and(|n| {
+                                n.hands_over((pc + 1).saturating_sub(ins.arg as usize))
+                            })
+                        {
+                            self.loop_asked = true;
                             break Some(CoreExit::Stop(LeafStop::Step));
                         }
                         self.gil_countdown -= 1;
@@ -97464,6 +97507,9 @@ thread_local! {
     static SCALAR_FIELD_UPDATE_NATIVE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(feature = "jit")]
     static SCALAR_FIELD_UPDATE_ARMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Methods that store a field compiled into their caller.
+    #[cfg(feature = "jit")]
+    static SCALAR_FIELD_UPDATE_IN_LINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 
     static PURE_LITERAL_ARGUMENT_CALLS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
     static PURE_SLOT_FIELD_READS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
@@ -116129,17 +116175,12 @@ fn bigint_true_div(x: &num_bigint::BigInt, y: &num_bigint::BigInt) -> f64 {
     }
 }
 
-/// [`bignum_op`]'s `+`, `-`, `*`, `//` and `%` of two ints that each fit in
-/// 128 bits, when the result does too (`None` otherwise, and for a zero
-/// divisor, whose error the slow path raises): CPython's floor semantics,
-/// a machine int when the result fits one.
-fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
-    use BinOpKind as B;
-    if !matches!(op, B::Add | B::Sub | B::Mult | B::FloorDiv | B::Mod) {
-        return None;
-    }
-    // (A big value's one or two 64-bit digits read where they lie.)
-    let wide = |o: &Object| match o {
+/// The value of an int that fits in 128 bits (a big one's one or two
+/// 64-bit digits read where they lie).
+#[inline(always)]
+fn wide_int(o: &Object) -> Option<i128> {
+    match o {
+        Object::Int(i) => Some(i128::from(*i)),
         Object::Long(x) => {
             let mut digits = x.iter_u64_digits();
             if digits.len() > 2 {
@@ -116155,29 +116196,151 @@ fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
             }
         }
         _ => o.as_i64().map(i128::from),
-    };
-    let (x, y) = (wide(a)?, wide(b)?);
-    let r = match op {
+    }
+}
+
+/// [`bignum_op`]'s `+`, `-`, `*`, `//`, `%`, `&`, `|`, `^`, `<<` and `>>`
+/// of two ints that each fit in 128 bits, when the result does too
+/// (`None` otherwise, and for a zero divisor or a negative shift count,
+/// whose errors the slow path raises), with CPython's floor semantics.
+#[inline]
+pub(crate) fn wide_int_op(a: &Object, b: &Object, op: BinOpKind) -> Option<i128> {
+    use BinOpKind as B;
+    if matches!(op, B::Div | B::Pow | B::MatMult) {
+        return None;
+    }
+    let (x, y) = (wide_int(a)?, wide_int(b)?);
+    Some(match op {
         B::Add => x.checked_add(y)?,
         B::Sub => x.checked_sub(y)?,
-        B::Mult => x.checked_mul(y)?,
-        B::FloorDiv => {
-            let q = x.checked_div(y)?;
-            if x % y != 0 && ((x < 0) != (y < 0)) {
-                q - 1
-            } else {
-                q
+        B::Mult => match (i64::try_from(x), i64::try_from(y)) {
+            (Ok(x), Ok(y)) => i128::from(x) * i128::from(y),
+            _ => x.checked_mul(y)?,
+        },
+        B::BitAnd => x & y,
+        B::BitOr => x | y,
+        B::BitXor => x ^ y,
+        B::LShift => {
+            let n = u32::try_from(y).ok().filter(|&n| n < 127)?;
+            let r = x << n;
+            if r >> n != x {
+                return None;
+            }
+            r
+        }
+        B::RShift => {
+            if y < 0 {
+                return None;
+            }
+            x >> y.min(127)
+        }
+        // (Machine words divide as such: a 128-bit division is a call.)
+        B::FloorDiv => match (u64::try_from(x), u64::try_from(y)) {
+            (Ok(x), Ok(y)) => i128::from(x.checked_div(y)?),
+            _ => {
+                let q = x.checked_div(y)?;
+                if x % y != 0 && ((x < 0) != (y < 0)) {
+                    q - 1
+                } else {
+                    q
+                }
+            }
+        },
+        B::Mod => match (u64::try_from(x), u64::try_from(y)) {
+            (Ok(x), Ok(y)) => i128::from(x.checked_rem(y)?),
+            _ => {
+                let r = x.checked_rem(y)?;
+                if r != 0 && ((r < 0) != (y < 0)) {
+                    r + y
+                } else {
+                    r
+                }
+            }
+        },
+        _ => return None,
+    })
+}
+
+/// [`wide_int_op`] of the operands at `pa` and `pb` written to `out`, the
+/// owned ones released. A result past the machine word takes the place of
+/// an owned operand's big value nothing else holds (the temporaries of
+/// `(x * A + C) & MASK`), where a new one allocates twice. `false`,
+/// touching nothing, for what [`wide_int_op`] declines.
+///
+/// # Safety
+/// The operands are initialized; the first is owned (`owned & 1`) in
+/// `out` itself and the second (`owned & 2`) in the slot above it, and
+/// `out` is free otherwise.
+#[inline]
+pub(crate) unsafe fn wide_int_here(
+    out: *mut Object,
+    pa: *const Object,
+    pb: *const Object,
+    owned: u32,
+    op: BinOpKind,
+) -> bool {
+    // SAFETY: the caller's contract; ints run nothing when released.
+    unsafe {
+        let Some(r) = wide_int_op(&*pa, &*pb, op) else {
+            return false;
+        };
+        let release = |but: u32| {
+            if owned & !but & 2 != 0 {
+                drop_hot_at(out.add(1));
+            }
+            if owned & !but & 1 != 0 {
+                drop_hot_at(out);
+            }
+        };
+        if let Ok(v) = i64::try_from(r) {
+            release(0);
+            out.write(Object::Int(v));
+            return true;
+        }
+        let mag = r.unsigned_abs();
+        let digits = [
+            mag as u32,
+            (mag >> 32) as u32,
+            (mag >> 64) as u32,
+            (mag >> 96) as u32,
+        ];
+        let sign = if r < 0 {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        let digits = if digits[2] | digits[3] == 0 {
+            &digits[..2]
+        } else {
+            &digits[..]
+        };
+        for k in 0..2usize {
+            if owned & (1 << k) == 0 {
+                continue;
+            }
+            if let Object::Long(x) = &mut *out.add(k) {
+                if let Some(x) = Rc::get_mut(x) {
+                    x.assign_from_slice(sign, digits);
+                    release(1 << k);
+                    if k == 1 {
+                        out.write(out.add(1).read());
+                    }
+                    return true;
+                }
             }
         }
-        _ => {
-            let r = x.checked_rem(y)?;
-            if r != 0 && ((r < 0) != (y < 0)) {
-                r + y
-            } else {
-                r
-            }
-        }
-    };
+        release(0);
+        out.write(Object::Long(Rc::new(num_bigint::BigInt::new(
+            sign,
+            digits.to_vec(),
+        ))));
+        true
+    }
+}
+
+/// [`wide_int_op`] as a value.
+fn i128_op(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
+    let r = wide_int_op(a, b, op)?;
     Some(match i64::try_from(r) {
         Ok(v) => Object::Int(v),
         Err(_) => Object::Long(Rc::new(num_bigint::BigInt::from(r))),
@@ -116240,6 +116403,14 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         }
     }
 
+    // Both within 128 bits (a machine-int product past 64 bits, and what
+    // is made of it: `(n * n * n) // d`): the arithmetic in `i128`, the
+    // result a machine int when it fits, where promoting both sides
+    // allocated each and grew the result.
+    if let Some(out) = i128_op(a, b, op) {
+        return Ok(out);
+    }
+
     // A big value with a machine int beside it, added, subtracted,
     // multiplied, shifted right or masked: the big one read in place and
     // the machine int as a scalar, where promoting both copied the big
@@ -116275,14 +116446,6 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             return Ok(long_div_small(x, *y, matches!(op, B::FloorDiv)));
         }
         _ => {}
-    }
-
-    // Both within 128 bits (a machine-int product past 64 bits, and what
-    // is made of it: `(n * n * n) // d`): the arithmetic in `i128`, the
-    // result a machine int when it fits, where promoting both sides
-    // allocated each and grew the result.
-    if let Some(out) = i128_op(a, b, op) {
-        return Ok(out);
     }
 
     // Slow path: promote both sides to BigInt.
@@ -117153,6 +117316,90 @@ pub(crate) fn complex_binop_fast(a: &Object, b: &Object, op: BinOpKind) -> Optio
         _ => return None,
     };
     complex_arith(ac, bc, op, mode).ok()
+}
+
+/// `+`, `-` and `*` of two complex numbers, or of one and a `float` or an
+/// `int`, at `pa` and `pb`: the result written to `out` and the owned
+/// operands released, in the box of one nothing else holds (the temporary
+/// of `z * z + c`) where there is one. `false`, touching nothing, for
+/// anything else.
+///
+/// # Safety
+/// As [`wide_int_here`]'s.
+#[inline]
+pub(crate) unsafe fn complex_here(
+    out: *mut Object,
+    pa: *const Object,
+    pb: *const Object,
+    owned: u32,
+    op: BinOpKind,
+) -> bool {
+    use BinOpKind as B;
+    // SAFETY: the caller's contract; numbers run nothing when released.
+    unsafe {
+        let real = |o: &Object| match *o {
+            Object::Float(x) => Some(x),
+            Object::Int(i) => Some(i as f64),
+            _ => None,
+        };
+        let (re, im) = match (&*pa, &*pb) {
+            (Object::Complex(x), Object::Complex(y)) => match op {
+                B::Add => (x.real + y.real, x.imag + y.imag),
+                B::Sub => (x.real - y.real, x.imag - y.imag),
+                B::Mult => complex_prod(x.real, x.imag, y.real, y.imag),
+                _ => return false,
+            },
+            (Object::Complex(x), other) => {
+                let Some(y) = real(other) else {
+                    return false;
+                };
+                match op {
+                    B::Add => (x.real + y, x.imag),
+                    B::Sub => (x.real - y, x.imag),
+                    B::Mult => (x.real * y, x.imag * y),
+                    _ => return false,
+                }
+            }
+            (other, Object::Complex(y)) => {
+                let Some(x) = real(other) else {
+                    return false;
+                };
+                match op {
+                    B::Add => (y.real + x, y.imag),
+                    B::Sub => (x - y.real, -y.imag),
+                    B::Mult => (y.real * x, y.imag * x),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let release = |but: u32| {
+            if owned & !but & 2 != 0 {
+                drop_hot_at(out.add(1));
+            }
+            if owned & !but & 1 != 0 {
+                drop_hot_at(out);
+            }
+        };
+        for k in 0..2usize {
+            if owned & (1 << k) == 0 {
+                continue;
+            }
+            if let Object::Complex(x) = &mut *out.add(k) {
+                if let Some(x) = Rc::get_mut(x) {
+                    (x.real, x.imag) = (re, im);
+                    release(1 << k);
+                    if k == 1 {
+                        out.write(out.add(1).read());
+                    }
+                    return true;
+                }
+            }
+        }
+        release(0);
+        out.write(Object::new_complex(re, im));
+        true
+    }
 }
 
 fn complex_arith(
@@ -119174,8 +119421,10 @@ assert loop(2000) == 1999000
                     let native = SCALAR_FIELD_UPDATE_NATIVE_CALLS.with(std::cell::Cell::get);
                     let attempts = SCALAR_FIELD_UPDATE_ATTEMPTS.with(std::cell::Cell::get);
                     let armed = SCALAR_FIELD_UPDATE_ARMED.with(std::cell::Cell::get);
+                    let in_line = SCALAR_FIELD_UPDATE_IN_LINE.with(std::cell::Cell::get);
                     run(&mut interp, &source);
                     let armed = SCALAR_FIELD_UPDATE_ARMED.with(std::cell::Cell::get) - armed;
+                    let in_line = SCALAR_FIELD_UPDATE_IN_LINE.with(std::cell::Cell::get) - in_line;
                     let native =
                         SCALAR_FIELD_UPDATE_NATIVE_CALLS.with(std::cell::Cell::get) - native;
                     eprintln!("Completed scalar field update {kind} calls: native {native}");
@@ -119186,11 +119435,12 @@ assert loop(2000) == 1999000
                         assert_eq!(attempts, 0, "interpreted calls use their ordinary path");
                         assert_eq!(armed, 0, "in-line updates require JIT");
                     } else if matches!(kind, "parameter" | "constant" | "slots") {
-                        // The helper runs the update until it arms the
-                        // method entry; compiled code runs the rest in line
-                        // (a `__slots__` member's too).
+                        // The method is compiled into its caller, or the
+                        // helper runs the update until it arms the method
+                        // entry and compiled code runs the rest in line (a
+                        // `__slots__` member's too).
                         assert!(
-                            native > 100 || (armed > 0 && native > 0),
+                            in_line > 0 || native > 100 || (armed > 0 && native > 0),
                             "compiled {kind} native update coverage: {native} (armed {armed})"
                         );
                     } else if kind == "class-default" {
@@ -119229,6 +119479,7 @@ assert loop(2000) == 1999000
                 ] {
                     let native = SCALAR_FIELD_UPDATE_NATIVE_CALLS.with(std::cell::Cell::get);
                     let armed = SCALAR_FIELD_UPDATE_ARMED.with(std::cell::Cell::get);
+                    let in_line = SCALAR_FIELD_UPDATE_IN_LINE.with(std::cell::Cell::get);
                     run(
                         &mut interp,
                         &format!("__name__ = 'update_coverage'\n{fixture}\nbench({work})\n"),
@@ -119236,12 +119487,13 @@ assert loop(2000) == 1999000
                     let native =
                         SCALAR_FIELD_UPDATE_NATIVE_CALLS.with(std::cell::Cell::get) - native;
                     let armed = SCALAR_FIELD_UPDATE_ARMED.with(std::cell::Cell::get) - armed;
+                    let in_line = SCALAR_FIELD_UPDATE_IN_LINE.with(std::cell::Cell::get) - in_line;
                     eprintln!(
                         "Application {name} completed updates: native {native}, armed {armed}"
                     );
                     if name == "richards" && !crate::tier2::jit_off_for_process() {
                         assert!(
-                            native > 100 || (armed > 0 && native > 0),
+                            in_line > 0 || native > 100 || (armed > 0 && native > 0),
                             "Richards native update coverage: {native} (armed {armed})"
                         );
                     }

@@ -1,0 +1,29 @@
+# libmimalloc-sys (WeavePy's copy)
+
+This is `libmimalloc-sys` 0.1.49 from crates.io, reduced to what WeavePy
+builds: `build.rs`, the bindings in `src/`, and the sources and headers of
+mimalloc v3 under `c_src/mimalloc/v3`. Both are under the MIT license (see
+`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE`).
+
+## What differs
+
+One function, `mi_free_block_local` in `c_src/mimalloc/v3/src/free.c`. A
+block freed by the thread that owns its page goes on the page's `free` list,
+where upstream puts it on `local_free`.
+
+Upstream hands out every other block of a page before it reuses the one just
+freed. A program that makes and drops small objects all the time, as Python
+programs do, then walks through the whole page and takes a cache miss for
+each object. With the change, an allocation gets the block freed last, which
+is still in the cache. The two lists are otherwise treated alike: `free` is
+taken from first, and `local_free` is moved to it when it runs out. The page's
+`free_is_zero` flag is cleared, since a block that was in use isn't zeroed.
+
+The order of reuse is easier to predict than upstream's. WeavePy doesn't
+build mimalloc's `secure` mode, so upstream's order wasn't a protection it
+relied on either.
+
+## Updating
+
+Copy the files listed above from the new release, apply the change to
+`mi_free_block_local`, and keep this `Cargo.toml` in step with the release's.

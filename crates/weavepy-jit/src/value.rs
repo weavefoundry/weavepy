@@ -31,6 +31,8 @@ pub enum JitType {
     ListInt,
     /// RFC 0061 WS5 — a pinned `list` of `float` elements.
     ListFloat,
+    /// A pinned `list` of `bool` elements (a sieve, a visited table).
+    ListBool,
     /// RFC 0071 WS4 — a pinned `list` of *object* elements (instances
     /// and `None`). Element reads ride the nullable object lane
     /// (loaded elements pin at runtime, `None` as `-1`); the helpers
@@ -67,8 +69,8 @@ pub enum JitType {
     /// conflict, not a `-1`.
     Str,
     /// RFC 0071 WS6 — a *pinned* exact `bytes` (subclasses stay
-    /// `Unknown`); same discipline as [`JitType::Str`]. `BytesGetItem`
-    /// reads bytes as `Int`s through the registered helper.
+    /// `Unknown`); same discipline as [`JitType::Str`]. Its
+    /// items are read as [`crate::ir::BufKind::Bytes`].
     Bytes,
     /// RFC 0073 WS2 — a *pinned* exact `dict` (subclasses stay
     /// `Unknown`). Unlike the list lanes the key/value lanes are not
@@ -107,6 +109,7 @@ impl JitType {
             self,
             JitType::ListInt
                 | JitType::ListFloat
+                | JitType::ListBool
                 | JitType::ListObj
                 | JitType::ListListFloat
                 | JitType::ListListInt
@@ -126,6 +129,7 @@ impl JitType {
             self,
             JitType::ListInt
                 | JitType::ListFloat
+                | JitType::ListBool
                 | JitType::ListObj
                 | JitType::ListListFloat
                 | JitType::ListListInt
@@ -143,6 +147,7 @@ impl JitType {
         match self {
             JitType::ListInt => Some(JitType::Int),
             JitType::ListFloat => Some(JitType::Float),
+            JitType::ListBool => Some(JitType::Bool),
             JitType::ListObj => Some(JitType::Obj),
             JitType::ListListFloat => Some(JitType::ListFloat),
             JitType::ListListInt => Some(JitType::ListInt),
@@ -158,6 +163,7 @@ impl JitType {
         match elem {
             JitType::Int => Some(JitType::ListInt),
             JitType::Float => Some(JitType::ListFloat),
+            JitType::Bool => Some(JitType::ListBool),
             JitType::Obj => Some(JitType::ListObj),
             JitType::ListFloat => Some(JitType::ListListFloat),
             JitType::ListInt => Some(JitType::ListListInt),
@@ -187,6 +193,7 @@ impl JitType {
             JitType::ListObj => Some(6),
             JitType::ListListFloat => Some(7),
             JitType::ListListInt => Some(8),
+            JitType::ListBool => Some(9),
             _ => None,
         }
     }
@@ -205,6 +212,7 @@ impl JitType {
             6 => Some(JitType::ListObj),
             7 => Some(JitType::ListListFloat),
             8 => Some(JitType::ListListInt),
+            9 => Some(JitType::ListBool),
             _ => None,
         }
     }

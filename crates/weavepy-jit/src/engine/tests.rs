@@ -8,6 +8,7 @@ fn function(ops: &[TOp]) -> TFunc {
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
+        unset_locals: vec![],
         max_stack: 2,
         entry_block: 0,
         global_guards: vec![],
@@ -27,6 +28,7 @@ fn function(ops: &[TOp]) -> TFunc {
         len_spans: vec![],
         method_spans: vec![],
         attr_sites: vec![],
+        buf_slots: vec![],
         method_sites: vec![],
         str_method_sites: vec![],
         str_method_spans: vec![],
@@ -391,6 +393,7 @@ fn attribute_chains_keep_the_first_read_deopt_snapshot() {
                 self_ctor: None,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             })
             .collect();
@@ -716,6 +719,7 @@ fn cached_attribute_chains_keep_native_fallback_and_exact_exits() {
                 self_ctor: None,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             })
             .collect();
@@ -993,6 +997,7 @@ fn adjacent_scalar_reads_share_only_a_guarded_value() {
                 self_ctor: None,
                 slot_member: false,
                 in_line: false,
+                buf: None,
                 position: None,
             };
             2

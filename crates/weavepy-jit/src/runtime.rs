@@ -209,6 +209,7 @@ pub struct ObjLayout {
     pub tag_none: u8,
     pub tag_str: u8,
     pub tag_bytes: u8,
+    pub tag_list: u8,
     /// A class value's tag (its payload pointer is the class pointer).
     pub tag_type: u8,
     /// An instance value's payload pointer → the instance's class pointer,
@@ -661,22 +662,64 @@ pub(crate) fn is_obj_helper_addr() -> usize {
     IS_OBJ_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 static STR_LEN_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BYTES_LEN_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BYTES_GET_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Register the process-wide string/bytes read helpers (RFC 0071 WS6).
 /// Must precede the first compile of a frame containing `StrEq`,
-/// `StrLen`, `BytesLen`, or `BytesGetItem` ops.
-pub fn register_str_helpers(
-    eq: StrEqHelper,
-    str_len: StrLenHelper,
-    bytes_len: StrLenHelper,
-    bytes_get: BytesGetHelper,
-) {
+/// or `StrLen` ops.
+pub fn register_str_helpers(eq: StrEqHelper, str_len: StrLenHelper) {
     STR_EQ_HELPER.store(eq as usize, std::sync::atomic::Ordering::Release);
     STR_LEN_HELPER.store(str_len as usize, std::sync::atomic::Ordering::Release);
-    BYTES_LEN_HELPER.store(bytes_len as usize, std::sync::atomic::Ordering::Release);
-    BYTES_GET_HELPER.store(bytes_get as usize, std::sync::atomic::Ordering::Release);
+}
+
+static BUF_ITEMS_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide container-header helper: `(frame, pin,
+/// kind) -> items`, the address of the items of the pinned container,
+/// their count in `ret_bits`, or zero when the pin holds no container of
+/// that [`crate::ir::BufKind`]. It runs no Python code. Must precede the
+/// first compile of a frame containing `BufGet`, `BufSet` or `BufLen` ops.
+pub fn register_buf_items_helper(items: BytesGetHelper) {
+    BUF_ITEMS_HELPER.store(items as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// Set in the kind passed to the container-header helper when what it's
+/// given is the address of the container's value (an instance's field)
+/// rather than a pin.
+pub const BUF_AT_ADDRESS: i64 = 1 << 8;
+
+#[must_use]
+pub(crate) fn buf_items_helper_addr() -> usize {
+    BUF_ITEMS_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static STR_ORD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STR_ORD_AT_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STR_CHR_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide character helpers: `ord` of a pinned `str`
+/// (its one code point), `ord` of the character at an index of one, and
+/// `chr` of an int (the new `str`'s pin). A negative answer deopts. Must
+/// precede the first compile of a frame containing `StrOrd`, `StrOrdAt`
+/// or `StrChr` ops.
+pub fn register_str_char_helpers(ord: StrLenHelper, ord_at: BytesGetHelper, chr: StrLenHelper) {
+    STR_ORD_AT_HELPER.store(ord_at as usize, std::sync::atomic::Ordering::Release);
+    STR_CHR_HELPER.store(chr as usize, std::sync::atomic::Ordering::Release);
+    STR_ORD_HELPER.store(ord as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn str_ord_helper_addr() -> usize {
+    STR_ORD_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn str_ord_at_helper_addr() -> usize {
+    STR_ORD_AT_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn str_chr_helper_addr() -> usize {
+    STR_CHR_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[must_use]
@@ -687,16 +730,6 @@ pub(crate) fn str_eq_helper_addr() -> usize {
 #[must_use]
 pub(crate) fn str_len_helper_addr() -> usize {
     STR_LEN_HELPER.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[must_use]
-pub(crate) fn bytes_len_helper_addr() -> usize {
-    BYTES_LEN_HELPER.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[must_use]
-pub(crate) fn bytes_get_helper_addr() -> usize {
-    BYTES_GET_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// RFC 0073 WS2 — key-lane discriminant passed to the dict helpers
@@ -1096,6 +1129,12 @@ pub type PollHelper = unsafe extern "C" fn(frame: *mut JitFrame) -> i64;
 /// is one register decrement + predictable branch per iteration.
 pub const JIT_POLL_STRIDE: i64 = 1024;
 
+/// What the slot of a local that isn't bound holds, in any lane: an exit
+/// leaves such a local unbound. (A quiet NaN whose payload no arithmetic
+/// makes; no pin index; as an int, a number some 2^53 short of the largest,
+/// which nothing arrives at but by chance, once in 2^64.)
+pub const UNSET_BITS: u64 = 0x7ff8_6b1d_93c5_e2a7;
+
 static POLL_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Register the process-wide eval-breaker poll helper (RFC 0067 WS2).
@@ -1392,6 +1431,36 @@ pub fn register_math_helpers(
     MATH_COS_HELPER.store(cos as usize, std::sync::atomic::Ordering::Release);
     FLOAT_FLOORDIV_HELPER.store(floordiv as usize, std::sync::atomic::Ordering::Release);
     FLOAT_MOD_HELPER.store(fmod as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// The libm helpers of [`crate::MathFunc`]s past `sin` and `cos`.
+static MATH_UNARY_HELPERS: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+fn math_unary_slot(func: crate::ir::MathFunc) -> Option<&'static std::sync::atomic::AtomicUsize> {
+    use crate::ir::MathFunc as M;
+    let k = match func {
+        M::Exp => 0,
+        M::Log => 1,
+        M::Tan => 2,
+        M::Atan => 3,
+        _ => return None,
+    };
+    Some(&MATH_UNARY_HELPERS[k])
+}
+
+/// Register the libm function behind `func` (`exp`, `log`, `tan` or
+/// `atan`; the others have registrations of their own). Must precede the
+/// first compile of a frame that calls it.
+pub fn register_math_unary_helper(func: crate::ir::MathFunc, f: MathUnaryHelper) {
+    if let Some(slot) = math_unary_slot(func) {
+        slot.store(f as usize, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[must_use]
+pub(crate) fn math_unary_helper_addr(func: crate::ir::MathFunc) -> usize {
+    math_unary_slot(func).map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire))
 }
 
 #[must_use]

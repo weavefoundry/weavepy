@@ -25,6 +25,7 @@ mod fold;
 pub mod fxhash;
 pub mod ir;
 mod liveness;
+mod loops;
 mod mem;
 mod replay;
 mod simplify;

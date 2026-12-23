@@ -172,6 +172,13 @@ pub(crate) trait Asm {
     fn not(&mut self, ty: Type, dst: Reg, a: Reg);
     fn neg(&mut self, ty: Type, dst: Reg, a: Reg);
     fn extend(&mut self, signed: bool, from: Type, to: Type, dst: Reg, a: Reg);
+    /// Whether the code from here on is in a loop.
+    fn hot(&mut self, _on: bool) {}
+    /// Whether the flags already say whether `a` is zero at `ty`'s width,
+    /// as `test` would have them.
+    fn zero_flag(&self, _ty: Type, _a: Reg) -> bool {
+        false
+    }
     /// Set flags from `a - b`, at `ty`'s width.
     fn cmp(&mut self, ty: Type, a: Reg, b: Opnd);
     /// Whether `cmp` takes `imm` as its immediate operand.
@@ -191,6 +198,8 @@ pub(crate) trait Asm {
     fn fabs(&mut self, ty: Type, dst: Reg, a: Reg);
     fn fsqrt(&mut self, ty: Type, dst: Reg, a: Reg);
     fn fcvt_from_sint(&mut self, from: Type, to: Type, dst: Reg, a: Reg);
+    /// An `f64` in range toward zero to an `i64`.
+    fn fcvt_to_sint(&mut self, dst: Reg, a: Reg);
     /// Move bits between an integer and a float register.
     fn bitcast(&mut self, ty: Type, dst: Reg, a: Reg);
     /// Compare `a` with `b` for `cc` (the target may swap them).
