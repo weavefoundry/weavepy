@@ -515,7 +515,7 @@ impl Drop for FrameLocals {
 }
 
 /// A frame's cells: its cell variables, then its free variables.
-pub(crate) type FrameCells = Rc<Vec<Rc<RefCell<Object>>>>;
+pub(crate) type FrameCells = crate::cells::Cells;
 
 /// Empty `values`, the last value first (the order CPython's
 /// `_PyFrame_ClearLocals` releases a frame's locals in).
@@ -555,33 +555,45 @@ fn release_held_cells_and_locals(
     cells: &mut FrameCells,
     locals: &mut Vec<Object>,
 ) {
-    let Some(held) = Rc::get_mut(cells) else {
+    let Some(held) = cells.owned() else {
         return release_values(locals);
     };
+    // Cells that something else holds too, a closure that got away, go
+    // unobserved in any order.
+    let mut last = false;
+    for cell in held.iter_mut() {
+        match cell {
+            Object::Cell(c) if Rc::strong_count(c) == 1 => last = true,
+            _ => *cell = Object::None,
+        }
+    }
+    if !last {
+        return release_values(locals);
+    }
     // The slot of each cell variable that is an argument (its value moved
     // out of the slot into the cell), and the inverse.
     let (args, of_slot): (&[u32], &[u32]) =
         crate::code_vm_ext(code).map_or((&[], &[]), |ext| (&ext.cell_args, &ext.cell_of_slot));
     let args = &args[..args.len().min(held.len())];
+    let held_len = held.len();
     if of_slot.is_empty() {
-        while let Some(cell) = held.pop() {
-            drop(cell);
+        for cell in held.iter_mut().rev() {
+            drop(std::mem::replace(cell, Object::None));
         }
         return release_values(locals);
     }
-    let ncells = held.len();
-    let cell_base = held.as_mut_ptr();
+    let mut let_go = |i: usize| drop(std::mem::replace(&mut held[i], Object::None));
+    let ncells = held_len;
     let nlocals = locals.len();
     let local_base = locals.as_mut_ptr();
-    // SAFETY: both vectors forget their values first, and each value is
+    // SAFETY: the locals forget their values first, and each value is
     // released exactly once: a cell that isn't an argument's in the first
     // loop, an argument's at its slot or, past the locals, in the last.
     unsafe {
-        held.set_len(0);
         locals.set_len(0);
         for i in (0..ncells).rev() {
             if args.get(i).is_none_or(|&s| s == u32::MAX) {
-                std::ptr::drop_in_place(cell_base.add(i));
+                let_go(i);
             }
         }
         for k in (0..nlocals).rev() {
@@ -589,13 +601,13 @@ fn release_held_cells_and_locals(
             // (`u32::MAX`, a slot with no cell, is past `args`.)
             if let Some(&i) = of_slot.get(k) {
                 if (i as usize) < args.len() {
-                    std::ptr::drop_in_place(cell_base.add(i as usize));
+                    let_go(i as usize);
                 }
             }
         }
         for (i, &s) in args.iter().enumerate() {
             if s != u32::MAX && s as usize >= nlocals {
-                std::ptr::drop_in_place(cell_base.add(i));
+                let_go(i);
             }
         }
     }

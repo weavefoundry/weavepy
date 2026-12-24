@@ -18,6 +18,7 @@
 // (Much of the crate serves compiled code alone.)
 #![cfg_attr(not(feature = "jit"), allow(dead_code))]
 
+use crate::cells::{Cells, SpareCells};
 use crate::shared_value::{SharedSlice, SharedStr, ThinArc};
 use crate::sync::Rc;
 use crate::sync::{Cell, RefCell, ThreadCell};
@@ -48,6 +49,7 @@ pub mod builtin_docs_data;
 pub mod builtin_types;
 pub mod builtins;
 pub mod capi_watchers;
+pub mod cells;
 pub mod compact_vec;
 pub mod cpython_headers;
 pub mod descr_registry;
@@ -139,10 +141,9 @@ pub struct Frame {
     /// [`frame_slots::release_cells_and_locals`].)
     stack: frame_slots::FrameStack,
     /// Cell storage. Layout: `code.cellvars` first, then `code.freevars`.
-    /// Behind an `Rc` (RFC 0058): built once in `make_frame`, never
-    /// resized afterwards, and shared with the frame's `FrameShell` /
-    /// `PyFrame` without a per-call `Vec` clone.
-    cells: Rc<Vec<Rc<RefCell<Object>>>>,
+    /// One handle (RFC 0058), made once and shared with the frame's
+    /// `FrameShell` / `PyFrame` (see [`cells::Cells`]).
+    cells: Cells,
     /// Local variables, indexed by `LOAD_FAST` / `STORE_FAST`.
     ///
     /// Shared storage (RFC 0047): the same allocation backs the
@@ -583,8 +584,20 @@ pub(crate) fn generator_frame_traverse<const PEEK: bool, V: crate::gc_trace::Vis
         for v in frame.stack.iter() {
             visit.visit(v);
         }
-        for c in frame.cells.iter() {
-            with_read::<PEEK, _, _>(&**c, |v| visit.visit(v));
+        if PEEK {
+            // (Every handle on the cells is an edge to their tuple, like
+            // those on the globals below.)
+            frame.cells.traverse(visit);
+            if let Some(cells) = frame.shell_cache.as_ref().and_then(|s| s.cells.owned()) {
+                cells.traverse(visit);
+            }
+            if let Some(Ok(cells)) = frame.py_frame.as_ref().map(|py| py.cells.try_borrow()) {
+                cells.traverse(visit);
+            }
+        } else {
+            for c in frame.cells.iter() {
+                with_read::<PEEK, _, _>(&**c, |v| visit.visit(v));
+            }
         }
         // `f_globals` is a real edge (CPython's `frame_traverse` visits
         // it): a generator parked in an `exec()` namespace that also names
@@ -1520,7 +1533,7 @@ impl Default for Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
-            spare_cells: SpareCells::new(None),
+            spare_cells: SpareCells::new(),
             unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -1704,7 +1717,7 @@ impl Interpreter {
             leaf_hit: std::cell::RefCell::new((Default::default(), 0)),
             leaf_last: std::cell::Cell::new(0),
             spare_varkw: std::cell::Cell::new(None),
-            spare_cells: SpareCells::new(None),
+            spare_cells: SpareCells::new(),
             unpack_prefix: std::cell::Cell::new(None),
             core_next: ThreadCell::new(None),
             core_truth: ThreadCell::new(None),
@@ -4776,7 +4789,7 @@ impl Interpreter {
         // the calling site — CPython 3.12+ likewise skips the callee's
         // still-incomplete frame (`test_tracemalloc.test_no_incomplete_frames`).
         if crate::stdlib::tracemalloc_real::is_tracking() && !cells.is_empty() {
-            crate::stdlib::tracemalloc_real::track_new_cells(&cells);
+            crate::stdlib::tracemalloc_real::track_new_cells(cells.iter());
         }
         for cell in closure {
             match cell {
@@ -4791,11 +4804,7 @@ impl Interpreter {
                 self.builtins_obj_for_globals(&globals),
             ),
         };
-        let cells = if cells.is_empty() {
-            crate::object::empty_cells()
-        } else {
-            Rc::new(cells)
-        };
+        let cells = Cells::from_exact_iter(cells.into_iter());
         Frame {
             code,
             locals: frame_slots::FrameLocals::from_shared(locals_rc),
@@ -6207,10 +6216,10 @@ impl Interpreter {
                         m.builtins = crate::object::FrameSlot::borrowed(&frame.builtins);
                     }
                     // The one handle an activation *can* rebind: the PEP 709
-                    // cell restore goes through `Rc::make_mut`, which swaps
-                    // in a fresh vector when the old one is shared. Only
-                    // the shared empty vector (never indexed, never
-                    // rebound) is borrowed.
+                    // cell restore goes through `Cells::set`, which swaps
+                    // in a fresh tuple when the old one is shared. Only
+                    // the shared empty one (never indexed, never rebound)
+                    // is borrowed.
                     m.cells = if frame.cells.is_empty() {
                         // SAFETY: as above.
                         unsafe { crate::object::FrameSlot::borrowed(&frame.cells) }
@@ -8113,8 +8122,8 @@ impl Interpreter {
         // the cell goes back into its cell slot, not the fast slot.
         if let Object::Cell(c) = &v {
             if let Some(ci) = Self::shared_cell_index(&frame.code, slot) {
-                if !Rc::ptr_eq(&frame.cells[ci], c) {
-                    Rc::make_mut(&mut frame.cells)[ci] = c.clone();
+                if !frame.cells.get(ci).is_some_and(|at| Rc::ptr_eq(at, c)) {
+                    frame.cells.set(ci, c.clone());
                 }
                 // A comprehension that used the shared slot as a plain
                 // local left its last value there; in CPython the slot
@@ -9127,8 +9136,7 @@ impl Interpreter {
             return self
                 .inline_bind_with(frame, shell, pc, act, code, callable, guard, cells, true);
         }
-        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> =
-            f.lean_cells_ref(&code).expect("checked by the shape");
+        let cells: *const Cells = f.lean_cells_ref(&code).expect("checked by the shape");
         self.inline_bind_cells(frame, shell, pc, act, code, callable, guard, cells)
     }
 
@@ -9145,11 +9153,11 @@ impl Interpreter {
         code: Rc<CodeObject>,
         callable: Object,
         guard: crate::recursion::Guard,
-        cells: *const Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: *const Cells,
     ) -> Box<InlineAct> {
         // SAFETY: the caller's contract — `callable` (moved into the
         // slot below) or the process keeps it alive.
-        let cells = borrowed_rc(unsafe { &*cells });
+        let cells = unsafe { &*cells }.borrowed();
         self.inline_bind_with(frame, shell, pc, act, code, callable, guard, cells, false)
     }
 
@@ -9168,7 +9176,7 @@ impl Interpreter {
         code: Rc<CodeObject>,
         callable: Object,
         guard: crate::recursion::Guard,
-        cells: Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: Cells,
         owned: bool,
     ) -> Box<InlineAct> {
         let Object::Function(f) = &callable else {
@@ -13395,7 +13403,7 @@ impl Interpreter {
         f: &PyFunction,
         code: Rc<CodeObject>,
         locals: Rc<RefCell<Vec<Object>>>,
-        cells: &Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: &Cells,
     ) -> LeanFrame {
         // SAFETY: the caller's contract.
         unsafe { Self::lean_frame_over(f, code, locals, cells, self.pooled_stack()) }
@@ -13411,13 +13419,13 @@ impl Interpreter {
         f: &PyFunction,
         code: Rc<CodeObject>,
         locals: Rc<RefCell<Vec<Object>>>,
-        cells: &Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: &Cells,
         stack: frame_slots::FrameStack,
     ) -> LeanFrame {
         LeanFrame(std::mem::ManuallyDrop::new(Frame {
             code,
             locals: frame_slots::FrameLocals::from_shared(locals),
-            cells: borrowed_rc(cells),
+            cells: cells.borrowed(),
             stack,
             globals: borrowed_rc(&f.globals),
             builtins: borrowed_rc(&f.builtins),
@@ -21690,9 +21698,12 @@ impl Interpreter {
                 // (Its parameters that are cells move into them.)
                 fresh_cells(&self.spare_cells, &*fp, code_rc, fr.locals.storage())
             } else if cells {
-                borrowed_rc((*fp).lean_cells_ref(code_rc).expect("checked by the call"))
+                (*fp)
+                    .lean_cells_ref(code_rc)
+                    .expect("checked by the call")
+                    .borrowed()
             } else {
-                borrowed_rc(crate::object::empty_cells_ref())
+                Cells::none().borrowed()
             };
             std::ptr::write(&raw mut fr.cells, frame_cells);
             std::ptr::write(&raw mut fr.globals, borrowed_rc(&(*fp).globals));
@@ -24461,7 +24472,7 @@ impl Interpreter {
         let Some(cells) = init.lean_cells_ref(code) else {
             return false;
         };
-        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+        let cells: *const Cells = cells;
         let act = self.inline_slot();
         // SAFETY: a parked slot's locals storage is its own, and empty.
         let locals = unsafe { act.frame.locals.storage() };
@@ -24837,7 +24848,7 @@ impl Interpreter {
         let Some(cells) = init.lean_cells_ref(code) else {
             return false;
         };
-        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+        let cells: *const Cells = cells;
         let crate::recursion::Enter::Ok(guard) = crate::recursion::enter_with(sw.depth_cell) else {
             return false;
         };
@@ -25297,7 +25308,7 @@ impl Interpreter {
         let Some(cells) = init.lean_cells_ref(&code) else {
             unreachable!("checked above");
         };
-        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+        let cells: *const Cells = cells;
         // SAFETY: as above.
         let locals = unsafe { act.frame.locals.storage() };
         fill_unbound(locals, code.varnames.len());
@@ -25491,7 +25502,7 @@ impl Interpreter {
         let Some(cells) = init.lean_cells_ref(&code) else {
             unreachable!("checked above");
         };
-        let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+        let cells: *const Cells = cells;
         let act = self.inline_slot();
         // SAFETY: a parked slot's locals storage is its own, and empty.
         let locals = unsafe { act.frame.locals.storage() };
@@ -35854,7 +35865,7 @@ impl Interpreter {
             ..
         } = frame;
         let code: &CodeObject = code_rc;
-        let cells: &[Rc<RefCell<Object>>] = cells;
+        let cells: &Cells = cells;
         let instrs: &[weavepy_compiler::Instruction] = &code.instructions;
         let consts = code_const_objects(code);
         // SAFETY: RFC 0065 (WS3) — see `load_fast_value`. The burst runs
@@ -47450,7 +47461,11 @@ impl Interpreter {
                 // fresh one, or uses the fast slot as a plain local),
                 // and the restore puts that cell back.
                 if let Some(ci) = Self::shared_cell_index(&frame.code, slot) {
-                    let cell = frame.cells[ci].clone();
+                    let cell = frame
+                        .cells
+                        .get(ci)
+                        .cloned()
+                        .ok_or_else(|| RuntimeError::Internal("bad cell index".to_owned()))?;
                     frame.push(Object::Cell(cell));
                     return Ok(StepOutcome::Continue);
                 }
@@ -47712,11 +47727,9 @@ impl Interpreter {
                 if frame.pc as usize > resume_at + 1 {
                     let fresh = Rc::new(RefCell::new(Object::Unbound));
                     if crate::stdlib::tracemalloc_real::is_tracking() {
-                        crate::stdlib::tracemalloc_real::track_new_cells(std::slice::from_ref(
-                            &fresh,
-                        ));
+                        crate::stdlib::tracemalloc_real::track_new_cells([&fresh]);
                     }
-                    Rc::make_mut(&mut frame.cells)[slot] = fresh;
+                    frame.cells.set(slot, fresh);
                 }
             }
             OpCode::LoadClosure | OpCode::LoadClosureBorrow => {
@@ -51286,7 +51299,7 @@ impl Interpreter {
                         n += 1;
                     }
                     OpCode::LoadDeref => {
-                        let v = frame.cells[ins.arg as usize].peek().cloned();
+                        let v = frame.cells.get(ins.arg as usize)?.peek().cloned();
                         stack.add(n).write(v.unwrap_or(Object::None));
                         n += 1;
                     }
@@ -79117,9 +79130,13 @@ impl Interpreter {
                 return Err(type_error("arg 4 (defaults) must be None or tuple"));
             }
         };
+        // (The function keeps the tuple itself.)
         let closure = match args.get(4) {
-            Some(Object::Tuple(items)) => items.to_vec(),
-            Some(Object::None) | None => vec![],
+            Some(Object::Tuple(items)) => crate::object::Closure::from(items.clone()),
+            Some(Object::None) | None if !code.freevars.is_empty() => {
+                return Err(type_error("arg 5 (closure) must be tuple"));
+            }
+            Some(Object::None) | None => crate::object::Closure::default(),
             Some(_) => {
                 return Err(type_error("arg 5 (closure) must be None or tuple"));
             }
@@ -79140,10 +79157,17 @@ impl Interpreter {
             }
         };
         if closure.len() != code.freevars.len() {
-            return Err(type_error(format!(
-                "function() requires a code object with {} free vars, not {}",
-                closure.len(),
+            return Err(value_error(format!(
+                "{} requires closure of length {}, not {}",
+                code.name,
                 code.freevars.len(),
+                closure.len(),
+            )));
+        }
+        if let Some(other) = closure.iter().find(|c| !matches!(c, Object::Cell(_))) {
+            return Err(type_error(format!(
+                "arg 5 (closure) expected cell, found {}",
+                other.type_name()
             )));
         }
         // Resolve `func_builtins` from the supplied globals now
@@ -79170,11 +79194,10 @@ impl Interpreter {
             builtins,
             defaults: defaults.into(),
             kw_defaults: kw_defaults.into(),
-            closure: closure.into(),
+            closure,
             attrs: RefCell::new(None),
             slots_raw: crate::sync::OnceBox::new(),
             slot_seed: RefCell::new(None),
-            closure_cells: std::sync::OnceLock::new(),
             defaults_override: crate::object::OverrideFlag::new(false),
             names_kept: crate::sync::Cell::new(0),
             kwonly_memo: crate::sync::Cell::new(0),
@@ -79709,7 +79732,7 @@ impl Interpreter {
         }
         // The body's cells, for after it has run (a finished frame releases
         // its own).
-        let body_cells = Rc::clone(&frame.cells);
+        let body_cells = frame.cells.clone();
         let _ = self.run_frame(&mut frame)?;
 
         // PEP 3135: when the body created a `__class__` cell (a method
@@ -79954,7 +79977,7 @@ impl Interpreter {
     /// class body minted a `__class__` cell, it must now hold exactly the
     /// object being returned as the class.
     fn check_classcell_propagated(
-        body_cells: &[Rc<RefCell<Object>>],
+        body_cells: &Cells,
         body_fn: &Rc<PyFunction>,
         name: &str,
         cls: &Object,
@@ -80082,7 +80105,7 @@ impl Interpreter {
         }
         // The body's cells, for after it has run (a finished frame releases
         // its own).
-        let body_cells = Rc::clone(&frame.cells);
+        let body_cells = frame.cells.clone();
         let _ = self.run_frame(&mut frame)?;
 
         // PEP 560: when `__mro_entries__` rewrote the bases, expose the
@@ -84604,7 +84627,7 @@ impl Interpreter {
             return Err(args);
         }
         let cells = if keep.closed && f.closure.is_empty() {
-            Some(crate::object::empty_cells_ref())
+            Some(Cells::none())
         } else {
             f.lean_cells_ref(&keep.frame.code)
         };
@@ -84638,7 +84661,7 @@ impl Interpreter {
                 }
                 // (Fresh cells are the frame's own until it is done.)
                 let cells = match cells {
-                    Some(cells) => borrowed_rc(cells),
+                    Some(cells) => cells.borrowed(),
                     None => fresh_cells(
                         &self.spare_cells,
                         f,
@@ -85051,9 +85074,7 @@ impl Interpreter {
         };
         // (Written again before each activation, as the function's other
         // handles.)
-        let cells = f
-            .lean_cells_ref(code)
-            .unwrap_or_else(|| crate::object::empty_cells_ref());
+        let cells = f.lean_cells_ref(code).unwrap_or_else(|| Cells::none());
         let mut none: Vec<Object> = Vec::new();
         let locals = self.pooled_locals_from_args(&mut none, nlocals);
         // SAFETY: the handles borrowed from `f` here are written again
@@ -85700,7 +85721,7 @@ impl Interpreter {
         code: Rc<CodeObject>,
         locals: Rc<RefCell<Vec<Object>>>,
         stack: frame_slots::FrameStack,
-        cells: Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: Cells,
         start: usize,
     ) -> Frame {
         Self::gen_frame_in(&f.globals, &f.builtins, code, locals, stack, cells, start)
@@ -85714,7 +85735,7 @@ impl Interpreter {
         code: Rc<CodeObject>,
         locals: Rc<RefCell<Vec<Object>>>,
         stack: frame_slots::FrameStack,
-        cells: Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: Cells,
         start: usize,
     ) -> Frame {
         Frame {
@@ -85780,16 +85801,15 @@ impl Interpreter {
             return None;
         }
         let cells = if closure.is_empty() {
-            crate::object::empty_cells_ref().clone()
+            Cells::none().clone()
         } else {
-            let mut cells = Vec::with_capacity(closure.len());
-            for c in closure {
-                let Object::Cell(c) = c else {
-                    return None;
-                };
-                cells.push(c.clone());
+            if !closure.iter().all(|c| matches!(c, Object::Cell(_))) {
+                return None;
             }
-            Rc::new(cells)
+            Cells::from_exact_iter(closure.iter().map(|c| match c {
+                Object::Cell(c) => c.clone(),
+                _ => unreachable!("checked above"),
+            }))
         };
         let nlocals = code.varnames.len();
         let GenParts {
@@ -86454,7 +86474,7 @@ impl Interpreter {
         &mut self,
         f: &PyFunction,
         code: &Rc<CodeObject>,
-        cells: &Rc<Vec<Rc<RefCell<Object>>>>,
+        cells: &Cells,
         args: *const Object,
         nargs: usize,
         start: usize,
@@ -86477,7 +86497,7 @@ impl Interpreter {
         unsafe {
             std::ptr::write(&raw mut fr.globals, borrowed_rc(&f.globals));
             std::ptr::write(&raw mut fr.builtins, borrowed_rc(&f.builtins));
-            std::ptr::write(&raw mut fr.cells, borrowed_rc(cells));
+            std::ptr::write(&raw mut fr.cells, cells.borrowed());
         }
         let nlocals = code.varnames.len();
         {
@@ -86559,7 +86579,7 @@ impl Interpreter {
         let frame = Frame {
             code: placeholder.code.clone(),
             locals: frame_slots::FrameLocals::from_shared(locals),
-            cells: borrowed_rc(&placeholder.cells),
+            cells: placeholder.cells.borrowed(),
             stack,
             globals: borrowed_rc(&placeholder.dict),
             builtins: borrowed_rc(&placeholder.dict),
@@ -86603,7 +86623,7 @@ impl Interpreter {
             unsafe {
                 std::ptr::write(&raw mut fr.globals, Rc::clone(&fr.globals));
                 std::ptr::write(&raw mut fr.builtins, Rc::clone(&fr.builtins));
-                std::ptr::write(&raw mut fr.cells, Rc::clone(&fr.cells));
+                std::ptr::write(&raw mut fr.cells, fr.cells.clone());
             }
         }
         // SAFETY: moved out once; the slot treats the field as stale from
@@ -86660,7 +86680,7 @@ impl Interpreter {
             unsafe {
                 std::ptr::write(&raw mut fr.globals, Rc::clone(&fr.globals));
                 std::ptr::write(&raw mut fr.builtins, Rc::clone(&fr.builtins));
-                std::ptr::write(&raw mut fr.cells, Rc::clone(&fr.cells));
+                std::ptr::write(&raw mut fr.cells, fr.cells.clone());
             }
         }
         // SAFETY: moved out once; the parked slot treats the field as
@@ -87464,7 +87484,7 @@ impl Interpreter {
             }
             if Self::lean_code_ok(&code) && locals.len() <= code.varnames.len() {
                 if let Some(cells) = f.lean_cells_ref(&code) {
-                    let cells: *const Rc<Vec<Rc<RefCell<Object>>>> = cells;
+                    let cells: *const Cells = cells;
                     let n = code.varnames.len();
                     let locals_rc = self.pooled_locals_from_args(&mut locals, n);
                     self.recycle_scratch(locals);
@@ -87507,7 +87527,7 @@ impl Interpreter {
         let mut frame = Frame {
             code,
             locals: frame_slots::FrameLocals::from_shared(locals_rc),
-            cells: crate::object::empty_cells(),
+            cells: Cells::none().clone(),
             stack: self.pooled_stack(),
             globals: f.globals.clone(),
             builtins: f.builtins.clone(),
@@ -96671,7 +96691,7 @@ fn parked_lean_frame_with(stack_room: usize) -> LeanFrame {
     LeanFrame(std::mem::ManuallyDrop::new(Frame {
         code: borrowed_rc(&placeholder.code),
         locals: frame_slots::FrameLocals::from_shared(Rc::new(RefCell::new(Vec::new()))),
-        cells: borrowed_rc(&placeholder.cells),
+        cells: placeholder.cells.borrowed(),
         stack: frame_slots::FrameStack::with_capacity(stack_room),
         globals: borrowed_rc(&placeholder.dict),
         builtins: borrowed_rc(&placeholder.dict),
@@ -96724,7 +96744,7 @@ impl Drop for InlineAct {
 /// The handles a parked [`InlineAct`] starts from.
 struct InlinePlaceholder {
     code: Rc<CodeObject>,
-    cells: Rc<Vec<Rc<RefCell<Object>>>>,
+    cells: Cells,
     dict: Rc<RefCell<DictData>>,
 }
 
@@ -96732,7 +96752,7 @@ fn inline_placeholder() -> &'static InlinePlaceholder {
     static PLACEHOLDER: std::sync::OnceLock<InlinePlaceholder> = std::sync::OnceLock::new();
     PLACEHOLDER.get_or_init(|| InlinePlaceholder {
         code: Rc::new(CodeObject::default()),
-        cells: Rc::new(Vec::new()),
+        cells: Cells::none().clone(),
         dict: Rc::new(RefCell::new(DictData::default())),
     })
 }
@@ -97498,39 +97518,30 @@ fn closure_cells_ok(f: &PyFunction, code: &CodeObject) -> bool {
 /// The cells of a call of `f` running `code`, which has cell variables,
 /// as `make_frame` builds them: a fresh cell per cell variable, holding
 /// the bound local of that name (moved out of `locals`) or nothing, then
-/// `f`'s closure cells (checked by [`closure_cells_ok`]). In `spare`'s
-/// vector, an empty one, if it has one.
+/// `f`'s closure cells (checked by [`closure_cells_ok`]).
 fn fresh_cells(
     spare: &SpareCells,
     f: &PyFunction,
     code: &CodeObject,
     locals: &mut [Object],
-) -> Rc<Vec<Rc<RefCell<Object>>>> {
-    let count = code.cellvars.len() + code.freevars.len();
-    let mut made = spare.take().unwrap_or_default();
-    let cells = Rc::get_mut(&mut made).expect("a spare vector has one owner");
-    cells.reserve(count);
+) -> Cells {
     let args: &[u32] = code_vm_ext(code).map_or(&[], |ext| &ext.cell_args);
-    for &slot in args {
-        let initial = locals
-            .get_mut(slot as usize)
-            .map_or(Object::Unbound, |slot| {
-                std::mem::replace(slot, Object::Unbound)
-            });
-        cells.push(Rc::new(RefCell::new(initial)));
-    }
+    let made = Cells::fresh(
+        spare,
+        args.iter().map(|&slot| {
+            locals
+                .get_mut(slot as usize)
+                .map_or(Object::Unbound, |slot| {
+                    std::mem::replace(slot, Object::Unbound)
+                })
+        }),
+        &f.closure,
+    );
     if crate::stdlib::tracemalloc_real::is_tracking() {
-        crate::stdlib::tracemalloc_real::track_new_cells(cells);
+        crate::stdlib::tracemalloc_real::track_new_cells(made.iter().take(args.len()));
     }
-    cells.extend(f.closure.iter().filter_map(|c| match c {
-        Object::Cell(c) => Some(c.clone()),
-        _ => None,
-    }));
     made
 }
-
-/// An empty vector of cells nothing else holds, or none.
-pub(crate) type SpareCells = std::cell::Cell<Option<Rc<Vec<Rc<RefCell<Object>>>>>>;
 
 /// The `LOAD_GLOBAL` of a function of `self` alone whose whole body is
 /// `return g(self.name)` (`LOAD_GLOBAL g; PUSH_NULL; LOAD_FAST self;
@@ -109215,8 +109226,10 @@ pub(crate) fn call_site_leaf(ext: &CodeConstObjects, pc: usize) -> Option<LeafKi
     }
 }
 
-/// The live Python functions the `CALL` at `pc` has bound inline, latest
-/// first, and whether each one's self slot was filled.
+/// The Python functions the `CALL` at `pc` has bound inline, latest first,
+/// and whether each one's self slot was filled: for one that is gone and
+/// whose code isn't (a `def` or `lambda` run before each call), a function of
+/// its shape (see [`PyFunction::stand_in`]).
 #[cfg(feature = "jit")]
 pub(crate) fn call_site_callees(
     ext: &CodeConstObjects,
@@ -109232,7 +109245,11 @@ pub(crate) fn call_site_callees(
                     .flat_map(|p| p.shapes.iter().flatten()),
             );
             for shape in shapes {
-                if let Some(f) = shape.func.upgrade() {
+                let f = shape.func.upgrade().or_else(|| {
+                    let code = shape.code.upgrade()?;
+                    Some(PyFunction::stand_in(code, shape.missing as usize))
+                });
+                if let Some(f) = f {
                     out.push((f, shape.has_self));
                 }
             }
@@ -114872,7 +114889,6 @@ fn new_function(
         slots_raw: crate::sync::OnceBox::new(),
         slot_seed: RefCell::new(Some(crate::object::LazySlots(module))),
         gc_slot: crate::gc_trace::GcSlot::new(),
-        closure_cells: std::sync::OnceLock::new(),
         defaults_override: crate::object::OverrideFlag::new(false),
         names_kept: crate::sync::Cell::new(0),
         kwonly_memo: crate::sync::Cell::new(0),

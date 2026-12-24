@@ -292,7 +292,10 @@ pub(super) fn plan(
             stored: vec![true; nlocals],
             inner: Vec::new(),
             need: nlocals + top + 4,
-            layout: FnLayout { code: 0 },
+            layout: FnLayout {
+                code: 0,
+                closure: 0,
+            },
             func: None,
             dunder: None,
             getter: None,
@@ -888,14 +891,12 @@ pub(super) unsafe fn leave(
         let running = &*st.frame;
         let code = &site.code;
         let cells = if g.cells.is_empty() {
-            crate::object::empty_cells_ref().clone()
+            crate::cells::Cells::none().clone()
         } else {
-            Rc::new(
-                g.cells
-                    .iter()
-                    .map(|&c| running.cells[c as usize].clone())
-                    .collect(),
-            )
+            crate::cells::Cells::from_exact_iter(g.cells.iter().map(|&c| {
+                let cell = running.cells.get(c as usize);
+                cell.expect("a cell of the running code").clone()
+            }))
         };
         let crate::GenParts {
             locals,

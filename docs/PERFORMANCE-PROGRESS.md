@@ -11549,6 +11549,24 @@ branch and pull request.
     variable is read where it lies: `if t.name == "n3"` takes 170 where it
     took 253 (219).
   - The CI fixture `richards` takes half the time it took.
+  - Batch 143 (2026-12-23) is about closures: a decorator's wrapper, a
+    counter that a function returns, and a helper defined where it's used.
+    Instructions are a call, in the container, with CPython 3.14's in
+    parentheses.
+  - A closure's cells were a list behind a pointer of its own, made and
+    freed with each function object. They're one tuple now, the one that
+    `__closure__` returns, and a freed one is used again.
+  - The general compiled code takes a function made by the function that
+    calls it, body and all, so a local helper called in a loop takes 2,472
+    where it took 3,752 (2,843), one called five times 2,956 where it took
+    4,972 (4,120), and a recursive local function 5,976 where it took 7,074
+    (5,992).
+  - A read of an enclosing function's variable runs in line. A function that
+    applies the one it's given takes 5,180 where it took 7,499 (5,471), a
+    wrapper that calls its function 2,370 where it took 3,400 (2,124), and
+    a nested function that updates a cell 1,445 where it took 2,510 (1,551).
+  - `types.FunctionType(code, globals, closure=cells)` keeps the tuple it's
+    given and reports a wrong one as CPython does.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

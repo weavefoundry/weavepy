@@ -164,7 +164,7 @@ impl TupleStorage {
     /// `fill` initializes all `len` slots at the pointer it's given, and
     /// doesn't unwind.
     #[inline(always)]
-    unsafe fn filled(len: usize, fill: impl FnOnce(*mut Object)) -> SharedTuple {
+    pub(crate) unsafe fn filled(len: usize, fill: impl FnOnce(*mut Object)) -> SharedTuple {
         let (prefix, _) = Layout::new::<usize>()
             .extend(Layout::new::<CachedHash>())
             .expect("tuple prefix exceeds layout limit");

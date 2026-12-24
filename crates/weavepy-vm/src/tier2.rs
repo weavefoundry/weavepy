@@ -5771,7 +5771,7 @@ struct CallCtx {
     /// then `freevars`, shared with the interpreter `Frame`), read and
     /// written live by `wpjit_cell_get`/`_set`. Empty for frameless
     /// entries (the native call lanes exclude cell-bearing callees).
-    cells: Rc<Vec<Rc<GilRefCell<Object>>>>,
+    cells: crate::cells::Cells,
     /// A completed call's unrepresentable (or guard-invalidated) result,
     /// parked for the deopt-after-call reconstruction.
     parked: Option<Object>,
@@ -7856,7 +7856,7 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         globals: nc.func.globals.clone(),
         builtins: nc.func.builtins.clone(),
         // Native callees are cell-free by `py_callee_ok`.
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         parked: None,
         raised: None,
         const_pins: Vec::new(),
@@ -8327,7 +8327,7 @@ fn finish_deopted(
         locals: crate::frame_slots::FrameLocals::from_shared(
             shared_locals.unwrap_or_else(|| Rc::new(GilRefCell::new(locals_v))),
         ),
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         stack: crate::frame_slots::FrameStack::new(),
         globals: func.globals.clone(),
         builtins: func.builtins.clone(),
@@ -17029,7 +17029,7 @@ pub(crate) fn try_call_native_direct(
         globals: f.globals.clone(),
         builtins: f.builtins.clone(),
         // Direct-callable code is cell-free (`native_callable`).
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         parked: None,
         raised: None,
         const_pins: Vec::new(),

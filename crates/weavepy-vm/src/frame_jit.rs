@@ -2581,41 +2581,39 @@ fn tags() -> Option<Tags> {
 }
 
 /// Where a frame's cell variables are: the byte offsets of its cells
-/// handle (`Frame::cells`, a word: the vector's allocation), from that
-/// allocation of the vector's pointer and length, and from a cell's
-/// allocation (each pointer in the vector) of its borrow counter (an
+/// handle (`Frame::cells`, a word: the tuple's allocation), from that
+/// allocation of the tuple's length and its first cell, and from a cell's
+/// allocation (what an item of the tuple points to) of its borrow counter (an
 /// `i32`; negative while mutably borrowed) and its value.
 #[derive(Clone, Copy)]
 struct CellLayout {
     frame_cells: i32,
-    vec_ptr: i32,
-    vec_len: i32,
+    len: i32,
+    first: i32,
     borrow: i32,
     value: i32,
 }
 
-/// [`CellLayout`], read off a sample cells vector (`None` if it isn't the
+/// [`CellLayout`], read off a sample (`None` if it isn't the
 /// shape the code assumes).
 fn cell_layout() -> Option<CellLayout> {
     const MARK: i64 = 0x5eed_ce11_0000_0001;
     let cell = Rc::new(crate::sync::RefCell::new(Object::Int(MARK)));
-    let mut v: Vec<Rc<crate::sync::RefCell<Object>>> = Vec::with_capacity(7);
-    v.extend([cell.clone(), cell.clone(), cell]);
-    let (vp, vl) = (v.as_ptr() as u64, v.len() as u64);
-    let cells: Rc<Vec<Rc<crate::sync::RefCell<Object>>>> = Rc::new(v);
-    // SAFETY: an `Rc` is one word, its allocation's address.
+    let cells =
+        crate::cells::Cells::from_exact_iter([cell.clone(), cell.clone(), cell].into_iter());
+    // SAFETY: a handle is one word, its allocation's address.
     let alloc = unsafe { std::mem::transmute_copy::<_, usize>(&cells) };
-    let data = (Rc::as_ptr(&cells) as usize).checked_sub(alloc)?;
-    // SAFETY: the vector's three words, inside the live sample.
-    let words: [u64; 3] = unsafe { std::ptr::read((alloc + data) as *const [u64; 3]) };
-    let ptr = words.iter().position(|&w| w == vp)?;
-    let len = words.iter().position(|&w| w == vl)?;
-    let first = &cells[0];
+    let items = cells.items_addr().checked_sub(alloc)?;
+    // (After the two counts: see `shared_value::ThinPayload`.)
+    let len = 2 * std::mem::size_of::<usize>();
+    // SAFETY: the tuple's length, inside the live sample.
+    let count = unsafe { *((alloc + len) as *const usize) };
+    let first = cells.get(0)?;
     // SAFETY: as above, for the cell.
     let cell_alloc = unsafe { std::mem::transmute_copy::<_, usize>(first) };
     let cell_data = (Rc::as_ptr(first) as usize).checked_sub(cell_alloc)?;
-    // SAFETY: the vector's first word is the first cell's allocation.
-    let stored = unsafe { *(vp as *const usize) };
+    // SAFETY: the first item's second word is the first cell's allocation.
+    let stored = unsafe { *((alloc + items + 8) as *const usize) };
     let (borrow, value) = crate::sync::object_cell_offsets();
     // SAFETY: the cell's value, inside the live sample.
     let mark = unsafe { *((cell_alloc + cell_data + value + 8) as *const i64) };
@@ -2631,13 +2629,13 @@ fn cell_layout() -> Option<CellLayout> {
         && mark == MARK
         && idle == 0
         && held < 0
-        && ptr != len
-        && std::mem::size_of::<Rc<Vec<Rc<crate::sync::RefCell<Object>>>>>() == 8)
+        && count == 3
+        && std::mem::size_of::<crate::cells::Cells>() == 8)
         .then_some(())?;
     Some(CellLayout {
         frame_cells: off(std::mem::offset_of!(crate::Frame, cells))?,
-        vec_ptr: off(data + 8 * ptr)?,
-        vec_len: off(data + 8 * len)?,
+        len: off(len)?,
+        first: off(items + 8)?,
         borrow: off(cell_data + borrow)?,
         value: off(cell_data + value)?,
     })
@@ -41963,31 +41961,17 @@ impl<'a> Lower<'a> {
             // its value bound.
             let frame = self.b.ins().load(self.ptr, FLAGS, self.st, S_FRAME);
             let cells = self.b.ins().load(self.ptr, FLAGS, frame, cl.frame_cells);
-            let len = self.b.ins().load(types::I64, FLAGS, cells, cl.vec_len);
+            let len = self.b.ins().load(types::I64, FLAGS, cells, cl.len);
             let outside =
                 self.b
                     .ins()
                     .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(cell));
             self.branch_out(outside, slow);
-            let items = self.b.ins().load(self.ptr, FLAGS, cells, cl.vec_ptr);
-            let cell = self.b.ins().load(self.ptr, FLAGS, items, 8 * cell as i32);
-            let flag = self
+            let cell = self
                 .b
                 .ins()
-                .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
-            let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
-            self.branch_out(unguarded, slow);
-            let borrow = self.b.ins().load(types::I32, FLAGS, cell, cl.borrow);
-            let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
-            self.branch_out(held, slow);
-            let value = self.b.ins().iadd_imm(cell, i64::from(cl.value));
-            let tag = self.tag_at(value);
-            let unbound = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.unbound));
-            self.branch_out(unbound, slow);
-            self.copy_value(dst, value);
+                .load(self.ptr, FLAGS, cells, cl.first + 16 * cell as i32);
+            self.cell_value(cl, cell, dst, slow);
             self.b.ins().jump(done, &[]);
         } else {
             self.b.ins().jump(slow, &[]);
@@ -42002,6 +41986,28 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         self.push(Item::Mem(s));
+    }
+
+    /// Copy the value of the cell at the address `cell` to `dst`, or branch to
+    /// `slow`: the cell mutably borrowed (or cells shared), or unbound.
+    fn cell_value(&mut self, cl: CellLayout, cell: Value, dst: Value, slow: Block) {
+        let flag = self
+            .b
+            .ins()
+            .iconst(self.ptr, crate::sync::cells_unguarded_flag() as i64);
+        let unguarded = self.b.ins().uload8(types::I32, FLAGS, flag, 0);
+        self.branch_out(unguarded, slow);
+        let borrow = self.b.ins().load(types::I32, FLAGS, cell, cl.borrow);
+        let held = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
+        self.branch_out(held, slow);
+        let value = self.b.ins().iadd_imm(cell, i64::from(cl.value));
+        let tag = self.tag_at(value);
+        let unbound = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.unbound));
+        self.branch_out(unbound, slow);
+        self.copy_value(dst, value);
     }
 
     /// `LIST_APPEND` through [`h_list_append`] (the value leaves the stack

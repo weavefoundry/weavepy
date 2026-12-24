@@ -12147,7 +12147,6 @@ fn b_mark_iterable_coroutine(args: &[Object]) -> Result<Object, RuntimeError> {
         attrs: RefCell::new(Some(f.attrs())),
         slots_raw: RefCell::new(f.slots().borrow().clone()).into(),
         slot_seed: RefCell::new(None),
-        closure_cells: std::sync::OnceLock::new(),
         // The copied slot store carries any override along.
         defaults_override: crate::object::OverrideFlag::new(f.defaults_maybe_overridden()),
         names_kept: crate::sync::Cell::new(0),

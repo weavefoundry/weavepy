@@ -189,6 +189,7 @@ pub(crate) struct InlineCall {
 #[derive(Clone, Copy)]
 pub(super) struct FnLayout {
     code: i32,
+    closure: i32,
 }
 
 impl FnLayout {
@@ -199,6 +200,7 @@ impl FnLayout {
         let at = |p: usize| (p - word) as i32;
         FnLayout {
             code: at(f.code.as_ptr() as usize),
+            closure: at(std::ptr::from_ref(f.closure.object()) as usize),
         }
     }
 }
@@ -3397,7 +3399,8 @@ impl<'a> Lower<'a> {
     }
 
     /// `LOAD_DEREF` in an inlined body: the cell its function's closure
-    /// holds, through [`h_inline_deref`].
+    /// holds, in line where the layouts are known, else through
+    /// [`h_inline_deref`].
     pub(super) fn inline_load_deref(&mut self, pc: usize, i: u32) -> bool {
         if let Some(cell) = self.genexp_cell(i) {
             self.load_cell(pc, cell);
@@ -3411,6 +3414,43 @@ impl<'a> Lower<'a> {
         let s = self.depth;
         let dst = self.slot_addr(s);
         let callee = self.inline_callable();
+        let done = self.b.create_block();
+        if let (Some(cl), Some(f)) = (self.tags.cell_layout, self.inl.last()) {
+            let layout = f.plan.layout;
+            let slow = self.b.create_block();
+            // (The guards found a function there. Its closure is a tuple or
+            // `None`, whatever code it was given.)
+            let func = self.b.ins().load(self.ptr, FLAGS, callee, 8);
+            let closure = self.b.ins().iadd_imm(func, i64::from(layout.closure));
+            let tag = self.tag_at(closure);
+            let none = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, i64::from(self.tags.none));
+            self.branch_out(none, slow);
+            let cells = self.b.ins().load(self.ptr, FLAGS, closure, 8);
+            let len = self.b.ins().load(types::I64, FLAGS, cells, cl.len);
+            let outside = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(i));
+            self.branch_out(outside, slow);
+            let item = self
+                .b
+                .ins()
+                .iadd_imm(cells, i64::from(cl.first) - 8 + 16 * i64::from(i));
+            let tag = self.tag_at(item);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.cell));
+            self.branch_out(other, slow);
+            let cell = self.b.ins().load(self.ptr, FLAGS, item, 8);
+            self.cell_value(cl, cell, dst, slow);
+            self.b.ins().jump(done, &[]);
+            self.b.set_cold_block(slow);
+            self.b.switch_to_block(slow);
+        }
         let iv = self.b.ins().iconst(types::I64, i64::from(i));
         let r = self
             .call(
@@ -3421,6 +3461,8 @@ impl<'a> Lower<'a> {
             .expect("returns");
         let out = self.exit_with(pc, &[], INTERP);
         self.branch_out(r, out);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
         self.push(Item::Mem(s));
         true
     }
@@ -4660,11 +4702,10 @@ unsafe fn bind_levels(
                 let locals = fr.locals.storage();
                 crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, locals)
             } else {
-                crate::borrowed_rc(
-                    (*fp)
-                        .lean_cells_ref(code_rc)
-                        .unwrap_or_else(|| crate::object::empty_cells_ref()),
-                )
+                (*fp)
+                    .lean_cells_ref(code_rc)
+                    .unwrap_or_else(|| crate::cells::Cells::none())
+                    .borrowed()
             };
             std::ptr::write(&raw mut fr.cells, cells);
             // A setter's result is dropped when it returns.

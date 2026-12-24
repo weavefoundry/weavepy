@@ -33,6 +33,7 @@
 
 use std::cell::Cell;
 
+use crate::cells::Cells;
 use crate::object::Object;
 use crate::sync::Rc;
 use crate::Interpreter;
@@ -150,7 +151,7 @@ pub(crate) struct DirectRec {
     /// `Interpreter::exc_info_len` when the call began.
     exc_depth: usize,
     /// The cells of a function without any.
-    no_cells: *const Vec<Rc<crate::sync::RefCell<Object>>>,
+    no_cells: std::mem::ManuallyDrop<Cells>,
 }
 
 /// A `CALL`'s pc, its operands' start on the stack and its argument count,
@@ -240,7 +241,6 @@ impl DirectRecs {
                 top: Cell::new(base),
             };
         }
-        let no_cells = Rc::as_ptr(crate::object::empty_cells_ref());
         let recs: Box<[DirectRec]> = (0..RECS)
             .map(|_| DirectRec {
                 st: State {
@@ -288,7 +288,7 @@ impl DirectRecs {
                 caller: std::ptr::null_mut(),
                 outer: 0,
                 exc_depth: 0,
-                no_cells,
+                no_cells: std::mem::ManuallyDrop::new(Cells::none().borrowed()),
             })
             .collect();
         let base: *mut DirectRec = Box::into_raw(recs).cast();
@@ -701,7 +701,7 @@ pub(super) unsafe extern "C" fn h_direct_enter(
         move_args(slot.add(2 - usize::from(has_self)), rec.st.locals, n);
         (*rec.locals).set_len(shape.total());
         rec.write_handles(fp, code_rc);
-        std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(rec.no_cells));
+        std::ptr::write(&raw mut (*rec.frame).cells, rec.no_cells.borrowed());
         rec.arm(st, call, interp);
         interp.recs.set_top(std::ptr::from_mut(rec).add(1));
         Entered {
@@ -786,16 +786,15 @@ unsafe extern "C" fn enter_more(
         // (A callee with cells of its own makes them fresh below, its
         // closure's after them: see `crate::fresh_cells`.)
         let owns = shape.closure() && !code_rc.cellvars.is_empty();
-        let cells = if owns {
-            std::ptr::null()
-        } else if shape.closure() {
-            match (*fp).closure_cells.get() {
-                Some(cells) => Rc::as_ptr(cells),
+        let cells = if owns || !shape.closure() {
+            rec.no_cells.borrowed()
+        } else {
+            match (*fp).closure.cells(code_rc.freevars.len()) {
+                Some(cells) => cells.borrowed(),
                 None => return NOT_ENTERED,
             }
-        } else {
-            rec.no_cells
         };
+        let cells = std::mem::ManuallyDrop::new(cells);
         // Committed.
         let dc = &*s.depth_cell;
         dc.set(dc.get() + 1);
@@ -857,7 +856,10 @@ unsafe extern "C" fn enter_more(
             let fresh = crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, &mut *rec.locals);
             std::ptr::write(&raw mut (*rec.frame).cells, fresh);
         } else {
-            std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
+            std::ptr::write(
+                &raw mut (*rec.frame).cells,
+                std::mem::ManuallyDrop::into_inner(cells),
+            );
         }
         rec.arm(st, call, interp);
         interp.recs.set_top(std::ptr::from_mut(rec).add(1));
@@ -986,16 +988,15 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         // (A callee with cells of its own makes them fresh below, its
         // closure's after them, as `enter_more` does.)
         let owns = shape.closure() && !code_rc.cellvars.is_empty();
-        let cells = if owns {
-            std::ptr::null()
-        } else if shape.closure() {
-            match (*fp).closure_cells.get() {
-                Some(cells) => Rc::as_ptr(cells),
+        let cells = if owns || !shape.closure() {
+            rec.no_cells.borrowed()
+        } else {
+            match (*fp).closure.cells(code_rc.freevars.len()) {
+                Some(cells) => cells.borrowed(),
                 None => return NOT_ENTERED,
             }
-        } else {
-            rec.no_cells
         };
+        let cells = std::mem::ManuallyDrop::new(cells);
         // Committed.
         dc.set(depth);
         let dst = rec.st.locals;
@@ -1075,7 +1076,10 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             let fresh = crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, &mut *rec.locals);
             std::ptr::write(&raw mut (*rec.frame).cells, fresh);
         } else {
-            std::ptr::write(&raw mut (*rec.frame).cells, Rc::from_raw(cells));
+            std::ptr::write(
+                &raw mut (*rec.frame).cells,
+                std::mem::ManuallyDrop::into_inner(cells),
+            );
         }
         rec.arm(st, call, interp);
         interp.recs.set_top(std::ptr::from_mut(rec).add(1));
@@ -1145,7 +1149,9 @@ unsafe fn direct_enters(
                 || (crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES == 0
                     && defaults.len() >= missing
                     && !(*fp).defaults_maybe_overridden()))
-            && (!shape.closure() || (*fp).closure_cells.get().is_some())
+            && (!shape.closure()
+                || !code_rc.cellvars.is_empty()
+                || (*fp).closure.cells(code_rc.freevars.len()).is_some())
     }
 }
 
@@ -2417,11 +2423,14 @@ pub(super) unsafe fn enter(
                 rec.st.clean = false;
                 crate::fresh_cells(&interp.spare_cells, &*fp, code_rc, locals)
             } else {
-                crate::borrowed_rc((*fp).lean_cells_ref(code_rc).expect("checked by the call"))
+                (*fp)
+                    .lean_cells_ref(code_rc)
+                    .expect("checked by the call")
+                    .borrowed()
             };
             std::ptr::write(&raw mut fr.cells, frame_cells);
         } else {
-            std::ptr::write(&raw mut fr.cells, Rc::from_raw(rec.no_cells));
+            std::ptr::write(&raw mut fr.cells, rec.no_cells.borrowed());
         }
         // (A binding that grew them moved them.)
         rec.note_buffers();
@@ -2708,11 +2717,10 @@ pub(super) unsafe fn enter_rest(
         let fp = Rc::as_ptr(f);
         rec.write_handles(fp, code);
         let cells = if code.cellvars.is_empty() {
-            crate::borrowed_rc(
-                (*fp)
-                    .lean_cells_ref(code)
-                    .unwrap_or_else(|| crate::object::empty_cells_ref()),
-            )
+            (*fp)
+                .lean_cells_ref(code)
+                .unwrap_or_else(|| Cells::none())
+                .borrowed()
         } else {
             // Its parameters that are cells move into them (see
             // [`enter_more`]).
@@ -2884,7 +2892,6 @@ unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
 /// As [`ctor_left`]'s.
 #[inline(always)]
 unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
-    const MAX_KEPT_CELLS: usize = 16;
     // SAFETY: the caller's contract.
     unsafe {
         let interp = &mut *s.interp.cast_mut();
@@ -2913,10 +2920,9 @@ unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
         frame.stack.set_len(0);
         crate::release_activation_locals(frame, true);
         act.owns_cells = false;
-        let mut cells = std::ptr::read(&raw const frame.cells);
-        if Rc::get_mut(&mut cells).is_some_and(|c| c.capacity() <= MAX_KEPT_CELLS) {
-            interp.spare_cells.set(Some(cells));
-        }
+        interp
+            .spare_cells
+            .keep(std::ptr::read(&raw const frame.cells));
         let dc = &*s.depth_cell;
         dc.set(dc.get() - 1);
         rec.extra = false;

@@ -12,6 +12,7 @@
 
 pub use crate::tuple_storage::{SharedTuple, TupleStorage};
 
+use crate::cells::Cells;
 use crate::shared_value::{SharedSlice, SharedStr, ThinArc};
 use crate::sync::Rc;
 use crate::sync::Weak;
@@ -875,7 +876,7 @@ pub struct PyFrame {
     /// per-call provider *closure* with these plain fields: the
     /// closure was a separate allocation capturing seven `Rc` clones
     /// on every Python call.
-    pub cells: RefCell<Rc<Vec<Rc<RefCell<Object>>>>>,
+    pub cells: RefCell<Cells>,
     /// Class-body namespace (see `Frame::class_namespace`): when set,
     /// `f_locals` is this dict rather than a fast-locals snapshot.
     pub class_namespace: Option<Rc<RefCell<DictData>>>,
@@ -1001,7 +1002,7 @@ impl PyFrame {
     /// to its other holder, unless `shared_too` (`frame.clear()`) empties it
     /// in place for everyone.
     pub(crate) fn release_held_values(&self, shared_too: bool) {
-        let mut cells = self.cells.replace(empty_cells());
+        let mut cells = self.cells.replace(Cells::none().clone());
         let mirror = self.locals_mirror.borrow().clone();
         if let Some(mirror) = mirror {
             // (This clone and the object's handle.)
@@ -1513,7 +1514,7 @@ impl PyFrame {
 pub struct FrameShell {
     pub code: FrameSlot<Rc<CodeObject>>,
     pub locals: FrameSlot<Rc<RefCell<Vec<Object>>>>,
-    pub cells: FrameSlot<Rc<Vec<Rc<RefCell<Object>>>>>,
+    pub cells: FrameSlot<Cells>,
     pub globals: FrameSlot<Rc<RefCell<DictData>>>,
     pub builtins: FrameSlot<Rc<RefCell<DictData>>>,
     /// Mapping-object `__builtins__` (see `Frame::builtins_obj`) — a
@@ -1624,6 +1625,13 @@ impl<T> FrameSlot<T> {
         } else {
             None
         }
+    }
+
+    /// [`Self::owned_mut`], to read.
+    pub(crate) fn owned(&self) -> Option<&T> {
+        self.value
+            .as_deref()
+            .filter(|_| self.owned.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The value, when this slot owns it, taken out (a borrowed one is
@@ -1915,19 +1923,6 @@ impl FrameShell {
 
 /// The interpreter call-stack spine: one shell per live activation.
 pub type FrameStack = Rc<RefCell<Vec<Rc<FrameShell>>>>;
-
-/// The shared, immutable empty cell vector — cell-free calls (the
-/// overwhelming majority) share one allocation instead of building a
-/// fresh `Rc<Vec>` each.
-pub fn empty_cells() -> Rc<Vec<Rc<RefCell<Object>>>> {
-    empty_cells_ref().clone()
-}
-
-/// The shared empty cells vector, by reference (see [`empty_cells`]).
-pub fn empty_cells_ref() -> &'static Rc<Vec<Rc<RefCell<Object>>>> {
-    static EMPTY: std::sync::OnceLock<Rc<Vec<Rc<RefCell<Object>>>>> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| Rc::new(Vec::new()))
-}
 
 /// Materialise the frame at `idx` (0 = outermost) together with
 /// everything below it, linking `back` pointers bottom-up, and return
@@ -2357,7 +2352,7 @@ fn orphan_shell(code: Rc<CodeObject>) -> Rc<FrameShell> {
     Rc::new(FrameShell {
         code: FrameSlot::new(code),
         locals: FrameSlot::new(Rc::new(RefCell::new(Vec::new()))),
-        cells: FrameSlot::new(Rc::new(Vec::new())),
+        cells: FrameSlot::new(Cells::none().clone()),
         globals: FrameSlot::new(empty()),
         builtins: FrameSlot::new(empty()),
         builtins_obj: None,
@@ -6784,10 +6779,6 @@ pub struct PyFunction {
     /// and `__qualname__` from the code's interned names, which every
     /// function one `def` makes shares, as CPython's do.
     pub slot_seed: RefCell<Option<LazySlots>>,
-    /// The frame `cells` vector for a function whose code has free
-    /// variables but no cell variables: exactly `closure`'s cells, built
-    /// once (the closure is immutable) for the lean call paths.
-    pub closure_cells: std::sync::OnceLock<Rc<Vec<Rc<RefCell<Object>>>>>,
     /// Set (never cleared) once `__defaults__` or `__kwdefaults__` has
     /// been stored into [`Self::slots`], so the call paths can skip the
     /// slot-store probe for the overwhelmingly common function that never
@@ -6828,6 +6819,17 @@ impl Closure {
     /// The closure as `__closure__` gives it: the tuple, or `None`.
     pub fn object(&self) -> &Object {
         &self.0
+    }
+
+    /// The closure as the cells of a frame whose code has `n` free
+    /// variables, if it is `n` cells.
+    #[inline]
+    pub(crate) fn cells(&self, n: usize) -> Option<&Cells> {
+        match &self.0 {
+            Object::Tuple(cells) if cells.len() == n => Cells::of(cells),
+            Object::Tuple(_) => None,
+            _ => (n == 0).then(Cells::none),
+        }
     }
 }
 
@@ -6873,7 +6875,6 @@ impl Drop for PyFunction {
         crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
         // The closure goes the last cell first, as CPython's tuple does.
         if !self.closure.is_empty() {
-            drop(self.closure_cells.take());
             if let Object::Tuple(cells) = &mut self.closure.0 {
                 if let Some(cells) = crate::shared_value::ThinArc::get_mut(cells) {
                     for cell in cells.iter_mut().rev() {
@@ -6912,42 +6913,43 @@ impl PyFunction {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The frame `cells` for a lean activation of this function: the
-    /// shared empty vector when the code closes over nothing, the cached
-    /// closure cells when it has free variables only, `None` when it
-    /// defines cell variables of its own (fresh cells per call) or a
-    /// closure entry is not a cell.
-    pub fn lean_cells(&self, code: &CodeObject) -> Option<Rc<Vec<Rc<RefCell<Object>>>>> {
-        self.lean_cells_ref(code).cloned()
+    /// A function of the shape of one that ran `code` and is gone (a closure
+    /// made anew for each use), for a compile to plan its call by: `missing`
+    /// defaults, a cell for each free variable, with nothing in any of them,
+    /// and namespaces of its own. It's never called.
+    #[cfg(feature = "jit")]
+    pub(crate) fn stand_in(code: Rc<CodeObject>, missing: usize) -> Rc<Self> {
+        let cell = || Object::Cell(Rc::new(RefCell::new(Object::Unbound)));
+        let closure: Vec<Object> = code.freevars.iter().map(|_| cell()).collect();
+        Rc::new(Self {
+            name: code.name.clone(),
+            code: RefCell::new(code),
+            globals: Rc::default(),
+            builtins: Rc::default(),
+            defaults: vec![Object::None; missing].into(),
+            kw_defaults: Vec::new().into(),
+            closure: closure.into(),
+            attrs: RefCell::new(None),
+            slots_raw: crate::sync::OnceBox::new(),
+            slot_seed: RefCell::new(None),
+            gc_slot: crate::gc_trace::GcSlot::new(),
+            defaults_override: OverrideFlag::new(false),
+            names_kept: Cell::new(0),
+            kwonly_memo: Cell::new(0),
+        })
     }
 
-    /// [`Self::lean_cells`] by reference: the handle lives as long as
-    /// this function (the cached closure cells) or forever (the shared
-    /// empty vector).
-    pub fn lean_cells_ref(&self, code: &CodeObject) -> Option<&Rc<Vec<Rc<RefCell<Object>>>>> {
+    /// The frame `cells` for a lean activation of this function, by
+    /// reference (the closure's tuple, which lives as long as the function,
+    /// or the shared empty one): `None` when the code defines cell variables
+    /// of its own (fresh cells per call), or the closure isn't a cell for
+    /// each free variable.
+    #[inline]
+    pub fn lean_cells_ref(&self, code: &CodeObject) -> Option<&Cells> {
         if !code.cellvars.is_empty() {
             return None;
         }
-        if code.freevars.is_empty() && self.closure.is_empty() {
-            return Some(empty_cells_ref());
-        }
-        if let Some(c) = self.closure_cells.get() {
-            return Some(c);
-        }
-        if self.closure.len() != code.freevars.len()
-            || !self.closure.iter().all(|c| matches!(c, Object::Cell(_)))
-        {
-            return None;
-        }
-        let cells: Vec<Rc<RefCell<Object>>> = self
-            .closure
-            .iter()
-            .map(|c| match c {
-                Object::Cell(c) => c.clone(),
-                _ => unreachable!("checked above"),
-            })
-            .collect();
-        Some(self.closure_cells.get_or_init(|| Rc::new(cells)))
+        self.closure.cells(code.freevars.len())
     }
 }
 

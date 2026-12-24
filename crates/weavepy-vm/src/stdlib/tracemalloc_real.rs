@@ -281,7 +281,7 @@ pub fn track_new_object(obj: &Object) {
 /// stack attributes the cells to the calling site — CPython 3.12+
 /// skips the callee's still-incomplete frame the same way
 /// (`test_tracemalloc.test_no_incomplete_frames`).
-pub fn track_new_cells(cells: &[Rc<RefCell<Object>>]) {
+pub fn track_new_cells<'a>(cells: impl IntoIterator<Item = &'a crate::cells::Cell>) {
     for cell in cells {
         track_new_object(&Object::Cell(cell.clone()));
     }
