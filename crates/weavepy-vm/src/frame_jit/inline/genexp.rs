@@ -303,6 +303,7 @@ pub(super) fn plan(
             store: false,
             classes: 1,
             bound_to_receiver: false,
+            ctor: false,
             genexp: Some(Box::new(Shape {
                 code: konst,
                 cells: cells.into(),
@@ -494,6 +495,7 @@ impl<'a> Lower<'a> {
                 yields: g.yields,
                 sink: g.sink,
             })),
+            ctor: None,
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         self.inline_sites.push(site);

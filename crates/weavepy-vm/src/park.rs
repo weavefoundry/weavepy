@@ -67,6 +67,19 @@ struct QuickInit {
     /// The fields no argument fills, and what goes there: values atomic to
     /// the collector, which sees none of this.
     rest: Vec<(u8, Object)>,
+    /// The fields that take an empty container of their own: a dictionary,
+    /// or a list.
+    fresh: Vec<(u8, bool)>,
+}
+
+/// What a [`QuickInit`] is made of (see [`ClassPark::learn`]).
+pub(crate) struct QuickFields {
+    /// The field each argument goes to.
+    pub(crate) dest: Vec<u8>,
+    pub(crate) rest: Vec<(u8, Object)>,
+    pub(crate) fresh: Vec<(u8, bool)>,
+    /// How many fields all of these cover.
+    pub(crate) fields: usize,
 }
 
 /// A class's [`Rack`], and a [`QuickInit`] for calls with an even and an
@@ -76,6 +89,9 @@ struct QuickInit {
 pub(crate) struct ClassPark {
     rack: UnsafeCell<Rack>,
     quick: [UnsafeCell<QuickInit>; 2],
+    /// The class version and number of arguments a call was last found to
+    /// have no [`QuickInit`] for.
+    refused: std::cell::Cell<(u64, usize)>,
 }
 
 // SAFETY: touched only with the GIL held (see the module docs); a class
@@ -97,6 +113,16 @@ impl Drop for ClassPark {
 }
 
 impl Rack {
+    /// Keep instances laid out over `shape` with room for `cap` values from
+    /// here on.
+    fn suit(&mut self, shape: usize, cap: u32) {
+        if self.shape != shape || self.cap < cap {
+            self.empty();
+            self.shape = shape;
+            self.cap = cap;
+        }
+    }
+
     /// Free the parked instances.
     #[cold]
     #[inline(never)]
@@ -300,31 +326,100 @@ impl ClassPark {
         }
     }
 
+    /// The shape of `ty`'s instances (see [`Rack::shape`]) with their first
+    /// `fields` values, or all, and the room those need. `None` for a class
+    /// with a layout nothing here takes, or fewer.
+    fn layout(ty: &TypeObject, fields: Option<usize>) -> Option<(usize, u32)> {
+        let laid_out = ty
+            .slot_layout
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|_| ty.declares_slots.get());
+        match laid_out {
+            Some(layout) => {
+                let word = crate::shared_value::SharedSlice::word(layout);
+                (fields.unwrap_or(0) <= layout.len()).then_some((word | SLOTS, 0))
+            }
+            // (A class whose instances have a dictionary of their own and
+            // slots of a base's stays with the general construction.)
+            None if ty.slot_layout.get().is_some_and(Option::is_some) => None,
+            None => {
+                let keys = ty.shared_keys.get()?;
+                let fields = fields.unwrap_or(keys.len());
+                (fields <= keys.len()).then_some((std::ptr::from_ref(keys) as usize, fields as u32))
+            }
+        }
+    }
+
+    /// Park `ty`'s instances (whose park this is) from here on, whatever
+    /// their `__init__` does: their shape, for [`Self::blank`]; `0` for a
+    /// class whose instances don't park.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn adopt(&self, ty: &TypeObject) -> usize {
+        match Self::layout(ty, None) {
+            Some((shape, cap)) if shape & SLOTS != 0 || cap > 0 => {
+                // SAFETY: under the GIL, with no view of the cell live.
+                // What emptying the rack frees runs no code.
+                unsafe { (*self.rack.get()).suit(shape, cap) };
+                shape
+            }
+            _ => 0,
+        }
+    }
+
+    /// A new instance of `ty` (whose park this is) with nothing set, laid
+    /// out over `shape` where it can be.
+    ///
+    /// # Safety
+    ///
+    /// The GIL is held; `ty` is a class of Python's, with no finalizer.
+    #[inline]
+    pub(crate) unsafe fn blank(&self, ty: &Rc<TypeObject>, shape: usize) -> Rc<PyInstance> {
+        if shape != 0 && open() {
+            // SAFETY: the caller's contract; `open` was just asked. A split
+            // instance's values count from none, a laid-out one's are all
+            // unset.
+            if let Some((inst, _)) = unsafe { self.take(ty, shape) } {
+                return inst;
+            }
+        }
+        PyInstance::new_deferred(ty.clone())
+    }
+
     /// Whether calls with `argc` arguments already have their
     /// [`QuickInit`] at the class version `ver`.
     #[inline]
     pub(crate) fn knows(&self, ver: u64, argc: usize) -> bool {
         // SAFETY: a read under the GIL.
         let q = unsafe { &*self.quick[argc & 1].get() };
-        q.ver == ver && q.argc as usize == argc
+        (q.ver == ver && q.argc as usize == argc) || self.refused.get() == (ver, argc)
+    }
+
+    /// Remember that such calls have none.
+    pub(crate) fn refuse(&self, ver: u64, argc: usize) {
+        self.refused.set((ver, argc));
     }
 
     /// Remember that a call of `ty` (whose park this is, at version `ver`)
-    /// with `argc` arguments puts argument `j` in field `dest[j]` and the
-    /// values of `rest` in the rest of `fields`.
+    /// with `argc` arguments fills a new instance as `f` says; `defaults`,
+    /// whether by defaults of the function's.
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn learn(
         &self,
         ty: &TypeObject,
         ver: u64,
         argc: usize,
-        fields: usize,
-        dest: &[u8],
-        rest: Vec<(u8, Object)>,
+        f: QuickFields,
         defaults: bool,
     ) {
+        let QuickFields {
+            dest,
+            rest,
+            fresh,
+            fields,
+        } = f;
         if !open()
             || ver == 0
             || argc > FIELDS
@@ -333,45 +428,17 @@ impl ClassPark {
         {
             return;
         }
-        let laid_out = ty
-            .slot_layout
-            .get()
-            .and_then(Option::as_ref)
-            .filter(|_| ty.declares_slots.get());
-        let (shape, cap) = match laid_out {
-            Some(layout) => {
-                let word = crate::shared_value::SharedSlice::word(layout);
-                if fields > layout.len() {
-                    return;
-                }
-                (word | SLOTS, 0)
-            }
-            // (A class whose instances have a dictionary of their own and
-            // slots of a base's stays with the general construction.)
-            None if ty.slot_layout.get().is_some_and(Option::is_some) => return,
-            None => {
-                let Some(keys) = ty.shared_keys.get() else {
-                    return;
-                };
-                if fields > keys.len() {
-                    return;
-                }
-                (std::ptr::from_ref(keys) as usize, fields as u32)
-            }
+        let Some((shape, cap)) = Self::layout(ty, Some(fields)) else {
+            return;
         };
         let mut places = [0u8; FIELDS];
-        places[..argc].copy_from_slice(dest);
+        places[..argc].copy_from_slice(&dest);
         // SAFETY: under the GIL, with no view of either cell live. What
         // emptying the rack or replacing `rest` frees runs no code (the
         // parked instances hold no values, and `rest` holds constants and
         // defaults that their function holds too).
         let old = unsafe {
-            let rack = &mut *self.rack.get();
-            if rack.shape != shape || rack.cap < cap {
-                rack.empty();
-                rack.shape = shape;
-                rack.cap = cap;
-            }
+            (*self.rack.get()).suit(shape, cap);
             std::mem::replace(
                 &mut *self.quick[argc & 1].get(),
                 QuickInit {
@@ -383,6 +450,7 @@ impl ClassPark {
                     dest: places,
                     defaults,
                     rest,
+                    fresh,
                 },
             )
         };
@@ -460,14 +528,36 @@ impl crate::Interpreter {
             {
                 return None;
             }
+            // (Empty containers count toward a collection, which the full
+            // call runs once it's due.)
+            if !q.fresh.is_empty()
+                && (crate::gc_trace::auto_collect_due()
+                    || crate::stdlib::testinternalcapi_mod::reftrace_print_active())
+            {
+                return None;
+            }
             let (inst, vals) = ty.park.take(ty, q.shape)?;
             // (Fields all unset: nothing to drop.)
-            let mut atomic = true;
+            let mut atomic = q.fresh.is_empty();
             for j in 0..argc {
                 atomic &= fill(j, vals.add(usize::from(q.dest[j & (FIELDS - 1)])));
             }
             for (d, v) in &q.rest {
                 vals.add(usize::from(*d)).write(crate::clone_hot(v));
+            }
+            for &(d, dict) in &q.fresh {
+                let v = if dict {
+                    Object::Dict(Rc::new(crate::sync::RefCell::new(
+                        crate::object::DictData::with_capacity_and_hasher(
+                            0,
+                            crate::fasthash::FxBuildHasher,
+                        ),
+                    )))
+                } else {
+                    Object::new_list(Vec::new())
+                };
+                crate::gc_trace::track(&v);
+                vals.add(usize::from(d)).write(v);
             }
             if q.shape & SLOTS == 0 {
                 (*inst.dict.split_cell().as_ptr()).set_len(q.fields as usize);
@@ -486,20 +576,31 @@ impl crate::Interpreter {
     /// Python's, which are asked at every call.
     #[inline(never)]
     fn quick_again(&self, ty: &TypeObject, q: &mut QuickInit) -> bool {
-        let Some(gen) = self.lean_snapshot() else {
-            return false;
-        };
+        match self.constructs_quietly(ty) {
+            Some(Some(gen)) => {
+                q.gen = gen;
+                true
+            }
+            Some(None) => true,
+            None => false,
+        }
+    }
+
+    /// Whether `ty` may be constructed with no frame for its call now, by
+    /// what no class version tells: `Some`, with the loop generation the
+    /// answer holds for if it holds for one.
+    #[inline(never)]
+    pub(crate) fn constructs_quietly(&self, ty: &TypeObject) -> Option<Option<u64>> {
+        let gen = self.lean_snapshot()?;
         if !self.inline_calls_ok()
             || crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::nomem_enabled()
             || !Self::metaclass_calls_like_type(ty)
         {
-            return false;
+            return None;
         }
-        if Self::plain_metaclass(ty) && !crate::stdlib::greenlet_native::greenlets_ever() {
-            q.gen = gen;
-        }
-        true
+        let holds = Self::plain_metaclass(ty) && !crate::stdlib::greenlet_native::greenlets_ever();
+        Some(holds.then_some(gen))
     }
 
     /// Leave a [`QuickInit`] for the next calls of `ty` with `argc`
@@ -528,11 +629,13 @@ impl crate::Interpreter {
         if !own || ty.flags.is_builtin || ty.native_kind.get() != 0 {
             return;
         }
-        if let Some((dest, rest, fields)) =
-            crate::quick_init_fields(plan, init, code, argc, missing)
-        {
-            ty.park
-                .learn(ty, ver, argc, fields, &dest, rest, missing != 0);
+        match crate::quick_init_fields(plan, init, code, argc, missing) {
+            Some(f) => ty.park.learn(ty, ver, argc, f, missing != 0),
+            // (Once the stores are proved, nothing more is to come.)
+            None if plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 1 => {
+                ty.park.refuse(ver, argc);
+            }
+            None => {}
         }
     }
 }

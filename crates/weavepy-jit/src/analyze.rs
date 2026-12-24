@@ -10263,7 +10263,7 @@ fn emit_instr(
                 interp_depth: mark.interp_depth,
             });
             *max_call_args = (*max_call_args).max(argc as u32);
-            if mark.kind == MarkKind::Py && !mark.ctor && !mark.is_self && in_line.is_none() {
+            if mark.kind == MarkKind::Py && !mark.is_self && in_line.is_none() {
                 let load = code.instructions.get(mark.load_pc as usize);
                 if load.is_some_and(|l| {
                     l.op == OpCode::LoadGlobal

@@ -24812,6 +24812,7 @@ impl Interpreter {
         let Some(missing) = Self::lean_init_missing(init, code, argc + 1) else {
             return false;
         };
+        note_ctor_site(&frame.code, pc, &ty);
         // A store-only `__init__`: the stores themselves, as its sites
         // last proved them (not once refuted).
         if Self::store_init_native_ok(&plan.native)
@@ -41775,7 +41776,7 @@ impl Interpreter {
         Some(self.build_exception_instance(ty.clone(), args))
     }
 
-    fn leaf_type_call(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
+    pub(crate) fn leaf_type_call(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
         // `ValueError("msg")`: a builtin exception class whose
         // construction is the instance alone (no group's validating
         // `__new__`, no class-defined `__init__` to run), as the full
@@ -107916,6 +107917,9 @@ struct CodeConstObjects {
     /// Inline-call shapes per `CALL` site (see [`CallSlot`]); allocated
     /// on the first inline call in this code object.
     call_slots: SiteSlots<CallSlot>,
+    /// The classes each `CALL` site made instances of through an
+    /// `__init__`'s own activation (see [`note_ctor_site`]).
+    ctor_slots: SiteSlots<CtorSlot>,
     /// Whether this code is a *pure leaf* (see [`code_is_pure_leaf`]):
     /// `0` not yet decided, `1` no, `2` general leaf, `3` argument return,
     /// `4` constant return, `5` small-int return, `6` attribute return,
@@ -108525,6 +108529,121 @@ impl CallSlot {
             }
         }
     }
+}
+
+/// How many classes a [`CtorSlot`] keeps.
+const CTOR_CLASSES: usize = 3;
+
+/// The classes a `CALL` site constructed, the first [`CTOR_CLASSES`] of them.
+struct CtorSlot(
+    std::cell::UnsafeCell<[Option<crate::sync::Weak<crate::types::TypeObject>>; CTOR_CLASSES]>,
+);
+
+// SAFETY: as [`CallSlot`]'s.
+unsafe impl Send for CtorSlot {}
+unsafe impl Sync for CtorSlot {}
+
+impl CtorSlot {
+    const fn empty() -> Self {
+        Self(std::cell::UnsafeCell::new([const { None }; CTOR_CLASSES]))
+    }
+}
+
+/// Note that the `CALL` at `pc` of `code` made an instance of `ty`, whose
+/// `__init__` does more than store its arguments: compiled code may run that
+/// `__init__` in line there.
+#[inline]
+fn note_ctor_site(code: &CodeObject, pc: usize, ty: &Rc<crate::types::TypeObject>) {
+    let Some(ext) = code_vm_ext(code) else {
+        return;
+    };
+    let Some(slot) = warm_site(ext, code, &ext.ctor_slots, pc, CtorSlot::empty) else {
+        return;
+    };
+    // SAFETY: see [`CallSlot`]; dropping a weak handle runs no code.
+    let seen = unsafe { &mut *slot.0.get() };
+    for s in seen.iter_mut() {
+        match s {
+            Some(w) if w.as_ptr() == Rc::as_ptr(ty) => return,
+            Some(w) if w.strong_count() > 0 => {}
+            _ => {
+                *s = Some(Rc::downgrade(ty));
+                return;
+            }
+        }
+    }
+}
+
+/// The `__init__`s of the classes the `CALL` at `pc` made instances of (see
+/// [`note_ctor_site`]) that compiled code may run in line, for `argc`
+/// arguments past the instance: each once, whichever of the classes share
+/// it.
+#[cfg(feature = "jit")]
+pub(crate) fn ctor_site_inits(
+    ext: &CodeConstObjects,
+    pc: usize,
+) -> Vec<Rc<crate::object::PyFunction>> {
+    let mut out: Vec<Rc<crate::object::PyFunction>> = Vec::new();
+    let Some(slot) = ext.ctor_slots.get(pc) else {
+        return out;
+    };
+    // SAFETY: see [`CallSlot`]; nothing runs while the views live.
+    unsafe {
+        for ty in (*slot.0.get()).iter().flatten().filter_map(|w| w.upgrade()) {
+            let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
+                continue;
+            };
+            if *ver != ty.attr_version.peek() {
+                continue;
+            }
+            let plan = match &plan.trivial_new {
+                Some(tn) => &tn.plan,
+                None => plan,
+            };
+            if !ctor_runs_in_line(&ty, plan) {
+                continue;
+            }
+            if let Some((init, code)) = &plan.lean_init {
+                if code_returns_only_none(code) && !out.iter().any(|f| Rc::ptr_eq(f, init)) {
+                    out.push(init.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether compiled code should run the `__init__` of `ty` in line at a call
+/// of it, or it stores new containers, which that code gives back as each
+/// instance dies (see `frame_jit::body_in_line`).
+#[cfg(feature = "jit")]
+pub(crate) fn type_ctor_in_line(ty: &crate::types::TypeObject) -> bool {
+    // SAFETY: a guard-free read under the GIL; nothing runs.
+    unsafe { ty.instance_plan.peek() }
+        .and_then(Option::as_ref)
+        .is_some_and(|(_, plan)| {
+            plan.lean_init.as_ref().is_some_and(|(_, code)| {
+                code_store_init(code).is_some_and(|s| s.fresh)
+                    || (ctor_runs_in_line(ty, plan) && frame_jit::body_in_line(code))
+            })
+        })
+}
+
+/// Whether instances of `ty`, which has the plan `plan`, are made by a bare
+/// allocation and an `__init__` with work of its own to do.
+#[cfg(feature = "jit")]
+pub(crate) fn ctor_runs_in_line(
+    ty: &crate::types::TypeObject,
+    plan: &crate::types::InstancePlan,
+) -> bool {
+    plan.user_new.is_none()
+        && plan.lean_init.is_some()
+        && !plan.seeds_exception_args
+        && matches!(plan.native, crate::types::NativeKind::Plain)
+        && plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
+        && ty.native_kind.get() == 0
+        && !ty.flags.is_builtin
+        && !ty.instances_need_finalize()
 }
 
 /// The [`MethodSlot`] builtin tag of a builtin receiver whose methods the
@@ -113850,18 +113969,16 @@ pub(crate) struct StoreInit {
 
 /// What a call of a class with `argc` arguments and `missing` defaults puts
 /// where in a new instance, as `plan` proved of its store-only `__init__`
-/// `init` (of code `code`): each argument's field, the fields left with
-/// their values, and the number of fields those cover (see
-/// [`park::ClassPark::learn`]). `None` for an `__init__` that stores an
-/// argument twice or not at all, or makes an object.
-#[allow(clippy::type_complexity)]
+/// `init` (of code `code`). `None` for an `__init__` that stores an
+/// argument twice or not at all, or makes an object that isn't an empty
+/// container.
 pub(crate) fn quick_init_fields(
     plan: &types::InstancePlan,
     init: &object::PyFunction,
     code: &CodeObject,
     argc: usize,
     missing: usize,
-) -> Option<(Vec<u8>, Vec<(u8, Object)>, usize)> {
+) -> Option<park::QuickFields> {
     let shape = code_store_init(code)?;
     let n = shape.stores.len();
     if plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
@@ -113885,6 +114002,7 @@ pub(crate) fn quick_init_fields(
     let consts = code_vm_ext(code).map_or(&[][..], |e| &e.objects[..]);
     let mut dest = vec![0u8; argc];
     let mut rest = Vec::new();
+    let mut fresh = Vec::new();
     let mut fields = 0;
     for (k, &(_, src)) in shape.stores.iter().enumerate() {
         let at = members.map_or(k as u8, |m| m[k]);
@@ -113897,14 +114015,32 @@ pub(crate) fn quick_init_fields(
             StoreSrc::Param(j) => defaults[j as usize - argc - 1].clone(),
             StoreSrc::Const(c) => consts.get(c as usize)?.clone(),
             StoreSrc::Int(v) => Object::Int(v),
-            StoreSrc::NewList | StoreSrc::NewDict | StoreSrc::ParamOr { .. } => return None,
+            StoreSrc::NewList | StoreSrc::NewDict => {
+                fresh.push((at, matches!(src, StoreSrc::NewDict)));
+                continue;
+            }
+            // (`xs if xs is not None else []` left to its default.)
+            StoreSrc::ParamOr { param: j, dict, .. } => {
+                match defaults.get((j as usize).checked_sub(argc + 1)?)? {
+                    Object::None => {
+                        fresh.push((at, dict));
+                        continue;
+                    }
+                    v => v.clone(),
+                }
+            }
         };
         if !value.is_gc_atomic() {
             return None;
         }
         rest.push((at, value));
     }
-    Some((dest, rest, fields))
+    Some(park::QuickFields {
+        dest,
+        rest,
+        fresh,
+        fields,
+    })
 }
 
 /// Whether `stores` take the parameters after `self` once each, by their
@@ -114646,6 +114782,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 stamp_slots: SiteSlots::new(),
                 attr_poly: SiteSlots::new(),
                 call_slots: SiteSlots::new(),
+                ctor_slots: SiteSlots::new(),
                 pure_leaf: std::sync::atomic::AtomicU8::new(0),
                 leaf_tries: std::sync::atomic::AtomicU64::new(0),
                 part_misses: std::sync::atomic::AtomicU32::new(0),

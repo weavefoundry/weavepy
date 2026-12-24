@@ -157,6 +157,23 @@ pub(crate) struct InlineSite {
     /// A generator expression's body (see [`genexp`]): what its exits need
     /// to build the generator.
     genexp: Option<Box<genexp::Site>>,
+    /// A class's `__init__`, run on the instance made for it: the call's
+    /// result is the instance (see [`h_inline_new`]).
+    ctor: Option<CtorSite>,
+}
+
+/// What an [`InlineSite`] that makes an instance remembers of the class it
+/// last made one of.
+pub(crate) struct CtorSite {
+    /// The class version its plan was checked at, with the loop generation
+    /// (`0` where that has to be asked each time).
+    ver: Cell<u64>,
+    gen: Cell<u64>,
+    /// How its instances are laid out (see `park::ClassPark::blank`).
+    shape: Cell<usize>,
+    argc: usize,
+    /// Whether the call leaves parameters to the function's defaults.
+    defaults: bool,
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
@@ -185,6 +202,36 @@ pub(crate) struct InlineCall {
     start: usize,
     pc: usize,
     levels: usize,
+    /// The call as a record keeps it.
+    at: super::records::CallAt,
+    /// How deep the frame's own stack is below the outermost body.
+    root_start: usize,
+}
+
+impl InlineCall {
+    /// The `CALL` at `pc` of `argc` arguments, its callable at slot `start`,
+    /// in the body at `site`, `levels` deep.
+    ///
+    /// # Safety
+    ///
+    /// `site` and its parents are live.
+    unsafe fn new(
+        site: *const InlineSite,
+        start: usize,
+        pc: usize,
+        argc: usize,
+        levels: usize,
+    ) -> InlineCall {
+        InlineCall {
+            site,
+            start,
+            pc,
+            levels,
+            at: super::records::CallAt::new(pc, start, argc, None),
+            // SAFETY: the caller's contract.
+            root_start: unsafe { root_site(site) }.start,
+        }
+    }
 }
 
 /// Where a function's fields sit from an `Object::Function`'s payload word
@@ -251,6 +298,8 @@ pub(super) struct Plan {
     /// can fuse with the load: a class method's call fills its self slot
     /// with the class, which the fused call's guards don't take.
     bound_to_receiver: bool,
+    /// A class's `__init__`, at a call of the class (see [`ctor_plans`]).
+    ctor: bool,
     /// A generator expression's body, run where its generator would have
     /// been made and drained (see [`genexp`]).
     genexp: Option<Box<genexp::Shape>>,
@@ -579,6 +628,36 @@ fn type_test(ext: &CodeConstObjects, pc: usize, argc: usize) -> bool {
             .is_some_and(|t| Rc::ptr_eq(&t, &crate::builtin_types::builtin_types().type_))
 }
 
+/// Whether `code`, a plain function's, looks like a body that runs in line
+/// where it's called, by its instructions alone: tier 2 asks before either
+/// compiler has seen the call.
+pub(crate) fn body_in_line(code: &CodeObject) -> bool {
+    enabled()
+        && super::enabled()
+        && code.instructions.len() <= LOOKS_IN_LINE
+        && code.cellvars.is_empty()
+        && !(code.is_generator || code.is_coroutine || code.is_async_generator)
+        && !(code.has_varargs || code.has_varkeywords)
+        && code
+            .instructions
+            .iter()
+            .all(|i| inline_op(i.op) || matches!(i.op, OpCode::RaiseVarargs | OpCode::EndFor))
+}
+
+/// The longest body [`body_in_line`] takes.
+const LOOKS_IN_LINE: usize = 64;
+
+/// The builtin type the `CALL` at `pc` settled on, whose constructor an
+/// inlined body runs itself where it runs no code (see
+/// [`h_inline_type`]).
+fn type_in_line(ext: &CodeConstObjects, pc: usize) -> Option<Rc<crate::types::TypeObject>> {
+    crate::call_site_type(ext, pc).filter(|t| {
+        t.flags.is_builtin
+            && !t.flags.is_exception
+            && !Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_)
+    })
+}
+
 /// The instructions that run in an inlined body (anything else leaves
 /// through [`h_inline_exit`]).
 fn inline_op(op: OpCode) -> bool {
@@ -871,6 +950,55 @@ fn callees_at(
     seen
 }
 
+/// The plans of the `CALL` (or `CALL_KW`, of the keywords `names`) at `pc`
+/// that made instances of Python classes: each one's `__init__` runs in line
+/// on an instance made for it (see [`h_inline_new`]), unless all it does is
+/// store its arguments, which a call of such a class does without it.
+fn ctor_plans(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    pc: usize,
+    names: Option<&[Object]>,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Vec<Plan> {
+    let inits = crate::ctor_site_inits(ext, pc);
+    let poly = inits.len() > 1;
+    let mut out = Vec::new();
+    for f in inits {
+        let callee = f.code();
+        let argc = call_argc(code, ext, pc);
+        let left = *budget;
+        let p = admit(&f, &callee, true, argc, names, poly, path, budget).and_then(|p| {
+            // (The defaults bind as constants: nothing is written before the
+            // instance is made, the last of the guards.)
+            let plain = match &p.kw_map {
+                Some(map) => map.defaults == 0,
+                None => p.kwonly == 0 && f.defaults.len() >= p.missing,
+            };
+            if !plain {
+                return Err("a constructor's defaults");
+            }
+            if p.stored[0] {
+                return Err("rebinds the instance");
+            }
+            Ok(p)
+        });
+        match p {
+            Ok(mut p) => {
+                p.ctor = true;
+                note(code, pc, "constructor inlined", &callee.qualname);
+                out.push(p);
+            }
+            Err(why) => {
+                *budget = left;
+                note(code, pc, why, &callee.qualname);
+            }
+        }
+    }
+    out
+}
+
 /// The callees of `code`'s `CALL` sites to lower in line, those of its most
 /// deeply nested loops first, at most `budget` instructions of them.
 pub(super) fn plan(
@@ -994,10 +1122,19 @@ pub(super) fn plan(
             continue;
         }
         let callees = callees_at(code, ext, depths, pc);
-        if callees.is_empty() {
-            note(code, pc, "no callee known", "");
-        }
         let names = kw_names(code, ext, pc).filter(|_| i.op == OpCode::CallKw);
+        if callees.is_empty() {
+            let made = ctor_plans(code, ext, pc, names, &mut path, &mut left);
+            if made.is_empty() {
+                note(code, pc, "no callee known", "");
+            } else {
+                let start = call_start(code, ext, pc, depths[pc]) as usize;
+                let need = made.iter().map(|p| p.need).max().unwrap_or(0);
+                plans.need = plans.need.max(start + 2 + need);
+                plans.calls.push((pc, made));
+                continue;
+            }
+        }
         let poly = callees.len() > 1;
         let mut chosen = Vec::new();
         for (f, has_self, classes) in callees.into_iter().take(MAX_POLY_TINY) {
@@ -1409,11 +1546,23 @@ fn admit_part(
             OpCode::Call if depths[pc] >= i64::from(ins.arg) + 2 => {
                 if !builtin_in_line(ext, pc, ins.arg as usize) {
                     let callees = callees_at(code, ext, &depths, pc);
+                    let mut lowered = type_in_line(ext, pc).is_some();
+                    if callees.is_empty() && !lowered {
+                        let made = ctor_plans(code, ext, pc, None, path, budget);
+                        if !made.is_empty() {
+                            lowered = true;
+                            let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
+                            let need = made.iter().map(|p| p.need).max().unwrap_or(0);
+                            inner_need = inner_need.max(start + 2 + need);
+                            inner.push((pc, made));
+                        }
+                    }
                     // (Anything not lowered in line runs as a direct call,
                     // see `h_inline_call`, and a site with an inline cache
                     // and no Python function may be a class's.)
                     let poly = callees.len() > 1;
                     leaves = callees.is_empty()
+                        && !lowered
                         && !type_test(ext, pc, ins.arg as usize)
                         && matches!(
                             code.caches.get(pc as u32),
@@ -1494,6 +1643,7 @@ fn admit_part(
         store: false,
         classes: 1,
         bound_to_receiver: false,
+        ctor: false,
         genexp: None,
         parts,
     })
@@ -1566,6 +1716,8 @@ pub(super) fn keeps_proofs(addr: usize) -> bool {
         h_inline_defaults as *const () as usize,
         h_inline_mask_defaults as *const () as usize,
         h_inline_all_defaults as *const () as usize,
+        h_inline_new as *const () as usize,
+        h_inline_type as *const () as usize,
     ]
     .contains(&addr)
 }
@@ -2489,9 +2641,12 @@ impl<'a> Lower<'a> {
         let code: &'a CodeObject = &plan.code;
         // (A fused method call's arguments start with its receiver.)
         let self_slot = usize::from(plan.has_self && method.is_none());
-        let no_callable = plan.dunder.is_some() || plan.getter.is_some() || method.is_some();
+        // (A constructor's class leaves its slot as the instance is made,
+        // in the self slot above it.)
+        let no_callable =
+            plan.dunder.is_some() || plan.getter.is_some() || method.is_some() || plan.ctor;
         let first = match (no_callable, plan.has_self) {
-            (true, _) => start,
+            (true, _) => start + usize::from(plan.ctor),
             (false, true) => start + 1,
             (false, false) => start + 2,
         };
@@ -2545,6 +2700,13 @@ impl<'a> Lower<'a> {
                 .filter(|d| d.op == DunderOp::Contains)
                 .map(|d| d.arg == 1),
             genexp: None,
+            ctor: plan.ctor.then(|| CtorSite {
+                ver: Cell::new(0),
+                gen: Cell::new(0),
+                shape: Cell::new(0),
+                argc,
+                defaults: plan.missing > 0,
+            }),
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
         let method_at = site
@@ -2556,6 +2718,11 @@ impl<'a> Lower<'a> {
         let ptr = self.ptr;
         let sv = self.b.ins().iconst(ptr, site_at);
         let (other, wrong) = match (plan.dunder, method) {
+            // (Past the other guards: see below.)
+            _ if plan.ctor => {
+                let no = self.b.ins().iconst(types::I8, 0);
+                (no, no)
+            }
             _ if plan.getter.is_some() => {
                 let (other, wrong) = self.getter_guards(plan, args[0], sv, slow);
                 let stale = self.b.ins().bor(other, wrong);
@@ -2627,9 +2794,18 @@ impl<'a> Lower<'a> {
                 (other, wrong)
             }
         };
-        let bad = self.b.ins().bor(other, wrong);
-        self.branch_out(bad, slow);
+        if !plan.ctor {
+            let bad = self.b.ins().bor(other, wrong);
+            self.branch_out(bad, slow);
+        }
         self.runs_in_line(slow);
+        if plan.ctor {
+            let at = self.slot_addr(start);
+            let r = self
+                .call(h_inline_new as *const () as usize, &[self.st, at, sv], true)
+                .expect("returns");
+            self.branch_out(r, slow);
+        }
         // The defaults (`__defaults__` may have been rebound).
         let fixed_defaults = method_at.is_some()
             && plan.kw_map.is_none()
@@ -2672,6 +2848,8 @@ impl<'a> Lower<'a> {
                 )
                 .expect("returns");
             self.branch_out(r, slow);
+        } else if fixed_defaults && plan.ctor {
+            // (As below, the flag read with the instance's guards.)
         } else if fixed_defaults {
             // (The function is the one this was compiled with, whose
             // defaults never change: a rebound `__defaults__` is kept
@@ -2807,7 +2985,7 @@ impl<'a> Lower<'a> {
         // slot.
         self.b.switch_to_block(ret);
         for (i, &own) in owned.iter().enumerate().rev() {
-            if own {
+            if own && !(plan.ctor && i == 0) {
                 let at = self.slot_addr(first + i);
                 self.release_slot(at);
             }
@@ -2816,7 +2994,9 @@ impl<'a> Lower<'a> {
         if method_at.is_none() {
             self.release_slot(at);
         }
-        let src = self.slot_addr(base);
+        // (A constructor's result is its instance, whose reference the self
+        // slot held; `__init__` returned `None`.)
+        let src = self.slot_addr(if plan.ctor { first } else { base });
         self.vs.clear();
         if plan.store {
             // (A store leaves nothing: the setter's result goes.)
@@ -3077,11 +3257,10 @@ impl<'a> Lower<'a> {
         let site = self.b.ins().iconst(self.ptr, site_at);
         let call_at = match self.inl.last() {
             Some(f) => {
-                let call = Box::new(InlineCall {
-                    site: f.site as *const InlineSite,
-                    start,
-                    pc,
-                    levels: self.inl.len(),
+                // SAFETY: the open body's site, whose parents this lowering
+                // holds.
+                let call = Box::new(unsafe {
+                    InlineCall::new(f.site as *const InlineSite, start, pc, 0, self.inl.len())
                 });
                 let at = std::ptr::from_ref::<InlineCall>(&call) as i64;
                 self.inline_calls.push(call);
@@ -3891,6 +4070,37 @@ impl<'a> Lower<'a> {
         true
     }
 
+    /// `CALL` in an inlined body of the builtin type `cls`: its constructor
+    /// through [`h_inline_type`], or the body leaves.
+    fn inline_type_call(
+        &mut self,
+        pc: usize,
+        argc: usize,
+        cls: Rc<crate::types::TypeObject>,
+    ) -> bool {
+        self.flush();
+        let site = Box::new(super::TypeSite::of(cls, argc, 0));
+        let at = self.b.ins().iconst(
+            self.ptr,
+            std::ptr::from_ref::<super::TypeSite>(&site) as i64,
+        );
+        self.type_sites.push(site);
+        let start = self.slot_addr(self.depth - argc - 2);
+        let r = self
+            .call(
+                h_inline_type as *const () as usize,
+                &[self.st, start, at],
+                true,
+            )
+            .expect("returns");
+        let out = self.exit_with(pc, &[], INTERP);
+        self.branch_out(r, out);
+        self.depth -= argc + 1;
+        self.set_last(pc);
+        self.check_released(pc + 1);
+        true
+    }
+
     /// `CALL` in an inlined body of what isn't lowered in line: a builtin
     /// the site settled on that runs no Python code through
     /// [`h_inline_builtin`], the result in place; anything else leaves
@@ -3898,7 +4108,10 @@ impl<'a> Lower<'a> {
     pub(super) fn inline_builtin_call(&mut self, pc: usize, argc: usize) -> bool {
         use crate::LeafKind;
         let Some((f, Some(kind), via_call)) = crate::call_site_builtin(self.ext, pc) else {
-            return self.inline_python_call(pc, argc);
+            return match type_in_line(self.ext, pc) {
+                Some(cls) => self.inline_type_call(pc, argc, cls),
+                None => self.inline_python_call(pc, argc),
+            };
         };
         let (kernel, recv_tag) = if kind == LeafKind::Opaque {
             (None, 0)
@@ -4017,13 +4230,12 @@ impl Lower<'_> {
     /// anything else leaves for the core loop here.
     fn inline_python_call(&mut self, pc: usize, argc: usize) -> bool {
         self.flush();
+        let class = crate::call_site_type(self.ext, pc).is_some();
         let site = self.inl.last().expect("in an inlined body").site;
-        let call = Box::new(InlineCall {
-            site: site as *const InlineSite,
-            start: self.depth - argc - 2,
-            pc,
-            levels: self.inl.len(),
-        });
+        let start = self.depth - argc - 2;
+        let site = site as *const InlineSite;
+        // SAFETY: the open body's site, whose parents this lowering holds.
+        let call = Box::new(unsafe { InlineCall::new(site, start, pc, argc, self.inl.len()) });
         let call_at = self
             .b
             .ins()
@@ -4041,13 +4253,19 @@ impl Lower<'_> {
             .iconst(types::I64, (pc as i64) | ((argc as i64) << 32));
         let len = self.b.ins().iconst(types::I64, self.depth as i64);
         let code = self.code_ptr();
-        let r = self
+        let joined = (!class).then(|| self.inline_direct_call(start, call_at));
+        let mut r = self
             .call(
                 h_inline_call as *const () as usize,
                 &[self.st, code, pc_argc, len, dsite_at, call_at],
                 true,
             )
             .expect("returns");
+        if let Some(joined) = joined {
+            self.b.ins().jump(joined, &[r.into()]);
+            self.b.switch_to_block(joined);
+            r = self.b.block_params(joined)[0];
+        }
         let out = self.exit_with(pc, &[], INTERP);
         let ran = self.b.create_block();
         let other = self.b.create_block();
@@ -4067,6 +4285,132 @@ impl Lower<'_> {
         self.set_last(pc);
         self.check_released(pc + 1);
         true
+    }
+}
+
+/// The straight way through [`Lower::inline_python_call`].
+impl Lower<'_> {
+    /// The `CALL` at `call` in an inlined body (its callable at slot
+    /// `start`), straight to the callee's native code when it's a function
+    /// with a direct entry, as `Lower::direct_native_call` calls one. The
+    /// block its status goes to, which takes it as a parameter; lowering
+    /// goes on for anything else.
+    fn inline_direct_call(&mut self, start: usize, call: Value) -> Block {
+        let joined = self.b.create_block();
+        self.b.append_block_param(joined, types::I32);
+        let run = self.b.create_block();
+        let slow = self.b.create_block();
+        let callee = self.slot_addr(start);
+        let sig = self.enter_signature();
+        let helper = self
+            .b
+            .ins()
+            .iconst(self.ptr, h_inline_enter_regs as *const () as i64);
+        let inst = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.st, callee, call]);
+        let (cst, entry) = (self.b.inst_results(inst)[0], self.b.inst_results(inst)[1]);
+        self.b.ins().brif(cst, run, &[], slow, &[]);
+        self.b.switch_to_block(run);
+        let sig = self.sig(&[self.ptr], Some(types::I32));
+        let inst = self.b.ins().call_indirect(sig, entry, &[cst]);
+        self.end_proofs(None);
+        let status = self.b.inst_results(inst)[0];
+        let r = self
+            .call(
+                h_inline_leave as *const () as usize,
+                &[self.st, cst, status, call],
+                true,
+            )
+            .expect("returns");
+        self.b.ins().jump(joined, &[r.into()]);
+        self.b.switch_to_block(slow);
+        joined
+    }
+}
+
+/// `call`'s callee, the function at `slot`, entered from an inlined body
+/// (see `records::h_direct_enter`), the bodies around it kept as
+/// [`h_inline_call`] keeps them. Null touched nothing.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s; `call` is the running `CALL`'s.
+unsafe extern "C" fn h_inline_enter(
+    st: *mut State,
+    slot: *mut Object,
+    call: *const InlineCall,
+) -> super::records::Entered {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let c = &*call;
+        // The bodies' frames count toward the callee's recursion depth.
+        let dc = &*(*st).depth_cell;
+        let depth = dc.get();
+        dc.set(depth + c.levels);
+        let entered = super::records::enter_fast(st, slot, c.at);
+        if !entered.is_some() {
+            dc.set(depth);
+            return entered;
+        }
+        // A Python call can change the classes the bodies' functions came
+        // from: it holds them.
+        hold_methods(c.site);
+        let s = &mut *st;
+        s.inl_call = call;
+        s.inl_gone = false;
+        // What the frame holds while the callee runs: the bodies' values
+        // aren't its yet.
+        (*s.frame).stack.set_len(c.root_start);
+        entered
+    }
+}
+
+/// [`h_inline_enter`] in the convention `records::h_direct_enter_regs` has.
+///
+/// # Safety
+///
+/// As `h_inline_enter`'s.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "sysv64" fn h_inline_enter_regs(
+    st: *mut State,
+    slot: *mut Object,
+    call: *const InlineCall,
+) -> super::records::Entered {
+    // SAFETY: per the caller.
+    unsafe { h_inline_enter(st, slot, call) }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+use h_inline_enter as h_inline_enter_regs;
+
+/// The callee [`h_inline_enter`] entered returned `status`: its return
+/// finished as `records::h_direct_leave` finishes one. `0` the result in
+/// place, or, the bodies' frames built, the status to leave with.
+///
+/// # Safety
+///
+/// As `h_direct_leave`'s; `call` is what `h_inline_enter` was given.
+unsafe extern "C" fn h_inline_leave(
+    st: *mut State,
+    cst: *mut State,
+    status: u32,
+    call: *const InlineCall,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let r = super::records::leave_fast(st, cst, status);
+        let c = &*call;
+        release_methods(c.site);
+        let s = &mut *st;
+        if s.inl_gone {
+            return r;
+        }
+        s.inl_call = std::ptr::null();
+        let dc = &*s.depth_cell;
+        dc.set(dc.get() - c.levels);
+        r
     }
 }
 
@@ -4449,6 +4793,89 @@ pub(super) unsafe extern "C" fn h_inline_for_iter(
             }
         }
         3
+    }
+}
+
+/// A call of a class whose `__init__` runs in line at `site`, the class at
+/// `at` and nothing in the self slot above it: `0` with the instance made in
+/// the self slot, the class gone from its own. Anything else touched nothing.
+unsafe extern "C" fn h_inline_new(st: *mut State, at: *mut Object, site: *const InlineSite) -> u32 {
+    // SAFETY: the code passes its live state, the callable's initialized
+    // slot with the self slot above it, and its own site, a constructor's.
+    // Nothing here runs Python code.
+    unsafe {
+        let (Object::Type(ty), Object::Unbound) = (&*at, &*at.add(1)) else {
+            return 1;
+        };
+        let s = &*site;
+        let (Some(c), Some((held, _))) = (&s.ctor, &s.method) else {
+            return 1;
+        };
+        let known = c.ver.get() == ty.attr_version.peek().key()
+            && c.gen.get() == crate::hot_gates::loop_gen();
+        if !known && !ctor_known(&*(*st).interp, ty, c, held) {
+            return 1;
+        }
+        // (The class's version stands for its `__init__`: `held` lives.)
+        let Object::Function(init) = &**held else {
+            return 1;
+        };
+        if init.code.as_ptr().cast::<u64>().read() != s.key.get()
+            || (c.defaults && init.defaults_maybe_overridden())
+            // (The class leaves its slot below, never its last reference.)
+            || Rc::strong_count(ty) < 2
+        {
+            return 1;
+        }
+        let inst = ty.park.blank(ty, c.shape.get());
+        at.add(1).write(Object::Instance(inst));
+        crate::drop_hot(at.replace(Object::Unbound));
+        0
+    }
+}
+
+/// [`h_inline_new`]'s guards of the class `ty` for the function `held`, kept
+/// in `c` for its next call while they hold.
+#[cold]
+#[inline(never)]
+unsafe fn ctor_known(
+    interp: &Interpreter,
+    ty: &Rc<crate::types::TypeObject>,
+    c: &CtorSite,
+    held: &Object,
+) -> bool {
+    // SAFETY: a guard-free read of the memoized plan; nothing runs before
+    // its last use. `held`'s function may be gone: only its address is read.
+    unsafe {
+        let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
+            return false;
+        };
+        if *ver != ty.attr_version.peek() {
+            return false;
+        }
+        let outer = Rc::as_ptr(plan);
+        let plan = interp.call_plan(plan, ty, c.argc);
+        // (One that holds for some calls only: asked each time.)
+        let always = std::ptr::eq(Rc::as_ptr(plan), outer);
+        let Object::Function(f) = held else {
+            return false;
+        };
+        if !crate::ctor_runs_in_line(ty, plan)
+            || !plan
+                .lean_init
+                .as_ref()
+                .is_some_and(|(init, _)| std::ptr::eq(Rc::as_ptr(init), Rc::as_ptr(f)))
+        {
+            return false;
+        }
+        let Some(gen) = interp.constructs_quietly(ty) else {
+            return false;
+        };
+        let peeked = ty.attr_version.peek();
+        c.ver.set(peeked.key());
+        c.gen.set(gen.filter(|_| always).unwrap_or(0));
+        c.shape.set(ty.park.adopt(ty));
+        true
     }
 }
 
@@ -4860,6 +5287,43 @@ pub(super) unsafe extern "C" fn h_inline_attr_poly(
     }
 }
 
+/// `CALL` in an inlined body of the builtin type `site` names, the callable
+/// at `at` with its operands above: `0` the new object there, made by a
+/// constructor that runs no Python code; anything else declined untouched.
+unsafe extern "C" fn h_inline_type(
+    st: *const State,
+    at: *mut Object,
+    site: *const super::TypeSite,
+) -> u32 {
+    // SAFETY: the code passes its live state, the callable's slot under
+    // `argc + 1` more initialized ones, and its own site.
+    unsafe {
+        let site = &*site;
+        if !matches!(&*at, Object::Type(t) if Rc::ptr_eq(t, &site.cls))
+            || !matches!(&*at.add(1), Object::Unbound)
+        {
+            return 1;
+        }
+        let interp = &*(*st).interp;
+        let args = std::slice::from_raw_parts(at.add(2), site.argc);
+        let quick = match (site.quick, site.quick2) {
+            (Some(q), _) => q(&args[0]),
+            (None, Some(q)) => q(&args[0], &args[1]),
+            _ => None,
+        };
+        let Some(v) = quick.or_else(|| {
+            interp
+                .leaf_type_call(&site.cls, args)
+                .or_else(|| crate::seqiter::builtin_ctor_pure(&site.cls, args))
+        }) else {
+            return 1;
+        };
+        crate::release_operands(interp, at, site.argc + 2);
+        at.write(v);
+        0
+    }
+}
+
 /// `CALL` (the `pc`th instruction, operands up a `len`-deep stack) in an
 /// inlined body, of the builtin `site` settled on: `0` the result in place,
 /// `RAISED` the operands released with the error in the state and its pc
@@ -5132,6 +5596,10 @@ unsafe fn bind_levels(
                     .borrowed()
             };
             std::ptr::write(&raw mut fr.cells, cells);
+            // The caller of a constructor takes the instance.
+            if s.ctor.is_some() {
+                act.init_inst = Some(crate::clone_hot(&fr.locals.storage()[0]));
+            }
             // A setter's result is dropped when it returns.
             if s.store {
                 act.op = Some(crate::MethodOp::Store);

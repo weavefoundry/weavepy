@@ -630,6 +630,14 @@ pub(super) struct Entered {
     entry: usize,
 }
 
+impl Entered {
+    /// Whether there's a callee to run.
+    #[inline(always)]
+    pub(super) fn is_some(&self) -> bool {
+        !self.st.is_null()
+    }
+}
+
 const NOT_ENTERED: Entered = Entered {
     st: std::ptr::null_mut(),
     entry: 0,
@@ -662,6 +670,18 @@ pub(super) unsafe extern "C" fn h_direct_enter(
     slot: *mut Object,
     call: CallAt,
 ) -> Entered {
+    // SAFETY: the caller's contract.
+    unsafe { enter_fast(st, slot, call) }
+}
+
+/// [`h_direct_enter`]'s body, for it and for an inlined body's call (see
+/// [`super::inline::h_inline_enter`]).
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s.
+#[inline(always)]
+pub(super) unsafe fn enter_fast(st: *mut State, slot: *mut Object, call: CallAt) -> Entered {
     // SAFETY: the caller's contract.
     unsafe {
         let s = &*st;
@@ -2514,6 +2534,18 @@ pub(super) unsafe extern "C" fn h_direct_leave(
     status: u32,
 ) -> u32 {
     // SAFETY: the caller's contract.
+    unsafe { leave_fast(st, cst, status) }
+}
+
+/// [`h_direct_leave`]'s body, for it and for an inlined body's call (see
+/// [`super::inline::h_inline_leave`]).
+///
+/// # Safety
+///
+/// As `h_direct_leave`'s.
+#[inline(always)]
+pub(super) unsafe fn leave_fast(st: *mut State, cst: *mut State, status: u32) -> u32 {
+    // SAFETY: the caller's contract.
     unsafe {
         let s = &mut *st;
         let rec = &mut *cst.cast::<DirectRec>();
@@ -2582,7 +2614,8 @@ pub(super) unsafe extern "C" fn h_direct_leave(
         b.add(1).write(y);
         interp.gil_countdown -= 1;
         interp.recs.set_top(std::ptr::from_mut(rec));
-        if (*s.maybe_dead).get() {
+        // (An inlined body's caller checks for itself: see `finish_rest`.)
+        if (*s.maybe_dead).get() && s.inl_call.is_null() {
             return super::left_marked(st, rec.call.pc(), rec.call.start() + 1);
         }
         0

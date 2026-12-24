@@ -64,6 +64,7 @@ use crate::sync::Rc;
 use crate::{body_pcs, CodeConstObjects, FieldSlot, Interpreter};
 
 mod inline;
+pub(crate) use inline::body_in_line;
 mod records;
 use records::BindArgs;
 pub(crate) use records::DirectRecs;
@@ -30241,6 +30242,25 @@ pub(crate) struct TypeSite {
     quick2: Option<fn(&Object, &Object) -> Option<Object>>,
 }
 
+impl TypeSite {
+    /// The site of a `CALL` of `cls` with `argc` arguments.
+    fn of(cls: Rc<crate::types::TypeObject>, argc: usize, direct: usize) -> Self {
+        let quick = (argc == 1)
+            .then(|| crate::seqiter::type_site_quick(&cls))
+            .flatten();
+        let quick2 = (argc == 2)
+            .then(|| crate::seqiter::type_site_quick2(&cls))
+            .flatten();
+        Self {
+            cls,
+            argc,
+            direct,
+            quick,
+            quick2,
+        }
+    }
+}
+
 /// [`h_call`] at a site settled on a builtin type `site` names: the callee
 /// checked to be that type, with an empty self slot, and its constructor
 /// run in place when nothing it does can run Python code (as
@@ -45351,6 +45371,20 @@ impl<'a> Lower<'a> {
         Some(joined)
     }
 
+    /// The signature of `records::h_direct_enter_regs`.
+    fn enter_signature(&mut self) -> SigRef {
+        *self.enter_sig.get_or_insert_with(|| {
+            let conv = records::ENTER_CONV.unwrap_or(self.b.func.signature.call_conv);
+            let mut sig = Signature::new(conv);
+            sig.params.push(AbiParam::new(self.ptr));
+            sig.params.push(AbiParam::new(self.ptr));
+            sig.params.push(AbiParam::new(types::I64));
+            sig.returns.push(AbiParam::new(self.ptr));
+            sig.returns.push(AbiParam::new(self.ptr));
+            self.b.import_signature(sig)
+        })
+    }
+
     /// The `CALL` at `pc` of `argc` arguments, straight to the callee's
     /// native code (see [`records`]) when the callee is a function with a
     /// direct entry, or a class whose construction runs a framed
@@ -45376,16 +45410,7 @@ impl<'a> Lower<'a> {
         self.b.append_block_param(got, self.ptr);
         self.b.append_block_param(got, self.ptr);
         self.b.ins().brif(is_class, class_b, &[], other_b, &[]);
-        let sig = *self.enter_sig.get_or_insert_with(|| {
-            let conv = records::ENTER_CONV.unwrap_or(self.b.func.signature.call_conv);
-            let mut sig = Signature::new(conv);
-            sig.params.push(AbiParam::new(self.ptr));
-            sig.params.push(AbiParam::new(self.ptr));
-            sig.params.push(AbiParam::new(types::I64));
-            sig.returns.push(AbiParam::new(self.ptr));
-            sig.returns.push(AbiParam::new(self.ptr));
-            self.b.import_signature(sig)
-        });
+        let sig = self.enter_signature();
         let call_bits = records::CallAt::new(pc, start, argc, self.last_pc).bits();
         for (block, helper) in [
             (other_b, records::h_direct_enter_regs as *const () as usize),
@@ -45494,23 +45519,7 @@ impl<'a> Lower<'a> {
                 } else {
                     0
                 };
-            let quick = if argc == 1 {
-                crate::seqiter::type_site_quick(&cls)
-            } else {
-                None
-            };
-            let quick2 = if argc == 2 {
-                crate::seqiter::type_site_quick2(&cls)
-            } else {
-                None
-            };
-            let site = Box::new(TypeSite {
-                cls,
-                argc,
-                direct,
-                quick,
-                quick2,
-            });
+            let site = Box::new(TypeSite::of(cls, argc, direct));
             let at = std::ptr::from_ref::<TypeSite>(&site).cast_mut().cast();
             self.type_sites.push(site);
             return Some((h_site_type as *const () as usize, at));

@@ -1944,8 +1944,15 @@ impl JitState {
                         }
                         // (A callee compiled as a scalar leaf is entered
                         // natively, see `direct` below.)
-                        let Object::Function(func) = &f else {
-                            return false;
+                        let func = match &f {
+                            Object::Function(func) => func,
+                            // (A class whose `__init__` the frame JIT runs
+                            // in line, on an instance it makes there: tier
+                            // 2 enters it, and pins the instance.)
+                            Object::Type(t) => {
+                                return !keeps_short_loops() && crate::type_ctor_in_line(t);
+                            }
+                            _ => return false,
                         };
                         let fcode = func.code.borrow();
                         let k = Rc::as_ptr(&fcode).cast::<CodeObject>();

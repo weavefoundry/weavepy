@@ -11599,6 +11599,28 @@ branch and pull request.
   - An old fault is fixed: a variable that a comprehension's own variable
     hides, and that nothing had assigned yet, read as assigned after the
     comprehension in compiled code, where it's an `UnboundLocalError`.
+  - Batch 145 (2026-12-24) is about the calls that batch 144 left alone.
+    Instructions are an iteration, in the container, with CPython 3.14's in
+    parentheses.
+  - A class whose `__init__` computes something (`self.area = w * h`), makes
+    another object, or calls `super().__init__()` has it run in line where
+    the class is called, on an instance made there, with no frame.
+    `float(x)`, `int(x)`, `list(x)`, and the like run in such a body too,
+    where they kept it out. Constructors that call them take 1,320 where they took
+    3,395 (2,069); ones with `__slots__` 1,195 where they took 3,008
+    (1,781); one that makes nodes of a list 1,022 where it took 3,333
+    (1,908); one that calls its base class's 983 where it took 2,106
+    (2,438); and one that takes defaults 748 where it took 2,784 (2,091).
+  - An `__init__` that starts its fields with an empty list or dictionary
+    has them made without running it: 2,238 where it took 5,484 (2,318).
+  - The optimizing compiler leaves a loop that makes such objects to the
+    general compiled code, which gives each one back as it dies.
+  - A function that runs in line in its caller calls a longer one straight
+    into its compiled code, as a function with a frame does, where it went
+    the general way. The CI fixture `deltablue` takes 0.93 of the
+    instructions a round, and the suite's `go` 0.95.
+  - An old fault is fixed: a finalizer that fell due as such a call returned
+    could leave the interpreter at a position in the wrong function.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
