@@ -6,20 +6,26 @@
 
 For each fixture the gate's report lists under REGRESSIONS (or each
 `name:work` of --fixtures), runs both binaries under several tier
-settings, interleaved, and prints the least of N runs: the fixture's own
-kernel time and, where `/usr/bin/time -l` reports them (macOS), the
-process's instructions retired and cycles elapsed.
+settings, interleaved, and prints the least and the median of the
+fixture's own kernel time and, where `/usr/bin/time -l` reports them
+(macOS), the least of the process's instructions retired, cycles elapsed,
+and pages reclaimed.
 
 Reading it: equal instruction counts with unequal times point at code
 layout or the machine, not at a code path; unequal counts under one
 setting name the tier whose work changed (synchronous compiles take the
 background compiler's timing out, `WEAVEPY_TIER2=0` and
-`WEAVEPY_FRAME_JIT=0` take a tier out).
+`WEAVEPY_FRAME_JIT=0` take a tier out). A level least with an unequal
+median is a build that's slow in some processes and not in others. The
+gate leaves the hash seed random, which one row does too; the others pin
+it. A gap that goes with the allocator's purging off is memory given back
+to the system and taken again.
 """
 
 import argparse
 import os
 import re
+import statistics
 import subprocess
 import sys
 
@@ -27,7 +33,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "crates", "weavepy-bench", "fixtures")
 
 SETTINGS = [
+    ("as the gate runs it", {"PYTHONHASHSEED": "random"}),
     ("default", {}),
+    ("allocator purging off", {"PYTHONHASHSEED": "random", "MIMALLOC_PURGE_DELAY": "-1"}),
     ("synchronous compiles", {"WEAVEPY_FRAME_JIT_SYNC": "1"}),
     ("tier 2 off", {"WEAVEPY_TIER2": "0"}),
     ("frame JIT off", {"WEAVEPY_FRAME_JIT": "0"}),
@@ -47,7 +55,8 @@ def regressed(report):
 
 
 def run(binary, fixture, work, extra, counters):
-    env = dict(os.environ, WEAVEPY_BENCH_WORK=work, PYTHONHASHSEED="0", **extra)
+    env = dict(os.environ, WEAVEPY_BENCH_WORK=work, PYTHONHASHSEED="0")
+    env.update(extra)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     cmd = [binary, os.path.join(FIXTURES, fixture + ".py")]
     if counters:
@@ -56,11 +65,13 @@ def run(binary, fixture, work, extra, counters):
     ns = re.search(r"WEAVEPY_BENCH_NS=(\d+)", r.stdout)
     ins = re.search(r"(\d+)\s+instructions retired", r.stderr)
     cyc = re.search(r"(\d+)\s+cycles elapsed", r.stderr)
-    return tuple(int(m.group(1)) if m else None for m in (ns, ins, cyc))
+    pages = re.search(r"(\d+)\s+page reclaims", r.stderr)
+    return tuple(int(m.group(1)) if m else None for m in (ns, ins, cyc, pages))
 
 
-def least(a, b):
-    return tuple(y if x is None else x if y is None else min(x, y) for x, y in zip(a, b))
+def column(runs, k):
+    """The `k`th figure of each of `runs` that has it."""
+    return [r[k] for r in runs if r[k] is not None]
 
 
 def main():
@@ -85,26 +96,29 @@ def main():
             return "n/a"
         return "%.1f%s vs %.1f%s (%.3f×)" % (new / scale, unit, base / scale, unit, new / base)
 
-    print("| fixture | setting | kernel time (PR vs base) | instructions | cycles |")
-    print("|---|---|---|---|---|")
+    print(
+        "| fixture | setting | kernel time (PR vs base) | median | instructions | cycles "
+        "| page reclaims |"
+    )
+    print("|---|---|---|---|---|---|---|")
     for name, work in todo:
         for label, extra in SETTINGS:
-            best = {args.base: (None, None, None), args.new: (None, None, None)}
+            runs = {args.base: [], args.new: []}
             for _ in range(args.samples):
                 for binary in (args.new, args.base, args.base, args.new):
-                    best[binary] = least(best[binary], run(binary, name, work, extra, counters))
-            new, base = best[args.new], best[args.base]
-            print(
-                "| %s | %s | %s | %s | %s |"
-                % (
-                    name,
-                    label,
-                    cell(new[0], base[0], 1e6, "ms"),
-                    cell(new[1], base[1], 1e6, "M"),
-                    cell(new[2], base[2], 1e6, "M"),
-                ),
-                flush=True,
-            )
+                    runs[binary].append(run(binary, name, work, extra, counters))
+
+            def pair(k, pick=min):
+                return [pick(c) if (c := column(runs[b], k)) else None for b in (args.new, args.base)]
+
+            cells = [
+                cell(*pair(0), 1e6, "ms"),
+                cell(*pair(0, statistics.median), 1e6, "ms"),
+                cell(*pair(1), 1e6, "M"),
+                cell(*pair(2), 1e6, "M"),
+                cell(*pair(3), 1e3, "k"),
+            ]
+            print("| %s | %s | %s |" % (name, label, " | ".join(cells)), flush=True)
     return 0
 
 
