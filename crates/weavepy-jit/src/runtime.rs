@@ -138,6 +138,10 @@ pub const CALL_GAPS: u32 = 1 << 31;
 /// the receiver itself and resolves a miss generically.
 pub const METHOD_GUARD_AT_CALL: u32 = 1 << 31;
 
+/// Set in the token the in-line body lookup is asked with for a plain call
+/// site: the rest is a callee token, not a method's.
+pub const INLINE_CALLEE: u32 = 1 << 29;
+
 /// Set in a [`crate::TOp::CallMethod`] token when the site resolved a
 /// native leaf method: its helper never runs Python on this activation's
 /// behalf (any call that would leaves through a side exit, which writes

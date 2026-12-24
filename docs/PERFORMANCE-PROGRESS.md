@@ -11479,6 +11479,46 @@ branch and pull request.
   - One old fault is fixed: `set(f(x) for x in xs)` called `__hash__` only
     after the generator had finished, where CPython calls it for each item
     as it comes.
+  - Batch 141 (2026-12-23) compiles small functions into the loops that
+    call them, and gives the interpreter a loop of its own for the simplest
+    instructions. Instructions are in the container, with CPython 3.14's in
+    parentheses.
+  - The optimizing compiler ran a small function that only computes over
+    its arguments through a call each time; it did this in line only for
+    methods. Now it does so for functions too, with branches, defaults,
+    and keyword arguments, and works out what each call returns from what
+    that call passes, so one function can take integers here and floats
+    there. A hundred calls of `x * x * 3 + x * 2 + 1` take 2,950
+    instructions where they took 16,000 (128,700), the same with floats
+    2,850 where they took 41,500 (117,800), and a hundred of a `clamp()`
+    with two tests 1,910 where they took 25,800 (79,800). The CI fixture
+    `spectral_norm` takes 0.45 of the time it took; batch 140 had left it
+    behind the merge base, and the gate had failed on it.
+  - A function whose body alone reads as integer arithmetic, but that is
+    given floats, is compiled for floats. It was compiled for integers, and
+    turned every call away.
+  - Where nothing compiles frames (`WEAVEPY_FRAME_JIT=0`, or a build
+    without the `jit` feature), runs of simple instructions (locals,
+    constants, arithmetic, comparisons, branches, `range` loops, list items,
+    and slot and instance attributes) go through a table of small routines
+    that keep their state in registers. An empty loop's turn takes 46
+    instructions where it took 147 (165), `if a < b` 221 where it took 496
+    (408), and `a and b or c` 171 where it took 525 (287). With the
+    compilers on, the interpreter runs about 4% of a program's
+    instructions, and those runs are too short to repay it.
+  - `eval("a+1", {"a": 1})` takes 11,800 instructions where it took 14,300
+    (73,800), and an attribute read through a `weakref.proxy` 2,410 where it
+    took 10,500 (490), or a method call 1,080 where it took 10,500 (940).
+    A getter that tests what it stored and returns it, before a path that
+    makes it, is read in place.
+  - Several old faults are fixed. `eval()` and `exec()` with no namespace saw
+    the caller's variables as they were before its latest assignments.
+    `os.cpu_count()` counted only the processors the process may use.
+    `isinstance()` of a weak proxy, and special methods read through one,
+    looked at the proxy, and a proxy's `repr()` wasn't CPython's. On Linux,
+    `resource.RLIM_INFINITY` was 2**63 - 1, where it's -1, and
+    `setrlimit()` refused -1; `sys._get_cpu_count_config()` was missing.
+    And the build without the `jit` feature didn't compile.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

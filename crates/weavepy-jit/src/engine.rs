@@ -184,8 +184,8 @@ pub struct InlineMethod {
     pub(crate) locals: Vec<Option<JitType>>,
     /// The locals the body assigns.
     pub(crate) assigned: Vec<u32>,
-    /// The lanes of the parameters after `self`: scalars, and objects whose
-    /// fields the body reads.
+    /// The lanes of the parameters (after `self`, for a method): scalars,
+    /// and objects whose fields the body reads.
     pub(crate) params: Vec<JitType>,
     /// The result's lane (`None` for a body that returns `None`).
     pub(crate) ret: Option<JitType>,
@@ -201,6 +201,9 @@ pub struct InlineMethod {
     /// whose fields the body reads must have (`0` for none; the site's
     /// method guard checks `self`'s class).
     pub(crate) recv_ver: Vec<u64>,
+    /// The values the last parameters take at a call that leaves them out
+    /// (see [`Self::with_defaults`]).
+    pub(crate) defaults: Vec<u64>,
 }
 
 /// One block of an [`InlineMethod`]; its successors come after it.
@@ -322,6 +325,36 @@ impl InlineMethod {
     /// scalar work or an access of an item of a field's container.
     #[must_use]
     pub fn of(tfunc: &TFunc, arg_count: u32) -> Option<InlineMethod> {
+        Self::body_of(tfunc, arg_count, false)
+    }
+
+    /// [`Self::of`], of a function's analysis with its `arg_count`
+    /// parameters typed as one call site passes them: every one a scalar,
+    /// so its work is arithmetic, comparisons and branches alone, and
+    /// [`Self::params`] are all of them.
+    #[must_use]
+    pub fn of_function(tfunc: &TFunc, arg_count: u32) -> Option<InlineMethod> {
+        Self::body_of(tfunc, arg_count, true)
+    }
+
+    /// This body for a call that leaves its last parameters out: `values`
+    /// are what they take.
+    #[must_use]
+    pub fn with_defaults(mut self, values: Vec<u64>) -> InlineMethod {
+        debug_assert!(values.len() < self.params.len());
+        self.defaults = values;
+        self
+    }
+
+    /// The scalar the body returns, `None` for `None`.
+    #[must_use]
+    pub fn ret(&self) -> Option<JitType> {
+        self.ret
+    }
+
+    fn body_of(tfunc: &TFunc, arg_count: u32, function: bool) -> Option<InlineMethod> {
+        // The first parameter after `self`.
+        let first = usize::from(!function);
         let scalar = |t: JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
         let ret = match tfunc.ret_lane {
             Some(t) if scalar(t) && !tfunc.ret_none => Some(t),
@@ -330,8 +363,11 @@ impl InlineMethod {
         };
         let n = arg_count as usize;
         // An object local: `self`, or a parameter typed as one.
-        let object =
-            |s: usize| s < n && matches!(tfunc.local_types.get(s), Some(None | Some(JitType::Obj)));
+        let object = |s: usize| {
+            !function
+                && s < n
+                && matches!(tfunc.local_types.get(s), Some(None | Some(JitType::Obj)))
+        };
         let field = |lane: JitType, buf: Option<BufKind>| {
             scalar(lane)
                 || matches!(
@@ -346,13 +382,15 @@ impl InlineMethod {
             && tfunc.blocks.iter().map(|b| b.stmts.len()).sum::<usize>() <= Self::MAX_OPS
             && n >= 1
             && tfunc.local_types.len() >= n
-            && matches!(tfunc.local_types[0], None | Some(JitType::Obj))
+            && (function || matches!(tfunc.local_types[0], None | Some(JitType::Obj)))
             && tfunc
                 .local_types
                 .iter()
                 .enumerate()
-                .skip(1)
-                .all(|(s, t)| t.is_none_or(|t| scalar(t) || (s < n && t == JitType::Obj)))
+                .skip(first)
+                .all(|(s, t)| {
+                    t.is_none_or(|t| scalar(t) || (!function && s < n && t == JitType::Obj))
+                })
             && tfunc.livein_locals.iter().all(|&s| (s as usize) < n)
             && tfunc.global_guards.is_empty()
             && tfunc.math_guards.is_empty()
@@ -386,7 +424,7 @@ impl InlineMethod {
         if !shape_ok {
             return None;
         }
-        let params = tfunc.local_types[1..n]
+        let params = tfunc.local_types[first..n]
             .iter()
             .map(|t| t.filter(|&t| scalar(t) || t == JitType::Obj))
             .collect::<Option<Vec<_>>>()?;
@@ -472,6 +510,7 @@ impl InlineMethod {
             field_recv: tfunc.attr_sites.iter().map(|s| s.slot).collect(),
             field_at: vec![FieldAt::Unknown; tfunc.attr_sites.len()],
             recv_ver: vec![0; n],
+            defaults: Vec::new(),
         };
         (body.locals_defined(n) && body.stores_last()).then_some(body)
     }

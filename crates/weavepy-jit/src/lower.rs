@@ -917,6 +917,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let slots_ok = runtime::obj_layout().is_some_and(|l| l.slots_ok);
         let mut uses: Vec<(u32, u64, FieldsAt, u32, u32)> = Vec::new();
         let mut calls = 0usize;
+        let mut plain = false;
         for st in self.tfunc.blocks.iter().flat_map(|b| &b.stmts) {
             match st.op {
                 TOp::AttrGet { site, .. } | TOp::AttrSet { site } => {
@@ -941,6 +942,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 TOp::CallMethod { token, .. } if token & runtime::METHOD_NATIVE == 0 => {
                     calls += 1;
                 }
+                // (One entry for what every in-line function body asks.)
+                TOp::CallPy { .. } | TOp::CallPyKw { .. } => plain = true,
                 _ => {}
             }
         }
@@ -958,7 +961,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 base,
             });
         }
-        for _ in 0..(calls * 2).min(MAX_KEPT_RECEIVERS) {
+        for _ in 0..(calls * 2 + usize::from(plain)).min(MAX_KEPT_RECEIVERS) {
             let base = self.b.declare_var(self.ptr_ty);
             self.b.def_var(base, none);
             self.kept_receivers.push(KeptReceiver { key: None, base });
@@ -2306,16 +2309,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 ret,
                 is_self,
             } => {
+                let call = SiteCall {
+                    token,
+                    argc,
+                    kwc: 0,
+                    perm: 0,
+                    gaps: 0,
+                };
                 if is_self && self.self_func.is_some() {
                     self.emit_call_self(token, argc, ret, stmt.pc);
+                } else if let Some((body, params)) = self.inline_callee_for(call, ret, stmt.pc) {
+                    self.emit_call_py_inline(&body, &params, call, ret, stmt.pc);
                 } else if let Some((ix, from)) = self.leaf_for(token, argc, 0, 0) {
-                    let call = SiteCall {
-                        token,
-                        argc,
-                        kwc: 0,
-                        perm: 0,
-                        gaps: 0,
-                    };
                     self.emit_call_leaf(ix, &from, call, ret, stmt.pc);
                 } else {
                     self.emit_call_py(token, argc, 0, 0, 0, ret, stmt.pc);
@@ -2329,14 +2334,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 gaps,
                 ret,
             } => {
-                if let Some((ix, from)) = self.leaf_for(token, argc, kwc, perm) {
-                    let call = SiteCall {
-                        token,
-                        argc,
-                        kwc,
-                        perm,
-                        gaps,
-                    };
+                let call = SiteCall {
+                    token,
+                    argc,
+                    kwc,
+                    perm,
+                    gaps,
+                };
+                if let Some((body, params)) = self.inline_callee_for(call, ret, stmt.pc) {
+                    self.emit_call_py_inline(&body, &params, call, ret, stmt.pc);
+                } else if let Some((ix, from)) = self.leaf_for(token, argc, kwc, perm) {
                     self.emit_call_leaf(ix, &from, call, ret, stmt.pc);
                 } else {
                     self.emit_call_py(token, argc, kwc, perm, gaps, ret, stmt.pc);
@@ -6608,6 +6615,161 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             };
         }
 
+        self.emit_inline_body(body, &l, recv, &args, &bases, generic_b, join_b, pc);
+
+        // A miss: the method helper, from the start.
+        self.b.switch_to_block(generic_b);
+        self.vstack.push(recv);
+        self.vstack.extend(args.iter().copied());
+        self.emit_call_method(token, argc, ret, pc);
+        if let Some(lane) = body.ret {
+            let (v, _) = self.pop();
+            self.b.ins().jump(join_b, &[v.into()]);
+            self.b.switch_to_block(join_b);
+            let v = self.b.block_params(join_b)[0];
+            self.vstack.push((v, lane));
+        } else {
+            self.b.ins().jump(join_b, &[]);
+            self.b.switch_to_block(join_b);
+        }
+    }
+
+    /// The in-line body of the function a plain call site calls (see
+    /// `engine::InlineMethod::of_function`), and the value each of its
+    /// parameters takes, when the site passes a scalar for every one and
+    /// the embedder offers a body for their lanes whose result is the
+    /// scalar the site expects.
+    fn inline_callee_for(
+        &mut self,
+        call: SiteCall,
+        ret: JitType,
+        pc: u32,
+    ) -> Option<(InlineMethod, Vec<(Value, JitType)>)> {
+        runtime::obj_layout()?;
+        let n = call.argc as usize + call.kwc as usize;
+        let base = self.vstack.len().checked_sub(n)?;
+        let mut params: Vec<Option<(Value, JitType)>> = vec![None; n];
+        for (j, &(v, lane)) in self.vstack[base..].iter().enumerate() {
+            let slot = match j.checked_sub(call.argc as usize) {
+                None => j,
+                Some(k) => ((call.perm >> (4 * k)) & 0xF) as usize,
+            };
+            if !matches!(lane, JitType::Int | JitType::Float | JitType::Bool) {
+                return None;
+            }
+            // (Two values for one slot leave another without.)
+            *params.get_mut(slot)? = Some((v, lane));
+        }
+        let mut params = params.into_iter().collect::<Option<Vec<_>>>()?;
+        if params.is_empty() {
+            return None;
+        }
+        let lanes: Vec<JitType> = params.iter().map(|p| p.1).collect();
+        let lookup = self.inline_method.as_mut()?;
+        let body = lookup(call.token | runtime::INLINE_CALLEE, &lanes, pc)?;
+        if body.ret != Some(ret) || body.params.len() != n + body.defaults.len() {
+            return None;
+        }
+        for (j, &bits) in body.defaults.iter().enumerate() {
+            let lane = body.params[n + j];
+            let v = match lane {
+                JitType::Float => self.b.ins().f64const(f64::from_bits(bits)),
+                JitType::Bool => self.b.ins().iconst(types::I8, bits as i64),
+                _ => self.b.ins().iconst(types::I64, bits as i64),
+            };
+            params.push((v, lane));
+        }
+        params
+            .iter()
+            .map(|p| p.1)
+            .eq(body.params.iter().copied())
+            .then_some((body, params))
+    }
+
+    /// Lower a plain call whose body runs in line: the gates a call checks
+    /// (once a loop, as a kept receiver's guard), then the body over the
+    /// call's values. The function's identity and code are the frame's own
+    /// guards, as for any burned-in callee. The body only computes, so any
+    /// miss (an overflow, a zero divisor) makes the ordinary call, from the
+    /// start.
+    fn emit_call_py_inline(
+        &mut self,
+        body: &InlineMethod,
+        params: &[(Value, JitType)],
+        call: SiteCall,
+        ret: JitType,
+        pc: u32,
+    ) {
+        let l = *runtime::obj_layout().expect("checked by inline_callee_for");
+        let n = call.argc as usize + call.kwc as usize;
+        let base = self.vstack.len() - n;
+        let args = self.vstack.split_off(base);
+        let generic_b = self.b.create_block();
+        let join_b = self.b.create_block();
+        self.b.append_block_param(join_b, Self::cl_ty(ret));
+
+        // (No local holds what this key names: only what forgets every
+        // receiver forgets it.)
+        let gates = ReceiverKey {
+            slot: u32::MAX,
+            guard: ReceiverGuard::Method(u32::MAX),
+            at: FieldsAt::Nowhere,
+        };
+        if let Some(passed) = self.kept_receiver(gates) {
+            let done = self.b.use_var(passed);
+            let check = self.b.create_block();
+            let go = self.b.create_block();
+            self.b.set_cold_block(check);
+            self.b.ins().brif(done, go, &[], check, &[]);
+            self.b.switch_to_block(check);
+            self.inline_call_gates(&l, generic_b);
+            let one = self.b.ins().iconst(self.ptr_ty, 1);
+            self.b.def_var(passed, one);
+            self.b.ins().jump(go, &[]);
+            self.b.switch_to_block(go);
+        } else {
+            self.inline_call_gates(&l, generic_b);
+        }
+        self.emit_inline_body(
+            body,
+            &l,
+            params[0],
+            &params[1..],
+            &[],
+            generic_b,
+            join_b,
+            pc,
+        );
+
+        // A miss: the ordinary call, from the start.
+        self.b.switch_to_block(generic_b);
+        self.vstack.extend(args);
+        self.emit_call_py(
+            call.token, call.argc, call.kwc, call.perm, call.gaps, ret, pc,
+        );
+        let (v, _) = self.pop();
+        self.b.ins().jump(join_b, &[v.into()]);
+        self.b.switch_to_block(join_b);
+        let v = self.b.block_params(join_b)[0];
+        self.vstack.push((v, ret));
+    }
+
+    /// The operations of an in-line body, from the current block: local 0
+    /// is `recv`, the locals after it `args`, and `bases` where each
+    /// receiver keeps its fields. A result goes to `join_b`, a miss to
+    /// `generic_b`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_body(
+        &mut self,
+        body: &InlineMethod,
+        l: &runtime::ObjLayout,
+        recv: (Value, JitType),
+        args: &[(Value, JitType)],
+        bases: &[(Option<Value>, Option<Value>)],
+        generic_b: Block,
+        join_b: Block,
+        pc: u32,
+    ) {
         let outer = std::mem::take(&mut self.vstack);
         let outer_miss = self.miss_redirect.replace(generic_b);
         // The locals the body assigns are variables; the others are the
@@ -6616,7 +6778,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         for &s in &body.assigned {
             let lane = body.locals[s as usize].expect("an assigned local's lane");
             let var = self.b.declare_var(Self::cl_ty(lane));
-            if let Some(&(v, _)) = (s as usize).checked_sub(1).and_then(|j| args.get(j)) {
+            let given = match (s as usize).checked_sub(1) {
+                None => Some(recv),
+                Some(j) => args.get(j).copied(),
+            };
+            if let Some((v, _)) = given {
                 self.b.def_var(var, v);
             }
             vars[s as usize] = Some(var);
@@ -6662,13 +6828,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             self.vstack.push((v, lane));
                             continue;
                         }
-                        let at = self.inline_field_at(
-                            &l,
-                            bases[r as usize],
-                            body.field_at[k],
-                            generic_b,
-                        );
-                        let v = self.inline_field_value(&l, at, out, generic_b);
+                        let at =
+                            self.inline_field_at(l, bases[r as usize], body.field_at[k], generic_b);
+                        let v = self.inline_field_value(l, at, out, generic_b);
                         self.vstack.push((v, out));
                     }
                     TOp::AttrSet { site } => {
@@ -6676,31 +6838,27 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let (val, lane) = self.pop();
                         let k = site as usize;
                         let r = body.field_recv[k];
-                        let at = self.inline_field_at(
-                            &l,
-                            bases[r as usize],
-                            body.field_at[k],
-                            generic_b,
-                        );
-                        self.scalar_there(&l, at, generic_b);
+                        let at =
+                            self.inline_field_at(l, bases[r as usize], body.field_at[k], generic_b);
+                        self.scalar_there(l, at, generic_b);
                         writes.push(InlineWrite::Scalar { at, val, lane });
                         stored.push((r, body.field_names[k].as_str(), val, lane));
                     }
                     TOp::ListGet { elem } => {
                         let (idx, _) = self.pop();
                         let (list, _) = self.pop();
-                        let (items, len) = self.list_header(&l, list, generic_b, true);
+                        let (items, len) = self.list_header(l, list, generic_b, true);
                         let at = self.list_elem(items, len, idx, generic_b);
-                        let v = self.inline_field_value(&l, at, elem, generic_b);
+                        let v = self.inline_field_value(l, at, elem, generic_b);
                         self.vstack.push((v, elem));
                     }
                     TOp::ListSet => {
                         let (idx, _) = self.pop();
                         let (list, _) = self.pop();
                         let (val, lane) = self.pop();
-                        let (items, len) = self.list_header(&l, list, generic_b, false);
+                        let (items, len) = self.list_header(l, list, generic_b, false);
                         let at = self.list_elem(items, len, idx, generic_b);
-                        self.scalar_there(&l, at, generic_b);
+                        self.scalar_there(l, at, generic_b);
                         writes.push(InlineWrite::Scalar { at, val, lane });
                     }
                     TOp::BufGet { kind, .. } => {
@@ -6738,7 +6896,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             };
             for w in writes {
                 match w {
-                    InlineWrite::Scalar { at, val, lane } => self.put_scalar(&l, at, val, lane),
+                    InlineWrite::Scalar { at, val, lane } => self.put_scalar(l, at, val, lane),
                     InlineWrite::Item {
                         at,
                         val,
@@ -6770,22 +6928,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         self.miss_redirect = outer_miss;
         self.vstack = outer;
-
-        // A miss: the method helper, from the start.
-        self.b.switch_to_block(generic_b);
-        self.vstack.push(recv);
-        self.vstack.extend(args.iter().copied());
-        self.emit_call_method(token, argc, ret, pc);
-        if let Some(lane) = body.ret {
-            let (v, _) = self.pop();
-            self.b.ins().jump(join_b, &[v.into()]);
-            self.b.switch_to_block(join_b);
-            let v = self.b.block_params(join_b)[0];
-            self.vstack.push((v, lane));
-        } else {
-            self.b.ins().jump(join_b, &[]);
-            self.b.switch_to_block(join_b);
-        }
     }
 
     /// The variable that keeps the receiver `key` names, if there's one

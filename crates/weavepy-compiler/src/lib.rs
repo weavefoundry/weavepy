@@ -415,6 +415,28 @@ impl JitHint {
         true
     }
 
+    /// How many times [`Self::backedge_pending`] would answer `false`
+    /// before it is due.
+    #[inline]
+    pub fn backedges_quiet(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.backedge_quiet.load(Relaxed) {
+            return u32::MAX;
+        }
+        u32::from(self.backedge_countdown.load(Relaxed)).saturating_sub(1)
+    }
+
+    /// Count `n` back edges at once, no more than
+    /// [`Self::backedges_quiet`] allowed.
+    #[inline]
+    pub fn count_backedges(&self, n: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.backedge_countdown.load(Relaxed);
+        if !self.backedge_quiet.load(Relaxed) && u32::from(left) > n {
+            self.backedge_countdown.store(left - n as u8, Relaxed);
+        }
+    }
+
     /// Whether a back edge of the code's loops has been counted (by
     /// [`Self::backedge_tick`] or [`Self::backedge_pending`]): the
     /// countdown starts at zero and never returns to it.
@@ -441,11 +463,9 @@ impl JitHint {
     /// The recorded pure-leaf verdict, if the VM has decided one.
     #[must_use]
     pub fn pure_leaf(&self) -> Option<bool> {
-        match self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) {
-            1 | 3..=5 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
+        // (1 and 3 to 5: not one, for the reasons those say.)
+        let v = self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed);
+        (v.wrapping_sub(1) < 5).then_some(v == 2)
     }
 
     /// Whether the VM decided that one of the code's paths, not all of

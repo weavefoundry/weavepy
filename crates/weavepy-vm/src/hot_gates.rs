@@ -155,6 +155,12 @@ pub mod env_flags {
         "WEAVEPY_NO_QUIET"
     );
     once_flag!(
+        /// `WEAVEPY_NO_QUICK`: leave the core loop's quick companion out
+        /// (bisection aid).
+        no_quick,
+        "WEAVEPY_NO_QUICK"
+    );
+    once_flag!(
         /// `WEAVEPY_NO_BURST`: disable the leaf burst (bisection aid).
         no_burst,
         "WEAVEPY_NO_BURST"

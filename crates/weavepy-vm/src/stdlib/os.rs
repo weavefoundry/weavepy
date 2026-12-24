@@ -6181,6 +6181,16 @@ fn os_cpu_count(_args: &[Object]) -> Result<Object, RuntimeError> {
     if let Some(n) = crate::vm_singletons::cpu_count_override() {
         return Ok(Object::Int(n));
     }
+    // The processors online, whatever share of them this process may use
+    // (`process_cpu_count()` answers that).
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` takes no pointers.
+        let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if n > 0 {
+            return Ok(Object::Int(n));
+        }
+    }
     let n = std::thread::available_parallelism()
         .map(|n| n.get() as i64)
         .unwrap_or(1);

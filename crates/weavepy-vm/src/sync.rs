@@ -1491,6 +1491,36 @@ impl<T: ?Sized> GilCell<T> {
         Some(unsafe { &mut *self.data.get() })
     }
 
+    /// [`Self::peek`] for a caller that has tested [`cells_unguarded`]
+    /// itself, once for a run of reads between which nothing can change it.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::peek`], with `cells_unguarded` false.
+    #[inline(always)]
+    pub(crate) unsafe fn peek_guarded(&self) -> Option<&T> {
+        if self.borrow.load(Ordering::Relaxed) < 0 {
+            return None;
+        }
+        // SAFETY: as in `peek`.
+        Some(unsafe { &*self.data.get() })
+    }
+
+    /// [`Self::peek_mut`], as [`Self::peek_guarded`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::peek_mut`], with `cells_unguarded` false.
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn peek_guarded_mut(&self) -> Option<&mut T> {
+        if self.borrow.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        // SAFETY: as in `peek_mut`.
+        Some(unsafe { &mut *self.data.get() })
+    }
+
     pub fn as_ptr(&self) -> *mut T {
         self.data.get()
     }

@@ -71,9 +71,9 @@ pub use runtime::{
     ListRepeatHelper, ListSetHelper, ListSliceHelper, MathBinaryHelper, MathUnaryHelper,
     MethodEnterHelper, ObjLayout, PollHelper, SelfEnterHelper, SelfExitHelper, SelfSlowHelper,
     SlotTag, StrEqHelper, StrLenHelper, StrModHelper, BUF_AT_ADDRESS, CALL_GAPS, DICT_KEY_INT,
-    DICT_KEY_STR, DICT_VAL_FLOAT, DICT_VAL_INT, DICT_VAL_OBJ, ITER_ELEM_STR, JIT_POLL_STRIDE,
-    MAX_ATTR_CHAIN_LEN, MAX_CACHED_ATTR_CHAIN_LEN, METHOD_GUARD_AT_CALL, METHOD_NATIVE, SLOT_FIELD,
-    UNSET_BITS,
+    DICT_KEY_STR, DICT_VAL_FLOAT, DICT_VAL_INT, DICT_VAL_OBJ, INLINE_CALLEE, ITER_ELEM_STR,
+    JIT_POLL_STRIDE, MAX_ATTR_CHAIN_LEN, MAX_CACHED_ATTR_CHAIN_LEN, METHOD_GUARD_AT_CALL,
+    METHOD_NATIVE, SLOT_FIELD, UNSET_BITS,
 };
 pub use value::JitType;
 

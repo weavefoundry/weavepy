@@ -1657,6 +1657,8 @@ impl JitState {
         // call site's borrow is transient.
         let resolve_cell: std::cell::RefCell<&mut dyn FnMut(&str) -> Option<Object>> =
             std::cell::RefCell::new(&mut **resolve_obj);
+        // What this activation's parameters hold now.
+        let passed: Vec<Option<JitType>> = (0..code.arg_count).map(&mut *param).collect();
         let mut run = |seed_params: bool| -> (
             Result<weavepy_jit::CompiledFrame, weavepy_jit::JitVerdict>,
             CalleeTable,
@@ -1857,6 +1859,30 @@ impl JitState {
                 tbl.push((name.to_owned(), lane));
                 Some((token, lane))
             };
+            // The body a call of callee `token` passing `lanes` runs in
+            // line, its analysis remembered for the attempt: each pass over
+            // the call asks what it returns, and the lowering for the body.
+            let bodies = RefCell::new(Vec::<(
+                (u32, Vec<JitType>),
+                Option<weavepy_jit::InlineMethod>,
+            )>::new());
+            let in_line_callee = |token: u32, lanes: &[JitType]| {
+                if let Some((_, body)) = bodies
+                    .borrow()
+                    .iter()
+                    .find(|((t, l), _)| *t == token && l == lanes)
+                {
+                    return body.clone();
+                }
+                let body = match callees.borrow().get(token as usize) {
+                    Some((Object::Function(f), fcode)) => inline_function_body(f, fcode, lanes),
+                    _ => None,
+                };
+                bodies
+                    .borrow_mut()
+                    .push(((token, lanes.to_vec()), body.clone()));
+                body
+            };
             let mut path_arena = weavepy_jit::PathArena::default();
             let mut jit_probes = Probes {
                 list: &mut **list,
@@ -1905,6 +1931,7 @@ impl JitState {
                             || crate::instance_site(ext, pc as usize)
                     })
                 },
+                call_ret: &mut |token, lanes| in_line_callee(token, lanes)?.ret(),
                 local: &mut probe_local,
                 stack_iter: &mut **stack_iter,
                 pairs: &mut **pairs,
@@ -1983,6 +2010,9 @@ impl JitState {
             // computes over them and `self`'s scalar fields in line (see
             // `inline_method_body`).
             let mut inline_method = |token: u32, lanes: &[JitType], pc: u32| {
+                if token & weavepy_jit::INLINE_CALLEE != 0 {
+                    return in_line_callee(token & !weavepy_jit::INLINE_CALLEE, lanes);
+                }
                 let methods = methods.borrow();
                 let entry = methods.get(token as usize)?;
                 let body = inline_method_body(entry, lanes, pc)?;
@@ -2041,6 +2071,19 @@ impl JitState {
                         | weavepy_jit::JitVerdict::ProbeMiss(_))
                 ) {
                     run(true)
+                } else if first
+                    .0
+                    .as_ref()
+                    .is_ok_and(|cf| typed_otherwise(&cf.local_types, &passed))
+                {
+                    // The body alone makes `x * 2` an int's: a function
+                    // given floats would turn each of its calls away.
+                    let seeded = run(true);
+                    if seeded.0.is_ok() {
+                        seeded
+                    } else {
+                        first
+                    }
                 } else {
                     first
                 }
@@ -3230,6 +3273,7 @@ fn method_ret_info(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
+        call_ret: &mut |_, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -4920,6 +4964,99 @@ fn inline_fields_of(recv: &Object, code: &CodeObject, ver: u64) -> Vec<InlineFie
     out
 }
 
+/// Whether a compile typed one of the leading locals as another scalar than
+/// it was `passed`.
+fn typed_otherwise(locals: &[Option<JitType>], passed: &[Option<JitType>]) -> bool {
+    let scalar = |t: &JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
+    locals.iter().zip(passed).any(|(typed, seen)| {
+        matches!((typed, seen), (Some(t), Some(s)) if t != s && scalar(t) && scalar(s))
+    })
+}
+
+/// The in-line body of a plain call of `func` whose positional arguments
+/// have the scalar lanes `passed` (see
+/// [`weavepy_jit::InlineMethod::of_function`]): the function analyzed with
+/// those parameter lanes and nothing of the world, when the analysis takes
+/// the in-line shape.
+fn inline_function_body(
+    func: &PyFunction,
+    code: &CodeObject,
+    passed: &[JitType],
+) -> Option<weavepy_jit::InlineMethod> {
+    /// (Past this the body has more operations than one may hold.)
+    const MAX_INSTRS: usize = 96;
+    let n = code.arg_count as usize;
+    if passed.len() > n
+        || code.kwonly_count != 0
+        || code.has_varargs
+        || code.has_varkeywords
+        || code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || !code.cellvars.is_empty()
+        || !code.freevars.is_empty()
+        || code.instructions.len() > MAX_INSTRS
+    {
+        return None;
+    }
+    // Parameters the call leaves out take the function's own scalar
+    // defaults (guarded through `GuardSnapshot::defaults`).
+    let mut lanes = passed.to_vec();
+    let mut values = Vec::new();
+    if passed.len() < n {
+        if defaults_overridden(func) {
+            return None;
+        }
+        for k in passed.len()..n {
+            let d = func
+                .defaults
+                .get((k + func.defaults.len()).checked_sub(n)?)?;
+            let lane = match d {
+                Object::Int(_) => JitType::Int,
+                Object::Float(_) => JitType::Float,
+                Object::Bool(_) => JitType::Bool,
+                _ => return None,
+            };
+            lanes.push(lane);
+            values.push(pack(d, lane)?);
+        }
+    }
+    let mut classify = |_: &str| ResolvedGlobal::Opaque;
+    let mut param = |slot: u32| lanes.get(slot as usize).copied();
+    let mut path_arena = weavepy_jit::PathArena::default();
+    let mut probes = Probes {
+        list: &mut |_| None,
+        dict: &mut |_| None,
+        attr: &mut |_, _, _, _| None,
+        method: &mut |_, _, _| None,
+        math: &mut |_, _| false,
+        ctor_field: &mut |_, _| None,
+        param: &mut param,
+        kw_slot: &mut |_, _| None,
+        obj_global: &mut |_| None,
+        cell: &mut |_| None,
+        obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _| None,
+        local: &mut |_| None,
+        stack_iter: &mut |_, _| None,
+        pairs: &mut |_| None,
+        buf: &mut |_, _| None,
+        entry_pc: None,
+        carve_env: false,
+        carved: None,
+        paths: &mut path_arena,
+    };
+    let tf = weavepy_jit::analyze_frame(code, &mut classify, &mut probes).ok()?;
+    let body = weavepy_jit::InlineMethod::of_function(&tf, code.arg_count)?;
+    Some(if values.is_empty() {
+        body
+    } else {
+        body.with_defaults(values)
+    })
+}
+
 /// The body of `entry`'s method as the call site at `pc` passing arguments
 /// of `lanes` runs it in line (see [`weavepy_jit::InlineMethod`]): the
 /// method analyzed with those parameter lanes and the fields of `self` and
@@ -4985,6 +5122,7 @@ fn inline_method_body(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
+        call_ret: &mut |_, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -5213,6 +5351,16 @@ pub(crate) fn gc_sweep() {
 #[inline]
 pub(crate) fn backedge_due(code: &Rc<CodeObject>) -> bool {
     !code.jit_hint.is_not_jitable() && !jit_off_for_process() && code.jit_hint.backedge_pending()
+}
+
+/// How many back edges [`backedge_due`] would say no to.
+#[inline]
+pub(crate) fn quiet_backedges(code: &CodeObject) -> u32 {
+    if code.jit_hint.is_not_jitable() || jit_off_for_process() {
+        u32::MAX
+    } else {
+        code.jit_hint.backedges_quiet()
+    }
 }
 
 pub(crate) fn note_backedge(code: &Rc<CodeObject>) -> bool {
@@ -12075,9 +12223,18 @@ unsafe extern "C" fn wpjit_list_from_range(frame: *mut JitFrame, start: i64, sto
     if len > MAX_LEN {
         return -1;
     }
-    let items: Vec<Object> = (start..start + len).map(Object::Int).collect();
-    let list = Rc::new(crate::sync::RefCell::new(items));
-    let obj = Object::List(list.clone());
+    let n = len as usize;
+    let mut items: Vec<Object> = Vec::with_capacity(n);
+    // (Written in place: an iterator over the range tests its end twice an
+    // item.)
+    let to = items.as_mut_ptr();
+    for i in 0..n {
+        // SAFETY: `i` is below the capacity just reserved.
+        unsafe { to.add(i).write(Object::Int(start + i as i64)) };
+    }
+    // SAFETY: the `n` items just written.
+    unsafe { items.set_len(n) };
+    let obj = Object::List(Rc::new(crate::sync::RefCell::new(items)));
     // A short list of integers can't close a cycle (a long one is
     // registered without the scan as well).
     if len <= 32 {
@@ -12088,6 +12245,9 @@ unsafe extern "C" fn wpjit_list_from_range(frame: *mut JitFrame, start: i64, sto
     if crate::stdlib::tracemalloc_real::is_tracking() {
         crate::stdlib::tracemalloc_real::track_new_object(&obj);
     }
+    let Object::List(list) = obj else {
+        unreachable!("built above")
+    };
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::List(list, JitType::Int));
     idx

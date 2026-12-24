@@ -264,6 +264,12 @@ pub struct Probes<'a> {
     /// an operation of the object lane counts as a dynamic Python call
     /// (see [`TFunc::py_dyn_calls`]).
     pub py_operator: &'a mut dyn FnMut(u32) -> bool,
+    /// The scalar lane a call of callee `token` returns when it's passed
+    /// scalars of these lanes and nothing else, for a callee whose body
+    /// runs in line at such a call (see
+    /// [`crate::InlineMethod::of_function`]): the site types by what it
+    /// passes, not by what the callee was compiled for.
+    pub call_ret: &'a mut dyn FnMut(u32, &[JitType]) -> Option<JitType>,
     /// The observed lane of local `slot` in the requesting activation,
     /// graded like [`Self::param`] (scalars, `str`, `bytes`, and the
     /// object lane; lists and dicts stay `None` for their use-site
@@ -689,6 +695,7 @@ pub fn analyze_with_probes(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
+        call_ret: &mut |_, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -726,6 +733,7 @@ pub fn analyze_for_ret(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
+        call_ret: &mut |_, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -4378,6 +4386,21 @@ fn kw_call_names(code: &CodeObject, cidx: u32) -> Vec<&str> {
         .collect()
 }
 
+/// What a call of `mark`'s callee passing `lanes` returns, when its body
+/// runs in line there (see [`Probes::call_ret`]).
+fn in_line_ret(mark: &CalleeMark, lanes: &[JitType], probes: &mut Probes<'_>) -> Option<JitType> {
+    let scalar = |t: &JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
+    if mark.kind != MarkKind::Py
+        || mark.ctor
+        || mark.is_self
+        || lanes.is_empty()
+        || !lanes.iter().all(scalar)
+    {
+        return None;
+    }
+    (probes.call_ret)(mark.token, lanes)
+}
+
 /// RFC 0073 WS5 — resolve a `CALL_KW` site's keyword permutation
 /// against the burned callee: keyword value `j` binds parameter slot
 /// `(perm >> 4j) & 0xF` (tier-1's `CallPyKwNames` packing). The filled
@@ -6071,7 +6094,12 @@ fn step_abstract(
                 stack.push(SE::known(JitType::Int));
                 return Ok(());
             }
-            let ret = if mark.is_self { ret_lane } else { mark.ret };
+            let lanes: Vec<JitType> = args.iter().rev().map(|a| a.ty).collect();
+            let ret = if mark.is_self {
+                ret_lane
+            } else {
+                in_line_ret(&mark, &lanes, probes).or(mark.ret)
+            };
             let mut res = SE::known(ret.unwrap_or(JitType::Unknown));
             // RFC 0073 WS1 — a burned-in class-constructor call:
             // record the site (class name index + positional arg
@@ -10104,7 +10132,13 @@ fn emit_instr(
                     return Err(JitVerdict::UnsupportedOpcode("CALL (pinned argument)"));
                 }
             }
-            let ret = match if mark.is_self { ret_lane } else { mark.ret } {
+            let lanes: Vec<JitType> = arg_tys.iter().rev().copied().collect();
+            let in_line = in_line_ret(&mark, &lanes, probes);
+            let ret = match if mark.is_self {
+                ret_lane
+            } else {
+                in_line.or(mark.ret)
+            } {
                 Some(t) if t.is_representable() => t,
                 _ => return Err(JitVerdict::TypeUnknown),
             };
@@ -10128,7 +10162,7 @@ fn emit_instr(
                 interp_depth: mark.interp_depth,
             });
             *max_call_args = (*max_call_args).max(argc as u32);
-            if mark.kind == MarkKind::Py && !mark.ctor && !mark.is_self {
+            if mark.kind == MarkKind::Py && !mark.ctor && !mark.is_self && in_line.is_none() {
                 let load = code.instructions.get(mark.load_pc as usize);
                 if load.is_some_and(|l| {
                     l.op == OpCode::LoadGlobal

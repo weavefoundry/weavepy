@@ -1310,6 +1310,29 @@ pub fn proxy_referent(obj: &Object) -> Option<Result<Object, RuntimeError>> {
     None
 }
 
+/// The live referent of `obj`, a weak proxy: `None` of anything else, and
+/// of a dead one, whose use raises. Runs no Python code.
+#[inline]
+pub(crate) fn live_proxy_target(obj: &Object) -> Option<Object> {
+    let Object::Instance(inst) = obj else {
+        return None;
+    };
+    if !inst.cls_raw().weak_proxy.get() {
+        return None;
+    }
+    live_target_of(inst)
+}
+
+/// [`live_proxy_target`] of a proxy's instance.
+#[inline(never)]
+fn live_target_of(inst: &crate::types::PyInstance) -> Option<Object> {
+    let d = inst.dict_cell().borrow();
+    match d.get(&WrapperKey::Get.owned()) {
+        Some(Object::Builtin(b)) => (b.call)(&[]).ok().filter(|t| !matches!(t, Object::None)),
+        _ => None,
+    }
+}
+
 /// Dereference a proxy instance, raising `ReferenceError` once the
 /// referent has been collected — CPython's `proxy_checkref`.
 fn proxy_target(me: &Object) -> Result<Object, RuntimeError> {
@@ -1317,7 +1340,7 @@ fn proxy_target(me: &Object) -> Result<Object, RuntimeError> {
         let getter = inst
             .dict_cell()
             .borrow()
-            .get(&StrKey("__weakref_get__"))
+            .get(&WrapperKey::Get.owned())
             .cloned();
         if let Some(Object::Builtin(b)) = getter {
             let t = (b.call)(&[])?;
@@ -1460,7 +1483,7 @@ fn install_proxy_forwarding(td: &mut DictData) {
     }
     for (name, f) in [
         (
-            "__getattr__",
+            "__getattribute__",
             fwd_getattr as fn(&[Object]) -> Result<Object, RuntimeError>,
         ),
         ("__setattr__", fwd_setattr),
@@ -1636,6 +1659,34 @@ fn install_callable_proxy_call(td: &mut DictData) {
     );
 }
 
+/// A proxy's own `__repr__` (CPython's `proxy_repr`): it names the referent
+/// and forwards nothing.
+fn install_proxy_repr(td: &mut DictData) {
+    fn proxy_repr(args: &[Object]) -> Result<Object, RuntimeError> {
+        let me = args
+            .first()
+            .ok_or_else(|| type_error("__repr__() missing self"))?;
+        let at = id_of(me);
+        Ok(Object::from_str(match proxy_target(me) {
+            Ok(t) => format!(
+                "<weakproxy at 0x{at:x}; to '{}' at 0x{:x}>",
+                crate::builtins::class_of(&t).name,
+                id_of(&t)
+            ),
+            Err(_) => format!("<weakproxy at 0x{at:x}; dead>"),
+        }))
+    }
+    td.insert(
+        DictKey(Object::from_static("__repr__")),
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: "__repr__",
+            binds_instance: true,
+            call: Box::new(proxy_repr),
+            call_kw: None,
+        })),
+    );
+}
+
 fn proxy_type() -> Rc<TypeObject> {
     PROXY_TYPE.with(|cell| shared_type(1, cell, build_proxy_type))
 }
@@ -1644,11 +1695,12 @@ fn build_proxy_type() -> Rc<TypeObject> {
     {
         let mut td = DictData::default();
         install_proxy_forwarding(&mut td);
+        install_proxy_repr(&mut td);
         td.insert(
             DictKey(Object::from_static("__module__")),
             Object::from_static("weakref"),
         );
-        TypeObject::new_with_flags(
+        let ty = TypeObject::new_with_flags(
             "ProxyType",
             vec![crate::builtin_types::builtin_types().object_.clone()],
             td,
@@ -1657,7 +1709,8 @@ fn build_proxy_type() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
-        .expect("proxy type")
+        .expect("proxy type");
+        TypeObject::mark_weak_proxy(ty)
     }
 }
 
@@ -1669,12 +1722,13 @@ fn build_callable_proxy_type() -> Rc<TypeObject> {
     {
         let mut td = DictData::default();
         install_proxy_forwarding(&mut td);
+        install_proxy_repr(&mut td);
         install_callable_proxy_call(&mut td);
         td.insert(
             DictKey(Object::from_static("__module__")),
             Object::from_static("weakref"),
         );
-        TypeObject::new_with_flags(
+        let ty = TypeObject::new_with_flags(
             "CallableProxyType",
             vec![crate::builtin_types::builtin_types().object_.clone()],
             td,
@@ -1683,7 +1737,8 @@ fn build_callable_proxy_type() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
-        .expect("callable proxy type")
+        .expect("callable proxy type");
+        TypeObject::mark_weak_proxy(ty)
     }
 }
 

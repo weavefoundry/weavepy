@@ -163,6 +163,11 @@ fn hot() -> u32 {
     })
 }
 
+/// The heat at which code of `n` instructions compiles (see `Slot::warm`).
+pub(crate) fn hot_at(n: usize) -> u32 {
+    hot().saturating_mul(n as u32)
+}
+
 /// The heat per instruction at which code compiles early, while the
 /// worker is idle (see `Slot::try_early`): a quarter of [`hot`], and none
 /// on a machine with one core, where the worker's time is the program's
@@ -1301,6 +1306,33 @@ impl Slot {
         }
     }
 
+    /// How many turns of a loop [`Self::warm`] would do nothing for but
+    /// count, for code of `n` instructions (`at` is its [`hot_at`]).
+    #[inline]
+    pub(crate) fn quiet_turns(&self, n: u32, at: u32) -> u32 {
+        match self.native.get() {
+            // (Code that never compiles isn't counted.)
+            Some(None) => u32::MAX,
+            Some(Some(_)) => 0,
+            None if self.pending.busy() => 0,
+            None => {
+                let at = at.min(self.early_at.load(Ordering::Relaxed));
+                at.saturating_sub(self.heat.load(Ordering::Relaxed))
+                    .saturating_sub(1)
+                    / n.max(1)
+            }
+        }
+    }
+
+    /// Count the turns [`Self::quiet_turns`] allowed: `heat` instructions.
+    #[inline]
+    pub(crate) fn count_turns(&self, heat: u32) {
+        if self.native.get().is_none() {
+            let h = self.heat.load(Ordering::Relaxed).saturating_add(heat);
+            self.heat.store(h, Ordering::Relaxed);
+        }
+    }
+
     /// Compile this code before it is hot, at [`early`] times its length,
     /// when the worker has nothing to do. The ordinary threshold weighs a
     /// compile's whole cost against the interpreting it saves, but four
@@ -2188,7 +2220,7 @@ fn op_disabled(op: OpCode) -> bool {
 }
 
 /// Whether frames compile at all (`WEAVEPY_FRAME_JIT=0` turns them off).
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("WEAVEPY_FRAME_JIT").is_none_or(|v| v != "0")
@@ -16035,6 +16067,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 }
             }
         }
+        // A weak proxy's method is its referent's, which takes its place.
+        if let Object::Instance(inst) = &*top {
+            if inst.cls_raw().weak_proxy.get() && droppable(&*top) {
+                if let Some(t) = crate::stdlib::weakref_real::live_proxy_target(&*top) {
+                    crate::drop_hot(std::mem::replace(&mut *top, t));
+                    return h_method(st, site);
+                }
+            }
+        }
         // `self.__class__(...)` (a call, so a method-style load), where
         // `object`'s descriptor answers: the class and an empty self slot,
         // the receiver released (see `instance_class_read`).
@@ -17829,6 +17870,22 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // time: raised at once if the instance lacks it too (the lanes
         // below answer only names that exist).
         if let Object::Instance(inst) = &*at {
+            // A weak proxy's attribute is its referent's, read from here as
+            // the site's own receiver's is.
+            if inst.cls_raw().weak_proxy.get() && (local || droppable(&*at)) {
+                if let Some(t) = crate::stdlib::weakref_real::live_proxy_target(&*at) {
+                    let v = attr_miss_quick(site, &t, true, None);
+                    (*(*st).interp).release(t);
+                    if let Some(v) = v {
+                        if local {
+                            (*st).stack.add(site.slot as usize).write(v);
+                        } else {
+                            crate::drop_hot(std::mem::replace(&mut *at, v));
+                        }
+                        return 0;
+                    }
+                }
+            }
             if let Some(r) = miss_known(st, site, at, local, inst) {
                 return r;
             }
@@ -30749,6 +30806,58 @@ unsafe fn setattr_direct(
                 Some(r)
             }
         }
+    }
+}
+
+/// `CALL` at a site settled on a native function, or a native method, whose
+/// body sees its arguments alone (as `Lower::call_op` picks them): the callee
+/// checked to be the site's by its address and called on the operands in
+/// place, with [`h_call_native`]'s shapes left out; any other callee or
+/// receiver goes on to it.
+unsafe extern "C" fn h_site_fn(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_native`'s; a `CALL` has `argc + 2` operands.
+    unsafe {
+        let c = &*site;
+        let b = &*c.site.cast::<BuiltinSite>();
+        let s = &mut *st;
+        let start = (c.len - c.argc - 2) as usize;
+        let at = s.stack.add(start);
+        let hit = matches!(&*at, Object::Builtin(f) if std::ptr::eq(Rc::as_ptr(f), b.f))
+            && !s.sw.is_null();
+        if hit {
+            let f = &*b.f;
+            let first = match &*at.add(1) {
+                Object::Unbound if !f.binds_instance => start + 2,
+                Object::Unbound => 0,
+                recv if crate::lane_recv_ok(f, recv, false) => start + 1,
+                _ => 0,
+            };
+            if first != 0 {
+                let pc = c.pc as usize;
+                if c.last != NO_LAST {
+                    s.last = c.last as usize;
+                }
+                // (As `native_body_here` syncs the frame.)
+                let frame = &mut *s.frame;
+                frame.stack.set_len(c.len as usize);
+                let lazy = !s.lazy.is_null() && !crate::sync::cells_unguarded();
+                if !lazy {
+                    settle(s);
+                    *(*s.sw).last = s.last;
+                }
+                let sw = &mut *s.sw;
+                let interp = &mut *s.interp.cast_mut();
+                let lazy = if lazy {
+                    std::ptr::from_mut(s)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let r = interp.core_native_plain(sw, frame, pc, start, first, f, lazy);
+                let r = native_body_done(s, pc, start, r);
+                return call_status(st, c, r);
+            }
+        }
+        h_site_native(st, site)
     }
 }
 
@@ -45119,6 +45228,18 @@ impl<'a> Lower<'a> {
         };
         let in_core = kind.is_some_and(LeafKind::runs_in_core);
         let helper = match kind {
+            // (`h_call_native`'s lanes are for the names below and what the
+            // dispatch knows.)
+            None if !via_call
+                && !crate::builtin_types::is_exc_init(Rc::as_ptr(&f))
+                && f.name != METHODCALLER_CALL
+                && !matches!(
+                    f.name,
+                    "__getitem__" | "__setattr__" | "__init__" | ".object_reduce_ex"
+                ) =>
+            {
+                h_site_fn as *const () as usize
+            }
             None => h_site_native as *const () as usize,
             Some(_) if kernel.is_some() => h_site_kernel as *const () as usize,
             // (`next(it)` and `sum(gen)`: helpers of their own, see

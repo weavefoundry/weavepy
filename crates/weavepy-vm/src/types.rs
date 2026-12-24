@@ -1778,6 +1778,9 @@ pub struct TypeObject {
     /// are never cycle-collector tracked (like CPython's C types without
     /// `Py_TPFLAGS_HAVE_GC`), and the leaf guards key on the value.
     pub native_kind: Cell<u8>,
+    /// A weak proxy's class (`weakref.proxy`): a read or a store of an
+    /// attribute is its referent's.
+    pub weak_proxy: Cell<bool>,
     /// Non-zero for an exact `itertools` class whose calls build the
     /// native adapter directly (see `stdlib::itertools_mod::native_new`):
     /// the adapter's kind. A subclass has its own (zero) value.
@@ -2327,6 +2330,7 @@ impl TypeObject {
             inst_dict_hint: std::sync::atomic::AtomicU32::new(0),
             shared_keys: crate::sync::LazyArc::new(),
             native_kind: Cell::new(0),
+            weak_proxy: Cell::new(false),
             lazy_ctor: Cell::new(0),
             framed_ctor: Cell::new(0),
             store_ctor: Cell::new(0),
@@ -3449,6 +3453,12 @@ impl TypeObject {
         // (A dunder's resolution: no plain value.)
         slot.set(version.quiet() << 8 | u64::from(info.0));
         info
+    }
+
+    /// Mark a new class as a weak proxy's (see [`Self::weak_proxy`]).
+    pub(crate) fn mark_weak_proxy(this: Rc<Self>) -> Rc<Self> {
+        this.weak_proxy.set(true);
+        this
     }
 
     /// Whether `inst.__class__` on an instance of this type is
@@ -6359,6 +6369,29 @@ impl PyInstance {
             .values_for_layout(layout)?
             .get(i)?;
         (!matches!(v, Object::Unbound)).then_some(v)
+    }
+
+    /// [`Self::laid_out_slot`] for a caller that has tested
+    /// `sync::cells_unguarded` itself, at a position recorded for the
+    /// class as it is, in the form compiled code reads: an instance whose
+    /// slots are stored another way answers `None`.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek_guarded`]; `i` is a position in the
+    /// class's slot layout.
+    #[inline(always)]
+    pub(crate) unsafe fn laid_out_slot_guarded(&self, i: usize) -> Option<&Object> {
+        let layout = self.cls_raw().slot_layout.get()?.as_ref()?;
+        // SAFETY: forwarded contract: the storage holds a value per name.
+        unsafe {
+            let first = self
+                .slots
+                .peek_guarded()?
+                .first_for_layout(SharedSlice::word(layout))?;
+            let v = &*std::ptr::from_ref(first).add(i);
+            (!matches!(v, Object::Unbound)).then_some(v)
+        }
     }
 
     /// [`Self::laid_out_slot`], set or not: what a store to the member

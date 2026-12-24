@@ -1173,6 +1173,21 @@ impl InstDict {
         unsafe { self.split.peek() }
     }
 
+    /// [`Self::split_peek`] for a caller that has tested
+    /// `sync::cells_unguarded` itself.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek_guarded`].
+    #[inline(always)]
+    unsafe fn split_peek_guarded(&self) -> Option<&SplitValues> {
+        if self.lazy.get().is_some() {
+            return None;
+        }
+        // SAFETY: forwarded contract.
+        unsafe { self.split.peek_guarded() }
+    }
+
     /// [`Self::split_peek`]'s exclusive form.
     ///
     /// # Safety
@@ -1416,6 +1431,19 @@ impl crate::types::PyInstance {
         let keys: *const SharedKeys = self.cls_raw().shared_keys.get()?;
         // SAFETY: forwarded contract.
         unsafe { self.dict.split_peek() }?.get_over(keys, i)
+    }
+
+    /// [`Self::split_field`] for a caller that has tested
+    /// `sync::cells_unguarded` itself.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek_guarded`].
+    #[inline(always)]
+    pub(crate) unsafe fn split_field_guarded(&self, i: usize) -> Option<&Object> {
+        let keys: *const SharedKeys = self.cls_raw().shared_keys.get()?;
+        // SAFETY: forwarded contract.
+        unsafe { self.dict.split_peek_guarded() }?.get_over(keys, i)
     }
 
     /// How many attributes the instance holds, while its values are

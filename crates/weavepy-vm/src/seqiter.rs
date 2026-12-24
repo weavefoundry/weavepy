@@ -154,7 +154,6 @@ pub(crate) fn is_stop_iteration(e: &RuntimeError) -> bool {
 }
 
 /// [`is_stop_iteration`], of the exception itself.
-#[cfg(feature = "jit")]
 pub(crate) fn is_stop_iteration_exc(exc: &crate::error::PyException) -> bool {
     matches!(&exc.instance,
         Object::Instance(i) if i.cls_raw().is_subclass_of(&builtin_types().stop_iteration))

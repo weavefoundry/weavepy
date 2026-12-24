@@ -3515,11 +3515,14 @@ impl Interpreter {
         it: &Rc<crate::sync::RefCell<PyIterator>>,
     ) -> Option<Object> {
         use std::sync::atomic::Ordering;
+        #[cfg(feature = "jit")]
+        if frame.parked_native.is_some() {
+            return None;
+        }
         if code.instructions[send].arg & crate::GEN_SEND != 0
             || frame.sent_consumed
             || frame.py_frame.is_some()
             || frame.has_saved_exc_info()
-            || frame.parked_native.is_some()
             || frame
                 .shell_cache
                 .as_ref()

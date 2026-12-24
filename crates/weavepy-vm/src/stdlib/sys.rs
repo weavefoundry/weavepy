@@ -420,6 +420,15 @@ pub fn build_with_state(
                 Ok(Object::Bool(!crate::gil::free_threading_enabled()))
             }),
         );
+        // The configured CPU count (`-X cpu_count`), `-1` when unset.
+        d.insert(
+            DictKey(Object::from_static("_get_cpu_count_config")),
+            builtin("_get_cpu_count_config", |_| {
+                Ok(Object::Int(
+                    crate::vm_singletons::cpu_count_override().unwrap_or(-1),
+                ))
+            }),
+        );
         d.insert(
             DictKey(Object::from_static("getswitchinterval")),
             builtin("getswitchinterval", |_| {

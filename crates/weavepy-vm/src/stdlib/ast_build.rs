@@ -387,10 +387,21 @@ pub(crate) fn direct(vm: &Interpreter, module: &Object) -> Option<super::ast_mod
     if crate::capi_watchers::dicts_active() {
         return None;
     }
-    let Object::Module(module) = module else {
-        return None;
+    // (`importlib` makes a module it loads an instance of `ModuleType`
+    // itself, whose attributes are its dictionary's too.)
+    let dict = match module {
+        Object::Module(module) => module.dict.clone(),
+        Object::Instance(module)
+            if Rc::ptr_eq(
+                &module.cls(),
+                &crate::builtin_types::builtin_types().module_,
+            ) =>
+        {
+            module.dict_shared()
+        }
+        _ => return None,
     };
-    let Object::Tuple(direct) = peek(&module.dict, "_DIRECT_STATE")? else {
+    let Object::Tuple(direct) = peek(&dict, "_DIRECT_STATE")? else {
         return None;
     };
     let [Object::Code(from_spec_code), new @ Object::StaticMethod(new_method), Object::Code(new_code)] =
@@ -399,11 +410,11 @@ pub(crate) fn direct(vm: &Interpreter, module: &Object) -> Option<super::ast_mod
         return None;
     };
     // `_from_spec(spec)` is `_ast._build(spec, _build, _BUILD_STATE)`.
-    let Object::Function(from_spec) = peek(&module.dict, "_from_spec")? else {
+    let Object::Function(from_spec) = peek(&dict, "_from_spec")? else {
         return None;
     };
     if !Rc::ptr_eq(&from_spec.code.borrow(), from_spec_code)
-        || !Rc::ptr_eq(&from_spec.globals, &module.dict)
+        || !Rc::ptr_eq(&from_spec.globals, &dict)
     {
         return None;
     }

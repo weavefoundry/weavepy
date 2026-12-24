@@ -15,6 +15,9 @@
 //! output (REPL, test runners, the conformance harness) plug in a
 //! `Vec<u8>` writer; the CLI uses the process stdout.
 
+// (Much of the crate serves compiled code alone.)
+#![cfg_attr(not(feature = "jit"), allow(dead_code))]
+
 use crate::shared_value::{SharedSlice, SharedStr, ThinArc};
 use crate::sync::Rc;
 use crate::sync::{Cell, RefCell, ThreadCell};
@@ -55,6 +58,9 @@ pub mod fasthash;
 pub mod foreign;
 #[cfg(feature = "jit")]
 mod frame_jit;
+#[cfg(not(feature = "jit"))]
+#[path = "frame_jit_off.rs"]
+mod frame_jit;
 mod frame_slots;
 pub mod frozen_code_cache;
 pub mod frozen_table;
@@ -75,6 +81,7 @@ pub mod proc_init;
 mod ptrmap;
 pub mod py_errno;
 pub mod pycache;
+mod quick;
 pub mod rare_events;
 pub mod rc;
 pub mod recursion;
@@ -1154,6 +1161,7 @@ pub struct Interpreter {
     pub(crate) relay_lazy: std::cell::Cell<usize>,
     /// The records direct calls between compiled functions run on (see
     /// `frame_jit::DirectRecs`).
+    #[cfg(feature = "jit")]
     pub(crate) recs: frame_jit::DirectRecs,
     /// Spare [`ChainRec`]s (empty), boxed: a parked chain's levels point
     /// at their record.
@@ -1494,6 +1502,7 @@ impl Default for Interpreter {
             relay_stop: std::cell::Cell::new(0),
             relay_skip: std::cell::Cell::new(0),
             relay_lazy: std::cell::Cell::new(0),
+            #[cfg(feature = "jit")]
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             leaf_fns: std::cell::OnceCell::new(),
@@ -1675,6 +1684,7 @@ impl Interpreter {
             relay_stop: std::cell::Cell::new(0),
             relay_skip: std::cell::Cell::new(0),
             relay_lazy: std::cell::Cell::new(0),
+            #[cfg(feature = "jit")]
             recs: frame_jit::DirectRecs::new(),
             chain_pool: Vec::new(),
             // (The same builtins, so the same function objects: the
@@ -6529,6 +6539,8 @@ impl Interpreter {
         // storage check: any snapshot of a live activation shares its
         // locals storage, so wiping it would corrupt the running frame
         // even when the snapshot object itself differs.
+        // (Callers that haven't joined the stack yet are executing too.)
+        self.flush_pending_callers();
         let py_locals = py.locals_mirror.borrow().clone();
         let on_this_stack = self.frame_stack.borrow().iter().any(|shell| {
             shell
@@ -8329,6 +8341,7 @@ impl Interpreter {
             root_last: &raw mut last,
             maybe_dead,
         };
+        #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
         let mut entry = QuietEntry::Fresh;
         #[cfg(feature = "jit")]
         if let Some(native) = native {
@@ -8557,6 +8570,7 @@ impl Interpreter {
                 true,
                 snap_gen,
             );
+            #[cfg(feature = "jit")]
             self.sync_recs(&sw);
             let pc = frame.pc as usize;
             let mut st = frame_jit::State {
@@ -8772,6 +8786,7 @@ impl Interpreter {
                         let calls_ok = self.inline_calls_ok();
                         let mut sw =
                             CoreSwitch::enter(roots, frame, shell, last, calls_ok, snap_gen);
+                        #[cfg(feature = "jit")]
                         self.sync_recs(&sw);
                         let stop = self.leaf_burst(&mut sw, snap_gen);
                         if sw.switched() {
@@ -13488,6 +13503,7 @@ impl Interpreter {
 
     /// Point the direct-call records at this thread (see
     /// `frame_jit::DirectRecs::sync`), as a burst starts.
+    #[cfg(feature = "jit")]
     #[inline]
     fn sync_recs(&mut self, sw: &CoreSwitch) {
         let interp = std::ptr::from_ref(&*self);
@@ -13514,7 +13530,9 @@ impl Interpreter {
     fn settle_lazy_cold(&self) {
         // (Cleared first: registering links the callees onto the spine,
         // which mustn't come back here.)
+        #[allow(unused_variables)]
         let st = self.lazy_top.replace(0) as *mut frame_jit::State;
+        #[cfg(feature = "jit")]
         // SAFETY: `lazy_top` is a running native activation's state (see
         // `frame_jit::direct_run`, which restores it as that one ends),
         // under the GIL; registering works through the state's own
@@ -14126,6 +14144,9 @@ impl Interpreter {
     /// the full leaf arms and hands back at the next core instruction.
     #[inline(never)]
     fn leaf_burst(&mut self, sw: &mut CoreSwitch, snap_gen: u64) -> LeafStop {
+        if quick::on() {
+            return self.leaf_burst_quick(sw, snap_gen);
+        }
         // Which copy of the core loop runs: the native one drives the
         // running code's native form (see `frame_jit`). A burst starts in
         // the copy its activation's code wants (the other would only switch
@@ -14145,12 +14166,12 @@ impl Interpreter {
         loop {
             #[cfg(feature = "jit")]
             let exit = if native {
-                self.leaf_core::<true>(sw, snap_gen)
+                self.leaf_core::<true, false>(sw, snap_gen)
             } else {
-                self.leaf_core::<false>(sw, snap_gen)
+                self.leaf_core::<false, false>(sw, snap_gen)
             };
             #[cfg(not(feature = "jit"))]
-            let exit = self.leaf_core::<false>(sw, snap_gen);
+            let exit = self.leaf_core::<false, false>(sw, snap_gen);
             match exit {
                 #[cfg(feature = "jit")]
                 CoreExit::Switch => native = !native,
@@ -14160,6 +14181,25 @@ impl Interpreter {
                         return stop;
                     }
                 }
+                CoreExit::Reload => unreachable!("handled inside the core loop"),
+            }
+        }
+    }
+
+    /// [`Self::leaf_burst`] in a process that compiles no frames: the copy of
+    /// the core loop that runs the code's quick form (see [`quick`]).
+    #[inline(never)]
+    fn leaf_burst_quick(&mut self, sw: &mut CoreSwitch, snap_gen: u64) -> LeafStop {
+        loop {
+            match self.leaf_core::<false, true>(sw, snap_gen) {
+                CoreExit::Stop(stop) => return stop,
+                CoreExit::Slow => {
+                    if let Some(stop) = self.core_offload(sw, snap_gen) {
+                        return stop;
+                    }
+                }
+                #[cfg(feature = "jit")]
+                CoreExit::Switch => unreachable!("no frame has a native form"),
                 CoreExit::Reload => unreachable!("handled inside the core loop"),
             }
         }
@@ -14247,6 +14287,12 @@ impl Interpreter {
                 CoreAttr::Full => return Some(LeafStop::Step),
                 CoreAttr::Decline => {
                     match frame.code.instructions.get(frame.pc as usize).map(|i| i.op) {
+                        // (The instruction runs again, on the referent.)
+                        Some(OpCode::LoadAttr | OpCode::LoadMethodAttr | OpCode::StoreAttr)
+                            if self.proxy_gives_way(frame) =>
+                        {
+                            return None
+                        }
                         Some(OpCode::LoadAttr)
                             if self.core_property(sw)
                                 || self.core_getitem(sw, true)
@@ -14842,7 +14888,11 @@ impl Interpreter {
     /// the frame first and reload everything after (see
     /// [`Self::core_call`], [`Self::core_return`]).
     #[inline(always)]
-    fn leaf_core<const NATIVE: bool>(&mut self, sw: &mut CoreSwitch, snap_gen: u64) -> CoreExit {
+    fn leaf_core<const NATIVE: bool, const QUICK: bool>(
+        &mut self,
+        sw: &mut CoreSwitch,
+        snap_gen: u64,
+    ) -> CoreExit {
         #[inline(always)]
         fn scalar(v: &Object) -> bool {
             matches!(
@@ -15040,6 +15090,23 @@ impl Interpreter {
                         .warm(code, ext, nlocals, frame_jit::Heat::Call);
                 }
             }
+            // The code's quick form, which runs the simplest instructions
+            // with this loop's state in registers (see `quick`). It relies
+            // on plain counts.
+            macro_rules! quick {
+                ($ext:expr) => {
+                    $ext.filter(|_| QUICK && quick::open(snap_gen))
+                        .and_then(|e| e.quick.ready(code, e, nlocals))
+                        .map(|q| quick::Running::new(q, sw.cur, self, snap_gen))
+                };
+            }
+            let mut quick = quick!(ext);
+            if let Some(q) = quick.as_ref().map(quick::Running::quick) {
+                if cap < q.stack() {
+                    stack.reserve(q.stack() - len);
+                    continue 'reload;
+                }
+            }
             // The native code's view of the activation, built at its first
             // entry (only the native copy of this loop enters it).
             #[cfg(feature = "jit")]
@@ -15127,6 +15194,17 @@ impl Interpreter {
                         // (A block left to this loop for never having run
                         // has run now.)
                         n.mark_cold(pc);
+                    }
+                }
+                if let (true, Some(running)) = (QUICK, &mut quick) {
+                    if running.starts_at(pc) && quick::open(snap_gen) {
+                        // SAFETY: the running activation of the code the
+                        // form was made for, at an instruction and a depth
+                        // it covers, with the locals and the room it asks.
+                        let to = unsafe { running.run(lbase, base, pc, len) };
+                        (pc, len) = (to.pc, to.len);
+                        last = to.last.unwrap_or(last);
+                        running.quick().left_at(pc);
                     }
                 }
                 // SAFETY: `pc < ninstrs`: checked at entry, and no arm
@@ -16584,6 +16662,9 @@ impl Interpreter {
                                 );
                                 if ext.frame_jit.get(nlocals).is_some() {
                                     break Some(CoreExit::Switch);
+                                }
+                                if QUICK && quick.is_none() {
+                                    quick = quick!(Some(ext)).filter(|r| cap >= r.quick().stack());
                                 }
                             }
                         } else if let (Some(ext), Some(n)) = (ext, native) {
@@ -18167,14 +18248,15 @@ impl Interpreter {
                             }
                             _ => 0,
                         };
-                        // A pure leaf callee: evaluated in place, no
-                        // activation (see `core_pure_call`).
+                        // A callee that is a pure leaf, or has a pure path:
+                        // evaluated in place, no activation (see
+                        // `core_pure_call`).
                         if python == 1 && argc < 8 {
                             // SAFETY: `len >= argc + 2`: the call's operands.
                             let ops = unsafe {
                                 std::slice::from_raw_parts(base.add(len - argc - 2), argc + 2)
                             };
-                            if matches!(&ops[0], Object::Function(f) if fn_is_leaf(f)) {
+                            if matches!(&ops[0], Object::Function(f) if fn_has_pure_path(f)) {
                                 if let Some(r) = self.core_pure_call(code, pc, ops, sw.depth_cell) {
                                     let start = len - argc - 2;
                                     // SAFETY: every operand was checked to leave
@@ -19146,7 +19228,12 @@ impl Interpreter {
                             // of line.
                             _ => {
                                 // SAFETY: `top` is the receiver's slot.
-                                if unsafe { Self::core_laid_out_attr(code, ins.arg, pc, top) } {
+                                // (Or a property whose getter is evaluated
+                                // in place.)
+                                if unsafe {
+                                    Self::core_laid_out_attr(code, ins.arg, pc, top)
+                                        || self.core_stack_getter(ext, code, pc, top)
+                                } {
                                     last = pc;
                                     pc += 1;
                                     // (As above.)
@@ -20347,28 +20434,8 @@ impl Interpreter {
             // the activation still waiting; a handler that raises raises
             // from the call.
             let result = match result {
-                Ok(v)
-                    if crate::stdlib::signal_mod::signals_pending()
-                        && crate::gil::is_main_thread() =>
-                {
-                    // (The handler gets the frame: the waiting activation's
-                    // shell goes on the spine first.)
-                    let ran = if lazy.is_null() {
-                        self.flush_pending_callers();
-                        match self.materialize_top_py_frame() {
-                            Some(py) => self.run_pending_signals(&py),
-                            None => self.run_pending_signals_public(),
-                        }
-                    } else {
-                        self.run_pending_signals_public()
-                    };
-                    match ran {
-                        Ok(()) => Ok(v),
-                        Err(e) => {
-                            self.release(v);
-                            Err(e)
-                        }
-                    }
+                Ok(v) if crate::stdlib::signal_mod::signals_pending() => {
+                    self.signals_after_native(v, !lazy.is_null())
                 }
                 r => r,
             };
@@ -20384,6 +20451,102 @@ impl Interpreter {
             frame.stack.set_len(start);
             release_operands(self, base.add(start + 2), len - start - 2);
             release_operands(self, base.add(start + 1), 1);
+            release_operands(self, base.add(start), 1);
+            match result {
+                Ok(v) => {
+                    base.add(start).write(v);
+                    frame.stack.set_len(start + 1);
+                    None
+                }
+                Err(e) => Some(e),
+            }
+        }
+    }
+
+    /// Run the handlers of the signals a native body tripped as its call
+    /// returns `v` (on the main thread), its caller's activation still
+    /// waiting, `lazily` or on the pending list: `v`, or what a handler
+    /// raised.
+    #[cold]
+    #[inline(never)]
+    fn signals_after_native(&mut self, v: Object, lazily: bool) -> Result<Object, RuntimeError> {
+        if !crate::gil::is_main_thread() {
+            return Ok(v);
+        }
+        // (The handler gets the frame: the waiting activation's shell goes
+        // on the spine first.)
+        let ran = if lazily {
+            self.run_pending_signals_public()
+        } else {
+            self.flush_pending_callers();
+            match self.materialize_top_py_frame() {
+                Some(py) => self.run_pending_signals(&py),
+                None => self.run_pending_signals_public(),
+            }
+        };
+        match ran {
+            Ok(()) => Ok(v),
+            Err(e) => {
+                self.release(v);
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::core_native_body`] of a body that sees its arguments alone
+    /// (`frame_jit::h_site_fn`'s sites), called with them from `first` to
+    /// the top of the stack: nothing to unwrap or to dispatch.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_body`]'s, `b` the callee at `start` itself,
+    /// `first` past its empty self slot or at the receiver there.
+    #[inline(always)]
+    pub(crate) unsafe fn core_native_plain(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        start: usize,
+        first: usize,
+        b: &crate::object::BuiltinFn,
+        lazy: *mut frame_jit::State,
+    ) -> Option<RuntimeError> {
+        // SAFETY: the caller's contract (see `core_native_body`).
+        unsafe {
+            let len = frame.stack.len();
+            let base = frame.stack.as_mut_ptr();
+            frame.pc = pc as u32 + 1;
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let args = std::slice::from_raw_parts(base.add(first), len - first);
+            let mut result = match b.call_kw.as_ref() {
+                Some(call_kw) => call_kw(args, &[]),
+                None => (b.call)(args),
+            };
+            if crate::stdlib::signal_mod::signals_pending() {
+                if let Ok(v) = result {
+                    result = self.signals_after_native(v, !lazy.is_null());
+                }
+            }
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            // The operands leave the stack, then are released: the
+            // arguments, the receiver, the callable.
+            frame.stack.set_len(start);
+            release_operands(self, base.add(start + 2), len - start - 2);
+            if first == start + 1 {
+                release_operands(self, base.add(start + 1), 1);
+            }
             release_operands(self, base.add(start), 1);
             match result {
                 Ok(v) => {
@@ -20533,26 +20696,8 @@ impl Interpreter {
             // A signal the body tripped runs its handler as the call
             // returns (see `core_native_body`).
             let result = match result {
-                Ok(v)
-                    if crate::stdlib::signal_mod::signals_pending()
-                        && crate::gil::is_main_thread() =>
-                {
-                    let ran = if lazy.is_null() {
-                        self.flush_pending_callers();
-                        match self.materialize_top_py_frame() {
-                            Some(py) => self.run_pending_signals(&py),
-                            None => self.run_pending_signals_public(),
-                        }
-                    } else {
-                        self.run_pending_signals_public()
-                    };
-                    match ran {
-                        Ok(()) => Ok(v),
-                        Err(e) => {
-                            self.release(v);
-                            Err(e)
-                        }
-                    }
+                Ok(v) if crate::stdlib::signal_mod::signals_pending() => {
+                    self.signals_after_native(v, !lazy.is_null())
                 }
                 r => r,
             };
@@ -21702,7 +21847,7 @@ impl Interpreter {
         getter: &PyFunction,
         code: &Rc<CodeObject>,
     ) -> bool {
-        if !code_is_pure_leaf(code)
+        if !code_is_part_leaf(code)
             || !pure_leaf_warm(code)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
@@ -21711,9 +21856,7 @@ impl Interpreter {
         let Some(recv) = frame.stack.last() else {
             return false;
         };
-        let Some(v) =
-            self.pure_leaf_eval::<false, false>(code, getter, &[std::ptr::from_ref(recv)])
-        else {
+        let Some(v) = self.leaf_or_part_eval(code, getter, &[std::ptr::from_ref(recv)]) else {
             return false;
         };
         if let Some(top) = frame.stack.last_mut() {
@@ -30078,7 +30221,10 @@ impl Interpreter {
         // (No warm-up gate: the evaluation's own bookkeeping sends the call
         // that makes the callee due to the framed path, see
         // `Self::leaf_call_entry`.)
-        if !(pure || effect) {
+        // A function that tests its arguments and returns early has a pure
+        // path (see `Self::part_leaf_call`).
+        let part = !(pure || effect) && code_rc.jit_hint.part_leaf();
+        if !(pure || effect || part) {
             return None;
         }
         #[cfg(test)]
@@ -30182,6 +30328,9 @@ impl Interpreter {
         // SAFETY: this thread's own depth cell.
         let depth = unsafe { (*depth_cell).get() };
         let args = &args[..arity];
+        if part {
+            return self.part_leaf_call(code_rc, f, args, depth);
+        }
         #[cfg(feature = "jit")]
         if let Some(r) = self.leaf_native_lane(code_rc, f, args, effect, depth) {
             return r;
@@ -30874,9 +31023,9 @@ impl Interpreter {
     /// [`code_is_part_leaf`]), evaluated in place while it keeps to that
     /// path: a `__hash__` that returns the hash it stored, an `__eq__`
     /// that converts only an operand of another class. `None`, having done
-    /// nothing, when it leaves the path. A code that left it many times in
-    /// a row is tried now and then: hashing a run of new objects works
-    /// each hash out once.
+    /// nothing, when it leaves the path. A code that leaves it more than four
+    /// times in five is tried now and then: hashing a run of new objects
+    /// works each hash out once.
     #[inline(never)]
     fn part_leaf_call(
         &self,
@@ -30917,7 +31066,8 @@ impl Interpreter {
             ext.part_misses
                 .store(missed.wrapping_add(1).max(1), Relaxed);
         } else if missed != 0 {
-            ext.part_misses.store(0, Relaxed);
+            ext.part_misses
+                .store(missed.min(LIMIT).saturating_sub(4), Relaxed);
         }
         r
     }
@@ -34658,13 +34808,42 @@ impl Interpreter {
         // the slot keep the getter alive while it runs.
         let (getter, gcode) = unsafe { ms.getter_peek(inst.cls_raw().attr_version.peek().key()) }?;
         if failing_attr_site(code, attr_pc)
-            || !code_is_pure_leaf(gcode)
+            || !code_is_part_leaf(gcode)
             || !pure_leaf_warm(gcode)
             || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
         {
             return None;
         }
-        self.pure_leaf_eval::<false, false>(gcode, getter, &[std::ptr::from_ref(local)])
+        self.leaf_or_part_eval(gcode, getter, &[std::ptr::from_ref(local)])
+    }
+
+    /// [`Self::core_local_getter`] for a receiver on the stack, `top`'s
+    /// value: the getter's result takes its place, and it leaves by a plain
+    /// decrement. `false` touches nothing.
+    ///
+    /// # Safety
+    ///
+    /// `top` is an initialized operand of the core loop.
+    #[inline(never)]
+    unsafe fn core_stack_getter(
+        &self,
+        ext: Option<&CodeConstObjects>,
+        code: &CodeObject,
+        attr_pc: usize,
+        top: *mut Object,
+    ) -> bool {
+        // SAFETY: the caller's contract; the operand roots the receiver
+        // until the value replaces it.
+        let recv = unsafe { &*top };
+        if !Self::core_droppable(recv) {
+            return false;
+        }
+        let Some(v) = self.core_local_getter(ext, code, recv, attr_pc) else {
+            return false;
+        };
+        // SAFETY: as above (droppable).
+        unsafe { drop_hot(std::mem::replace(&mut *top, v)) };
+        true
     }
 
     /// `container[key]` for the core loop, the operands at `at` and
@@ -72274,6 +72453,23 @@ impl Interpreter {
         }))
     }
 
+    /// The weak proxy on top of `frame`'s stack, about to have an attribute
+    /// read or stored, gives way to its referent there, so the instruction
+    /// finds what the sites' caches and lanes know. `false` for anything
+    /// else, and for a dead proxy, which raises in the full step.
+    #[inline]
+    fn proxy_gives_way(&mut self, frame: &mut Frame) -> bool {
+        let Some(top) = frame.stack.last_mut() else {
+            return false;
+        };
+        let Some(target) = crate::stdlib::weakref_real::live_proxy_target(top) else {
+            return false;
+        };
+        let proxy = std::mem::replace(top, target);
+        self.release(proxy);
+        true
+    }
+
     /// [`Self::load_attr_step`] of the `LOAD_ATTR` at `pc` of `sw`'s synced
     /// running activation, which waits on the pending list meanwhile (the
     /// load may run Python code: a property, a descriptor, `__getattr__`).
@@ -72282,6 +72478,9 @@ impl Interpreter {
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here.
         let frame = unsafe { &mut *sw.cur };
+        if frame.code.instructions[pc].op == OpCode::LoadAttr {
+            self.proxy_gives_way(frame);
+        }
         // A builtin container's method read as a value (`string.split` in
         // `urllib.parse.unquote`, a duck-typing probe): the bound method,
         // as the core loop's plain-attribute lane builds it.
@@ -78813,7 +79012,7 @@ impl Interpreter {
     /// Construct a function object from a code object — CPython's
     /// `func_new_impl`. Keyword forms mirror the positional ones.
     fn function_type_call(
-        &self,
+        &mut self,
         args: &[Object],
         kwargs: &[(String, Object)],
     ) -> Result<Object, RuntimeError> {
@@ -78953,6 +79152,7 @@ impl Interpreter {
         // frame's* builtins — so `type(f)(f.__code__, {})` inside a
         // sandboxed `exec(code, {'__builtins__': safe})` stays sandboxed
         // (test_funcattrs test___builtins__ / bpo-42990).
+        self.flush_pending_callers();
         let builtins = match globals.borrow().get(&crate::object::StrKey("__builtins__")) {
             Some(Object::Dict(d)) => d.clone(),
             Some(Object::Module(m)) => m.dict.clone(),
@@ -80132,6 +80332,7 @@ impl Interpreter {
         {
             let key = DictKey(Object::from_static("__module__"));
             if ns.get(&key).is_none() {
+                self.flush_pending_callers();
                 let caller_module = self.frame_stack.borrow().last().and_then(|shell| {
                     shell
                         .globals
@@ -84577,6 +84778,7 @@ impl Interpreter {
                 calls_ok: true,
                 snap_gen,
             };
+            #[cfg(feature = "jit")]
             self.sync_recs(&sw);
             let mut st = frame_jit::State {
                 locals: (*frame).locals.as_mut_ptr(),
@@ -85123,6 +85325,7 @@ impl Interpreter {
             let cr_origin = if code.is_coroutine {
                 let depth = crate::stdlib::sys::coroutine_origin_tracking_depth();
                 if depth > 0 {
+                    self.flush_pending_callers();
                     let stack = self.frame_stack.borrow();
                     let frames: Vec<Object> = stack
                         .iter()
@@ -88622,6 +88825,7 @@ impl Interpreter {
         // resolve against the *calling frame's* mapping, a miss raising
         // AttributeError with the bare name (test_builtin
         // test_eval_builtins_mapping_reduce).
+        self.flush_pending_callers();
         let top_builtins_obj = self
             .frame_stack
             .borrow()
@@ -88948,6 +89152,8 @@ impl Interpreter {
         outer_globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
         use weavepy_compiler::flags as cf;
+        // (The calling frame's `__future__` flags are inherited.)
+        self.flush_pending_callers();
         // ---- argument binding (CPython's exact parameter list) ----
         const NAMES: [&str; 6] = [
             "source",
@@ -89412,6 +89618,9 @@ impl Interpreter {
         args: &[Object],
         outer_globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // (The source inherits the calling frame's `__future__` flags, and
+        // its default namespace is that frame's locals.)
+        self.flush_pending_callers();
         let source = args
             .first()
             .cloned()
@@ -89468,25 +89677,7 @@ impl Interpreter {
                     // the same dict (CPython), i.e. no distinct mapping.
                     None
                 } else {
-                    let caller = self.materialize_top_py_frame();
-                    caller.and_then(|f| {
-                        f.invalidate_locals();
-                        // See the eval() default: hidden comprehension
-                        // locals join the default namespace via the
-                        // merged snapshot (writes to it are discarded,
-                        // like CPython's dict-ified proxy).
-                        let view = if f.has_live_hidden_locals() {
-                            f.locals_snapshot()
-                        } else {
-                            f.locals()
-                        };
-                        match view {
-                            Object::Dict(d) if !Rc::ptr_eq(&d, &globals_dict) => {
-                                Some(Object::Dict(d))
-                            }
-                            _ => None,
-                        }
-                    })
+                    self.default_code_locals(&globals_dict)
                 }
             }
             // Any mapping is a legal locals namespace (CPython
@@ -89605,15 +89796,7 @@ impl Interpreter {
         // Ensure the globals dict carries a `__builtins__` entry so
         // user code can reach `print`, `range`, etc. Mirrors how
         // module globals are seeded by the import path.
-        {
-            let mut g = globals_dict.borrow_mut();
-            if !g.contains_key(&DictKey(Object::from_static("__builtins__"))) {
-                g.insert(
-                    DictKey(Object::from_static("__builtins__")),
-                    Object::Dict(self.builtins.clone()),
-                );
-            }
-        }
+        self.seed_builtins(&globals_dict);
         let mut frame = self.make_frame(
             code_rc.clone(),
             Vec::new(),
@@ -89638,6 +89821,37 @@ impl Interpreter {
         Ok(Object::None)
     }
 
+    /// The `locals` a call of `eval()` or `exec()` without them runs in
+    /// when it has no `globals` either: the calling frame's, as `locals()`
+    /// there would give them. (A function's are a snapshot of their own for
+    /// each call: what one `exec()` binds, the next doesn't see. Inside a
+    /// module's inlined comprehension the hidden iteration variables join
+    /// them, test_listcomps `eval("x")`.) `None` where they are `globals`,
+    /// which need no mapping of their own.
+    fn default_code_locals(&self, globals: &Rc<RefCell<DictData>>) -> Option<Object> {
+        let top = self.frame_stack.borrow().len().checked_sub(1)?;
+        let caller = crate::object::materialize_stack_at_lazy(&self.frame_stack, top)?;
+        match caller.locals_snapshot() {
+            Object::Dict(d) if Rc::ptr_eq(&d, globals) => None,
+            view => Some(view),
+        }
+    }
+
+    /// Give the globals `eval()` or `exec()` runs code in their
+    /// `__builtins__`, as the import path seeds a module's.
+    fn seed_builtins(&self, globals: &Rc<RefCell<DictData>>) {
+        if globals
+            .borrow()
+            .contains_key(&crate::object::StrKey("__builtins__"))
+        {
+            return;
+        }
+        globals.borrow_mut().insert(
+            DictKey(Object::from_static("__builtins__")),
+            Object::Dict(self.builtins.clone()),
+        );
+    }
+
     /// `eval(expr, globals=None, locals=None)`. Accepts a `Code`
     /// object or a source string of a single expression. Returns the
     /// expression's value rather than `None`.
@@ -89646,6 +89860,8 @@ impl Interpreter {
         args: &[Object],
         outer_globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // (See `do_exec_call`.)
+        self.flush_pending_callers();
         let source = args
             .first()
             .cloned()
@@ -89695,26 +89911,7 @@ impl Interpreter {
                     // caller's frame.
                     None
                 } else {
-                    let caller = self.materialize_top_py_frame();
-                    caller.and_then(|f| {
-                        f.invalidate_locals();
-                        // Inside an inlined comprehension at module
-                        // scope the hidden iteration variables must be
-                        // visible to the eval'd source, so the default
-                        // is the merged locals() snapshot, not the raw
-                        // namespace (test_listcomps `eval("x")`).
-                        let view = if f.has_live_hidden_locals() {
-                            f.locals_snapshot()
-                        } else {
-                            f.locals()
-                        };
-                        match view {
-                            Object::Dict(d) if !Rc::ptr_eq(&d, &globals_dict) => {
-                                Some(Object::Dict(d))
-                            }
-                            _ => None,
-                        }
-                    })
+                    self.default_code_locals(&globals_dict)
                 }
             }
             // Any mapping is a legal eval locals namespace (CPython
@@ -89731,15 +89928,7 @@ impl Interpreter {
                 }
             }
         };
-        if !globals_dict
-            .borrow()
-            .contains_key(&DictKey(Object::from_static("__builtins__")))
-        {
-            globals_dict.borrow_mut().insert(
-                DictKey(Object::from_static("__builtins__")),
-                Object::Dict(self.builtins.clone()),
-            );
-        }
+        self.seed_builtins(&globals_dict);
         let src = match source {
             Object::Code(c) => {
                 // CPython rejects closure code up front (`eval` takes no
@@ -89757,15 +89946,6 @@ impl Interpreter {
                 // `def`s through `eval(bytecode, globs, locs)` and expects
                 // the functions to land in `locs`.) The merged-snapshot
                 // `ns` would swallow those STORE_NAMEs.
-                {
-                    let mut g = globals_dict.borrow_mut();
-                    if !g.contains_key(&DictKey(Object::from_static("__builtins__"))) {
-                        g.insert(
-                            DictKey(Object::from_static("__builtins__")),
-                            Object::Dict(self.builtins.clone()),
-                        );
-                    }
-                }
                 let mut frame =
                     self.make_frame(c.clone(), Vec::new(), Vec::new(), globals_dict, None);
                 match eval_locals.clone() {
@@ -106980,7 +107160,8 @@ fn builtin_needs_interp_uncached(name: &str) -> bool {
 /// dispatch, the `fspath` coercion family, zero-arg `super`).
 #[inline]
 pub(crate) fn native_call_ic_safe(name: &'static str) -> bool {
-    !name.starts_with('.')
+    // (`lru_cache`'s methods are named for their signatures alone.)
+    (!name.starts_with('.') || name.starts_with(".lru_cache_wrapper."))
         && name != "__getitem__"
         && name != "super"
         && !builtin_needs_interp(name)
@@ -107201,12 +107382,16 @@ fn builtin_body_direct(name: &str) -> bool {
 }
 
 /// Builtin functions the core loop may call in place (see
-/// `Interpreter::builtin_lane`): common ones that never look at the
-/// calling frame, so the frame stack needn't be whole while they run.
-/// (Python code they call makes it whole as it needs to.) The `sys`
-/// frame readers make it whole themselves (`sync_frame_spine`), the
-/// calling activation waiting on the pending list with its `lasti` at the
-/// call.
+/// `Interpreter::builtin_lane`): the frame stack needn't be whole while
+/// they run. (Python code they call makes it whole as it needs to.) The
+/// few that read the calling frame (`sys`'s frame readers, `eval`) make it
+/// whole themselves (`sync_frame_spine`), the calling activation waiting on
+/// the pending list with its `lasti` at the call.
+///
+/// A function the interpreter's dispatch knows by name
+/// ([`builtin_needs_interp`]) must be listed; any other is a native body
+/// that sees its arguments alone, and is refused only where it takes hold
+/// of the running activations themselves.
 fn builtin_fn_lane_ok(name: &'static str) -> bool {
     use std::cell::Cell;
     /// Memoized answers by the name's address and length, as
@@ -107233,10 +107418,11 @@ fn builtin_fn_lane_ok(name: &'static str) -> bool {
 }
 
 /// [`builtin_fn_lane_ok`] without the memo.
-fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
+fn builtin_fn_lane_ok_uncached(name: &'static str) -> bool {
     // (An extension's function: what it calls in the C API that reads a
     // frame makes the frame stack whole itself.)
     is_extension_fn(name)
+        || (!builtin_needs_interp(name) && !builtin_takes_frames(name))
         || matches!(
             name,
             // builtins
@@ -107244,6 +107430,9 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             | "delattr" | "divmod" | "format" | "getattr" | "hasattr" | "hash" | "hex" | "id"
             | "isinstance" | "issubclass" | "iter" | "len" | "max" | "min" | "next" | "oct"
             | "ord" | "pow" | "print" | "repr" | "round" | "setattr" | "sorted" | "sum"
+            // (These read the calling frame, once they have made the frame
+            // stack whole.)
+            | "__vm:compile" | "__vm:eval" | "__vm:exec" | "__vm:ast_build"
             // math
             | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "cbrt"
             | "ceil" | "comb" | "copysign" | "cos" | "cosh" | "degrees" | "dist" | "erf"
@@ -107387,6 +107576,43 @@ fn builtin_fn_lane_ok_uncached(name: &str) -> bool {
             // like, through the interpreter's reentrant calls)
             | "scanner" | "encoder"
         )
+}
+
+/// Native functions that change how the running activations execute, end or
+/// leave them, read them without making the frame stack whole, or run code
+/// on a thread or an interpreter of their own: the full handler calls them.
+/// Names are shared between modules (`gc.enable`, `_lsprof`'s `enable`); one
+/// refused for another's sake only takes the longer way.
+fn builtin_takes_frames(name: &str) -> bool {
+    matches!(
+        name,
+        // builtins, and `sys`'s hooks (which the dispatch takes)
+        "super" | "locals" | "globals" | "vars" | "breakpoint" | "breakpointhook" | "displayhook"
+            | "excepthook" | "unraisablehook"
+            // (A closure over its frame: `f = frame.clear; f()` mustn't
+            // leave the frame with the site.)
+            | "frame.clear"
+            // tracing, profiling and monitoring
+            | "settrace" | "setprofile" | "_settraceallthreads" | "_setprofileallthreads"
+            | "settrace_all_threads" | "setprofile_all_threads" | "call_tracing"
+            | "set_coroutine_origin_tracking_depth" | "use_tool_id" | "free_tool_id"
+            | "clear_tool_id" | "register_callback" | "set_events" | "set_local_events"
+            | "restart_events" | "enable" | "disable" | "start" | "stop"
+            | "activate_stack_trampoline" | "deactivate_stack_trampoline"
+            // the import system's module makers (which run modules)
+            | "create_builtin" | "exec_builtin" | "create_dynamic" | "exec_dynamic"
+            | "init_frozen" | "_gcd_import" | "_find_and_load" | "import_module"
+            // threads, processes, greenlets and interpreters
+            | "start_new_thread" | "start_new" | "start_joinable_thread" | "_shutdown"
+            | "interrupt_main" | "raise_signal" | "pause" | "pthread_kill" | "fork"
+            | "forkpty" | "fork_exec" | "posix_spawn" | "posix_spawnp" | "abort" | "_exit"
+            | "getcurrent" | "switch" | "throw" | "greenlet" | "create" | "destroy" | "exec"
+            | "call" | "run_string" | "run_func" | "_run_exitfuncs" | "connect"
+            // `faulthandler`
+            | "dump_traceback" | "dump_traceback_later" | "cancel_dump_traceback_later"
+            | "register" | "unregister" | "_read_null" | "_sigsegv" | "_sigabrt" | "_sigfpe"
+            | "_fatal_error_c_thread" | "_stack_overflow"
+    )
 }
 
 fn is_super_callable(obj: &Object) -> bool {
@@ -107658,8 +107884,8 @@ struct CodeConstObjects {
     /// whose leaf shape its calls rarely take, a recursion) stops being
     /// tried, as each attempt costs about what the call does.
     leaf_tries: std::sync::atomic::AtomicU64,
-    /// The latest evaluations of this code's pure path that left it, in a
-    /// row (see `Interpreter::part_leaf_call`).
+    /// The evaluations of this code's pure path that left it, less four
+    /// for each that finished (see `Interpreter::part_leaf_call`).
     part_misses: std::sync::atomic::AtomicU32,
     /// Whether the code never rebinds a parameter (see
     /// [`code_keeps_params`]): `0` undecided, `1` no, `2` yes.
@@ -107672,6 +107898,8 @@ struct CodeConstObjects {
     /// the decoder splits them back apart; the core loop reads one byte to
     /// run the pair as a single dispatch. Empty when the code has none.
     fast_pairs: std::sync::OnceLock<Box<[u8]>>,
+    /// The code's quick form (see [`quick`]).
+    quick: quick::QuickSlot,
     /// Whether the code is a generator body fast steps run (see
     /// `gen_fast`): 0 not yet scanned, 1 no, 2 yes.
     gen_fast: std::sync::atomic::AtomicU8,
@@ -107815,23 +108043,34 @@ const NO_SITE: u16 = u16::MAX;
 /// table does.
 #[inline]
 fn is_site_op(op: OpCode) -> bool {
-    matches!(
-        op,
-        OpCode::LoadGlobal
-            | OpCode::LoadAttr
-            | OpCode::LoadMethodAttr
-            | OpCode::LoadSuperAttr
-            | OpCode::StoreAttr
-            | OpCode::DeleteAttr
-            | OpCode::LoadSpecial
-            | OpCode::BinarySubscr
-            | OpCode::StoreSubscr
-            | OpCode::Call
-            | OpCode::CallSelf
-            | OpCode::CallKw
-            | OpCode::CallEx
-    )
+    static SITES: [bool; 256] = {
+        let mut a = [false; 256];
+        let mut i = 0;
+        while i < SITE_OPS.len() {
+            a[SITE_OPS[i] as usize] = true;
+            i += 1;
+        }
+        a
+    };
+    SITES[op as usize]
 }
+
+/// The opcodes [`is_site_op`] names.
+const SITE_OPS: [OpCode; 13] = [
+    OpCode::LoadGlobal,
+    OpCode::LoadAttr,
+    OpCode::LoadMethodAttr,
+    OpCode::LoadSuperAttr,
+    OpCode::StoreAttr,
+    OpCode::DeleteAttr,
+    OpCode::LoadSpecial,
+    OpCode::BinarySubscr,
+    OpCode::StoreSubscr,
+    OpCode::Call,
+    OpCode::CallSelf,
+    OpCode::CallKw,
+    OpCode::CallEx,
+];
 
 /// Each instruction's rank among `code`'s sites (see [`is_site_op`]), in
 /// order, or [`NO_SITE`].
@@ -110058,7 +110297,6 @@ pub(crate) fn descr_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize)
 
 /// Whether the `LOAD_ATTR` at `pc` has read through a Python descriptor's
 /// `__get__` (see [`CodeConstObjects::descr_sites`]).
-#[cfg(feature = "jit")]
 pub(crate) fn descr_site(ext: &CodeConstObjects, pc: usize) -> bool {
     ext.descr_sites
         .get()
@@ -112172,6 +112410,12 @@ impl MethodSlot {
 
     #[inline]
     fn set_native_body(&self, f: &Rc<crate::object::BuiltinFn>, via_call: bool) {
+        // One that only this call holds was made for it (`x.wait` of a
+        // native object, a closure over `x`): the next call has another,
+        // and the site would keep this one's object alive.
+        if Rc::strong_count(f) <= 1 {
+            return;
+        }
         // SAFETY: as `set`.
         unsafe { *self.0.get() = (0, MethodSlotFn::NativeBody(f.clone(), via_call)) };
     }
@@ -113851,6 +114095,15 @@ fn fn_is_leaf(f: &crate::object::PyFunction) -> bool {
     code_is_pure_leaf(code) || code.jit_hint.effect_leaf()
 }
 
+/// Whether `f`'s code is a leaf (see [`fn_is_leaf`]) or has a path that
+/// evaluates as one (see [`code_is_part_leaf`]).
+#[inline(always)]
+fn fn_has_pure_path(f: &crate::object::PyFunction) -> bool {
+    // SAFETY: as in `fn_is_pure_leaf`.
+    let code = unsafe { &*f.code.as_ptr() };
+    code_is_part_leaf(code) || code.jit_hint.effect_leaf()
+}
+
 /// Whether function `f`'s current code is a pure leaf (see
 /// [`code_is_pure_leaf`]).
 #[inline(always)]
@@ -113936,6 +114189,12 @@ fn total_ordering_derived(code: &CodeObject) -> Option<(CompareKind, TotalOrderi
 /// own depth, and what its native code writes.
 fn gen_stack_room(code: &CodeObject, nlocals: usize) -> usize {
     // (Its native code writes at fixed offsets up to its own need.)
+    #[cfg(not(feature = "jit"))]
+    let need = {
+        let _ = nlocals;
+        0
+    };
+    #[cfg(feature = "jit")]
     let need = code_vm_ext(code)
         .and_then(|e| e.frame_jit.get(nlocals))
         .map_or(0, frame_jit::Native::need);
@@ -114286,6 +114545,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 keeps_params: std::sync::atomic::AtomicU8::new(0),
                 dunders: std::sync::OnceLock::new(),
                 fast_pairs: std::sync::OnceLock::new(),
+                quick: quick::QuickSlot::default(),
                 gen_fast: std::sync::atomic::AtomicU8::new(0),
                 gen_stalls: std::sync::atomic::AtomicU32::new(0),
                 gen_lean: std::sync::atomic::AtomicU64::new(0),
@@ -125350,7 +125610,10 @@ print(sliced('é😀z', 2))
         // RFC 0073 WS5 — an under-arity call site splices the trailing
         // defaults natively: both shapes of `add` below must take the
         // native-to-native path (no interpreter fallback per call).
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
         let src = "def add(a, b, c=7):\n\
+                   \x20   while a < 0:\n        a = a + 1\n\
                    \x20   return a * 100 + b * 10 + c\n\
                    def driver(n):\n\
                    \x20   t = 0\n\
@@ -125406,7 +125669,10 @@ print(sliced('é😀z', 2))
         // name → slot permutation, so both the in-order and the
         // shuffled keyword shapes marshal as plain positional prefixes
         // and take the native-to-native path.
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
         let src = "def add(a, b, c):\n\
+                   \x20   while a < 0:\n        a = a + 1\n\
                    \x20   return a * 100 + b * 10 + c\n\
                    def driver(n):\n\
                    \x20   t = 0\n\
@@ -125437,7 +125703,10 @@ print(sliced('é😀z', 2))
         // parameters, with the tail bound from trailing defaults: the
         // filled set is contiguous, so the site composes with the
         // defaults splice.
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
         let src = "def add(a, b, c=7):\n\
+                   \x20   while a < 0:\n        a = a + 1\n\
                    \x20   return a * 100 + b * 10 + c\n\
                    def driver(n):\n\
                    \x20   t = 0\n\
@@ -125766,7 +126035,9 @@ print("native pickle coverage: ok")
         // through the generation-cached native table. (The `< 0`
         // checks give the analyzer int evidence for the parameters —
         // the tier-2 subset types locals from use, not from probes.)
-        let src = "def add(a, b):\n    if a < 0:\n        return 0\n\
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
+        let src = "def add(a, b):\n    while a < 0:\n        a = a + 1\n\
                    \x20   if b < 0:\n        return 0\n\
                    \x20   return a + b\n\
                    def outer(n):\n    t = 0\n    i = 0\n\
@@ -125789,7 +126060,9 @@ print("native pickle coverage: ok")
         // The nested callee overflows i64 mid-multiplication: its
         // native activation deopts, is materialized into a real frame,
         // and the interpreter finishes with the exact bigint.
-        let src = "def mul(a, b):\n    if a < 0:\n        return 0\n\
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
+        let src = "def mul(a, b):\n    while a < 0:\n        a = a + 1\n\
                    \x20   if b < 0:\n        return 0\n\
                    \x20   return a * b\n\
                    k = 0\nwhile k < 10:\n    mul(2, 3)\n    k = k + 1\n\
@@ -125817,7 +126090,9 @@ print("native pickle coverage: ok")
         // reached through the native call lane. The divisor still hits
         // zero on the last iteration whatever the count, so the expected
         // output is unchanged.
-        let src = "def div(a, b):\n    if a < 0:\n        return 0\n\
+        // (The callee's loop keeps the call: a body without one runs in
+        // line in its caller.)
+        let src = "def div(a, b):\n    while a < 0:\n        a = a + 1\n\
                    \x20   if b < 0:\n        return 0\n\
                    \x20   return a // b\n\
                    k = 0\nwhile k < 10:\n    div(9, 3)\n    k = k + 1\n\

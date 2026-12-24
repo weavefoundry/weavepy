@@ -1148,6 +1148,9 @@ impl PyFrame {
         // code can read by name. Cell variables live in the cell, not
         // the local slot.
         let mut d = DictData::default();
+        // (The names as the interpreter's own strings, their hashes known.)
+        let key =
+            |name: &weavepy_compiler::Name| DictKey(crate::stdlib::sys::intern_code_name(name));
         for (name, value) in varnames.iter().zip(snapshot.iter()) {
             // Compiler-synthesized temporaries (`.retval0`,
             // `.eg_remaining0`, …) are implementation detail —
@@ -1161,7 +1164,7 @@ impl PyFrame {
                     if let Some(cell) = self.cells.borrow().get(idx) {
                         let v = cell.borrow().clone();
                         if !matches!(v, Object::Unbound) {
-                            d.insert(DictKey(Object::from_str(name.clone())), v);
+                            d.insert(key(name), v);
                         }
                         continue;
                     }
@@ -1171,7 +1174,7 @@ impl PyFrame {
             // from `f_locals`; a local that *is* bound to `None`
             // stays visible (NameError suggestions rely on this).
             if !matches!(value, Object::Unbound) {
-                d.insert(DictKey(Object::from_str(name.clone())), value.clone());
+                d.insert(key(name), value.clone());
             }
         }
         // Cellvars not present in varnames (e.g. `__class__`).
@@ -1182,7 +1185,7 @@ impl PyFrame {
             if let Some(cell) = self.cells.borrow().get(i) {
                 let v = cell.borrow().clone();
                 if !matches!(v, Object::Unbound) {
-                    d.insert(DictKey(Object::from_str((*name).clone())), v);
+                    d.insert(key(name), v);
                 }
             }
         }
@@ -1427,7 +1430,8 @@ impl PyFrame {
         if Rc::ptr_eq(&cached_rc, &fresh_rc) {
             return;
         }
-        let mut out = fresh_rc.borrow().clone();
+        // (A snapshot of its own, which nothing else holds.)
+        let mut out = std::mem::take(&mut *fresh_rc.borrow_mut());
         {
             let old = cached_rc.borrow();
             for (k, v) in old.iter() {
