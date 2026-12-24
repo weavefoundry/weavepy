@@ -1212,7 +1212,7 @@ fn install_call(
         // RFC 0047 (wave 5): argument scalars mint through the canonical
         // pin cache — the callee may store a pointer borrowed (pandas'
         // khash keys); see `mirror::ScalarPinKey`.
-        let arg_tuple = crate::mirror::args_tuple_out(Object::new_tuple(args[1..].to_vec()));
+        let arg_tuple = crate::mirror::args_tuple_out(&args[1..]);
         // No keyword arguments → CPython hands the slot a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
         let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
@@ -1229,7 +1229,7 @@ fn install_call(
             let func: TernaryFunc = unsafe { slot.cast() };
             let slf = tn_kw.receiver(args, static_name)?;
             let self_p = slf.ptr();
-            let arg_tuple = crate::mirror::args_tuple_out(Object::new_tuple(args[1..].to_vec()));
+            let arg_tuple = crate::mirror::args_tuple_out(&args[1..]);
             let kw_p = kwds_ptr(kwargs);
             let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
             unsafe {
@@ -1272,7 +1272,7 @@ fn install_init(
         let func: InitProc = unsafe { slot.cast() };
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
-        let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
+        let arg_tuple = args_out(&args[1..]);
         // No keyword arguments → CPython hands `tp_init` a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
         let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
@@ -1290,7 +1290,7 @@ fn install_init(
             let func: InitProc = unsafe { slot.cast() };
             let slf = tn_kw.receiver(args, static_name)?;
             let self_p = slf.ptr();
-            let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
+            let arg_tuple = args_out(&args[1..]);
             let kw_p = kwds_ptr(kwargs);
             let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
             unsafe {
@@ -1734,7 +1734,7 @@ pub(crate) fn construct(
     };
     let ty = class_ptr(cls);
     let func: NewFunc = unsafe { effective_new_slot(ty, captured).cast() };
-    let arg_tuple = crate::object::into_owned(Object::new_tuple(args.to_vec()));
+    let arg_tuple = args_out(args);
     let kw = kwds_ptr(kwargs);
     let (raw, ran) = crate::interp::ensure_active(|| unsafe {
         let raw = func(ty, arg_tuple, kw);
@@ -1850,7 +1850,7 @@ fn install_new(
         // (mirrors CPython's `type_call`); falls back to this shim's captured
         // base slot otherwise (identical for single-solid-base subclasses).
         let func: NewFunc = unsafe { effective_new_slot(type_ptr, slot).cast() };
-        let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
+        let arg_tuple = args_out(&args[1..]);
         // No keyword arguments → CPython hands `tp_new` a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
         let raw = crate::interp::ensure_active(|| unsafe { func(type_ptr, arg_tuple, kw) });
@@ -1881,7 +1881,7 @@ fn install_new(
             }
             let type_ptr = cls_ptr(&args[0], &tn_kw)?;
             let func: NewFunc = unsafe { effective_new_slot(type_ptr, slot).cast() };
-            let arg_tuple = crate::object::into_owned(Object::new_tuple(args[1..].to_vec()));
+            let arg_tuple = args_out(&args[1..]);
             let kw_p = kwds_ptr(kwargs);
             let raw = crate::interp::ensure_active(|| unsafe { func(type_ptr, arg_tuple, kw_p) });
             unsafe {
@@ -1977,12 +1977,21 @@ fn invoke_binary(func: BinaryFunc, a: &Lent<'_>, b: &Lent<'_>) -> Result<Object,
     unwrap_pyobject(raw)
 }
 
+/// The tuple of the arguments of a constructor or a slot.
+fn args_out(args: &[Object]) -> *mut PyObject {
+    let p = crate::bare::of_args(args);
+    if p.is_null() {
+        crate::object::into_owned(Object::tuple_from_slice(args))
+    } else {
+        p
+    }
+}
+
 fn unwrap_pyobject(raw: *mut PyObject) -> Result<Object, RuntimeError> {
     if raw.is_null() {
         return Err(take_pending_or_default());
     }
-    let obj = unsafe { crate::object::clone_object(raw) };
-    unsafe { crate::object::Py_DecRef(raw) };
+    let obj = unsafe { crate::object::take_object(raw) };
     crate::interp::release_drops();
     Ok(obj)
 }

@@ -13,9 +13,9 @@
 //!    pointer, returning 0 on success or a negative number to
 //!    signal a parse failure.
 
+use crate::lock::GilMutex;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use std::sync::Mutex;
 
 use num_traits::ToPrimitive;
 use weavepy_vm::object::Object;
@@ -302,8 +302,8 @@ static TETHER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 /// owner pointer → references owned *by* that owner's C lifetime.
 /// See [`_WeavePy_Arg_Tether`].
-static TETHERED: Mutex<Option<weavepy_vm::fasthash::FxHashMap<usize, Vec<usize>>>> =
-    Mutex::new(None);
+static TETHERED: GilMutex<Option<weavepy_vm::fasthash::FxHashMap<usize, Vec<usize>>>> =
+    GilMutex::new(None);
 
 /// Transfer ownership of one reference on `arg` to `owner`'s C lifetime
 /// (RFC 0047, wave 5). The parse loop fetches each argument with a new
@@ -604,6 +604,21 @@ pub unsafe extern "C" fn _WeavePy_Build_TupleFromArray(
 ) -> *mut PyObject {
     if n < 0 {
         return ptr::null_mut();
+    }
+    if (1..=crate::bare::FEW as isize).contains(&n) {
+        // (The references go into the tuple.)
+        let (t, slots) = crate::bare::unfilled(n as usize);
+        for i in 0..n as usize {
+            unsafe {
+                let mut item = *items.add(i);
+                if item.is_null() {
+                    item = crate::singletons::none_ptr();
+                    crate::object::Py_IncRef(item);
+                }
+                *slots.add(i) = item;
+            }
+        }
+        return t;
     }
     let mut out = Vec::with_capacity(n as usize);
     for i in 0..n {

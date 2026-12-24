@@ -303,6 +303,9 @@ pub unsafe extern "C" fn PyUnicode_GetLength(o: *mut PyObject) -> PySsizeT {
     if o.is_null() {
         return -1;
     }
+    if let Some(n) = unsafe { crate::mirror::unicode_len(o) } {
+        return n as PySsizeT;
+    }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::Str(s) => {
             let n = s.chars().count() as PySsizeT;
@@ -1953,6 +1956,10 @@ pub unsafe extern "C" fn PyBytes_Concat(p: *mut *mut PyObject, w: *mut PyObject)
     }
     let left = unsafe { *p };
     if left.is_null() {
+        return;
+    }
+    if let Some(joined) = unsafe { crate::mirror::append_bytes(left, w) } {
+        unsafe { *p = joined };
         return;
     }
     match (unsafe { crate::object::clone_object_value(left) }, unsafe {

@@ -7863,7 +7863,10 @@ impl Interpreter {
             // (Compiled code keeps an instance operator's operands on the
             // stack, where its method's direct call leaves them, at a site
             // known to see instances: see `instance_site`.)
-            if matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)) {
+            // (Or an extension's own objects, whose C slots it calls.)
+            if matches!(a, Object::Instance(_) | Object::Foreign(_))
+                || matches!(b, Object::Instance(_) | Object::Foreign(_))
+            {
                 if let Some(ext) = code_vm_ext_existing(&frame.code) {
                     if !instance_site(ext, cache_pc as usize) {
                         instance_site_note(ext, frame.code.instructions.len(), cache_pc as usize);
@@ -7965,6 +7968,8 @@ impl Interpreter {
                 (Object::Tuple(_), Object::Tuple(_))
                     | (Object::List(_), Object::List(_))
                     | (Object::Dict(_), Object::Dict(_))
+                    | (Object::Foreign(_), _)
+                    | (_, Object::Foreign(_))
             ) {
                 if let Some(ext) = code_vm_ext_existing(&frame.code) {
                     let pc = cache_pc as usize;
@@ -7997,6 +8002,11 @@ impl Interpreter {
                 };
                 Object::Bool(truthy)
             } else {
+                // (An array's comparison is an array: compiled code keeps
+                // such a site's answer as the object it is.)
+                if !matches!(r, Object::Bool(_)) && (Self::is_ext(&a) || Self::is_ext(&b)) {
+                    object_compare_note(&frame.code, cache_pc as usize);
+                }
                 r
             };
             frame.push(r);
@@ -22643,10 +22653,13 @@ impl Interpreter {
                 },
             },
             Object::File(f) => crate::builtins::file_iter_next(f),
-            Object::Instance(_) => match self.iter_step(&source, &globals) {
-                Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
-                r => r,
-            },
+            Object::Instance(inst) => {
+                let step = seqiter_kind(inst).and_then(|rev| self.seqiter_next(inst, rev));
+                match step.unwrap_or_else(|| self.iter_step(&source, &globals)) {
+                    Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
+                    r => r,
+                }
+            }
             Object::Iter(rc) => rc.borrow_mut().next_value_checked(),
             _ => unreachable!("matched above"),
         };
@@ -39413,6 +39426,66 @@ impl Interpreter {
         matches!(o, Object::Instance(i) if i.c_body.is_set())
     }
 
+    /// Whether `o` is an object that an extension made for itself, which a
+    /// plain number, string or `None`, or another such object, is the other
+    /// operand of: the C slots decide such an operation, ahead of any method.
+    #[inline]
+    pub(crate) fn foreign_pair(a: &Object, b: &Object) -> bool {
+        let plain = |o: &Object| {
+            matches!(
+                o,
+                Object::Foreign(_)
+                    | Object::Int(_)
+                    | Object::Float(_)
+                    | Object::Bool(_)
+                    | Object::None
+            )
+        };
+        (matches!(a, Object::Foreign(_)) && plain(b))
+            || (matches!(b, Object::Foreign(_)) && plain(a))
+    }
+
+    /// The built-in function of the property `co_names[name]` of `s`'s class, or a
+    /// method there (`true`) that binds `s` as any instance: what a read of
+    /// the name calls, or loads for a call.
+    pub(crate) fn foreign_member(
+        s: &crate::foreign::PyForeignSoul,
+        code: &CodeObject,
+        name_idx: u32,
+    ) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
+        use crate::types::LeafAttrKind as K;
+        let Some(Object::Str(name)) = code_vm_ext(code)?.name_objs.get(name_idx as usize) else {
+            return None;
+        };
+        let cls = crate::foreign::class(s)?;
+        let key = crate::types::AttrKey::name(name);
+        let ver = cls.attr_version.get();
+        match cls.leaf_attrs.get(key, ver) {
+            Some(K::BuiltinMethod(b)) => return Some((b.clone(), true)),
+            Some(K::Property(p)) => {
+                let p = p.upgrade()?;
+                return match &*p.fget.try_borrow().ok()? {
+                    Object::Builtin(b) => Some((b.clone(), false)),
+                    _ => None,
+                };
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let kind = match cls.lookup(name) {
+            Some(Object::Builtin(b)) if b.binds_instance && !builtin_needs_interp(b.name) => {
+                K::BuiltinMethod(b)
+            }
+            Some(Object::Property(p)) => K::Property(Rc::downgrade(&p)),
+            _ => return None,
+        };
+        cls.leaf_attrs.set(key, ver, kind);
+        Self::foreign_member(s, code, name_idx)
+    }
+
     /// The native `name` special method of `o`'s class when `o` is an
     /// extension type's instance ([`Self::is_ext`]) with no native payload
     /// and the class takes the method from a C slot or method, rather than
@@ -39480,6 +39553,15 @@ impl Interpreter {
         let [a, b] = args else {
             return None;
         };
+        if Self::foreign_pair(a, b) {
+            return match crate::foreign::binop(op, a, b) {
+                Ok(v) if v.is_same(&crate::vm_singletons::not_implemented()) => None,
+                // (The operands' types are to be named as the full
+                // operation names them.)
+                Err(e) if is_type_error(&e) => None,
+                r => Some(r),
+            };
+        }
         let (dunder, rdunder) = binop_dunders(op);
         let k = op as u32;
         let r = if Self::is_ext(a) {
@@ -39589,6 +39671,16 @@ impl Interpreter {
         truth: bool,
     ) -> Result<Object, RuntimeError> {
         let globals = self.builtins.clone();
+        if Self::foreign_pair(&args[0], &args[1]) && matches!(args[0], Object::Foreign(_)) {
+            match crate::foreign::compare(op, &args[0], &args[1]) {
+                Ok(r) if r.is_same(&crate::vm_singletons::not_implemented()) => {}
+                Ok(r) if truth && !matches!(r, Object::Bool(_)) => {
+                    return self.obj_truthy(&r, &globals).map(Object::Bool);
+                }
+                Err(e) if is_type_error(&e) => {}
+                r => return r,
+            }
+        }
         let r = match self.ext_compare(args, op, &globals) {
             Some(r) => r?,
             None => self.rich_compare_obj(&args[0], &args[1], op, &globals)?,
@@ -42127,6 +42219,10 @@ impl Interpreter {
         // pure, and the dropped sequence (whose release may run a
         // finalizer) leaves after their last use.
         let [seq_slot, index_slot] = unsafe { seqiter_fields(inst, rev) }?;
+        // (An extension type's `__getitem__` is a C slot: the caller's.)
+        if Self::is_ext(seq_slot) {
+            return None;
+        }
         let Object::Int(index) = *index_slot else {
             return None;
         };
@@ -53011,7 +53107,7 @@ impl Interpreter {
                     "__qualname__" => Ok(g.qualname()),
                     _ => Err(attribute_error(format!(
                         "'{}' object has no attribute '{}'",
-                        obj.type_name(),
+                        obj.type_name_owned(),
                         name
                     ))),
                 }
@@ -53027,7 +53123,7 @@ impl Interpreter {
                 }
                 _ => Err(attribute_error(format!(
                     "'{}' object has no attribute '{}'",
-                    obj.type_name(),
+                    obj.type_name_owned(),
                     name
                 ))),
             },
@@ -54537,7 +54633,7 @@ impl Interpreter {
                 }
                 Err(attribute_error(format!(
                     "'{}' object has no attribute '{}'",
-                    obj.type_name(),
+                    obj.type_name_owned(),
                     name
                 )))
             }
@@ -69429,6 +69525,8 @@ impl Interpreter {
         // An extension type's operand: its C slot, called with no bound
         // method built.
         if Self::is_ext(a) || Self::is_ext(b) {
+            // (A foreign operand's go below, which knows why a slot
+            // declined.)
             if let Some(r) = Self::ext_binary(&[a.clone(), b.clone()], op) {
                 return r;
             }
@@ -74694,7 +74792,7 @@ impl Interpreter {
                         } else {
                             Err(attribute_error(format!(
                                 "'{}' object has no attribute '{}'",
-                                obj.type_name(),
+                                obj.type_name_owned(),
                                 name
                             )))
                         }
@@ -74783,7 +74881,7 @@ impl Interpreter {
             // attribute (`None.loader = x`).
             _ => Err(attribute_error(format!(
                 "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
-                obj.type_name(),
+                obj.type_name_owned(),
                 name
             ))),
         }
@@ -75392,7 +75490,7 @@ impl Interpreter {
                 }
                 Err(attribute_error(format!(
                     "'{}' object has no attribute '{}'",
-                    obj.type_name(),
+                    obj.type_name_owned(),
                     name
                 )))
             }
@@ -75432,7 +75530,7 @@ impl Interpreter {
                 } else {
                     Err(attribute_error(format!(
                         "'{}' object has no attribute '{}'",
-                        obj.type_name(),
+                        obj.type_name_owned(),
                         name
                     )))
                 }
@@ -75564,7 +75662,7 @@ impl Interpreter {
                 }
                 Err(attribute_error(format!(
                     "'{}' object has no attribute '{}'",
-                    obj.type_name(),
+                    obj.type_name_owned(),
                     name
                 )))
             }
@@ -75582,7 +75680,7 @@ impl Interpreter {
             // exactly AttributeError).
             _ => Err(attribute_error(format!(
                 "'{}' object has no attribute '{}'",
-                obj.type_name(),
+                obj.type_name_owned(),
                 name
             ))),
         }
@@ -100453,6 +100551,15 @@ unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2
     })
 }
 
+/// Whether `inst` iterates over an extension type's instance by index.
+#[cfg(feature = "jit")]
+pub(crate) fn ext_seqiter(inst: &PyInstance) -> bool {
+    seqiter_kind(inst).is_some_and(|rev| {
+        // SAFETY: a read that runs no code.
+        unsafe { seqiter_fields(inst, rev) }.is_some_and(|[seq, _]| Interpreter::is_ext(seq))
+    })
+}
+
 /// Whether `e` ends a legacy sequence's iteration: an `IndexError` or a
 /// `StopIteration` (CPython's `iter_iternext` clears either).
 fn ends_sequence(e: &RuntimeError) -> bool {
@@ -108004,6 +108111,9 @@ struct CodeConstObjects {
     /// operands and result on the stack (see `frame_jit::h_binop_dunder`);
     /// allocated on the first recorded one.
     instance_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
+    /// The `COMPARE_OP` sites whose answer, of an extension type's
+    /// instance, was no `bool`.
+    object_compares: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
     heap_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
     /// The `LOAD_ATTR`s that have read through a descriptor written in
     /// Python, its `__get__` run as an activation (see
@@ -110437,6 +110547,34 @@ fn instance_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) {
     if let Some(site) = sites.get(pc) {
         site.store(true, Ordering::Relaxed);
     }
+}
+
+/// Record that the `COMPARE_OP` at `pc` answered with something other than a
+/// `bool` (see [`CodeConstObjects::object_compares`]).
+#[cold]
+pub(crate) fn object_compare_note(code: &CodeObject, pc: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(ext) = code_vm_ext_existing(code) else {
+        return;
+    };
+    let sites = ext.object_compares.get_or_init(|| {
+        (0..code.instructions.len())
+            .map(|_| AtomicBool::new(false))
+            .collect()
+    });
+    if let Some(site) = sites.get(pc) {
+        site.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the `COMPARE_OP` at `pc` has answered with something other than a
+/// `bool`.
+#[cfg(feature = "jit")]
+pub(crate) fn object_compare_site(ext: &CodeConstObjects, pc: usize) -> bool {
+    ext.object_compares
+        .get()
+        .and_then(|s| s.get(pc))
+        .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(crate) fn heap_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) {
@@ -114805,6 +114943,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 field_slots: SiteSlots::new(),
                 native_sites: std::sync::OnceLock::new(),
                 instance_sites: std::sync::OnceLock::new(),
+                object_compares: std::sync::OnceLock::new(),
                 heap_sites: std::sync::OnceLock::new(),
                 descr_sites: std::sync::OnceLock::new(),
                 leaf_sites: SiteSlots::new(),

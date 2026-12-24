@@ -2348,57 +2348,55 @@ PyObject *PyObject_CallMethod(PyObject *target, const char *name, const char *fm
     return result;
 }
 
-PyObject *PyObject_CallMethodObjArgs(PyObject *target, PyObject *name, ...) {
-    if (!target || !name) return NULL;
-    const char *cname = PyUnicode_AsUTF8(name);
-    if (!cname) return NULL;
-    PyObject *callable = PyObject_GetAttrString(target, cname);
-    if (!callable) return NULL;
-    /* Walk varargs until NULL. */
-    va_list ap;
-    va_start(ap, name);
-    Py_ssize_t cap = 8;
-    Py_ssize_t n = 0;
-    PyObject **items = (PyObject **)malloc(cap * sizeof(PyObject *));
+/* The arguments up to the NULL, in `few` if they fit there and in a block of
+ * their own if not. */
+#define WEAVEPY_FEW_ARGS 12
+static PyObject **weavepy_object_args(va_list ap, PyObject **few, Py_ssize_t *count) {
+    PyObject **items = few;
+    Py_ssize_t cap = WEAVEPY_FEW_ARGS, n = 0;
     while (1) {
         PyObject *p = va_arg(ap, PyObject *);
         if (!p) break;
         if (n == cap) {
+            PyObject **more = (PyObject **)malloc(2 * cap * sizeof(PyObject *));
+            if (!more) break;
+            memcpy(more, items, n * sizeof(PyObject *));
+            if (items != few) free(items);
+            items = more;
             cap *= 2;
-            items = (PyObject **)realloc(items, cap * sizeof(PyObject *));
         }
         items[n++] = p;
     }
+    *count = n;
+    return items;
+}
+
+PyObject *PyObject_CallMethodObjArgs(PyObject *target, PyObject *name, ...) {
+    if (!target || !name) return NULL;
+    PyObject *callable = PyObject_GetAttr(target, name);
+    if (!callable) return NULL;
+    PyObject *few[WEAVEPY_FEW_ARGS];
+    Py_ssize_t n;
+    va_list ap;
+    va_start(ap, name);
+    PyObject **items = weavepy_object_args(ap, few, &n);
     va_end(ap);
-    PyObject *args = _WeavePy_TuplePackFromArray(n, items);
-    free(items);
-    PyObject *result = PyObject_Call(callable, args, NULL);
+    PyObject *result = PyObject_Vectorcall(callable, items, (size_t)n, NULL);
+    if (items != few) free(items);
     Py_DECREF(callable);
-    Py_DECREF(args);
     return result;
 }
 
 PyObject *PyObject_CallFunctionObjArgs(PyObject *callable, ...) {
     if (!callable) return NULL;
+    PyObject *few[WEAVEPY_FEW_ARGS];
+    Py_ssize_t n;
     va_list ap;
     va_start(ap, callable);
-    Py_ssize_t cap = 8;
-    Py_ssize_t n = 0;
-    PyObject **items = (PyObject **)malloc(cap * sizeof(PyObject *));
-    while (1) {
-        PyObject *p = va_arg(ap, PyObject *);
-        if (!p) break;
-        if (n == cap) {
-            cap *= 2;
-            items = (PyObject **)realloc(items, cap * sizeof(PyObject *));
-        }
-        items[n++] = p;
-    }
+    PyObject **items = weavepy_object_args(ap, few, &n);
     va_end(ap);
-    PyObject *args = _WeavePy_TuplePackFromArray(n, items);
-    free(items);
-    PyObject *result = PyObject_Call(callable, args, NULL);
-    Py_DECREF(args);
+    PyObject *result = PyObject_Vectorcall(callable, items, (size_t)n, NULL);
+    if (items != few) free(items);
     return result;
 }
 

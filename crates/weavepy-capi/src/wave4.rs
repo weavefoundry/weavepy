@@ -1186,6 +1186,22 @@ pub unsafe extern "C" fn PyContextVar_Get(
     default_value: *mut PyObject,
     value: *mut *mut PyObject,
 ) -> c_int {
+    if var.is_null() {
+        crate::errors::set_type_error("an instance of ContextVar was expected");
+        return -1;
+    }
+    let default =
+        (!default_value.is_null()).then(|| unsafe { crate::object::clone_object(default_value) });
+    let found = weavepy_vm::stdlib::contextvars_native::value_of(
+        &unsafe { crate::object::clone_object(var) },
+        default.as_ref(),
+    );
+    if let Some(found) = found {
+        if !value.is_null() {
+            unsafe { *value = found.map_or(ptr::null_mut(), crate::object::into_owned) };
+        }
+        return 0;
+    }
     let getter = unsafe {
         crate::abstract_::PyObject_GetAttrString(var, b"get\0".as_ptr() as *const c_char)
     };

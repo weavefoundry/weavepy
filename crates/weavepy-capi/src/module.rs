@@ -521,8 +521,7 @@ impl ExtensionFn {
             crate::interp::release_drops();
             return Err(err);
         }
-        let out = unsafe { crate::object::clone_object(result) };
-        unsafe { crate::object::Py_DecRef(result) };
+        let out = unsafe { crate::object::take_object(result) };
         crate::interp::release_drops();
         Ok(out)
     }
@@ -599,7 +598,7 @@ impl ExtensionFn {
                 ensure_active(|| unsafe { f(slf, p, n) })
             });
         }
-        let tuple = crate::mirror::args_tuple_out(Object::tuple_from_slice(args));
+        let tuple = crate::mirror::args_tuple_out(args);
         let r = if (flags & METH_KEYWORDS) != 0 {
             let f: unsafe extern "C" fn(
                 *mut PyObject,

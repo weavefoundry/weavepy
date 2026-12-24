@@ -30,6 +30,7 @@ use weavepy_compiler::{BinOpKind, CompareKind};
 use crate::error::RuntimeError;
 use crate::object::Object;
 use crate::sync::Rc;
+use crate::types::TypeObject;
 
 /// VM-side soul of a foreign `PyObject` (see [`Object::Foreign`]).
 ///
@@ -40,6 +41,17 @@ use crate::sync::Rc;
 pub struct PyForeignSoul {
     /// The raw `*mut PyObject`, as an integer.
     pub ptr: usize,
+    /// Its type's names, shared by the souls of all its instances.
+    pub class: Rc<ForeignClass>,
+}
+
+/// What a [`PyForeignSoul`] knows of its type.
+#[derive(Debug)]
+pub struct ForeignClass {
+    /// The type's address.
+    pub ty: usize,
+    /// The class that stands for it, once asked for (see [`class`]).
+    known: OnceLock<Rc<TypeObject>>,
     /// The *bare* type name (the tail of `tp_name` after the last `.`), i.e.
     /// what Python's `type(x).__name__` reports (`float64`, `Nano`). Cached so
     /// `repr` fallbacks and `__name__` need no C round-trip.
@@ -51,6 +63,56 @@ pub struct PyForeignSoul {
     /// (`unsupported operand type(s) for /: 'float' and 'X'`, `'X' object is
     /// not iterable`, …), so error text must use *this*, never `type_name`.
     pub tp_name: SharedStr,
+}
+
+impl ForeignClass {
+    /// The names of the type at `ty`.
+    pub fn new(ty: usize, type_name: SharedStr, tp_name: SharedStr) -> Self {
+        Self {
+            ty,
+            known: OnceLock::new(),
+            type_name,
+            tp_name,
+        }
+    }
+}
+
+/// The class of `s`, if its type has one of the VM's. (A type with none may
+/// get one later: only an answer is kept.)
+#[inline]
+pub fn class(s: &PyForeignSoul) -> Option<&Rc<TypeObject>> {
+    // SAFETY: the soul has a reference to the object, whose second word is
+    // its type; an extension may give it another.
+    let live = unsafe { *(s.ptr as *const usize).add(1) };
+    if live != s.class.ty {
+        return None;
+    }
+    match s.class.known.get() {
+        Some(t) => Some(t),
+        None => class_ask(s),
+    }
+}
+
+#[cold]
+fn class_ask(s: &PyForeignSoul) -> Option<&Rc<TypeObject>> {
+    let Ok(Object::Type(t)) = hooks().map(|h| (h.get_type)(s.ptr)) else {
+        return None;
+    };
+    // (A type whose class depends on the interpreter that asks isn't one
+    // that was readied.)
+    if t.c_ext_ptr.get() != s.class.ty {
+        return None;
+    }
+    Some(s.class.known.get_or_init(|| t))
+}
+
+impl std::ops::Deref for PyForeignSoul {
+    type Target = ForeignClass;
+
+    #[inline]
+    fn deref(&self) -> &ForeignClass {
+        &self.class
+    }
 }
 
 impl std::fmt::Debug for PyForeignSoul {
@@ -243,20 +305,25 @@ fn hooks() -> Result<&'static ForeignHooks, RuntimeError> {
 }
 
 /// Construct a foreign proxy soul for `ptr`, pinning one reference.
-/// `type_name` is the *bare* tail; `tp_name` is the full C `tp_name`.
+/// `class` has its type's names.
 /// Returns the raw soul; the caller wraps it in [`Object::Foreign`].
-pub fn wrap(ptr: usize, type_name: SharedStr, tp_name: SharedStr) -> Rc<PyForeignSoul> {
+pub fn wrap(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
     if soul_trace_enabled() {
-        eprintln!("[SOUL-WRAP] ptr=0x{ptr:x} type={tp_name}");
+        eprintln!("[SOUL-WRAP] ptr=0x{ptr:x} type={}", class.tp_name);
     }
     if let Some(h) = HOOKS.get() {
         (h.incref)(ptr);
     }
-    Rc::new(PyForeignSoul {
-        ptr,
-        type_name,
-        tp_name,
-    })
+    Rc::new(PyForeignSoul { ptr, class })
+}
+
+/// [`wrap`] of a reference that the soul takes over.
+#[inline]
+pub fn adopt(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
+    if soul_trace_enabled() {
+        eprintln!("[SOUL-ADOPT] ptr=0x{ptr:x} type={}", class.tp_name);
+    }
+    Rc::new(PyForeignSoul { ptr, class })
 }
 
 // --- VM-facing operations (thin wrappers that surface a clean error

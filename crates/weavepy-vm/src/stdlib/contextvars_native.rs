@@ -127,6 +127,14 @@ thread_local! {
     static BUILT_FROM: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+thread_local! {
+    /// The last variable the C API asked for that had no value in the
+    /// thread's current context: the [`GENERATION`] and its address. (One
+    /// made later at the same address has none either, until a value is
+    /// set, which is another generation.)
+    static UNSET: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The context-switch watcher (`_testcapi`'s `PyContext_AddWatcher`
 /// fixture), called with the new current context after every switch.
 static SWITCH_HOOK: parking_lot::Mutex<Option<Object>> = parking_lot::Mutex::new(None);
@@ -522,6 +530,48 @@ pub(crate) fn get_exact(var: &Object, default: &Object) -> Option<Result<Object,
         return None;
     }
     Some(var_get(&[var.clone(), default.clone()]))
+}
+
+/// `var.get(default)` for the C API: `Some(None)` for a variable with no
+/// value and no default of its own, and `None` for anything that isn't a
+/// `ContextVar`.
+pub fn value_of(var: &Object, default: Option<&Object>) -> Option<Option<Object>> {
+    let Object::Instance(i) = var else {
+        return None;
+    };
+    let st = i.cls_raw().native_ext.get()?.downcast_ref::<State>()?;
+    if !std::ptr::eq(i.cls_raw(), Rc::as_ptr(&st.var_cls)) {
+        return None;
+    }
+    // (A variable that the current context has no value for, asked again: an
+    // array library asks for its allocator at each array it makes.)
+    let asked = (generation(), Rc::as_ptr(i) as usize);
+    if asked.0 != 0 && UNSET.with(std::cell::Cell::get) == asked {
+        if let Some(d) = default {
+            return Some(Some(d.clone()));
+        }
+        let own = i
+            .slots
+            .borrow()
+            .get_hinted(VAR_DEFAULT, "_default")
+            .cloned();
+        return Some(own.filter(|d| !d.is_same(&st.missing)));
+    }
+    let key = DictKey(var.clone());
+    let unset = CURRENT.with(|c| match &*c.borrow() {
+        Object::Instance(ctx) => data_of(ctx).is_some_and(|d| !d.borrow().contains_key(&key)),
+        Object::Dict(d) => !d.borrow().contains_key(&key),
+        _ => true,
+    });
+    if unset {
+        UNSET.with(|u| u.set(asked));
+    }
+    let found = match default {
+        Some(d) => var_get(&[var.clone(), d.clone()]),
+        None => var_get(std::slice::from_ref(var)),
+    };
+    // (The only failure of a variable's `get` is having nothing to give.)
+    Some(found.ok())
 }
 
 /// `ContextVar.get([default])`.

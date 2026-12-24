@@ -349,6 +349,18 @@ fn main() {
                 name: "_calls",
                 env_var: "WEAVEPY_CAPI_CALLS_EXTENSION",
             });
+            // `_values.c`: values that C builds, keeps, and changes, and a
+            // scalar type with an allocator of its own.
+            build_extension(ExtensionBuild {
+                cc: &cc,
+                include_dirs: &stock_inc,
+                out_dir: &out_dir,
+                target_os: &target_os,
+                suffix,
+                src: &workspace_root.join("tests/capi_ext/_values.c"),
+                name: "_values",
+                env_var: "WEAVEPY_CAPI_VALUES_EXTENSION",
+            });
             // `_testbuffer.c` — RFC 0066 WS1: CPython's own
             // `Modules/_testbuffer.c`, verbatim — the PEP 3118 spec
             // exporter (`ndarray` with the full PyBUF flag matrix incl.

@@ -19,11 +19,11 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use crate::lock::GilMutex;
 use core::ffi::{c_char, c_int};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
-use std::sync::Mutex;
 use weavepy_vm::shared_value::SharedSlice;
 
 use weavepy_vm::builtin_types::{builtin_types, make_exception_with_class};
@@ -121,7 +121,7 @@ pub static _Py_ctype_toupper: [u8; 256] = build_toupper();
 /// *after* allocation — so they can be neither a WeavePy box (fixed payload)
 /// nor an opaque foreign proxy (the digits must be *decoded* when the value
 /// crosses into the VM). `clone_object` and `free_box` consult this set.
-static RAW_LONGS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static RAW_LONGS: GilMutex<Option<HashSet<usize>>> = GilMutex::new(None);
 
 fn register_raw_long(p: usize) {
     let mut g = RAW_LONGS.lock().unwrap();
@@ -631,7 +631,7 @@ pub unsafe extern "C" fn PyList_GetSlice(
 /// *borrowed*-reference contract: one pinned box per function, live for the
 /// process (functions queried through this API are module-level and
 /// effectively immortal).
-static ANNOTATIONS_CACHE: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static ANNOTATIONS_CACHE: GilMutex<Option<HashMap<usize, usize>>> = GilMutex::new(None);
 
 /// `PyFunction_GetAnnotations(func)` — the function's `__annotations__`
 /// dict, or NULL without error when there are none. Borrowed reference.
@@ -710,6 +710,10 @@ pub unsafe extern "C" fn PyUnicode_Append(pleft: *mut *mut PyObject, right: *mut
     }
     let left = unsafe { *pleft };
     if left.is_null() || right.is_null() {
+        return;
+    }
+    if let Some(joined) = unsafe { crate::mirror::append_unicode(left, right) } {
+        unsafe { *pleft = joined };
         return;
     }
     let (Some(a), Some(b)) = (

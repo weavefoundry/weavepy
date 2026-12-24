@@ -210,7 +210,29 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
         return unsafe { f(callable, args, nargsf, kwnames) };
     }
 
-    // 2) Fallback: decode and forward to PyObject_Call. A keyword-less
+    // 2) One of the VM's own callables: straight to the VM.
+    if crate::object::is_weavepy_owned(callable)
+        && crate::types::type_flags(unsafe { (*callable).ob_type }).0 & crate::types::tyflag::INLINE
+            == 0
+    {
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        let target = unsafe { crate::object::clone_object(callable) };
+        let (positional, kwargs) = unsafe { decode_vectorcall(args, nargsf, kwnames) };
+        let kwargs = kwargs
+            .iter()
+            .map(|(k, v)| (k.0.to_str(), v.clone()))
+            .collect();
+        let result = crate::abstract_::invoke_callable(target, positional, kwargs);
+        for i in 0..nargs {
+            let arg = unsafe { *args.add(i) };
+            if !arg.is_null() && !crate::mirror::is_leaf_type(unsafe { (*arg).ob_type }) {
+                unsafe { crate::mirror::sync_container_size(arg) };
+            }
+        }
+        return result;
+    }
+
+    // 3) Fallback: decode and forward to PyObject_Call. A keyword-less
     //    call forwards a NULL `kwds` (CPython's convention) rather than a
     //    fresh empty dict — extensions branch on `kwds != NULL`.
     let (positional, kwargs) = unsafe { decode_vectorcall(args, nargsf, kwnames) };

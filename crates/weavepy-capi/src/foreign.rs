@@ -19,10 +19,11 @@ use weavepy_vm::shared_value::SharedStr;
 
 use weavepy_compiler::{BinOpKind, CompareKind};
 use weavepy_vm::error::{runtime_error, RuntimeError};
-use weavepy_vm::foreign::{self, ForeignHooks};
+use weavepy_vm::foreign::{self, ForeignClass, ForeignHooks};
 use weavepy_vm::object::Object;
 use weavepy_vm::sync::Rc;
 
+use crate::instance::Lent;
 use crate::interp::ensure_active;
 use crate::object::PyObject;
 
@@ -34,10 +35,8 @@ use crate::object::PyObject;
 /// `p` must be a live, non-null `PyObject` whose `ob_type->tp_name` is a
 /// valid C string (every real type sets it).
 pub unsafe fn wrap_foreign(p: *mut PyObject) -> Object {
-    let tp_name = unsafe { foreign_tp_name(p) };
-    // `type(x).__name__` is the bare tail; CPython's `tp_name`-based error
-    // messages keep the full dotted string (see `PyForeignSoul::tp_name`).
-    let bare: SharedStr = SharedStr::from(tp_name.rsplit('.').next().unwrap_or(&tp_name));
+    let class = unsafe { class_of(p) };
+    let tp_name = &class.tp_name;
     if crate::object::freebox_trace_enabled()
         && (tp_name.contains("Engine") || tp_name.contains("Index") || tp_name.contains("ndarray"))
     {
@@ -48,22 +47,60 @@ pub unsafe fn wrap_foreign(p: *mut PyObject) -> Object {
             unsafe { (*p).ob_refcnt }
         );
     }
-    Object::Foreign(foreign::wrap(p as usize, bare, tp_name))
+    Object::Foreign(foreign::wrap(p as usize, class))
 }
 
-/// Read `Py_TYPE(p)->tp_name` (the full, unmodified dotted type name) as an
-/// owned `SharedStr`. This is the exact string CPython uses in `tp_name`-based
-/// error messages; the bare `__name__` tail is derived by the caller.
-unsafe fn foreign_tp_name(p: *mut PyObject) -> SharedStr {
+/// [`wrap_foreign`] of a reference that goes with it.
+///
+/// # Safety
+/// As [`wrap_foreign`]'s, `p` a reference of the caller's.
+pub(crate) unsafe fn adopt_foreign(p: *mut PyObject) -> Object {
+    let class = unsafe { class_of(p) };
+    crate::object::soul_inc(p as usize);
+    Object::Foreign(foreign::adopt(p as usize, class))
+}
+
+/// How many types [`class_of`] remembers.
+const CLASSES_KEPT: usize = 64;
+
+/// The types whose instances were wrapped last, by their address.
+static CLASSES: crate::lock::GilMutex<[Option<(usize, Rc<ForeignClass>)>; CLASSES_KEPT]> =
+    crate::lock::GilMutex::new([const { None }; CLASSES_KEPT]);
+
+/// The names of `Py_TYPE(p)`: `tp_name` as it stands, which is what CPython
+/// uses in error messages, and its last component, which is `__name__`.
+unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     let ty = unsafe { (*p).ob_type };
-    if ty.is_null() {
-        return SharedStr::from("object");
+    let name = if ty.is_null() || unsafe { (*ty).tp_name }.is_null() {
+        c"object"
+    } else {
+        unsafe { CStr::from_ptr((*ty).tp_name) }
+    };
+    let slot = (ty as usize >> 4) % CLASSES_KEPT;
+    if let Ok(known) = CLASSES.lock() {
+        if let Some((of, class)) = &known[slot] {
+            // (A type's memory can become another's.)
+            // (Not a type compiled into an extension: its memory is
+            // its own for good.)
+            if *of == ty as usize
+                && (unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0
+                    || class.tp_name.as_bytes() == name.to_bytes())
+            {
+                return class.clone();
+            }
+        }
     }
-    let np = unsafe { (*ty).tp_name };
-    if np.is_null() {
-        return SharedStr::from("object");
-    }
-    SharedStr::from(unsafe { CStr::from_ptr(np) }.to_string_lossy().as_ref())
+    let tp_name = SharedStr::from(name.to_string_lossy().as_ref());
+    // `type(x).__name__` is the bare tail; CPython's `tp_name`-based error
+    // messages keep the full dotted string (see `ForeignClass::tp_name`).
+    let type_name = SharedStr::from(tp_name.rsplit('.').next().unwrap_or(&tp_name));
+    let class = Rc::new(ForeignClass::new(ty as usize, type_name, tp_name));
+    let old = CLASSES
+        .lock()
+        .ok()
+        .and_then(|mut known| known[slot].replace((ty as usize, class.clone())));
+    drop(old);
+    class
 }
 
 /// Run `body` (a call into compiled extension/Cython code) after
@@ -97,9 +134,7 @@ fn unwrap(raw: *mut PyObject) -> Result<Object, RuntimeError> {
     if raw.is_null() {
         return Err(pending_or_default());
     }
-    let obj = unsafe { crate::object::clone_object(raw) };
-    unsafe { crate::object::Py_DecRef(raw) };
-    Ok(obj)
+    Ok(unsafe { crate::object::take_object(raw) })
 }
 
 fn to_string(raw: *mut PyObject) -> Result<String, RuntimeError> {
@@ -186,7 +221,7 @@ fn fwd_call(
     // (pandas' khash hashtable keys), which under CPython stays valid via
     // the caller's own reference. The elements pin; the outer tuple is a
     // per-call temporary and mints unpinned.
-    let args_tuple = crate::mirror::args_tuple_out(Object::new_tuple(args.to_vec()));
+    let args_tuple = crate::mirror::args_tuple_out(args);
     let kw = if kwargs.is_empty() {
         std::ptr::null_mut()
     } else {
@@ -312,8 +347,8 @@ type BinFn = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
 
 fn fwd_binop(op: BinOpKind, a: &Object, b: &Object) -> Result<Object, RuntimeError> {
     use BinOpKind as B;
-    let ap = crate::object::into_owned(a.clone());
-    let bp = crate::object::into_owned(b.clone());
+    let (a, b) = (Lent::new(a), Lent::new(b));
+    let (ap, bp) = (a.ptr(), b.ptr());
     let raw = c_call(|| unsafe {
         match op {
             // `**` takes a third (modulus) argument; pass None.
@@ -344,10 +379,7 @@ fn fwd_binop(op: BinOpKind, a: &Object, b: &Object) -> Result<Object, RuntimeErr
             }
         }
     });
-    unsafe {
-        crate::object::Py_DecRef(ap);
-        crate::object::Py_DecRef(bp);
-    }
+    drop((a, b));
     unwrap(raw)
 }
 
@@ -393,8 +425,8 @@ fn fwd_compare(op: CompareKind, a: &Object, b: &Object) -> Result<Object, Runtim
         C::Gt => 4,
         C::GtE => 5,
     };
-    let ap = crate::object::into_owned(a.clone());
-    let bp = crate::object::into_owned(b.clone());
+    let (a, b) = (Lent::new(a), Lent::new(b));
+    let (ap, bp) = (a.ptr(), b.ptr());
     // This is the VM→C bridge: the VM's `rich_compare_obj` already decided
     // an operand is foreign and is asking the C side whether it can compare
     // the pair. Consult ONLY the operands' C `tp_richcompare` slots
@@ -422,10 +454,7 @@ fn fwd_compare(op: CompareKind, a: &Object, b: &Object) -> Result<Object, Runtim
             crate::types::synth_tp_richcompare_addr(),
         )
     });
-    unsafe {
-        crate::object::Py_DecRef(ap);
-        crate::object::Py_DecRef(bp);
-    }
+    drop((a, b));
     unwrap(raw)
 }
 
@@ -438,6 +467,16 @@ fn fwd_get_type(p: usize) -> Object {
 }
 
 fn fwd_as_float(p: usize) -> Result<Object, RuntimeError> {
+    // (The type's own slot, whose `float` is the answer.)
+    let raw = c_call(|| unsafe { crate::abstract_::foreign_nb_float(p as *mut PyObject) });
+    if !raw.is_null() {
+        let v = unsafe { crate::object::take_object(raw) };
+        if let Object::Float(f) = v {
+            return Ok(Object::Float(weavepy_vm::object::tag_unpacked_nan(f)));
+        }
+    } else if crate::errors::pending().is_some() {
+        return Err(pending_or_default());
+    }
     let raw = c_call(|| unsafe { crate::abstract_::PyNumber_Float(p as *mut PyObject) });
     unwrap(raw)
 }

@@ -1,0 +1,247 @@
+//! Tuples and lists made of pointers alone.
+//!
+//! The arguments of a call go to C in a tuple that nearly always dies with
+//! the call, and a tuple or a list that C builds is nearly always read once,
+//! by the VM, when C returns it. Neither needs a value of the VM's behind
+//! it: it's a block with the pointers in it, kept for the next one
+//! afterwards. The VM's value is made from the pointers if C hands the block
+//! over while it still has a use for it (see `mirror::native_of`); until
+//! then there is only the one copy, with nothing to be kept in agreement
+//! with.
+
+use weavepy_vm::object::Object;
+use weavepy_vm::sync::RefCell;
+
+use crate::layout;
+use crate::mirror::{self, prefix_of};
+use crate::object::{PyObject, PySsizeT};
+use crate::types;
+
+/// The longest tuple that is such a block.
+pub(crate) const FEW: usize = 8;
+/// The body of each, whatever its length.
+const BODY: usize = layout::TUPLE_HEAD_BYTES + FEW * std::mem::size_of::<*mut PyObject>();
+/// How many blocks wait for their next tuple, and for their next list.
+const SPARES_KEPT: usize = 256;
+/// The longest buffer that a list's block waits with.
+const SLOTS_KEPT: usize = 64;
+
+static SPARES: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+static SPARE_LISTS: RefCell<Vec<usize>> = RefCell::new(Vec::new());
+
+/// Where the pointers of the tuple `p` are.
+#[inline]
+unsafe fn items(p: *mut PyObject) -> *mut *mut PyObject {
+    let to = p as *mut layout::PyTupleObject;
+    unsafe { std::ptr::addr_of_mut!((*to).ob_item) as *mut *mut PyObject }
+}
+
+/// A tuple of `n` pointers, 1 to [`FEW`], each of which the caller writes
+/// before anything else happens.
+#[inline]
+pub(crate) fn unfilled(n: usize) -> (*mut PyObject, *mut *mut PyObject) {
+    debug_assert!((1..=FEW).contains(&n));
+    let spare = SPARES.try_borrow_mut().ok().and_then(|mut s| s.pop());
+    let p = match spare {
+        Some(p) => p as *mut PyObject,
+        None => mirror::alloc_bare(BODY, types::PyTuple_Type.as_ptr()),
+    };
+    unsafe {
+        (*p).ob_refcnt = 1;
+        (*(p as *mut layout::PyVarObject)).ob_size = n as PySsizeT;
+        (*(p as *mut layout::PyTupleObject)).ob_hash = -1;
+        (p, items(p))
+    }
+}
+
+/// The tuple of `args` for a call, with a reference for the caller, or null
+/// when it's too long (or empty) to be one of these.
+#[inline]
+pub(crate) fn of_args(args: &[Object]) -> *mut PyObject {
+    if args.is_empty() || args.len() > FEW {
+        return std::ptr::null_mut();
+    }
+    // (Crossing a value can run code, such as a type's `tp_alloc`: the
+    // pointers come first.)
+    let mut few = [std::ptr::null_mut(); FEW];
+    for (slot, arg) in few.iter_mut().zip(args) {
+        *slot = crate::object::into_owned(arg.clone());
+    }
+    let (p, slots) = unfilled(args.len());
+    unsafe { std::ptr::copy_nonoverlapping(few.as_ptr(), slots, args.len()) };
+    p
+}
+
+/// Whether the tuple `p` is one of these and no one has asked for the VM's
+/// tuple of it.
+#[inline]
+unsafe fn is_bare(p: *mut PyObject) -> bool {
+    let pre = unsafe { &*prefix_of(p) };
+    matches!(pre.obj, Object::None)
+        && pre.aux_ptr.is_null()
+        && pre.alloc_size == mirror::PREFIX_SIZE + BODY
+        && pre.destructor.is_none()
+        && pre.user_data.is_null()
+        && !pre.scalar_pinned
+}
+
+/// Put the block of `p`, whose items are gone, by for the next tuple.
+unsafe fn put_by(p: *mut PyObject) {
+    unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
+    if let Ok(mut s) = SPARES.try_borrow_mut() {
+        if s.len() < SPARES_KEPT {
+            s.push(p as usize);
+            return;
+        }
+    }
+    unsafe { mirror::free_mirror(p) };
+}
+
+/// Release the tuple `p` that no one refers to any more. False, with nothing
+/// done, if it isn't one of these.
+///
+/// # Safety
+/// `p` must be one of the bridge's tuples, and not be used after this has
+/// returned true.
+pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
+    if !unsafe { is_bare(p) } {
+        return false;
+    }
+    let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;
+    for i in (0..n).rev() {
+        let item = unsafe { *items(p).add(i) };
+        if !item.is_null() {
+            unsafe { crate::object::Py_DecRef(item) };
+        }
+    }
+    unsafe { put_by(p) };
+    true
+}
+
+/// The value of the tuple `p`, whose only reference is the caller's and goes
+/// with this. `None`, with nothing done, if it isn't one of these.
+///
+/// # Safety
+/// As for [`release`].
+pub(crate) unsafe fn take(p: *mut PyObject) -> Option<Object> {
+    if !unsafe { is_bare(p) } {
+        return None;
+    }
+    let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;
+    let mut values = Vec::with_capacity(n);
+    for i in 0..n {
+        let item = unsafe { *items(p).add(i) };
+        values.push(if item.is_null() {
+            Object::None
+        } else {
+            unsafe { crate::object::take_object(item) }
+        });
+    }
+    unsafe { put_by(p) };
+    Some(Object::new_tuple(values))
+}
+
+/// Whether the list `p` has no list of the VM's behind it.
+#[inline]
+pub(crate) unsafe fn is_bare_list(p: *mut PyObject) -> bool {
+    let pre = unsafe { &*prefix_of(p) };
+    matches!(pre.obj, Object::None)
+        && pre.inst.is_none()
+        && std::ptr::eq(unsafe { (*p).ob_type }, types::PyList_Type.as_ptr())
+}
+
+/// A list of `n` references to `None`.
+pub(crate) fn new_list(n: usize) -> *mut PyObject {
+    let spare = SPARE_LISTS.try_borrow_mut().ok().and_then(|mut s| s.pop());
+    let p = match spare {
+        Some(p) => p as *mut PyObject,
+        None => mirror::alloc_bare(
+            std::mem::size_of::<layout::PyListObject>(),
+            types::PyList_Type.as_ptr(),
+        ),
+    };
+    unsafe {
+        (*p).ob_refcnt = 1;
+        if n > 0 {
+            let slots = mirror::list_reserve(p, n);
+            for i in 0..n {
+                *slots.add(i) = crate::singletons::none_ptr();
+            }
+        }
+        (*(p as *mut layout::PyVarObject)).ob_size = n as PySsizeT;
+    }
+    p
+}
+
+/// Release the list `p` that no one refers to any more, whose items are the
+/// caller's now if `emptied`. False, with nothing done, if it isn't a bare
+/// one.
+unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
+    let pre = unsafe { prefix_of(p) };
+    if !unsafe { is_bare_list(p) }
+        || unsafe { (*pre).destructor.is_some() || !(*pre).user_data.is_null() }
+    {
+        return false;
+    }
+    let lo = p as *mut layout::PyListObject;
+    if !emptied {
+        // (C may have stored into the buffer, or shortened the list, with
+        // no call to us.)
+        loop {
+            let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size };
+            if n <= 0 {
+                break;
+            }
+            unsafe {
+                (*(p as *mut layout::PyVarObject)).ob_size = n - 1;
+                let item = *(*lo).ob_item.add(n as usize - 1);
+                if !item.is_null() {
+                    crate::object::Py_DecRef(item);
+                }
+            }
+        }
+    }
+    unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
+    if unsafe { (*pre).aux_size } <= SLOTS_KEPT * std::mem::size_of::<*mut PyObject>() {
+        if let Ok(mut s) = SPARE_LISTS.try_borrow_mut() {
+            if s.len() < SPARES_KEPT {
+                s.push(p as usize);
+                return true;
+            }
+        }
+    }
+    unsafe { mirror::free_mirror(p) };
+    true
+}
+
+/// [`release`] for a list.
+///
+/// # Safety
+/// As for [`release`].
+pub(crate) unsafe fn release_list(p: *mut PyObject) -> bool {
+    unsafe { end_list(p, false) }
+}
+
+/// [`take`] for a list.
+///
+/// # Safety
+/// As for [`release`].
+pub(crate) unsafe fn take_list(p: *mut PyObject) -> Option<Object> {
+    if !unsafe { is_bare_list(p) } {
+        return None;
+    }
+    let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;
+    let slots = unsafe { (*(p as *mut layout::PyListObject)).ob_item };
+    // (A list that holds itself has a reference more than the caller's.)
+    let mut values = Vec::with_capacity(n);
+    for i in 0..n {
+        let item = unsafe { *slots.add(i) };
+        values.push(if item.is_null() {
+            Object::None
+        } else {
+            unsafe { crate::object::take_object(item) }
+        });
+    }
+    unsafe { end_list(p, true) };
+    Some(Object::new_list(values))
+}

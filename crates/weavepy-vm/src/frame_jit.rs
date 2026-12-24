@@ -3659,7 +3659,7 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
         }
         if s.method_first.load(std::sync::atomic::Ordering::Relaxed) {
             let at = (*st).stack.add(s.slot as usize);
-            if matches!(&*at, Object::Instance(_)) {
+            if matches!(&*at, Object::Instance(_) | Object::Foreign(_)) {
                 if ext_operands(st, at, 1) {
                     let op = HereOp::ExtBinary(s.arg);
                     return ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op);
@@ -3707,7 +3707,10 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
     // SAFETY: as `h_binop_site`'s.
     unsafe {
         if !s.direct.is_null() {
-            let left = matches!(&*(*st).stack.add(s.slot as usize), Object::Instance(_));
+            let left = matches!(
+                &*(*st).stack.add(s.slot as usize),
+                Object::Instance(_) | Object::Foreign(_)
+            );
             // An extension type's operand: its C slot, called here.
             if ext_operands(st, (*st).stack.add(s.slot as usize), 2) {
                 if left {
@@ -3936,6 +3939,24 @@ unsafe extern "C" fn h_binop_num(st: *mut State, site: *const BinopSite) -> u32 
     }
 }
 
+/// `COMPARE_OP` at a `site` whose answers aren't all `bool`s (two arrays'):
+/// `0` with the answer in the site's slot, or a status as
+/// [`h_binop_site`]'s.
+unsafe extern "C" fn h_compare_object(st: *mut State, site: *const BinopSite) -> u32 {
+    // SAFETY: as `h_binop_site`'s.
+    unsafe {
+        let s = &*site;
+        if !s.copies.is_empty() {
+            h_copies(st, s.copies.as_ptr(), s.copies.len() as u64);
+        }
+        if s.direct.is_null() || (*st).sw.is_null() {
+            return left(st, s.pc, s.last, s.slot as usize + 2);
+        }
+        let op = HereOp::ExtCompare(s.arg);
+        ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op)
+    }
+}
+
 /// `COMPARE_OP` at `site` through [`h_compare_bool`], then a plain
 /// instance's comparison method (see
 /// `Interpreter::compare_instance_dunder`): a warm pure leaf evaluated in
@@ -3964,18 +3985,22 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
         let kind: CompareKind = std::mem::transmute((s.arg & !COMPARE_OP_TO_BOOL_FLAG) as u8);
         // An instance's own method first, where the site has seen
         // instances (no plain shape answers for one that has a method).
-        if s.dunder && matches!(&*at, Object::Instance(_)) {
+        if matches!(&*at, Object::Foreign(_)) || s.dunder && matches!(&*at, Object::Instance(_)) {
             // An extension type's instance: its C slot, called here.
             if !s.direct.is_null() && ext_operands(st, at, 1) {
                 let op = HereOp::ExtCompare(s.arg);
                 let r = ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op);
-                return match &*at {
-                    _ if r != 0 => r,
-                    Object::Bool(b) => answered(*b),
-                    // (An answer that is no `bool`, an array's: the core
-                    // loop goes on with it.)
-                    _ => left(st, s.pc + 1, s.pc, s.slot as usize + 1),
-                };
+                if r != 0 {
+                    return r;
+                }
+                if let Object::Bool(b) = &*at {
+                    return answered(*b);
+                }
+                // (An answer that is no `bool`, an array's: the core loop
+                // goes on with it, and a later compile keeps it as the
+                // object it is, see `h_compare_object`.)
+                crate::object_compare_note(&*s.code, s.pc as usize);
+                return left(st, s.pc + 1, s.pc, s.slot as usize + 1);
             }
             if let Some(f) = Interpreter::compare_instance_dunder(&*at, &*at.add(1), kind) {
                 // (The site's method, for a later compile to lower in line.)
@@ -4138,6 +4163,10 @@ enum HereOp {
     ExtUnary(u32),
     /// `len()` of one, its truth or the like.
     ExtOne(crate::ExtOne),
+    /// `float()` of an object of an extension's own.
+    ToFloat,
+    /// `int()` of one.
+    ToInt,
 }
 
 impl HereOp {
@@ -4158,17 +4187,25 @@ impl HereOp {
             }
             HereOp::ExtUnary(arg) => 52 + (arg as usize & 3),
             HereOp::ExtOne(which) => 56 + which as usize,
+            HereOp::ToFloat => 62,
+            HereOp::ToInt => 63,
         }
     }
 }
 
 /// Whether the operands `n` up from the slot `at` have an extension type's
-/// instance among them, at a site whose method may run here (the switch
-/// present).
+/// instance among them, or an object of an extension's own, at a site whose
+/// method may run here (the switch present).
 #[inline(always)]
 unsafe fn ext_operands(st: *const State, at: *const Object, n: usize) -> bool {
     // SAFETY: the caller's live state and operands.
-    unsafe { !(*st).sw.is_null() && (0..n).any(|k| Interpreter::is_ext(&*at.add(k))) }
+    unsafe {
+        !(*st).sw.is_null()
+            && (0..n).any(|k| {
+                let o = &*at.add(k);
+                Interpreter::is_ext(o) || matches!(o, Object::Foreign(_))
+            })
+    }
 }
 
 /// The operator `op` of the one or two (`n`) operands from `slot` up, an
@@ -4256,6 +4293,16 @@ fn op_builtin(op: HereOp) -> *const crate::object::BuiltinFn {
                 })
             }));
         }
+        fns.push(BuiltinFn::new("float", |a| {
+            let interp = interp()?;
+            let globals = interp.builtins.clone();
+            interp.do_float_call(a, &globals)
+        }));
+        fns.push(BuiltinFn::new("int", |a| {
+            let interp = interp()?;
+            let globals = interp.builtins.clone();
+            interp.do_int_call(a, &globals)
+        }));
         fns
     });
     &raw const fns[op.index()]
@@ -4785,6 +4832,10 @@ unsafe extern "C" fn h_for_iter_inst(
         if let Object::Instance(inst) = &*it {
             // (An extension type's iterator is none of these.)
             if inst.c_body.is_set() && inst.native.get().is_none() && !(*st).sw.is_null() {
+                return for_iter_lane(&mut *st, it, pc);
+            }
+            // (Nor is one over an extension type's array.)
+            if !(*st).sw.is_null() && crate::ext_seqiter(inst) {
                 return for_iter_lane(&mut *st, it, pc);
             }
             // An array's iterator: its next item read off the buffer.
@@ -16065,6 +16116,20 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
     unsafe {
         let s = &mut *site;
         let top = (*st).stack.add(s.len as usize - 1);
+        // A method of an object of an extension's own (`x.item()`).
+        if let Object::Foreign(soul) = &*top {
+            let code = &*s.code;
+            let found = code
+                .instructions
+                .get(s.pc as usize)
+                .and_then(|i| Interpreter::foreign_member(soul, code, i.arg));
+            if let Some((b, true)) = found {
+                let recv = top.read();
+                top.write(Object::Builtin(b));
+                (*st).stack.add(s.len as usize).write(recv);
+                return 0;
+            }
+        }
         // A name the class's pure-leaf `__getattr__` answered at its
         // version (`w.count(x)` of a wrapper delegating to its target),
         // ahead of the lanes that can't answer it: only the instance's own
@@ -17819,6 +17884,22 @@ unsafe fn class_descr_leaf_read(
 unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: bool) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
+        // An attribute of an object of an extension's own (`a.dtype.kind`):
+        // its C getter, called here.
+        if let Object::Foreign(soul) = &*at {
+            let code = &*site.code;
+            let found = code
+                .instructions
+                .get(site.pc as usize)
+                .filter(|i| i.op == OpCode::LoadAttr)
+                .and_then(|i| Interpreter::foreign_member(soul, code, i.arg));
+            if let Some((g, false)) = found {
+                let r = native_getter_call(st, site, at, local, g);
+                if r != CALL_DECLINED {
+                    return r;
+                }
+            }
+        }
         // An exact container's method read as a value (`j2lenget =
         // j2len.get` in `difflib`'s inner loop): the site's memo, ahead of
         // the checks below, none of which such a receiver meets.
@@ -25649,6 +25730,30 @@ unsafe fn number_text_here(st: &mut State, pc: usize, start: usize, lenu: usize)
         let base = st.stack.add(start);
         if lenu != start + 3 || !matches!(&*base.add(1), Object::Unbound) {
             return None;
+        }
+        // (An array's or a library's own number: its C slot, called here.)
+        if let (Object::Type(t), Object::Foreign(_)) = (&*base, &*base.add(2)) {
+            let bt = crate::builtin_types::builtin_types();
+            let op = if Rc::ptr_eq(t, &bt.float_) {
+                HereOp::ToFloat
+            } else if Rc::ptr_eq(t, &bt.int_) {
+                HereOp::ToInt
+            } else {
+                return None;
+            };
+            if st.sw.is_null() {
+                return None;
+            }
+            // (`[float, NULL, x]` becomes `[float, x]`.)
+            base.add(1).write(base.add(2).read());
+            return Some(native_body_here(
+                st,
+                pc,
+                start,
+                start + 2,
+                op_builtin(op),
+                false,
+            ));
         }
         let (Object::Type(t), Object::Str(text)) = (&*base, &*base.add(2)) else {
             return None;
@@ -42731,6 +42836,22 @@ impl<'a> Lower<'a> {
             && !self.vs.iter().all(|i| matches!(i, Item::Mem(_)))
         {
             self.flush();
+        }
+        // An array's comparison is an array.
+        if !self.inlining()
+            && arg & COMPARE_OP_TO_BOOL_FLAG == 0
+            && crate::object_compare_site(self.ext, pc)
+            && self.vs.iter().all(|i| matches!(i, Item::Mem(_)))
+        {
+            let slot = self.depth;
+            let c = self.operand_site(pc, arg, ai, bi, true);
+            let r = self
+                .call(h_compare_object as *const () as usize, &[self.st, c], true)
+                .expect("returns");
+            self.after_helper(r);
+            self.push(Item::Mem(slot));
+            self.set_last(pc);
+            return true;
         }
         // A site the core loop has run on natively served operands: through
         // the helper (see `binary`).

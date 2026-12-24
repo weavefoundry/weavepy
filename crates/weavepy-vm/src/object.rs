@@ -3745,6 +3745,12 @@ impl FrozenSetObj {
         }
     }
 
+    /// Add `key`, before any program has seen the set.
+    pub fn insert(&mut self, key: DictKey) {
+        self.hash = crate::sync::CachedHash::new(None);
+        self.data.insert(key);
+    }
+
     /// The cached hash, if it has already been computed.
     pub fn cached_hash(&self) -> Option<i64> {
         self.hash.get()

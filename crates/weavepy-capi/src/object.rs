@@ -164,8 +164,8 @@ impl ExcFields {
 // proxied into the VM as [`weavepy_vm::object::Object::Foreign`].
 // ---------------------------------------------------------------------------
 
+use crate::lock::GilMutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 static MINTED: crate::ptrset::PtrBits = crate::ptrset::PtrBits::new();
 
@@ -176,7 +176,7 @@ static MINTED: crate::ptrset::PtrBits = crate::ptrset::PtrBits::new();
 // reference each foreign pointer. If `free_box` frees a foreign box while its
 // soul count is still > 0, some path over-decref'd the C refcount and the VM
 // still holds a dangling proxy — the merge UAF. Gated on an env var.
-static SOULS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static SOULS: GilMutex<Option<HashMap<usize, u32>>> = GilMutex::new(None);
 
 pub fn track_souls_enabled() -> bool {
     use std::sync::OnceLock;
@@ -587,14 +587,14 @@ struct GetSetDescrBox {
 /// One immortal faithful box per harvested getset descriptor, keyed by
 /// the property's `Rc` identity. Descriptors live exactly as long as
 /// their (immortal, readied) owning class, so the boxes are immortal too.
-static GETSET_DESCR_BOXES: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
-    std::sync::Mutex::new(None);
+static GETSET_DESCR_BOXES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
+    crate::lock::GilMutex::new(None);
 
 /// Box pointer → the VM `Object::Property` it stands for, consulted by
 /// [`clone_object`] (the faithful layout carries no Rust payload).
-static GETSET_DESCR_PAYLOAD: std::sync::Mutex<
+static GETSET_DESCR_PAYLOAD: crate::lock::GilMutex<
     Option<weavepy_vm::fasthash::FxHashMap<usize, Object>>,
-> = std::sync::Mutex::new(None);
+> = crate::lock::GilMutex::new(None);
 /// Whether [`GETSET_DESCR_PAYLOAD`] has ever had an entry.
 static GETSET_DESCR_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -690,8 +690,8 @@ pub(crate) fn getset_live_doc(prop: &Object) -> Option<String> {
 /// the `Object::Property` arm of [`into_owned`]). Unlike [`MODULE_BOXES`]
 /// these are ordinary refcounted boxes; [`free_box`] evicts the entry
 /// when the box is released, so the map only ever holds live pointers.
-static PROPERTY_BOXES: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
-    std::sync::Mutex::new(None);
+static PROPERTY_BOXES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
+    crate::lock::GilMutex::new(None);
 
 /// Live canonical box for property identity `key`, as a fresh reference
 /// (matching the mint path's "+1" contract); `None` when uncached.
@@ -725,8 +725,8 @@ fn evict_property_box(key: usize, p: *mut PyObject) {
 /// identity (see the `Object::Module` arm of [`into_owned`]). The map
 /// holds the boxes for the process lifetime — exactly the lifetime of
 /// the modules themselves.
-static MODULE_BOXES: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
-    std::sync::Mutex::new(None);
+static MODULE_BOXES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
+    crate::lock::GilMutex::new(None);
 
 fn stable_module_box(m: &weavepy_vm::sync::Rc<weavepy_vm::object::PyModule>) -> *mut PyObject {
     let key = weavepy_vm::sync::Rc::as_ptr(m) as usize;
@@ -1221,6 +1221,76 @@ pub(crate) unsafe fn own_iterator_step(p: *mut PyObject) -> Option<Object> {
     unsafe { c.peek_mut() }.and_then(weavepy_vm::object::PyIterator::pure_next)
 }
 
+/// The value of `p`, whose reference the caller gives up: what C returned.
+///
+/// A tuple or list that C has just built, and that no one else refers to, is
+/// read without the bookkeeping that would keep the two sides alike.
+///
+/// # Safety
+/// As for [`clone_object`] and [`Py_DecRef`].
+pub(crate) unsafe fn take_object(p: *mut PyObject) -> Object {
+    if p.is_null() {
+        return Object::None;
+    }
+    let count = unsafe { (*p).ob_refcnt };
+    if is_immortal_refcnt(count) {
+        return unsafe { clone_object(p) };
+    }
+    let owned = is_weavepy_owned(p);
+    if !owned && unsafe { is_own_object(p) } {
+        return unsafe { crate::foreign::adopt_foreign(p) };
+    }
+    if owned && count == 1 {
+        let ty = unsafe { (*p).ob_type };
+        if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            if let Some(v) = unsafe { crate::bare::take(p) } {
+                return v;
+            }
+        } else if std::ptr::eq(ty, crate::types::PyList_Type.as_ptr()) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            if let Some(v) = unsafe { crate::bare::take_list(p) } {
+                return v;
+            }
+        }
+    }
+    let value = unsafe { clone_object(p) };
+    unsafe { Py_DecRef(p) };
+    value
+}
+
+/// Whether `p`, which isn't the VM's, is an object that an extension made
+/// for itself and none of the bridge's static objects, as [`clone_object`]
+/// tells it.
+#[inline]
+pub(crate) unsafe fn is_own_object(p: *mut PyObject) -> bool {
+    let ty = unsafe { (*p).ob_type };
+    let plain = unsafe { is_plain_instance(ty) };
+    plain
+        && crate::types::type_flags(ty).0 & crate::types::tyflag::FAITHFUL == 0
+        && !std::ptr::eq(p, crate::singletons::_Py_NoneStruct.as_ptr())
+        && !std::ptr::eq(p, crate::singletons::_Py_NotImplementedStruct.as_ptr())
+        && !std::ptr::eq(p, crate::singletons::_Py_EllipsisObject.as_ptr())
+        && !std::ptr::eq(p, crate::singletons::_Py_TrueStruct.as_ptr())
+        && !std::ptr::eq(p, crate::singletons::_Py_FalseStruct.as_ptr())
+}
+
+/// Whether an object of type `ty` can be neither a type (whose own type says
+/// so in its flags, and is at least as large), an `int` nor a code object.
+#[inline]
+unsafe fn is_plain_instance(ty: *mut crate::types::PyTypeObject) -> bool {
+    !ty.is_null()
+        && unsafe {
+            (*ty).tp_flags & crate::layout::tpflags::TYPE_SUBCLASS == 0
+                && ((*ty).tp_basicsize as usize)
+                    < std::mem::size_of::<crate::layout::PyTypeObjectFull>()
+        }
+        && !std::ptr::eq(ty, crate::types::PyLong_Type.as_ptr())
+        && !std::ptr::eq(ty, crate::code_obj::PyCode_Type.as_ptr())
+}
+
 /// Clone the wrapped [`Object`] out of a box. The C-side reference
 /// count is unchanged; the returned [`Object`] participates in the
 /// usual `Rc`-driven sharing on the Rust side.
@@ -1311,6 +1381,12 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
             return o;
         }
     } else {
+        // An extension's own object. What the rest of this asks is whether
+        // it's a type, an `int` whose digits C wrote or a code object, and
+        // its type rules those out.
+        if unsafe { is_plain_instance(head.ob_type) } {
+            return unsafe { crate::foreign::wrap_foreign(p) };
+        }
         // PyTypeObject extends PyObject; resolve any WeavePy-owned type box
         // (static, heap, or readied) back to its bridged `Object::Type`.
         // (A type is never in the minted set.)
@@ -1594,12 +1670,24 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
         use crate::types::tyflag;
         let ty = unsafe { (*p).ob_type };
         if crate::mirror::is_leaf_type(ty) {
+            if unsafe { crate::mirror::is_scalar_pinned(p) } {
+                crate::containers::invalidate_borrowed_cache(p);
+                crate::argparse::drop_tethered(p);
+                return;
+            }
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
-            if !unsafe { crate::mirror::is_scalar_pinned(p) } {
+            if !(crate::scalars::is_number_type(ty) && unsafe { crate::scalars::keep(p) }) {
                 unsafe { crate::mirror::free_mirror(p) };
             }
             return;
+        }
+        if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            if unsafe { crate::bare::release(p) } {
+                return;
+            }
         }
         let flags = crate::types::type_flags(ty).0;
         if flags & tyflag::FAITHFUL != 0 {
@@ -1613,7 +1701,7 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
             if std::ptr::eq(ty, crate::types::PyList_Type.as_ptr())
-                && unsafe { crate::parked::park_list(p) }
+                && unsafe { crate::bare::release_list(p) || crate::parked::park_list(p) }
             {
                 return;
             }
@@ -1637,6 +1725,20 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
                 return;
             }
         }
+    }
+    // An extension's own object goes to its type's `tp_dealloc`.
+    if !is_weavepy_owned(p)
+        && !crate::mirror::watch_enabled()
+        && !freebox_trace_enabled()
+        && !track_souls_enabled()
+        && unsafe { is_plain_instance((*p).ob_type) }
+    {
+        crate::containers::invalidate_borrowed_cache(p);
+        crate::argparse::drop_tethered(p);
+        if let Some(dealloc) = unsafe { (*(*p).ob_type).tp_dealloc } {
+            unsafe { dealloc(p) };
+        }
+        return;
     }
     if crate::mirror::is_watched(p as usize) {
         eprintln!("[WATCH] FREE-BOX 0x{:x} type={}", p as usize, unsafe {

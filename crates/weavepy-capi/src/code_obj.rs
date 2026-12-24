@@ -272,11 +272,12 @@ pub(crate) unsafe fn native_code_object(p: *mut PyObject) -> Option<weavepy_vm::
 /// `Rc<CodeObject>` address → facade pointer (facades are immortal:
 /// the payload map below pins the VM object, and the boxed struct is
 /// never freed — code objects that cross are module-lifetime).
-static VM_CODE_FACADES: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+static VM_CODE_FACADES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
+    crate::lock::GilMutex::new(None);
 /// Facade pointer → the original VM `Object::Code`.
-static VM_CODE_PAYLOAD: Mutex<
+static VM_CODE_PAYLOAD: crate::lock::GilMutex<
     Option<std::collections::HashMap<usize, weavepy_vm::object::Object>>,
-> = Mutex::new(None);
+> = crate::lock::GilMutex::new(None);
 
 /// Mint (or fetch) the faithful facade for a VM code object crossing
 /// into C. Returns a borrowed pointer; the caller increfs per its

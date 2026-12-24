@@ -916,8 +916,9 @@ static TYPE_REGISTRY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// `datetime`-named classes are excluded: their resolution runs through
 /// [`crate::datetime_api::faithful_type_for_class`], which mints shells
 /// and wires bridges outside the generation counter's view.
-static NEG_TYPE_PTR_CACHE: Mutex<Option<weavepy_vm::fasthash::FxHashMap<usize, u64>>> =
-    Mutex::new(None);
+static NEG_TYPE_PTR_CACHE: crate::lock::GilMutex<
+    Option<weavepy_vm::fasthash::FxHashMap<usize, u64>>,
+> = crate::lock::GilMutex::new(None);
 
 /// Note a registry event that could change [`find_type_ptr`] results:
 /// invalidate the negative cache and advance the generation.

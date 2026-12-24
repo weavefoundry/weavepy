@@ -17,9 +17,9 @@
 //! A dict's mirror is cheap, but the boxes C borrows from it
 //! (`PyDict_GetItem`, `PyDict_Next`) belong to it, and are parked with it.
 
+use crate::lock::GilMutex;
 use std::collections::hash_map::Entry as MapEntry;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use weavepy_vm::fasthash::FxHashMap;
 use weavepy_vm::object::{DictData, Object};
@@ -31,8 +31,8 @@ use crate::object::{is_weavepy_owned, PyObject};
 /// How many mirrors are kept.
 const SLOTS: usize = 256;
 /// How many boxes one may hold, and all of them together.
-const MOST_OF_ONE: usize = 4096;
-const MOST_OF_ALL: usize = 16 * 1024;
+const MOST_OF_ONE: usize = 32 * 1024;
+const MOST_OF_ALL: usize = 64 * 1024;
 
 /// The list or dict a mirror stands for.
 enum Of {
@@ -110,7 +110,7 @@ impl Lot {
     }
 }
 
-static LOT: Mutex<Option<Lot>> = Mutex::new(None);
+static LOT: GilMutex<Option<Lot>> = GilMutex::new(None);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The lists and dicts whose mirrors were freed last. One that is here when
@@ -370,13 +370,13 @@ mod tests {
     #[test]
     fn weight_is_bounded_and_a_key_has_one_mirror() {
         let mut lot = Lot::new();
-        for key in 1..=8 {
+        for key in 1..=4 {
             lot.park(entry(key * 8, MOST_OF_ONE));
             assert!(lot.weight <= MOST_OF_ALL);
         }
         assert_eq!(lot.by_key.len(), MOST_OF_ALL / MOST_OF_ONE);
-        let gone = lot.park(entry(64, 3));
+        let gone = lot.park(entry(32, 3));
         assert_eq!(gone.len(), 1);
-        assert_eq!((gone[0].key, gone[0].weight), (64, MOST_OF_ONE));
+        assert_eq!((gone[0].key, gone[0].weight), (32, MOST_OF_ONE));
     }
 }

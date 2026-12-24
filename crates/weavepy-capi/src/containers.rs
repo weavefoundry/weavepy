@@ -5,10 +5,10 @@
 //! through the same boxing machinery as scalars. Mutating operations
 //! borrow the inner `RefCell` for the duration of the call.
 
+use crate::lock::GilMutex;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use std::sync::Mutex;
 use weavepy_vm::fasthash::FxHashMap;
 use weavepy_vm::shared_value::SharedStr;
 use weavepy_vm::sync::Rc;
@@ -37,8 +37,8 @@ use crate::object::{PyHashT, PyObject, PySsizeT};
 /// forced a full-cache scan per free, which under pandas (thousands of
 /// live entries) made every object free O(cache) and dominated entire
 /// test-suite runs (84% of CPU in `free_box`).
-static BORROWED_ITEM_CACHE: Mutex<Option<FxHashMap<usize, FxHashMap<isize, usize>>>> =
-    Mutex::new(None);
+static BORROWED_ITEM_CACHE: GilMutex<Option<FxHashMap<usize, FxHashMap<isize, usize>>>> =
+    GilMutex::new(None);
 
 /// Per-dict value-box cache (RFC 0046, wave 4). A C extension that
 /// `PyDict_New()`s a dict, stores it under a key, then `Py_DECREF`s its
@@ -68,7 +68,7 @@ static BORROWED_ITEM_CACHE: Mutex<Option<FxHashMap<usize, FxHashMap<isize, usize
 /// Process-global for the same cross-thread reasons as
 /// [`BORROWED_ITEM_CACHE`]; the box pointer is stored as `usize`.
 /// Two-level (dict → key → box) for the same O(1)-eviction reason.
-static DICT_BOX_CACHE: Mutex<Option<FxHashMap<usize, DictBoxes>>> = Mutex::new(None);
+static DICT_BOX_CACHE: GilMutex<Option<FxHashMap<usize, DictBoxes>>> = GilMutex::new(None);
 
 /// One dict's pinned boxes.
 #[derive(Default)]
@@ -399,8 +399,7 @@ fn invalidate_owner(container: *mut crate::object::PyObject) {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyList_New(size: PySsizeT) -> *mut PyObject {
-    let n = size.max(0) as usize;
-    crate::object::into_owned(Object::new_list(vec![Object::None; n]))
+    crate::bare::new_list(size.max(0) as usize)
 }
 
 #[no_mangle]
@@ -677,6 +676,13 @@ pub unsafe extern "C" fn PyTuple_New(n: PySsizeT) -> *mut PyObject {
     // scribble element 0). `clone_object` reconstructs the native tuple
     // from this inline array on read.
     let len = n.max(0) as usize;
+    if (1..=crate::bare::FEW).contains(&len) {
+        let (p, slots) = crate::bare::unfilled(len);
+        for i in 0..len {
+            unsafe { *slots.add(i) = crate::singletons::none_ptr() };
+        }
+        return p;
+    }
     crate::object::into_owned(Object::new_tuple(vec![Object::None; len]))
 }
 
@@ -1140,7 +1146,7 @@ pub unsafe extern "C" fn PyDict_DelItem(d: *mut PyObject, k: *mut PyObject) -> c
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
             let key = DictKey(unsafe { crate::object::clone_object(k) });
-            let gone = rc.borrow_mut().shift_remove(&key);
+            let gone = rc.borrow_mut().lazy_remove(&key);
             if gone.is_some() {
                 dict_forget_value(d, dict_key_id(&key.0));
                 unsafe { crate::mirror::sync_dict_ma_used(d) };
@@ -1163,7 +1169,7 @@ pub unsafe extern "C" fn PyDict_DelItemString(d: *mut PyObject, k: *const c_char
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
             let key = DictKey(Object::from_str(key));
-            let gone = rc.borrow_mut().shift_remove(&key);
+            let gone = rc.borrow_mut().lazy_remove(&key);
             if gone.is_some() {
                 dict_forget_value(d, dict_key_id(&key.0));
                 unsafe { crate::mirror::sync_dict_ma_used(d) };
@@ -1566,8 +1572,23 @@ pub unsafe extern "C" fn PySet_Add(s: *mut PyObject, item: *mut PyObject) -> c_i
         // `PyFrozenSet_New(NULL)` + `PySet_Add` (RFC 0055 WS5). The
         // payload is immutable, so rewrite the box with an extended copy.
         Object::FrozenSet(fs) => {
+            let key = DictKey(unsafe { crate::object::clone_object(item) });
+            drop(fs);
+            // One that no one else has is added to where it is.
+            if crate::object::is_weavepy_owned(s) {
+                if let Object::FrozenSet(rc) = unsafe { &mut (*crate::mirror::prefix_of(s)).obj } {
+                    if let Some(own) = Rc::get_mut(rc) {
+                        own.insert(key);
+                        unsafe { crate::mirror::sync_set_used(s) };
+                        return 0;
+                    }
+                }
+            }
+            let Object::FrozenSet(fs) = (unsafe { crate::object::clone_object(s) }) else {
+                return -1;
+            };
             let mut data: SetData = SetData::clone(&fs);
-            data.insert(DictKey(unsafe { crate::object::clone_object(item) }));
+            data.insert(key);
             unsafe {
                 crate::object::set_payload(
                     s,
@@ -1678,6 +1699,20 @@ pub unsafe extern "C" fn _WeavePy_TuplePackFromArray(
 ) -> *mut PyObject {
     if n < 0 {
         return ptr::null_mut();
+    }
+    if (1..=crate::bare::FEW as PySsizeT).contains(&n) {
+        let (p, slots) = crate::bare::unfilled(n as usize);
+        for i in 0..n as usize {
+            unsafe {
+                let mut item = *items.add(i);
+                if item.is_null() {
+                    item = crate::singletons::none_ptr();
+                }
+                crate::object::Py_IncRef(item);
+                *slots.add(i) = item;
+            }
+        }
+        return p;
     }
     let mut out = Vec::with_capacity(n as usize);
     for i in 0..n {
@@ -1796,7 +1831,7 @@ pub unsafe extern "C" fn PyDict_Pop(
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
             let key = DictKey(unsafe { crate::object::clone_object(k) });
-            let popped = rc.borrow_mut().shift_remove(&key);
+            let popped = rc.borrow_mut().lazy_remove(&key);
             match popped {
                 Some(v) => {
                     unsafe { crate::mirror::sync_dict_ma_used(d) };
@@ -1877,7 +1912,7 @@ pub unsafe extern "C" fn _PyDict_Pop(
     match unsafe { crate::object::clone_object(d) } {
         Object::Dict(rc) => {
             let key = DictKey(unsafe { crate::object::clone_object(k) });
-            let popped = rc.borrow_mut().shift_remove(&key);
+            let popped = rc.borrow_mut().lazy_remove(&key);
             match popped {
                 Some(v) => {
                     unsafe { crate::mirror::sync_dict_ma_used(d) };
@@ -2013,6 +2048,21 @@ pub unsafe extern "C" fn PySet_Clear(s: *mut PyObject) -> c_int {
 pub unsafe extern "C" fn PySequence_Fast(o: *mut PyObject, msg: *const c_char) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    let ty = unsafe { (*o).ob_type };
+    if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr())
+        || (std::ptr::eq(ty, crate::types::PyList_Type.as_ptr())
+            && crate::object::is_weavepy_owned(o)
+            && unsafe {
+                crate::bare::is_bare_list(o)
+                    || ((*crate::mirror::prefix_of(o)).list_synced
+                        && crate::mirror::list_watched(o))
+            })
+    {
+        // (A list of C's own has nothing to be kept in agreement with, and
+        // one that was passed here before is being watched already.)
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::List(_) | Object::Tuple(_) => unsafe {

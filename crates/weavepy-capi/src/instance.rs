@@ -282,9 +282,23 @@ fn attach_body(inst: &Rc<PyInstance>, ty: *mut PyTypeObject, body_bytes: usize) 
 /// reference to is lent as it is: nothing has to pin it, since it outlives
 /// the call. Any other value
 /// crosses as [`crate::object::into_owned`] has it.
+///
+/// An object of an extension's own has a reference more for the length of
+/// the call: C may change in place what has only one, and any number of the
+/// VM's values share the one that they have.
 pub(crate) struct Lent<'a> {
     ptr: *mut PyObject,
-    unpinned: Option<&'a Rc<PyInstance>>,
+    held: Held<'a>,
+}
+
+/// What a [`Lent`] pointer needs at the end of the call.
+enum Held<'a> {
+    /// Its reference released.
+    Owned,
+    /// The instance pinned, if C kept a reference to it.
+    Unpinned(&'a Rc<PyInstance>),
+    /// Its reference taken back.
+    Foreign,
 }
 
 impl<'a> Lent<'a> {
@@ -298,14 +312,21 @@ impl<'a> Lent<'a> {
                     head.ob_refcnt = 1;
                     return Self {
                         ptr,
-                        unpinned: Some(inst),
+                        held: Held::Unpinned(inst),
                     };
                 }
             }
+        } else if let Object::Foreign(soul) = value {
+            let ptr = soul.ptr as *mut PyObject;
+            unsafe { crate::object::Py_IncRef(ptr) };
+            return Self {
+                ptr,
+                held: Held::Foreign,
+            };
         }
         Self {
             ptr: crate::object::into_owned(value.clone()),
-            unpinned: None,
+            held: Held::Owned,
         }
     }
 
@@ -318,16 +339,16 @@ impl<'a> Lent<'a> {
     /// rather than `Py_DecRef`.
     pub(crate) fn into_raw(self) -> (*mut PyObject, bool) {
         let lent = std::mem::ManuallyDrop::new(self);
-        (lent.ptr, lent.unpinned.is_some())
+        (lent.ptr, matches!(lent.held, Held::Unpinned(_)))
     }
 
     /// Release `ptr`, which was lent unpinned for `value`.
     pub(crate) fn give_back(ptr: *mut PyObject, value: &'a Object) {
-        let unpinned = match value {
-            Object::Instance(inst) => Some(inst),
-            _ => None,
+        let held = match value {
+            Object::Instance(inst) => Held::Unpinned(inst),
+            _ => Held::Owned,
         };
-        drop(Self { ptr, unpinned });
+        drop(Self { ptr, held });
     }
 }
 
@@ -339,9 +360,22 @@ fn is_inline(head: &PyObject) -> bool {
 impl Drop for Lent<'_> {
     #[inline]
     fn drop(&mut self) {
-        let Some(inst) = self.unpinned else {
-            unsafe { crate::object::Py_DecRef(self.ptr) };
-            return;
+        let inst = match self.held {
+            Held::Unpinned(inst) => inst,
+            Held::Foreign => {
+                // (The value has one still.)
+                let head = unsafe { &mut *self.ptr };
+                if head.ob_refcnt > 1 && !crate::object::is_immortal_refcnt(head.ob_refcnt) {
+                    head.ob_refcnt -= 1;
+                } else {
+                    unsafe { crate::object::Py_DecRef(self.ptr) };
+                }
+                return;
+            }
+            Held::Owned => {
+                unsafe { crate::object::Py_DecRef(self.ptr) };
+                return;
+            }
         };
         let head = unsafe { &mut *self.ptr };
         head.ob_refcnt -= 1;

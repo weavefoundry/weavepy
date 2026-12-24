@@ -10600,9 +10600,12 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // C `PyTypeObject`. When the extension's type is bridged the
         // foreign `get_type` hook yields an `Object::Type`; otherwise we
         // report the base `object` (RFC 0046, wave 4).
-        Object::Foreign(s) => match crate::foreign::get_type(s) {
-            Object::Type(t) => t,
-            _ => bt.object_.clone(),
+        Object::Foreign(s) => match crate::foreign::class(s) {
+            Some(t) => t.clone(),
+            None => match crate::foreign::get_type(s) {
+                Object::Type(t) => t,
+                _ => bt.object_.clone(),
+            },
         },
     }
 }

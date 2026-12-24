@@ -11621,6 +11621,41 @@ branch and pull request.
     instructions a round, and the suite's `go` 0.95.
   - An old fault is fixed: a finalizer that fell due as such a call returned
     could leave the interpreter at a position in the wrong function.
+  - Batch 146 (2026-12-24) is about C extensions. Figures are nanoseconds an
+    item in a list of 16,000, then instructions an operation in the
+    container, with CPython 3.14's in parentheses.
+  - The C API's operations on lists, sequences, strings, and dictionaries
+    took time in proportion to the container's size, so a C loop over one
+    was quadratic: `PyList_Append` goes from 54,811 ns to 80,
+    `PyList_SetItem` from 110,383 to 70, `PySequence_GetItem` from 108,518
+    to 86, `PyObject_SetItem` from 501,445 to 201, `PyDict_DelItem` from
+    38,481 to 170, `PySet_Add` to a new `frozenset` from 60,464 to 113,
+    `PyUnicode_ReadChar` from 974 to 9, `PyUnicode_Append` from 8,313 to
+    43, and `PyBytes_Concat` from 3,782 to 25. A list of 16,000 items
+    crosses to C in 69 microseconds where it took 1,384.
+  - The numbers that cross to C come from a pool, and the tuples and lists
+    that C builds or takes its arguments in are blocks of pointers with no
+    value of the VM's behind them until something asks for one: a tuple
+    made in C 6,380 to 2,909 (959), a list 5,839 to 3,355 (1,015), a list
+    of appends 13,110 to 4,518 (1,587).
+  - An array library's scalar (`np.float64`) stays in compiled code: its
+    operators, comparisons, attributes, and methods are its C slots called
+    in place, and so is `float()` or `int()` of it. With an extension shaped
+    as numpy is, `a * 2.0` of a scalar goes from 6,115 to 2,081 (550),
+    `f < g` from 2,634 to 1,099 (386), `f.item()` from 4,533 to 1,416 (542),
+    `float(f)` from 4,806 to 1,479 (515), and `total += a[3]` from 9,016 to
+    4,347 (849).
+  - `a + b` of two such arrays goes from 24,489 to 5,638 (1,185) and
+    `a < b` from 24,770 to 5,727 (1,293). A comparison whose answer is an
+    array stays in compiled code; a context variable that has no value in
+    the current context, which numpy looks up for each array it makes, is
+    looked up once; and `PyObject_CallFunctionObjArgs` and its relatives
+    pass their arguments on the stack.
+  - Old faults are fixed: `str()` of an extension's object whose type has a
+    `tp_repr` and no `tp_str` ran out of stack, and the error for setting an
+    attribute that such an object doesn't have called its type `object`.
+  - `crates/weavepy-capi/tests/capi_values.rs` covers all of it, with
+    drivers that pass on CPython 3.14.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
