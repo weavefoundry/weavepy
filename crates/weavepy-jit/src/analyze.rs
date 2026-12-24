@@ -31,7 +31,7 @@ use crate::ir::{
     CompSavedMeta, CtorFieldSrc, GlobalGuard, IntRound, IterLane, IterLoopMeta, ListLoopMeta,
     MathFunc, MathGuardMeta, MethodRet, MethodSiteMeta, MethodSpanMeta, OsrEntry, PureFn,
     RangeLoopMeta, RangeStep, ResolvedGlobal, SliceOrigin, StrMethod, TBlock, TFunc, TOp, TStmt,
-    TTerm, MAX_ZIP, UNBOX_FLOAT_ARITH, UNBOX_FLOAT_CMP, UNBOX_FLOAT_EXACT,
+    TTerm, Turns, MAX_ZIP, UNBOX_FLOAT_ARITH, UNBOX_FLOAT_CMP, UNBOX_FLOAT_EXACT,
 };
 use crate::value::JitType;
 
@@ -365,6 +365,10 @@ pub enum JitVerdict {
     /// the retry budget is exhausted, and is then terminal like any
     /// `UnsupportedOpcode`.
     CalleeEscapes(u32),
+    /// A local that held a character (see [`JitType::Char`]) is given
+    /// something else too: it holds the string from then on. Consumed by
+    /// the analyzer's retries, like [`Self::CalleeEscapes`].
+    CharLocal(u32),
 }
 
 /// A raw basic block over the original instruction indices.
@@ -397,6 +401,14 @@ struct Plan {
     /// The fused `STORE_FAST` pc directly after each `FOR_ITER` → its
     /// slot. The `ForRange` terminator performs this store.
     fused_store: HashMap<usize, u32>,
+    /// The stores of a loop over a constant tuple (see [`const_table`]):
+    /// their pcs → the slot the step leaves its index in, the table of
+    /// [`Self::tables`] the variable's value comes from, and its lane.
+    table_store: HashMap<usize, (u32, u32, JitType)>,
+    tables: Vec<std::sync::Arc<[u64]>>,
+    /// Such a loop's `GET_ITER` → its two slots and how many items it
+    /// steps.
+    table_iter: HashMap<usize, (u32, u32, i64)>,
     /// `LOAD_GLOBAL` name index → resolution (resolved once up front so
     /// the inference fixpoint doesn't re-query the embedder).
     globals: HashMap<u32, ResolvedGlobal>,
@@ -421,6 +433,8 @@ struct Plan {
     /// RFC 0073 WS1 — recognized inlined-comprehension loops, keyed
     /// by their `FOR_ITER` pc.
     comp_headers: HashMap<usize, CompHeaderPlan>,
+    /// The comprehensions' first `FOR_ITER`s by their `GET_ITER`s.
+    comp_heads: HashMap<usize, usize>,
     /// RFC 0073 WS1 — comprehension accumulator `BUILD_LIST 0` pcs →
     /// the synthetic slot carrying the accumulator's element lane
     /// through the inference fixpoint.
@@ -486,6 +500,12 @@ struct Plan {
     /// arithmetic or a comparison, never tests against `None`, and no
     /// earlier attempt found stored on another lane.
     num_slots: HashSet<u32>,
+    /// The locals a character is stored into as a string: some other store
+    /// gives them another lane (see [`JitVerdict::CharLocal`]).
+    no_chars: HashSet<u32>,
+    /// How many of the locals are parameters, which hold strings: callers
+    /// pass them.
+    params: u32,
     /// Counted ranges whose bounds are expressions (see
     /// [`range_prefix`]): the erased `range` load's pc → its `CALL`'s
     /// pc. A side exit between them rebuilds the callee (a span like a
@@ -544,19 +564,21 @@ enum PairSrc {
 /// RFC 0073 WS1 — one recognized inlined comprehension (PEP 709
 /// shape): `GET_ITER; LOAD_FAST_AND_CLEAR t; SWAP 2; BUILD_LIST 0;
 /// SWAP 2; FOR_ITER; STORE_FAST t; …; JUMP_BACKWARD; END_FOR;
-/// POP_TOP; SWAP 2; STORE_FAST t`. The saves/restores and the
+/// POP_TOP; SWAP 2; STORE_FAST t`, with a `LOAD_FAST_AND_CLEAR` and a
+/// restoring store for each of its targets (those of all its `for`
+/// clauses, and of the comprehensions in it). The saves/restores and the
 /// iterator plumbing erase; the accumulator stays a real stack value
 /// across the loop.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct CompHeaderPlan {
-    /// The comprehension target's local slot (`t`), proven unbound at
-    /// the prologue (no store to it exists outside recognized
-    /// comprehension loops).
-    saved_slot: u32,
-    /// The `LOAD_FAST_AND_CLEAR` pc — from here the parked `Unbound`
-    /// rides the interpreter stack.
+    /// The comprehension's targets' local slots, proven unbound at the
+    /// prologue (no store to one exists outside recognized comprehension
+    /// loops).
+    saved: Vec<u32>,
+    /// The first `LOAD_FAST_AND_CLEAR` pc — from here the parked
+    /// `Unbound`s ride the interpreter stack.
     saved_from: u32,
-    /// The epilogue's restoring `STORE_FAST` pc (exclusive end).
+    /// The epilogue's last restoring `STORE_FAST` pc (exclusive end).
     saved_to: u32,
     /// The `END_FOR` pc (loop exit; body is `(header, exit)`).
     exit: usize,
@@ -604,11 +626,12 @@ impl Plan {
     /// model-to-physical depth correction for every recorded
     /// `interp_depth`.
     fn hidden_at(&self, pc: usize) -> u32 {
-        let saved = self
+        let saved: usize = self
             .comp_headers
             .values()
             .filter(|c| (c.saved_from as usize) <= pc && pc < c.saved_to as usize)
-            .count() as u32;
+            .map(|c| c.saved.len())
+            .sum();
         // The callee loads at `callee` and its `PUSH_NULL` follows; both
         // stay until the `CALL` consumes them.
         let range_callees: usize = self
@@ -617,7 +640,44 @@ impl Plan {
             .filter(|&(&callee, &call)| callee < pc && pc <= call)
             .map(|(&callee, _)| 1 + usize::from(pc > callee + 1))
             .sum();
-        self.live_iters_at(pc) + saved + range_callees as u32
+        self.live_iters_at(pc) + (saved + range_callees) as u32
+    }
+
+    /// What the comprehension whose loop is at `head` makes an item for each
+    /// of, where that's known as it starts: the numbers of a range, or a
+    /// list's items.
+    fn turns(
+        &self,
+        code: &CodeObject,
+        head: usize,
+        local_types: &[Option<JitType>],
+    ) -> Option<Turns> {
+        if !fills_once_a_turn(code, head) {
+            return None;
+        }
+        if let Some(&(cur, stop, _)) = self.headers.get(&head) {
+            let counted = self
+                .loops
+                .iter()
+                .any(|l| l.cur_slot == cur && l.step == RangeStep::Const(1));
+            return counted.then_some(Turns::Range { cur, stop });
+        }
+        let &(seq, _, _) = self.iter_headers.get(&head)?;
+        let lane = local_types.get(seq as usize).copied().flatten()?;
+        lane.is_list().then_some(Turns::List(seq))
+    }
+
+    /// The `FOR_ITER` of the loop whose `GET_ITER` is at `pc`: right after
+    /// it, or past a comprehension's start.
+    fn header_after(&self, pc: usize) -> usize {
+        self.comp_heads.get(&pc).copied().unwrap_or(pc + 1)
+    }
+
+    /// Whether the `FOR_ITER` at `pc` is a list comprehension's, of any of
+    /// its clauses: values lie under its iterator (the list it makes, at
+    /// least).
+    fn in_comp(&self, pc: usize) -> bool {
+        self.comp_headers.contains_key(&pc) || self.comp_lane_for_body(pc).is_some()
     }
 
     /// RFC 0073 WS1 — the accumulator lane slot of the innermost
@@ -1189,6 +1249,7 @@ fn analyze_impl(
     // a time when another store gives the local a different lane.
     let mut num_slots = numeric_slots(code);
     let mut backoffs = 0usize;
+    let mut no_chars: HashSet<u32> = HashSet::default();
     loop {
         if !charge_pass(code) {
             return Err(JitVerdict::ProbeMiss(OVER_BUDGET));
@@ -1205,6 +1266,7 @@ fn analyze_impl(
             &carve,
             &forest,
             &num_slots,
+            &no_chars,
             &mut in_plan,
         ) {
             // A region that only lacked live values, compiled for a request
@@ -1223,6 +1285,11 @@ fn analyze_impl(
                     eprintln!("jit numeric backoff {:?} local {}", code.name, slot);
                 }
                 backoffs += 1;
+            }
+            Err(JitVerdict::CharLocal(slot)) if no_chars.insert(slot) => {
+                if std::env::var_os("WEAVEPY_JIT_TRACE").is_some() {
+                    eprintln!("jit char backoff {:?} local {}", code.name, slot);
+                }
             }
             Err(JitVerdict::CalleeEscapes(name_idx)) => {
                 if std::env::var_os("WEAVEPY_JIT_TRACE").is_some() {
@@ -1483,6 +1550,7 @@ fn analyze_once(
     carve: &Carve,
     loops: &[LoopInfo],
     num_slots: &HashSet<u32>,
+    no_chars: &HashSet<u32>,
     in_plan: &mut bool,
 ) -> Result<TFunc, JitVerdict> {
     let n = code.instructions.len();
@@ -1502,6 +1570,11 @@ fn analyze_once(
     )
     .inspect_err(|_| *in_plan = true)?;
     plan.num_slots = num_slots.clone();
+    plan.no_chars = no_chars.clone();
+    plan.params = code.arg_count
+        + code.kwonly_count
+        + u32::from(code.has_varargs)
+        + u32::from(code.has_varkeywords);
     // Region exits: where native code would step into code that stays
     // interpreted, it hands the activation over instead (a cold exit at
     // that pc). Blocks split wherever nativeness changes.
@@ -2050,7 +2123,7 @@ fn analyze_once(
         })
         .collect();
     let mut comp_saved: Vec<CompSavedMeta> = out.comp_saved.values().copied().collect();
-    comp_saved.sort_unstable_by_key(|s| s.live_from);
+    comp_saved.sort_unstable_by_key(|s| (s.live_from, s.interp_depth));
 
     // An admitted explicit error exit has no pending call markers: emission
     // requires every operand to be a plain value (or materialized None).
@@ -2096,6 +2169,7 @@ fn analyze_once(
         entry_block,
         global_guards: plan.guards,
         range_loops,
+        tables: plan.tables,
         list_loops,
         buf_slots: ctor
             .buf_iter
@@ -2123,7 +2197,8 @@ fn analyze_once(
         },
         pc0_entry,
         comp_target_slots: {
-            let mut v: Vec<u32> = plan.comp_headers.values().map(|c| c.saved_slot).collect();
+            let saved = plan.comp_headers.values().flat_map(|c| &c.saved);
+            let mut v: Vec<u32> = saved.copied().collect();
             v.sort_unstable();
             v.dedup();
             v
@@ -2410,7 +2485,38 @@ fn plan_rewrite(
             } else {
                 exit + 1
             };
-        if let Some((shape, callee, start_pc)) = adapter_prefix(code, &plan, demote, &targets, i) {
+        // RFC 0073 WS1 — a PEP 709 inlined list comprehension: its saved
+        // targets and its iterator are erased from the model (the exits'
+        // spans put them back); the list it makes stays a real stack value
+        // across the loop. What it iterates over is before `g`, as it is
+        // before a statement's header.
+        let comp = comp_shape(ins, &targets, i, exit);
+        let g = comp.as_ref().map_or(i, |c| c.saved_from as usize);
+        // The interpreter holds a comprehension's iterator from right after
+        // the capture (its `BUILD_LIST` can deopt in that window, where the
+        // iterator sits one slot lower, with no list beneath it yet) and
+        // then across the loop proper: two spans.
+        let spans = [(g as u32, i as u32), (i as u32, iter_live_to as u32)];
+        let spans = &spans[usize::from(comp.is_none())..];
+        if let Some(mut comp) = comp {
+            comp.acc_lane_slot = n_real + plan.n_synth;
+            plan.n_synth += 1;
+            plan.nop.extend(g..i - 2);
+            plan.nop.insert(i - 1);
+            // (The store of the list itself stays, where it comes before
+            // the restores.)
+            let restores = exit + 2..=comp.saved_to as usize;
+            plan.nop.extend(
+                restores
+                    .filter(|&pc| ins[pc].op == OpCode::Swap || comp.saved.contains(&ins[pc].arg)),
+            );
+            plan.comp_acc.insert(i - 2, comp.acc_lane_slot);
+            plan.comp_heads.insert(g - 1, i);
+            plan.comp_headers.insert(i, comp);
+        }
+        if let Some((shape, callee, start_pc)) =
+            adapter_prefix(code, &plan, demote, &targets, (g, i))
+        {
             let seq_slot = n_real + plan.n_synth;
             plan.n_synth += shape.kind.lists() + 1;
             plan.adapters.insert(i, AdapterLoop { seq_slot, ..shape });
@@ -2422,22 +2528,24 @@ fn plan_rewrite(
                 });
             }
             let targets_end = i + 1 + ins[i + 1].arg as usize;
-            plan.nop.extend([callee, callee + 1, i - 2, exit]);
+            plan.nop.extend([callee, callee + 1, g - 2, exit]);
             plan.nop.extend(start_pc);
             plan.nop.extend(i + 1..=targets_end);
             if exit + 1 < n && matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
                 plan.nop.insert(exit + 1);
             }
-            plan.range_spans.insert(callee, i - 2);
-            plan.get_iter.insert(i - 1, (seq_slot, seq_slot + 1));
-            plan.list_loops.push(ListLoopMeta {
-                seq_slot,
-                idx_slot: seq_slot + 1,
-                live_from: i as u32,
-                live_to: iter_live_to as u32,
-                interp_depth: 0,
-                kind: shape.kind,
-            });
+            plan.range_spans.insert(callee, g - 2);
+            plan.get_iter.insert(g - 1, (seq_slot, seq_slot + 1));
+            for &(live_from, live_to) in spans {
+                plan.list_loops.push(ListLoopMeta {
+                    seq_slot,
+                    idx_slot: seq_slot + 1,
+                    live_from,
+                    live_to,
+                    interp_depth: 0,
+                    kind: shape.kind,
+                });
+            }
             continue;
         }
         // RFC 0074 WS3 — the tuple-target shape (`for a, b in it:`):
@@ -2445,21 +2553,21 @@ fn plan_rewrite(
         // STORE_FAST b`. The unpack and both stores erase — the
         // `ForIterPair` terminator performs them — and the header is
         // the only allowed landing point in the erased window.
-        if i >= 1
-            && matches!(ins[i - 1].op, OpCode::GetIter)
+        if g >= 1
+            && matches!(ins[g - 1].op, OpCode::GetIter)
             && i + 3 < n
             && matches!(ins[i + 1].op, OpCode::UnpackSequence)
             && ins[i + 1].arg == 2
             && matches!(ins[i + 2].op, OpCode::StoreFast)
             && matches!(ins[i + 3].op, OpCode::StoreFast)
         {
-            if targets.any_in(i.wrapping_sub(1), i + 3, i) {
+            if targets.any_in(g.wrapping_sub(1), i + 3, i) {
                 return Err(bail());
             }
             let seq_slot = n_real + plan.n_synth;
             let idx_slot = seq_slot + 1;
             plan.n_synth += 2;
-            plan.get_iter.insert(i - 1, (seq_slot, idx_slot));
+            plan.get_iter.insert(g - 1, (seq_slot, idx_slot));
             plan.nop.insert(i + 1);
             plan.nop.insert(i + 2);
             plan.nop.insert(i + 3);
@@ -2474,36 +2582,76 @@ fn plan_rewrite(
             // training only; nothing else erases):
             //   LOAD_FAST d; LOAD_ATTR items (method form); CALL 0
             //   LOAD_GLOBAL enumerate; PUSH_NULL; LOAD_FAST xs; CALL 1
-            if i >= 4
-                && matches!(ins[i - 2].op, OpCode::Call)
-                && ins[i - 2].arg == 0
-                && matches!(ins[i - 3].op, OpCode::LoadMethodAttr)
-                && matches!(ins[i - 4].op, OpCode::LoadFast)
-                && code.names.get(ins[i - 3].arg as usize).map(|n| n.as_str()) == Some("items")
+            if g >= 4
+                && matches!(ins[g - 2].op, OpCode::Call)
+                && ins[g - 2].arg == 0
+                && matches!(ins[g - 3].op, OpCode::LoadMethodAttr)
+                && matches!(ins[g - 4].op, OpCode::LoadFast)
+                && code.names.get(ins[g - 3].arg as usize).map(|n| n.as_str()) == Some("items")
             {
                 plan.pair_src
-                    .insert(i - 1, PairSrc::DictItems(ins[i - 4].arg));
-            } else if i >= 5
-                && matches!(ins[i - 2].op, OpCode::Call)
-                && ins[i - 2].arg == 1
-                && matches!(ins[i - 3].op, OpCode::LoadFast)
-                && matches!(ins[i - 4].op, OpCode::PushNull)
-                && matches!(ins[i - 5].op, OpCode::LoadGlobal)
-                && plan.globals.get(&ins[i - 5].arg) == Some(&ResolvedGlobal::EnumerateBuiltin)
+                    .insert(g - 1, PairSrc::DictItems(ins[g - 4].arg));
+            } else if g >= 5
+                && matches!(ins[g - 2].op, OpCode::Call)
+                && ins[g - 2].arg == 1
+                && matches!(ins[g - 3].op, OpCode::LoadFast)
+                && matches!(ins[g - 4].op, OpCode::PushNull)
+                && matches!(ins[g - 5].op, OpCode::LoadGlobal)
+                && plan.globals.get(&ins[g - 5].arg) == Some(&ResolvedGlobal::EnumerateBuiltin)
             {
                 plan.pair_src
-                    .insert(i - 1, PairSrc::Enumerate(ins[i - 3].arg));
-            } else if i >= 2 && matches!(ins[i - 2].op, OpCode::LoadFast) {
-                plan.pair_src.insert(i - 1, PairSrc::Local(ins[i - 2].arg));
+                    .insert(g - 1, PairSrc::Enumerate(ins[g - 3].arg));
+            } else if g >= 2 && matches!(ins[g - 2].op, OpCode::LoadFast) {
+                plan.pair_src.insert(g - 1, PairSrc::Local(ins[g - 2].arg));
             }
-            plan.list_loops.push(ListLoopMeta {
-                seq_slot,
-                idx_slot,
-                live_from: i as u32,
-                live_to: iter_live_to as u32,
-                interp_depth: 0,
-                kind: AdapterKind::List,
-            });
+            for &(live_from, live_to) in spans {
+                plan.list_loops.push(ListLoopMeta {
+                    seq_slot,
+                    idx_slot,
+                    live_from,
+                    live_to,
+                    interp_depth: 0,
+                    kind: AdapterKind::List,
+                });
+            }
+            continue;
+        }
+        if let Some(columns) = const_table(code, g, i) {
+            let first_store = i + 1 + usize::from(columns.len() > 1);
+            let last_store = first_store + columns.len() - 1;
+            if targets.any_in(g.wrapping_sub(1), last_store, i) {
+                return Err(bail());
+            }
+            let cur_slot = n_real + plan.n_synth;
+            let (stop_slot, at_slot) = (cur_slot + 1, cur_slot + 2);
+            plan.n_synth += 3;
+            plan.nop.extend([g - 2, exit]);
+            if exit + 1 < n && matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
+                plan.nop.insert(exit + 1);
+            }
+            if first_store > i + 1 {
+                plan.nop.insert(i + 1);
+            }
+            let count = columns[0].1.len() as i64;
+            plan.table_iter.insert(g - 1, (cur_slot, stop_slot, count));
+            for (k, (ty, items)) in columns.into_iter().enumerate() {
+                let table = plan.tables.len() as u32;
+                plan.tables.push(items.into());
+                plan.table_store
+                    .insert(first_store + k, (at_slot, table, ty));
+            }
+            plan.headers.insert(i, (cur_slot, stop_slot, at_slot));
+            for &(live_from, live_to) in spans {
+                plan.loops.push(RangeLoopMeta {
+                    cur_slot,
+                    stop_slot,
+                    step: RangeStep::Const(1),
+                    live_from,
+                    live_to,
+                    interp_depth: 0,
+                    items: Some(ins[g - 2].arg),
+                });
+            }
             continue;
         }
         // Fused loop-variable store.
@@ -2515,7 +2663,7 @@ fn plan_rewrite(
         // backwards: GET_ITER, CALL k, k simple args, PUSH_NULL,
         // LOAD_GLOBAL <range>.
         if let Some((callee, push_null, step, step_nop, pops)) =
-            range_prefix(code, &plan, &targets, i)
+            range_prefix(code, &plan, &targets, g)
         {
             let name = code.names[ins[callee].arg as usize].to_string();
             if !plan.guards.iter().any(|g| g.name == name) {
@@ -2537,29 +2685,32 @@ fn plan_rewrite(
             }
             plan.nop.insert(callee);
             plan.nop.insert(push_null);
-            plan.nop.insert(i - 1);
+            plan.nop.insert(g - 1);
             plan.nop.insert(exit);
             // The POP_TOP paired with END_FOR (CPython 3.13 loop-exit
             // shape) is equally dead in the compiled trace.
             if exit + 1 < n && matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
                 plan.nop.insert(exit + 1);
             }
-            plan.calls.insert(i - 2, (pops, cur_slot, stop_slot));
+            plan.calls.insert(g - 2, (pops, cur_slot, stop_slot));
             // Bounds that can leave native code (an overflow, a guard)
             // rebuild the erased `range` and its null marker there.
-            if pops == 3 || !simple_bounds(code, push_null + 1, i - 2) {
-                plan.range_spans.insert(callee, i - 2);
+            if pops == 3 || !simple_bounds(code, push_null + 1, g - 2) {
+                plan.range_spans.insert(callee, g - 2);
             }
             plan.headers.insert(i, (cur_slot, stop_slot, var_slot));
             plan.fused_store.insert(i + 1, var_slot);
-            plan.loops.push(RangeLoopMeta {
-                cur_slot,
-                stop_slot,
-                step,
-                live_from: i as u32,
-                live_to: iter_live_to as u32,
-                interp_depth: 0,
-            });
+            for &(live_from, live_to) in spans {
+                plan.loops.push(RangeLoopMeta {
+                    cur_slot,
+                    stop_slot,
+                    step,
+                    live_from,
+                    live_to,
+                    interp_depth: 0,
+                    items: None,
+                });
+            }
             continue;
         }
         // RFC 0071 WS4 — the list-loop shape: `<iterable expr>,
@@ -2570,129 +2721,32 @@ fn plan_rewrite(
         // slot. Whether the captured value is actually a pinned list
         // is decided by type inference at the `GET_ITER`; a non-list
         // disqualifies there.
-        if i >= 1 && matches!(ins[i - 1].op, OpCode::GetIter) {
+        if g >= 1 && matches!(ins[g - 1].op, OpCode::GetIter) {
             // No jump may land on the `GET_ITER` or the fused store —
             // the header itself is the only allowed landing point.
-            if targets.any_in(i.wrapping_sub(1), i + 1, i) {
+            if targets.any_in(g.wrapping_sub(1), i + 1, i) {
                 return Err(bail());
             }
             let seq_slot = n_real + plan.n_synth;
             let idx_slot = seq_slot + 1;
             plan.n_synth += 2;
-            plan.get_iter.insert(i - 1, (seq_slot, idx_slot));
+            plan.get_iter.insert(g - 1, (seq_slot, idx_slot));
             plan.nop.insert(exit);
             if exit + 1 < n && matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
                 plan.nop.insert(exit + 1);
             }
             plan.iter_headers.insert(i, (seq_slot, idx_slot, var_slot));
             plan.fused_store_iter.insert(i + 1, var_slot);
-            plan.list_loops.push(ListLoopMeta {
-                seq_slot,
-                idx_slot,
-                live_from: i as u32,
-                live_to: iter_live_to as u32,
-                interp_depth: 0,
-                kind: AdapterKind::List,
-            });
-            continue;
-        }
-        // RFC 0073 WS1 — the PEP-709 inlined single-target listcomp:
-        //   GET_ITER; LOAD_FAST_AND_CLEAR t; SWAP 2; BUILD_LIST 0;
-        //   SWAP 2; FOR_ITER; STORE_FAST t; <body>; JUMP_BACKWARD;
-        //   END_FOR; POP_ITER; SWAP 2; STORE_FAST t; JUMP_FORWARD
-        // The saved target and the iterator erase from the model
-        // (deopt spans re-insert them); the accumulator stays a real
-        // stack value across the loop. Set/dict comprehensions wait
-        // for their lanes (RFC 0073 WS2).
-        if i >= 5
-            && matches!(ins[i - 1].op, OpCode::Swap)
-            && ins[i - 1].arg == 2
-            && matches!(ins[i - 2].op, OpCode::BuildList)
-            && ins[i - 2].arg == 0
-            && matches!(ins[i - 3].op, OpCode::Swap)
-            && ins[i - 3].arg == 2
-            && matches!(ins[i - 4].op, OpCode::LoadFastAndClear)
-            && matches!(ins[i - 5].op, OpCode::GetIter)
-            && ins[i - 4].arg == var_slot
-        {
-            // Epilogue: END_FOR; POP_ITER; SWAP 2; STORE_FAST t — or,
-            // when the comprehension's value is stored straight into a
-            // local, CPython 3.14's swap-folded `END_FOR; POP_ITER;
-            // STORE_FAST r; STORE_FAST t` (the flowgraph's static-swap
-            // pass rewrote `SWAP 2; STORE_FAST t; STORE_FAST r`). In the
-            // folded shape the accumulator store stays a real
-            // instruction; only the restore erases.
-            if exit + 3 >= n
-                || !matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop)
-                || !matches!(ins[exit + 3].op, OpCode::StoreFast)
-                || ins[exit + 3].arg != var_slot
-            {
-                return Err(bail());
+            for &(live_from, live_to) in spans {
+                plan.list_loops.push(ListLoopMeta {
+                    seq_slot,
+                    idx_slot,
+                    live_from,
+                    live_to,
+                    interp_depth: 0,
+                    kind: AdapterKind::List,
+                });
             }
-            let swapped_epilogue =
-                matches!(ins[exit + 2].op, OpCode::Swap) && ins[exit + 2].arg == 2;
-            let folded_epilogue =
-                matches!(ins[exit + 2].op, OpCode::StoreFast) && ins[exit + 2].arg != var_slot;
-            if !swapped_epilogue && !folded_epilogue {
-                return Err(bail());
-            }
-            // The header is the only allowed landing point inside the
-            // prologue, and nothing may land in the erased epilogue
-            // (the `FOR_ITER`'s own exit target lands on `END_FOR`,
-            // which starts a block of pure no-ops).
-            if targets.any_in(i.wrapping_sub(5), i + 1, i)
-                || targets.any_in(exit + 1, exit + 3, usize::MAX)
-            {
-                return Err(bail());
-            }
-            let seq_slot = n_real + plan.n_synth;
-            let idx_slot = seq_slot + 1;
-            let acc_lane_slot = seq_slot + 2;
-            plan.n_synth += 3;
-            plan.get_iter.insert(i - 5, (seq_slot, idx_slot));
-            plan.nop.insert(i - 4); // LOAD_FAST_AND_CLEAR (saved span)
-            plan.nop.insert(i - 3); // SWAP burying the saved value
-            plan.nop.insert(i - 1); // SWAP burying the accumulator
-            plan.nop.insert(exit); // END_FOR
-            plan.nop.insert(exit + 1); // POP_TOP
-            if swapped_epilogue {
-                plan.nop.insert(exit + 2); // SWAP (epilogue)
-            }
-            plan.nop.insert(exit + 3); // STORE_FAST (restores Unbound)
-            plan.iter_headers.insert(i, (seq_slot, idx_slot, var_slot));
-            plan.fused_store_iter.insert(i + 1, var_slot);
-            // Two spans per comprehension loop: the interpreter holds
-            // the iterator from right after the capture — the
-            // accumulator's `BUILD_LIST` can deopt in that window,
-            // where the iterator sits one slot lower (no accumulator
-            // beneath it yet) — and then across the loop proper.
-            plan.list_loops.push(ListLoopMeta {
-                seq_slot,
-                idx_slot,
-                live_from: (i - 4) as u32,
-                live_to: i as u32,
-                interp_depth: 0,
-                kind: AdapterKind::List,
-            });
-            plan.list_loops.push(ListLoopMeta {
-                seq_slot,
-                idx_slot,
-                live_from: i as u32,
-                live_to: iter_live_to as u32,
-                interp_depth: 0,
-                kind: AdapterKind::List,
-            });
-            plan.comp_acc.insert(i - 2, acc_lane_slot);
-            plan.comp_headers.insert(
-                i,
-                CompHeaderPlan {
-                    saved_slot: var_slot,
-                    saved_from: (i - 4) as u32,
-                    saved_to: (exit + 3) as u32,
-                    exit,
-                    acc_lane_slot,
-                },
-            );
             continue;
         }
         return Err(bail());
@@ -2709,19 +2763,18 @@ fn plan_rewrite(
     // `del`ed. By induction the slot is unbound outside comprehension
     // bodies, so each save parks `Unbound` and each restore re-clears.
     if !plan.comp_headers.is_empty() {
-        let comps: Vec<(usize, CompHeaderPlan)> =
-            plan.comp_headers.iter().map(|(&h, c)| (h, *c)).collect();
+        let comps = &plan.comp_headers;
         // The failure names the comprehension, so carving excludes it.
         let comp_target_bail = |slot: u32| {
             let head = comps
                 .iter()
-                .filter(|(_, c)| c.saved_slot == slot)
+                .filter(|(_, c)| c.saved.contains(&slot))
                 .map(|(h, _)| *h)
                 .min();
             FAIL_PC.with(|c| c.set(head));
             JitVerdict::UnsupportedOpcode("FOR_ITER (comprehension target escapes)")
         };
-        let is_comp_slot = |slot: u32| comps.iter().any(|(_, c)| c.saved_slot == slot);
+        let is_comp_slot = |slot: u32| comps.values().any(|c| c.saved.contains(&slot));
         // Parameter slots are stored by the caller at entry, so a
         // parameter target can never be proven unbound. (`*args`/
         // `**kwargs` frames are rejected wholesale elsewhere; counted
@@ -2730,72 +2783,96 @@ fn plan_rewrite(
             + code.kwonly_count
             + u32::from(code.has_varargs)
             + u32::from(code.has_varkeywords);
-        for (_, c) in &comps {
-            if c.saved_slot < n_params {
-                return Err(comp_target_bail(c.saved_slot));
+        for &slot in comps.values().flat_map(|c| &c.saved) {
+            if slot < n_params {
+                return Err(comp_target_bail(slot));
             }
         }
         // The compiler protects each inlined comprehension with a
         // cleanup handler (`SWAP 2; POP_TOP; SWAP 2; STORE_FAST t;
-        // RERAISE`) that drops the accumulator and restores the saved
-        // target before re-raising. That restoring store is part of the
-        // save/restore discipline, not an escape — but only when it
-        // sits in the handler of an exception-table entry covering this
-        // comprehension's loop. The handler itself is unreachable from
-        // normal flow (a reachable RERAISE block is rejected by the
-        // abstract pass), so the JIT never compiles it: an in-loop
-        // raise deopts and the interpreter runs the cleanup.
+        // RERAISE`, with a store for each target) that drops the
+        // accumulator and restores the saved targets before re-raising.
+        // Those restoring stores are part of the save/restore discipline,
+        // not an escape — but only when they sit in the handler of an
+        // exception-table entry covering this comprehension's loop. The
+        // handler itself is unreachable from normal flow (a reachable
+        // RERAISE block is rejected by the abstract pass), so the JIT
+        // never compiles it: an in-loop raise deopts and the interpreter
+        // runs the cleanup.
         let mut handler_stores: HashSet<usize> = HashSet::default();
-        for (h, c) in &comps {
+        for (h, c) in comps {
             for eh in &code.exception_table {
                 let hp = eh.handler as usize;
                 let covers = (eh.start as usize) <= *h && *h < eh.end as usize;
+                let stores = hp + 3..hp + 3 + c.saved.len();
                 if covers
-                    && hp + 4 < n
-                    && matches!(ins[hp].op, OpCode::Swap)
+                    && stores.end < n
+                    && ins[hp].op == OpCode::Swap
                     && ins[hp].arg == 2
-                    && matches!(ins[hp + 1].op, OpCode::PopTop)
-                    && matches!(ins[hp + 2].op, OpCode::Swap)
-                    && ins[hp + 2].arg == 2
-                    && matches!(ins[hp + 3].op, OpCode::StoreFast)
-                    && ins[hp + 3].arg == c.saved_slot
-                    && matches!(ins[hp + 4].op, OpCode::Reraise)
+                    && ins[hp + 1].op == OpCode::PopTop
+                    && ins[hp + 2].op == OpCode::Swap
+                    && ins[hp + 2].arg as usize == c.saved.len() + 1
+                    && ins[stores.clone()]
+                        .iter()
+                        .all(|x| x.op == OpCode::StoreFast && c.saved.contains(&x.arg))
+                    && ins[stores.end].op == OpCode::Reraise
                 {
-                    handler_stores.insert(hp + 3);
+                    handler_stores.extend(stores);
                 }
             }
         }
+        // The innermost comprehension that saves `slot` and has `pc` in its
+        // loop: a store there is one of its own (its clauses').
+        let owner = |slot: u32, pc: usize| {
+            comps
+                .iter()
+                .filter(|&(&h, c)| c.saved.contains(&slot) && h < pc && pc < c.exit)
+                .max_by_key(|&(&h, _)| h)
+                .map(|(&h, _)| h)
+        };
+        let mut owners: HashSet<(usize, u32)> = HashSet::default();
         for (pc, item) in ins.iter().enumerate() {
+            let slot = item.arg;
             match item.op {
-                OpCode::StoreFast if is_comp_slot(item.arg) => {
-                    let ok = handler_stores.contains(&pc)
-                        || comps.iter().any(|(h, c)| {
-                            c.saved_slot == item.arg && (pc == h + 1 || pc == c.saved_to as usize)
-                        });
+                OpCode::StoreFast if is_comp_slot(slot) => {
+                    let restores = comps.iter().any(|(_, c)| {
+                        c.saved.contains(&slot) && c.exit < pc && pc <= c.saved_to as usize
+                    });
+                    if restores || handler_stores.contains(&pc) {
+                        continue;
+                    }
+                    match owner(slot, pc) {
+                        Some(h) => owners.insert((h, slot)),
+                        None => return Err(comp_target_bail(slot)),
+                    };
+                }
+                OpCode::LoadFast if is_comp_slot(slot) && owner(slot, pc).is_none() => {
+                    return Err(comp_target_bail(slot));
+                }
+                OpCode::LoadFastAndClear if is_comp_slot(slot) => {
+                    let ok = comps.iter().any(|(&h, c)| {
+                        c.saved.contains(&slot) && (c.saved_from as usize..h).contains(&pc)
+                    });
                     if !ok {
-                        return Err(comp_target_bail(item.arg));
+                        return Err(comp_target_bail(slot));
                     }
                 }
-                OpCode::LoadFast if is_comp_slot(item.arg) => {
-                    let ok = comps
-                        .iter()
-                        .any(|(h, c)| c.saved_slot == item.arg && *h < pc && pc < c.exit);
-                    if !ok {
-                        return Err(comp_target_bail(item.arg));
-                    }
-                }
-                OpCode::LoadFastAndClear if is_comp_slot(item.arg) => {
-                    let ok = comps
-                        .iter()
-                        .any(|(_, c)| c.saved_slot == item.arg && pc == c.saved_from as usize);
-                    if !ok {
-                        return Err(comp_target_bail(item.arg));
-                    }
-                }
-                OpCode::DeleteFast if is_comp_slot(item.arg) => {
-                    return Err(comp_target_bail(item.arg));
+                OpCode::DeleteFast if is_comp_slot(slot) => {
+                    return Err(comp_target_bail(slot));
                 }
                 _ => {}
+            }
+        }
+        // A comprehension within another whose own clause assigns the same
+        // name would find it bound at its prologue, and has to put it back.
+        for (&h, c) in comps {
+            for &slot in &c.saved {
+                let shadows = comps
+                    .iter()
+                    .any(|(&o, d)| o < h && h < d.exit && owners.contains(&(o, slot)));
+                if shadows {
+                    return Err(comp_target_bail(slot));
+                }
             }
         }
     }
@@ -2897,7 +2974,7 @@ fn plan_rewrite(
         if !(1..=3).contains(&k) || c < 5 + k {
             continue;
         }
-        let args_start = c - 1 - k;
+        let mut args_start = c - 1 - k;
         let simple = ins[args_start..c - 1].iter().all(|a| match a.op {
             OpCode::LoadFast | OpCode::LoadSmallInt => true,
             OpCode::LoadConst => {
@@ -2905,8 +2982,13 @@ fn plan_rewrite(
             }
             _ => false,
         });
+        // (Any other bounds are evaluated once: what leaves in or after them
+        // rebuilds the two calls around them.)
         if !simple {
-            continue;
+            match call_args_start(code, c - 1) {
+                Some(at) if k < 3 && at >= 4 => args_start = at,
+                _ => continue,
+            }
         }
         // An explicit step is only admitted as the constant 1 (erased).
         let mut pops = k as u8;
@@ -2954,6 +3036,10 @@ fn plan_rewrite(
             plan.nop.insert(sp);
         }
         plan.list_range.insert(c, (pops, list_load));
+        if !simple {
+            plan.range_spans.insert(list_load, c);
+            plan.range_spans.insert(range_load, c - 1);
+        }
         for (pc, expect) in [
             (list_load, ResolvedGlobal::ListBuiltin),
             (range_load, ResolvedGlobal::RangeBuiltin),
@@ -3101,6 +3187,143 @@ fn plan_rewrite(
     Ok(plan)
 }
 
+/// The list comprehension whose first clause's `FOR_ITER` is at `i` and
+/// `END_FOR` at `exit`, if it's one: the pushes of its targets' values, the
+/// list, and the loop at its start, and the values put back at its end. (Its
+/// `acc_lane_slot` is the caller's to give.)
+fn comp_shape(
+    ins: &[weavepy_compiler::Instruction],
+    targets: &JumpTargets,
+    i: usize,
+    exit: usize,
+) -> Option<CompHeaderPlan> {
+    let swap = |pc: usize, n: usize| ins[pc].op == OpCode::Swap && ins[pc].arg as usize == n;
+    if i < 5 || !swap(i - 1, 2) || ins[i - 2].op != OpCode::BuildList || ins[i - 2].arg != 0 {
+        return None;
+    }
+    let cleared = ins[..i - 3].iter().rev();
+    let cleared = cleared.take_while(|x| x.op == OpCode::LoadFastAndClear);
+    let mut saved: Vec<u32> = cleared.map(|x| x.arg).collect();
+    let from = i - 3 - saved.len();
+    if saved.is_empty()
+        || !swap(i - 3, saved.len() + 1)
+        || from == 0
+        || ins[from - 1].op != OpCode::GetIter
+    {
+        return None;
+    }
+    // The end: `END_FOR; POP_ITER; SWAP; STORE_FAST t` (a store for each
+    // target) or, when the comprehension's value is stored straight into a
+    // local, CPython 3.14's swap-folded `END_FOR; POP_ITER; STORE_FAST r;
+    // STORE_FAST t` (the flowgraph's static-swap pass rewrote the `SWAP`).
+    let to = exit + 2 + saved.len();
+    if to >= ins.len() || !matches!(ins[exit + 1].op, OpCode::PopIter | OpCode::PopTop) {
+        return None;
+    }
+    let first = ins[exit + 2];
+    let folded = first.op == OpCode::StoreFast && !saved.contains(&first.arg);
+    let mut back: Vec<u32> = Vec::with_capacity(saved.len());
+    for x in &ins[exit + 3..=to] {
+        if x.op != OpCode::StoreFast {
+            return None;
+        }
+        back.push(x.arg);
+    }
+    back.sort_unstable();
+    saved.sort_unstable();
+    if back != saved || !(folded || swap(exit + 2, saved.len() + 1)) {
+        return None;
+    }
+    // The header is the only place in the prologue a jump may land on, and
+    // nothing may land in the erased end (the `FOR_ITER`'s own exit lands on
+    // `END_FOR`, which starts a block of pure no-ops).
+    if targets.any_in(from - 1, i + 1, i) || targets.any_in(exit + 1, to, usize::MAX) {
+        return None;
+    }
+    Some(CompHeaderPlan {
+        saved,
+        saved_from: from as u32,
+        saved_to: to as u32,
+        exit,
+        acc_lane_slot: 0,
+    })
+}
+
+/// Whether the loop at `head` is a list comprehension's that appends one
+/// item in each turn (no `if`, and no second `for`): every way back to the
+/// header comes from the append.
+#[must_use]
+pub fn fills_once_a_turn(code: &CodeObject, head: usize) -> bool {
+    let ins = &code.instructions;
+    let Some(x) = ins.get(head).filter(|x| x.op == OpCode::ForIter) else {
+        return false;
+    };
+    let exit = forward_target(head, x.arg).min(ins.len());
+    let mut back = (head + 1..exit).filter(|&j| {
+        ins[j].op == OpCode::JumpBackward && backward_target(j, ins[j].arg) == Some(head)
+    });
+    let append = back.next().and_then(|j| ins.get(j.wrapping_sub(1)));
+    append.is_some_and(|x| x.op == OpCode::ListAppend && x.arg == 2) && back.next().is_none()
+}
+
+/// The most items of a constant tuple a loop steps from a table.
+const MAX_TABLE: usize = 256;
+
+/// The loop at `FOR_ITER` `i` over a constant tuple (`for d in (-1, 0, 1)`,
+/// `for dy, dx in ((0, 1), (1, 0))`) whose `GET_ITER` is just before `g`: each loop variable's lane and the
+/// values it takes in turn. The items are all numbers of one type, or
+/// tuples of as many numbers as the loop has variables, each place of one
+/// type.
+fn const_table(code: &CodeObject, g: usize, i: usize) -> Option<Vec<(JitType, Vec<u64>)>> {
+    let ins = &code.instructions;
+    if g < 2 || ins[g - 1].op != OpCode::GetIter || ins[g - 2].op != OpCode::LoadConst {
+        return None;
+    }
+    let Some(Constant::Tuple(items)) = code.constants.get(ins[g - 2].arg as usize) else {
+        return None;
+    };
+    if items.is_empty() || items.len() > MAX_TABLE {
+        return None;
+    }
+    let first = ins.get(i + 1)?;
+    let (vars, stores) = match first.op {
+        OpCode::StoreFast => (1, i + 1),
+        OpCode::UnpackSequence if (2..=MAX_ZIP).contains(&(first.arg as usize)) => {
+            (first.arg as usize, i + 2)
+        }
+        _ => return None,
+    };
+    if stores + vars > ins.len()
+        || ins[stores..stores + vars]
+            .iter()
+            .any(|x| x.op != OpCode::StoreFast)
+    {
+        return None;
+    }
+    let mut columns: Vec<(JitType, Vec<u64>)> = Vec::with_capacity(vars);
+    for item in items {
+        let row = match item {
+            Constant::Tuple(row) if vars > 1 && row.len() == vars => row.as_slice(),
+            _ if vars == 1 => std::slice::from_ref(item),
+            _ => return None,
+        };
+        for (k, v) in row.iter().enumerate() {
+            let (ty, bits) = match v {
+                Constant::Int(v) => (JitType::Int, *v as u64),
+                Constant::Float(v) => (JitType::Float, v.to_bits()),
+                Constant::Bool(v) => (JitType::Bool, u64::from(*v)),
+                _ => return None,
+            };
+            match columns.get_mut(k) {
+                Some((lane, values)) if *lane == ty => values.push(bits),
+                Some(_) => return None,
+                None => columns.push((ty, vec![bits])),
+            }
+        }
+    }
+    Some(columns)
+}
+
 /// Recognize the counted-`range` prefix of the `FOR_ITER` at `i`
 /// (RFC 0058 WS4): `LOAD_GLOBAL <range>, PUSH_NULL, k simple args,
 /// CALL k, GET_ITER`, with no jump landing inside the prefix or on the
@@ -3229,12 +3452,12 @@ fn adapter_prefix(
     plan: &Plan,
     demote: &HashSet<u32>,
     targets: &JumpTargets,
-    i: usize,
+    (g, i): (usize, usize),
 ) -> Option<(AdapterLoop, usize, Option<usize>)> {
     let ins = &code.instructions;
-    if i < 5
-        || ins[i - 1].op != OpCode::GetIter
-        || ins[i - 2].op != OpCode::Call
+    if g < 5
+        || ins[g - 1].op != OpCode::GetIter
+        || ins[g - 2].op != OpCode::Call
         || ins.get(i + 1)?.op != OpCode::UnpackSequence
     {
         return None;
@@ -3254,8 +3477,8 @@ fn adapter_prefix(
     if (1..width).any(|k| vars[..k].contains(&vars[k])) {
         return None;
     }
-    let argc = ins[i - 2].arg as i32;
-    let at = call_args_start(code, i - 2)?;
+    let argc = ins[g - 2].arg as i32;
+    let at = call_args_start(code, g - 2)?;
     let callee = at.checked_sub(2)?;
     if ins[callee].op != OpCode::LoadGlobal
         || ins[callee + 1].op != OpCode::PushNull
@@ -3273,7 +3496,7 @@ fn adapter_prefix(
             let (start, start_pc) = if argc == 1 {
                 (0, None)
             } else {
-                let x = ins[i - 3];
+                let x = ins[g - 3];
                 let start = match x.op {
                     OpCode::LoadSmallInt => i64::from(x.arg),
                     OpCode::LoadConst => match code.constants.get(x.arg as usize)? {
@@ -3283,7 +3506,7 @@ fn adapter_prefix(
                     },
                     _ => return None,
                 };
-                (start, Some(i - 3))
+                (start, Some(g - 3))
             };
             let mut elem = [u32::MAX; MAX_ZIP];
             elem[0] = vars[1];
@@ -3321,7 +3544,7 @@ fn bound_expr_effect(code: &CodeObject, ins: weavepy_compiler::Instruction) -> O
         {
             Some(1)
         }
-        OpCode::BinaryOp => Some(-1),
+        OpCode::BinaryOp | OpCode::BinarySubscr => Some(-1),
         OpCode::UnaryOp | OpCode::LoadAttr => Some(0),
         OpCode::Call => Some(-(ins.arg as i32) - 1),
         _ => None,
@@ -4599,6 +4822,7 @@ fn infer_block(
     // Terminator stack-shape validation + successor boundary stacks.
     let last = b.end - 1;
     let ins = code.instructions[last];
+    chars_to_strs(&mut stack, no_chars_after(code, last));
     let outs = match ins.op {
         OpCode::ReturnValue => {
             let v = *stack.last().ok_or(JitVerdict::StackUnderflow)?;
@@ -4656,7 +4880,7 @@ fn infer_block(
         // the boundary into both successors.
         OpCode::ForIter => {
             if !stack.is_empty() {
-                if !plan.comp_headers.contains_key(&last) {
+                if !plan.in_comp(last) {
                     return Err(JitVerdict::NonEmptyBoundaryStack);
                 }
                 // RFC 0073 WS1 — a comprehension boundary stack must
@@ -4685,13 +4909,13 @@ fn infer_block(
                     let Some(lane) = local_types.get(slot as usize).copied().flatten() else {
                         continue;
                     };
+                    let var = ad.var_slots[k as usize];
                     let elem = ctor
                         .buf_iter
                         .get(&slot)
-                        .map(|k| k.elem())
+                        .map(|&kind| plan.step_lane(kind, var))
                         .or_else(|| lane.elem_lane())
                         .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
-                    let var = ad.var_slots[k as usize];
                     if elem == JitType::Obj {
                         if let Some(&src) = ctor.iter_src.get(&slot) {
                             if src.0 != var {
@@ -4728,8 +4952,8 @@ fn infer_block(
                             .unwrap_or_else(|| (settled(var), settled(var2)));
                         set_local(local_types, var, e1, changed)?;
                         set_local(local_types, var2, e2, changed)?;
-                    } else if let Some(kind) = ctor.buf_iter.get(&seq_slot) {
-                        set_local(local_types, var, kind.elem(), changed)?;
+                    } else if let Some(&kind) = ctor.buf_iter.get(&seq_slot) {
+                        set_local(local_types, var, plan.step_lane(kind, var), changed)?;
                     } else if lane == JitType::Obj {
                         // RFC 0073 WS2 — a dict-keys loop's variable
                         // wears the trained key lane; other opaque
@@ -4848,6 +5072,7 @@ fn infer_block(
                 probes,
                 ctor,
             )?;
+            chars_to_strs(&mut stack, usize::MAX);
             vec![(b.succs[0], boundary_stack(stack)?)]
         }
     };
@@ -5045,6 +5270,19 @@ fn step_abstract(
     if plan.nop.contains(&i) {
         return Ok(());
     }
+    if let Some(top) = stack.last_mut() {
+        if let (JitType::Char, Some(method)) = (top.ty, char_test(code, i)) {
+            *top = SE::known(char_test_lane(method));
+            return Ok(());
+        }
+        // (The call of such a method, done with its load.)
+        let done = i > 0 && top.is_plain();
+        if done && char_test(code, i - 1).is_some_and(|m| char_test_lane(m) == top.ty) {
+            return Ok(());
+        }
+    }
+    let n = plan.no_char_operands(ins, stack.iter().rev().map(|v| v.callee));
+    chars_to_strs(stack, n);
     if plan.frame_readers.contains(&i) {
         return Err(JitVerdict::UnsupportedOpcode(
             "LOAD_GLOBAL (frame-reading builtin)",
@@ -5089,6 +5327,16 @@ fn step_abstract(
         set_local(local_types, var, JitType::Int, changed)?;
         return Ok(());
     }
+    if let Some(&(at, _, ty)) = plan.table_store.get(&i) {
+        set_local(local_types, at, JitType::Int, changed)?;
+        set_local(local_types, ins.arg, ty, changed)?;
+        return Ok(());
+    }
+    if let Some(&(cur, stop, _)) = plan.table_iter.get(&i) {
+        set_local(local_types, cur, JitType::Int, changed)?;
+        set_local(local_types, stop, JitType::Int, changed)?;
+        return Ok(());
+    }
     // RFC 0071 WS4 — performed by the `ForList` terminator; the
     // variable's lane comes from the header's element lane (typed at
     // the `FOR_ITER` inference), not here.
@@ -5124,7 +5372,7 @@ fn step_abstract(
                 .get_iter
                 .get(&i)
                 .ok_or(JitVerdict::UnsupportedOpcode("GET_ITER (unplanned)"))?;
-            if let Some(ad) = plan.adapters.get(&(i + 1)) {
+            if let Some(ad) = plan.adapters.get(&plan.header_after(i)) {
                 for k in (0..ad.kind.lists()).rev() {
                     let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
                     let other = JitVerdict::CalleeEscapes(ad.name);
@@ -5178,7 +5426,7 @@ fn step_abstract(
             // and the idx slot stays unused. An untyped operand local
             // still picks up its probed container lane so entry
             // guards stay sound.
-            if plan.pair_headers.contains_key(&(i + 1)) {
+            if plan.pair_headers.contains_key(&plan.header_after(i)) {
                 if !v.ty.is_representable() {
                     if let Some(s) = v.src {
                         if let Some(elem) = (probes.list)(s) {
@@ -6409,7 +6657,7 @@ fn step_abstract(
         OpCode::ListAppend => {
             let lane_slot = plan
                 .comp_lane_for_body(i)
-                .filter(|_| ins.arg == 2)
+                .filter(|_| ins.arg >= 2)
                 .ok_or(JitVerdict::UnsupportedOpcode("LIST_APPEND (shape)"))?;
             let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
             if !v.is_plain() {
@@ -6421,13 +6669,12 @@ fn step_abstract(
                 return Err(JitVerdict::StackUnderflow);
             }
             if v.ty.is_representable() {
-                // Only laneable element types accumulate; anything
-                // else (bool, nested lists, str/bytes pins) keeps the
-                // comprehension interpreted in v1.
-                if JitType::list_of(v.ty).is_none() {
+                // Only element types with a list lane accumulate.
+                let elem = appended_lane(v.ty);
+                if JitType::list_of(elem).is_none() {
                     return Err(JitVerdict::UnsupportedOpcode("LIST_APPEND (element lane)"));
                 }
-                set_local(local_types, lane_slot, v.ty, changed)?;
+                set_local(local_types, lane_slot, elem, changed)?;
             } else if let Some(slot) = v.src {
                 // An untyped live-in feeding the accumulator: adopt
                 // the lane slot's evidence when it exists (the guard
@@ -7283,11 +7530,48 @@ fn container_use(code: &CodeObject, i: usize) -> bool {
     false
 }
 
-/// A generic list can box native scalars on append. Typed lists keep
-/// their exact element lane so later reads retain their existing guards.
+/// A generic list can box native scalars on append, and holds strings,
+/// bytes, dictionaries and lists as they are. Typed lists keep their exact
+/// element lane so later reads retain their existing guards.
 fn append_lane_matches(elem: JitType, value: JitType) -> bool {
-    elem == value
-        || (elem == JitType::Obj && matches!(value, JitType::Int | JitType::Float | JitType::Bool))
+    elem == value || (elem == JitType::Obj && value.is_representable())
+}
+
+/// The element lane of a list that `value`s are appended to.
+fn appended_lane(value: JitType) -> JitType {
+    match value {
+        JitType::Str | JitType::Bytes | JitType::Dict | JitType::Char => JitType::Obj,
+        value => value,
+    }
+}
+
+/// Have a tuple just made for the append that would come next go straight
+/// into the list (see [`TOp::AppendTuple`]), and say whether it did.
+fn append_tuple(stmts: &mut [TStmt], elem: JitType, keep: bool) -> bool {
+    match stmts.last_mut() {
+        Some(s) if elem == JitType::Obj => match s.op {
+            TOp::BuildTuple { n } => {
+                s.op = TOp::AppendTuple { n, keep };
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Have an append whose value is a character just made a string make the
+/// string itself, in one step.
+fn append_char(stack: &mut [ESlot], stmts: &mut Vec<TStmt>, elem: JitType) {
+    let made = stmts
+        .last()
+        .is_some_and(|s| matches!(s.op, TOp::CharToStr { depth: 0 }));
+    if let (true, JitType::Obj, Some(v)) = (made, elem, stack.last_mut()) {
+        if v.ty == JitType::Str {
+            stmts.pop();
+            v.ty = JitType::Char;
+        }
+    }
 }
 
 /// Infer one `list.append(v)` call. An untyped receiver (an empty
@@ -7304,15 +7588,15 @@ fn infer_append(
             if !append_lane_matches(elem, val.ty) {
                 return Err(JitVerdict::UnsupportedOpcode("append (value lane)"));
             }
-        } else if let Some(vs) = val.src {
+        } else if let (Some(vs), true) = (val.src, elem != JitType::Obj) {
             set_local(local_types, vs, elem, changed)?;
         }
         return Ok(());
     }
     // Receiver lane pending (empty-list probe): pin it from the value.
     if val.ty.is_representable() {
-        let lty =
-            JitType::list_of(val.ty).ok_or(JitVerdict::UnsupportedOpcode("append (value lane)"))?;
+        let lty = JitType::list_of(appended_lane(val.ty))
+            .ok_or(JitVerdict::UnsupportedOpcode("append (value lane)"))?;
         if let Some(slot) = recv.src {
             set_local(local_types, slot, lty, changed)?;
         }
@@ -7346,6 +7630,221 @@ fn resolve_pair(
     (a, b)
 }
 
+impl Plan {
+    /// Whether local `slot` may hold a character as such.
+    fn char_local(&self, slot: u32) -> bool {
+        slot >= self.params && !self.no_chars.contains(&slot)
+    }
+
+    /// The lane of the variable `var` of a loop over a container of `kind`.
+    fn step_lane(&self, kind: BufKind, var: u32) -> JitType {
+        match kind.elem() {
+            JitType::Char if !self.char_local(var) => JitType::Str,
+            lane => lane,
+        }
+    }
+
+    /// How many of the top entries `ins` can't take as characters: an
+    /// operation that isn't listed takes none.
+    /// (`marks`, from the top down: `ord()` does.)
+    fn no_char_operands(
+        &self,
+        ins: weavepy_compiler::Instruction,
+        mut marks: impl Iterator<Item = Option<CalleeMark>>,
+    ) -> usize {
+        let arg = ins.arg as usize;
+        match ins.op {
+            OpCode::Nop
+            | OpCode::Resume
+            | OpCode::NotTaken
+            | OpCode::LoadConst
+            | OpCode::LoadSmallInt
+            | OpCode::LoadGlobal
+            | OpCode::LoadFast
+            | OpCode::LoadDeref
+            | OpCode::PushNull
+            | OpCode::CopyTop
+            | OpCode::Swap
+            | OpCode::PopTop
+            | OpCode::EndFor
+            | OpCode::PopIter => 0,
+            OpCode::StoreFast => usize::from(!self.char_local(ins.arg)),
+            OpCode::UnaryOp | OpCode::ToBool | OpCode::LoadAttr | OpCode::LoadMethodAttr => 1,
+            OpCode::CompareOp
+            | OpCode::BinaryOp
+            | OpCode::BinarySubscr
+            | OpCode::IsOp
+            | OpCode::ContainsOp => 2,
+            OpCode::StoreSubscr => 3,
+            OpCode::Call
+                if arg == 1
+                    && marks
+                        .by_ref()
+                        .take(3)
+                        .flatten()
+                        .any(|m| m.kind == MarkKind::Pure(PureFn::Ord)) =>
+            {
+                0
+            }
+            OpCode::Call => arg + 2,
+            OpCode::CallKw => arg + 3,
+            _ => usize::MAX,
+        }
+    }
+}
+
+/// How many of the top entries the terminator at `last` takes, or hands to
+/// the blocks after it, as strings where they're characters: all of them,
+/// but for the branch of a comparison, which leaves what's below its
+/// condition as it is on both ways (`'a' <= s[i] <= 'z'`).
+fn no_chars_after(code: &CodeObject, last: usize) -> usize {
+    let ins = &code.instructions;
+    match ins[last].op {
+        OpCode::PopJumpIfFalse | OpCode::PopJumpIfTrue
+            if last > 0 && ins[last - 1].op == OpCode::CompareOp =>
+        {
+            1
+        }
+        OpCode::ReturnValue
+        | OpCode::PopJumpIfFalse
+        | OpCode::PopJumpIfTrue
+        | OpCode::PopJumpIfNone
+        | OpCode::PopJumpIfNotNone
+        | OpCode::JumpForward
+        | OpCode::JumpBackward
+        | OpCode::ForIter
+        | OpCode::RaiseVarargs
+        | OpCode::LoadCommonConstant
+        | OpCode::YieldValue => usize::MAX,
+        // (Not a terminator: its own operands, then what it leaves.)
+        _ => 0,
+    }
+}
+
+/// Type the characters among the top `n` entries as the strings emission
+/// makes of them (see [`emit_chars_to_strs`]).
+fn chars_to_strs(stack: &mut [SE], n: usize) {
+    for v in stack.iter_mut().rev().take(n) {
+        if v.ty == JitType::Char {
+            *v = SE::known(JitType::Str);
+        }
+    }
+}
+
+/// Make strings of the characters among the top `n` entries.
+fn emit_chars_to_strs(stack: &mut [ESlot], stmts: &mut Vec<TStmt>, pc: u32, n: usize) {
+    let mut depth = 0u8;
+    for v in stack.iter_mut().rev().take(n) {
+        if v.ty == JitType::Char {
+            *v = ESlot::val(JitType::Str);
+            stmts.push(TStmt {
+                pc,
+                op: TOp::CharToStr { depth },
+            });
+        }
+        depth = depth.saturating_add(u8::from(v.has_native()));
+    }
+}
+
+/// The method that compiled code runs on a character itself, a test
+/// (`c.isdigit()`) or a change of case, that the instruction at `i` loads
+/// for the call right after it.
+fn char_test(code: &CodeObject, i: usize) -> Option<StrMethod> {
+    let [load, call] = code.instructions.get(i..i + 2)? else {
+        return None;
+    };
+    if load.op != OpCode::LoadMethodAttr || call.op != OpCode::Call || call.arg != 0 {
+        return None;
+    }
+    let method = StrMethod::from_name(code.names.get(load.arg as usize)?)?;
+    let cases = matches!(method, StrMethod::Upper | StrMethod::Lower);
+    (cases || method.ascii_set().is_some()).then_some(method)
+}
+
+/// The lane of what [`char_test`]'s method gives.
+fn char_test_lane(method: StrMethod) -> JitType {
+    match method {
+        StrMethod::Upper | StrMethod::Lower => JitType::Char,
+        _ => JitType::Bool,
+    }
+}
+
+/// The ASCII characters in the constant that the `CONTAINS_OP` at `i` looks
+/// a character up in: a string, or a tuple of values. (`None` too where the
+/// constant holds other characters.)
+fn char_set(code: &CodeObject, i: usize, stack: &[ESlot], stmts: &[TStmt]) -> Option<[u64; 2]> {
+    let [.., item, _] = stack else {
+        return None;
+    };
+    if code.instructions[i].op != OpCode::ContainsOp || item.ty != JitType::Char {
+        return None;
+    }
+    let last = stmts.last().filter(|s| s.pc as usize + 1 == i)?;
+    let mut set = [0u64; 2];
+    let mut add = |c: char| {
+        let c = u32::from(c);
+        *set.get_mut(c as usize / 64)? |= 1 << (c % 64);
+        Some(())
+    };
+    match last.op {
+        TOp::PushConstStr { idx } => {
+            let Some(Constant::Str(text)) = code.constants.get(idx as usize) else {
+                return None;
+            };
+            text.chars().try_for_each(add)?;
+        }
+        TOp::PushConstTuple { idx } => {
+            let Some(Constant::Tuple(items)) = code.constants.get(idx as usize) else {
+                return None;
+            };
+            for item in items {
+                // (No other constant equals a string of one character.)
+                if let Constant::Str(text) = item {
+                    let mut chars = text.chars();
+                    if let (Some(c), None) = (chars.next(), chars.next()) {
+                        add(c)?;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(set)
+}
+
+/// Whether the two operands of a comparison are characters, at least one of
+/// them read as one: the other may be a one-character constant, which
+/// becomes its code point where it was pushed. Characters order as strings
+/// do.
+fn char_operands(code: &CodeObject, stack: &[ESlot], stmts: &mut [TStmt]) -> bool {
+    let [.., a, b] = stack else {
+        return false;
+    };
+    let as_char = |s: &ESlot| -> Option<Option<(usize, u32)>> {
+        if s.ty == JitType::Char {
+            return Some(None);
+        }
+        let at = s.char_const? as usize;
+        let TOp::PushConstStr { idx } = stmts.get(at)?.op else {
+            return None;
+        };
+        match code.constants.get(idx as usize)? {
+            Constant::Str(text) => Some(Some((at, u32::from(text.chars().next()?)))),
+            _ => None,
+        }
+    };
+    if a.ty != JitType::Char && b.ty != JitType::Char {
+        return false;
+    }
+    let (Some(a), Some(b)) = (as_char(a), as_char(b)) else {
+        return false;
+    };
+    for (at, c) in [a, b].into_iter().flatten() {
+        stmts[at].op = TOp::PushConstChar(c);
+    }
+    true
+}
+
 /// Assign a local's lane, enforcing single-type stability.
 fn set_local(
     local_types: &mut [Option<JitType>],
@@ -7363,6 +7862,9 @@ fn set_local(
             Ok(())
         }
         Some(existing) if existing == ty => Ok(()),
+        Some(existing) if existing == JitType::Char || ty == JitType::Char => {
+            Err(JitVerdict::CharLocal(slot))
+        }
         Some(_) => Err(JitVerdict::NonUniformLocal(slot)),
     }
 }
@@ -7493,6 +7995,9 @@ fn buf_container(code: &CodeObject, cont: &SE, probes: &mut Probes<'_>) -> Optio
     if cont.ty == JitType::Bytes {
         return Some(BufKind::Bytes);
     }
+    if cont.ty == JitType::Str {
+        return Some(BufKind::Str);
+    }
     if !matches!(cont.ty, JitType::Obj | JitType::Unknown) {
         return None;
     }
@@ -7565,10 +8070,10 @@ fn settle_buf(
 ) -> Result<(), JitVerdict> {
     if let (JitType::Unknown, None, None, Some(slot)) = (cont.ty, cont.path, cont.global, cont.src)
     {
-        let lane = if kind == BufKind::Bytes {
-            JitType::Bytes
-        } else {
-            JitType::Obj
+        let lane = match kind {
+            BufKind::Bytes => JitType::Bytes,
+            BufKind::Str => JitType::Str,
+            _ => JitType::Obj,
         };
         set_local(local_types, slot, lane, changed)?;
     }
@@ -7894,6 +8399,9 @@ struct ESlot {
     num_hint: bool,
     /// See [`SE::global`].
     global: Option<u32>,
+    /// The statement of this block that pushed the entry, a one-character
+    /// string constant: comparing it with a character makes it one.
+    char_const: Option<u32>,
 }
 
 impl ESlot {
@@ -7914,6 +8422,7 @@ impl ESlot {
             str_method: None,
             num_hint: false,
             global: None,
+            char_const: None,
         }
     }
 
@@ -7999,7 +8508,7 @@ struct EmitOut {
     range_depths: HashMap<usize, u32>,
     /// RFC 0073 WS1 — inlined-comprehension saved-target spans, keyed
     /// by the comprehension's `FOR_ITER` pc.
-    comp_saved: HashMap<u32, CompSavedMeta>,
+    comp_saved: HashMap<(u32, u32), CompSavedMeta>,
 }
 
 /// Seed a successor's emission entry stack (first predecessor wins —
@@ -8007,7 +8516,9 @@ struct EmitOut {
 /// boundary shape, so later predecessors are redundant).
 fn seed_entry(emit_entries: &mut [Option<Vec<ESlot>>], succ: usize, stack: &[ESlot]) {
     if emit_entries[succ].is_none() {
-        emit_entries[succ] = Some(stack.to_vec());
+        let mut stack = stack.to_vec();
+        stack.iter_mut().for_each(|s| s.char_const = None);
+        emit_entries[succ] = Some(stack);
     }
 }
 
@@ -8078,6 +8589,8 @@ fn emit_block(
 
     let last = b.end - 1;
     let ins = code.instructions[last];
+    let n = no_chars_after(code, last);
+    emit_chars_to_strs(&mut stack, &mut stmts, last as u32, n);
     let term = match ins.op {
         OpCode::ReturnValue => {
             // Lowering pops the return value off its own type stack at
@@ -8147,7 +8660,7 @@ fn emit_block(
         OpCode::ForIter => {
             let comp = plan.comp_headers.get(&last);
             if !stack.is_empty() {
-                if comp.is_none() {
+                if !plan.in_comp(last) {
                     return Err(JitVerdict::NonEmptyBoundaryStack);
                 }
                 // See the inference-side check: only plain values may
@@ -8171,14 +8684,16 @@ fn emit_block(
             out.loop_depths.insert(last as u32, iter_depth);
             if let Some(ch) = comp {
                 out.loop_depths.insert(ch.saved_from, iter_depth - 1);
-                out.comp_saved.insert(
-                    last as u32,
-                    CompSavedMeta {
-                        live_from: ch.saved_from,
-                        live_to: ch.saved_to,
-                        interp_depth: iter_depth - 2,
-                    },
-                );
+                for k in 0..ch.saved.len() as u32 {
+                    out.comp_saved.insert(
+                        (last as u32, k),
+                        CompSavedMeta {
+                            live_from: ch.saved_from,
+                            live_to: ch.saved_to,
+                            interp_depth: iter_depth - 2 - k,
+                        },
+                    );
+                }
             }
             if let Some(&(cur_slot, stop_slot, var_slot)) = plan.headers.get(&last) {
                 seed_entry(emit_entries, block_succ(b, 0), &stack);
@@ -8206,7 +8721,7 @@ fn emit_block(
                     let slot = AdapterKind::list_slot(ad.seq_slot, k as u32);
                     bufs[k] = ctor.buf_iter.get(&slot).copied();
                     elems[k] = bufs[k]
-                        .map(BufKind::elem)
+                        .map(|kind| plan.step_lane(kind, ad.var_slots[k]))
                         .or_else(|| lanes[k].elem_lane())
                         .filter(|e| e.is_representable())
                         .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
@@ -8283,9 +8798,12 @@ fn emit_block(
                         }
                     }
                 } else {
-                    let elem = buf.map(BufKind::elem).or_else(|| lane.elem_lane()).ok_or(
-                        JitVerdict::UnsupportedOpcode("FOR_ITER (unsupported iterable)"),
-                    )?;
+                    let elem = buf
+                        .map(|kind| plan.step_lane(kind, var_slot))
+                        .or_else(|| lane.elem_lane())
+                        .ok_or(JitVerdict::UnsupportedOpcode(
+                            "FOR_ITER (unsupported iterable)",
+                        ))?;
                     TTerm::ForList {
                         seq_slot,
                         idx_slot,
@@ -8370,6 +8888,7 @@ fn emit_block(
                 probes,
                 ctor,
             )?;
+            emit_chars_to_strs(&mut stack, &mut stmts, last as u32, usize::MAX);
             seed_entry(emit_entries, block_succ(b, 0), &stack);
             TTerm::Jump(compact[&block_succ(b, 0)])
         }
@@ -8500,7 +9019,7 @@ fn emit_instr(
     }
     // An `enumerate` or `zip` whose arguments the loop takes: rebuilt while
     // they're evaluated.
-    if let (OpCode::Call, Some(ad)) = (ins.op, plan.adapters.get(&(i + 2))) {
+    if let (OpCode::Call, Some(ad)) = (ins.op, plan.adapters.get(&plan.header_after(i + 1))) {
         // (Before an erased constant start, which the interpreter then
         // loads.)
         let started =
@@ -8542,6 +9061,61 @@ fn emit_instr(
     {
         return Ok(());
     }
+    if ins.op == OpCode::CompareOp && char_operands(code, stack, stmts) {
+        let kind = cmp_kind(ins.arg)?;
+        pop_val(stack)?;
+        pop_val(stack)?;
+        push(TOp::IntCmp(kind), Some(JitType::Bool), stack, stmts);
+        return Ok(());
+    }
+    if let Some(top) = stack.last() {
+        if let (JitType::Char, Some(method)) = (top.ty, char_test(code, i)) {
+            stack.pop();
+            let op = match method {
+                StrMethod::Upper | StrMethod::Lower => TOp::CharCase {
+                    upper: method == StrMethod::Upper,
+                },
+                test => TOp::CharIs(test),
+            };
+            push(op, Some(char_test_lane(method)), stack, stmts);
+            return Ok(());
+        }
+        let done = i > 0 && top.is_plain();
+        if done && char_test(code, i - 1).is_some_and(|m| char_test_lane(m) == top.ty) {
+            return Ok(());
+        }
+    }
+    if let Some(set) = char_set(code, i, stack, stmts) {
+        stmts.pop();
+        stack.pop();
+        stack.pop();
+        let negate = ins.arg == 1;
+        push(
+            TOp::CharIn { set, negate },
+            Some(JitType::Bool),
+            stack,
+            stmts,
+        );
+        return Ok(());
+    }
+    let n = plan.no_char_operands(ins, stack.iter().rev().map(|v| v.callee));
+    emit_chars_to_strs(stack, stmts, pc, n);
+    if let Some(&(at, table, out)) = plan.table_store.get(&i) {
+        push(TOp::LoadLocal(at), Some(JitType::Int), stack, stmts);
+        stack.pop();
+        push(TOp::ConstItem { table, out }, Some(out), stack, stmts);
+        stack.pop();
+        push(TOp::StoreLocal(ins.arg), None, stack, stmts);
+        return Ok(());
+    }
+    if let Some(&(cur, stop, count)) = plan.table_iter.get(&i) {
+        for (v, slot) in [(0, cur), (count, stop)] {
+            push(TOp::PushConstInt(v), Some(JitType::Int), stack, stmts);
+            stack.pop();
+            push(TOp::StoreLocal(slot), None, stack, stmts);
+        }
+        return Ok(());
+    }
     if let Some(&(pops, cur_slot, stop_slot)) = plan.calls.get(&i) {
         if let Some((&callee, _)) = plan.range_spans.iter().find(|&(_, &c)| c == i) {
             let interp_depth = range_depths
@@ -8581,10 +9155,30 @@ fn emit_instr(
                 return Err(JitVerdict::TypeUnknown);
             }
         }
+        // (Bounds that aren't loaded again stay for the inner `CALL`, with
+        // the two callees below them.)
+        let kept = plan.range_spans.contains_key(&list_load);
+        if kept {
+            let range_load = plan
+                .range_spans
+                .iter()
+                .find(|&(_, &call)| call == i - 1)
+                .map(|(&callee, _)| callee);
+            for (callee, call) in [(Some(list_load), i), (range_load, i - 1)] {
+                let missing = JitVerdict::UnsupportedOpcode("list(range) (bounds span)");
+                let callee = callee.ok_or(missing.clone())?;
+                len_spans.push(CalleeSpanMeta {
+                    token: code.instructions[callee].arg,
+                    live_from: callee as u32,
+                    live_to: call as u32 + 1,
+                    interp_depth: range_depths.get(&callee).copied().ok_or(missing)?,
+                });
+            }
+        }
         push(
             TOp::ListFromRange {
                 pops,
-                deopt_pc: list_load as u32,
+                deopt_pc: if kept { pc - 1 } else { list_load as u32 },
             },
             Some(JitType::ListInt),
             stack,
@@ -8609,7 +9203,7 @@ fn emit_instr(
                 .get_iter
                 .get(&i)
                 .ok_or(JitVerdict::UnsupportedOpcode("GET_ITER (unplanned)"))?;
-            if let Some(ad) = plan.adapters.get(&(i + 1)) {
+            if let Some(ad) = plan.adapters.get(&plan.header_after(i)) {
                 let lanes = ad
                     .lanes(local_types)
                     .ok_or(JitVerdict::CalleeEscapes(ad.name))?;
@@ -8617,7 +9211,7 @@ fn emit_instr(
                     let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
                     let slot = AdapterKind::list_slot(seq_slot, k);
                     let fits = if ctor.buf_iter.contains_key(&slot) {
-                        matches!(v.ty, JitType::Obj | JitType::Bytes)
+                        matches!(v.ty, JitType::Obj | JitType::Bytes | JitType::Str)
                     } else {
                         v.ty == lanes[k as usize]
                     };
@@ -8634,7 +9228,7 @@ fn emit_instr(
             if let Some(&kind) = ctor.buf_iter.get(&seq_slot) {
                 push(TOp::GuardBuf { kind, depth: 0 }, None, stack, stmts);
                 let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
-                if !matches!(v.ty, JitType::Obj | JitType::Bytes) {
+                if !matches!(v.ty, JitType::Obj | JitType::Bytes | JitType::Str) {
                     return Err(JitVerdict::TypeUnknown);
                 }
                 push(TOp::StoreLocal(seq_slot), None, stack, stmts);
@@ -8838,6 +9432,11 @@ fn emit_instr(
                 _ => return Err(JitVerdict::UnsupportedConst),
             };
             push(op, Some(ty), stack, stmts);
+            if matches!(c, Constant::Str(s) if s.chars().nth(1).is_none() && !s.is_empty()) {
+                if let Some(top) = stack.last_mut() {
+                    top.char_const = Some(stmts.len() as u32 - 1);
+                }
+            }
         }
         OpCode::LoadSmallInt => {
             push(
@@ -9397,7 +9996,8 @@ fn emit_instr(
                     last.path = probes.paths.seg(path, slot, name);
                     let last = *last;
                     if container_use(code, i) {
-                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes);
+                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes)
+                            .filter(|&k| k != BufKind::Str);
                     }
                 }
             }
@@ -9640,7 +10240,8 @@ fn emit_instr(
                     last.path = probes.paths.seg(path, slot, name);
                     let last = *last;
                     if container_use(code, i) {
-                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes);
+                        attr_sites[site as usize].buf = buf_container(code, &se_of(&last), probes)
+                            .filter(|&k| k != BufKind::Str);
                     }
                 }
             }
@@ -9862,7 +10463,10 @@ fn emit_instr(
                 // `ListAppend` pops the value and the pin natively.
                 stack.push(ESlot::val(f.ty));
                 stack.push(ESlot::val(arg_tys[0]));
-                push(TOp::ListAppend, None, stack, stmts);
+                append_char(stack, stmts, elem);
+                if !append_tuple(stmts, elem, false) {
+                    push(TOp::ListAppend, None, stack, stmts);
+                }
                 stack.pop();
                 stack.pop();
                 // `append` returns `None` — interpreter-stack only.
@@ -10102,6 +10706,7 @@ fn emit_instr(
                         return Ok(());
                     }
                     PureFn::Float => TOp::IntToFloatTos { guarded: false },
+                    PureFn::Ord if lanes[0] == JitType::Char => TOp::AsInt,
                     PureFn::Ord => {
                         // `ord(s[i])`: no string in between.
                         if let Some(last) = stmts.last_mut() {
@@ -10187,8 +10792,12 @@ fn emit_instr(
             // (only loads can produce a pinned value).
             if mark.kind == MarkKind::Len {
                 let buf = measured
-                    .filter(|_| matches!(arg_tys[0], JitType::Obj | JitType::Bytes))
-                    .and_then(|top| buf_operand(code, plan, &top, probes));
+                    .filter(|_| {
+                        matches!(arg_tys[0], JitType::Obj | JitType::Bytes | JitType::Str)
+                    })
+                    .and_then(|top| buf_operand(code, plan, &top, probes))
+                    // (A string without a header kept has its own helper.)
+                    .filter(|(kind, src)| *kind != BufKind::Str || *src != BufSrc::Other);
                 let op = if let Some((kind, src)) = buf {
                     TOp::BufLen { kind, src }
                 } else if arg_tys[0].is_list() {
@@ -10453,7 +11062,9 @@ fn emit_instr(
         }
         OpCode::CopyTop => {
             let depth = copy_depth(ins.arg, stack.len())?;
-            let t = stack[stack.len() - depth];
+            let at = stack.len() - depth;
+            stack[at].char_const = None;
+            let t = stack[at];
             if !t.is_plain() {
                 return Err(JitVerdict::UnsupportedOpcode("CALL (callee escapes)"));
             }
@@ -10501,6 +11112,9 @@ fn emit_instr(
                     .ok_or(JitVerdict::TypeUnknown)?;
                 let list = JitType::list_of(elem)
                     .ok_or(JitVerdict::UnsupportedOpcode("BUILD_LIST (element lane)"))?;
+                if let Some(turns) = plan.turns(code, i + 2, local_types) {
+                    push(TOp::RoomFor(turns), None, stack, stmts);
+                }
                 push(
                     TOp::BuildList {
                         n: 0,
@@ -10746,15 +11360,16 @@ fn emit_instr(
         OpCode::ListAppend => {
             let lane_slot = plan
                 .comp_lane_for_body(i)
-                .filter(|_| ins.arg == 2)
+                .filter(|_| ins.arg >= 2)
                 .ok_or(JitVerdict::UnsupportedOpcode("LIST_APPEND (shape)"))?;
             let elem = local_types
                 .get(lane_slot as usize)
                 .copied()
                 .flatten()
                 .ok_or(JitVerdict::TypeUnknown)?;
+            append_char(stack, stmts, elem);
             let v = stack.pop().ok_or(JitVerdict::StackUnderflow)?;
-            if !v.is_plain() || v.ty != elem {
+            if !v.is_plain() || !append_lane_matches(elem, v.ty) {
                 return Err(JitVerdict::UnsupportedOpcode("LIST_APPEND (element lane)"));
             }
             let acc = stack.last().ok_or(JitVerdict::StackUnderflow)?;
@@ -10763,7 +11378,9 @@ fn emit_instr(
                     "LIST_APPEND (accumulator lane)",
                 ));
             }
-            push(TOp::ListAppendKeep, None, stack, stmts);
+            if !append_tuple(stmts, elem, true) {
+                push(TOp::ListAppendKeep, None, stack, stmts);
+            }
         }
         // RFC 0071 WS4 — erased `BUILD_SLICE` (unit step): the marker
         // rides the emission stack; the present bounds keep their

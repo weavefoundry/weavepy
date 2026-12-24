@@ -14777,12 +14777,12 @@ impl Interpreter {
                 // effect leaf only when `CALLING_EFFECTS` (see above).
                 let mut missed = false;
                 if let (Object::Instance(i), Some(ext)) = (other, ext) {
-                    if let Some(site) = leaf_site_hit(ext, pc + 1, i.cls_raw().attr_version.peek().key())
+                    let key = i.cls_raw().attr_version.peek().key();
+                    let site = leaf_site_hit(ext, pc + 1, key).filter(|h| {
                         // SAFETY: the site's code is its live function's.
-                        .filter(|h| {
-                            CALLING_EFFECTS || !h.effect || !code_recurses(unsafe { &*h.code })
-                        })
-                    {
+                        CALLING_EFFECTS || !h.effect || !code_recurses(unsafe { &*h.code })
+                    });
+                    if let Some(site) = site {
                         match self.core_leaf_site_call(
                             code,
                             i,
@@ -14834,16 +14834,14 @@ impl Interpreter {
                             // version matched).
                             .is_some_and(|fp| {
                                 let f = unsafe { &*fp };
+                                let code = unsafe { &*f.code.as_ptr() };
                                 // (A leaf whose compiled plan gave up is an
                                 // ordinary call: the caller's direct one,
                                 // without the evaluation's set-up first.)
-                                !leaf_plan_gave_up(unsafe { &*f.code.as_ptr() })
+                                !leaf_plan_gave_up(code)
                                     && (fn_is_pure_leaf(f)
                                         || (fn_is_leaf(f)
-                                            && (CALLING_EFFECTS
-                                                || !code_recurses(unsafe {
-                                                    &*f.code.as_ptr()
-                                                }))))
+                                            && (CALLING_EFFECTS || !code_recurses(code))))
                             }),
                         _ => false,
                     };
@@ -26710,6 +26708,9 @@ impl Interpreter {
     /// so one whose allocation would start a collection is left to the
     /// full handler. (A list's `*=` repeats it in place: not this.)
     #[inline(never)]
+    ///
+    /// The operands are the stack's own: a list that nothing else holds (the
+    /// display of `[0] * n`) takes its copies itself, and is the result.
     fn core_seq_repeat(a: &Object, b: &Object) -> Option<Object> {
         let (seq, n) = match (a, b) {
             (Object::Tuple(_) | Object::List(_), Object::Int(n)) => (a, *n),
@@ -26736,6 +26737,15 @@ impl Interpreter {
             Object::List(x) => {
                 if crate::stdlib::tracemalloc_real::is_tracking() || gc_trace::auto_collect_due() {
                     return None;
+                }
+                if times > 0 && Rc::strong_count(x) == 1 {
+                    let mut own = x.try_borrow_mut().ok()?;
+                    if own.len().checked_mul(times)? > Self::CORE_REPEAT_MAX {
+                        return None;
+                    }
+                    repeat_in_place(&mut own, times);
+                    drop(own);
+                    return Some(seq.clone());
                 }
                 let x = x.try_borrow().ok()?;
                 if x.len().checked_mul(times)? > Self::CORE_REPEAT_MAX {
@@ -68631,10 +68641,10 @@ impl Interpreter {
             return None;
         };
         let pc = frame.pc as usize;
-        (pc < ext.dispatch_len && native.enters_at(pc) && !self.recs.full())
+        let enters = pc < ext.dispatch_len && native.enters_at(pc) && !self.recs.full();
         // SAFETY: the frame, which the step holds while the body runs, holds
         // the code and with it its native code.
-        .then(|| unsafe { &*std::ptr::from_ref(native) })
+        enters.then(|| unsafe { &*std::ptr::from_ref(native) })
     }
 
     /// [`Self::gen_step_native`] for a fresh ordinary frame a lean run
@@ -116116,6 +116126,39 @@ pub(crate) fn repeat_objects(unit: &[Object], times: usize, out: &mut Vec<Object
             done += n;
         }
         out.set_len(out.len() + total);
+    }
+}
+
+/// The most items a comprehension's list is made with room for before any
+/// has come.
+const MAX_COMP_ROOM: usize = 1 << 12;
+
+/// `items *= times`, for `times` of one or more.
+fn repeat_in_place(items: &mut Vec<Object>, times: usize) {
+    let len = items.len();
+    items.reserve_exact(len * (times - 1));
+    match items.as_slice() {
+        // (One number, or `None`: a bitwise fill.)
+        &[ref one @ (Object::None | Object::Bool(_) | Object::Int(_) | Object::Float(_))] => {
+            // SAFETY: the reserved room takes the items; such a value owns
+            // nothing, so a bitwise copy is a clone of it.
+            unsafe {
+                type Bits = std::mem::MaybeUninit<Object>;
+                let bits = std::ptr::from_ref(one).cast::<Bits>().read();
+                let at = items.as_mut_ptr().cast::<Bits>();
+                for k in 1..times {
+                    std::ptr::copy_nonoverlapping(&raw const bits, at.add(k), 1);
+                }
+                items.set_len(times);
+            }
+        }
+        _ => {
+            for _ in 1..times {
+                for k in 0..len {
+                    items.push(items[k].clone());
+                }
+            }
+        }
     }
 }
 

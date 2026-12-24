@@ -14,6 +14,7 @@ fn function(ops: &[TOp]) -> TFunc {
         entry_block: 0,
         global_guards: vec![],
         range_loops: vec![],
+        tables: Vec::new(),
         list_loops: vec![],
         iter_loops: vec![],
         comp_saved: vec![],

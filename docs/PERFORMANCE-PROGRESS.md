@@ -11688,6 +11688,39 @@ branch and pull request.
   - Old faults are fixed: with the frame JIT off, `a is b` was false for two
     names of one extension object; and a static class of an extension could
     have its attributes set, where CPython raises `TypeError`.
+  - Batch 148 (2026-12-24) is about loops over tables, strings, and
+    comprehensions in the optimizing compiler. Figures are instructions an
+    item in the container, with CPython 3.14's in parentheses.
+  - Nested lists of numbers are read and written in line: a row is looked up
+    once for as long as the code goes on using it, and `[0] * n`,
+    `[[0] * n for _ in range(m)]`, and `list(range(n))` are made and filled
+    with no trip out of compiled code. A matrix product goes from 310 to 84
+    (603), Floyd and Warshall's shortest paths from 440 to 88 (637), an edit
+    distance from 1,139 to 261 (1,612), a knapsack table from 244 to 99
+    (836), a game of life from 451 to 134 (750), and prefix sums from 679 to
+    269 (1,537).
+  - A character of a string is a number in compiled code until something
+    needs the string: comparing one, looking for it in a constant string or
+    set, `ord()`, `c.isdigit()` and its like, `c.upper()`, and `c.lower()`
+    make no object. Counting vowels goes from 131 to 64 (300), summing
+    `ord(c)` from 265 to 53 (1,208), scanning for tokens from 264 to 96
+    (739), upper-casing a character at a time from 295 to 55 (558), and a
+    Caesar cipher from 840 to 388 (1,192). Counting characters in a
+    dictionary is the one loop that lost, 560 to 598 (729).
+  - A list comprehension compiles whatever it steps: a range, `enumerate`,
+    `zip`, a second `for`, or another comprehension inside it. Its list is
+    made with room for every item where the count is known at the start.
+    `[x * i for i, x in enumerate(xs)]` goes from 221 to 127 (450), the
+    same over `zip` from 295 to 150 (381), one with two `for` clauses from
+    168 to 97 (291), and one that makes a grid from 234 to 116 (309).
+  - `for a, b in pairs` reads a pair of numbers in one short step, where the
+    step tried every special iterator first: 220 to 144 to sum the products
+    (451), and 277 to 200 to append the sums (385). A loop over a table's
+    rows finds each row by its place, which keeps a table of more than
+    sixteen rows from being looked up by address.
+  - Rust 1.101, which CI took up on December 22, lays some expressions out
+    differently and has a new lint. The places CI listed are written so that
+    the old formatter and the new one agree.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

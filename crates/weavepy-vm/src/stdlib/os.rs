@@ -3588,9 +3588,8 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
             let cached_inode = dir_entry_cached_inode(&entry);
             // (`file_type` is the read's `d_type` where the file system
             // supplies one.)
-            let kind = entry
-                .file_type()
-                .map_or(ENTRY_UNKNOWN, entry_kind_of);
+            let file_type = entry.file_type();
+            let kind = file_type.map_or(ENTRY_UNKNOWN, entry_kind_of);
             build_dir_entry(&cls, name_obj, path_obj, fs_path, kind, cached_inode)
         })
         .collect();

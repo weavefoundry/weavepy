@@ -126,7 +126,18 @@ pub enum SlotTag {
     /// binds the callee's default there before anything reads it. Only
     /// ever appears in a call marshal buffer under [`CALL_GAPS`].
     Default = 7,
+    /// A code point → the `str` of that one character (see
+    /// [`JitType::Char`]). Only in spills and locals.
+    Char = 8,
 }
+
+/// Set in the element tag `wpjit_build_list` is given for a list of lists:
+/// the rest is the tag of the rows' own elements.
+pub const ROWS_OF: i64 = 1 << 8;
+
+/// Set in the pin `wpjit_list_repeat` is given for a list only the
+/// expression holds: the result may take its place.
+pub const REPEAT_IN_PLACE: i64 = 1 << 32;
 
 /// Set in a `wpjit_call_py` argument count when some marshaled slots
 /// are tagged [`SlotTag::Default`].
@@ -166,6 +177,7 @@ impl SlotTag {
             5 => SlotTag::ObjPin,
             6 => SlotTag::None,
             7 => SlotTag::Default,
+            8 => SlotTag::Char,
             _ => SlotTag::Int,
         }
     }
@@ -742,6 +754,31 @@ pub(crate) fn buf_items_helper_addr() -> usize {
     BUF_ITEMS_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The `wpjit_char_str` helper (see [`crate::ir::TOp::CharToStr`]): the pin
+/// of the one-character string of a code point. It never fails and runs no
+/// Python code.
+///
+/// Beside it the `wpjit_char_is` helper: what a test of `str` (a
+/// [`crate::ir::StrMethod`]'s number) says of a character that isn't ASCII,
+/// 0 or 1, or the character a change of case makes it, negative where
+/// that's no single one.
+pub fn register_char_helpers(f: StrLenHelper, is: BytesGetHelper) {
+    CHAR_IS_HELPER.store(is as usize, std::sync::atomic::Ordering::Release);
+    CHAR_STR_HELPER.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn char_str_helper_addr() -> usize {
+    CHAR_STR_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn char_is_helper_addr() -> usize {
+    CHAR_IS_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static CHAR_IS_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHAR_STR_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STR_ORD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STR_ORD_AT_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STR_CHR_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -906,6 +943,10 @@ pub type IterNextHelper =
 /// (a mixed-lane literal); each element boxes by its own tag and the
 /// result rides the object-element lane. Never runs Python code;
 /// same safety contract as [`ListGetHelper`].
+///
+/// For an empty list (`n` of 0), `none_fill` of 2 or more is two more than
+/// the items to make room for, and a negative one is less by one than the
+/// complement of the pin of a list with as many items as will come.
 pub type BuildListHelper =
     unsafe extern "C" fn(frame: *mut JitFrame, n: i64, elem_tag: i64, none_fill: i64) -> i64;
 
@@ -915,6 +956,9 @@ pub type BuildListHelper =
 /// lane, and return the pin index — or a negative value to deopt
 /// (cap pressure). Never runs Python code; same safety contract as
 /// [`ListGetHelper`].
+///
+/// For a tuple literal, `n` holds the pin of a list to append the tuple to,
+/// plus one, in its high half (0 for none); the answer is then 0.
 pub type BuildTupleHelper = unsafe extern "C" fn(frame: *mut JitFrame, n: i64) -> i64;
 
 /// RFC 0071 WS4 — the embedder's `list * int` helper: build the

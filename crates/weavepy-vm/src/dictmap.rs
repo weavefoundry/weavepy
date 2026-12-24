@@ -1503,6 +1503,18 @@ impl<V> Table<V> {
         self.push_at(pos, hash, key, value);
     }
 
+    /// Whether entry `i`, if there's one, has `key`, the same string or an
+    /// equal machine int. (`i` as [`Self::find_native`] gives it.)
+    #[inline(always)]
+    pub fn entry_has_key(&self, i: usize, key: &Object) -> bool {
+        use crate::shared_value::SharedStr;
+        match (self.entries.get(i).map(|b| &b.key.0), key) {
+            (Some(Object::Str(a)), Object::Str(b)) => SharedStr::ptr_eq(a, b),
+            (Some(Object::Int(a)), Object::Int(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// The value of entry `i`, which a [`Self::find_native`] of the
     /// caller's found.
     ///

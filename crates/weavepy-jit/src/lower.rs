@@ -20,7 +20,7 @@ use weavepy_codegen::{
 use crate::engine::{FieldAt, InlineMethod, InlineTerm};
 use crate::ir::{
     AdapterKind, ArithKind, AttrSiteMeta, BlockId, BufKind, BufSrc, CmpKind, IntRound, MathFunc,
-    MethodRet, RangeStep, SliceOrigin, TFunc, TOp, TStmt, TTerm,
+    MethodRet, RangeStep, SliceOrigin, StrMethod, TFunc, TOp, TStmt, TTerm, Turns,
 };
 use crate::runtime::{self, JitFrame, JitStatus, SlotTag};
 use crate::value::JitType;
@@ -355,6 +355,11 @@ struct Lowerer<'a, 'b> {
     vstack: Vec<(Value, JitType)>,
     /// The local each loaded value came from (see [`Self::recv_facts`]).
     local_of: HashMap<Value, u32>,
+    /// The room to make in the next list built (see [`TOp::RoomFor`]).
+    room: Option<Value>,
+    /// For each local that holds characters, the pin of the string of the
+    /// one it holds now, -1 before something asks for it.
+    char_pins: HashMap<u32, Variable>,
     /// The token of the obj-global each such value was loaded from.
     global_of: HashMap<Value, u32>,
     /// The lists whose checked headers stay in variables (see
@@ -378,6 +383,9 @@ struct Lowerer<'a, 'b> {
     own_pins: HashSet<Value>,
     /// What the call helper just returned in the object lane.
     made: Option<Value>,
+    /// The list `BUILD_LIST` just made, which nothing but the stack holds
+    /// yet: `[0] * n` fills it in place.
+    fresh_list: Option<Value>,
     /// Receivers validated on the way here, by the local that holds
     /// them: the instance's payload pointer and its split values' block
     /// (null on a path that didn't validate), as [`Self::split_field_addr`]
@@ -419,6 +427,10 @@ struct Lowerer<'a, 'b> {
     /// While lowering an in-line method body: where its guards branch
     /// (the method helper's call) instead of a side exit.
     miss_redirect: Option<Block>,
+    /// The rows of nested lists being indexed at once (`g[y][x]`): list
+    /// pointers that stand on the stack in a pin's place (see
+    /// [`Lowerer::open_row`]).
+    rows: Vec<Value>,
     /// Per local slot, whether the body assigns it (see
     /// [`assigned_slots`]): a local it never assigns still holds the
     /// frame's own value, so exits and calls don't write it back.
@@ -430,6 +442,84 @@ struct Lowerer<'a, 'b> {
     unlisted_assignment: bool,
     /// See [`Built::called_leaf`].
     called_leaf: bool,
+}
+
+/// A nested list's element read whose row stands on the stack as its own
+/// pointer (see [`Lowerer::open_row`]): where its misses branch, and the
+/// stack to leave with.
+struct OpenRow {
+    out: Block,
+    snapshot: Vec<(Value, JitType)>,
+}
+
+/// How many of `rest`, the operations after an element read of the lane
+/// `elem`, go by until the row it read is indexed away: `g[y][x]`,
+/// `g[y][x] = v` or `g[y][x] += v`, with nothing in between that runs code,
+/// stores a local, or takes the row itself. `None` for any other use.
+fn row_window(elem: JitType, rest: &[TStmt]) -> Option<usize> {
+    /// Take `n` values off: whether the row was one of them.
+    fn take(stack: &mut Vec<bool>, n: usize) -> bool {
+        (0..n).fold(false, |row, _| stack.pop().unwrap_or(false) || row)
+    }
+    if !matches!(elem, JitType::ListInt | JitType::ListFloat) {
+        return None;
+    }
+    // Which of the values from the row up are the row.
+    let mut stack = vec![true];
+    for (i, st) in rest.iter().enumerate() {
+        let (pops, pushes) = match st.op {
+            TOp::PushConstInt(_)
+            | TOp::PushConstFloat(_)
+            | TOp::PushConstBool(_)
+            | TOp::LoadLocal(_) => (0, 1),
+            TOp::IntArith(kind) if kind != ArithKind::Pow => (2, 1),
+            TOp::FloatArith(ArithKind::Add | ArithKind::Sub | ArithKind::Mul)
+            | TOp::IntCmp(_)
+            | TOp::FloatCmp(_) => (2, 1),
+            TOp::IntNeg | TOp::FloatNeg | TOp::IntInvert | TOp::AsInt => (1, 1),
+            TOp::Dup { depth } => {
+                let at = stack.len().checked_sub(depth as usize)?;
+                stack.push(stack[at]);
+                continue;
+            }
+            TOp::Swap2 | TOp::SwapN { .. } => {
+                let depth = match st.op {
+                    TOp::SwapN { depth } => depth as usize,
+                    _ => 2,
+                };
+                let len = stack.len();
+                stack.swap(len - 1, len.checked_sub(depth)?);
+                continue;
+            }
+            TOp::ListGet {
+                elem: JitType::Int | JitType::Float,
+            } => {
+                // (Another list's element is read through its own pin.)
+                if take(&mut stack, 1) {
+                    return None;
+                }
+                stack.pop();
+                stack.push(false);
+                if !stack.contains(&true) {
+                    return Some(i + 1);
+                }
+                continue;
+            }
+            TOp::ListSet => {
+                let idx = take(&mut stack, 1);
+                let row = take(&mut stack, 1);
+                let val = take(&mut stack, 1);
+                let done = row && !idx && !val && !stack.contains(&true);
+                return done.then_some(i + 1);
+            }
+            _ => return None,
+        };
+        if take(&mut stack, pops) {
+            return None;
+        }
+        stack.extend(std::iter::repeat_n(false, pushes));
+    }
+    None
 }
 
 /// Which local slots `tfunc`'s body assigns after the entry loads them:
@@ -691,7 +781,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     /// Forget every list's header, at this point of the code, and every
-    /// container kept with its attribute.
+    /// container kept with its attribute. (A local's text or bytes stay
+    /// where they are: nothing changes them, and its pin holds them.)
     fn drop_heads(&mut self) {
         for k in 0..self.attr_pins.len() {
             self.drop_attr(k);
@@ -702,7 +793,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let none = self.b.ins().iconst(self.ptr_ty, 0);
         for k in 0..self.heads.len() {
-            self.b.def_var(self.heads[k].items, none);
+            let fixed = matches!(
+                (self.heads[k].src, self.heads[k].kind),
+                (
+                    BufSrc::Local(_),
+                    HeadKind::Buf(BufKind::Str | BufKind::Bytes)
+                )
+            );
+            if !fixed {
+                self.b.def_var(self.heads[k].items, none);
+            }
         }
     }
 
@@ -926,6 +1026,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// Make the header variables of the lists worth keeping one for: the
     /// list-lane locals of a function with a loop, the most used first.
     fn make_heads(&mut self) {
+        let converts = |s: &TStmt| matches!(s.op, TOp::CharToStr { .. });
+        if self
+            .tfunc
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(converts)
+        {
+            let none = self.b.ins().iconst(types::I64, -1);
+            for (slot, lane) in self.tfunc.local_types.iter().enumerate() {
+                if *lane == Some(JitType::Char) {
+                    let pin = self.b.declare_var(types::I64);
+                    self.b.def_var(pin, none);
+                    self.char_pins.insert(slot as u32, pin);
+                }
+            }
+        }
         let back_edge = self.tfunc.blocks.iter().enumerate().any(|(i, b)| {
             matches!(b.term, TTerm::Jump(t)
                 | TTerm::BranchFalse { target: t, .. }
@@ -1082,8 +1199,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         loops.retain(|l| {
             let within = |b: usize| (l.first..=l.last).contains(&b);
             let mut stmts = blocks[l.first..=l.last].iter().flat_map(|b| &b.stmts);
-            stmts.any(|s| matches!(s.op, TOp::ListAppend | TOp::ListAppendKeep))
-                && !edges().any(|(i, t)| !within(i) && within(t) && t != l.first)
+            stmts.any(|s| {
+                matches!(
+                    s.op,
+                    TOp::ListAppend | TOp::ListAppendKeep | TOp::AppendTuple { .. }
+                )
+            }) && !edges().any(|(i, t)| !within(i) && within(t) && t != l.first)
         });
         for l in &mut loops {
             l.used = used(l.first, l.last);
@@ -1318,6 +1439,114 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(on);
     }
 
+    /// Whether the character `c` is in `set`, a bit for each ASCII one: 0 or
+    /// 1.
+    fn char_in(&mut self, c: Value, set: [u64; 2]) -> Value {
+        let word = |k: usize| set[k] as i64;
+        let low = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, c, 64);
+        let (w0, w1) = (
+            self.b.ins().iconst(types::I64, word(0)),
+            self.b.ins().iconst(types::I64, word(1)),
+        );
+        let bits = self.b.ins().select(low, w0, w1);
+        // (The shift takes its count modulo 64.)
+        let bit = self.b.ins().ushr(bits, c);
+        let ascii = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, c, 128);
+        let ascii = self.b.ins().uextend(types::I64, ascii);
+        self.b.ins().band(bit, ascii)
+    }
+
+    /// [`TOp::CharIs`].
+    fn emit_char_is(&mut self, test: StrMethod) {
+        let (c, _) = self.pop();
+        let set = test.ascii_set().expect("a test of characters");
+        let found = self.b.declare_var(types::I64);
+        let bit = self.char_in(c, set);
+        self.b.def_var(found, bit);
+        let wide = self.b.create_block();
+        let done = self.b.create_block();
+        let other = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, c, 127);
+        self.b.ins().brif(other, wide, &[], done, &[]);
+        self.b.switch_to_block(wide);
+        self.b.set_cold_block(wide);
+        let sig = self.list_helper_sig();
+        let helper = runtime::char_is_helper_addr() as i64;
+        let helper = self.b.ins().iconst(self.ptr_ty, helper);
+        let test = self.b.ins().iconst(types::I64, test as i64);
+        let call = self.call_pure(sig, helper, &[self.frame_ptr, c, test]);
+        let answer = self.b.inst_results(call)[0];
+        self.b.def_var(found, answer);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        let v = self.b.use_var(found);
+        self.vstack.push((v, JitType::Bool));
+    }
+
+    /// [`TOp::CharToStr`]: the string of a character read from a local is
+    /// kept while the local holds it.
+    fn emit_char_to_str(&mut self, depth: u8) {
+        let at = self.vstack.len() - 1 - usize::from(depth);
+        let (c, _) = self.vstack[at];
+        let kept = self.local_of.get(&c).and_then(|s| self.char_pins.get(s));
+        let Some(&kept) = kept else {
+            self.vstack[at] = (self.char_str(c), JitType::Str);
+            return;
+        };
+        let have = self.b.use_var(kept);
+        let make = self.b.create_block();
+        let done = self.b.create_block();
+        let none = self.b.ins().icmp_imm(IntCC::SignedLessThan, have, 0);
+        self.b.ins().brif(none, make, &[], done, &[]);
+        self.b.switch_to_block(make);
+        let pin = self.char_str(c);
+        self.b.def_var(kept, pin);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.vstack[at] = (self.b.use_var(kept), JitType::Str);
+    }
+
+    /// The pin of the string of the character `c`.
+    fn char_str(&mut self, c: Value) -> Value {
+        let sig = self.pin_helper_sig();
+        let helper = runtime::char_str_helper_addr() as i64;
+        let helper = self.b.ins().iconst(self.ptr_ty, helper);
+        let call = self.call_pure(sig, helper, &[self.frame_ptr, c]);
+        self.b.inst_results(call)[0]
+    }
+
+    /// Lower the slow way of an operation that gives `v` unless its checks
+    /// branched to `miss`: a helper answers instead, or, with a negative
+    /// number, sends the activation to the interpreter at `pc`. Lowering
+    /// goes on with what either gave.
+    fn miss_asks(
+        &mut self,
+        miss: Block,
+        v: Value,
+        (sig, helper): (SigRef, usize),
+        args: &[Value],
+        pc: u32,
+        snapshot: &[(Value, JitType)],
+    ) -> Value {
+        let got = self.b.declare_var(types::I64);
+        self.b.def_var(got, v);
+        let done = self.b.create_block();
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(miss);
+        self.b.set_cold_block(miss);
+        let helper = self.b.ins().iconst(self.ptr_ty, helper as i64);
+        let mut all = vec![self.frame_ptr];
+        all.extend_from_slice(args);
+        let call = self.call_pure(sig, helper, &all);
+        let answer = self.b.inst_results(call)[0];
+        self.b.def_var(got, answer);
+        let none = self.b.ins().icmp_imm(IntCC::SignedLessThan, answer, 0);
+        let out = self.b.create_block();
+        self.b.ins().brif(none, out, &[], done, &[]);
+        self.b.switch_to_block(done);
+        self.miss_deopts(out, pc, snapshot);
+        self.b.use_var(got)
+    }
+
     /// The `i`th of the items of a container of `kind`; one its lane can't
     /// hold branches to `miss`.
     fn buf_item(&mut self, items: Value, i: Value, kind: BufKind, miss: Block) -> Value {
@@ -1329,7 +1558,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | BufKind::ByteArray
             | BufKind::View
             | BufKind::ViewMut
-            | BufKind::U8 => self.b.ins().uload8(types::I64, t, at, 0),
+            | BufKind::U8
+            | BufKind::Str => self.b.ins().uload8(types::I64, t, at, 0),
             BufKind::I8 => self.b.ins().sload8(types::I64, t, at, 0),
             BufKind::I16 => self.b.ins().sload16(types::I64, t, at, 0),
             BufKind::U16 => self.b.ins().uload16(types::I64, t, at, 0),
@@ -1357,7 +1587,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// [`TOp::GuardBuf`].
     fn emit_guard_buf(&mut self, kind: BufKind, depth: u8, pc: u32) {
         let snapshot = self.vstack.clone();
-        let (pin, _) = self.vstack[self.vstack.len() - 1 - usize::from(depth)];
+        let (pin, lane) = self.vstack[self.vstack.len() - 1 - usize::from(depth)];
+        if kind == BufKind::Str {
+            if lane != JitType::Str {
+                // (Any string will do, ASCII or not.)
+                let sig = self.pin_helper_sig();
+                let helper = runtime::str_len_helper_addr() as i64;
+                let helper = self.b.ins().iconst(self.ptr_ty, helper);
+                let call = self.call_pure(sig, helper, &[self.frame_ptr, pin]);
+                let len = self.b.inst_results(call)[0];
+                let other = self.b.ins().icmp_imm(IntCC::SignedLessThan, len, 0);
+                let cont = self.guard(other, pc, &snapshot);
+                self.b.switch_to_block(cont);
+            }
+            return;
+        }
         let miss = self.b.create_block();
         let src = self.pin_src(pin);
         self.buf_items(pin, src, kind, miss);
@@ -1374,6 +1618,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (items, len) = self.buf_items(pin, src, kind, miss);
         let i = self.seq_index(len, idx, miss);
         let v = self.buf_item(items, i, kind, miss);
+        if kind == BufKind::Str {
+            // A string that isn't ASCII has its characters found by the
+            // embedder.
+            let sig = self.list_helper_sig();
+            let helper = runtime::str_ord_at_helper_addr();
+            let v = self.miss_asks(miss, v, (sig, helper), &[pin, idx], pc, &snapshot);
+            self.vstack.push((v, JitType::Char));
+            return;
+        }
         self.miss_deopts(miss, pc, &snapshot);
         self.vstack.push((v, kind.elem()));
     }
@@ -1452,8 +1705,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (pin, _) = self.pop();
         let miss = self.b.create_block();
         let src = self.pin_src(pin);
-        let (_, len) = self.buf_items(pin, src, kind, miss);
-        self.miss_deopts(miss, pc, &snapshot);
+        let (_, mut len) = self.buf_items(pin, src, kind, miss);
+        if kind == BufKind::Str {
+            let sig = self.pin_helper_sig();
+            let helper = runtime::str_len_helper_addr();
+            len = self.miss_asks(miss, len, (sig, helper), &[pin], pc, &snapshot);
+        } else {
+            self.miss_deopts(miss, pc, &snapshot);
+        }
         self.vstack.push((len, JitType::Int));
     }
 
@@ -1486,6 +1745,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             global_obj_vars: HashMap::default(),
             vstack: Vec::new(),
             local_of: HashMap::default(),
+            char_pins: HashMap::default(),
+            room: None,
             global_of: HashMap::default(),
             heads: Vec::new(),
             head_loops: Vec::new(),
@@ -1497,6 +1758,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             own_vars: Vec::new(),
             own_pins: HashSet::default(),
             made: None,
+            fresh_list: None,
             recv_facts: Vec::new(),
             pending_facts: None,
             facts_kept: false,
@@ -1508,6 +1770,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             leaves: Vec::new(),
             inline_method: None,
             miss_redirect: None,
+            rows: Vec::new(),
             assignable: Vec::new(),
             var_slots: Vec::new(),
             unlisted_assignment: false,
@@ -1531,6 +1794,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let slot = self.var_slots.get(var.index()).copied();
         // (A value loaded before this no longer names the local.)
         self.local_of.retain(|_, s| Some(*s) != slot);
+        if let Some(&kept) = slot.as_ref().and_then(|s| self.char_pins.get(s)) {
+            let none = self.b.ins().iconst(types::I64, -1);
+            self.b.def_var(kept, none);
+        }
         let mut none = None;
         for k in 0..self.heads.len() {
             if matches!(self.heads[k].src, BufSrc::Local(s) if Some(s) == slot) {
@@ -1573,6 +1840,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // (the rebuild resolves the pin to the real payload).
             // RFC 0073 WS2 — `Dict` pins ride the same tag.
             JitType::Obj | JitType::Str | JitType::Bytes | JitType::Dict => SlotTag::ObjPin as i64,
+            JitType::Char => SlotTag::Char as i64,
             JitType::Unknown => SlotTag::Int as i64,
         }
     }
@@ -1612,6 +1880,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             none_fill: false,
                             ..
                         } | TOp::BuildTuple { .. }
+                            | TOp::AppendTuple { .. }
                             | TOp::BuildMap { .. }
                             | TOp::BuildSet { .. }
                             | TOp::BuildString { .. }
@@ -1822,6 +2091,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let mut i = 0;
         while i < block.stmts.len() {
             let stmt = block.stmts[i];
+            if let (TOp::ListGet { elem }, None) = (stmt.op, self.miss_redirect) {
+                if let Some(n) = row_window(elem, &block.stmts[i + 1..]) {
+                    if let Some(row) = self.open_row(elem) {
+                        for &st in &block.stmts[i + 1..=i + n] {
+                            self.emit_stmt(st);
+                        }
+                        self.close_row(&row, stmt.pc);
+                        i += 1 + n;
+                        continue;
+                    }
+                }
+            }
             if let Some(window) = block.stmts.get(i..i + 4) {
                 if self.repeated_scalar_read(window) {
                     self.emit_stmt(window[0]);
@@ -2027,7 +2308,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 let body_pre = self.b.create_block();
                 let eb = self.cl_blocks[exit];
-                self.b.ins().brif(cond, body_pre, &[], eb, &[]);
+                // (A comprehension's list lies on the stack all along.)
+                let args = self.block_args();
+                self.b.ins().brif(cond, body_pre, &[], eb, &args);
                 self.b.switch_to_block(body_pre);
                 self.def_local(loop_var, cur);
                 let next = if step == RangeStep::Const(1) {
@@ -2042,7 +2325,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 self.def_local(cur_var, next);
                 let bb = self.cl_blocks[body];
-                self.b.ins().jump(bb, &[]);
+                self.b.ins().jump(bb, &args);
             }
             // RFC 0071 WS4 — the list-loop step: the registered
             // `wpjit_list_next` helper re-checks the index against the
@@ -2365,6 +2648,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if !matches!(stmt.op, TOp::StoreLocal(_)) {
             self.made = None;
         }
+        if !matches!(
+            stmt.op,
+            TOp::LoadLocal(_)
+                | TOp::PushConstInt(_)
+                | TOp::IntArith(_)
+                | TOp::ListLen
+                | TOp::ListRepeat
+        ) {
+            self.fresh_list = None;
+        }
         self.emit_stmt_inner(stmt);
         let keeps = match stmt.op {
             // (A read's helper stores nothing and runs no code. A store
@@ -2379,6 +2672,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             TOp::PushConstInt(_)
             | TOp::PushConstBool(_)
             | TOp::PushConstFloat(_)
+            | TOp::PushConstChar(_)
+            | TOp::CharIn { .. }
+            | TOp::CharIs(_)
+            | TOp::CharCase { .. }
+            | TOp::ConstItem { .. }
             | TOp::LoadLocal(_)
             | TOp::IntArith(_)
             | TOp::FloatArith(_)
@@ -2662,6 +2960,58 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             TOp::PushConstBool(v) => {
                 let val = self.b.ins().iconst(types::I64, i64::from(v));
                 self.vstack.push((val, JitType::Bool));
+            }
+            TOp::PushConstChar(c) => {
+                let val = self.b.ins().iconst(types::I64, i64::from(c));
+                self.vstack.push((val, JitType::Char));
+            }
+            TOp::CharIn { set, negate } => {
+                let (c, _) = self.pop();
+                let mut v = self.char_in(c, set);
+                if negate {
+                    v = self.b.ins().bxor_imm(v, 1);
+                }
+                self.vstack.push((v, JitType::Bool));
+            }
+            TOp::CharIs(test) => self.emit_char_is(test),
+            TOp::CharToStr { depth } => self.emit_char_to_str(depth),
+            TOp::CharCase { upper } => {
+                let snapshot = self.vstack.clone();
+                let (c, _) = self.pop();
+                // An ASCII letter of the other case differs in one bit.
+                let first = if upper {
+                    i64::from(b'a')
+                } else {
+                    i64::from(b'A')
+                };
+                let at = self.b.ins().iadd_imm(c, -first);
+                let letter = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, at, 26);
+                let letter = self.b.ins().uextend(types::I64, letter);
+                let bit = self.b.ins().ishl_imm(letter, 5);
+                let v = self.b.ins().bxor(c, bit);
+                let miss = self.b.create_block();
+                let wide = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, c, 127);
+                self.miss_if(wide, miss);
+                let sig = self.list_helper_sig();
+                let helper = runtime::char_is_helper_addr();
+                let method = if upper {
+                    StrMethod::Upper
+                } else {
+                    StrMethod::Lower
+                };
+                let method = self.b.ins().iconst(types::I64, method as i64);
+                let v = self.miss_asks(miss, v, (sig, helper), &[c, method], stmt.pc, &snapshot);
+                self.vstack.push((v, JitType::Char));
+            }
+            TOp::ConstItem { table, out } => {
+                let (at, _) = self.pop();
+                let items = self.tfunc.tables[table as usize].as_ptr();
+                let base = self.b.ins().iconst(self.ptr_ty, items as i64);
+                let off = self.b.ins().ishl_imm(at, 3);
+                let addr = self.b.ins().iadd(base, off);
+                let ty = Self::cl_ty(out);
+                let v = self.b.ins().load(ty, MemFlags::trusted(), addr, 0);
+                self.vstack.push((v, out));
             }
             TOp::PushConstFloat(bits) => {
                 let val = self.b.ins().f64const(f64::from_bits(bits));
@@ -2983,7 +3333,35 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             } => {
                 self.emit_build_list(n, elem, none_fill, mixed, konst, stmt.pc);
             }
-            TOp::BuildTuple { n } => self.emit_build_tuple(n, stmt.pc),
+            TOp::BuildTuple { n } => {
+                let made = self.emit_build_tuple(n, false, stmt.pc);
+                self.vstack.push((made, JitType::Obj));
+            }
+            TOp::RoomFor(turns) => {
+                let slot = |s: u32| self.vars[s as usize].expect("a loop's slot");
+                self.room = Some(match turns {
+                    Turns::Range { cur, stop } => {
+                        let (cur, stop) = (slot(cur), slot(stop));
+                        let (cur, stop) = (self.b.use_var(cur), self.b.use_var(stop));
+                        let left = self.b.ins().isub(stop, cur);
+                        let none = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, stop, cur);
+                        let least = self.b.ins().iconst(types::I64, 2);
+                        let room = self.b.ins().iadd_imm(left, 2);
+                        self.b.ins().select(none, least, room)
+                    }
+                    Turns::List(list) => {
+                        let pin = slot(list);
+                        let pin = self.b.use_var(pin);
+                        self.b.ins().bxor_imm(pin, -1)
+                    }
+                });
+            }
+            TOp::AppendTuple { n, keep } => {
+                self.emit_build_tuple(n, true, stmt.pc);
+                if !keep {
+                    self.pop();
+                }
+            }
             TOp::BuildMap { n } => self.emit_build_map(n, stmt.pc),
             TOp::PushConstStr { idx } => {
                 self.emit_const_pin(idx, stmt.pc, runtime::const_str_helper_addr(), JitType::Str)
@@ -2998,7 +3376,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             TOp::StrGetItem => self.emit_str_get(stmt.pc),
             TOp::BuildString { n } => self.emit_build_string(n, stmt.pc),
             TOp::ListRepeat => self.emit_list_repeat(stmt.pc),
-            TOp::ListFromRange { pops, deopt_pc } => self.emit_list_from_range(pops, deopt_pc),
+            TOp::ListFromRange { pops, deopt_pc } => {
+                self.emit_list_from_range(pops, deopt_pc, stmt.pc);
+            }
             TOp::ListSlice {
                 start,
                 stop,
@@ -3797,9 +4177,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .ins()
             .iconst(self.ptr_ty, runtime::build_list_helper_addr() as i64);
         let nv = self.b.ins().iconst(types::I64, i64::from(n));
-        let tag_imm = if mixed { -1 } else { Self::tag(elem) };
+        // (Rows are pins of a list's lane, which the helper must know.)
+        let tag_imm = match elem.elem_lane() {
+            _ if mixed => -1,
+            Some(of) => runtime::ROWS_OF | Self::tag(of),
+            None => Self::tag(elem),
+        };
         let tag = self.b.ins().iconst(types::I64, tag_imm);
-        let fill = self.b.ins().iconst(types::I64, i64::from(none_fill));
+        // (Room for what a comprehension's loop will append, see
+        // `BuildListHelper`.)
+        let fill = match self.room.take() {
+            Some(room) if n == 0 => room,
+            _ => self.b.ins().iconst(types::I64, i64::from(none_fill)),
+        };
         let call = self.call_out(sig, helper, &[self.frame_ptr, nv, tag, fill]);
         let res = self.b.inst_results(call)[0];
         let bad = self.b.ins().icmp_imm(IntCC::SignedLessThan, res, 0);
@@ -3807,6 +4197,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(cont);
         let lane = JitType::list_of(elem).unwrap_or(JitType::ListObj);
         self.vstack.push((res, lane));
+        self.fresh_list = Some(res);
     }
 
     /// Pop the top `n` native stack values into the marshal buffer
@@ -3831,8 +4222,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// elements stage with per-element tags (a tuple literal mixes
     /// lanes freely), the fresh tuple pins on the object lane.
     /// Negative status deopts (cap pressure) and the interpreter
-    /// re-executes the `BUILD_TUPLE`.
-    fn emit_build_tuple(&mut self, n: u32, pc: u32) {
+    /// re-executes the `BUILD_TUPLE`. With `append`, the tuple goes to the
+    /// end of the list whose pin the elements lie on instead.
+    fn emit_build_tuple(&mut self, n: u32, append: bool, pc: u32) -> Value {
         let snapshot = self.vstack.clone();
         self.stage_elements(n, true);
         let sig = self.pin_helper_sig();
@@ -3840,13 +4232,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .b
             .ins()
             .iconst(self.ptr_ty, runtime::build_tuple_helper_addr() as i64);
-        let nv = self.b.ins().iconst(types::I64, i64::from(n));
+        let mut nv = self.b.ins().iconst(types::I64, i64::from(n));
+        if append {
+            let (list, _) = *self.vstack.last().expect("a list to append to");
+            let above = self.b.ins().iadd_imm(list, 1);
+            let above = self.b.ins().ishl_imm(above, 32);
+            nv = self.b.ins().bor(above, nv);
+        }
         let call = self.call_out(sig, helper, &[self.frame_ptr, nv]);
         let res = self.b.inst_results(call)[0];
         let bad = self.b.ins().icmp_imm(IntCC::SignedLessThan, res, 0);
         let cont = self.guard(bad, pc, &snapshot);
         self.b.switch_to_block(cont);
-        self.vstack.push((res, JitType::Obj));
+        res
     }
 
     /// RFC 0076 WS8 — `BUILD_SET k` through `wpjit_build_set`:
@@ -4039,12 +4437,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let snapshot = self.vstack.clone();
         let (count, _) = self.pop();
         let (pin, lane) = self.pop();
+        let from = if self.fresh_list.take() == Some(pin) {
+            self.b.ins().bor_imm(pin, runtime::REPEAT_IN_PLACE)
+        } else {
+            pin
+        };
         let sig = self.list_helper_sig();
         let helper = self
             .b
             .ins()
             .iconst(self.ptr_ty, runtime::list_repeat_helper_addr() as i64);
-        let call = self.call_out(sig, helper, &[self.frame_ptr, pin, count]);
+        let call = self.call_out(sig, helper, &[self.frame_ptr, from, count]);
         let res = self.b.inst_results(call)[0];
         let bad = self.b.ins().icmp_imm(IntCC::SignedLessThan, res, 0);
         let cont = self.guard(bad, pc, &snapshot);
@@ -4055,15 +4458,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// `list(range(...))` through `wpjit_list_from_range`. The bounds
     /// pop first, so the deopt snapshot is the stack the erased
     /// `LOAD_GLOBAL list` (`deopt_pc`) saw: the interpreter re-runs the
-    /// whole expression.
-    fn emit_list_from_range(&mut self, pops: u8, deopt_pc: u32) {
+    /// whole expression. Bounds evaluated for once stay: it makes the range
+    /// with them, at the inner call before this one.
+    fn emit_list_from_range(&mut self, pops: u8, deopt_pc: u32, pc: u32) {
+        let kept = (deopt_pc + 1 == pc).then(|| self.vstack.clone());
         let (stop, _) = self.pop();
         let start = if pops == 2 {
             self.pop().0
         } else {
             self.b.ins().iconst(types::I64, 0)
         };
-        let snapshot = self.vstack.clone();
+        let snapshot = kept.unwrap_or_else(|| self.vstack.clone());
         let sig = self.list_helper_sig();
         let helper = self
             .b
@@ -4543,8 +4948,35 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let here = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
                 self.b.ins().brif(here, more, &[], eb, &args);
                 self.b.switch_to_block(more);
-                got.push(self.buf_item(items, idx, kind, miss));
-                self.miss_deopts(miss, pc, &snapshot);
+                let v = self.buf_item(items, idx, kind, miss);
+                if kind != BufKind::Str {
+                    got.push(v);
+                    self.miss_deopts(miss, pc, &snapshot);
+                    continue;
+                }
+                // A string that isn't ASCII: the embedder finds the
+                // character, or none at the end.
+                let ch = self.b.declare_var(types::I64);
+                self.b.def_var(ch, v);
+                let have = self.b.create_block();
+                self.b.ins().jump(have, &[]);
+                self.b.switch_to_block(miss);
+                self.b.set_cold_block(miss);
+                let sig = self.list_helper_sig();
+                let helper = runtime::str_ord_at_helper_addr() as i64;
+                let helper = self.b.ins().iconst(self.ptr_ty, helper);
+                let call = self.call_pure(sig, helper, &[self.frame_ptr, seq, idx]);
+                let code = self.b.inst_results(call)[0];
+                self.b.def_var(ch, code);
+                let end = self.b.ins().icmp_imm(IntCC::SignedLessThan, code, 0);
+                self.b.ins().brif(end, eb, &args, have, &[]);
+                self.b.switch_to_block(have);
+                let v = self.b.use_var(ch);
+                got.push(if elem == JitType::Char {
+                    v
+                } else {
+                    self.char_str(v)
+                });
                 continue;
             }
             // A scalar element of a scalar-lane list, or the end of the
@@ -6471,6 +6903,37 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         r
     }
 
+    /// The element read of a nested list whose row the next operations only
+    /// index (see [`row_window`]): the row's own pointer goes on the stack,
+    /// where a pin of it would take a lookup and an entry of the table.
+    /// Nothing until [`Self::close_row`] runs code or stores a local, so the
+    /// outer list keeps the row, and whatever misses goes back to this read.
+    /// `None` (nothing lowered) without the layout.
+    fn open_row(&mut self, elem: JitType) -> Option<OpenRow> {
+        let l = *runtime::obj_layout()?;
+        let snapshot = self.vstack.clone();
+        let out = self.b.create_block();
+        self.b.set_cold_block(out);
+        let (idx, _) = self.pop();
+        let (pin, _) = self.pop();
+        let slot = self.pin_src(pin);
+        let (items, len) = self.list_items(&l, pin, slot, elem, out, true);
+        let at = self.list_elem(items, len, idx, out);
+        let row = self.inline_field_value(&l, at, elem, out);
+        self.rows.push(row);
+        self.vstack.push((row, elem));
+        self.miss_redirect = Some(out);
+        Some(OpenRow { out, snapshot })
+    }
+
+    /// The end of the operations that index the row [`Self::open_row`]
+    /// read, at `pc`.
+    fn close_row(&mut self, row: &OpenRow, pc: u32) {
+        self.miss_redirect = None;
+        self.rows.clear();
+        self.miss_deopts(row.out, pc, &row.snapshot);
+    }
+
     /// RFC 0061 WS5 — pinned-list element read via the registered
     /// `wpjit_list_get` helper. A non-zero status deopts at this pc
     /// with both operands spilled (the pin reference rebuilds into the
@@ -6482,6 +6945,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let snapshot = self.vstack.clone();
         let (idx, _) = self.pop();
         let (pin, _) = self.pop();
+        if self.rows.contains(&pin) {
+            let l = *runtime::obj_layout().expect("a row's layout");
+            let miss = self.miss_redirect.expect("a row's window");
+            let (items, len) = self.list_header(&l, pin, miss, true);
+            let at = self.list_elem(items, len, idx, miss);
+            let v = self.inline_field_value(&l, at, elem, miss);
+            self.vstack.push((v, elem));
+            return;
+        }
         // A scalar element of a scalar-lane list, read in line.
         let mut join = None;
         if let (Some(l), JitType::Int | JitType::Float | JitType::Bool) =
@@ -6541,6 +7013,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (idx, _) = self.pop();
         let (pin, _) = self.pop();
         let (val, vty) = self.pop();
+        if self.rows.contains(&pin) {
+            let l = *runtime::obj_layout().expect("a row's layout");
+            let miss = self.miss_redirect.expect("a row's window");
+            let (items, len) = self.list_header(&l, pin, miss, false);
+            let at = self.list_elem(items, len, idx, miss);
+            self.store_scalar_over_scalar(&l, at, val, vty, miss);
+            return;
+        }
         // A scalar over a scalar element of a list of that lane, stored in
         // line (no release).
         let mut stored = None;

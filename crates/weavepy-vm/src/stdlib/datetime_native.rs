@@ -3184,9 +3184,10 @@ fn local_tm(u: i64) -> Option<([i64; 6], i64, Option<Vec<u8>>)> {
     if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() || tm.tm_sec > 59 {
         return None;
     }
-    let zone = (!tm.tm_zone.is_null())
-        // SAFETY: a NUL-terminated name libc keeps for the process.
-        .then(|| unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_bytes().to_vec());
+    let named = !tm.tm_zone.is_null();
+    // SAFETY: a NUL-terminated name libc keeps for the process.
+    let zone = named.then(|| unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) });
+    let zone = zone.map(|z| z.to_bytes().to_vec());
     let f = [
         i64::from(tm.tm_year) + 1900,
         i64::from(tm.tm_mon) + 1,

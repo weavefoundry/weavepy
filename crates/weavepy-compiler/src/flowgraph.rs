@@ -1942,11 +1942,7 @@ impl Cfg {
     /// `is_exit_or_eval_check_without_lineno`.
     fn is_exit_or_eval_check_without_lineno(&self, b: BlockId) -> bool {
         let blk = &self.blocks[b];
-        if blk.exits_scope() || blk.has_eval_break() {
-            blk.has_no_lineno()
-        } else {
-            false
-        }
+        (blk.exits_scope() || blk.has_eval_break()) && blk.has_no_lineno()
     }
 
     /// `duplicate_exits_without_lineno`.

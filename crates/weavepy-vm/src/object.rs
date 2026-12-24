@@ -17318,11 +17318,7 @@ pub(crate) fn i64_eq_f64(a: i64, b: f64) -> bool {
         return false;
     }
     // `b` is integral; it can equal an `i64` only inside `[-2**63, 2**63)`.
-    if (-TWO_POW_63..TWO_POW_63).contains(&b) {
-        (b as i64) == a
-    } else {
-        false
-    }
+    (-TWO_POW_63..TWO_POW_63).contains(&b) && (b as i64) == a
 }
 
 /// Exact `i64` vs `f64` ordering (see [`i64_eq_f64`]).

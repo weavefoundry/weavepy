@@ -22001,6 +22001,32 @@ unsafe extern "C" fn h_fstring(at: *mut Object, kind: u64) -> u32 {
     u32::from(!done)
 }
 
+/// [`h_build`]'s `list` for the list of a comprehension that takes an item
+/// for each of the iterator's below it.
+const COMP_LIST: u32 = 3;
+
+/// How many items to make a comprehension's list with room for, by the
+/// iterator it steps: those left in a list, a tuple or a range, and none for
+/// another iterator.
+#[inline]
+fn comp_room(it: &crate::object::PyIterator) -> usize {
+    use crate::object::PyIterator;
+    let left = match it {
+        PyIterator::List { items, index, .. } => {
+            // SAFETY: as above.
+            unsafe { items.peek() }.map_or(0, |l| l.len().saturating_sub(*index))
+        }
+        PyIterator::Tuple { items, index } => items.len().saturating_sub(*index),
+        PyIterator::Range {
+            current,
+            stop,
+            step: 1,
+        } => usize::try_from(stop.saturating_sub(*current)).unwrap_or(0),
+        _ => 0,
+    };
+    left.min(crate::MAX_COMP_ROOM)
+}
+
 unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32) -> u32 {
     // SAFETY: the code passes its live state and `n` initialized stack
     // slots (or, for `n == 0`, a free one).
@@ -22016,7 +22042,17 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
             if crate::gc_trace::auto_collect_due() {
                 return 1;
             }
-            let mut items = Vec::<Object>::with_capacity(n);
+            // (A comprehension's, that takes an item for each of the
+            // iterator's below it.)
+            let mut room = n;
+            if list == COMP_LIST {
+                if let Object::Iter(it) = &*at.sub(1) {
+                    // SAFETY: a read of the iterator's own fields; nothing
+                    // here runs code (see `GilCell::peek`).
+                    room = it.peek().map_or(0, comp_room);
+                }
+            }
+            let mut items = Vec::<Object>::with_capacity(room);
             if n != 0 {
                 // (Moved whole, not through the stack one by one.)
                 std::ptr::copy_nonoverlapping(at, items.as_mut_ptr(), n);
@@ -46143,6 +46179,12 @@ impl<'a> Lower<'a> {
         // (`2`: a call's spread arguments, a list left untracked.)
         let kind = match list {
             true if spread_list_at(self.code, pc) => 2,
+            true if n == 0
+                && self.depth > 0
+                && weavepy_jit::fills_once_a_turn(self.code, pc + 2) =>
+            {
+                i64::from(COMP_LIST)
+            }
             true => 1,
             false => 0,
         };

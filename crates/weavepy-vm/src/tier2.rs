@@ -1388,6 +1388,7 @@ impl JitState {
         // RFC 0071 WS6 — the string/bytes read helpers.
         weavepy_jit::register_str_helpers(wpjit_str_eq, wpjit_str_len);
         weavepy_jit::register_buf_items_helper(wpjit_buf_items);
+        weavepy_jit::register_char_helpers(wpjit_char_str, wpjit_char_is);
         weavepy_jit::register_str_char_helpers(wpjit_str_ord, wpjit_str_ord_at, wpjit_str_chr);
         for (func, helper) in [
             (weavepy_jit::MathFunc::Exp, wpjit_math_exp as _),
@@ -3468,6 +3469,7 @@ fn unpack(bits: u64, tag: u32) -> Object {
         SlotTag::Bool => Object::Bool(bits != 0),
         // RFC 0069 WS1 — the `None` singleton (a `ReturnNone` exit).
         SlotTag::None => Object::None,
+        SlotTag::Char => char_object(bits),
         SlotTag::Boxed | SlotTag::ListPin | SlotTag::ObjPin | SlotTag::Default => Object::None,
     }
 }
@@ -3484,6 +3486,24 @@ fn unpack_pins(bits: u64, tag: u32, pins: &PinTable) -> Object {
             pins.get(bits as usize).map_or(Object::None, Pin::to_object)
         }
         _ => unpack(bits, tag),
+    }
+}
+
+/// The one-character string a [`JitType::Char`] slot stands for.
+fn char_object(bits: u64) -> Object {
+    let c = u32::try_from(bits).ok().and_then(char::from_u32);
+    c.map_or(Object::None, Object::from_char)
+}
+
+/// The code point of the string `s` of one character.
+fn char_bits(s: &SharedStr) -> Option<u64> {
+    if let [b @ 0..0x80] = *s.as_bytes() {
+        return Some(u64::from(b));
+    }
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(u64::from(u32::from(c))),
+        _ => None,
     }
 }
 
@@ -3508,6 +3528,7 @@ fn unpack_ty(bits: u64, ty: JitType, pins: &PinTable) -> Object {
         | JitType::Str
         | JitType::Bytes
         | JitType::Dict => pins.get(bits as usize).map_or(Object::None, Pin::to_object),
+        JitType::Char => char_object(bits),
         JitType::Unknown => Object::None,
     }
 }
@@ -3520,6 +3541,7 @@ fn pack(obj: &Object, ty: JitType) -> Option<u64> {
         (JitType::Int, Object::Int(i)) => Some(*i as u64),
         (JitType::Bool, Object::Bool(b)) => Some(u64::from(*b)),
         (JitType::Float, Object::Float(f)) => Some(f.to_bits()),
+        (JitType::Char, Object::Str(s)) => char_bits(s),
         _ => None,
     }
 }
@@ -3657,6 +3679,8 @@ fn buf_kind(obj: &Object) -> Option<weavepy_jit::BufKind> {
     let kind = match obj {
         Object::Bytes(_) => BufKind::Bytes,
         Object::ByteArray(_) => BufKind::ByteArray,
+        // (Whatever its characters.)
+        Object::Str(_) => return Some(BufKind::Str),
         Object::MemoryView(mv) if mv.readonly.get() => BufKind::View,
         Object::MemoryView(_) => BufKind::ViewMut,
         Object::Instance(inst) => crate::stdlib::struct_mod::array_buf_kind(inst)?,
@@ -3686,6 +3710,9 @@ fn buf_items(obj: &Object, kind: weavepy_jit::BufKind) -> Option<(*const u8, usi
     use weavepy_jit::BufKind;
     match (kind, obj) {
         (BufKind::Bytes, Object::Bytes(b)) => Some((b.as_ref().as_ptr(), b.len())),
+        (BufKind::Str, Object::Str(s)) if SharedStr::is_ascii(s) => {
+            Some((s.as_bytes().as_ptr(), s.len()))
+        }
         // SAFETY: nothing below runs code or keeps the borrow.
         (BufKind::ByteArray, Object::ByteArray(b)) => {
             unsafe { b.peek_mut() }.map(|v| (v.as_mut_ptr().cast_const(), v.len()))
@@ -3798,6 +3825,15 @@ fn cursor_source(cur: &PyIterator) -> Option<(Object, usize)> {
         PyIterator::Tuple { items, index } => (Object::Tuple(items.clone()), *index),
         PyIterator::Bytes { data, index } => (Object::Bytes(data.clone()), *index),
         PyIterator::ByteArray { data, index } => (Object::ByteArray(data.clone()), *index),
+        // (The iterator's index is an offset in the text.)
+        PyIterator::Str { s, index } => {
+            let at = if SharedStr::is_ascii(s) {
+                *index
+            } else {
+                s.get(..*index)?.chars().count()
+            };
+            (Object::Str(s.clone()), at)
+        }
         _ => return None,
     })
 }
@@ -3868,6 +3904,10 @@ fn cursor_over(source: Object, index: usize) -> PyIterator {
         Object::Tuple(items) => PyIterator::Tuple { items, index },
         Object::Bytes(data) => PyIterator::Bytes { data, index },
         Object::ByteArray(data) => PyIterator::ByteArray { data, index },
+        Object::Str(s) => {
+            let index = crate::object::str_byte_offset(&s, index).unwrap_or(s.len());
+            PyIterator::Str { s, index }
+        }
         // (A loop steps no other: an empty list keeps this total.)
         _ => PyIterator::List {
             items: crate::object::detached_store(),
@@ -5898,6 +5938,13 @@ struct CallCtx {
     /// objects reuses their pins instead of growing the table. Advisory;
     /// every hit is checked against the pin it names.
     pin_memo: PinMemo,
+    /// Where the pin table last held each ASCII character's string (empty
+    /// until one is made, see [`wpjit_char_str`]): a hint, checked there.
+    char_pins: Vec<u32>,
+    /// Where dictionaries last had the keys looked up in them, by the
+    /// dictionary's and the key's low bits (empty until the first is
+    /// found): a hint, checked at the entry.
+    key_hints: Vec<u32>,
     /// The pin last handed out for a list's element at each index (by
     /// its low bits; see [`elem_memo_hit`]).
     elem_memo: [u32; ELEM_MEMO],
@@ -6089,7 +6136,7 @@ impl BoundLane {
 const BOUND_SITES_MAX: usize = 16;
 
 /// The size of [`CallCtx::elem_memo`].
-const ELEM_MEMO: usize = 16;
+const ELEM_MEMO: usize = 32;
 
 /// The pin that holds `v`, a list's element at `idx`, when the pin last
 /// handed out for an element at that index (by its low bits) holds this
@@ -6211,6 +6258,28 @@ fn list_pin_memo_hit(
     match pins.get(hint) {
         Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(hint as u64),
         _ => None,
+    }
+}
+
+/// The pin that already holds the row `l`, a nested list's element at
+/// `idx`: the one last handed out for that place (see [`elem_memo_hit`]),
+/// or one the memo by identity remembers.
+#[inline(always)]
+fn row_memo_hit(
+    l: &Rc<crate::sync::RefCell<Vec<Object>>>,
+    idx: usize,
+    pins: &PinTable,
+    memo: &PinMemo,
+    places: &mut [u32; ELEM_MEMO],
+) -> Option<u64> {
+    let hint = places[idx % ELEM_MEMO];
+    match pins.get(hint as usize) {
+        Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(u64::from(hint)),
+        _ => {
+            let bits = list_pin_memo_hit(l, pins, memo)?;
+            places[idx % ELEM_MEMO] = bits as u32;
+            Some(bits)
+        }
     }
 }
 
@@ -8312,6 +8381,8 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         frameless_code: Some(nc.code.clone()),
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
         elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
@@ -8540,6 +8611,7 @@ unsafe fn finish_native_call(
                 | SlotTag::Boxed
                 | SlotTag::ListPin
                 | SlotTag::ObjPin
+                | SlotTag::Char
                 | SlotTag::Default => JitType::Unknown,
             };
             match pack(&v, expect) {
@@ -9284,6 +9356,7 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
                     | SlotTag::Boxed
                     | SlotTag::ListPin
                     | SlotTag::ObjPin
+                    | SlotTag::Char
                     | SlotTag::Default => JitType::Unknown,
                 };
                 if let Some(bits) = pack(&v, expect) {
@@ -9375,7 +9448,7 @@ fn deliver_call_result(jf: &mut JitFrame, ctx: &mut CallCtx, v: Object, expect_t
                 return CallStatus::Ok as i64;
             }
         }
-        SlotTag::Boxed | SlotTag::ListPin | SlotTag::Default => {}
+        SlotTag::Boxed | SlotTag::ListPin | SlotTag::Default | SlotTag::Char => {}
     }
     ctx.parked = Some(v);
     CallStatus::Boxed as i64
@@ -10821,7 +10894,11 @@ unsafe extern "C" fn wpjit_str_method(
                         }
                     }
                 }
-                SlotTag::None | SlotTag::Float | SlotTag::Boxed | SlotTag::Default => {}
+                SlotTag::None
+                | SlotTag::Float
+                | SlotTag::Boxed
+                | SlotTag::Char
+                | SlotTag::Default => {}
             }
             // Lane surprise (`WStr` result, huge `int`, pin-cap
             // pressure): park the exact result and deopt after the
@@ -10949,12 +11026,16 @@ unsafe extern "C" fn wpjit_list_get(frame: *mut JitFrame, pin: i64, idx: i64) ->
             // int-list lane (its reads re-validate each element), reusing
             // the pin of a row read before.
             (Object::List(inner), lane @ (JitType::ListFloat | JitType::ListInt)) => {
-                match list_pin_memo_hit(inner, &ctx.pins, &ctx.pin_memo) {
+                let at = idx as usize;
+                match row_memo_hit(inner, at, &ctx.pins, &ctx.pin_memo, &mut ctx.elem_memo) {
                     Some(bits) => Ok(bits),
-                    None => Err(Pin::List(
-                        inner.clone(),
-                        lane.elem_lane().unwrap_or(JitType::Int),
-                    )),
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::List(
+                            inner.clone(),
+                            lane.elem_lane().unwrap_or(JitType::Int),
+                        ))
+                    }
                 }
             }
             _ => return 1,
@@ -11222,11 +11303,26 @@ unsafe extern "C" fn wpjit_list_append(frame: *mut JitFrame, pin: i64) -> i64 {
                 Object::None
             } else {
                 match ctx.pins.get(jf.ret_bits as usize) {
-                    Some(Pin::Obj(o)) => o.clone(),
+                    Some(Pin::Obj(o)) => super::clone_hot(o),
                     _ => return 1,
                 }
             }
         }
+        (JitType::Obj, tag) if tag == SlotTag::Char as u32 => char_object(jf.ret_bits),
+        (JitType::Obj, tag) if tag == SlotTag::ListPin as u32 => {
+            match ctx.pins.get(jf.ret_bits as usize) {
+                Some(Pin::List(row, _)) => Object::List(row.clone()),
+                _ => return 1,
+            }
+        }
+        // A row, whose own lane is the one its elements are read in.
+        (JitType::ListInt | JitType::ListFloat, tag) if tag == SlotTag::ListPin as u32 => match ctx
+            .pins
+            .get(jf.ret_bits as usize)
+        {
+            Some(Pin::List(row, of)) if elem.elem_lane() == Some(*of) => Object::List(row.clone()),
+            _ => return 1,
+        },
         _ => return 1,
     };
     // SAFETY: a push runs no code and drops no object, so the guard-free
@@ -11324,6 +11420,66 @@ unsafe extern "C" fn wpjit_str_len(frame: *mut JitFrame, pin: i64) -> i64 {
 /// RFC 0073 WS2 — resolve a dict-helper call's pinned dict and its key
 /// operand (`key_tag` selects the decoding: `Int` bits, or a `str`
 /// pin). `None` = pin-table surprise (deopt).
+/// Room for a machine int as a key, which has nothing to release.
+type IntKey = std::mem::ManuallyDrop<Object>;
+const NO_KEY: IntKey = IntKey::new(Object::None);
+
+/// The pinned dict and the key a dictionary helper is given, where they
+/// are; `int_key` holds a machine int's.
+#[inline(always)]
+fn dict_and_key<'a>(
+    pins: &'a PinTable,
+    pin: i64,
+    (key_bits, key_tag): (i64, i64),
+    int_key: &'a mut IntKey,
+) -> Option<(&'a Rc<GilRefCell<DictData>>, &'a Object)> {
+    let Some(Pin::Obj(Object::Dict(d))) = pins.get(pin as usize) else {
+        return None;
+    };
+    if key_tag == weavepy_jit::DICT_KEY_STR {
+        return match pins.get(key_bits as usize) {
+            Some(Pin::Obj(o @ Object::Str(_))) => Some((d, o)),
+            _ => None,
+        };
+    }
+    *int_key = IntKey::new(Object::Int(key_bits));
+    Some((d, int_key))
+}
+
+const KEY_HINTS: usize = 64;
+
+/// [`crate::dictmap::Table::find_object_native`], looking first where
+/// `hints` (see [`CallCtx::key_hints`]) had the key: a loop that asks for a
+/// key, reads its value and stores another finds it once.
+#[inline(always)]
+fn find_hinted(
+    hints: &mut Vec<u32>,
+    d: &Rc<GilRefCell<DictData>>,
+    m: &DictData,
+    key: &Object,
+) -> Option<Result<usize, usize>> {
+    let of = match key {
+        Object::Str(s) => SharedStr::as_ptr(s).cast::<u8>() as usize >> 5,
+        Object::Int(i) => *i as usize,
+        _ => return Some(m.find_object_native(key)?.1),
+    };
+    let at = (of ^ (Rc::as_ptr(d).cast::<()>() as usize >> 6)) % KEY_HINTS;
+    if let Some(&i) = hints.get(at) {
+        if m.entry_has_key(i as usize, key) {
+            return Some(Ok(i as usize));
+        }
+    }
+    let found = m.find_object_native(key)?.1;
+    if let Ok(i) = found {
+        if hints.is_empty() {
+            hints.resize(KEY_HINTS, u32::MAX);
+        }
+        hints[at] = i as u32;
+    }
+    Some(found)
+}
+
+/// [`dict_and_key`], with references of their own.
 fn dict_pin_and_key(
     ctx: &CallCtx,
     pin: i64,
@@ -11406,18 +11562,42 @@ unsafe extern "C" fn wpjit_dict_get(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some(Pin::Obj(Object::Dict(d))) = ctx.pins.get(pin as usize) else {
-        return 1;
-    };
-    let int_key;
-    let key: &Object = if key_tag == weavepy_jit::DICT_KEY_STR {
-        match ctx.pins.get(key_bits as usize) {
-            Some(Pin::Obj(o @ Object::Str(_))) => o,
-            _ => return 1,
+    // (A number is read where it is.)
+    let mut int_key = NO_KEY;
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: a read that runs no code (the probe compares natively).
+        if let Some(m) = unsafe { d.peek() } {
+            if let Some(Ok(i)) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                // SAFETY: a found position.
+                match (val_tag, unsafe { m.value_at_unchecked(i) }) {
+                    (weavepy_jit::DICT_VAL_INT, Object::Int(i)) => {
+                        jf.ret_bits = *i as u64;
+                        return 0;
+                    }
+                    (weavepy_jit::DICT_VAL_FLOAT, Object::Float(f)) => {
+                        jf.ret_bits = f.to_bits();
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
         }
-    } else {
-        int_key = Object::Int(key_bits);
-        &int_key
+    }
+    dict_get_slow(jf, ctx, pin, (key_bits, key_tag), val_tag)
+}
+
+/// [`wpjit_dict_get`] of anything but a number that native code finds.
+#[inline(never)]
+fn dict_get_slow(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    pin: i64,
+    key: (i64, i64),
+    val_tag: i64,
+) -> i64 {
+    let mut int_key = NO_KEY;
+    let Some((d, key)) = dict_and_key(&ctx.pins, pin, key, &mut int_key) else {
+        return 1;
     };
     let found = match dict_probe_native(d, key) {
         Ok(f) => f,
@@ -11480,6 +11660,47 @@ unsafe extern "C" fn wpjit_dict_set(
     if crate::capi_watchers::dicts_active() {
         return 1;
     }
+    // A number stored over another, where a lookup just found the key.
+    let number = match val_tag {
+        weavepy_jit::DICT_VAL_INT => Some(Object::Int(jf.ret_bits as i64)),
+        weavepy_jit::DICT_VAL_FLOAT => Some(Object::Float(f64::from_bits(jf.ret_bits))),
+        _ => None,
+    };
+    let number = std::mem::ManuallyDrop::new(number);
+    let mut int_key = NO_KEY;
+    if let (Some(v), Some((d, key))) = (
+        &*number,
+        dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key),
+    ) {
+        // SAFETY: a store between two instructions: nothing here runs code.
+        if let Some(m) = unsafe { d.peek_mut() } {
+            if let Some(Ok(i)) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                // SAFETY: a found position.
+                let old = unsafe { m.value_at_unchecked(i) };
+                if matches!(old, Object::Int(_) | Object::Float(_)) && !m.has_deferred_owner() {
+                    if !super::same_object(old, v) {
+                        // SAFETY: as above; neither number has anything to
+                        // release or to count.
+                        unsafe { std::ptr::write(m.value_at_unchecked_mut(i), std::ptr::read(v)) };
+                        crate::object::dict_mutation_event(d);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    dict_set_slow(jf, ctx, pin, (key_bits, key_tag), val_tag)
+}
+
+/// [`wpjit_dict_set`] of anything but a number over a number.
+#[inline(never)]
+fn dict_set_slow(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    pin: i64,
+    (key_bits, key_tag): (i64, i64),
+    val_tag: i64,
+) -> i64 {
     let v = match val_tag {
         weavepy_jit::DICT_VAL_INT => Object::Int(jf.ret_bits as i64),
         weavepy_jit::DICT_VAL_FLOAT => Object::Float(f64::from_bits(jf.ret_bits)),
@@ -11494,6 +11715,20 @@ unsafe extern "C" fn wpjit_dict_set(
             }
         }
         _ => return 1,
+    };
+    let mut int_key = NO_KEY;
+    let mut v = Some(v);
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: the value is made already.
+        let old =
+            unsafe { super::Interpreter::dict_set_hot(d, key, || v.take().expect("one store")) };
+        if let Some(old) = old {
+            drop(old);
+            return stored_status();
+        }
+    }
+    let Some(v) = v else {
+        return 1;
     };
     let Some((d, key)) = dict_pin_and_key(ctx, pin, key_bits, key_tag) else {
         return 1;
@@ -11580,10 +11815,27 @@ unsafe extern "C" fn wpjit_dict_contains(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some((d, key)) = dict_pin_and_key(ctx, pin, key_bits, key_tag) else {
+    let mut int_key = NO_KEY;
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: a read that runs no code (the probe compares natively).
+        if let Some(m) = unsafe { d.peek() } {
+            if let Some(r) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                jf.ret_bits = u64::from(r.is_ok());
+                return 0;
+            }
+        }
+    }
+    dict_contains_slow(jf, ctx, pin, (key_bits, key_tag))
+}
+
+/// [`wpjit_dict_contains`] where a key needs more than a native probe.
+#[inline(never)]
+fn dict_contains_slow(jf: &mut JitFrame, ctx: &CallCtx, pin: i64, key: (i64, i64)) -> i64 {
+    let mut int_key = NO_KEY;
+    let Some((d, key)) = dict_and_key(&ctx.pins, pin, key, &mut int_key) else {
         return 1;
     };
-    match dict_probe_native(&d, &key) {
+    match dict_probe_native(d, key) {
         Ok(found) => {
             jf.ret_bits = u64::from(found.is_some());
             0
@@ -11919,12 +12171,16 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64, o
             }
             // The nested lanes (see `wpjit_list_get`).
             (Object::List(inner), lane @ (JitType::ListFloat | JitType::ListInt)) => {
-                match list_pin_memo_hit(inner, &ctx.pins, &ctx.pin_memo) {
+                let at = idx as usize;
+                match row_memo_hit(inner, at, &ctx.pins, &ctx.pin_memo, &mut ctx.elem_memo) {
                     Some(bits) => Ok(bits),
-                    None => Err(Pin::List(
-                        inner.clone(),
-                        lane.elem_lane().unwrap_or(JitType::Int),
-                    )),
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::List(
+                            inner.clone(),
+                            lane.elem_lane().unwrap_or(JitType::Int),
+                        ))
+                    }
                 }
             }
             _ => return 2,
@@ -12614,6 +12870,12 @@ unsafe extern "C" fn wpjit_build_list(
     let n = n as usize;
     let elem = if elem_tag < 0 {
         JitType::Obj
+    } else if elem_tag & weavepy_jit::ROWS_OF != 0 {
+        match SlotTag::from_raw((elem_tag & !weavepy_jit::ROWS_OF) as u32) {
+            SlotTag::Int => JitType::ListInt,
+            SlotTag::Float => JitType::ListFloat,
+            _ => return -1,
+        }
     } else {
         match SlotTag::from_raw(elem_tag as u32) {
             SlotTag::Int => JitType::Int,
@@ -12623,10 +12885,20 @@ unsafe extern "C" fn wpjit_build_list(
             _ => return -1,
         }
     };
-    let items: Vec<Object> = if none_fill != 0 {
+    // (See `BuildListHelper`.)
+    let room = match (n, none_fill) {
+        (0, 2..) => (none_fill - 2) as usize,
+        (0, ..0) => match ctx.pins.get(!none_fill as usize) {
+            Some(Pin::List(l, _)) => l.try_borrow().map_or(0, |l| l.len()),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let room = room.min(super::MAX_COMP_ROOM);
+    let items: Vec<Object> = if none_fill == 1 {
         vec![Object::None; n]
     } else {
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.max(room));
         for j in 0..n {
             // SAFETY: per the function contract, `n` marshaled
             // entries are live.
@@ -12646,10 +12918,12 @@ unsafe extern "C" fn wpjit_build_list(
                     // The object lane: `-1` is the nullable `None`;
                     // any pin resolves to its real object.
                     JitType::Obj if bits == u64::MAX => Object::None,
-                    JitType::Obj => match ctx.pins.get(bits as usize) {
-                        Some(p) => p.to_object(),
-                        None => return -1,
-                    },
+                    JitType::Obj | JitType::ListInt | JitType::ListFloat => {
+                        match ctx.pins.get(bits as usize) {
+                            Some(p) => p.to_object(),
+                            None => return -1,
+                        }
+                    }
                     _ => return -1,
                 }
             };
@@ -12687,44 +12961,73 @@ unsafe extern "C" fn wpjit_build_tuple(frame: *mut JitFrame, n: i64) -> i64 {
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    if ctx.pins.len() >= RUNTIME_PIN_CAP || n < 0 {
+    // (The list to append the tuple to, see `BuildTupleHelper`.)
+    let list = (n >> 32) as usize;
+    if n < 0 || (list == 0 && ctx.pins.len() >= RUNTIME_PIN_CAP) {
         return -1;
     }
-    let n = n as usize;
+    let n = n as u32 as usize;
     // SAFETY: per the function contract, `n` marshaled entries and tags
     // are live.
     let entry = |j: usize| unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+    // SAFETY: the interpreter that entered compiled code is dormant while
+    // a helper runs.
+    let interp = unsafe { &*ctx.interp };
+    if list != 0 {
+        let Some(Pin::List(to, _)) = ctx.pins.get(list - 1) else {
+            return -1;
+        };
+        let Some(tuple) = build_tuple(interp, ctx, n, entry) else {
+            return -1;
+        };
+        // SAFETY: a push runs no code and drops no object.
+        match unsafe { to.peek_mut() } {
+            Some(items) => items.push(tuple),
+            None => to.borrow_mut().push(tuple),
+        }
+        return 0;
+    }
+    let Some(tuple) = build_tuple(interp, ctx, n, entry) else {
+        return -1;
+    };
+    let idx = ctx.pins.len() as i64;
+    ctx.pins.push(Pin::Obj(tuple));
+    idx
+}
+
+/// The tuple of `n` marshaled elements, `None` for one that can't be made
+/// a value.
+#[inline(always)]
+fn build_tuple(
+    interp: &super::Interpreter,
+    ctx: &CallCtx,
+    n: usize,
+    entry: impl Fn(usize) -> (u64, u32),
+) -> Option<Object> {
+    let element = |j: usize| {
+        let (bits, tag) = entry(j);
+        boxed_element(ctx, bits, tag)
+    };
+    // (A pair or a triple in a fixed-size allocation. An element's pin
+    // holds it, so dropping one again runs nothing.)
+    match n {
+        0 => return Some(Object::new_tuple(Vec::new())),
+        2 => return Some(interp.alloc_tuple_array([element(0)?, element(1)?])),
+        3 => return Some(interp.alloc_tuple_array([element(0)?, element(1)?, element(2)?])),
+        _ => {}
+    }
     // Every element checked first, so the tuple is built in its own
     // allocation with no staging vector.
     if (0..n).any(|j| {
         let (bits, tag) = entry(j);
         !boxable_element(ctx, bits, tag)
     }) {
-        return -1;
+        return None;
     }
-    let boxed = |j: usize| {
-        let (bits, tag) = entry(j);
-        boxed_element(ctx, bits, tag).unwrap_or(Object::None)
-    };
-    // (A pair or a triple in a fixed-size allocation.)
-    let tuple = match n {
-        0 => Object::new_tuple(Vec::new()),
-        2 => Object::Tuple(crate::tuple_storage::TupleStorage::from_array([
-            boxed(0),
-            boxed(1),
-        ])),
-        3 => Object::Tuple(crate::tuple_storage::TupleStorage::from_array([
-            boxed(0),
-            boxed(1),
-            boxed(2),
-        ])),
-        _ => Object::Tuple(crate::tuple_storage::TupleStorage::from_exact_iter(
-            (0..n).map(boxed),
-        )),
-    };
-    let idx = ctx.pins.len() as i64;
-    ctx.pins.push(Pin::Obj(tuple));
-    idx
+    let boxed = (0..n).map(|j| element(j).unwrap_or(Object::None));
+    Some(Object::Tuple(
+        crate::tuple_storage::TupleStorage::from_exact_iter(boxed),
+    ))
 }
 
 /// Resolve a pin to its exact-`str` payload (RFC 0073 WS3). `None`
@@ -12814,12 +13117,63 @@ unsafe extern "C" fn wpjit_str_ord(frame: *mut JitFrame, pin: i64) -> i64 {
     let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(pin as usize) else {
         return -1;
     };
-    if let [b @ 0..0x80] = *s.as_bytes() {
-        return i64::from(b);
+    char_bits(s).map_or(-1, |c| c as i64)
+}
+
+/// The `wpjit_char_str` helper of `weavepy_jit::TOp::CharToStr`: the pin of
+/// the string of one character. (Past the table's cap too: the strings are
+/// few, and a loop's later ones reuse its earlier ones' pins.)
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_char_str(frame: *mut JitFrame, code: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // (A character this activation has pinned before, while its place in
+    // the table still holds it.)
+    if let Some(&at) = ctx.char_pins.get(code as usize) {
+        if let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(at as usize) {
+            if *s.as_bytes() == [code as u8] {
+                return i64::from(at);
+            }
+        }
     }
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => i64::from(u32::from(c)),
+    let v = char_object(code as u64);
+    let pin = char_pin(ctx, v);
+    if (0..128).contains(&code) {
+        if ctx.char_pins.is_empty() {
+            ctx.char_pins.resize(128, u32::MAX);
+        }
+        ctx.char_pins[code as usize] = pin as u32;
+    }
+    pin
+}
+
+fn char_pin(ctx: &mut CallCtx, v: Object) -> i64 {
+    if let Some(bits) = pin_reusing(&v, &mut ctx.pins, &mut ctx.pin_memo) {
+        return bits as i64;
+    }
+    ctx.pins.push(Pin::Obj(v));
+    ctx.pins.len() as i64 - 1
+}
+
+/// The `wpjit_char_is` helper of `weavepy_jit::TOp::CharIs`: whether the
+/// `str` method `test` holds for a character. For
+/// `weavepy_jit::TOp::CharCase`, the character `test` gives, negative for
+/// several. It never fails and runs no Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_char_is(_: *mut JitFrame, code: i64, test: i64) -> i64 {
+    let bf = &str_method_table()[test as usize];
+    let said = (bf.call)(&[char_object(code as u64)]);
+    match said {
+        Ok(Object::Bool(b)) => i64::from(b),
+        Ok(Object::Str(s)) => char_bits(&s).map_or(-1, |c| c as i64),
         _ => -1,
     }
 }
@@ -13031,9 +13385,31 @@ unsafe extern "C" fn wpjit_list_repeat(frame: *mut JitFrame, pin: i64, count: i6
     if ctx.pins.len() >= RUNTIME_PIN_CAP {
         return -1;
     }
+    let in_place = pin & weavepy_jit::REPEAT_IN_PLACE != 0;
+    let pin = pin & !weavepy_jit::REPEAT_IN_PLACE;
     let Some(Pin::List(list, elem)) = ctx.pins.get(pin as usize) else {
         return -1;
     };
+    // (Only the expression held it, and so nothing sees it change. An
+    // object dropped here could run code: that takes the other way.)
+    if in_place && Rc::strong_count(list) == 1 && Rc::weak_count(list) == 0 {
+        // SAFETY: nothing here runs code or borrows the list.
+        if let Some(items) = unsafe { list.peek_mut() } {
+            let scalar = |o: &Object| {
+                matches!(
+                    o,
+                    Object::None | Object::Bool(_) | Object::Int(_) | Object::Float(_)
+                )
+            };
+            if let ([one], Ok(n @ 0..=0xFF_FFFF)) = (&items[..], usize::try_from(count)) {
+                if scalar(one) {
+                    let one = one.clone();
+                    items.resize(n, one);
+                    return pin;
+                }
+            }
+        }
+    }
     let elem = *elem;
     let items = list.borrow();
     let reps = usize::try_from(count).unwrap_or(0);
@@ -17052,13 +17428,67 @@ unsafe extern "C" fn wpjit_iter_next_pair(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // The commonest step by itself: a list's or tuple's next element, a
+    // pair of numbers of the two lanes.
+    if let Some(Pin::Obj(Object::Iter(cell))) = ctx.pins.get(pin as usize) {
+        // SAFETY: nothing below runs code while the views are live.
+        let next = match unsafe { cell.peek_mut() } {
+            Some(PyIterator::List {
+                items,
+                index,
+                owner: None,
+            }) => unsafe { items.peek() }.and_then(|xs| Some((xs.get(*index)?, index))),
+            Some(PyIterator::Tuple { items, index }) => items.get(*index).map(|v| (v, index)),
+            _ => None,
+        };
+        if let Some((Object::Tuple(t), index)) = next {
+            if let [a, b] = &t[..] {
+                if let (Some(a), Some(b)) = (number_bits(a, tag1), number_bits(b, tag2)) {
+                    *index += 1;
+                    jf.ret_bits = a;
+                    // SAFETY: the marshal buffer is at least one slot wide.
+                    unsafe { *jf.call_args = b };
+                    return 0;
+                }
+            }
+        }
+    }
+    // SAFETY: as this function's.
+    unsafe { iter_next_pair_slow(frame, pin, tag1, tag2) }
+}
+
+/// The bits of an `int` or `float` in the lane `tag` of its type.
+#[inline(always)]
+fn number_bits(v: &Object, tag: i64) -> Option<u64> {
+    match v {
+        Object::Int(i) if tag == SlotTag::Int as i64 => Some(*i as u64),
+        Object::Float(f) if tag == SlotTag::Float as i64 => Some(f.to_bits()),
+        _ => None,
+    }
+}
+
+/// [`wpjit_iter_next_pair`]'s step of any other source.
+#[inline(never)]
+unsafe fn iter_next_pair_slow(frame: *mut JitFrame, pin: i64, tag1: i64, tag2: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
     // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
     // `enumerate` over bytes into two int lanes first (a byte loop's
     // every step): one peek tells any other iterator apart, where the list, tuple and
     // `dict.items()` steps below would each borrow and inspect it (an
     // `enumerate(bytes)` step cost a third more behind them).
-    if tag1 == SlotTag::Int as i64 && tag2 == SlotTag::Int as i64 {
+    // (A dictionary's iterator, told apart first, takes none of the steps
+    // before its own.)
+    let of_dict = matches!(
+        ctx.pins.get(pin as usize),
+        // SAFETY: a read of the iterator's variant.
+        Some(Pin::Obj(Object::Iter(cell)))
+            if matches!(unsafe { cell.peek() }, Some(PyIterator::DictKeys { .. }))
+    );
+    if !of_dict && tag1 == SlotTag::Int as i64 && tag2 == SlotTag::Int as i64 {
         let pair = match ctx.pins.get(pin as usize) {
             Some(Pin::Obj(it)) => next_enumerated_byte(it),
             _ => NativeBytePair::Unsupported,
@@ -17117,7 +17547,7 @@ unsafe extern "C" fn wpjit_iter_next_pair(
         }
     }
     // `enumerate` over a list or tuple into an int lane and a scalar one.
-    if tag1 == SlotTag::Int as i64 {
+    if !of_dict && tag1 == SlotTag::Int as i64 {
         let lane = match u32::try_from(tag2).ok().map(SlotTag::from_raw) {
             Some(SlotTag::Int) => Some(JitType::Int),
             Some(SlotTag::Float) => Some(JitType::Float),
@@ -17133,7 +17563,7 @@ unsafe extern "C" fn wpjit_iter_next_pair(
             }
         }
     }
-    if tag1 == SlotTag::Int as i64 && tag2 == SlotTag::ObjPin as i64 {
+    if !of_dict && tag1 == SlotTag::Int as i64 && tag2 == SlotTag::ObjPin as i64 {
         let pair = match ctx.pins.get(pin as usize) {
             Some(Pin::Obj(it)) => next_enumerated_tuple(it, ctx.pins.len() < RUNTIME_PIN_CAP),
             _ => NativeObjectPair::Unsupported,
@@ -17717,6 +18147,8 @@ pub(crate) fn try_call_native_direct(
         frameless_code: Some(code.clone()),
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
         elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
@@ -18396,6 +18828,20 @@ fn note_short_region(code: &Rc<CodeObject>) {
     }
 }
 
+/// The iterator of a loop over the constant tuple `items` of `code`, `at`
+/// items along (see `weavepy_jit::RangeLoopMeta::items`).
+fn table_iterator(code: &CodeObject, items: u32, at: i64) -> Object {
+    match super::code_const_objects(code).get(items as usize) {
+        Some(Object::Tuple(t)) => {
+            Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Tuple {
+                items: t.clone(),
+                index: at as usize,
+            })))
+        }
+        _ => Object::None,
+    }
+}
+
 /// The step of a rewritten `range` loop, over the activation's `locals`.
 fn range_step(step: weavepy_jit::RangeStep, locals: &[u64]) -> i64 {
     match step {
@@ -18422,6 +18868,7 @@ fn short_live_loop(stack: &[Object]) -> bool {
         PyIterator::List { items, index, .. } => {
             (items.borrow().len() as i64).saturating_sub(*index as i64)
         }
+        PyIterator::Tuple { items, index } => (items.len() as i64).saturating_sub(*index as i64),
         _ => return false,
     };
     left < weavepy_jit::MIN_REGION_TRIPS as i64
@@ -18499,7 +18946,14 @@ fn decompose_live_loops(
                 let slot = weavepy_jit::AdapterKind::list_slot(lp.seq_slot, k as u32);
                 let kind = cf.buf_slots.iter().find(|(s, _)| *s == slot);
                 let seed = if let Some(&(_, kind)) = kind {
-                    buf_items(&source, kind)?;
+                    let fits = if kind == weavepy_jit::BufKind::Str {
+                        matches!(source, Object::Str(_))
+                    } else {
+                        buf_items(&source, kind).is_some()
+                    };
+                    if !fits {
+                        return None;
+                    }
                     SynthSeed::PinObj(source)
                 } else {
                     // (Whose current shape matches the compiled element
@@ -18526,7 +18980,12 @@ fn decompose_live_loops(
                 current,
                 stop,
                 step,
-            } => (*current as u64, *stop as u64, *step),
+            } if lp.items.is_none() => (*current as u64, *stop as u64, *step),
+            // (The loop's own constant: nothing else reaches this stack
+            // entry.)
+            PyIterator::Tuple { items, index } if lp.items.is_some() => {
+                (*index as u64, items.len() as u64, 1)
+            }
             _ => return None,
         };
         match lp.step {
@@ -18850,6 +19309,8 @@ fn enter_compiled(
         frameless_code: None,
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
         elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
@@ -19180,6 +19641,11 @@ fn rebuild_stack(
         if lp.live_from <= jf.deopt_pc && jf.deopt_pc < lp.live_to {
             let current = locals_buf[lp.cur_slot as usize] as i64;
             let stop = locals_buf[lp.stop_slot as usize] as i64;
+            if let Some(items) = lp.items {
+                let it = table_iterator(&frame.code, items, current);
+                inserts.push((lp.interp_depth, it));
+                continue;
+            }
             inserts.push((
                 lp.interp_depth,
                 Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Range {
@@ -19535,6 +20001,11 @@ fn park_plan(frame: &super::Frame, entry: &CompiledEntry, jf: &JitFrame) -> Opti
     let mut inserts: Vec<(u32, PlanSlot)> = Vec::new();
     for lp in &cf.range_loops {
         if lp.live_from <= pc && pc < lp.live_to {
+            // (A constant tuple's iterator isn't one a parked activation
+            // puts back.)
+            if lp.items.is_some() {
+                return None;
+            }
             inserts.push((
                 lp.interp_depth,
                 PlanSlot::RangeIter {
@@ -19827,6 +20298,8 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         frameless_code: None,
         dyn_callee: None,
         pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
         elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),

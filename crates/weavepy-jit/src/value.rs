@@ -72,6 +72,12 @@ pub enum JitType {
     /// `Unknown`); same discipline as [`JitType::Str`]. Its
     /// items are read as [`crate::ir::BufKind::Bytes`].
     Bytes,
+    /// An exact `str` of one character, as its code point: what indexing or
+    /// stepping an ASCII string gives. Comparisons and `ord()` take the
+    /// number; anything else gets the string first
+    /// ([`crate::ir::TOp::CharToStr`]), so the lane never leaves its
+    /// activation except to be rebuilt in a deopt.
+    Char,
     /// RFC 0073 WS2 — a *pinned* exact `dict` (subclasses stay
     /// `Unknown`). Unlike the list lanes the key/value lanes are not
     /// part of the type: they are burned *per access site* into the

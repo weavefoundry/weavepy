@@ -181,7 +181,7 @@ impl PureFn {
             (PureFn::Int | PureFn::Round, [Int | Bool | Float])
             | (PureFn::DivMod, [Int | Bool, Int | Bool]) => Some(Int),
             (PureFn::Float, [Int | Bool | Float]) => Some(Float),
-            (PureFn::Ord, [Str]) => Some(Int),
+            (PureFn::Ord, [Str | JitType::Char]) => Some(Int),
             (PureFn::Chr, [Int]) => Some(Str),
             _ => None,
         }
@@ -225,6 +225,25 @@ pub enum TOp {
     PushConstFloat(u64),
     /// Push a `bool` constant.
     PushConstBool(bool),
+    /// Push a one-character `str` constant as its code point (see
+    /// [`JitType::Char`]).
+    PushConstChar(u32),
+    /// Turn the character `depth` entries below the top into the string it
+    /// stands for, pinned.
+    CharToStr { depth: u8 },
+    /// Pop a character; push whether it's in a set of ASCII ones (a bit
+    /// each).
+    CharIn { set: [u64; 2], negate: bool },
+    /// Pop a character; push what a test of `str` says of it
+    /// (`c.isdigit()`).
+    CharIs(StrMethod),
+    /// Pop a character; push it in the other case where it has one
+    /// (`c.upper()`). One whose case changes to several characters leaves
+    /// to the interpreter.
+    CharCase { upper: bool },
+    /// Pop an index (in range by construction) and push that item of
+    /// [`TFunc::tables`]' entry `table`.
+    ConstItem { table: u32, out: JitType },
     /// Push `locals[slot]`.
     LoadLocal(u32),
     /// Pop into `locals[slot]`.
@@ -676,6 +695,14 @@ pub enum TOp {
     /// pressure deopts at this pc and the interpreter re-executes
     /// the `BUILD_TUPLE`.
     BuildTuple { n: u32 },
+    /// The list the next `BuildList` makes will take an item for each turn
+    /// of the loop over this, and is made with room for them.
+    RoomFor(Turns),
+    /// [`Self::BuildTuple`] and the append of the tuple to the list whose
+    /// pin lies below its elements, in one step (`out.append((a, b))`): the
+    /// tuple never takes a pin of its own. `keep` leaves the list's pin (a
+    /// comprehension's, as [`Self::ListAppendKeep`]).
+    AppendTuple { n: u32, keep: bool },
     /// RFC 0071 WS4 — `list * int` (`BINARY_OP *` with a pinned-list
     /// lhs): pops the count and the pin, calls the registered
     /// `wpjit_list_repeat` helper (element `Arc`s are shared, exactly
@@ -689,7 +716,8 @@ pub enum TOp {
     /// `int` list. A failed build (cap pressure, an absurd length)
     /// deopts at `deopt_pc` — the erased `LOAD_GLOBAL list` — with the
     /// bounds dropped, so the interpreter re-executes the whole
-    /// expression (its argument loads are side-effect free).
+    /// expression (its argument loads are side-effect free). Other bounds
+    /// stay, for the inner `CALL` just before this one (`deopt_pc`).
     ListFromRange { pops: u8, deopt_pc: u32 },
     /// RFC 0071 WS4 — `xs[a:b]` on a pinned list (an erased
     /// `BUILD_SLICE 3` whose step is the `None` constant followed by
@@ -1338,6 +1366,31 @@ pub enum StrMethod {
 }
 
 impl StrMethod {
+    /// For a test (`str.isdigit`), the ASCII characters that alone pass it,
+    /// a bit each.
+    #[must_use]
+    pub fn ascii_set(self) -> Option<[u64; 2]> {
+        let passes: fn(u8) -> bool = match self {
+            StrMethod::Isdigit | StrMethod::Isnumeric | StrMethod::Isdecimal => {
+                |c| c.is_ascii_digit()
+            }
+            StrMethod::Isalpha => |c| c.is_ascii_alphabetic(),
+            StrMethod::Isalnum => |c| c.is_ascii_alphanumeric(),
+            StrMethod::Isspace => |c| matches!(c, 9..=13 | 28..=32),
+            StrMethod::Isupper | StrMethod::Istitle => |c| c.is_ascii_uppercase(),
+            StrMethod::Islower => |c| c.is_ascii_lowercase(),
+            StrMethod::Isascii => |_| true,
+            StrMethod::Isidentifier => |c| c == b'_' || c.is_ascii_alphabetic(),
+            StrMethod::Isprintable => |c| matches!(c, 32..=126),
+            _ => return None,
+        };
+        let mut set = [0u64; 2];
+        for c in (0..128u8).filter(|&c| passes(c)) {
+            set[usize::from(c / 64)] |= 1 << (c % 64);
+        }
+        Some(set)
+    }
+
     /// Every burnable method, in discriminant order (the helper's
     /// decode table).
     pub const ALL: [StrMethod; 35] = [
@@ -1591,6 +1644,20 @@ pub struct RangeLoopMeta {
     /// accumulator, and whatever expression stack surrounds the
     /// comprehension. Filled during emission.
     pub interp_depth: u32,
+    /// The code constant a loop over a constant tuple steps (`for d in (-1,
+    /// 0, 1)`): the two slots count its items, and the rebuilt iterator is
+    /// the tuple's.
+    pub items: Option<u32>,
+}
+
+/// What a comprehension's loop has a turn for each of (see
+/// [`TOp::RoomFor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turns {
+    /// The numbers from the first slot's up to the second's.
+    Range { cur: u32, stop: u32 },
+    /// The items of the slot's list.
+    List(u32),
 }
 
 /// The step of a rewritten `range` loop, never zero.
@@ -1740,6 +1807,10 @@ pub struct TFunc {
     /// Rewritten `range` loops, ordered outermost-first (ascending
     /// `live_from`), for deopt stack reconstruction.
     pub range_loops: Vec<RangeLoopMeta>,
+    /// The items of the constant tuples loops step (see
+    /// [`TOp::ConstItem`]), as machine values. Native code reads them where
+    /// they are, so the compiled function keeps them.
+    pub tables: Vec<std::sync::Arc<[u64]>>,
     /// RFC 0071 WS4 — rewritten *list* loops, ascending `live_from`,
     /// for deopt stack reconstruction (interleaved with
     /// [`Self::range_loops`] by `live_from` when rebuilding).
@@ -1892,10 +1963,13 @@ pub enum BufKind {
     F64,
     TupleInt,
     TupleFloat,
+    /// The characters of a `str`, on the [`JitType::Char`] lane: compiled
+    /// code reads an ASCII one's, and asks the embedder for another's.
+    Str,
 }
 
 impl BufKind {
-    const ALL: [BufKind; 15] = [
+    const ALL: [BufKind; 16] = [
         BufKind::Bytes,
         BufKind::ByteArray,
         BufKind::View,
@@ -1911,6 +1985,7 @@ impl BufKind {
         BufKind::F64,
         BufKind::TupleInt,
         BufKind::TupleFloat,
+        BufKind::Str,
     ];
 
     /// The number the header helper takes for this kind.
@@ -1929,6 +2004,7 @@ impl BufKind {
     pub fn elem(self) -> JitType {
         match self {
             BufKind::F64 | BufKind::TupleFloat => JitType::Float,
+            BufKind::Str => JitType::Char,
             _ => JitType::Int,
         }
     }
@@ -1937,7 +2013,7 @@ impl BufKind {
     pub fn writable(self) -> bool {
         !matches!(
             self,
-            BufKind::Bytes | BufKind::View | BufKind::TupleInt | BufKind::TupleFloat
+            BufKind::Bytes | BufKind::View | BufKind::TupleInt | BufKind::TupleFloat | BufKind::Str
         )
     }
 
@@ -2094,6 +2170,7 @@ impl TOp {
                 | TOp::DictIterNew { .. }
                 | TOp::BuildList { .. }
                 | TOp::BuildTuple { .. }
+                | TOp::AppendTuple { .. }
                 | TOp::ListRepeat
                 | TOp::ListFromRange { .. }
                 | TOp::ListSlice { .. }

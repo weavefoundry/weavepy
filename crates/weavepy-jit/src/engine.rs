@@ -48,6 +48,8 @@ pub struct CompiledFrame {
     /// Rewritten range loops, outermost-first, for rebuilding the live
     /// iterators on the interpreter stack after a mid-loop deopt.
     pub range_loops: Vec<RangeLoopMeta>,
+    /// See [`TFunc::tables`].
+    pub tables: Vec<std::sync::Arc<[u64]>>,
     /// RFC 0071 WS4 — rewritten list loops, ascending `live_from`
     /// (interleaved with [`Self::range_loops`] by `live_from` when
     /// rebuilding the interpreter stack).
@@ -1323,6 +1325,7 @@ impl JitEngine {
             n_locals: tfunc.n_locals,
             global_guards: tfunc.global_guards.clone(),
             range_loops: tfunc.range_loops.clone(),
+            tables: tfunc.tables.clone(),
             list_loops: tfunc.list_loops.clone(),
             buf_slots: tfunc.buf_slots.clone(),
             iter_loops: tfunc.iter_loops.clone(),
@@ -1464,10 +1467,15 @@ fn analyze_admitted(
     if unpacks_pairs(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("tuple-target loop"));
     }
+    op_mix(&tfunc);
     let steps = steps_objects(&tfunc);
     tfunc.leaves_in_line = steps == ObjectSteps::LeavesInLine;
-    if steps == ObjectSteps::TooMany || builds_containers(&tfunc) {
+    if steps == ObjectSteps::TooMany {
         return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
+    }
+    if builds_containers(&tfunc) {
+        op_mix(&tfunc);
+        return Err(JitVerdict::UnsupportedOpcode("container-building loop"));
     }
     if chases_pointers(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("pointer-chasing loop"));
@@ -1680,6 +1688,7 @@ fn steps_objects(tfunc: &TFunc) -> ObjectSteps {
                     | TOp::PushConstInt(_)
                     | TOp::PushConstBool(_)
                     | TOp::PushConstFloat(_)
+                    | TOp::ConstItem { .. }
                     | TOp::IntToFloatTos { .. }
                     | TOp::IntToFloatSecond { .. }
                     | TOp::IntNot
@@ -1783,9 +1792,12 @@ enum ObjectSteps {
 /// leaves, about a thousand turns on, so every one is made in memory no
 /// cache holds: `x = [i, i, i]` took 270 cycles a turn against the frame
 /// JIT's 167, which has given the last one back by then, for much the same
-/// instructions.
+/// instructions. A loop nested deeper that makes none has the function's
+/// time (a matrix product makes its rows in one loop, then fills them in
+/// three).
 fn builds_containers(tfunc: &TFunc) -> bool {
     use crate::ir::{TOp, TTerm};
+    use crate::value::JitType;
     if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -1818,6 +1830,12 @@ fn builds_containers(tfunc: &TFunc) -> bool {
                 TOp::CallPy { .. } | TOp::CallPyKw { .. } | TOp::CallMethod { .. } => {
                     typed += call_weight();
                 }
+                // (Numbers read from lists and stored in them, in line: a
+                // matrix product makes its rows, then does little else.)
+                TOp::ListGet {
+                    elem: JitType::Int | JitType::Float | JitType::Bool,
+                }
+                | TOp::ListSet => typed += 1,
                 op if op.is_typed_work() => typed += 1,
                 _ => {}
             }
@@ -1831,7 +1849,15 @@ fn builds_containers(tfunc: &TFunc) -> bool {
     all < PAIR_LOOP_TYPED_WORK
         && loops.iter().any(|&(top, end)| {
             let inner = |&(t, e): &(usize, usize)| t > top && e <= end;
-            !loops.iter().any(inner) && count(top, end).0 > 0
+            let depth = |&(top, end): &(usize, usize)| {
+                loops.iter().filter(|&&(t, e)| t < top && e >= end).count()
+            };
+            let here = depth(&(top, end));
+            let busier = |l: &(usize, usize)| {
+                let (builds, typed) = count(l.0, l.1);
+                builds == 0 && typed > 1 && depth(l) > here
+            };
+            !loops.iter().any(inner) && count(top, end).0 > 0 && !loops.iter().any(busier)
         })
 }
 
