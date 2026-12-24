@@ -1585,12 +1585,53 @@ static int weavepy_format_into(char *buf, size_t bufsize, const char *fmt, va_li
     char tmp[8192];
     while (*p) {
         if (*p != '%') {
-            wpy_append(buf, bufsize, &pos, p, 1);
-            p++;
+            size_t run = strcspn(p, "%");
+            wpy_append(buf, bufsize, &pos, p, run);
+            p += run;
             continue;
         }
         const char *start = p;
         p++; /* skip '%' */
+        /* The commonest directives, bare: %s, %d, %i, %zd, %ld, %u, %zu. */
+        {
+            const char *q = p;
+            char size = 0;
+            if (*q == 'z' || *q == 'l') size = *q++;
+            if (*q == 's' && !size) {
+                const char *text = va_arg(ap, const char *);
+                if (text == NULL) text = "(null)";
+                wpy_append(buf, bufsize, &pos, text, strlen(text));
+                p = q + 1;
+                continue;
+            }
+            if (*q == 'd' || *q == 'i' || *q == 'u') {
+                int minus = 0;
+                unsigned long long m;
+                if (*q == 'u') {
+                    m = size == 'z' ? va_arg(ap, size_t)
+                        : size == 'l' ? va_arg(ap, unsigned long)
+                                      : va_arg(ap, unsigned int);
+                } else {
+                    long long v = size == 'z' ? va_arg(ap, Py_ssize_t)
+                                  : size == 'l' ? va_arg(ap, long)
+                                                : va_arg(ap, int);
+                    minus = v < 0;
+                    m = minus ? 0ULL - (unsigned long long)v
+                              : (unsigned long long)v;
+                }
+                char digits[24];
+                size_t at = sizeof(digits);
+                do {
+                    digits[--at] = (char)('0' + m % 10);
+                    m /= 10;
+                } while (m);
+                if (minus) digits[--at] = '-';
+                wpy_append(buf, bufsize, &pos, digits + at,
+                           sizeof(digits) - at);
+                p = q + 1;
+                continue;
+            }
+        }
         if (*p == '%') {
             wpy_append(buf, bufsize, &pos, "%", 1);
             p++;

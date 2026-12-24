@@ -3661,7 +3661,7 @@ unsafe extern "C" fn h_binop_site(st: *mut State, site: *const BinopSite) -> u32
             let at = (*st).stack.add(s.slot as usize);
             if matches!(&*at, Object::Instance(_) | Object::Foreign(_)) {
                 if ext_operands(st, at, 1) {
-                    let op = HereOp::ExtBinary(s.arg);
+                    let op = ExtOp::Binary(s.arg);
                     return ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op);
                 }
                 let r = h_binop_dunder(st, s.code, u64::from(s.pc), u64::from(s.slot), s.direct);
@@ -3717,7 +3717,7 @@ unsafe fn binop_method(st: *mut State, s: &BinopSite) -> u32 {
                     s.method_first
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                let op = HereOp::ExtBinary(s.arg);
+                let op = ExtOp::Binary(s.arg);
                 return ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op);
             }
             let r = h_binop_dunder(st, s.code, u64::from(s.pc), u64::from(s.slot), s.direct);
@@ -3952,7 +3952,7 @@ unsafe extern "C" fn h_compare_object(st: *mut State, site: *const BinopSite) ->
         if s.direct.is_null() || (*st).sw.is_null() {
             return left(st, s.pc, s.last, s.slot as usize + 2);
         }
-        let op = HereOp::ExtCompare(s.arg);
+        let op = ExtOp::Compare(s.arg);
         ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op)
     }
 }
@@ -3988,7 +3988,7 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
         if matches!(&*at, Object::Foreign(_)) || s.dunder && matches!(&*at, Object::Instance(_)) {
             // An extension type's instance: its C slot, called here.
             if !s.direct.is_null() && ext_operands(st, at, 1) {
-                let op = HereOp::ExtCompare(s.arg);
+                let op = ExtOp::Compare(s.arg);
                 let r = ext_here(&mut *st, s.pc as usize, s.slot as usize, 2, op);
                 if r != 0 {
                     return r;
@@ -4143,8 +4143,22 @@ fn holds_items(a: &Object, b: &Object) -> bool {
     )
 }
 
+/// An operator of an extension type's instance, or of an object of an
+/// extension's own (see [`ext_here`]).
+#[derive(Clone, Copy)]
+enum ExtOp {
+    /// A `BINARY_OP`, by its oparg.
+    Binary(u32),
+    /// A `COMPARE_OP`, by its oparg.
+    Compare(u32),
+    /// A `UNARY_OP`, by its oparg (not `not`).
+    Unary(u32),
+    /// `x[key]`.
+    Item,
+}
+
 /// An operator compiled code runs as a builtin's body in place (see
-/// [`op_builtin`]).
+/// [`op_builtin`], whose table is in this order).
 #[derive(Clone, Copy)]
 enum HereOp {
     /// `a == b`.
@@ -4155,42 +4169,10 @@ enum HereOp {
     DictStore,
     /// `d[key]` of an exact dict.
     DictGet,
-    /// A `BINARY_OP` of an extension type's instance, by its oparg.
-    ExtBinary(u32),
-    /// A `COMPARE_OP` of one, by its oparg.
-    ExtCompare(u32),
-    /// A `UNARY_OP` of one, by its oparg (not `not`).
-    ExtUnary(u32),
-    /// `len()` of one, its truth or the like.
-    ExtOne(crate::ExtOne),
     /// `float()` of an object of an extension's own.
     ToFloat,
     /// `int()` of one.
     ToInt,
-}
-
-impl HereOp {
-    /// The operator's place in [`op_builtin`]'s table.
-    fn index(self) -> usize {
-        match self {
-            HereOp::Eq => 0,
-            HereOp::Ne => 1,
-            HereOp::DictStore => 2,
-            HereOp::DictGet => 3,
-            HereOp::ExtBinary(arg) => {
-                let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
-                4 + (arg as usize & 15) + 16 * usize::from(inplace)
-            }
-            HereOp::ExtCompare(arg) => {
-                let truth = arg & COMPARE_OP_TO_BOOL_FLAG != 0;
-                36 + (arg as usize & 7) + 8 * usize::from(truth)
-            }
-            HereOp::ExtUnary(arg) => 52 + (arg as usize & 3),
-            HereOp::ExtOne(which) => 56 + which as usize,
-            HereOp::ToFloat => 62,
-            HereOp::ToInt => 63,
-        }
-    }
 }
 
 /// Whether the operands `n` up from the slot `at` have an extension type's
@@ -4217,15 +4199,90 @@ unsafe fn ext_operands(st: *const State, at: *const Object, n: usize) -> bool {
 /// As [`native_body_here`]'s, with a free slot above the operands and
 /// nothing virtual below them.
 #[inline(never)]
-unsafe fn ext_here(st: &mut State, pc: usize, slot: usize, n: usize, op: HereOp) -> u32 {
+unsafe fn ext_here(st: &mut State, pc: usize, slot: usize, n: usize, op: ExtOp) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
-        let at = st.stack.add(slot);
-        for k in (0..n).rev() {
-            at.add(k + 1).write(at.add(k).read());
+        operator_here(st, pc, (slot, slot), slot + n, |interp, a| match op {
+            ExtOp::Binary(arg) => {
+                // (A `BINARY_OP`'s own kind.)
+                let kind: BinOpKind = std::mem::transmute(arg as u8 & 15);
+                let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
+                interp.ext_binary_op(a, kind, inplace)
+            }
+            ExtOp::Compare(arg) => {
+                // (A `COMPARE_OP`'s.)
+                let kind: CompareKind = std::mem::transmute(arg as u8 & 7);
+                interp.ext_compare_op(a, kind, arg & COMPARE_OP_TO_BOOL_FLAG != 0)
+            }
+            ExtOp::Unary(arg) => Interpreter::ext_unary(&a[0], arg).unwrap_or_else(|| {
+                Err(RuntimeError::Internal("no such unary operator".to_owned()))
+            }),
+            ExtOp::Item => match Interpreter::ext_getitem(a) {
+                Some(r) => r,
+                None => interp.subscr_get_public(&a[0], &a[1]),
+            },
+        })
+    }
+}
+
+/// [`ext_here`] of `len()` of the extension type's instance at the slot
+/// `first`, its truth or the like (`which`), by the `slot` that
+/// `Interpreter::ext_one_slot` found: the answer at `start`, `first` itself
+/// or the slot below it, which is released.
+///
+/// # Safety
+///
+/// As [`ext_here`]'s.
+#[inline(never)]
+unsafe fn ext_one_here(
+    st: &mut State,
+    pc: usize,
+    at: (usize, usize),
+    slot: (Rc<crate::object::BuiltinFn>, bool),
+    which: crate::ExtOne,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        operator_here(st, pc, at, at.1 + 1, |interp, a| {
+            interp.ext_one_with(slot, &a[0], which)
+        })
+    }
+}
+
+/// `run` on the operands from `at.1` to the slot `end`, the answer at `at.0`
+/// (see `Interpreter::core_native_operator`), as a builtin's body is run
+/// (see [`native_body_here`]): its results.
+///
+/// # Safety
+///
+/// As [`native_body_here`]'s, but for the callee.
+#[inline(always)]
+unsafe fn operator_here(
+    st: &mut State,
+    pc: usize,
+    at: (usize, usize),
+    end: usize,
+    run: impl FnOnce(&mut Interpreter, &[Object]) -> Result<Object, RuntimeError>,
+) -> u32 {
+    // SAFETY: the caller's contract; the frame synced, or left lazy, as in
+    // `native_body_here`.
+    unsafe {
+        let frame = &mut *st.frame;
+        frame.stack.set_len(end);
+        let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
+        if !lazy {
+            settle(st);
+            *(*st.sw).last = st.last;
         }
-        at.write(Object::None);
-        native_body_here(st, pc, slot, slot + n + 1, op_builtin(op), false)
+        let sw = &mut *st.sw;
+        let interp = &mut *st.interp.cast_mut();
+        let state = if lazy {
+            std::ptr::from_mut(st)
+        } else {
+            std::ptr::null_mut()
+        };
+        let r = interp.core_native_operator(sw, frame, pc, at, state, run);
+        native_body_done(st, pc, at.0, r)
     }
 }
 
@@ -4235,7 +4292,7 @@ unsafe fn ext_here(st: &mut State, pc: usize, slot: usize, n: usize, op: HereOp)
 /// call does, where it left compiled code for the core loop.
 fn op_builtin(op: HereOp) -> *const crate::object::BuiltinFn {
     use crate::object::BuiltinFn;
-    static FNS: std::sync::OnceLock<Vec<BuiltinFn>> = std::sync::OnceLock::new();
+    static FNS: std::sync::OnceLock<[BuiltinFn; 6]> = std::sync::OnceLock::new();
     fn interp() -> Result<&'static mut Interpreter, RuntimeError> {
         let p = crate::vm_singletons::current_interpreter_ptr()
             .ok_or_else(|| RuntimeError::Internal("no active interpreter".to_owned()))?;
@@ -4243,7 +4300,7 @@ fn op_builtin(op: HereOp) -> *const crate::object::BuiltinFn {
         Ok(unsafe { &mut *p })
     }
     let fns = FNS.get_or_init(|| {
-        let mut fns = vec![
+        [
             BuiltinFn::new("eq", |a| {
                 interp()?.rich_compare_public(&a[0], &a[1], CompareKind::Eq)
             }),
@@ -4255,57 +4312,19 @@ fn op_builtin(op: HereOp) -> *const crate::object::BuiltinFn {
                 Ok(Object::None)
             }),
             BuiltinFn::new("getitem", |a| interp()?.subscr_get_public(&a[0], &a[1])),
-        ];
-        for k in 0..32u8 {
-            fns.push(BuiltinFn::new("operator", move |a| {
-                // SAFETY: only a `BINARY_OP`'s own kind names an entry (see
-                // `HereOp::index`).
-                let kind: BinOpKind = unsafe { std::mem::transmute(k & 15) };
-                interp()?.ext_binary_op(a, kind, k >= 16)
-            }));
-        }
-        for k in 0..16u8 {
-            fns.push(BuiltinFn::new("comparison", move |a| {
-                // SAFETY: as above, a `COMPARE_OP`'s.
-                let kind: CompareKind = unsafe { std::mem::transmute(k & 7) };
-                interp()?.ext_compare_op(a, kind, k >= 8)
-            }));
-        }
-        for k in 0..4u32 {
-            fns.push(BuiltinFn::new("operator", move |a| {
-                Interpreter::ext_unary(&a[0], k).unwrap_or_else(|| {
-                    Err(RuntimeError::Internal("no such unary operator".to_owned()))
-                })
-            }));
-        }
-        // (In `HereOp::index`'s order.)
-        for which in [
-            crate::ExtOne::Truth,
-            crate::ExtOne::Len,
-            crate::ExtOne::Abs,
-            crate::ExtOne::Iter,
-            crate::ExtOne::Hash,
-            crate::ExtOne::Repr,
-        ] {
-            fns.push(BuiltinFn::new("operator", move |a| {
-                interp()?.ext_one(&a[0], which).unwrap_or_else(|| {
-                    Err(RuntimeError::Internal("no such special method".to_owned()))
-                })
-            }));
-        }
-        fns.push(BuiltinFn::new("float", |a| {
-            let interp = interp()?;
-            let globals = interp.builtins.clone();
-            interp.do_float_call(a, &globals)
-        }));
-        fns.push(BuiltinFn::new("int", |a| {
-            let interp = interp()?;
-            let globals = interp.builtins.clone();
-            interp.do_int_call(a, &globals)
-        }));
-        fns
+            BuiltinFn::new("float", |a| {
+                let interp = interp()?;
+                let globals = interp.builtins.clone();
+                interp.do_float_call(a, &globals)
+            }),
+            BuiltinFn::new("int", |a| {
+                let interp = interp()?;
+                let globals = interp.builtins.clone();
+                interp.do_int_call(a, &globals)
+            }),
+        ]
     });
-    &raw const fns[op.index()]
+    &raw const fns[op as usize]
 }
 
 /// `a != b` (the values at `at`) where `a`'s class's `__ne__` is
@@ -13487,9 +13506,9 @@ unsafe fn truth_call(st: *mut State, s: &TruthSite) -> Option<u32> {
         let Object::Instance(inst) = &*at else {
             return None;
         };
-        if inst.c_body.is_set() && Interpreter::has_ext_one(&*at, crate::ExtOne::Truth) {
-            let op = HereOp::ExtOne(crate::ExtOne::Truth);
-            let r = ext_here(st, s.pc as usize, slot, 1, op);
+        let truth = crate::ExtOne::Truth;
+        if let Some(by) = Interpreter::ext_one_slot(&*at, truth) {
+            let r = ext_one_here(st, s.pc as usize, (slot, slot), by, truth);
             return Some(match &*at {
                 Object::Bool(b) if r == 0 => u32::from(*b),
                 _ => r,
@@ -23649,7 +23668,7 @@ unsafe extern "C" fn h_unary_dunder(
         let Some(f) = Interpreter::unary_dunder_function(inst, kind) else {
             // An extension type's C slot, called here.
             if inst.c_body.is_set() && Interpreter::has_ext_unary(&*st.stack.add(slot), kind) {
-                return ext_here(st, pc, slot, 1, HereOp::ExtUnary(kind));
+                return ext_here(st, pc, slot, 1, ExtOp::Unary(kind));
             }
             return CALL_DECLINED;
         };
@@ -23752,7 +23771,7 @@ unsafe extern "C" fn h_subscr_dunder(
         let (pc, slot) = (pc as usize, slot as usize);
         // An extension type's instance: its C slot, called here.
         if ext_operands(st, st.stack.add(slot), 1) {
-            return ext_here(st, pc, slot, 2, HereOp::DictGet);
+            return ext_here(st, pc, slot, 2, ExtOp::Item);
         }
         // A `dict` subclass's instance (a `defaultdict` at a site that
         // once ran its `__missing__`): its payload's item in place, with
@@ -23922,8 +23941,18 @@ unsafe extern "C" fn h_setitem_dunder(
                 // `[value, d, key]` becomes the call `[_, d, key, value]`.
                 at.add(3).write(at.read());
                 at.write(Object::None);
-                let f = op_builtin(HereOp::DictStore);
-                let r = native_body_here(st, pc, slot, slot + 4, f, false);
+                let r = if ext {
+                    operator_here(st, pc, (slot, slot + 1), slot + 4, |interp, a| {
+                        match Interpreter::ext_setitem(a) {
+                            Some(r) => r,
+                            None => interp.subscr_set_public(&a[0], &a[1], a[2].clone()),
+                        }
+                        .map(|()| Object::None)
+                    })
+                } else {
+                    let f = op_builtin(HereOp::DictStore);
+                    native_body_here(st, pc, slot, slot + 4, f, false)
+                };
                 // (The call's `None` isn't the store's.)
                 if r == 0 {
                     st.len = slot;
@@ -28563,7 +28592,10 @@ unsafe extern "C" fn h_call(
         }
         // A builtin the site has settled as a leaf (one it hasn't runs
         // through the core loop's builtin lane).
-        let Some(slot) = ext.method_slot(pc) else {
+        // (Code with no other site that needs the table has none until it's
+        // made here: `def total(a): return reduce(a)` over a saved method
+        // left compiled code for each call.)
+        let Some(slot) = crate::code_method_slot(code, pc as u32) else {
             return CALL_DECLINED;
         };
         // A builtin the site settled on running in the core loop's lane (a
@@ -29730,11 +29762,12 @@ unsafe fn len_call(
                 OneArgDunder::Hash => Some(crate::ExtOne::Hash),
                 OneArgDunder::Format | OneArgDunder::Next => None,
             };
-            if let Some(one) = one.filter(|&w| Interpreter::has_ext_one(&*at.add(2), w)) {
+            if let Some((one, slot)) =
+                one.and_then(|w| Some((w, Interpreter::ext_one_slot(&*at.add(2), w)?)))
+            {
                 // (`[len, NULL, obj]` becomes `[len, obj]`.)
                 at.add(1).write(at.add(2).read());
-                let f = op_builtin(HereOp::ExtOne(one));
-                return Some(native_body_here(s, pc, start, start + 2, f, false));
+                return Some(ext_one_here(s, pc, (start, start + 1), slot, one));
             }
         }
         if which == OneArgDunder::Repr {

@@ -882,13 +882,10 @@ fn install_obj_obj_arg(
         check_num_args(args, 2)?;
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
-        let key_p = crate::object::into_owned(args[1].clone());
-        let val_p = crate::object::into_owned(args[2].clone());
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p, key_p, val_p) });
-        unsafe {
-            crate::object::Py_DecRef(key_p);
-            crate::object::Py_DecRef(val_p);
-        }
+        let key = Lent::new(&args[1]);
+        let val = Lent::new(&args[2]);
+        let r = crate::interp::ensure_active(|| unsafe { func(self_p, key.ptr(), val.ptr()) });
+        drop((key, val));
         if r < 0 {
             return Err(take_pending_or_default());
         }
@@ -1118,6 +1115,38 @@ pub(crate) fn step(
     ))
 }
 
+/// See [`weavepy_vm::types::register_ext_item`].
+pub(crate) fn item(
+    seq: &Object,
+    index: i64,
+    known: bool,
+) -> Option<Result<Option<Object>, RuntimeError>> {
+    let Object::Instance(inst) = seq else {
+        return None;
+    };
+    let ty = unsafe { (*(inst.c_body.get() as *mut PyObject)).ob_type };
+    // (A type compiled into an extension: what stands for a class made in
+    // Python has slots that ask the class.)
+    if unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE != 0 && !known {
+        return None;
+    }
+    crate::types::readied_slot_table(ty)?;
+    let suite = unsafe { (*ty.cast::<crate::layout::PyTypeObjectFull>()).tp_as_sequence }
+        .cast::<crate::layout::PySequenceMethods>();
+    if suite.is_null() || unsafe { (*suite).sq_item }.is_null() {
+        return None;
+    }
+    let func: SsizeArgFunc = unsafe { std::mem::transmute((*suite).sq_item) };
+    let lent = Lent::new(seq);
+    let raw = crate::interp::ensure_active(|| unsafe { func(lent.ptr(), index as isize) });
+    drop(lent);
+    if raw.is_null() && crate::errors::clear_end_of_sequence() {
+        crate::interp::release_drops();
+        return Some(Ok(None));
+    }
+    Some(unwrap_pyobject(raw).map(Some))
+}
+
 /// The `tp_iternext` `slot` called on `args[0]`: `None` at the end, unless
 /// the slot raised a `StopIteration` of its own.
 fn iter_step(
@@ -1135,10 +1164,8 @@ fn iter_step(
         crate::interp::release_drops();
         return raised.map_or(Ok(None), Err);
     }
-    let out = unsafe { crate::object::clone_object(raw) };
-    unsafe { crate::object::Py_DecRef(raw) };
-    crate::interp::release_drops();
-    Ok(Some(out))
+    drop(slf);
+    unwrap_pyobject(raw).map(Some)
 }
 
 fn install_richcmp(

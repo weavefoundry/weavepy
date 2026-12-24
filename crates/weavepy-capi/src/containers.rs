@@ -165,6 +165,10 @@ pub(crate) enum KeyId {
     /// overflow). Identity keying matches dict semantics for type
     /// objects and any other foreign key that hashes by pointer.
     Foreign(usize),
+    /// A class, by its address: numpy looks up what it knows of an item's
+    /// class for each item of a list, and the text took longer to make than
+    /// the rest of the lookup.
+    Class(usize),
     /// Any other key, by its text.
     Repr(String),
 }
@@ -192,6 +196,9 @@ pub(crate) fn dict_key_id(key: &Object) -> KeyId {
             }
         }
         Object::Foreign(soul) => KeyId::Foreign(soul.ptr as usize),
+        // (A class, which hashes by its address too unless its metaclass
+        // has it otherwise.)
+        Object::Type(t) => KeyId::Class(weavepy_vm::sync::Rc::as_ptr(t) as usize),
         other => KeyId::Repr(other.repr()),
     }
 }

@@ -711,7 +711,7 @@ pub unsafe extern "C" fn _WeavePy_Format_Set(ty: *mut PyObject, msg: *const c_ch
     // `PyErr_Format(list, ...)`); passing it through would raise a
     // bare `list` "exception" and corrupt the pending-error channel.
     if let Some(t) = &cls {
-        if !t.mro.borrow().iter().any(|c| c.name == "BaseException") {
+        if !t.is_subclass_of(&weavepy_vm::builtin_types::builtin_types().base_exception) {
             let msg = format!(
                 "_PyErr_SetObject: exception {} is not a BaseException subclass",
                 t.name

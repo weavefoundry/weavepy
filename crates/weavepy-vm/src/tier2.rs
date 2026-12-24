@@ -5849,6 +5849,13 @@ struct CallCtx {
     /// for reuse by its next call of the same callee (see
     /// `try_native_call`). Owns its handles; taken out while in use.
     child: Option<Box<CallCtx>>,
+    /// The context of the callee before that one: a loop that calls two
+    /// functions in turn has one for each (see [`quick_native_call`]).
+    spare: Option<Box<CallCtx>>,
+    /// The call this context, a [`Self::child`], is ready for.
+    quick: QuickCall,
+    /// The native frame a call through [`quick_native_call`] runs on.
+    ready: Option<Box<ReadyFrame>>,
     /// The executing thread's recursion-depth cell (see
     /// `crate::recursion::depth_cell`), resolved once per entry into
     /// native code and inherited by nested native calls.
@@ -6254,6 +6261,29 @@ fn pin_reusing(v: &Object, pins: &mut PinTable, memo: &mut PinMemo) -> Option<u6
 }
 
 impl CallCtx {
+    /// Ready a callee's context for its next activation of `nc`. The
+    /// handles and tables stay; a previous call left `parked` and `raised`
+    /// empty.
+    #[inline(always)]
+    fn reset_for(&mut self, nc: &NativeCallee) {
+        if !self.const_pins.is_empty() {
+            self.const_pins.clear();
+        }
+        self.pin_pressure_exit = false;
+        self.pin_limit = RUNTIME_PIN_SOFT_LIMIT;
+        self.pins_counted = 0;
+        self.last_ref_pins = 0;
+        if !self.obj_global_pins.is_empty() {
+            self.obj_global_pins.clear();
+        }
+        self.cf = StdRc::as_ptr(&nc.cf);
+        self.dirty = false;
+        self.interp_calls = 0;
+        self.dyn_py_calls = 0;
+        self.native_calls = 0;
+        self.polls = 0;
+    }
+
     fn temporary_pin_limit_reached(&self) -> bool {
         self.pins.len().saturating_sub(self.entry_pin_count) >= self.pin_limit
     }
@@ -6270,6 +6300,10 @@ impl CallCtx {
         self.table_gen = gen;
         self.native = resolved_native_table(self.code_ptr);
         self.method_native = resolved_method_native_table(self.code_ptr);
+        // (They were made ready for the old tables' callees.)
+        for c in [&mut self.child, &mut self.spare].into_iter().flatten() {
+            c.quick = QuickCall::NONE;
+        }
         true
     }
 }
@@ -6319,6 +6353,32 @@ fn guards_hold(
             .defaults
             .iter()
             .any(|f| defaults_overridden(f))
+}
+
+/// Whether nothing [`guards_hold`] found holding for the namespaces has
+/// changed since, going by their stamps; it has more to look at.
+#[inline(always)]
+fn stamps_hold(
+    interp: &super::Interpreter,
+    globals: &Rc<GilRefCell<DictData>>,
+    builtins: &Rc<GilRefCell<DictData>>,
+    guard_snapshot: &GuardSnapshot,
+) -> bool {
+    let last = guard_snapshot.last_ok.get();
+    // SAFETY: as in [`guards_hold`].
+    let stamps = unsafe {
+        (
+            (*globals.as_ptr()).mutation_stamp(),
+            (*builtins.as_ptr()).mutation_stamp(),
+        )
+    };
+    guard_snapshot.introspected.get() == 0
+        && last.0 == Rc::as_ptr(globals) as usize
+        && last.1 == stamps.0
+        && last.2 == Rc::as_ptr(builtins) as usize
+        && last.3 == stamps.1
+        && last.4 == crate::object::global_value_epoch()
+        && !interp.globals_missing_gate()
 }
 
 /// [`guards_hold`]'s globals, resolved name by name (and remembered as
@@ -7281,7 +7341,9 @@ unsafe fn call_py_with_gaps(
 ///
 /// Same contract as [`wpjit_call_py`] — `jf`/`ctx` are the live,
 /// exclusive buffers of the current native activation and `argc`
-/// entries of the marshal buffers are initialized. `nc` must have been
+/// entries of the marshal buffers are initialized. `key` is
+/// [`QuickCall::key`]'s for the site when `nc` is its table's entry, and
+/// `u32::MAX` otherwise. `nc` must have been
 /// resolved from this thread's tier cache (its `CompiledFrame` is
 /// backed by the thread's engine).
 #[allow(clippy::too_many_lines)]
@@ -7293,6 +7355,7 @@ unsafe fn try_native_call(
     argc: u32,
     expect_tag: u32,
     recv: Option<&Object>,
+    key: u32,
 ) -> Option<i64> {
     // Deep native call trees have no back edges, so this is their poll
     // point (RFC 0067 WS2): hand the GIL off inline; route pending
@@ -7533,34 +7596,26 @@ unsafe fn try_native_call(
     // is sound), else a fresh one. Reuse resets only the per-activation
     // state; the handles and resolved tables carry over (stale tables
     // re-resolve on demand, as for any long-lived activation).
-    let reusable = ctx.child.as_deref().is_some_and(|c| {
-        c.code_ptr == callee_key
-            && StdRc::ptr_eq(&c.callees, &nc.callees)
-            && StdRc::ptr_eq(&c.guard_snapshot, &nc.snap)
-            && Rc::ptr_eq(&c.globals, &nc.func.globals)
-            && Rc::ptr_eq(&c.builtins, &nc.func.builtins)
-    });
+    let suits = |c: &Option<Box<CallCtx>>| {
+        c.as_deref().is_some_and(|c| {
+            c.code_ptr == callee_key
+                && StdRc::ptr_eq(&c.callees, &nc.callees)
+                && StdRc::ptr_eq(&c.guard_snapshot, &nc.snap)
+                && Rc::ptr_eq(&c.globals, &nc.func.globals)
+                && Rc::ptr_eq(&c.builtins, &nc.func.builtins)
+        })
+    };
+    let mut reusable = suits(&ctx.child);
+    if !reusable && suits(&ctx.spare) {
+        std::mem::swap(&mut ctx.child, &mut ctx.spare);
+        reusable = true;
+    }
     let mut child: Box<CallCtx> = if reusable {
         let mut c = ctx.child.take().expect("checked above");
-        // (A previous call left `parked`/`raised` empty.)
-        if !c.const_pins.is_empty() {
-            c.const_pins.clear();
-        }
-        c.pin_pressure_exit = false;
-        c.pin_limit = RUNTIME_PIN_SOFT_LIMIT;
-        c.pins_counted = 0;
-        c.last_ref_pins = 0;
-        if !c.obj_global_pins.is_empty() {
-            c.obj_global_pins.clear();
-        }
-        c.cf = StdRc::as_ptr(&nc.cf);
-        c.dirty = false;
-        c.interp_calls = 0;
-        c.dyn_py_calls = 0;
-        c.native_calls = 0;
-        c.polls = 0;
+        c.reset_for(nc);
         c
     } else {
+        ctx.spare = ctx.child.take();
         fresh_child(ctx, nc, callee_key)
     };
     // The callee's pins: the receiver, then the arguments' objects (the
@@ -7654,78 +7709,21 @@ unsafe fn try_native_call(
     // SAFETY: the buffers are sized per the compiled frame's analysis
     // (the same invariants `enter_compiled` documents); the engine
     // backing `nc.cf` lives in this thread's `JIT` state for the
-    // process lifetime; `nctx` outlives the call. The stack-growth
-    // discipline mirrors `run_until_yield_or_return`: grow in segments
-    // (probed every few nested levels — a native call level is far
-    // smaller than the red zone divided by the probe interval), except
-    // on a greenlet's dedicated (large, non-growable) stack.
-    let status = if recursion_guard.depth() % 4 != 0
-        || crate::stdlib::greenlet_native::on_greenlet_stack()
-    {
-        unsafe { nc.cf.enter(&raw mut njf) }
-    } else {
-        stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || unsafe {
-            nc.cf.enter(&raw mut njf)
-        })
-    };
+    // process lifetime; `nctx` outlives the call.
+    let status = unsafe { enter_callee(&nc.cf, &raw mut njf, recursion_guard.depth()) };
     end_introspection(&child);
 
-    // The common returns, from a callee that ran no Python (nothing needs
-    // revalidating): a scalar in the expected lane, or `None` or an
-    // instance on the object lane where the site takes `None` (the
-    // procedure shape) or an object.
     if status == JitStatus::Returned && !child.dirty {
-        let expect = SlotTag::from_raw(expect_tag);
-        let ret = if njf.ret_tag == expect_tag
-            && matches!(
-                expect,
-                SlotTag::Int | SlotTag::Float | SlotTag::Bool | SlotTag::None
-            ) {
-            Some(njf.ret_bits)
-        } else if njf.ret_tag == SlotTag::ObjPin as u32 && njf.ret_bits == u64::MAX {
-            // `None`.
-            match expect {
-                SlotTag::None => Some(0),
-                SlotTag::ObjPin => Some(u64::MAX),
-                _ => None,
-            }
-        } else if njf.ret_tag == SlotTag::ObjPin as u32 && expect == SlotTag::ObjPin {
-            // An instance pins into this activation's table (a method
-            // returning `self` finds its existing pin).
-            match child.pins.get(njf.ret_bits as usize) {
-                Some(Pin::Obj(v @ Object::Instance(_))) => {
-                    pin_reusing(v, &mut ctx.pins, &mut ctx.pin_memo)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(bits) = ret {
-            note_callee_exit(&nc.art, &nc.code, &child);
+        if let Some(bits) = plain_return(&njf, expect_tag, &child, ctx) {
             if !inline_bufs {
                 put_u64(u64_buf);
                 put_u32(u32_buf);
             }
-            child.pins.clear();
-            ctx.child = Some(child);
-            // An argument the callee held last died with its pins: the
-            // caller leaves native code after the call, so the queued
-            // finalizer runs before its next instruction, as the
-            // interpreter's own call runs it.
-            if finalizer_queued() {
-                ctx.parked = Some(match expect {
-                    SlotTag::Int | SlotTag::Float | SlotTag::Bool => unpack(bits, expect_tag),
-                    SlotTag::ObjPin if bits != u64::MAX => unpack_pins(bits, expect_tag, &ctx.pins),
-                    _ => Object::None,
-                });
-                return Some(CallStatus::Boxed as i64);
-            }
-            jf.ret_bits = bits;
-            jf.ret_tag = expect_tag;
-            return Some(CallStatus::Ok as i64);
+            child.make_ready(nc, key, argc_usize, offset);
+            return Some(settle_plain_return(jf, ctx, nc, child, bits, expect_tag));
         }
     }
+    child.quick = QuickCall::NONE;
     // SAFETY: as above; the buffers are the ones the callee ran on.
     let status = unsafe {
         finish_native_call(
@@ -7750,6 +7748,421 @@ unsafe fn try_native_call(
         put_u32(u32_buf);
     }
     Some(status)
+}
+
+/// How many arguments (a method's receiver aside) a [`QuickCall`] takes.
+const QUICK_ARGS: usize = 6;
+
+/// What an earlier native call through the same call site settled about the
+/// next one (see [`quick_native_call`]): it belongs to the callee's
+/// context, which the caller keeps.
+#[derive(Clone, Copy)]
+struct QuickCall {
+    /// The site's token in the caller's callee table, or in its method
+    /// table with [`QuickCall::METHOD`] set. The table entry the token
+    /// names is the callee the context was made for: a caller that takes
+    /// new tables forgets this.
+    key: u32,
+    argc: u32,
+    /// The callee is a short body without a loop, which the caller is
+    /// charged for (see `try_native_call`).
+    charge: bool,
+    /// Whether an argument is a pin.
+    pinned: bool,
+    /// Whether the namespaces' stamps are all that `guards_hold` has to
+    /// look at.
+    stamps: bool,
+    /// The arguments' lanes.
+    tags: [u32; QUICK_ARGS],
+}
+
+/// A callee's native frame, set up but for its arguments, and its buffers.
+struct ReadyFrame {
+    jf: JitFrame,
+    buf: Vec<u64>,
+}
+
+impl QuickCall {
+    const METHOD: u32 = 1 << 31;
+    /// In `key`: a call of this callee doesn't suit the lane.
+    const REFUSED: u32 = 1 << 30;
+    const NONE: Self = Self {
+        key: u32::MAX,
+        argc: 0,
+        charge: false,
+        pinned: false,
+        stamps: false,
+        tags: [0; QUICK_ARGS],
+    };
+}
+
+impl CallCtx {
+    /// After a call of `nc` that needed nothing special: let the site's
+    /// next one, with the same number of arguments, take
+    /// [`quick_native_call`].
+    #[inline]
+    fn make_ready(self: &mut Box<Self>, nc: &NativeCallee, key: u32, argc: usize, offset: usize) {
+        if key == u32::MAX {
+            self.quick = QuickCall::NONE;
+        } else if self.quick.key & !QuickCall::REFUSED != key || self.quick.argc as usize != argc {
+            self.quick = self.readied(nc, key, argc, offset).unwrap_or(QuickCall {
+                key: key | QuickCall::REFUSED,
+                argc: argc as u32,
+                ..QuickCall::NONE
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn readied(
+        self: &mut Box<Self>,
+        nc: &NativeCallee,
+        key: u32,
+        argc: usize,
+        offset: usize,
+    ) -> Option<QuickCall> {
+        if argc > QUICK_ARGS
+            || argc + offset != nc.code.arg_count as usize
+            || nc.ctor.is_some()
+            || nc.scalar_update.is_some()
+            || nc.cf.own_pins != 0
+            || (offset == 0 && nc.cf.is_scalar_leaf())
+            || nc.code.jit_hint.pure_leaf() != Some(false)
+        {
+            return None;
+        }
+        let mut tags = [0; QUICK_ARGS];
+        for (j, tag) in tags.iter_mut().take(argc).enumerate() {
+            *tag = lane_tag(nc.cf.local_types.get(j + offset).copied().flatten()?);
+        }
+        // The callee's locals, stack and call arguments, and the tags of
+        // the last two (two to a word).
+        let n_locals = nc.cf.n_locals as usize;
+        let cap = nc.cf.max_stack as usize + 1;
+        let args = (nc.cf.max_call_args as usize).max(1);
+        let mut buf = vec![0u64; n_locals + cap + args + (cap + args).div_ceil(2)];
+        let locals = buf.as_mut_ptr();
+        // SAFETY: `buf` has room for the regions, in this order.
+        let jf = unsafe {
+            let stack_spill = locals.add(n_locals);
+            let call_args = stack_spill.add(cap);
+            let stack_tags = call_args.add(args).cast::<u32>();
+            JitFrame {
+                locals,
+                n_locals: nc.cf.n_locals,
+                entry_pc: 0,
+                ret_bits: 0,
+                ret_tag: 0,
+                deopt_pc: 0,
+                stack_spill,
+                stack_tags,
+                stack_len: 0,
+                stack_cap: cap as u32,
+                // (The box stays where it is while it's anyone's child.)
+                ctx: std::ptr::from_mut::<CallCtx>(&mut **self).cast::<u8>(),
+                call_args,
+                call_tags: stack_tags.add(cap),
+                poll_left: weavepy_jit::JIT_POLL_STRIDE,
+            }
+        };
+        self.ready = Some(Box::new(ReadyFrame { jf, buf }));
+        let pin = |t: &u32| *t == SlotTag::ObjPin as u32 || *t == SlotTag::ListPin as u32;
+        Some(QuickCall {
+            key,
+            argc: argc as u32,
+            charge: !nc.float_work && nc.code.jit_hint.loop_free(&nc.code),
+            pinned: tags[..argc].iter().any(pin),
+            stamps: nc.callees.is_empty() && nc.math.is_empty() && nc.snap.defaults.is_empty(),
+            tags,
+        })
+    }
+}
+
+/// [`try_native_call`] for a call site whose last call went to the same
+/// callee: `ctx.child` is that callee's context, and [`QuickCall`] has what
+/// the general path looks up. `None` has touched nothing.
+///
+/// # Safety
+///
+/// As [`try_native_call`]; `ctx.child.quick.key` names `nc`.
+#[inline]
+unsafe fn quick_native_call(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    interp: &mut super::Interpreter,
+    nc: &NativeCallee,
+    expect_tag: u32,
+    recv: Option<&Object>,
+) -> Option<i64> {
+    // (The poll is the general path's.)
+    if interp.gil_countdown <= 1
+        || crate::hot_gates::load() != 0
+        || crate::trace::any_observers_active()
+        || nc.code.jit_hint.is_not_jitable()
+    {
+        return None;
+    }
+    let quick = &ctx.child.as_deref()?.quick;
+    let argc = quick.argc as usize;
+    let offset = usize::from(recv.is_some());
+    for (j, want) in quick.tags.iter().enumerate().take(argc) {
+        // SAFETY: `argc` marshaled entries are live.
+        let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+        if tag != *want {
+            return None;
+        }
+        if !quick.pinned {
+            continue;
+        }
+        if tag == SlotTag::ObjPin as u32 {
+            if bits != u64::MAX && !matches!(ctx.pins.get(bits as usize), Some(Pin::Obj(_))) {
+                return None;
+            }
+        } else if tag == SlotTag::ListPin as u32 {
+            let lane = nc.cf.local_types[j + offset].and_then(JitType::elem_lane);
+            if !matches!(ctx.pins.get(bits as usize), Some(Pin::List(_, e)) if Some(*e) == lane) {
+                return None;
+            }
+        }
+    }
+    if !(quick.stamps && stamps_hold(interp, &nc.func.globals, &nc.func.builtins, &nc.snap)) {
+        let same_ns = StdRc::ptr_eq(&nc.snap, &ctx.guard_snapshot)
+            && Rc::ptr_eq(&nc.func.globals, &ctx.globals);
+        if !same_ns
+            && !guards_hold(
+                interp,
+                &nc.func.globals,
+                &nc.func.builtins,
+                &nc.snap,
+                &nc.callees,
+                &nc.math,
+            )
+        {
+            return None;
+        }
+    }
+    let (charge, pinned) = (quick.charge, quick.pinned);
+    let recursion_guard = match crate::recursion::enter_with(ctx.depth_cell) {
+        crate::recursion::Enter::Ok(g) => g,
+        crate::recursion::Enter::Overflow => return None,
+    };
+    let mut child = ctx.child.take()?;
+    interp.gil_countdown -= 1;
+    native_stat(|s| s.calls.set(s.calls.get() + 1));
+    ctx.interp_calls = ctx.interp_calls.saturating_add(1);
+    if charge && call_dense_retires() {
+        ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
+    }
+    child.reset_for(nc);
+    let pins = &mut child.pins;
+    if !pins.is_empty() {
+        pins.clear();
+    }
+    let njf: *mut JitFrame = match child.ready.as_deref_mut() {
+        Some(ready) => &raw mut ready.jf,
+        None => unreachable!("a quick call's context has its frame"),
+    };
+    // SAFETY: the frame is the context's own, which stays where it is; its
+    // buffer has the callee's locals.
+    let (locals, n_locals) = unsafe {
+        (*njf).ret_tag = 0;
+        (*njf).stack_len = 0;
+        (*njf).poll_left = weavepy_jit::JIT_POLL_STRIDE;
+        ((*njf).locals, (*njf).n_locals as usize)
+    };
+    if let Some(r) = recv {
+        // SAFETY: a method's callee has its receiver's local.
+        unsafe { *locals = 0 };
+        pins.push(Pin::Obj(r.clone()));
+    }
+    for j in 0..argc {
+        // SAFETY: as above.
+        let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+        let bits = if pinned
+            && ((tag == SlotTag::ObjPin as u32 && bits != u64::MAX)
+                || tag == SlotTag::ListPin as u32)
+        {
+            let pin = match &ctx.pins[bits as usize] {
+                Pin::Obj(o) => Pin::Obj(o.clone()),
+                Pin::List(l, e) => Pin::List(l.clone(), *e),
+            };
+            pins.push(pin);
+            pins.len() as u64 - 1
+        } else {
+            bits
+        };
+        // SAFETY: the parameters are the first locals.
+        unsafe { *locals.add(offset + j) = bits };
+    }
+    for j in offset + argc..n_locals {
+        // (Volatile, so that a few stores don't become a call of `memset`.)
+        // SAFETY: as above.
+        unsafe { locals.add(j).write_volatile(0) };
+    }
+    child.entry_pin_count = child.pins.len();
+    if !child.bound.sites.is_empty() {
+        child.bound.sites.clear();
+    }
+    child.interp = ctx.interp;
+    // SAFETY: as in [`try_native_call`].
+    let status = unsafe { enter_callee(&nc.cf, njf, recursion_guard.depth()) };
+    // SAFETY: the callee is done with it.
+    let njf = unsafe { &*njf };
+    end_introspection(&child);
+    if status == JitStatus::Returned && !child.dirty {
+        if let Some(bits) = plain_return(njf, expect_tag, &child, ctx) {
+            return Some(settle_plain_return(jf, ctx, nc, child, bits, expect_tag));
+        }
+    }
+    // (Whatever this was, the next call goes the general way.)
+    child.quick = QuickCall::NONE;
+    let Some(ready) = child.ready.take() else {
+        unreachable!("a quick call's context has its frame");
+    };
+    let (njf, cap) = (&ready.jf, ready.jf.stack_cap as usize);
+    // SAFETY: as in [`try_native_call`]; the regions are the buffer's.
+    let status = unsafe {
+        finish_native_call(
+            jf,
+            ctx,
+            interp,
+            nc,
+            child,
+            NativeExit {
+                status,
+                njf,
+                locals: std::slice::from_raw_parts(njf.locals, n_locals),
+                spill: std::slice::from_raw_parts(njf.stack_spill, cap),
+                tags: std::slice::from_raw_parts(njf.stack_tags, cap),
+                expect_tag,
+            },
+            recursion_guard,
+        )
+    };
+    drop(ready.buf);
+    Some(status)
+}
+
+/// Enter a native callee's compiled code. The stack-growth discipline
+/// mirrors `run_until_yield_or_return`: grow in segments (probed every few
+/// nested levels: a native call level is far smaller than the red zone
+/// divided by the probe interval), except on a greenlet's dedicated (large,
+/// non-growable) stack.
+///
+/// # Safety
+///
+/// `njf` and its buffers are sized for `cf`, and its context is live.
+#[inline(always)]
+unsafe fn enter_callee(cf: &CompiledFrame, njf: *mut JitFrame, depth: usize) -> JitStatus {
+    if depth & 3 != 0 || crate::stdlib::greenlet_native::on_greenlet_stack() {
+        // SAFETY: the caller's contract.
+        unsafe { cf.enter(njf) }
+    } else {
+        // SAFETY: as above.
+        stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || unsafe { cf.enter(njf) })
+    }
+}
+
+/// The common returns, from a callee that ran no Python (nothing needs
+/// revalidating): a scalar in the expected lane, or `None` or an instance
+/// on the object lane where the site takes `None` (the procedure shape) or
+/// an object. The caller's bits for it.
+#[inline(always)]
+fn plain_return(
+    njf: &JitFrame,
+    expect_tag: u32,
+    child: &CallCtx,
+    ctx: &mut CallCtx,
+) -> Option<u64> {
+    let expect = SlotTag::from_raw(expect_tag);
+    if njf.ret_tag == expect_tag
+        && matches!(
+            expect,
+            SlotTag::Int | SlotTag::Float | SlotTag::Bool | SlotTag::None
+        )
+    {
+        Some(njf.ret_bits)
+    } else if njf.ret_tag == SlotTag::ObjPin as u32 && njf.ret_bits == u64::MAX {
+        // `None`.
+        match expect {
+            SlotTag::None => Some(0),
+            SlotTag::ObjPin => Some(u64::MAX),
+            _ => None,
+        }
+    } else if njf.ret_tag == SlotTag::ObjPin as u32 && expect == SlotTag::ObjPin {
+        // An instance pins into this activation's table (a method
+        // returning `self` finds its existing pin).
+        match child.pins.get(njf.ret_bits as usize) {
+            Some(Pin::Obj(v @ Object::Instance(_))) => {
+                pin_reusing(v, &mut ctx.pins, &mut ctx.pin_memo)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Hand the caller what [`plain_return`] found, and keep the callee's
+/// context for the next call.
+#[inline(always)]
+fn settle_plain_return(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    nc: &NativeCallee,
+    mut child: Box<CallCtx>,
+    bits: u64,
+    expect_tag: u32,
+) -> i64 {
+    note_callee_exit(&nc.art, &nc.code, &child);
+    if !child.pins.is_empty() {
+        child.pins.clear();
+    }
+    if let Some(old) = ctx.child.replace(child) {
+        // (A direct call of this activation's own code shares its context,
+        // and left a child of its own.)
+        drop_child(old);
+    }
+    // An argument the callee held last died with its pins: the
+    // caller leaves native code after the call, so the queued
+    // finalizer runs before its next instruction, as the
+    // interpreter's own call runs it.
+    if finalizer_queued() {
+        ctx.parked = Some(match SlotTag::from_raw(expect_tag) {
+            SlotTag::Int | SlotTag::Float | SlotTag::Bool => unpack(bits, expect_tag),
+            SlotTag::ObjPin if bits != u64::MAX => unpack_pins(bits, expect_tag, &ctx.pins),
+            _ => Object::None,
+        });
+        return CallStatus::Boxed as i64;
+    }
+    jf.ret_bits = bits;
+    jf.ret_tag = expect_tag;
+    CallStatus::Ok as i64
+}
+
+#[cold]
+#[inline(never)]
+fn drop_child(child: Box<CallCtx>) {
+    drop(child);
+}
+
+/// Bring the context made ready for the call site `key`, if there's one, to
+/// `ctx.child`.
+#[inline(always)]
+fn quick_ready(ctx: &mut CallCtx, key: u32, argc: u32) -> bool {
+    let suits = |c: &Option<Box<CallCtx>>| {
+        c.as_deref()
+            .is_some_and(|c| c.quick.key == key && c.quick.argc == argc)
+    };
+    if suits(&ctx.child) {
+        return true;
+    }
+    if suits(&ctx.spare) {
+        std::mem::swap(&mut ctx.child, &mut ctx.spare);
+        return true;
+    }
+    false
 }
 
 /// [`try_native_call`]'s under-arity check: every parameter from
@@ -7886,6 +8299,9 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: ctx.depth_cell,
         code_ptr: callee_key,
         native,
@@ -8201,9 +8617,18 @@ unsafe fn try_native_ctor(
     // A `try_native_call` rejection discards the fresh (empty, never
     // `__init__`-ed) instance and re-allocates on the interpreter path.
     // Python never saw it, so it dies without its finalizer.
-    let Some(status) =
-        (unsafe { try_native_call(jf, ctx, interp, nc, argc, SlotTag::None as u32, Some(&inst)) })
-    else {
+    let Some(status) = (unsafe {
+        try_native_call(
+            jf,
+            ctx,
+            interp,
+            nc,
+            argc,
+            SlotTag::None as u32,
+            Some(&inst),
+            u32::MAX,
+        )
+    }) else {
         if let Object::Instance(i) = &inst {
             i.finalize_ran.set(true);
         }
@@ -8486,11 +8911,71 @@ unsafe extern "C" fn wpjit_call_py(
     expect_tag: u32,
 ) -> i64 {
     // SAFETY: the wrapper passes its own contract on.
+    if let Some(status) = unsafe { quick_call_again(frame, token, argc, expect_tag) } {
+        return status;
+    }
+    // SAFETY: as above.
     if let Some(status) = unsafe { quick_construct_call(frame, token, argc, expect_tag) } {
         return status;
     }
     // SAFETY: as above.
     unsafe { call_py_whole(frame, token, argc, expect_tag) }
+}
+
+/// [`wpjit_call_py`] of the function the site called last (or the last but
+/// one), as [`quick_native_call`] runs it.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(always)]
+unsafe fn quick_call_again(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> Option<i64> {
+    // SAFETY: as in [`wpjit_call_py_inner`], whose views these are. The
+    // callee's table stays while its caller's activation is inside the
+    // call: only the caller's own helpers replace it.
+    unsafe {
+        let jf = &mut *frame;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = &mut *jf.ctx.cast::<CallCtx>();
+        if !quick_ready(ctx, token, argc) {
+            return None;
+        }
+        let nc: *const NativeCallee = ctx.native.as_deref()?.get(token as usize)?.as_ref()?;
+        let epoch = crate::stdlib::weakref_real::weakref_epoch();
+        let before = ctx.pins.len();
+        let interp = &mut *ctx.interp;
+        let status = quick_native_call(jf, ctx, interp, &*nc, expect_tag, None)?;
+        let status = deopt_after_weakrefs(frame, epoch, status);
+        note_fresh_ret(&*frame, before, status);
+        Some(status)
+    }
+}
+
+/// Remember whether the call that just returned `status` pushed one pin, its
+/// result's: no other native value can carry its index.
+///
+/// # Safety
+///
+/// `jf` is the caller's live native frame.
+#[inline(always)]
+unsafe fn note_fresh_ret(jf: &JitFrame, before: usize, status: i64) {
+    // SAFETY: the caller's contract.
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    ctx.fresh_ret = if status == CallStatus::Ok as i64
+        && jf.ret_tag == SlotTag::ObjPin as u32
+        && jf.ret_bits == before as u64
+        && ctx.pins.len() == before + 1
+    {
+        before as u64
+    } else {
+        u64::MAX
+    };
 }
 
 /// [`wpjit_call_py`] past its first lane.
@@ -8513,23 +8998,8 @@ unsafe extern "C" fn call_py_whole(
     let status = unsafe { wpjit_call_py_inner(frame, token, argc, expect_tag) };
     // SAFETY: as above.
     let status = unsafe { deopt_after_weakrefs(frame, epoch, status) };
-    // (A result in a pin this call pushed, its only new one: no other
-    // native value can carry its index.)
     // SAFETY: as above.
-    unsafe {
-        let jf = &*frame;
-        #[allow(clippy::cast_ptr_alignment)]
-        let ctx = &mut *jf.ctx.cast::<CallCtx>();
-        ctx.fresh_ret = if status == CallStatus::Ok as i64
-            && jf.ret_tag == SlotTag::ObjPin as u32
-            && jf.ret_bits == before as u64
-            && ctx.pins.len() == before + 1
-        {
-            before as u64
-        } else {
-            u64::MAX
-        };
-    }
+    unsafe { note_fresh_ret(&*frame, before, status) };
     status
 }
 
@@ -8703,7 +9173,7 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
             let attempted = if nc.ctor.is_some() {
                 unsafe { try_native_ctor(jf, ctx, interp, nc, argc, expect_tag) }
             } else {
-                unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, None) }
+                unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, None, token) }
             };
             match attempted {
                 Some(status) => return status,
@@ -9561,6 +10031,26 @@ unsafe fn wpjit_call_method_inner(
         }
     }
 
+    // The method the site called last, natively.
+    if quick_ready(ctx, token | QuickCall::METHOD, argc) {
+        let nc: Option<*const NativeCallee> = ctx
+            .method_native
+            .as_deref()
+            .and_then(|t| t.get(token as usize))
+            .and_then(Option::as_ref)
+            .filter(|nc| Rc::ptr_eq(&nc.func, func) && Rc::ptr_eq(&nc.code, code))
+            .map(std::ptr::from_ref);
+        if let Some(nc) = nc {
+            // SAFETY: as for [`try_native_call`] below; the callee's table
+            // stays while this activation is inside the call.
+            let status =
+                unsafe { quick_native_call(jf, ctx, interp, &*nc, expect_tag, Some(&recv)) };
+            if let Some(status) = status {
+                return status;
+            }
+        }
+    }
+
     // A pure-leaf method (a getter, a predicate) evaluates frameless.
     // SAFETY: `argc` marshaled entries are live (the function contract),
     // and `recv` outlives the evaluation.
@@ -9631,8 +10121,18 @@ unsafe fn wpjit_call_method_inner(
                 // SAFETY: `jf`/`ctx` are this activation's live buffers
                 // (see the function contract) and `nc` came from this
                 // thread's tier cache via the activation's resolved table.
-                match unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, Some(&recv)) }
-                {
+                match unsafe {
+                    try_native_call(
+                        jf,
+                        ctx,
+                        interp,
+                        nc,
+                        argc,
+                        expect_tag,
+                        Some(&recv),
+                        token | QuickCall::METHOD,
+                    )
+                } {
                     Some(status) => return status,
                     None => {
                         native_stat(|s| s.fallbacks.set(s.fallbacks.get() + 1));
@@ -13912,7 +14412,7 @@ unsafe fn enter_dyn_native(
         }
         tag
     };
-    let status = unsafe { try_native_call(jf, ctx, interp, nc, argc, expect, recv) }?;
+    let status = unsafe { try_native_call(jf, ctx, interp, nc, argc, expect, recv, u32::MAX) }?;
     Some(if status == CallStatus::Ok as i64 {
         finish_dyn_native_result(jf, ctx, int_result)
     } else {
@@ -17204,6 +17704,9 @@ pub(crate) fn try_call_native_direct(
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: key,
         native: entry.native.clone(),
@@ -18334,6 +18837,9 @@ fn enter_compiled(
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: Rc::as_ptr(&frame.code).cast::<CodeObject>(),
         native: entry.native.clone(),
@@ -19308,6 +19814,9 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: Rc::as_ptr(&frame.code).cast::<CodeObject>(),
         native: entry.native.clone(),

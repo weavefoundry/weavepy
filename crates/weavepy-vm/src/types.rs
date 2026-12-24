@@ -4014,6 +4014,23 @@ pub(crate) fn ext_next() -> Option<ExtNext> {
     EXT_NEXT.get().copied()
 }
 
+/// The item at an index of an extension type's instance by the C slot that
+/// steps over a sequence (`sq_item`), `Ok(None)` past the last (an
+/// `IndexError` or a `StopIteration` of the slot's). `None`, nothing done,
+/// for a type without one, or whose `__getitem__` might be another's by now
+/// (never a static type's), unless the caller says that it isn't.
+type ExtItem = fn(&Object, i64, bool) -> Option<Result<Option<Object>, crate::error::RuntimeError>>;
+static EXT_ITEM: std::sync::OnceLock<ExtItem> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's item slot. Idempotent.
+pub fn register_ext_item(f: ExtItem) {
+    let _ = EXT_ITEM.set(f);
+}
+
+pub(crate) fn ext_item() -> Option<ExtItem> {
+    EXT_ITEM.get().copied()
+}
+
 /// The last reference to `inst`, which has a C body, is going: a reference
 /// an extension took with the inlined `Py_INCREF`, to a pointer it was lent,
 /// is one the VM never saw, and keeps the instance alive as it does in

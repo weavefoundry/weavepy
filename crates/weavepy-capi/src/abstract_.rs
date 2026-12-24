@@ -396,7 +396,7 @@ fn trace_resolved(key: &str, v: &Object) {
             format!("Type(name={:?}, ptr={:?})", t.name, p)
         }
         Object::Foreign(s) => format!("Foreign(ptr={:?})", s.ptr),
-        other => type_name(other).to_owned(),
+        other => type_name(other),
     };
     eprintln!("[GETATTR] key={key:?} resolved -> {detail}");
 }
@@ -673,32 +673,8 @@ fn attr_lookup(o: &Object, key: &str) -> Option<Object> {
     }
 }
 
-fn type_name(o: &Object) -> &'static str {
-    use Object as O;
-    match o {
-        O::None => "NoneType",
-        O::Bool(_) => "bool",
-        O::Int(_) | O::Long(_) => "int",
-        O::Float(_) => "float",
-        O::Complex(_) => "complex",
-        O::Str(_) => "str",
-        O::Bytes(_) => "bytes",
-        O::ByteArray(_) => "bytearray",
-        O::Tuple(_) => "tuple",
-        O::List(_) => "list",
-        O::Dict(_) => "dict",
-        O::Set(_) => "set",
-        O::FrozenSet(_) => "frozenset",
-        O::Range(_) => "range",
-        O::Module(_) => "module",
-        O::Type(_) => "type",
-        O::Function(_) | O::Builtin(_) => "function",
-        O::BoundMethod(_) => "method",
-        O::Generator(_) => "generator",
-        O::Coroutine(_) => "coroutine",
-        O::Slice(_) => "slice",
-        _ => "object",
-    }
+fn type_name(o: &Object) -> String {
+    o.type_name_owned()
 }
 
 /// Best-effort human-readable name for a callable, for tracing only.
@@ -710,7 +686,7 @@ fn callable_label(o: &Object) -> String {
         O::Type(t) => format!("type:{}", t.name),
         O::BoundMethod(bm) => format!("bound:{}", callable_label(&bm.function)),
         O::Instance(i) => format!("inst:{}", i.cls().name),
-        other => type_name(other).to_string(),
+        other => type_name(other),
     }
 }
 
@@ -2232,7 +2208,7 @@ fn isinstance_structural(ob: &Object, classinfo: &Object) -> c_int {
         Object::Instance(inst) => Some(inst.cls()),
         Object::Type(_) => Some(weavepy_vm::builtin_types::builtin_types().type_.clone()),
         _ => weavepy_vm::builtin_types::builtin_types()
-            .by_name(type_name(ob))
+            .by_name(&type_name(ob))
             .clone(),
     };
     actual.map_or(0, |a| i32::from(a.is_subclass_of(class)))
@@ -2927,7 +2903,7 @@ fn tsdbg() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_TSDBG").is_some())
 }
 
-fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+pub(crate) fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
     if a.is_null() || b.is_null() {
         return ptr::null_mut();
     }
@@ -2943,6 +2919,26 @@ fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
             return r;
         }
     }
+    binop_rest(a, b, op, slots_first)
+}
+
+/// `a op b` where one of the two is known to be an object of an extension's
+/// own, the VM's value of which is asking: [`binop`], with nothing to find
+/// out about the operands before their slots are called.
+pub(crate) fn foreign_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+    if tsdbg() {
+        return binop(a, b, op);
+    }
+    let r = unsafe { number_slot_binop(a, b, op) };
+    if r != crate::singletons::not_implemented_ptr() {
+        return r;
+    }
+    binop_rest(a, b, op, true)
+}
+
+/// [`binop`] past the operands' slots, which were called already if
+/// `slots_first`, and declined.
+fn binop_rest(a: *mut PyObject, b: *mut PyObject, op: BinOp, slots_first: bool) -> *mut PyObject {
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
     if tsdbg() {
@@ -3249,7 +3245,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BinOp {
+pub(crate) enum BinOp {
     Add,
     Sub,
     Mul,
@@ -3778,6 +3774,9 @@ pub unsafe extern "C" fn PyNumber_Check(o: *mut PyObject) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Check(o: *mut PyObject) -> c_int {
     if o.is_null() {
+        return 0;
+    }
+    if crate::types::is_flat_scalar(unsafe { (*o).ob_type }) {
         return 0;
     }
     let obj = unsafe { crate::object::clone_object(o) };

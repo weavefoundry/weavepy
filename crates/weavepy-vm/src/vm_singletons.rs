@@ -1135,11 +1135,17 @@ fn drop_shows_nothing(obj: &Object) -> bool {
             Object::Function(rc) => Rc::strong_count(rc) > n,
             Object::List(rc) => Rc::strong_count(rc) > n,
             Object::Dict(rc) => Rc::strong_count(rc) > n,
+            Object::Foreign(rc) => Rc::strong_count(rc) > n,
             _ => false,
         }
     }
     match obj {
-        Object::Tuple(t) => t.iter().all(|o| stays(o, t.len())),
+        // (In a short tuple, such as an argument `(a, b)`, the references
+        // it has to an item are counted, if the bound doesn't do.)
+        Object::Tuple(t) => t.iter().all(|o| {
+            stays(o, t.len())
+                || (t.len() <= 8 && stays(o, t.iter().filter(|other| other.is_same(o)).count()))
+        }),
         Object::List(l) => l
             .try_borrow()
             .is_ok_and(|l| l.iter().all(|o| stays(o, l.len()))),

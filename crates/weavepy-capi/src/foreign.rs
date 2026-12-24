@@ -343,40 +343,40 @@ fn fwd_iternext(p: usize) -> Result<Option<Object>, RuntimeError> {
     Ok(Some(obj))
 }
 
-type BinFn = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
-
 fn fwd_binop(op: BinOpKind, a: &Object, b: &Object) -> Result<Object, RuntimeError> {
+    use crate::abstract_::BinOp;
     use BinOpKind as B;
+    // (Which is why this is asked, as a rule: see `Interpreter::ext_binary`.)
+    let foreign = matches!(a, Object::Foreign(_)) || matches!(b, Object::Foreign(_));
     let (a, b) = (Lent::new(a), Lent::new(b));
     let (ap, bp) = (a.ptr(), b.ptr());
+    let kind = match op {
+        B::Add => BinOp::Add,
+        B::Sub => BinOp::Sub,
+        B::Mult => BinOp::Mul,
+        B::MatMult => BinOp::MatMul,
+        B::Div => BinOp::TrueDiv,
+        B::FloorDiv => BinOp::FloorDiv,
+        B::Mod => BinOp::Rem,
+        B::Pow => BinOp::Pow,
+        B::LShift => BinOp::Lshift,
+        B::RShift => BinOp::Rshift,
+        B::BitOr => BinOp::Or,
+        B::BitXor => BinOp::Xor,
+        B::BitAnd => BinOp::And,
+    };
     let raw = c_call(|| unsafe {
-        match op {
+        match kind {
             // `**` takes a third (modulus) argument; pass None.
-            B::Pow => {
+            BinOp::Pow => {
                 let none = crate::singletons::none_ptr();
                 crate::object::Py_IncRef(none);
                 let r = crate::abstract_::PyNumber_Power(ap, bp, none);
                 crate::object::Py_DecRef(none);
                 r
             }
-            other => {
-                let f: BinFn = match other {
-                    B::Add => crate::abstract_::PyNumber_Add,
-                    B::Sub => crate::abstract_::PyNumber_Subtract,
-                    B::Mult => crate::abstract_::PyNumber_Multiply,
-                    B::MatMult => crate::abstract_::PyNumber_MatrixMultiply,
-                    B::Div => crate::abstract_::PyNumber_TrueDivide,
-                    B::FloorDiv => crate::abstract_::PyNumber_FloorDivide,
-                    B::Mod => crate::abstract_::PyNumber_Remainder,
-                    B::LShift => crate::abstract_::PyNumber_Lshift,
-                    B::RShift => crate::abstract_::PyNumber_Rshift,
-                    B::BitOr => crate::abstract_::PyNumber_Or,
-                    B::BitXor => crate::abstract_::PyNumber_Xor,
-                    B::BitAnd => crate::abstract_::PyNumber_And,
-                    B::Pow => unreachable!("handled above"),
-                };
-                f(ap, bp)
-            }
+            kind if foreign => crate::abstract_::foreign_binop(ap, bp, kind),
+            kind => crate::abstract_::binop(ap, bp, kind),
         }
     });
     drop((a, b));

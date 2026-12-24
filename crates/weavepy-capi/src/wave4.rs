@@ -1180,6 +1180,89 @@ pub unsafe extern "C" fn PyContextVar_New(
     var
 }
 
+/// A variable that has no value in the thread's current context, as an
+/// array library's settings are asked for at every operation: what
+/// `PyContextVar_Get` answers while the context stays as it is.
+#[derive(Clone, Copy)]
+struct UnsetVar {
+    /// The `contextvars_native::generation` it holds for.
+    generation: u64,
+    /// The variable, a reference: nothing else is made at its address. (The
+    /// few that a thread keeps last as long as the program, as a rule.)
+    var: *mut PyObject,
+    /// The variable's own default, a reference too, or null for none.
+    default: *mut PyObject,
+}
+
+const UNSET_VARS: usize = 8;
+
+thread_local! {
+    static UNSET: [std::cell::Cell<UnsetVar>; UNSET_VARS] = const {
+        [const {
+            std::cell::Cell::new(UnsetVar {
+                generation: 0,
+                var: ptr::null_mut(),
+                default: ptr::null_mut(),
+            })
+        }; UNSET_VARS]
+    };
+}
+
+/// The two places of [`UNSET`] for the variable `var`.
+#[inline]
+fn unset_places(var: *mut PyObject) -> [usize; 2] {
+    let at = (var as usize >> 4).wrapping_mul(0x9E37_79B9) >> 16 & (UNSET_VARS - 1);
+    [at, at ^ 1]
+}
+
+/// The answer that [`keep_unset`] kept for `var`.
+#[inline]
+fn kept_unset(var: *mut PyObject) -> Option<UnsetVar> {
+    let now = weavepy_vm::stdlib::contextvars_native::generation();
+    UNSET
+        .try_with(|vars| {
+            unset_places(var)
+                .into_iter()
+                .map(|at| vars[at].get())
+                .find(|u| u.var == var && u.generation == now && now != 0)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Remember that `var` has no value now, and `default`, its own or null.
+unsafe fn keep_unset(var: *mut PyObject, default: *mut PyObject) {
+    let generation = weavepy_vm::stdlib::contextvars_native::generation();
+    let old = UNSET.try_with(|vars| {
+        let places = unset_places(var);
+        // (Its own place, an old answer's, or the first.)
+        let at = places
+            .into_iter()
+            .find(|&at| vars[at].get().var == var)
+            .or_else(|| {
+                places
+                    .into_iter()
+                    .find(|&at| vars[at].get().generation != generation)
+            })
+            .unwrap_or(places[0]);
+        unsafe {
+            crate::object::Py_IncRef(var);
+            crate::object::Py_IncRef(default);
+        }
+        vars[at].replace(UnsetVar {
+            generation,
+            var,
+            default,
+        })
+    });
+    if let Ok(old) = old {
+        unsafe {
+            crate::object::Py_DecRef(old.default);
+            crate::object::Py_DecRef(old.var);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyContextVar_Get(
     var: *mut PyObject,
@@ -1190,15 +1273,34 @@ pub unsafe extern "C" fn PyContextVar_Get(
         crate::errors::set_type_error("an instance of ContextVar was expected");
         return -1;
     }
+    if let Some(unset) = kept_unset(var) {
+        let answer = if default_value.is_null() {
+            unset.default
+        } else {
+            default_value
+        };
+        if !value.is_null() {
+            unsafe {
+                crate::object::Py_IncRef(answer);
+                *value = answer;
+            }
+        }
+        return 0;
+    }
     let default =
         (!default_value.is_null()).then(|| unsafe { crate::object::clone_object(default_value) });
-    let found = weavepy_vm::stdlib::contextvars_native::value_of(
-        &unsafe { crate::object::clone_object(var) },
-        default.as_ref(),
-    );
+    let asked = unsafe { crate::object::clone_object(var) };
+    let found = weavepy_vm::stdlib::contextvars_native::value_of(&asked, default.as_ref());
     if let Some(found) = found {
-        if !value.is_null() {
-            unsafe { *value = found.map_or(ptr::null_mut(), crate::object::into_owned) };
+        let own = default.is_none();
+        let found = found.map_or(ptr::null_mut(), crate::object::into_owned);
+        if own && weavepy_vm::stdlib::contextvars_native::unset(&asked) {
+            unsafe { keep_unset(var, found) };
+        }
+        if value.is_null() {
+            unsafe { crate::object::Py_DecRef(found) };
+        } else {
+            unsafe { *value = found };
         }
         return 0;
     }

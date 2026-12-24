@@ -20587,6 +20587,70 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::core_native_plain`] of an operator: `run` computes on the
+    /// operands from `first` to the top of the stack, with no callee among
+    /// them (a slot below `first`, if there's one, is only released), and
+    /// the result takes the slot `start`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_body`]'s, but for the callee: `first` is
+    /// `start` or the slot above it, with an operand there.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) unsafe fn core_native_operator(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        (start, first): (usize, usize),
+        lazy: *mut frame_jit::State,
+        run: impl FnOnce(&mut Self, &[Object]) -> Result<Object, RuntimeError>,
+    ) -> Option<RuntimeError> {
+        // SAFETY: the caller's contract (see `core_native_body`).
+        unsafe {
+            let len = frame.stack.len();
+            let base = frame.stack.as_mut_ptr();
+            frame.pc = pc as u32 + 1;
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let args = std::slice::from_raw_parts(base.add(first), len - first);
+            let mut result = run(self, args);
+            if crate::stdlib::signal_mod::signals_pending() {
+                if let Ok(v) = result {
+                    result = self.signals_after_native(v, !lazy.is_null());
+                }
+            }
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            // The operands leave the stack, then are released, the first
+            // one last.
+            frame.stack.set_len(start);
+            release_operands(self, base.add(first + 1), len - first - 1);
+            release_operands(self, base.add(first), 1);
+            if start != first {
+                release_operands(self, base.add(start), 1);
+            }
+            match result {
+                Ok(v) => {
+                    base.add(start).write(v);
+                    frame.stack.set_len(start + 1);
+                    None
+                }
+                Err(e) => Some(e),
+            }
+        }
+    }
+
     /// The keywords of the plain dictionary `map` (its keys all strings)
     /// as a native callee takes them, in a pooled vector whose name
     /// strings a site's next call finds already written (as
@@ -22567,6 +22631,24 @@ impl Interpreter {
         let Some(&ins) = frame.code.instructions.get(pc) else {
             return false;
         };
+        // An iterator by index over an extension type's instance: its C
+        // slot's next item.
+        let ext = match frame.stack.last() {
+            Some(it @ Object::Instance(inst)) if ins.op == OpCode::ForIter => {
+                ext_seqiter_at(inst).map(|at| (it.clone(), at))
+            }
+            _ => None,
+        };
+        if let Some((it, (seq, index))) = ext {
+            frame.pc = pc as u32 + 1;
+            let pending = self.core_pending_enter(sw, frame, pc);
+            let next = self.ext_seqiter_next(&it, &seq, index);
+            self.core_pending_exit(sw, pending);
+            drop(seq);
+            drop(it);
+            self.for_iter_landed(sw, pc, ins.arg, next);
+            return true;
+        }
         // A file is its own iterator, and its step (a line read) can run a
         // signal handler: it takes the lane too.
         // An instance with a Python `__next__` (an iterator class): the
@@ -22665,6 +22747,21 @@ impl Interpreter {
         };
         self.core_pending_exit(sw, pending);
         drop(source);
+        self.for_iter_landed(sw, pc, ins.arg, next);
+        true
+    }
+
+    /// The end of [`Self::core_for_iter_lane`]'s step, whose item goes on
+    /// the running activation's stack, whose end takes the loop's exhaustion
+    /// jump, `arg` on, and whose error leaves the core loop.
+    #[inline]
+    fn for_iter_landed(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+        arg: u32,
+        next: Result<Option<Object>, RuntimeError>,
+    ) {
         // SAFETY: as in `core_type_lane` (the step ran nested activations
         // of its own, never this one).
         let frame = unsafe { &mut *sw.cur };
@@ -22674,7 +22771,7 @@ impl Interpreter {
             Ok(Some(v)) => frame.stack.push(v),
             Ok(None) => {
                 let it = frame.stack.pop();
-                frame.pc += ins.arg;
+                frame.pc += arg;
                 frame.skip_end_for();
                 if let Some(it) = it {
                     self.release(it);
@@ -22686,7 +22783,45 @@ impl Interpreter {
         if sw.pending.is_none() && unsafe { (*sw.maybe_dead).get() } {
             sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
         }
-        true
+    }
+
+    /// The next item of the iterator `it` by index over the extension type's
+    /// instance `seq`, at `index` (see [`ext_seqiter_at`]), as
+    /// [`Self::seqiter_next`] steps it.
+    fn ext_seqiter_next(
+        &mut self,
+        it: &Object,
+        seq: &Object,
+        index: i64,
+    ) -> Result<Option<Object>, RuntimeError> {
+        let Object::Instance(inst) = it else {
+            return Ok(None);
+        };
+        let r = match Self::ext_item(seq, index) {
+            Some(r) => r,
+            None => match self.subscr_get_public(seq, &Object::Int(index)) {
+                Err(e) if ends_sequence(&e) => Ok(None),
+                r => r.map(Some),
+            },
+        }?;
+        // (The slots are read again: the item's code may have stepped the
+        // iterator, or ended it.)
+        // SAFETY: views no code runs under; what a store displaces leaves
+        // after them.
+        let fields = unsafe { seqiter_fields(inst, false) };
+        match (&r, fields) {
+            (Some(_), Some([_, at])) => {
+                if let Object::Int(now) = *at {
+                    *at = Object::Int(now.saturating_add(1));
+                }
+            }
+            (None, Some([held, _])) => {
+                let old = std::mem::replace(held, Object::None);
+                drop(old);
+            }
+            _ => {}
+        }
+        Ok(r)
     }
 
     /// [`Self::core_for_iter_lane`]'s step of a one-source `map` or a
@@ -39719,7 +39854,10 @@ impl Interpreter {
     /// The slot [`Self::ext_one`] calls for `which` of `v`, and whether it's
     /// `__len__` answering for a truth test.
     #[inline]
-    fn ext_one_slot(v: &Object, which: ExtOne) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
+    pub(crate) fn ext_one_slot(
+        v: &Object,
+        which: ExtOne,
+    ) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
         use crate::types::vm_key;
         if !Self::is_ext(v) {
             return None;
@@ -39748,12 +39886,6 @@ impl Interpreter {
         Some((f, false))
     }
 
-    /// Whether [`Self::ext_one`] answers for `v`.
-    #[cfg(feature = "jit")]
-    pub(crate) fn has_ext_one(v: &Object, which: ExtOne) -> bool {
-        Self::ext_one_slot(v, which).is_some()
-    }
-
     /// `len(v)` (a truth test, `abs(v)`, `iter(v)`, `hash(v)` or `repr(v)`,
     /// as `which` says) of an extension type's instance, by its class's C
     /// slot. `None` touches nothing.
@@ -39762,12 +39894,19 @@ impl Interpreter {
         v: &Object,
         which: ExtOne,
     ) -> Option<Result<Object, RuntimeError>> {
-        let (f, by_len) = Self::ext_one_slot(v, which)?;
-        let r = match Self::ext_call(&f, std::slice::from_ref(v)) {
-            Ok(r) => r,
-            e => return Some(e),
-        };
-        Some(match which {
+        let slot = Self::ext_one_slot(v, which)?;
+        Some(self.ext_one_with(slot, v, which))
+    }
+
+    /// [`Self::ext_one`] by the slot found for it.
+    pub(crate) fn ext_one_with(
+        &mut self,
+        (f, by_len): (Rc<crate::object::BuiltinFn>, bool),
+        v: &Object,
+        which: ExtOne,
+    ) -> Result<Object, RuntimeError> {
+        let r = Self::ext_call(&f, std::slice::from_ref(v))?;
+        match which {
             ExtOne::Truth if by_len => coerce_len_result(r).map(|n| Object::Bool(n != 0)),
             ExtOne::Truth => match r {
                 Object::Bool(_) => Ok(r),
@@ -39781,7 +39920,7 @@ impl Interpreter {
             ExtOne::Iter => iter_result(r),
             ExtOne::Hash => self.normalize_hash_result(r),
             ExtOne::Repr => repr_result(r),
-        })
+        }
     }
 
     /// The next item of an extension type's iterator, as
@@ -39796,6 +39935,22 @@ impl Interpreter {
     pub(crate) fn ext_getitem(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         let f = Self::ext_slot(&args[0], crate::types::vm_key::EXT_GETITEM, "__getitem__")?;
         Some(Self::ext_call(&f, args))
+    }
+
+    /// The item at `index`, not negative, of an extension type's instance as
+    /// CPython's sequence iterator reads it: by the C slot for that
+    /// (`sq_item`), where the class takes `__getitem__` from C. `None`
+    /// touches nothing.
+    fn ext_item(seq: &Object, index: i64) -> Option<Result<Option<Object>, RuntimeError>> {
+        if index < 0 || !Self::is_ext(seq) {
+            return None;
+        }
+        let item = crate::types::ext_item()?;
+        if let Some(r) = item(seq, index, false) {
+            return Some(r);
+        }
+        Self::ext_slot(seq, crate::types::vm_key::EXT_GETITEM, "__getitem__")?;
+        item(seq, index, true)
     }
 
     /// `args[0][args[1]] = args[2]`, as [`Self::ext_getitem`].
@@ -42570,7 +42725,16 @@ impl Interpreter {
             clear(inst);
             return Some(Ok(None));
         }
-        match self.subscr_get_public(&seq, &Object::Int(index)) {
+        let item = match Self::ext_item(&seq, index) {
+            Some(Ok(None)) => {
+                clear(inst);
+                return Some(Ok(None));
+            }
+            Some(Ok(Some(v))) => Ok(v),
+            Some(Err(e)) => Err(e),
+            None => self.subscr_get_public(&seq, &Object::Int(index)),
+        };
+        match item {
             Ok(v) => {
                 // (`self._index += 1` reads the index again: the call may
                 // have stepped the iterator; the reversed one stores the
@@ -64771,6 +64935,9 @@ impl Interpreter {
         seq: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
+        if let Some(it) = seqiter_new(seq) {
+            return Ok(Some(it));
+        }
         let module = match self.do_import("_seqtools", &Object::None, 0, globals) {
             Ok(m) => m,
             Err(_) => return Ok(None),
@@ -74276,8 +74443,9 @@ impl Interpreter {
         name: &str,
     ) -> Result<(), RuntimeError> {
         if ty.flags.is_builtin || ty.immutable.get() {
+            // (CPython's one message for a store and a deletion.)
             return Err(type_error(format!(
-                "cannot delete '{name}' attribute of immutable type '{}'",
+                "cannot set '{name}' attribute of immutable type '{}'",
                 ty.immutable_type_display_name()
             )));
         }
@@ -100549,6 +100717,19 @@ unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2
         // SAFETY: the caller's contract (the view above has ended).
         unsafe { inst.slots.peek_mut() }?.leading_memo_mut(memo, [&keys[0], &keys[1]])
     })
+}
+
+/// The extension type's instance that `inst` iterates over by index, and the
+/// next index: `None` for any other iterator, and one that has ended.
+fn ext_seqiter_at(inst: &PyInstance) -> Option<(Object, i64)> {
+    if seqiter_kind(inst)? {
+        return None;
+    }
+    // SAFETY: reads that run no code.
+    match unsafe { seqiter_fields(inst, false) }? {
+        [seq, Object::Int(index)] if Interpreter::is_ext(seq) => Some((seq.clone(), *index)),
+        _ => None,
+    }
 }
 
 /// Whether `inst` iterates over an extension type's instance by index.

@@ -11656,6 +11656,38 @@ branch and pull request.
     attribute that such an object doesn't have called its type `object`.
   - `crates/weavepy-capi/tests/capi_values.rs` covers all of it, with
     drivers that pass on CPython 3.14.
+  - Batch 147 (2026-12-24) is about small functions with a loop, and more of
+    C extensions. Figures are instructions an operation in the container,
+    with CPython 3.14's in parentheses.
+  - A loop that calls the same looping function again and again has the
+    optimizing compiler's code for it called directly, its activation kept
+    ready between two calls: a function that sums `range(10)` goes from 860
+    to 496 (2,399), one over floats from 885 to 498 (2,704), a method from
+    1,084 to 801 (2,231), two such functions called in turn from 3,560 to
+    1,513 (5,517), and one that calls another from 2,609 to 1,561 (5,175).
+    The CI fixture `fannkuch` takes 0.72 of the time it did at the merge
+    base, where batch 145 had left it at 1.04.
+  - A builtin method kept under a name (`reduce = np.add.reduce`) and called
+    from a function that has no other call site left compiled code for every
+    call, since the table that remembers what a site calls was never made
+    for such code: 5,615 to 3,328 (808). numpy's own `sum`, `max`, and
+    `mean` are written that way: `a.sum()` goes from 11,489 to 8,448 (1,430).
+  - `for x in array` asks the array's C slot for each item with no lookup,
+    makes its iterator with no call, and ends without converting the
+    `IndexError` that ends it: 47,558 to 32,179 for ten items (6,123).
+  - Operators, stores, and reads of an extension's objects cost less again:
+    `a + b` of two arrays 5,638 to 3,935 (1,185), `a < b` 5,727 to 4,022
+    (1,293), `a * 2.0` of a scalar 2,081 to 1,676 (550), `a[3]` 2,185 to
+    1,774 (527), and `concatenate((a, b))` 7,768 to 5,555 (1,172).
+  - With numpy itself on macOS, in nanoseconds against batch 146, with
+    CPython 3.14's in parentheses: `a[3]` 567 to 390 (111), `a[3] = 2.0`
+    679 to 490 (92), `a + b` of ten items 1,794 to 1,359 (599), `f * f` of
+    two scalars 466 to 341 (79), `a.sum()` 5,918 to 3,999 (834), `a.max()`
+    5,043 to 3,276 (851), and a loop over ten items 12,641 to 7,170
+    (1,232). Small operations still take 2 to 6 times CPython's time.
+  - Old faults are fixed: with the frame JIT off, `a is b` was false for two
+    names of one extension object; and a static class of an extension could
+    have its attributes set, where CPython raises `TypeError`.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

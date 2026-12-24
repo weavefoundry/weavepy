@@ -116,7 +116,7 @@ fn bump() {
 /// a reader of the current context's values (`decimal`'s `getcontext`) may
 /// cache against.
 #[inline]
-pub(crate) fn generation() -> u64 {
+pub fn generation() -> u64 {
     GENERATION.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
@@ -535,6 +535,9 @@ pub(crate) fn get_exact(var: &Object, default: &Object) -> Option<Result<Object,
 /// `var.get(default)` for the C API: `Some(None)` for a variable with no
 /// value and no default of its own, and `None` for anything that isn't a
 /// `ContextVar`.
+///
+/// Whether the variable has no value in the current context is noted for
+/// [`unset`].
 pub fn value_of(var: &Object, default: Option<&Object>) -> Option<Option<Object>> {
     let Object::Instance(i) = var else {
         return None;
@@ -572,6 +575,16 @@ pub fn value_of(var: &Object, default: Option<&Object>) -> Option<Option<Object>
     };
     // (The only failure of a variable's `get` is having nothing to give.)
     Some(found.ok())
+}
+
+/// Whether [`value_of`] just found that `var` has no value in the thread's
+/// current context, which is so for as long as [`generation`] stays.
+pub fn unset(var: &Object) -> bool {
+    let Object::Instance(i) = var else {
+        return false;
+    };
+    let now = (generation(), Rc::as_ptr(i) as usize);
+    now.0 != 0 && UNSET.with(std::cell::Cell::get) == now
 }
 
 /// `ContextVar.get([default])`.

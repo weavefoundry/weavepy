@@ -1630,14 +1630,19 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
     // foreign numpy pointer it would interpret numpy's bytes as our prefix.
     // A foreign object is never one of our bodies; let its own `tp_dealloc`
     // (below) run.
-    if unsafe { is_weavepy_owned(op) && crate::mirror::is_instance_body(op) } {
+    let owned = is_weavepy_owned(op);
+    if owned && unsafe { crate::mirror::is_instance_body(op) } {
         unsafe { free_box(op) };
         return;
     }
     let ty = unsafe { (*op).ob_type };
     if !ty.is_null() {
         if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
-            unsafe { dealloc(op) };
+            if owned {
+                unsafe { dealloc(op) };
+            } else {
+                unsafe { crate::memory::dealloc_own(op, dealloc) };
+            }
             return;
         }
     }
@@ -1736,7 +1741,7 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
         crate::containers::invalidate_borrowed_cache(p);
         crate::argparse::drop_tethered(p);
         if let Some(dealloc) = unsafe { (*(*p).ob_type).tp_dealloc } {
-            unsafe { dealloc(p) };
+            unsafe { crate::memory::dealloc_own(p, dealloc) };
         }
         return;
     }
@@ -1821,7 +1826,7 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
         if !ty.is_null() {
             if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
                 let _g = FreeBoxDepthGuard::enter();
-                unsafe { dealloc(p) };
+                unsafe { crate::memory::dealloc_own(p, dealloc) };
             }
         }
         return;

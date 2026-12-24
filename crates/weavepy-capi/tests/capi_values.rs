@@ -86,10 +86,18 @@ for i in range(200):
     assert raised(lt, f, 13) == raised(test, f, 13) == raised(eq, f, 13.0) == ('ValueError', 'unlucky')
     assert m.compared() == was + 3
     assert raised(half, Num(-1.0)) == ('AttributeError', 'no half')
-    assert raised(missing, f)[0] == 'AttributeError'
+    assert raised(missing, f) == ('AttributeError', \"'_values.Num' object has no attribute 'missing'\")
     assert raised(setattr, f, 'half', 1)[0] == raised(setattr, f, 'other', 1)[0] == 'AttributeError'
     assert raised(plus, f, 'x') == ('TypeError', 'plus() of numbers')
     assert getattr(f, 'missing', 7) == 7 and hasattr(f, 'half') and not hasattr(Num(-1.0), 'half')
+def same(a, b):
+    n = 0
+    for i in range(3):
+        if a is b: n += 1
+        if a is not b: n -= 10
+    return n
+twins = [same(m.same(g)[0], g) for i in range(400)] + [same(f, g) for i in range(400)]
+assert twins == [3] * 400 + [-30] * 400
 b = f.item
 assert b() == 3.0 and Num.item(g) == 5.0 and Num.half.__get__(g).item() == 2.5
 assert sorted([g, f, Num(1.0)], key=float)[0].item() == 1.0
@@ -122,6 +130,46 @@ for i in range(300):
     assert [v.item() for v in map(add, r, r)][1:3] == [2.0, 4.0]
     a, b, *c = r
     assert (a.item(), b.item(), len(c)) == (0.0, 1.0, 4)
+def upto(r, n):
+    it = iter(r)
+    for v in it:
+        if v.item() == n: break
+    return it, [v.item() for v in it]
+for i in range(300):
+    it, rest = upto(r, 2.0)
+    assert rest == [3.0, 4.0, 5.0] and next(it, None) is None and list(it) == []
+    assert upto(r, 9.0)[1] == [] and len(list(zip(r, r))) == 6 and len(set(map(id, [r, r]))) == 1
+    assert raised(setattr, Row, '__getitem__', None) == (
+        'TypeError', \"cannot set '__getitem__' attribute of immutable type '_values.Row'\")
+    assert raised(delattr, Num, 'item') == (
+        'TypeError', \"cannot set 'item' attribute of immutable type '_values.Num'\")
+";
+
+const CALLS_THROUGH_A_NAME: &str = "
+plus, same, message = Num(2.0).plus, m.same, m.message
+def saved(x): return plus(x)
+def loop(n):
+    t = 0
+    for i in range(n): t += plus(i).item()
+    return t
+def pair(a, b): return same((a, b), a, b)
+def swapped(f): return f(1)
+for i in range(400):
+    assert saved(i).item() == i + 2.0 and raised(saved, 'x')[0] == 'TypeError'
+    assert swapped(plus).item() == 3.0 and swapped(Num(5.0).plus).item() == 6.0
+    assert swapped(abs) == 1 and swapped([1, 1].count) == 2
+    a, b = Noted(), Num(float(i))
+    assert pair(a, b) == ((a, b), a, b) and pair(a, a) == ((a, a), a, a)
+    del a
+    assert Noted.dead == i + 1
+assert loop(500) == sum(range(500)) + 1000.0
+for n, k in ((0, 0), (7, 12), (-1, 5), (-2 ** 31, 2 ** 40), (2 ** 31 - 1, 2 ** 63 - 1)):
+    shown = f'caf\u{e9}|{n}|{n}|{n % 2 ** 32}|{k}|{k}|{k}|{k}|{k}|{n:5d}|ca|%|ff|z.'
+    assert raised(message, KeyError, n, k, 'caf\u{e9}') == ('KeyError', repr(shown))
+    assert raised(message, OSError, n, k, 'caf\u{e9}') == ('OSError', shown)
+assert raised(message, OSError, 1, 1, '')[1][:5] == '|1|1|'
+assert raised(message, int, 1, 1, 'a')[0] == 'SystemError'
+assert len(raised(message, ValueError, 1, 1, 'x' * 3000)[1]) > 3000
 ";
 
 const TUPLES: &str = "
@@ -173,6 +221,64 @@ for i in range(300):
     del o, l
     m.start()
     assert Noted.dead == was + 1
+";
+
+const A_LIST_THAT_BOTH_SIDES_WRITE: &str = "
+def step(l, i, o):
+    l[0] = i
+    a = m.peek()
+    m.poke(1, o)
+    b = l[1]
+    l[1] = b
+    c = m.peek()
+    l[2], l[0] = l[0], l[2]
+    return a, b, c, m.peek()
+l = m.start()
+l += [None, 'x', 2.5]
+idle = m.peek()
+for i in range(401):
+    assert m.peek() == idle
+    o = Noted() if i % 3 else i
+    a, b, c, d = step(l, i, o)
+    assert a[0] == i and a[1:] == idle[1:] and b is o
+    assert c[0] == i and c[1] is o and c[2] == idle[2]
+    assert d[0] == idle[2] and d[1] is o and d[2] == i
+    assert l == list(d)
+    if i % 50 == 0:
+        l.append(i)
+        assert m.peek()[-1] == i and m.grow('g') == len(l) and l[-1] == 'g'
+        del l[3:]
+        assert len(m.peek()) == 3
+        m.poke(0, i)
+        l.reverse()
+        assert m.peek()[2] == l[2] == i and m.peek() == tuple(l)
+    idle = m.peek()
+    del a, b, c, d
+was = Noted.dead
+del l, o, idle
+m.start()
+assert Noted.dead == was + 1 and m.peek() == ()
+";
+
+const OBJECTS_THAT_OWN_OTHERS: &str = "
+Link = m.Link
+def chain(end, n, first):
+    for i in range(n):
+        end = Link(end, first, i)
+    return end
+for i in range(300):
+    was, n = Noted.dead, i % 9 + 1
+    a, b = chain(Noted(), n, 1), chain(Noted(), n, 0)
+    assert a.tags() == b.tags() == list(range(n))[::-1]
+    del a
+    c = chain(Noted(), n, i % 2)
+    assert Noted.dead == was + 1 and b.tags() == c.tags()
+    both = [Link(b, 1, 50), Link(c, 0, 60), Link(b, 0, 70)]
+    del b, c
+    assert Noted.dead == was + 1 and [x.tags()[0] for x in both] == [50, 60, 70]
+    x = Num(float(i))
+    both.clear()
+    assert Noted.dead == was + 3 and x.item() == i and (x + x).item() == 2 * i
 ";
 
 const NUMBERS_TEXT_SETS_AND_DICTS: &str = "
@@ -229,6 +335,19 @@ for i in range(300):
     c.reset(t)
     assert m.context(c, 2) == 2
 assert raised(m.context, 5) is not None
+vs = [contextvars.ContextVar(str(i), default=Num(float(i))) for i in range(6)]
+vs += [contextvars.ContextVar('n%d' % i) for i in range(6)]
+def look(): return [m.context(v) for v in vs]
+usual = [v.get() for v in vs[:6]] + ['nothing'] * 6
+for i in range(200):
+    assert look() == usual and all(a is b for a, b in zip(look()[:6], usual))
+    v, j = vs[i % 12], i % 12
+    t = v.set(i)
+    assert look()[j] == i and [m.context(w, 'd') for w in vs].count('d') == 11
+    assert contextvars.Context().run(look) == usual
+    v.reset(t)
+    assert look() == usual and m.context(contextvars.ContextVar('new', default=i)) == i
+    assert m.context(contextvars.ContextVar('new')) == 'nothing'
 ";
 
 #[test]
@@ -252,8 +371,11 @@ fn values_that_an_extension_builds_and_keeps() {
             A_NUMBER_OF_THE_EXTENSIONS_OWN,
         ),
         ("an_array_of_them", AN_ARRAY_OF_THEM),
+        ("calls_through_a_name", CALLS_THROUGH_A_NAME),
         ("tuples", TUPLES),
         ("lists", LISTS),
+        ("a_list_that_both_sides_write", A_LIST_THAT_BOTH_SIDES_WRITE),
+        ("objects_that_own_others", OBJECTS_THAT_OWN_OTHERS),
         ("numbers_text_sets_and_dicts", NUMBERS_TEXT_SETS_AND_DICTS),
         ("calls_from_c", CALLS_FROM_C),
     ] {

@@ -404,6 +404,9 @@ pub unsafe extern "C" fn PyObject_CheckBuffer(o: *mut PyObject) -> c_int {
         return 0;
     }
     let head = unsafe { &*o };
+    if crate::types::is_flat_scalar(head.ob_type) {
+        return 0;
+    }
     if let Some(slot_table) = unsafe { slot_table_for(head.ob_type) } {
         if !slot_table.get(Py_bf_getbuffer).is_null() {
             return 1;

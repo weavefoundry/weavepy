@@ -19,23 +19,38 @@ background compiler's timing out, `WEAVEPY_TIER2=0` and
 median is a build that's slow in some processes and not in others. The
 gate leaves the hash seed random, which one row does too; the others pin
 it. A gap that goes with the allocator's purging off is memory given back
-to the system and taken again.
+to the system and taken again. The first rows start the process as the
+gate does, with no `time` around it and the hash seed unset, then with the
+host's CPython run in between, then with both binaries copied to paths of
+one length: a gap that shows only there comes from how the process was
+started, not from what it runs.
 """
 
 import argparse
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "crates", "weavepy-bench", "fixtures")
 
+UNSET = {"PYTHONHASHSEED": None}
+GATE = "as the gate starts it"
+BETWEEN = "the same, CPython in between"
+COPIED = "the same, paths of one length"
+BARE = (GATE, BETWEEN, COPIED)
 SETTINGS = [
-    ("as the gate runs it", {"PYTHONHASHSEED": "random"}),
+    (GATE, UNSET),
+    (BETWEEN, UNSET),
+    (COPIED, UNSET),
+    ("hash seed unset", UNSET),
+    ("hash seed random", {"PYTHONHASHSEED": "random"}),
     ("default", {}),
-    ("allocator purging off", {"PYTHONHASHSEED": "random", "MIMALLOC_PURGE_DELAY": "-1"}),
+    ("allocator purging off", dict(UNSET, MIMALLOC_PURGE_DELAY="-1")),
     ("synchronous compiles", {"WEAVEPY_FRAME_JIT_SYNC": "1"}),
     ("tier 2 off", {"WEAVEPY_TIER2": "0"}),
     ("frame JIT off", {"WEAVEPY_FRAME_JIT": "0"}),
@@ -56,12 +71,15 @@ def regressed(report):
 
 def run(binary, fixture, work, extra, counters):
     env = dict(os.environ, WEAVEPY_BENCH_WORK=work, PYTHONHASHSEED="0")
-    env.update(extra)
-    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.update((k, v) for k, v in extra.items() if v is not None)
+    for k in ["PYTHONDONTWRITEBYTECODE", *(k for k, v in extra.items() if v is None)]:
+        env.pop(k, None)
     cmd = [binary, os.path.join(FIXTURES, fixture + ".py")]
     if counters:
         cmd = ["/usr/bin/time", "-l"] + cmd
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
+    r = subprocess.run(
+        cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace"
+    )
     ns = re.search(r"WEAVEPY_BENCH_NS=(\d+)", r.stdout)
     ins = re.search(r"(\d+)\s+instructions retired", r.stderr)
     cyc = re.search(r"(\d+)\s+cycles elapsed", r.stderr)
@@ -101,12 +119,27 @@ def main():
         "| page reclaims |"
     )
     print("|---|---|---|---|---|---|---|")
+    with tempfile.TemporaryDirectory() as tmp:
+        report(todo, args, counters, tmp, cell)
+    return 0
+
+
+def report(todo, args, counters, tmp, cell):
+    """Measure and print every row (`tmp` takes the copied binaries)."""
+    copies = {}
+    for binary, name in ((args.base, "base"), (args.new, "next")):
+        os.mkdir(os.path.join(tmp, name))
+        copies[binary] = shutil.copy2(binary, os.path.join(tmp, name))
     for name, work in todo:
         for label, extra in SETTINGS:
             runs = {args.base: [], args.new: []}
+            timed = counters and label not in BARE
             for _ in range(args.samples):
                 for binary in (args.new, args.base, args.base, args.new):
-                    runs[binary].append(run(binary, name, work, extra, counters))
+                    path = copies[binary] if label == COPIED else binary
+                    runs[binary].append(run(path, name, work, extra, timed))
+                if label == BETWEEN:
+                    run(sys.executable, name, work, extra, False)
 
             def pair(k, pick=min):
                 return [pick(c) if (c := column(runs[b], k)) else None for b in (args.new, args.base)]
@@ -119,7 +152,6 @@ def main():
                 cell(*pair(3), 1e3, "k"),
             ]
             print("| %s | %s | %s |" % (name, label, " | ".join(cells)), flush=True)
-    return 0
 
 
 if __name__ == "__main__":

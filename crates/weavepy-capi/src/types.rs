@@ -3300,11 +3300,17 @@ static STATIC_HIERARCHY_PUBLISHED: std::sync::atomic::AtomicBool =
 /// `PyArray_DescrFromScalar` on the `object` type) and dereferences the
 /// NULL `tp_mro` (fault at `0x10`, the `PyTupleObject::ob_size` offset).
 /// CPython walks a valid 1-element MRO and returns `dtype('O')`.
+#[inline]
 pub fn publish_static_type_hierarchy() {
-    use std::sync::atomic::Ordering;
-    if STATIC_HIERARCHY_PUBLISHED.load(Ordering::Acquire) {
-        return;
+    if !STATIC_HIERARCHY_PUBLISHED.load(std::sync::atomic::Ordering::Acquire) {
+        publish_static_types();
     }
+}
+
+#[cold]
+#[inline(never)]
+fn publish_static_types() {
+    use std::sync::atomic::Ordering;
     // Claim before building, so a re-entrant `ensure_active` triggered
     // while constructing the tuples sees the flag set and returns.
     if STATIC_HIERARCHY_PUBLISHED.swap(true, Ordering::AcqRel) {
@@ -4394,6 +4400,16 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         ty.c_sq_item.set(true);
     }
 
+    // A static type is immutable from here on, as CPython's `PyType_Ready`
+    // leaves it: `Row.__getitem__ = f` raises. (What C puts in `tp_dict`
+    // itself still counts.)
+    unsafe {
+        if (*t).tp_flags & crate::layout::tpflags::HEAPTYPE == 0 {
+            (*t).tp_flags |= crate::layout::tpflags::IMMUTABLETYPE;
+            ty.immutable.set(true);
+        }
+    }
+
     ty.c_ext_ptr.set(t as usize);
     let readied: &'static ReadiedType = Box::leak(Box::new(ReadiedType {
         ext_ptr: t,
@@ -4606,10 +4622,28 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     0
 }
 
+/// Whether `ty` is `float` or `int` itself: neither a sequence nor a buffer,
+/// and a subtype of itself and `object` alone.
+#[inline]
+pub(crate) fn is_flat_scalar(ty: *mut PyTypeObject) -> bool {
+    std::ptr::eq(ty, PyFloat_Type.as_ptr()) || std::ptr::eq(ty, PyLong_Type.as_ptr())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
     if a.is_null() || b.is_null() {
         return 0;
+    }
+    if std::ptr::eq(a, b) {
+        return 1;
+    }
+    // (Asked of each item of a list that becomes an array: a list's class,
+    // and a tuple's, has `object` alone above it too.)
+    if is_flat_scalar(a)
+        || std::ptr::eq(a, PyList_Type.as_ptr())
+        || std::ptr::eq(a, PyTuple_Type.as_ptr())
+    {
+        return c_int::from(std::ptr::eq(b, PyBaseObject_Type.as_ptr()));
     }
     // CPython walks `a->tp_mro` FIRST — the only walk that sees *multiple*
     // inheritance. numpy's `complex128` reaches `complex` solely through its
@@ -4621,8 +4655,14 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeOb
     let mro = unsafe { (*(a as *mut crate::layout::PyTypeObjectFull)).tp_mro };
     if !mro.is_null() {
         let n = unsafe { crate::containers::PyTuple_Size(mro) };
+        let plain = std::ptr::eq(unsafe { (*mro).ob_type }, PyTuple_Type.as_ptr());
         for i in 0..n {
-            let item = unsafe { crate::containers::PyTuple_GetItem(mro, i) };
+            // (A tuple's own slots, read where they are.)
+            let item = if plain {
+                unsafe { crate::mirror::tuple_slot(mro, i) }.unwrap_or(ptr::null_mut())
+            } else {
+                unsafe { crate::containers::PyTuple_GetItem(mro, i) }
+            };
             if std::ptr::eq(item as *mut PyTypeObject, b) {
                 return 1;
             }

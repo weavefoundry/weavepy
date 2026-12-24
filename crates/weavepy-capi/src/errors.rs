@@ -228,6 +228,36 @@ pub fn take_pending() -> Option<PendingError> {
     Some(PendingError { ty, value })
 }
 
+/// Clear the pending exception if it's what ends a sequence that is stepped
+/// over by index: an `IndexError` or a `StopIteration` (CPython's
+/// `iter_iternext` clears either). `false`, with everything as it was, for
+/// another exception, or none.
+pub(crate) fn clear_end_of_sequence() -> bool {
+    let slot = crate::pystate::current_exception_slot();
+    // SAFETY: the thread's own slot, whose exception lives while it's there.
+    let p = unsafe { *slot };
+    if p.is_null() {
+        return false;
+    }
+    let bt = builtin_types();
+    // SAFETY: as above.
+    let ends = match unsafe { crate::object::clone_object(p) } {
+        Object::Instance(inst) => {
+            let cls = inst.cls();
+            cls.is_subclass_of(&bt.index_error) || cls.is_subclass_of(&bt.stop_iteration)
+        }
+        _ => false,
+    };
+    if ends {
+        // SAFETY: the slot's own reference, which leaves with it.
+        unsafe {
+            *slot = ptr::null_mut();
+            crate::object::Py_DecRef(p);
+        }
+    }
+    ends
+}
+
 /// Shared failure tail for the C-API `*GetOptional*` probes (CPython 3.13
 /// additions). CPython suppresses (only) the probe's designated "absent"
 /// exception — `AttributeError` for the attribute probes, `KeyError` for

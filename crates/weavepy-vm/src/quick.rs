@@ -1268,9 +1268,10 @@ arms! {
         let same = if a != b {
             false
         } else if a >= PLAIN_TAGS {
-            // (Equal big ints and complex numbers are the same object too:
+            // (Equal big ints and complex numbers are the same object too,
+            // and so are two handles on one object of an extension's:
             // `Object::is_same`.)
-            want!(s, !matches!(&*l, Object::Long(_) | Object::Complex(_)));
+            want!(s, !matches!(&*l, Object::Long(_) | Object::Complex(_) | Object::Foreign(_)));
             word(l) == word(r)
         } else {
             want!(s, matches!(&*l, Object::None));

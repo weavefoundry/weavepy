@@ -339,6 +339,93 @@ static PyTypeObject Row_Type = {
     .tp_getset = row_getset,
 };
 
+/* ---- Link ---- */
+
+/* An object that owns another, which goes before its own memory does or
+   after, by whether `first` is set. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *next;
+    int first;
+    int tag;
+} Link;
+
+static PyObject *
+link_alloc(PyTypeObject *type, Py_ssize_t n)
+{
+    PyObject *o = PyObject_Malloc(type->tp_basicsize);
+    if (o == NULL) {
+        return PyErr_NoMemory();
+    }
+    memset(o, 0, type->tp_basicsize);
+    return PyObject_Init(o, type);
+}
+
+static PyObject *
+link_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *next;
+    int first, tag;
+    if (!PyArg_ParseTuple(args, "Oii", &next, &first, &tag)) {
+        return NULL;
+    }
+    Link *l = (Link *)type->tp_alloc(type, 0);
+    if (l != NULL) {
+        l->next = Py_NewRef(next);
+        l->first = first;
+        l->tag = tag;
+    }
+    return (PyObject *)l;
+}
+
+static void
+link_dealloc(Link *l)
+{
+    PyObject *next = l->next;
+    if (l->first) {
+        Py_DECREF(next);
+        Py_TYPE(l)->tp_free((PyObject *)l);
+    } else {
+        Py_TYPE(l)->tp_free((PyObject *)l);
+        Py_DECREF(next);
+    }
+}
+
+static PyObject *
+link_tags(Link *l, PyObject *unused)
+{
+    PyObject *tags = PyList_New(0);
+    while (tags != NULL) {
+        PyObject *tag = PyLong_FromLong(l->tag);
+        if (PyList_Append(tags, tag) < 0) {
+            Py_CLEAR(tags);
+        }
+        Py_DECREF(tag);
+        if (Py_TYPE(l->next) != Py_TYPE(l)) {
+            break;
+        }
+        l = (Link *)l->next;
+    }
+    return tags;
+}
+
+static PyMethodDef link_methods[] = {
+    {"tags", (PyCFunction)link_tags, METH_NOARGS, NULL},
+    {NULL},
+};
+
+static PyTypeObject Link_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Link",
+    .tp_basicsize = sizeof(Link),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = link_new,
+    .tp_alloc = link_alloc,
+    .tp_dealloc = (destructor)link_dealloc,
+    .tp_free = PyObject_Free,
+    .tp_methods = link_methods,
+};
+
 /* ---- Containers ---- */
 
 static PyObject *
@@ -457,6 +544,32 @@ values_grow(PyObject *m, PyObject *o)
     return PyLong_FromSsize_t(PyList_GET_SIZE(growing));
 }
 
+/* The list that `start` made, read and written as the macros do. */
+static PyObject *
+values_peek(PyObject *m, PyObject *unused)
+{
+    Py_ssize_t n = PyList_GET_SIZE(growing);
+    PyObject *t = PyTuple_New(n);
+    for (Py_ssize_t i = 0; t != NULL && i < n; i++) {
+        PyTuple_SET_ITEM(t, i, Py_NewRef(PyList_GET_ITEM(growing, i)));
+    }
+    return t;
+}
+
+static PyObject *
+values_poke(PyObject *m, PyObject *args)
+{
+    Py_ssize_t i;
+    PyObject *o;
+    if (!PyArg_ParseTuple(args, "nO", &i, &o)) {
+        return NULL;
+    }
+    PyObject *old = PyList_GET_ITEM(growing, i);
+    PyList_SET_ITEM(growing, i, Py_NewRef(o));
+    Py_DECREF(old);
+    Py_RETURN_NONE;
+}
+
 static PyObject *
 values_frozen(PyObject *m, PyObject *items)
 {
@@ -542,7 +655,25 @@ values_context(PyObject *m, PyObject *const *a, Py_ssize_t n)
     return v == NULL ? PyUnicode_FromString("nothing") : v;
 }
 
+/* message(error, n, size, text): `error` raised with a text of the commonest
+ * directives, some of them with a width or a precision. */
+static PyObject *
+values_message(PyObject *m, PyObject *args)
+{
+    PyObject *error;
+    int n;
+    Py_ssize_t size;
+    const char *text;
+    if (!PyArg_ParseTuple(args, "Oins", &error, &n, &size, &text)) {
+        return NULL;
+    }
+    return PyErr_Format(error, "%s|%d|%i|%u|%zd|%zu|%ld|%lu|%lld|%5d|%.2s|%%|%x|%c.", text,
+                        n, n, (unsigned int)n, size, (size_t)size, (long)size,
+                        (unsigned long)size, (long long)size, n, text, 255, 'z');
+}
+
 static PyMethodDef values_methods[] = {
+    {"message", values_message, METH_VARARGS, NULL},
     {"compared", values_compared, METH_NOARGS, NULL},
     {"keep", values_keep, METH_VARARGS, NULL},
     {"same", values_same, METH_VARARGS, NULL},
@@ -553,6 +684,8 @@ static PyMethodDef values_methods[] = {
     {"itself", values_itself, METH_NOARGS, NULL},
     {"start", values_start, METH_NOARGS, NULL},
     {"grow", values_grow, METH_O, NULL},
+    {"peek", values_peek, METH_NOARGS, NULL},
+    {"poke", values_poke, METH_VARARGS, NULL},
     {"frozen", values_frozen, METH_O, NULL},
     {"text", values_text, METH_VARARGS, NULL},
     {"odd", values_odd, METH_O, NULL},
@@ -572,12 +705,14 @@ static struct PyModuleDef values_module = {
 PyMODINIT_FUNC
 PyInit__values(void)
 {
-    if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0) {
+    if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 ||
+        PyType_Ready(&Link_Type) < 0) {
         return NULL;
     }
     PyObject *m = PyModule_Create(&values_module);
     if (m != NULL && (PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
-                      PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0)) {
+                      PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0)) {
         Py_CLEAR(m);
     }
     return m;

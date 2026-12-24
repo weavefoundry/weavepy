@@ -290,7 +290,12 @@ pub fn track_new_cells<'a>(cells: impl IntoIterator<Item = &'a crate::cells::Cel
 /// C-API `PyTraceMalloc_Track`: record (or re-record, replacing the
 /// size — CPython semantics) a domain-tagged block. Returns `false`
 /// when tracing is off (the C API then returns -2). Teardown-safe.
+#[inline]
 pub fn track_domain(domain: u32, ptr: usize, size: u64) -> bool {
+    is_tracking() && track_domain_block(domain, ptr, size)
+}
+
+fn track_domain_block(domain: u32, ptr: usize, size: u64) -> bool {
     TRACE_STATE
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
@@ -326,7 +331,12 @@ pub fn track_domain(domain: u32, ptr: usize, size: u64) -> bool {
 /// C-API `PyTraceMalloc_Untrack`: forget a tracked block. Returns
 /// `false` when tracing is off. Unknown pointers are ignored (blocks
 /// allocated before `start()`).
+#[inline]
 pub fn untrack_domain(domain: u32, ptr: usize) -> bool {
+    is_tracking() && untrack_domain_block(domain, ptr)
+}
+
+fn untrack_domain_block(domain: u32, ptr: usize) -> bool {
     TRACE_STATE
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
