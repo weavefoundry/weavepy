@@ -1910,6 +1910,16 @@ fn mostly_generic(tfunc: &TFunc) -> bool {
 /// The blocks of `tfunc` that some back edge spans (blocks are in
 /// instruction order).
 fn loop_blocks(tfunc: &TFunc) -> impl Iterator<Item = &crate::ir::TBlock> {
+    tfunc
+        .blocks
+        .iter()
+        .zip(blocks_in_loops(tfunc))
+        .filter(|(_, l)| *l)
+        .map(|(b, _)| b)
+}
+
+/// Which blocks of `tfunc` [`loop_blocks`] gives.
+pub(crate) fn blocks_in_loops(tfunc: &TFunc) -> Vec<bool> {
     let mut in_loop = vec![false; tfunc.blocks.len()];
     for (i, b) in tfunc.blocks.iter().enumerate() {
         use crate::ir::TTerm;
@@ -1930,12 +1940,7 @@ fn loop_blocks(tfunc: &TFunc) -> impl Iterator<Item = &crate::ir::TBlock> {
             in_loop[top..=i].iter_mut().for_each(|x| *x = true);
         }
     }
-    tfunc
-        .blocks
-        .iter()
-        .zip(in_loop)
-        .filter(|(_, l)| *l)
-        .map(|(b, _)| b)
+    in_loop
 }
 
 /// Whether `tfunc`'s loops access attributes more often than they do

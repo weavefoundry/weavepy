@@ -118,6 +118,12 @@ pub(crate) fn watch_owner_class(cls: &Rc<TypeObject>, hook: fn(&PyInstance)) {
     OWNER_BITS.fetch_or(owner_bit(addr), Ordering::Release);
 }
 
+/// Whether instances of the class at `cls_addr` may own a native state.
+#[inline(always)]
+pub(crate) fn may_own(cls_addr: usize) -> bool {
+    OWNER_BITS.load(Ordering::Acquire) & owner_bit(cls_addr) != 0
+}
+
 /// The hook [`watch_owner_class`] registered for the class at `cls_addr`
 /// (the dying `inst`'s), if any: one load and a bit test for most classes.
 #[inline]

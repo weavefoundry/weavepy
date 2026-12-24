@@ -122,8 +122,14 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
     use std::sync::Arc;
     let t = TypeId::of::<T>();
     if t == TypeId::of::<PyInstance>() {
-        // SAFETY: `T` is `PyInstance` (the cast drops no metadata).
-        let inst = unsafe { Arc::from_raw(Arc::into_raw(arc).cast::<PyInstance>()) };
+        let inst = Arc::into_raw(arc).cast::<PyInstance>();
+        // SAFETY: `T` is `PyInstance` (the cast drops no metadata), and
+        // this is its last reference.
+        if unsafe { crate::park::park(inst) } {
+            return;
+        }
+        // SAFETY: the reference is still this function's.
+        let inst = unsafe { Arc::from_raw(inst) };
         let inst = if inst.c_body.is_set() {
             match crate::types::keep_for_c(Rc::from_arc(inst)) {
                 Ok(()) => return,

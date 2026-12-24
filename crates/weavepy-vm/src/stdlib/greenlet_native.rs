@@ -281,6 +281,11 @@ fn chain_contains(id: u64) -> bool {
     CHAIN.with(|c| c.borrow().contains(&id))
 }
 
+/// Whether any thread ever made a greenlet.
+pub(crate) fn greenlets_ever() -> bool {
+    GREENLETS_EVER.load(Ordering::Relaxed)
+}
+
 /// True while a non-main greenlet is current on this thread — the eval
 /// loop's `stacker::maybe_grow` gate (see module docs). Also consulted
 /// by the C-API's stack-headroom probes (RFC 0069 WS5 follow-up):
@@ -505,6 +510,7 @@ fn ensure_main() -> Rc<GreenletBody> {
     );
     *b.instance.borrow_mut() = InstanceRef::Strong(inst);
     GREENLETS_EVER.store(true, Ordering::Relaxed);
+    crate::hot_gates::bump_loop_gen();
     MAIN_ID.with(|m| m.set(b.id));
     CURRENT.with(|c| c.set(b.id));
     CHAIN.with(|c| c.borrow_mut().push(b.id));

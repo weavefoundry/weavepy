@@ -1204,7 +1204,10 @@ pub(super) unsafe extern "C" fn ctor_enter(
                 ctor_enter_framed(st, slot, call)
             }
             Object::Type(ty) if ty.store_ctor.get() == ty.attr_version.peek() => {
-                if ctor_store_lean(st, slot, call) {
+                if (!(*st).sw.is_null()
+                    && super::quick_ctor_here(&mut *st, call.start(), call.argc()))
+                    || ctor_store_lean(st, slot, call)
+                {
                     CTOR_DONE
                 } else {
                     NOT_ENTERED
@@ -1234,11 +1237,12 @@ unsafe fn ctor_store_lean(st: *mut State, slot: *mut Object, call: CallAt) -> bo
         };
         let interp = &*s.interp;
         let argc = call.argc();
-        // (The checks `ctor_store_init` makes; the class leaves the slot
-        // below, never its last reference.)
-        if s.sw.is_null()
-            || Rc::strong_count(ty) < 2
-            || interp.lean_snapshot() != Some(s.snap_gen)
+        // (The class leaves the slot below, never its last reference.)
+        if s.sw.is_null() || Rc::strong_count(ty) < 2 {
+            return false;
+        }
+        // (The checks `ctor_store_init` makes.)
+        if interp.lean_snapshot() != Some(s.snap_gen)
             || !interp.inline_calls_ok()
             || crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
@@ -1269,6 +1273,8 @@ unsafe fn ctor_store_lean(st: *mut State, slot: *mut Object, call: CallAt) -> bo
         let Some(missing) = Interpreter::missing_defaults(init, init_code, argc + 1) else {
             return false;
         };
+        // (Then the next call of the class is quick.)
+        Interpreter::learn_quick_init(ty, plan, init, init_code, argc, missing);
         let args = slot.add(2);
         if let Some(shape) = crate::code_store_init(init_code).filter(|s| s.straight) {
             if let Some(inst) = interp.store_init_straight(

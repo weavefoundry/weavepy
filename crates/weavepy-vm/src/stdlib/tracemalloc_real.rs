@@ -411,6 +411,8 @@ pub fn start_tracing(nframe: u32) {
         s.enabled = true;
     });
     if !TRACING.swap(true, Ordering::Relaxed) {
+        // (Constructions proved quiet ask again: `park::QuickInit::gen`.)
+        crate::hot_gates::bump_loop_gen();
         crate::trace::allocation_tracing_changed(true);
     }
 }

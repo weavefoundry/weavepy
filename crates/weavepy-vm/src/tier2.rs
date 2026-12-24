@@ -1373,6 +1373,7 @@ impl JitState {
         // RFC 0071 WS4 — the list-loop step helper.
         weavepy_jit::register_list_next_helper(wpjit_list_next);
         weavepy_jit::register_pin_copy_helper(wpjit_pin_copy);
+        weavepy_jit::register_pin_settle_helper(wpjit_pin_settle);
         // RFC 0071 WS4 — the opaque-iterator capture/step and the
         // list-construction helpers.
         weavepy_jit::register_iter_helpers(
@@ -8477,6 +8478,26 @@ unsafe extern "C" fn wpjit_call_py(
     argc: u32,
     expect_tag: u32,
 ) -> i64 {
+    // SAFETY: the wrapper passes its own contract on.
+    if let Some(status) = unsafe { quick_construct_call(frame, token, argc, expect_tag) } {
+        return status;
+    }
+    // SAFETY: as above.
+    unsafe { call_py_whole(frame, token, argc, expect_tag) }
+}
+
+/// [`wpjit_call_py`] past its first lane.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(never)]
+unsafe extern "C" fn call_py_whole(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> i64 {
     let epoch = crate::stdlib::weakref_real::weakref_epoch();
     // SAFETY: the wrapper's contract: `ctx` is the activation's own.
     #[allow(clippy::cast_ptr_alignment)]
@@ -8537,6 +8558,62 @@ unsafe extern "C" fn wpjit_release_fresh(frame: *mut JitFrame, pin: i64, _: i64)
         ctx.pins.pop();
     }
     0
+}
+
+/// [`wpjit_call_py`] of a class an earlier construction showed to only
+/// store its arguments (see `Interpreter::quick_construct`): the instance in
+/// a pin of its own. It runs no code. `None` has touched nothing.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(always)]
+unsafe fn quick_construct_call(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> Option<i64> {
+    // SAFETY: as in [`wpjit_call_py_inner`], whose views these are.
+    unsafe {
+        let jf = &mut *frame;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = &mut *jf.ctx.cast::<CallCtx>();
+        // (Unpassed arguments mark `argc`, which then exceeds any class's.)
+        let argc = argc as usize;
+        if argc > crate::park::FIELDS
+            || expect_tag != SlotTag::ObjPin as u32
+            || ctx.pins.len() >= RUNTIME_PIN_CAP
+        {
+            return None;
+        }
+        let (Object::Type(ty), _) = ctx.callees.get(token as usize)? else {
+            return None;
+        };
+        let (args, tags, pins) = (jf.call_args, jf.call_tags, &ctx.pins);
+        let inst = (*ctx.interp).quick_construct_with(ty, argc, ctx.depth_cell, |j, place| {
+            let (bits, tag) = (*args.add(j), *tags.add(j));
+            if tag == SlotTag::Float as u32 {
+                place.write(Object::Float(f64::from_bits(bits)));
+                true
+            } else if tag == SlotTag::Int as u32 {
+                place.write(Object::Int(bits as i64));
+                true
+            } else {
+                let v = unpack_pins(bits, tag, pins);
+                let atomic = v.is_gc_atomic();
+                place.write(v);
+                atomic
+            }
+        })?;
+        // (A new object: no other pin holds it.)
+        let bits = ctx.pins.len() as u64;
+        ctx.pins.push(Pin::Obj(inst));
+        jf.ret_bits = bits;
+        jf.ret_tag = expect_tag;
+        ctx.fresh_ret = bits;
+        Some(CallStatus::Ok as i64)
+    }
 }
 
 /// [`wpjit_call_py`]'s body.
@@ -11442,6 +11519,75 @@ unsafe extern "C" fn wpjit_pin_copy(frame: *mut JitFrame, pin: i64, into: i64) -
     pin_memo_note(&p, ctx.pins.len(), &mut ctx.pin_memo);
     ctx.pins.push(p);
     (ctx.pins.len() - 1) as i64
+}
+
+/// The `wpjit_pin_settle` helper: the result of the call just made, in
+/// `pin`, moves into the pin `own` that the local it's stored in keeps (see
+/// [`reserve_own_pins`]) when the call pinned it fresh: no other value then
+/// names its pin, the table's last. What the local held is released here
+/// (what that sets off in Python code, a weak reference's callback, waits
+/// for the next safe point), unless its class has a finalizer or it's of a
+/// kind this doesn't know: that stays in a pin until the activation leaves,
+/// as every result otherwise does. Never fails, and never runs Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_pin_settle(frame: *mut JitFrame, pin: i64, own: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let fresh = std::mem::replace(&mut ctx.fresh_ret, u64::MAX);
+    let last = ctx.pins.len().wrapping_sub(1);
+    let new = if pin == -1 && (own as usize) < ctx.pins.len() {
+        // (`None`, which has no pin.)
+        Pin::Obj(Object::None)
+    } else if fresh != pin as u64 || pin as usize != last || own as usize >= last {
+        return pin;
+    } else {
+        match ctx.pins.pop() {
+            Some(new) => new,
+            None => return pin,
+        }
+    };
+    let old = std::mem::replace(&mut ctx.pins[own as usize], new);
+    let quiet = match &old {
+        Pin::Obj(Object::Instance(i)) => {
+            // SAFETY: with one reference, this one, which goes with it.
+            if Rc::strong_count(i) == 1 && unsafe { crate::park::park(Rc::as_ptr(i)) } {
+                std::mem::forget(old);
+                return if pin == -1 { -1 } else { own };
+            }
+            // (A weak reference's callback is queued for the next safe
+            // point.)
+            Rc::strong_count(i) > 1
+                || i.c_body.get() == 0
+                    // SAFETY: a read that runs no code.
+                    && unsafe { i.class.peek() }.is_some_and(|cls| !cls.instances_need_finalize())
+        }
+        // (What any of these holds goes the same way.)
+        Pin::Obj(
+            Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Long(_)
+            | Object::Tuple(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::List(_),
+        ) => true,
+        p => pin_is_shared(p),
+    };
+    if quiet {
+        drop(old);
+    } else {
+        ctx.pins.push(old);
+    }
+    if pin == -1 {
+        -1
+    } else {
+        own
+    }
 }
 
 /// The `wpjit_get_iter` helper (RFC 0071 WS4): admit a pinned object

@@ -1,6 +1,6 @@
 //! The x86-64 assembler: System V and Win64.
 
-use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, FLOAT};
+use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Mem, Opnd, Reg, FLOAT};
 use crate::ir::{condcodes::FloatCC, Alu, CallConv, Div, Ext, Fop, Overflow, Type};
 use crate::Error;
 
@@ -641,6 +641,41 @@ impl Asm for X64 {
             self.emit(&[], true, &[0x81], 0, Rm::M(base, off), false);
             self.d32(imm as i32);
         }
+    }
+
+    const CMP_MEM: bool = true;
+
+    fn cmp_mem(&mut self, bytes: u8, m: Mem, b: Opnd) {
+        let start = self.buf.len();
+        let wide = bytes == 8;
+        let (short, imm) = match b {
+            Opnd::I(i) => (bytes == 1 || fits8(i), i),
+            Opnd::R(_) => (false, 0),
+        };
+        let tail = match b {
+            Opnd::R(_) => 0,
+            Opnd::I(_) if short => 1,
+            Opnd::I(_) => 4,
+        };
+        let rm = match m {
+            Mem::At(base, off) => Rm::M(base, off),
+            // (The displacement counts from the instruction's end, past the
+            // immediate.)
+            Mem::Abs(addr) => Rm::Abs(addr.wrapping_sub(tail)),
+        };
+        match b {
+            Opnd::R(r) if bytes == 1 => self.emit(&[], false, &[0x38], r, rm, true),
+            Opnd::R(r) => self.emit(&[], wide, &[0x39], r, rm, false),
+            Opnd::I(_) if bytes == 1 => self.emit(&[], false, &[0x80], 7, rm, false),
+            Opnd::I(_) if short => self.emit(&[], wide, &[0x83], 7, rm, false),
+            Opnd::I(_) => self.emit(&[], wide, &[0x81], 7, rm, false),
+        }
+        match tail {
+            0 => {}
+            1 => self.byte(imm as u8),
+            _ => self.d32(imm as i32),
+        }
+        self.set_flags(start, false, None);
     }
 
     fn load_abs(&mut self, bytes: u8, ext: Ext, ty: Type, dst: Reg, addr: u64) {

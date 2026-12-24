@@ -1794,6 +1794,9 @@ pub struct TypeObject {
     /// an instance store-only (see `frame_jit::records::ctor_enter`); `0`
     /// (no version) until then.
     pub store_ctor: Cell<u64>,
+    /// The class's dead instances, kept for the next ones, and how a call
+    /// fills one.
+    pub(crate) park: crate::park::ClassPark,
     /// The class version at which `cls.__name__` was found to read the
     /// class's own name ([`Self::interned_names`]): its metaclass plain
     /// `type` and no string under the name in its dictionary (see
@@ -2334,6 +2337,7 @@ impl TypeObject {
             lazy_ctor: Cell::new(0),
             framed_ctor: Cell::new(0),
             store_ctor: Cell::new(0),
+            park: crate::park::ClassPark::default(),
             plain_name: Cell::new(0),
             quick_names: RefCell::new(QuickNames::default()),
             pure_new: Cell::new(None),
@@ -3326,6 +3330,11 @@ impl TypeObject {
     /// `metaclass=` keyword.
     pub fn set_metaclass(&self, meta: Rc<TypeObject>) {
         *self.metaclass.borrow_mut() = Some(meta);
+        // (What was proved of calling the class held for the last one.)
+        // SAFETY: a read under the GIL; nothing runs while it lives.
+        if unsafe { self.instance_plan.peek() }.is_none_or(Option::is_some) {
+            self.bump_attr_version();
+        }
     }
 
     /// Install the C-API bridge's metaclass-drift probe (RFC 0076 WS5,
@@ -4720,6 +4729,29 @@ impl SlotStorage {
             && matches!(values.first(), Some(Object::Unbound))
     }
 
+    /// Where the values lie and how many there are, when they are laid out
+    /// over the layout whose [`SharedSlice::word`] is `layout`.
+    #[inline(always)]
+    pub(crate) fn parts_over(&self, layout: usize) -> Option<(*mut Object, usize)> {
+        let w = self.word;
+        // SAFETY: an untagged word names a laid-out block or the empty one
+        // (whose head no layout's word matches); both are live.
+        unsafe {
+            (w & TAG_MASK == 0 && (w as *const usize).read() == layout).then(|| {
+                (
+                    (w + SLOT_VALUES_AT) as *mut Object,
+                    (&*(w as *const FixedHead)).layout.len(),
+                )
+            })
+        }
+    }
+
+    /// Where the values of a laid-out block lie.
+    #[inline(always)]
+    pub(crate) fn values_place(&self) -> *mut Object {
+        (self.word + SLOT_VALUES_AT) as *mut Object
+    }
+
     /// Empty the storage of a retiring instance whose values are all
     /// atomic (releasing them runs no code): laid-out values are unset in
     /// place, keeping their allocation for the next tenant (see
@@ -4869,6 +4901,18 @@ impl SlotStorage {
     #[inline]
     pub(crate) fn is_unset_exception(&self) -> bool {
         false
+    }
+
+    /// Never laid out here (see the 64-bit variant).
+    #[inline]
+    pub(crate) fn parts_over(&self, _layout: usize) -> Option<(*mut Object, usize)> {
+        None
+    }
+
+    /// Never laid out here (see the 64-bit variant).
+    #[inline]
+    pub(crate) fn values_place(&self) -> *mut Object {
+        std::ptr::null_mut()
     }
 
     /// Empty a retiring instance's storage (see the 64-bit variant).

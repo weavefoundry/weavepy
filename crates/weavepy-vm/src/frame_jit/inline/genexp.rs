@@ -295,6 +295,7 @@ pub(super) fn plan(
             layout: FnLayout {
                 code: 0,
                 closure: 0,
+                rebound: 0,
             },
             func: None,
             dunder: None,
@@ -534,8 +535,6 @@ impl<'a> Lower<'a> {
                 self.held.push(f.clone());
             }
         }
-        let barred = self.run_barred();
-        let mut bad = self.b.ins().bor(bad, barred);
         // (A generator's fast step runs none in line: see `step_guard`.)
         if self.is_gen() {
             let sw = self.b.ins().load(ptr, FLAGS, self.st, S_SW);
@@ -543,6 +542,7 @@ impl<'a> Lower<'a> {
             bad = self.b.ins().bor(bad, none);
         }
         self.branch_out(bad, slow);
+        self.runs_in_line(slow);
         let e = self.b.ins().load(types::I64, FLAGS, sv, IS_ENTRIES);
         let e = self.b.ins().iadd_imm(e, 1);
         self.b.ins().store(FLAGS, e, sv, IS_ENTRIES);

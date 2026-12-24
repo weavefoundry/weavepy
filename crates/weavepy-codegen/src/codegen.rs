@@ -20,8 +20,8 @@
 //! frame pointers) are *pinned*: kept in callee-saved registers for the
 //! whole function.
 
-use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, NOREG};
-use crate::ir::{condcodes::FloatCC, Alu, Block, Function, Inst, Op, Type, Value, ValueDef};
+use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Mem, Opnd, Reg, NOREG};
+use crate::ir::{condcodes::FloatCC, Alu, Block, Ext, Function, Inst, Op, Type, Value, ValueDef};
 use crate::liveness::{analyze, successors, Analysis, NO_BLOCK};
 use crate::loops::Loops;
 use crate::Error;
@@ -63,6 +63,13 @@ struct Snap {
 enum Pending {
     Int(Cond, Value),
     Float(FloatCC, Value),
+}
+
+/// What a compare with memory compares it with.
+#[derive(Copy, Clone, Debug)]
+enum MemArg {
+    I(i64),
+    V(Value),
 }
 
 /// A value's location state (see [`Gen::track`]).
@@ -1123,6 +1130,70 @@ impl<A: Asm> Gen<'_, A> {
             .then_some(c)
     }
 
+    /// The compare-and-branch the load at `k` starts, when the loaded value
+    /// is used only there: the condition, what the memory is compared with,
+    /// the value the branch tests, and the instructions after the load it
+    /// takes (constants among them, which emit nothing).
+    fn compared_in_place(&self, k: usize) -> Option<(Cond, MemArg, Value, u8)> {
+        let f = self.f;
+        let insts = &f.dfg.blocks[self.cur.index()].insts;
+        let load = &f.dfg.insts[insts[k].index()];
+        let Op::Load { bytes, ext, .. } = load.op else {
+            return None;
+        };
+        let v = f.dfg.results(insts[k])[0];
+        if self.an.uses[v.index()] != 1 || bytes == 2 || load.ty.is_float() {
+            return None;
+        }
+        if self.fuses(v, k) {
+            return Some((Cond::Ne, MemArg::I(0), v, 0));
+        }
+        let mut n = 0u8;
+        let (at, d) = loop {
+            n += 1;
+            let at = k + usize::from(n);
+            let d = &f.dfg.insts[insts.get(at)?.index()];
+            match d.op {
+                Op::Iconst(_) | Op::Fconst(_) if n < 8 => {}
+                _ => break (at, d),
+            }
+        };
+        let args = f.dfg.slice(d.args);
+        let full = u32::from(bytes) * 8 == load.ty.bits();
+        let (c, x) = match d.op {
+            Op::IcmpImm(cc, imm) if args[0] == v => (Cond::from_int(cc), MemArg::I(imm)),
+            Op::Icmp(cc) if args[0] == v => (Cond::from_int(cc), MemArg::V(args[1])),
+            Op::Icmp(cc) if args[1] == v => (Cond::from_int(cc).swapped(), MemArg::V(args[0])),
+            _ => return None,
+        };
+        let r = f.dfg.results(insts[at])[0];
+        if !self.fuses(r, at) {
+            return None;
+        }
+        let imm = match x {
+            MemArg::I(i) => Some(i),
+            MemArg::V(y) => self.imm_of(y),
+        };
+        // The comparison at the memory's own width.
+        let (c, x) = if full {
+            (c, imm.map_or(x, MemArg::I))
+        } else {
+            let i = imm?;
+            let bits = u32::from(bytes) * 8;
+            match ext {
+                Ext::Zero if (0..1i64 << bits).contains(&i) => {
+                    let shift = 64 - bits;
+                    (c.unsigned(), MemArg::I(i << shift >> shift))
+                }
+                Ext::Sign if (-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&i) => {
+                    (c, MemArg::I(i))
+                }
+                _ => return None,
+            }
+        };
+        Some((c, x, r, n))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn inst(
         &mut self,
@@ -1149,6 +1220,39 @@ impl<A: Asm> Gen<'_, A> {
                         self.a.add_mem(base, off, c);
                         self.consume(inst, at);
                         self.skip = 2;
+                        return Ok(());
+                    }
+                }
+                // A value only compared, and that only for a branch: compared
+                // where it lies.
+                if A::CMP_MEM {
+                    if let Some((c, x, r, n)) = self.compared_in_place(k) {
+                        let abs = self
+                            .imm_of(args[0])
+                            .filter(|_| !self.in_reg(args[0]))
+                            .map(|c| c.wrapping_add(i64::from(*off)) as u64)
+                            .filter(|&a| self.a.reaches(a));
+                        let m = match abs {
+                            Some(addr) => Mem::Abs(addr),
+                            None => {
+                                let (base, off) = self.address(args[0], *off)?;
+                                Mem::At(base, off)
+                            }
+                        };
+                        let b = match x {
+                            MemArg::I(i) if A::cmp_imm_ok(i) => Opnd::I(i),
+                            MemArg::I(i) => {
+                                let t = self.alloc(false, false)?;
+                                self.a.imm(t, i);
+                                self.locked |= bit(t);
+                                Opnd::R(t)
+                            }
+                            MemArg::V(y) => Opnd::R(self.use_reg(y)?),
+                        };
+                        self.a.cmp_mem(*bytes, m, b);
+                        self.consume(inst, at);
+                        self.skip = n;
+                        self.pending = Some(Pending::Int(c, r));
                         return Ok(());
                     }
                 }
@@ -1370,6 +1474,8 @@ impl<A: Asm> Gen<'_, A> {
                     let c = self.a.overflow(*op, ty, r, a, b);
                     self.pending = Some(Pending::Int(c, flag));
                 } else {
+                    // (Not where the result goes: it isn't there yet.)
+                    self.locked |= bit(r);
                     let fr = self.def(flag, k, dn(self, 1), None)?;
                     let c = self.a.overflow(*op, ty, r, a, b);
                     self.a.setcc(c, fr);

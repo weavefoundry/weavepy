@@ -232,6 +232,12 @@ impl CachedHash {
     pub fn store(&self, value: i64) {
         self.value.set(Self::normalize(value));
     }
+
+    /// Forget the hash: whatever holds this starts over.
+    #[inline]
+    pub(crate) fn clear(&self) {
+        self.value.set(-1);
+    }
 }
 
 impl Default for CachedHash {

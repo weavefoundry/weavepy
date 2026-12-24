@@ -18,6 +18,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+mod addr;
 mod asm;
 mod builder;
 mod codegen;
@@ -29,6 +30,7 @@ mod loops;
 mod mem;
 mod replay;
 mod simplify;
+mod split;
 mod ssa;
 #[cfg(target_arch = "x86_64")]
 mod x64;

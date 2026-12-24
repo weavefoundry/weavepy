@@ -52,6 +52,11 @@ impl<'a> FunctionBuilder<'a> {
         self.defs.insert((b.0, var.0), v);
     }
 
+    /// [`Self::def_var`] at the end of `b`, which `var` was declared after.
+    pub fn def_var_in(&mut self, b: Block, var: Variable, v: Value) {
+        self.defs.insert((b.0, var.0), v);
+    }
+
     pub fn use_var(&mut self, var: Variable) -> Value {
         let b = self.cur.expect("a read outside a block");
         if let Some(&v) = self.defs.get(&(b.0, var.0)) {

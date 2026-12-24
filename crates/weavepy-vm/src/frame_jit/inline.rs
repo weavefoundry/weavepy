@@ -48,14 +48,14 @@
 //! exist, and the body goes on when the callee returns.
 
 use super::{
-    attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place, ctor_store_init,
-    direct_call, droppable, field_hit, h_for_iter, h_stack_store_attr, kernel_for, left,
-    left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats, truth_at,
-    tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell, CodeConstObjects,
-    CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item, Lower, Object,
-    OpCode, PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED, DICT_STAMP,
-    EXIT_LAST_SHIFT, EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST, RAISED, RELOAD,
-    S_LAST, S_SNAP, S_SW,
+    assigned_locals, attr_hit, attr_miss, block_starts, call_kernel_in_place, call_leaf_in_place,
+    ctor_store_init, direct_call, droppable, field_hit, h_for_iter, h_stack_store_attr, kernel_for,
+    left, left_marked, maybe_unbound_locals, never_ran_blocks, plain_release, settle, stats,
+    truth_at, tuple_stamp_hit, type_of_call, AttrSite, BinOpKind, Block, BuiltinSite, Cell,
+    CodeConstObjects, CodeObject, DirectSite, FieldSlot, GlobalCache, IntCC, Interpreter, Item,
+    Lower, Object, OpCode, PyIterator, Rc, SlotWord, State, TruthSite, Value, CALL_DECLINED,
+    DICT_STAMP, EXIT_LAST_SHIFT, EXIT_PC_SHIFT, FLAGS, INTERP, LEFT_MARKED, MARKED, NO_LAST,
+    RAISED, RELOAD, S_LAST, S_SNAP, S_SW,
 };
 use super::{fill_method_cache, MethodCache, MC_VER};
 use weavepy_codegen::types;
@@ -65,6 +65,9 @@ pub(super) use genexp::decided_at;
 
 /// How many callees deep a site's inlining goes.
 const MAX_LEVELS: usize = 3;
+/// More levels than bodies lowered in line ever stand in each other (a
+/// generator expression's and its caller's among them).
+const DEEPEST: i64 = 2 * (MAX_LEVELS as i64 + 1);
 /// The longest callee inlined, in instructions.
 const MAX_BODY: usize = 64;
 /// How many instructions of callees one caller's lowering takes at first
@@ -190,6 +193,8 @@ pub(crate) struct InlineCall {
 pub(super) struct FnLayout {
     code: i32,
     closure: i32,
+    /// The flag that `__defaults__` or `__kwdefaults__` was rebound.
+    rebound: i32,
 }
 
 impl FnLayout {
@@ -201,6 +206,7 @@ impl FnLayout {
         FnLayout {
             code: at(f.code.as_ptr() as usize),
             closure: at(std::ptr::from_ref(f.closure.object()) as usize),
+            rebound: at(std::ptr::from_ref(&f.defaults_override) as usize),
         }
     }
 }
@@ -1520,12 +1526,62 @@ enum Place {
     Temp(Value),
 }
 
+/// A local whose instance a proof is about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProofKey {
+    /// The outermost code's.
+    Root(u32),
+    /// An inlined body's, at this slot of the operand stack.
+    Slot(usize),
+    /// No local: that bodies may run in line (see [`Lower::run_barred`]).
+    Run,
+}
+
+/// What reads through a local proved about the instance in it (see
+/// [`Lower::prove`]).
+pub(super) struct Proof {
+    pub(super) key: ProofKey,
+    ver: u64,
+    slots: bool,
+    pub(super) var: weavepy_codegen::Variable,
+}
+
+/// Whether the helper at `addr` leaves every proof standing: it runs no
+/// code and changes no instance.
+pub(super) fn keeps_proofs(addr: usize) -> bool {
+    [
+        super::h_clone as *const () as usize,
+        super::h_copies as *const () as usize,
+        super::h_global as *const () as usize,
+        super::h_countdown as *const () as usize,
+        super::h_loop_countdown as *const () as usize,
+        super::h_load_deref as *const () as usize,
+        super::h_str_eq_ref as *const () as usize,
+        super::h_str_eq_top as *const () as usize,
+        super::h_list_append_ref as *const () as usize,
+        super::h_droppable as *const () as usize,
+        h_inline_deref as *const () as usize,
+        h_inline_global as *const () as usize,
+        h_inline_global_attr as *const () as usize,
+        h_inline_defaults as *const () as usize,
+        h_inline_mask_defaults as *const () as usize,
+        h_inline_all_defaults as *const () as usize,
+    ]
+    .contains(&addr)
+}
+
+/// Whether proofs are off (`WEAVEPY_FRAME_JIT_NO_PROOFS`, a tuning aid).
+fn no_proofs() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("WEAVEPY_FRAME_JIT_NO_PROOFS").is_some())
+}
+
 /// What a field read proved about its receiver, for the next read of the
 /// same receiver up to the next operation that isn't [`pure_op`].
 #[derive(Clone, Copy)]
 pub(super) enum FieldMemo {
-    /// Its split values block and their count.
-    Split { block: Value, len: Value },
+    /// Its split values block.
+    Split { block: Value },
     /// Its laid-out `__slots__` values.
     Slots { values: Value },
 }
@@ -1610,6 +1666,7 @@ struct Saved<'a> {
     depths: &'a [i64],
     field_slots: crate::Sites<'a, FieldSlot>,
     maybe_unbound: Vec<bool>,
+    assigned: Vec<u64>,
     bound: Vec<bool>,
     blocks: Vec<Option<Block>>,
     never_ran: Vec<bool>,
@@ -1716,7 +1773,8 @@ impl<'a> Lower<'a> {
             Some(m) => m,
             None => {
                 let at = self.local_addr(i);
-                let m = self.field_guards(&l, at, ver, slots, out);
+                let key = self.proof_key(i);
+                let m = self.prove(&l, key, at, ver, slots, out);
                 self.inl
                     .last_mut()
                     .expect("in an inlined body")
@@ -1732,6 +1790,160 @@ impl<'a> Lower<'a> {
         self.push(Item::Local(temp));
         self.set_last(pc);
         Some(true)
+    }
+
+    /// The local `i` of the code being lowered, as proofs name it: `None`
+    /// for one that lies in an object, or that a cell shares.
+    pub(super) fn proof_key(&self, i: u32) -> Option<ProofKey> {
+        match self.inl.last() {
+            None => Interpreter::shared_cell_index(self.code, i as usize)
+                .is_none()
+                .then_some(ProofKey::Root(i)),
+            Some(f) => match *f.places.get(i as usize)? {
+                Place::Root(j) => Some(ProofKey::Root(j)),
+                Place::Stack(s) => Some(ProofKey::Slot(s)),
+                Place::At(_) | Place::Temp(_) => None,
+            },
+        }
+    }
+
+    /// End the proofs about `key` here, or all of them: the local is about
+    /// to change, or code that could change its instance ran.
+    pub(super) fn end_proofs(&mut self, key: Option<ProofKey>) {
+        let Some(b) = self.b.current_block() else {
+            return;
+        };
+        if !self.proof_ends.contains(&(b, key)) {
+            self.proof_ends.push((b, key));
+        }
+        if let Some(none) = self.nothing {
+            for p in &self.proofs {
+                if key.is_none_or(|k| k == p.key) {
+                    self.b.def_var(p.var, none);
+                }
+            }
+        }
+    }
+
+    /// End the proofs about the locals the instruction at `pc` stores (a
+    /// `FOR_ITER` may store what the `STORE_FAST`s after it do, unpacking
+    /// included).
+    pub(super) fn end_stored_proofs(&mut self, pc: usize) {
+        let mut at = pc;
+        if self.code.instructions[pc].op == OpCode::ForIter {
+            at += 1;
+        }
+        while let Some(ins) = self.code.instructions.get(at) {
+            match ins.op {
+                OpCode::StoreFast | OpCode::DeleteFast | OpCode::LoadFastAndClear => {
+                    if (ins.arg as usize) < self.nlocals {
+                        let key = match self.inl.last() {
+                            None => Some(ProofKey::Root(ins.arg)),
+                            Some(_) => self.proof_key(ins.arg),
+                        };
+                        if key.is_some() {
+                            self.end_proofs(key);
+                        }
+                    }
+                }
+                OpCode::UnpackSequence | OpCode::Nop | OpCode::NotTaken if at > pc => {}
+                _ => break,
+            }
+            if at == pc {
+                break;
+            }
+            at += 1;
+        }
+    }
+
+    /// A proof nothing has made yet: `none` where every one so far ended.
+    fn new_proof(
+        &mut self,
+        key: ProofKey,
+        ver: u64,
+        slots: bool,
+        none: Value,
+    ) -> weavepy_codegen::Variable {
+        let var = self.b.declare_var(self.ptr);
+        // (Where proofs ended before this one was thought of: a loop comes
+        // round through them.)
+        for &(b, k) in &self.proof_ends {
+            if k.is_none_or(|k| k == key) {
+                self.b.def_var_in(b, var, none);
+            }
+        }
+        self.proofs.push(Proof {
+            key,
+            ver,
+            slots,
+            var,
+        });
+        var
+    }
+
+    /// [`Self::field_guards`] of the instance in the local `key` names, at
+    /// `at`, or what an earlier read or store through that local proved, if
+    /// nothing has ended it on the way here. A proof is a variable that
+    /// holds the instance's values, and zero where there is none: a call
+    /// that could run code and a store to the local zero it (see
+    /// [`Self::end_proofs`]), so that a path which did either, a slow one
+    /// that joined the fast one or another turn of a loop, checks again.
+    pub(super) fn prove(
+        &mut self,
+        l: &weavepy_jit::ObjLayout,
+        key: Option<ProofKey>,
+        at: Value,
+        ver: u64,
+        slots: bool,
+        out: Block,
+    ) -> FieldMemo {
+        /// The most locals (and classes of them) proofs are kept for: each
+        /// may take a register or a stack slot throughout a loop.
+        const MOST: usize = 12;
+        let (Some(key), Some(none), false) = (key, self.nothing, no_proofs()) else {
+            return self.field_guards(l, at, ver, slots, out);
+        };
+        let known = self
+            .proofs
+            .iter()
+            .find(|p| p.key == key && p.ver == ver && p.slots == slots)
+            .map(|p| p.var);
+        let (var, fresh) = match known {
+            Some(v) => (v, false),
+            None if self.proofs.len() >= MOST => {
+                return self.field_guards(l, at, ver, slots, out);
+            }
+            None => (self.new_proof(key, ver, slots, none), true),
+        };
+        let memo = |v: Value| {
+            if slots {
+                FieldMemo::Slots { values: v }
+            } else {
+                FieldMemo::Split { block: v }
+            }
+        };
+        let found = |m: FieldMemo| match m {
+            FieldMemo::Slots { values } => values,
+            FieldMemo::Split { block } => block,
+        };
+        // (The first read of a function's straight code has nothing before
+        // it to go by.)
+        if fresh && !self.hot && !self.inlining() {
+            let m = self.field_guards(l, at, ver, slots, out);
+            self.b.def_var(var, found(m));
+            return m;
+        }
+        let p = self.b.use_var(var);
+        let check = self.b.create_block();
+        let ok = self.b.create_block();
+        self.b.ins().brif(p, ok, &[], check, &[]);
+        self.b.set_cold_block(check);
+        self.b.switch_to_block(check);
+        let m = self.field_guards(l, at, ver, slots, out);
+        self.b.def_var(var, found(m));
+        self.b.ins().jump(ok, &[]);
+        self.b.switch_to_block(ok);
+        memo(self.b.use_var(var))
     }
 
     /// The guards of a read of one field of the instance at `at` (a local's
@@ -1797,8 +2009,7 @@ impl<'a> Lower<'a> {
             let ckeys = self.b.ins().load(ptr, FLAGS, cls, l.type_shared_keys);
             let foreign = self.b.ins().icmp(IntCC::NotEqual, keys, ckeys);
             self.branch_out(foreign, out);
-            let len = self.b.ins().uload32(FLAGS, block, l.split_len);
-            FieldMemo::Split { block, len }
+            FieldMemo::Split { block }
         }
     }
 
@@ -1818,7 +2029,8 @@ impl<'a> Lower<'a> {
                 self.branch_out(none, out);
                 v
             }
-            FieldMemo::Split { block, len } => {
+            FieldMemo::Split { block } => {
+                let len = self.b.ins().uload32(FLAGS, block, l.split_len);
                 let absent =
                     self.b
                         .ins()
@@ -2123,6 +2335,30 @@ impl<'a> Lower<'a> {
         let at = self
             .operand_addr(recv)
             .expect("checked by the caller: a local or on the stack");
+        // Of the instance: its class's version, and its values (none, zero),
+        // which a field read through the same local may have proved to be
+        // laid out, unborrowed and all there is.
+        let proved = match recv {
+            Item::Local(i) => self.proof_key(i).and_then(|k| self.proved_values(k)),
+            _ => None,
+        };
+        let known = self.b.create_block();
+        self.b.append_block_param(known, types::I64);
+        self.b.append_block_param(known, ptr);
+        if let Some(p) = proved {
+            let short = self.b.create_block();
+            let full = self.b.create_block();
+            self.b.ins().brif(p, short, &[], full, &[]);
+            self.b.switch_to_block(short);
+            let inst = self.b.ins().load(ptr, FLAGS, at, 8);
+            let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
+            let ver = self
+                .b
+                .ins()
+                .load(types::I64, FLAGS, cls, type_bind_version(&l));
+            self.b.ins().jump(known, &[ver.into(), p.into()]);
+            self.b.switch_to_block(full);
+        }
         let tag = self.tag_at(at);
         let not_inst = self
             .b
@@ -2130,13 +2366,6 @@ impl<'a> Lower<'a> {
             .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.instance));
         self.branch_out(not_inst, slow);
         let inst = self.b.ins().load(ptr, FLAGS, at, 8);
-        let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
-        let ver = self
-            .b
-            .ins()
-            .load(types::I64, FLAGS, cls, type_bind_version(&l));
-        let c = self.b.ins().iconst(ptr, caches[0]);
-        let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
         let lazy = self.b.ins().load(ptr, FLAGS, inst, l.inst_dict_lazy);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
         let unguarded = self.b.ins().uload8(types::I64, FLAGS, flag, 0);
@@ -2144,57 +2373,101 @@ impl<'a> Lower<'a> {
         let busy = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
         let other = self.b.ins().bor(lazy, unguarded);
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, other, 0);
-        let ckeys = self.b.ins().load(types::I64, FLAGS, c, MC_KEYS);
-        let before = self.b.ins().uload32(FLAGS, c, MC_BEFORE);
-        let (stale, ckeys, before) = if caches.len() > 1 {
-            // (The first cache that reads the version decides: the walk
-            // runs from the last to the first.)
-            let (&last, rest) = caches[1..].split_last().expect("more than one");
-            let c2 = self.b.ins().iconst(ptr, last);
-            let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
-            let mut hit = self.b.ins().icmp(IntCC::Equal, ver, want2);
-            let mut keys_at = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
-            let mut before_at = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
+        let bad = self.b.ins().bor(busy, other);
+        self.branch_out(bad, slow);
+        let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
+        let ver = self
+            .b
+            .ins()
+            .load(types::I64, FLAGS, cls, type_bind_version(&l));
+        let block = self.b.ins().load(ptr, FLAGS, inst, l.inst_split_block);
+        self.b.ins().jump(known, &[ver.into(), block.into()]);
+        self.b.switch_to_block(known);
+        let (ver, block) = (self.b.block_params(known)[0], self.b.block_params(known)[1]);
+        // The cache that reads the version: most often the first, one of
+        // the others with no branch on which.
+        let c = self.b.ins().iconst(ptr, caches[0]);
+        let want = self.b.ins().load(types::I64, FLAGS, c, MC_VER);
+        let c = if let Some((&last, rest)) = caches[1..].split_last() {
+            let found = self.b.create_block();
+            self.b.append_block_param(found, ptr);
+            let others = self.b.create_block();
+            let same = self.b.ins().icmp(IntCC::Equal, ver, want);
+            self.b.ins().brif(same, found, &[c.into()], others, &[]);
+            self.b.switch_to_block(others);
+            let mut at = self.b.ins().iconst(ptr, last);
+            let want = self.b.ins().load(types::I64, FLAGS, at, MC_VER);
+            let mut hit = self.b.ins().icmp(IntCC::Equal, ver, want);
             for &other in rest.iter().rev() {
                 let c2 = self.b.ins().iconst(ptr, other);
-                let want2 = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
-                let keys2 = self.b.ins().load(types::I64, FLAGS, c2, MC_KEYS);
-                let before2 = self.b.ins().uload32(FLAGS, c2, MC_BEFORE);
-                let same = self.b.ins().icmp(IntCC::Equal, ver, want2);
-                keys_at = self.b.ins().select(same, keys2, keys_at);
-                before_at = self.b.ins().select(same, before2, before_at);
+                let want = self.b.ins().load(types::I64, FLAGS, c2, MC_VER);
+                let same = self.b.ins().icmp(IntCC::Equal, ver, want);
+                at = self.b.ins().select(same, c2, at);
                 hit = self.b.ins().bor(hit, same);
             }
-            let first = self.b.ins().icmp(IntCC::Equal, ver, want);
-            let hit = self.b.ins().bor(hit, first);
             let stale = self.b.ins().bxor_imm(hit, 1);
-            let ckeys = self.b.ins().select(first, ckeys, keys_at);
-            let before = self.b.ins().select(first, before, before_at);
-            (stale, ckeys, before)
+            self.branch_out(stale, slow);
+            self.b.ins().jump(found, &[at.into()]);
+            self.b.switch_to_block(found);
+            self.b.block_params(found)[0]
         } else {
-            (self.b.ins().icmp(IntCC::NotEqual, ver, want), ckeys, before)
+            let stale = self.b.ins().icmp(IntCC::NotEqual, ver, want);
+            self.branch_out(stale, slow);
+            c
         };
-        let bad = self.b.ins().bor(stale, busy);
-        let bad = self.b.ins().bor(bad, other);
-        self.branch_out(bad, slow);
-        let block = self.b.ins().load(ptr, FLAGS, inst, l.inst_split_block);
+        // No value of the method's name: none at all, or fewer of the
+        // class's than come before it.
         let check = self.b.create_block();
+        let foreign = self.b.create_block();
+        let own = self.b.create_block();
         let hit = self.b.create_block();
         self.b.ins().brif(block, check, &[], hit, &[]);
         self.b.switch_to_block(check);
-        let n = self.b.ins().uload32(FLAGS, block, l.split_len);
         let keys = self.b.ins().load(types::I64, FLAGS, block, l.split_keys);
-        let empty = self.b.ins().icmp_imm(IntCC::Equal, n, 0);
+        let ckeys = self.b.ins().load(types::I64, FLAGS, c, MC_KEYS);
         let same = self.b.ins().icmp(IntCC::Equal, keys, ckeys);
-        let short = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, n, before);
-        let held = self.b.ins().band(same, short);
-        let ok = self.b.ins().bor(empty, held);
-        self.b.ins().brif(ok, hit, &[], slow, &[]);
+        self.b.ins().brif(same, own, &[], foreign, &[]);
+        self.b.set_cold_block(foreign);
+        self.b.switch_to_block(foreign);
+        let n = self.b.ins().uload32(FLAGS, block, l.split_len);
+        self.b.ins().brif(n, slow, &[], hit, &[]);
+        self.b.switch_to_block(own);
+        let n = self.b.ins().uload32(FLAGS, block, l.split_len);
+        let before = self.b.ins().uload32(FLAGS, c, MC_BEFORE);
+        let long = self.b.ins().icmp(IntCC::UnsignedGreaterThan, n, before);
+        self.branch_out(long, slow);
+        self.b.ins().jump(hit, &[]);
         self.b.switch_to_block(hit);
-        let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
-        let off = self.b.ins().icmp_imm(IntCC::Equal, key, 0);
         let no = self.b.ins().iconst(types::I8, 0);
+        // (Only an outermost body's site is ever turned off.)
+        let off = if self.inlining() {
+            no
+        } else {
+            let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
+            self.b.ins().icmp_imm(IntCC::Equal, key, 0)
+        };
         (off, no)
+    }
+
+    /// The split values of the instance in the local `key` names, or zero:
+    /// what the reads through it proved (of any class).
+    fn proved_values(&mut self, key: ProofKey) -> Option<Value> {
+        let vars: Vec<_> = self
+            .proofs
+            .iter()
+            .filter(|p| p.key == key && !p.slots)
+            .map(|p| p.var)
+            .collect();
+        let mut at: Option<Value> = None;
+        for var in vars {
+            let v = self.b.use_var(var);
+            // (At most one of them holds.)
+            at = Some(match at {
+                Some(a) => self.b.ins().bor(a, v),
+                None => v,
+            });
+        }
+        at
     }
 
     /// One callee of [`Self::inline_call`], the callable and all below it on
@@ -2354,11 +2627,15 @@ impl<'a> Lower<'a> {
                 (other, wrong)
             }
         };
-        let barred = self.run_barred();
         let bad = self.b.ins().bor(other, wrong);
-        let bad = self.b.ins().bor(bad, barred);
         self.branch_out(bad, slow);
+        self.runs_in_line(slow);
         // The defaults (`__defaults__` may have been rebound).
+        let fixed_defaults = method_at.is_some()
+            && plan.kw_map.is_none()
+            && plan.kwonly == 0
+            && plan.missing > 0
+            && plan.func().defaults.len() >= plan.missing;
         if let Some(map) = &plan.kw_map {
             // (Before any argument is written: they bind to other slots.)
             if map.defaults != 0 {
@@ -2395,6 +2672,19 @@ impl<'a> Lower<'a> {
                 )
                 .expect("returns");
             self.branch_out(r, slow);
+        } else if fixed_defaults {
+            // (The function is the one this was compiled with, whose
+            // defaults never change: a rebound `__defaults__` is kept
+            // beside them. Each is taken as a constant argument is.)
+            let obj = borrowed_function(plan.func());
+            // SAFETY: an `Object` is 16 bytes, its second word the payload.
+            let word = unsafe { std::ptr::from_ref::<Object>(&obj).cast::<[u64; 2]>().read() }[1];
+            let f_at = self.b.ins().iconst(ptr, word as i64);
+            let rebound = self
+                .b
+                .ins()
+                .uload8(types::I32, FLAGS, f_at, plan.layout.rebound);
+            self.branch_out(rebound, slow);
         } else if plan.missing > 0 {
             let given = argc + self_slot;
             let dst = self.slot_addr(first + given);
@@ -2476,6 +2766,33 @@ impl<'a> Lower<'a> {
                 _ => self.materialize(item, home),
             }
         }
+        if fixed_defaults {
+            let defaults = &plan.func().defaults;
+            let given = argc + self_slot;
+            for (k, v) in defaults[defaults.len() - plan.missing..].iter().enumerate() {
+                let li = given + k;
+                let at = std::ptr::from_ref(v) as i64;
+                if plan.stored[li] {
+                    let dst = self.slot_addr(first + li);
+                    let src = self.b.ins().iconst(ptr, at);
+                    self.copy_value(dst, src);
+                    continue;
+                }
+                places[li] = Place::At(at);
+                owned[li] = false;
+                borrowed.push((first + li, places[li]));
+                match *v {
+                    Object::Int(x) => {
+                        values[li] = Some(Item::Int(self.b.ins().iconst(types::I64, x)));
+                    }
+                    Object::Float(x) => values[li] = Some(Item::Float(self.b.ins().f64const(x))),
+                    Object::Bool(x) => {
+                        values[li] = Some(Item::Bool(self.b.ins().iconst(types::I8, i64::from(x))));
+                    }
+                    _ => {}
+                }
+            }
+        }
         site.borrowed = borrowed;
         self.inline_sites.push(site);
 
@@ -2510,8 +2827,41 @@ impl<'a> Lower<'a> {
             self.depth = start + 1;
         }
         self.set_last(pc);
-        self.check_released(pc + 1);
+        if method_at.is_none() || plan.store || owned.contains(&true) {
+            self.check_released(pc + 1);
+        }
         self.b.ins().jump(join, &[]);
+    }
+
+    /// [`Self::run_barred`], going to `slow` where it says so, unless a body
+    /// before this one asked and no code has run since.
+    fn runs_in_line(&mut self, slow: Block) {
+        let known = self
+            .proofs
+            .iter()
+            .find(|p| p.key == ProofKey::Run)
+            .map(|p| p.var);
+        let (Some(none), false) = (self.nothing, no_proofs()) else {
+            let barred = self.run_barred();
+            self.branch_out(barred, slow);
+            return;
+        };
+        let fresh = known.is_none();
+        let var = known.unwrap_or_else(|| self.new_proof(ProofKey::Run, 0, false, none));
+        let ok = self.b.create_block();
+        if !fresh || self.hot || self.inlining() {
+            let p = self.b.use_var(var);
+            let check = self.b.create_block();
+            self.b.ins().brif(p, ok, &[], check, &[]);
+            self.b.set_cold_block(check);
+            self.b.switch_to_block(check);
+        }
+        let barred = self.run_barred();
+        self.branch_out(barred, slow);
+        let yes = self.b.ins().iconst(self.ptr, 1);
+        self.b.def_var(var, yes);
+        self.b.ins().jump(ok, &[]);
+        self.b.switch_to_block(ok);
     }
 
     /// Whether no body may run in line now, whatever its site's guards say:
@@ -2532,7 +2882,9 @@ impl<'a> Lower<'a> {
         // The ordinary call's `RecursionError` check, for every level.
         let dc = self.b.ins().load(ptr, FLAGS, self.st, S_DEPTH);
         let d = self.b.ins().load(types::I64, FLAGS, dc, 0);
-        let d = self.b.ins().iadd_imm(d, self.inl.len() as i64 + 1);
+        // (A level's bodies stand for those they hold: near the limit the
+        // ordinary calls run, and count exactly.)
+        let d = self.b.ins().iadd_imm(d, DEEPEST);
         let limit_at = self
             .b
             .ins()
@@ -2562,6 +2914,14 @@ impl<'a> Lower<'a> {
         let nested = self.inlining();
         let code: &'a CodeObject = &plan.code;
         let nlocals = plan.nlocals;
+        // (Its own locals' slots held other values before.)
+        for p in &places {
+            if let Place::Stack(s) = *p {
+                if s >= start {
+                    self.end_proofs(Some(ProofKey::Slot(s)));
+                }
+            }
+        }
         // The body, in the callee's terms.
         let ext = crate::code_vm_ext(code).expect("checked by the plan");
         self.held_codes.push(plan.code.clone());
@@ -2596,6 +2956,7 @@ impl<'a> Lower<'a> {
                 &mut self.maybe_unbound,
                 maybe_unbound_locals(code, nlocals),
             ),
+            assigned: std::mem::replace(&mut self.assigned, assigned_locals(code, nlocals)),
             bound: std::mem::replace(&mut self.bound, vec![false; nlocals]),
             blocks: std::mem::replace(&mut self.blocks, blocks),
             never_ran: std::mem::replace(&mut self.never_ran, plan.never_ran.clone()),
@@ -2653,6 +3014,7 @@ impl<'a> Lower<'a> {
         self.depths = saved.depths;
         self.field_slots = saved.field_slots;
         self.maybe_unbound = saved.maybe_unbound;
+        self.assigned = saved.assigned;
         self.bound = saved.bound;
         self.blocks = saved.blocks;
         self.never_ran = saved.never_ran;
@@ -2764,14 +3126,41 @@ impl<'a> Lower<'a> {
         self.b.ins().icmp(IntCC::NotEqual, current, want)
     }
 
-    /// The guards of a `property` getter: the receiver an instance of the
-    /// class at the site's version, whose property holds the getter still.
-    fn getter_guards(&mut self, plan: &Plan, recv: Item, sv: Value, slow: Block) -> (Value, Value) {
-        let l = *self.layout.expect("checked by the caller");
+    /// Go to `slow` unless `recv`, at `at`, is an instance of the class at
+    /// version `ver` and the site at `sv` is on. (A read or store of a field
+    /// through the same local may have proved the first already.)
+    fn class_guard(
+        &mut self,
+        l: &weavepy_jit::ObjLayout,
+        recv: Item,
+        at: Value,
+        ver: u64,
+        sv: Value,
+        slow: Block,
+    ) {
         let ptr = self.ptr;
-        let at = self
-            .operand_addr(recv)
-            .expect("checked by the caller: a local or on the stack");
+        // (Only an outermost body's site is ever turned off.)
+        if !self.inlining() {
+            let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
+            let off = self.b.ins().icmp_imm(IntCC::Equal, key, 0);
+            self.branch_out(off, slow);
+        }
+        let known = match recv {
+            Item::Local(i) => self.proof_key(i).and_then(|k| {
+                self.proofs
+                    .iter()
+                    .find(|p| p.key == k && p.ver == ver)
+                    .map(|p| p.var)
+            }),
+            _ => None,
+        };
+        let done = self.b.create_block();
+        if let Some(var) = known {
+            let p = self.b.use_var(var);
+            let check = self.b.create_block();
+            self.b.ins().brif(p, done, &[], check, &[]);
+            self.b.switch_to_block(check);
+        }
         let tag = self.tag_at(at);
         let not_inst = self
             .b
@@ -2780,15 +3169,28 @@ impl<'a> Lower<'a> {
         self.branch_out(not_inst, slow);
         let inst = self.b.ins().load(ptr, FLAGS, at, 8);
         let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
-        let ver = self
+        let now = self
             .b
             .ins()
             .load(types::I64, FLAGS, cls, l.type_attr_version);
-        let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
-        let other = self.b.ins().icmp(IntCC::NotEqual, ver, key);
+        let want = self.b.ins().iconst(types::I64, ver as i64);
+        let other = self.b.ins().icmp(IntCC::NotEqual, now, want);
         self.branch_out(other, slow);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    /// The guards of a `property` getter: the receiver an instance of the
+    /// class at the site's version, whose property holds the getter still.
+    fn getter_guards(&mut self, plan: &Plan, recv: Item, sv: Value, slow: Block) -> (Value, Value) {
+        let l = *self.layout.expect("checked by the caller");
+        let ptr = self.ptr;
+        let at = self
+            .operand_addr(recv)
+            .expect("checked by the caller: a local or on the stack");
+        let (ver, cell) = plan.getter.expect("checked by the caller");
+        self.class_guard(&l, recv, at, ver, sv, slow);
         // (The class holds the property under this version.)
-        let (_, cell) = plan.getter.expect("checked by the caller");
         let obj = borrowed_function(plan.func());
         // SAFETY: an `Object` is 16 bytes, its second word the payload.
         let word = unsafe { std::ptr::from_ref::<Object>(&obj).cast::<[u64; 2]>().read() }[1];
@@ -2936,24 +3338,11 @@ impl<'a> Lower<'a> {
             let f = self.b.ins().iconst(types::I8, 0);
             return (f, f);
         };
-        let tag = self.tag_at(a_at);
-        let not_inst = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.instance));
-        self.branch_out(not_inst, slow);
-        let inst = self.b.ins().load(ptr, FLAGS, a_at, 8);
-        let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
-        let ver = self
-            .b
-            .ins()
-            .load(types::I64, FLAGS, cls, l.type_attr_version);
-        let key = self.b.ins().load(types::I64, FLAGS, sv, IS_KEY);
-        let other = self.b.ins().icmp(IntCC::NotEqual, ver, key);
+        self.class_guard(&l, args[0], a_at, d.ver, sv, slow);
+        let other = self.b.ins().iconst(types::I8, 0);
         // (A subscript's key, an item or a stored value: anything.)
         if d.any_right() {
-            let no = self.b.ins().iconst(types::I8, 0);
-            return (other, no);
+            return (other, other);
         }
         let wrong = match (d.right, args[1]) {
             (Some(t), Item::Bool(_)) => self
@@ -2992,6 +3381,8 @@ impl<'a> Lower<'a> {
                         self.branch_out(not_inst, slow);
                         let binst = self.b.ins().load(ptr, FLAGS, b_at, 8);
                         let bcls = self.b.ins().load(ptr, FLAGS, binst, l.inst_class);
+                        let inst = self.b.ins().load(ptr, FLAGS, a_at, 8);
+                        let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
                         self.b.ins().icmp(IntCC::NotEqual, bcls, cls)
                     }
                 }
@@ -3234,6 +3625,26 @@ impl<'a> Lower<'a> {
         let done = self.b.create_block();
         self.b.ins().brif(scalar, done, &[], heap, &[]);
         self.b.switch_to_block(heap);
+        let last = self.b.create_block();
+        // (Another owner keeping it, a plain decrement.)
+        if !cfg!(debug_assertions) {
+            let word = self.b.ins().load(self.ptr, FLAGS, at, 8);
+            let gates = self
+                .b
+                .ins()
+                .iconst(self.ptr, crate::sync::release_gates_ptr() as i64);
+            let gates = self.b.ins().uload32(FLAGS, gates, 0);
+            let n = self.b.ins().load(types::I64, FLAGS, word, 0);
+            let one = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, n, 1);
+            let held = self.b.ins().bor(one, gates);
+            self.branch_out(held, last);
+            let n = self.b.ins().iadd_imm(n, -1);
+            self.b.ins().store(FLAGS, n, word, 0);
+            self.b.ins().jump(done, &[]);
+        } else {
+            self.b.ins().jump(last, &[]);
+        }
+        self.b.switch_to_block(last);
         self.call(h_release as *const () as usize, &[at], false);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
@@ -3282,6 +3693,19 @@ impl<'a> Lower<'a> {
         }
         if self.inl.last().is_some_and(|f| f.plan.genexp.is_some()) {
             return self.genexp_return(ret);
+        }
+        // A local of the body's own moves out: nothing reads it again.
+        if let (Some(&Item::Local(i)), None) = (self.vs.last(), dunder) {
+            let f = self.inl.last().expect("in an inlined body");
+            if let Some(&Place::Stack(s)) = f.places.get(i as usize) {
+                if s >= f.start && s < f.base {
+                    self.pop();
+                    let (dst, src) = (self.slot_addr(base), self.slot_addr(s));
+                    self.copy16(dst, src);
+                    self.write_tag(src, self.tags.unbound);
+                    self.push(Item::Mem(base));
+                }
+            }
         }
         self.flush();
         // A comparison's or a membership test's answer that isn't a `bool`

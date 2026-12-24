@@ -202,14 +202,17 @@ fn chunk_ir() -> usize {
 
 /// The most IR instructions one compile takes for a body that fits
 /// [`chunk_ir`] on its own and has callees in line
-/// (`WEAVEPY_FRAME_JIT_INLINE_ROOM` overrides it, a tuning aid).
+/// (`WEAVEPY_FRAME_JIT_INLINE_ROOM` overrides it, a tuning aid). Well above
+/// that limit: a callee left out costs a call each time, and at 3,600 a few
+/// small methods used it up (`raytrace` ran 1.2 times the instructions; its
+/// peak memory is 1.4 MB higher at this).
 fn chunk_room() -> usize {
     static ROOM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ROOM.get_or_init(|| {
         std::env::var("WEAVEPY_FRAME_JIT_INLINE_ROOM")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(chunk_ir() + chunk_ir() / 2)
+            .unwrap_or(chunk_ir() * 8 / 3)
     })
 }
 
@@ -25823,6 +25826,35 @@ unsafe fn type_of_call(st: &mut State, start: usize) -> bool {
     }
 }
 
+/// A call of the class at `start` with the `argc` arguments past its self
+/// slot, by what an earlier construction showed of it (see
+/// `Interpreter::quick_construct`): `true` with the instance in the class's
+/// slot (`st.len` past it), `false` touched nothing.
+///
+/// # Safety
+///
+/// `st` is the live state, whose stack holds the call from `start`.
+#[inline(always)]
+unsafe fn quick_ctor_here(st: &mut State, start: usize, argc: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let slot = st.stack.add(start);
+        let (Object::Type(ty), Object::Unbound) = (&*slot, &*slot.add(1)) else {
+            return false;
+        };
+        // (The class leaves the slot below, never its last reference.)
+        if Rc::strong_count(ty) < 2 {
+            return false;
+        }
+        let Some(inst) = (*st.interp).quick_construct(ty, slot.add(2), argc, st.depth_cell) else {
+            return false;
+        };
+        crate::drop_hot(std::ptr::replace(slot, inst));
+        st.len = start + 1;
+        true
+    }
+}
+
 /// [`h_call_ctor`]'s construction: `true` with the instance in the class's
 /// slot (`st.len` past it), `false` touched nothing.
 ///
@@ -25836,6 +25868,9 @@ unsafe fn ctor_store_init(st: &mut State, seen: bool, argc: usize, len: usize) -
     // SAFETY: the caller's contract.
     unsafe {
         let start = len - argc - 2;
+        if seen && !st.sw.is_null() && quick_ctor_here(st, start, argc) {
+            return true;
+        }
         let base = st.stack;
         let (Object::Type(ty), Object::Unbound) = (&*base.add(start), &*base.add(start + 1)) else {
             return false;
@@ -36886,6 +36921,8 @@ struct Lower<'a> {
     /// `DELETE_FAST` names never are), and the ones this block has seen
     /// bound.
     maybe_unbound: Vec<bool>,
+    /// See [`assigned_locals`].
+    assigned: Vec<u64>,
     bound: Vec<bool>,
     /// Each block start's block (instruction index → block), for the
     /// starts in `range`.
@@ -37010,6 +37047,13 @@ struct Lower<'a> {
     store_join: Option<(usize, Block)>,
     /// The IR instructions of the callees lowered in line.
     inline_ir: usize,
+    /// What field reads proved about the instances in locals, for the next
+    /// reads and stores through the same locals, whatever blocks lie
+    /// between (see [`Self::prove`]), and where proofs end.
+    proofs: Vec<inline::Proof>,
+    proof_ends: Vec<(Block, Option<inline::ProofKey>)>,
+    /// Zero, in the entry block.
+    nothing: Option<Value>,
     /// The stack capacity the code needs.
     need: usize,
 }
@@ -37170,6 +37214,145 @@ fn maybe_unbound_locals(code: &CodeObject, nlocals: usize) -> Vec<bool> {
     m
 }
 
+/// For each instruction, the locals (of the first 64) that hold a value
+/// whichever way it's reached, as bits: read there with no test. What an
+/// inlined comprehension puts back in its variable may be nothing, as may a
+/// local a cell shares.
+fn assigned_locals(code: &CodeObject, nlocals: usize) -> Vec<u64> {
+    let ins = &code.instructions;
+    let n = ins.len();
+    let bit = |i: u32| {
+        if i < 64 && (i as usize) < nlocals {
+            1u64 << i
+        } else {
+            0
+        }
+    };
+    let params = code.arg_count as usize
+        + code.kwonly_count as usize
+        + usize::from(code.has_varargs)
+        + usize::from(code.has_varkeywords);
+    let mut known = 0u64;
+    for i in 0..nlocals.min(64) {
+        if Interpreter::shared_cell_index(code, i).is_none() {
+            known |= 1 << i;
+        }
+    }
+    let mut kept = 0u64;
+    for i in ins {
+        if i.op == OpCode::LoadFastAndClear {
+            kept |= bit(i.arg);
+        }
+    }
+    // Whether the `STORE_FAST` at `pc` puts back what a comprehension kept:
+    // its value isn't the instruction's before it, past other stores.
+    let restores = |pc: usize| {
+        let op = ins[..pc].iter().rev().map(|i| i.op).find(|op| {
+            !matches!(
+                op,
+                OpCode::StoreFast | OpCode::Swap | OpCode::PopTop | OpCode::Nop | OpCode::NotTaken
+            )
+        });
+        !matches!(
+            op,
+            Some(
+                OpCode::ForIter
+                    | OpCode::UnpackSequence
+                    | OpCode::LoadConst
+                    | OpCode::LoadSmallInt
+                    | OpCode::LoadFast
+                    | OpCode::LoadFastBorrow
+                    | OpCode::LoadGlobal
+                    | OpCode::LoadAttr
+                    | OpCode::BinaryOp
+                    | OpCode::BinarySubscr
+                    | OpCode::CompareOp
+                    | OpCode::Call
+            )
+        )
+    };
+    // (`!0`, everything, until a way there is found.)
+    let mut at = vec![!0u64; n];
+    let mut found = vec![false; n];
+    if n == 0 {
+        return at;
+    }
+    at[0] = known & if params >= 64 { !0 } else { (1 << params) - 1 };
+    found[0] = true;
+    // (Each round settles what the one before found out about a loop's
+    // start: a few, whatever the code.)
+    loop {
+        let mut changed = false;
+        let mut reach = |to: usize, m: u64, at: &mut [u64], found: &mut [bool]| {
+            if to < n && (!found[to] || at[to] & m != at[to]) {
+                at[to] &= m;
+                found[to] = true;
+                changed = true;
+            }
+        };
+        for pc in 0..n {
+            if !found[pc] {
+                continue;
+            }
+            let i = ins[pc];
+            let next = pc + 1;
+            let before = at[pc];
+            let b = bit(i.arg);
+            let after = match i.op {
+                OpCode::StoreFast if kept & b != 0 && restores(pc) => before & !b,
+                OpCode::StoreFast | OpCode::LoadFast | OpCode::LoadFastBorrow => {
+                    before | (b & known)
+                }
+                OpCode::DeleteFast | OpCode::LoadFastAndClear => before & !b,
+                _ => before,
+            };
+            match i.op {
+                OpCode::ReturnValue | OpCode::RaiseVarargs | OpCode::Reraise => {}
+                OpCode::JumpForward => reach(next + i.arg as usize, after, &mut at, &mut found),
+                OpCode::JumpBackward => reach(
+                    next.saturating_sub(i.arg as usize),
+                    after,
+                    &mut at,
+                    &mut found,
+                ),
+                OpCode::PopJumpIfFalse
+                | OpCode::PopJumpIfTrue
+                | OpCode::PopJumpIfNone
+                | OpCode::PopJumpIfNotNone
+                | OpCode::ForIter
+                | OpCode::Send => {
+                    reach(next + i.arg as usize, after, &mut at, &mut found);
+                    reach(next, after, &mut at, &mut found);
+                }
+                _ => reach(next, after, &mut at, &mut found),
+            }
+            if after & before != before {
+                // (An exception may find the local gone already.)
+                for h in &code.exception_table {
+                    if (h.start as usize..h.end as usize).contains(&pc) {
+                        reach(h.handler as usize, after, &mut at, &mut found);
+                    }
+                }
+            }
+        }
+        for h in &code.exception_table {
+            for pc in h.start as usize..(h.end as usize).min(n) {
+                if found[pc] {
+                    let m = at[pc];
+                    reach(h.handler as usize, m, &mut at, &mut found);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (m, f) in at.iter_mut().zip(found) {
+        *m = if f { *m & known } else { 0 };
+    }
+    at
+}
+
 impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -37207,6 +37390,7 @@ impl<'a> Lower<'a> {
             stack,
             last_pc: None,
             maybe_unbound: maybe_unbound_locals(code, nlocals),
+            assigned: assigned_locals(code, nlocals),
             bound: vec![false; nlocals],
             blocks: Vec::new(),
             never_ran: Vec::new(),
@@ -37255,6 +37439,9 @@ impl<'a> Lower<'a> {
             skip_to: None,
             store_join: None,
             inline_ir: 0,
+            proofs: Vec::new(),
+            proof_ends: Vec::new(),
+            nothing: None,
             need,
             enter_sig: None,
             enter_kw_sig: None,
@@ -37293,6 +37480,9 @@ impl<'a> Lower<'a> {
         let sig = self.sig(&params, ret);
         let callee = self.b.ins().iconst(self.ptr, addr as i64);
         let inst = self.b.ins().call_indirect(sig, callee, args);
+        if !inline::keeps_proofs(addr) {
+            self.end_proofs(None);
+        }
         ret.map(|_| self.b.inst_results(inst)[0])
     }
 
@@ -37852,6 +38042,8 @@ impl<'a> Lower<'a> {
             return;
         };
         self.b.switch_to_block(tail);
+        // (A status can say that code ran: a global read's fused shapes.)
+        self.end_proofs(None);
         let r = self.b.block_params(tail)[0];
         let catch = *self.catch.get_or_insert_with(|| self.b.create_block());
         let not_raised = self.b.create_block();
@@ -38199,6 +38391,7 @@ impl<'a> Lower<'a> {
             .collect();
         self.never_ran = pruned_blocks(code, &starts, self.prune);
         self.starts = starts;
+        self.nothing = Some(self.b.ins().iconst(self.ptr, 0));
         // The entry: to the block at the state's pc, when the stack has the
         // block's depth.
         self.dispatch = self.b.create_block();
@@ -38363,7 +38556,10 @@ impl<'a> Lower<'a> {
         self.inline_settle_fields();
         self.depth = self.depth_at(start) as usize;
         self.last_pc = None;
-        self.bound.iter_mut().for_each(|b| *b = false);
+        let assigned = self.assigned[start];
+        for (i, b) in self.bound.iter_mut().enumerate() {
+            *b = i < 64 && assigned >> i & 1 != 0;
+        }
         if self.rest_block(start) {
             return;
         }
@@ -38439,6 +38635,7 @@ impl<'a> Lower<'a> {
         if let Some(r) = self.inline_gate(pc, ins.op) {
             return r;
         }
+        self.end_stored_proofs(pc);
         // A generator expression lowered in line at its `CALL 0`: its code
         // stands in for its function until then.
         if let Some((code, last)) = self.genexp_region(pc) {
@@ -40273,7 +40470,8 @@ impl<'a> Lower<'a> {
             .iconst(self.ptr, std::ptr::from_ref(self.code) as i64);
         let pcv = self.b.ins().iconst(types::I64, pc as i64);
         let local = self.local_addr(self.code.instructions[pc].arg);
-        let in_line = self.field_store_in_line(pc + 1, local, slot, false);
+        let key = self.proof_key(self.code.instructions[pc].arg);
+        let in_line = self.field_store_in_line(pc + 1, local, slot, false, key);
         let r = self
             .call(
                 h_store_attr as *const () as usize,
@@ -40284,18 +40482,23 @@ impl<'a> Lower<'a> {
         let out = self.exit_with(pc, &[], INTERP);
         let store_pc = self.b.ins().iconst(types::I64, pc as i64 + 1);
         self.setter_store(r, store_pc, local, slot, false, out);
+        self.depth -= 1;
+        self.set_last(pc + 1);
+        self.check_released(pc + 2);
+        // (The store in line let nothing go that wasn't another's too.)
         if let Some(done) = in_line {
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
         }
-        self.depth -= 1;
-        self.set_last(pc + 1);
-        self.check_released(pc + 2);
     }
 
     fn store_fast(&mut self, pc: usize, i: u32) -> bool {
         self.flush_local(i);
-        self.bound[i as usize] = true;
+        // (What a comprehension puts back in its variable may be nothing.)
+        self.bound[i as usize] = match self.assigned.get(pc + 1) {
+            Some(m) if i < 64 && self.maybe_unbound[i as usize] => m >> i & 1 != 0,
+            _ => !self.maybe_unbound[i as usize],
+        };
         let item = self.pop();
         if let Item::Local(j) = item {
             if j == i {
@@ -40345,8 +40548,6 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let old = self.tag_at(local);
-        let plain_old = self.is_scalar(old);
         // The value's slot (it left the virtual stack).
         let slot = self.depth;
         match words {
@@ -40355,6 +40556,8 @@ impl<'a> Lower<'a> {
                 let slow = self.b.create_block();
                 let done = self.b.create_block();
                 let fast = self.b.create_block();
+                let old = self.tag_at(local);
+                let plain_old = self.is_scalar(old);
                 self.b.ins().brif(plain_old, fast, &[], slow, &[]);
                 self.b.switch_to_block(fast);
                 let t8 = self.b.ins().ireduce(types::I8, tag);
@@ -40388,6 +40591,8 @@ impl<'a> Lower<'a> {
                 let slow = self.b.create_block();
                 let done = self.b.create_block();
                 let fast = self.b.create_block();
+                let old = self.tag_at(local);
+                let plain_old = self.is_scalar(old);
                 self.b.ins().brif(plain_old, fast, &[], slow, &[]);
                 self.b.switch_to_block(fast);
                 self.copy16(local, src);
@@ -40531,15 +40736,14 @@ impl<'a> Lower<'a> {
         .any(&is);
         let float_kind =
             is(BinOpKind::Add) || is(BinOpKind::Sub) || is(BinOpKind::Mult) || is(BinOpKind::Div);
-        let ia = self.is_kind(a, Kind::Int, self.tags.int);
-        let ib = self.is_kind(b, Kind::Int, self.tags.int);
-        let fa = self.is_kind(a, Kind::Float, self.tags.float);
-        let fb = self.is_kind(b, Kind::Float, self.tags.float);
+        let known = |o: &Opnd, k: Kind| (o.kind != Kind::Unknown).then_some(o.kind == k);
+        let (ia, ib) = (known(&a, Kind::Int), known(&b, Kind::Int));
+        let (fa, fb) = (known(&a, Kind::Float), known(&b, Kind::Float));
         // Both statically known: one path.
-        let static_int = matches!((ia, ib), (Ok(true), Ok(true)));
+        let static_int = (ia, ib) == (Some(true), Some(true));
         let static_num = matches!(
             (ia, ib, fa, fb),
-            (Ok(x), Ok(y), Ok(p), Ok(q)) if (x || p) && (y || q)
+            (Some(x), Some(y), Some(p), Some(q)) if (x || p) && (y || q)
         );
         if static_int {
             if is(BinOpKind::Div) {
@@ -40561,8 +40765,8 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(slow, &[]);
                 return false;
             }
-            let x = self.as_f64(a, fa);
-            let y = self.as_f64(b, fb);
+            let x = self.as_f64(a, Ok(fa == Some(true)));
+            let y = self.as_f64(b, Ok(fb == Some(true)));
             let r = self.float_op(kind, x, y, slow);
             self.push(Item::Float(r));
             self.set_last(pc);
@@ -40577,17 +40781,12 @@ impl<'a> Lower<'a> {
             self.b.append_block_param(done, types::I64);
         }
         let zero = self.b.ins().iconst(types::I64, 0);
-        if let Err(both_int) = self.both(ia, ib) {
-            let int_b = self.b.create_block();
-            let not_int = if float_kind {
-                self.b.create_block()
-            } else {
-                other
-            };
-            self.b.ins().brif(both_int, int_b, &[], not_int, &[]);
+        let (ints, floats) = self.number_paths(pc, a, b, float_kind, false, other);
+        if let Some(int_b) = ints {
             self.b.switch_to_block(int_b);
+            let (x, y) = (self.word_of(a), self.word_of(b));
             if int_kind {
-                match self.int_op(kind, a.word, b.word, other) {
+                match self.int_op(kind, x, y, other) {
                     Some(r) => {
                         let t = self.b.ins().iconst(types::I64, i64::from(self.tags.int));
                         self.b.ins().jump(done, &[t.into(), r.into(), zero.into()]);
@@ -40597,7 +40796,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             } else if is(BinOpKind::Div) {
-                let r = self.int_true_div(a.word, b.word, other);
+                let r = self.int_true_div(x, y, other);
                 let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
                 let t = self.b.ins().iconst(types::I64, i64::from(self.tags.float));
                 self.b
@@ -40606,14 +40805,11 @@ impl<'a> Lower<'a> {
             } else {
                 self.b.ins().jump(other, &[]);
             }
-            if float_kind {
-                self.b.switch_to_block(not_int);
-            }
-        } else if !float_kind {
-            self.b.ins().jump(other, &[]);
         }
-        if float_kind {
-            let (x, y) = self.float_operands(a, b, (ia, ib), (fa, fb), other);
+        if let Some(go) = floats {
+            self.b.switch_to_block(go);
+            let p = self.b.block_params(go);
+            let (x, y) = (p[0], p[1]);
             let r = self.float_op(kind, x, y, other);
             let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
             let t = self.b.ins().iconst(types::I64, i64::from(self.tags.float));
@@ -40664,21 +40860,135 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Two operands that aren't both `int`s as `f64`s, given whether each is
-    /// an `int` and a `float`: any other shape goes to `other`.
-    fn float_operands(
+    /// `o`'s word, read again where it lies in memory: each way out of a
+    /// test of its kind reads it only if it wants it.
+    fn word_of(&mut self, o: Opnd) -> Value {
+        match o.addr {
+            Some(at) => self.b.ins().load(types::I64, FLAGS, at, 8),
+            None => o.word,
+        }
+    }
+
+    /// Whether the interpreter settled the operator at `pc` on two `float`s.
+    fn float_site(&self, pc: usize) -> bool {
+        use weavepy_compiler::InlineCache as IC;
+        matches!(
+            self.code.caches.get(pc as u32),
+            IC::BinOpAddFloat
+                | IC::BinOpSubFloat
+                | IC::BinOpMulFloat
+                | IC::BinOpDivFloat
+                | IC::CompareOpFloat
+        )
+    }
+
+    /// Branch on the kinds of two operands, not both known: on two `int`s to
+    /// the first block returned (none where they can't both be); with
+    /// `floats`, on two numbers with a `float` among them to the second, as
+    /// doubles, its parameters; and on anything else to `other`. (With
+    /// `exact`, so does an `int` a double can't hold.) The caller fills both.
+    fn number_paths(
         &mut self,
+        pc: usize,
         a: Opnd,
         b: Opnd,
-        (ia, ib): (Result<bool, Value>, Result<bool, Value>),
-        (fa, fb): (Result<bool, Value>, Result<bool, Value>),
+        floats: bool,
+        exact: bool,
         other: Block,
-    ) -> (Value, Value) {
+    ) -> (Option<Block>, Option<Block>) {
+        let (int_t, float_t) = (self.tags.int, self.tags.float);
+        let may = |o: &Opnd, k: Kind| o.kind == Kind::Unknown || o.kind == k;
+        let ints = (may(&a, Kind::Int) && may(&b, Kind::Int)).then(|| self.b.create_block());
+        let direct =
+            (floats && may(&a, Kind::Float) && may(&b, Kind::Float)).then(|| self.b.create_block());
+        let mixed = floats.then(|| self.b.create_block());
+        let last = mixed.unwrap_or(other);
+        // Two of a kind, the kind the site has seen first.
+        let mut tests = [(ints, Kind::Int, int_t), (direct, Kind::Float, float_t)];
+        if self.float_site(pc) {
+            tests.swap(0, 1);
+        }
+        let mut left = tests.iter().filter(|t| t.0.is_some()).count();
+        if left == 0 {
+            self.b.ins().jump(last, &[]);
+        }
+        for (to, kind, tag) in tests {
+            let Some(to) = to else {
+                continue;
+            };
+            left -= 1;
+            let next = if left == 0 {
+                last
+            } else {
+                self.b.create_block()
+            };
+            let x = self.is_kind(a, kind, tag);
+            let y = self.is_kind(b, kind, tag);
+            match self.both(x, y) {
+                Err(v) => {
+                    self.b.ins().brif(v, to, &[], next, &[]);
+                }
+                Ok(yes) => {
+                    self.b.ins().jump(if yes { to } else { next }, &[]);
+                }
+            }
+            if left != 0 {
+                self.b.switch_to_block(next);
+            }
+        }
+        let Some(mixed) = mixed else {
+            return (ints, None);
+        };
+        let go = self.b.create_block();
+        self.b.append_block_param(go, types::F64);
+        self.b.append_block_param(go, types::F64);
+        if let Some(direct) = direct {
+            self.b.switch_to_block(direct);
+            let [x, y] = [a, b].map(|o| match o.addr {
+                Some(at) => self.b.ins().load(types::F64, FLAGS, at, 8),
+                None => self.b.ins().bitcast(types::F64, MemFlags::new(), o.word),
+            });
+            self.b.ins().jump(go, &[x.into(), y.into()]);
+            if a.kind == Kind::Unknown && b.kind == Kind::Unknown {
+                self.b.set_cold_block(mixed);
+            }
+        }
+        // An `int` and a `float`.
+        self.b.switch_to_block(mixed);
+        let ia = self.is_kind(a, Kind::Int, int_t);
+        let ib = self.is_kind(b, Kind::Int, int_t);
+        let fa = self.is_kind(a, Kind::Float, float_t);
+        let fb = self.is_kind(b, Kind::Float, float_t);
         let na = self.either(ia, fa);
         let nb = self.either(ib, fb);
         let ok = self.both(na, nb);
         self.require(ok, other);
-        (self.as_f64(a, fa), self.as_f64(b, fb))
+        if exact {
+            // (An `int` within 2**53 converts exactly.)
+            let held = |s: &mut Self, word: Value, is_int: Result<bool, Value>| {
+                if is_int == Ok(false) {
+                    return Ok(true);
+                }
+                let t = s.b.ins().iadd_imm(word, 1 << 53);
+                let ok =
+                    s.b.ins()
+                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, t, 1 << 54);
+                match is_int {
+                    Err(v) => {
+                        let not_int = s.b.ins().bxor_imm(v, 1);
+                        Err(s.b.ins().bor(ok, not_int))
+                    }
+                    _ => Err(ok),
+                }
+            };
+            let ea = held(self, a.word, ia);
+            let eb = held(self, b.word, ib);
+            let both = self.both(ea, eb);
+            self.require(both, other);
+        }
+        let (x, y) = (self.as_f64(a, fa), self.as_f64(b, fb));
+        self.b.ins().jump(go, &[x.into(), y.into()]);
+        (ints, Some(go))
     }
 
     /// `BINARY_OP` with an operand on the stack: two numbers in line, the
@@ -40710,30 +41020,18 @@ impl<'a> Lower<'a> {
         let other = self.b.create_block();
         let done = self.b.create_block();
         let (int_t, float_t) = (self.tags.int, self.tags.float);
-        let ia = self.is_kind(a, Kind::Int, int_t);
-        let ib = self.is_kind(b, Kind::Int, int_t);
-        let fa = self.is_kind(a, Kind::Float, float_t);
-        let fb = self.is_kind(b, Kind::Float, float_t);
-        if let Err(both_int) = self.both(ia, ib) {
-            let int_b = self.b.create_block();
-            let not_int = if float_kind {
-                self.b.create_block()
-            } else {
-                other
-            };
-            self.b.ins().brif(both_int, int_b, &[], not_int, &[]);
+        let (ints, floats) = self.number_paths(pc, a, b, float_kind, false, other);
+        if let Some(int_b) = ints {
             self.b.switch_to_block(int_b);
+            let (x, y) = (self.word_of(a), self.word_of(b));
             if is(BinOpKind::Div) {
-                let r = self.int_true_div(a.word, b.word, other);
+                let r = self.int_true_div(x, y, other);
                 let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
                 self.write_tag(dst, float_t);
                 self.b.ins().store(FLAGS, bits, dst, 8);
                 self.b.ins().jump(done, &[]);
             } else {
-                match int_kind
-                    .then(|| self.int_op(kind, a.word, b.word, other))
-                    .flatten()
-                {
+                match int_kind.then(|| self.int_op(kind, x, y, other)).flatten() {
                     Some(r) => {
                         self.write_tag(dst, int_t);
                         self.b.ins().store(FLAGS, r, dst, 8);
@@ -40744,14 +41042,11 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if float_kind {
-                self.b.switch_to_block(not_int);
-            }
-        } else if !float_kind {
-            self.b.ins().jump(other, &[]);
         }
-        if float_kind {
-            let (x, y) = self.float_operands(a, b, (ia, ib), (fa, fb), other);
+        if let Some(go) = floats {
+            self.b.switch_to_block(go);
+            let p = self.b.block_params(go);
+            let (x, y) = (p[0], p[1]);
             let r = self.float_op(kind, x, y, other);
             let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), r);
             self.write_tag(dst, float_t);
@@ -42443,68 +42738,40 @@ impl<'a> Lower<'a> {
                 return true;
             }
         };
-        let ia = self.is_kind(a, Kind::Int, self.tags.int);
-        let ib = self.is_kind(b, Kind::Int, self.tags.int);
-        let fa = self.is_kind(a, Kind::Float, self.tags.float);
-        let fb = self.is_kind(b, Kind::Float, self.tags.float);
-        let int_cmp = |s: &mut Self| s.b.ins().icmp(icc, a.word, b.word);
         // Two numbers as floats (an unordered pair takes `other`).
         let float_cmp = |s: &mut Self, x: Value, y: Value, other: Block| {
             let uno = s.b.ins().fcmp(FloatCC::Unordered, x, y);
             s.branch_out(uno, other);
             s.b.ins().fcmp(fcc, x, y)
         };
-        let r = match (ia, ib, fa, fb) {
-            (Ok(true), Ok(true), ..) => int_cmp(self),
-            (_, _, Ok(true), Ok(true)) => {
+        let r = match (a.kind, b.kind) {
+            (Kind::Int, Kind::Int) => self.b.ins().icmp(icc, a.word, b.word),
+            (Kind::Float, Kind::Float) => {
                 let slow = self.exit_with(pc, &[ai, bi], INTERP);
                 let x = self.b.ins().bitcast(types::F64, MemFlags::new(), a.word);
                 let y = self.b.ins().bitcast(types::F64, MemFlags::new(), b.word);
                 float_cmp(self, x, y, slow)
             }
             _ => {
-                // At run time: two ints; two numbers with a float (an int
-                // within 2**53 converts exactly); anything else through
-                // the helper.
+                // At run time: two ints; two numbers with a float; anything
+                // else through the helper.
                 let other = self.b.create_block();
                 let done = self.b.create_block();
                 self.b.append_block_param(done, types::I8);
-                if let Err(both_int) = self.both(ia, ib) {
-                    let int_b = self.b.create_block();
-                    let not_int = self.b.create_block();
-                    self.b.ins().brif(both_int, int_b, &[], not_int, &[]);
+                let (ints, floats) = self.number_paths(pc, a, b, true, true, other);
+                if let Some(int_b) = ints {
                     self.b.switch_to_block(int_b);
-                    let r = int_cmp(self);
+                    let (x, y) = (self.word_of(a), self.word_of(b));
+                    let r = self.b.ins().icmp(icc, x, y);
                     self.b.ins().jump(done, &[r.into()]);
-                    self.b.switch_to_block(not_int);
                 }
-                let na = self.either(ia, fa);
-                let nb = self.either(ib, fb);
-                let ok = self.both(na, nb);
-                self.require(ok, other);
-                let exact = |s: &mut Self, word: Value, is_int: Result<bool, Value>| {
-                    if is_int == Ok(false) {
-                        return Ok(true);
-                    }
-                    let t = s.b.ins().iadd_imm(word, 1 << 53);
-                    let ok =
-                        s.b.ins()
-                            .icmp_imm(IntCC::UnsignedLessThanOrEqual, t, 1 << 54);
-                    match is_int {
-                        Err(v) => {
-                            let not_int = s.b.ins().bxor_imm(v, 1);
-                            Err(s.b.ins().bor(ok, not_int))
-                        }
-                        _ => Err(ok),
-                    }
-                };
-                let ea = exact(self, a.word, ia);
-                let eb = exact(self, b.word, ib);
-                let both = self.both(ea, eb);
-                self.require(both, other);
-                let (x, y) = (self.as_f64(a, fa), self.as_f64(b, fb));
-                let r = float_cmp(self, x, y, other);
-                self.b.ins().jump(done, &[r.into()]);
+                if let Some(go) = floats {
+                    self.b.switch_to_block(go);
+                    let p = self.b.block_params(go);
+                    let (x, y) = (p[0], p[1]);
+                    let r = float_cmp(self, x, y, other);
+                    self.b.ins().jump(done, &[r.into()]);
+                }
                 self.compare_fallback(pc, arg, ai, bi, other, done);
                 self.b.switch_to_block(done);
                 self.b.block_params(done)[0]
@@ -43594,8 +43861,9 @@ impl<'a> Lower<'a> {
                 let helper_block = self.b.create_block();
                 let done = self.b.create_block();
                 let at = self.local_addr(i);
-                let memo =
-                    self.field_guards(&l, at, ver, idx & crate::SLOT_FIELD != 0, helper_block);
+                let key = self.proof_key(i);
+                let slots = idx & crate::SLOT_FIELD != 0;
+                let memo = self.prove(&l, key, at, ver, slots, helper_block);
                 let v = self.field_place(memo, idx, helper_block);
                 let dst = self.slot_addr(slot);
                 self.copy_value(dst, v);
@@ -44224,7 +44492,7 @@ impl<'a> Lower<'a> {
             h_stack_store_attr as *const () as usize
         };
         let recv = self.slot_addr(self.depth - 1);
-        let in_line = self.field_store_in_line(pc, recv, at, true);
+        let in_line = self.field_store_in_line(pc, recv, at, true, None);
         let r = self.call(helper, &[code, pcv, at], true).expect("returns");
         let out = self.exit_with(pc, &[], INTERP);
         if self.inlining() {
@@ -44237,13 +44505,14 @@ impl<'a> Lower<'a> {
                 .iadd_imm(at, std::mem::size_of::<Object>() as i64);
             self.setter_store(r, pcv, recv, at, true, out);
         }
+        self.depth -= 2;
+        self.set_last(pc);
+        self.check_released(pc + 1);
+        // (See `store_attr_plain`.)
         if let Some(done) = in_line {
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
         }
-        self.depth -= 2;
-        self.set_last(pc);
-        self.check_released(pc + 1);
     }
 
     /// [`Self::field_store_in_line`]'s replacement of the value at `place`
@@ -44324,6 +44593,7 @@ impl<'a> Lower<'a> {
         recv: Value,
         value: Value,
         release_recv: bool,
+        key: Option<inline::ProofKey>,
     ) -> Option<Block> {
         let l = *self.layout?;
         if cfg!(debug_assertions) || crate::property_site(self.ext, pc) {
@@ -44346,7 +44616,7 @@ impl<'a> Lower<'a> {
         let ptr = self.ptr;
         let helper = self.b.create_block();
         let done = self.b.create_block();
-        let memo = self.field_guards(&l, recv, ver, slots, helper);
+        let memo = self.prove(&l, key, recv, ver, slots, helper);
         let inst = self.b.ins().load(ptr, FLAGS, recv, 8);
         let borrow_at = if slots {
             l.inst_slots_borrow
@@ -44366,7 +44636,8 @@ impl<'a> Lower<'a> {
         let (place, grown) = match memo {
             // The next value of values laid out over the class's names,
             // with room for it, of an instance with no native body.
-            inline::FieldMemo::Split { block, len } if append => {
+            inline::FieldMemo::Split { block } if append => {
+                let len = self.b.ins().uload32(FLAGS, block, l.split_len);
                 // (Already there, from an earlier pass over the same
                 // instances: replaced in place, as a replacing site's.)
                 if !release_recv && !cfg!(debug_assertions) {
@@ -45151,6 +45422,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(run);
         let sig = self.sig(&[self.ptr], Some(types::I32));
         let inst = self.b.ins().call_indirect(sig, entry, &[cst]);
+        self.end_proofs(None);
         let status = self.b.inst_results(inst)[0];
         let r = self
             .call(
@@ -45532,6 +45804,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(run);
         let sig = self.sig(&[self.ptr], Some(types::I32));
         let inst = self.b.ins().call_indirect(sig, entry, &[cst]);
+        self.end_proofs(None);
         let status = self.b.inst_results(inst)[0];
         let r = self
             .call(

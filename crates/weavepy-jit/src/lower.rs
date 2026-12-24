@@ -127,16 +127,66 @@ pub(crate) struct OwnKept {
     pin: u32,
 }
 
-/// The locals assigned straight from a variable a loop refills, or from
-/// another of these: each has a pin of its own as well, after the steps',
-/// refilled where it's assigned.
+/// The most locals that keep a pin for what calls return.
+const MAX_MADE: usize = 8;
+
+/// Whether `op` calls a Python function or class, whose object-lane result
+/// its helper says it pinned fresh.
+fn makes_object(op: TOp) -> bool {
+    matches!(
+        op,
+        TOp::CallPy {
+            ret: JitType::Obj,
+            is_self: false,
+            ..
+        } | TOp::CallPyKw {
+            ret: JitType::Obj,
+            ..
+        }
+    )
+}
+
+/// The locals a loop assigns straight from such a call (`v = V(x, y)`):
+/// each keeps one pin for them, where every result otherwise takes one more
+/// of the table and lives until the activation leaves.
+fn own_made(tfunc: &TFunc) -> Vec<u32> {
+    let mut out = Vec::new();
+    if runtime::pin_copy_helper_addr() == 0 || runtime::pin_settle_helper_addr() == 0 {
+        return out;
+    }
+    let calls = |b: &crate::ir::TBlock| b.stmts.iter().any(|s| makes_object(s.op));
+    if !tfunc.blocks.iter().any(calls) {
+        return out;
+    }
+    let in_loop = crate::engine::blocks_in_loops(tfunc);
+    for (b, _) in tfunc.blocks.iter().zip(in_loop).filter(|(_, l)| *l) {
+        for w in b.stmts.windows(2) {
+            if let TOp::StoreLocal(slot) = w[1].op {
+                if makes_object(w[0].op) && !out.contains(&slot) && out.len() < MAX_MADE {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The locals assigned straight from a variable a loop refills, from a call
+/// in a loop (see [`own_made`]), or from another of these: each has a pin
+/// of its own as well, after the steps', refilled where it's assigned.
 pub(crate) fn own_kept(tfunc: &TFunc) -> Vec<OwnKept> {
     let steps = own_steps(tfunc);
-    let Some(last) = steps.last() else {
-        return Vec::new();
-    };
-    let mut pin = last.pin + 1 + u32::from(last.two);
+    let mut pin = steps.last().map_or(0, |s| s.pin + 1 + u32::from(s.two));
     let mut kept: Vec<OwnKept> = Vec::new();
+    for slot in own_made(tfunc) {
+        if !steps.iter().any(|s| s.var == slot) {
+            kept.push(OwnKept { slot, pin });
+            pin += 1;
+        }
+    }
+    if steps.is_empty() && kept.is_empty() {
+        return kept;
+    }
     loop {
         let before = kept.len();
         for (from, to) in tfunc.blocks.iter().flat_map(|b| {
@@ -326,6 +376,8 @@ struct Lowerer<'a, 'b> {
     /// The values loaded from those (which name their pins whatever the
     /// variables are assigned since).
     own_pins: HashSet<Value>,
+    /// What the call helper just returned in the object lane.
+    made: Option<Value>,
     /// Receivers validated on the way here, by the local that holds
     /// them: the instance's payload pointer and its split values' block
     /// (null on a path that didn't validate), as [`Self::split_field_addr`]
@@ -1444,6 +1496,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             kept_receivers: Vec::new(),
             own_vars: Vec::new(),
             own_pins: HashSet::default(),
+            made: None,
             recv_facts: Vec::new(),
             pending_facts: None,
             facts_kept: false,
@@ -2309,6 +2362,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn emit_stmt(&mut self, stmt: TStmt) {
         let calls = self.b.calls_emitted();
         self.facts_kept = false;
+        if !matches!(stmt.op, TOp::StoreLocal(_)) {
+            self.made = None;
+        }
         self.emit_stmt_inner(stmt);
         let keeps = match stmt.op {
             // (A read's helper stores nothing and runs no code. A store
@@ -2425,6 +2481,43 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.def_var(self.own_vars[to].inst, inst);
         self.b.def_var(self.own_vars[to].class, class);
         self.b.def_var(self.own_vars[to].facts, facts);
+        true
+    }
+
+    /// `slot = v`, for a local with a pin of its own (see [`own_made`]) and
+    /// the result of the call just made: that moves into the local's pin.
+    /// `false`, with nothing done, for any other store.
+    fn store_made(&mut self, slot: u32, v: Value) -> bool {
+        if self.made != Some(v) || runtime::pin_settle_helper_addr() == 0 {
+            return false;
+        }
+        self.made = None;
+        let own = self.own_vars.iter().position(|o| o.slot == slot);
+        let Some((k, pin)) = own.and_then(|k| Some((k, self.own_vars[k].kept?))) else {
+            return false;
+        };
+        // (`a, v = v, V()`: the object `v` had is still to be stored.)
+        if self
+            .vstack
+            .iter()
+            .any(|&(w, _)| w == v || self.own_pins.contains(&w))
+        {
+            return false;
+        }
+        let into = self.b.ins().iconst(types::I64, i64::from(pin));
+        let sig = self.list_helper_sig();
+        let helper = self
+            .b
+            .ins()
+            .iconst(self.ptr_ty, runtime::pin_settle_helper_addr() as i64);
+        let call = self.call_pure(sig, helper, &[self.frame_ptr, v, into]);
+        let new = self.b.inst_results(call)[0];
+        let var = self.vars[slot as usize].expect("managed local");
+        self.def_local(var, new);
+        let none = self.b.ins().iconst(self.ptr_ty, 0);
+        self.b.def_var(self.own_vars[k].inst, none);
+        self.b.def_var(self.own_vars[k].class, none);
+        self.b.def_var(self.own_vars[k].facts, none);
         true
     }
 
@@ -2586,7 +2679,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             TOp::StoreLocal(slot) => {
                 let (v, _) = self.pop();
-                if self.store_kept(slot, v) {
+                if self.store_kept(slot, v) || self.store_made(slot, v) {
                     return;
                 }
                 let v = self.keep_pin(v);
@@ -8105,6 +8198,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .ins()
             .load(Self::cl_ty(ret), trusted, self.frame_ptr, OFF_RET_BITS);
         self.vstack.push((res, ret));
+        self.made = (ret == JitType::Obj).then_some(res);
     }
 
     /// Store the call site's bytecode pc into the frame's `deopt_pc`

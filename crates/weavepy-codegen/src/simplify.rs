@@ -49,7 +49,7 @@ pub(crate) fn simplify(f: &mut Function) {
         v
     };
     crate::fold::fold(f, &mut alias);
-    let nv = f.dfg.values.len();
+    pass_through(f, &mut alias);
     // Identities, and constants to the right.
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -80,6 +80,8 @@ pub(crate) fn simplify(f: &mut Function) {
             }
         }
     }
+    crate::addr::addresses(f, &mut alias);
+    let nv = f.dfg.values.len();
     // Jumps through empty blocks (by the blocks' shapes alone).
     let nb = f.dfg.blocks.len();
     let entry = f.layout[0];
@@ -188,6 +190,49 @@ pub(crate) fn simplify(f: &mut Function) {
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];
             f.dfg.blocks[b.index()].insts.retain(|i| !dead[i.index()]);
+        }
+    }
+    crate::split::split(f, &uses);
+}
+
+/// The parameters of a block that one jump alone enters are what that jump
+/// passes (what folding a branch away leaves behind).
+fn pass_through(f: &mut Function, alias: &mut [Value]) {
+    let mut entered = vec![0u32; f.dfg.blocks.len()];
+    let mut any = false;
+    for &b in &f.layout {
+        if let Some(&last) = f.dfg.blocks[b.index()].insts.last() {
+            crate::liveness::successors(f, last, |s| entered[s.index()] += 1);
+            any |= matches!(&f.dfg.insts[last.index()].op, Op::Jump(e) if e.args.0 != e.args.1);
+        }
+    }
+    if !any {
+        return;
+    }
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(&last) = f.dfg.blocks[b.index()].insts.last() else {
+            continue;
+        };
+        let Op::Jump(e) = f.dfg.insts[last.index()].op else {
+            continue;
+        };
+        if e.args.0 == e.args.1 || entered[e.block.index()] != 1 || e.block == b {
+            continue;
+        }
+        let params = std::mem::take(&mut f.dfg.blocks[e.block.index()].params);
+        for (k, p) in params.into_iter().enumerate() {
+            let mut v = f.dfg.pool[e.args.0 as usize + k];
+            while alias[v.index()] != v {
+                v = alias[v.index()];
+            }
+            // (A cycle of such blocks is unreachable.)
+            if v != p {
+                alias[p.index()] = v;
+            }
+        }
+        if let Op::Jump(e) = &mut f.dfg.insts[last.index()].op {
+            e.args = (0, 0);
         }
     }
 }

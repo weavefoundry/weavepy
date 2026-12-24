@@ -675,6 +675,63 @@ impl SplitValues {
         self.block = Some(h);
     }
 
+    /// Where the values lie, how many there are and how many fit, when they
+    /// are laid out over the shared names at `keys`.
+    #[inline(always)]
+    pub(crate) fn parts_over(&self, keys: usize) -> Option<(*mut Object, usize, usize)> {
+        let h = self.block?.as_ptr();
+        // SAFETY: the block is live while owned.
+        unsafe {
+            ((*h).keys as usize == keys)
+                .then(|| (Self::values_ptr(h), (*h).len as usize, (*h).cap as usize))
+        }
+    }
+
+    /// Where the values of a block that exists lie.
+    ///
+    /// # Safety
+    ///
+    /// There is a block.
+    #[inline(always)]
+    pub(crate) unsafe fn values_place(&self) -> *mut Object {
+        // SAFETY: the caller's contract.
+        unsafe { Self::values_ptr(self.block.unwrap_unchecked().as_ptr()) }
+    }
+
+    /// Count the first `n` values of the block as set.
+    ///
+    /// # Safety
+    ///
+    /// There is a block of that room, and those values are initialized
+    /// (with fewer than before, the caller owns the rest).
+    #[inline(always)]
+    pub(crate) unsafe fn set_len(&mut self, n: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { (*self.block.unwrap_unchecked().as_ptr()).len = n as u32 };
+    }
+
+    /// Give values with none set, those of a fresh or recycled instance, a
+    /// block of `cap` places at least over the names `keys`.
+    pub(crate) fn lay_over(&mut self, keys: impl FnOnce() -> Rc<SharedKeys>, cap: usize) {
+        if let Some(b) = self.block {
+            // SAFETY: the block is live while owned; one that is freed
+            // owns nothing else (no values, no names).
+            unsafe {
+                let h = b.as_ptr();
+                if (*h).len != 0 || !(*h).keys.is_null() {
+                    return;
+                }
+                if (*h).cap as usize >= cap {
+                    (*h).keys = Rc::into_raw(keys());
+                    return;
+                }
+                std::alloc::dealloc(h.cast(), Self::layout((*h).cap as usize));
+                self.block = None;
+            }
+        }
+        self.reserve_new(keys, cap);
+    }
+
     /// Lay `n` values down as the first `n` of values over `keys` (a
     /// fresh instance's constructor stores, in its names' order), taking
     /// value `k` from `value(k)` once each; a block without names adopts

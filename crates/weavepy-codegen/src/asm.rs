@@ -23,6 +23,15 @@ pub(crate) enum Opnd {
     I(i64),
 }
 
+/// An operand in memory.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Mem {
+    /// A register's address plus an offset.
+    At(Reg, i32),
+    /// An absolute address, which [`Asm::reaches`].
+    Abs(u64),
+}
+
 /// A branch condition on integer flags.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Cond {
@@ -72,6 +81,17 @@ impl Cond {
             Cond::Ule => Cond::Ugt,
             Cond::O => Cond::No,
             Cond::No => Cond::O,
+        }
+    }
+
+    /// The same comparison of the operands as unsigned.
+    pub(crate) fn unsigned(self) -> Cond {
+        match self {
+            Cond::Slt => Cond::Ult,
+            Cond::Sge => Cond::Uge,
+            Cond::Sgt => Cond::Ugt,
+            Cond::Sle => Cond::Ule,
+            c => c,
         }
     }
 
@@ -227,6 +247,12 @@ pub(crate) trait Asm {
     /// `[base + off] += imm` (8 bytes; `imm` fits 32 bits).
     fn add_mem(&mut self, _base: Reg, _off: i32, _imm: i64) {
         unreachable!("no in-place adds on this target");
+    }
+    /// Whether `cmp_mem` compares memory in place.
+    const CMP_MEM: bool = false;
+    /// Set flags from the `bytes` at `m` less `b`, at that width.
+    fn cmp_mem(&mut self, _bytes: u8, _m: Mem, _b: Opnd) {
+        unreachable!("no compares with memory on this target");
     }
     /// Load from `addr`, which [`Self::reaches`], as `load` does.
     fn load_abs(&mut self, _bytes: u8, _ext: Ext, _ty: Type, _dst: Reg, _addr: u64) {

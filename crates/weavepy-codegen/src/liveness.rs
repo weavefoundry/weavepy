@@ -143,19 +143,24 @@ pub(crate) fn analyze(func: &Function) -> Analysis {
     // path), whose code would otherwise sit between a loop's hot blocks.
     let mut edges = vec![0u32; nblocks];
     let mut by_brif = vec![0u32; nblocks];
+    let mut by_jump = vec![0u32; nblocks];
     for &b in &func.layout {
         if let Some(&last) = dfg.blocks[b.index()].insts.last() {
             let brif = matches!(dfg.insts[last.index()].op, Op::Brif(..));
+            let jump = matches!(dfg.insts[last.index()].op, Op::Jump(..));
             successors(func, last, |s| {
                 edges[s.index()] += 1;
                 by_brif[s.index()] += u32::from(brif);
+                by_jump[s.index()] += u32::from(jump);
             });
         }
     }
     let cold = |b: Block| {
         let bd = &dfg.blocks[b.index()];
         b != entry
-            && (bd.cold
+            // (A slow path that one block always goes on to is no colder than
+            // that block: the branch that chose it folded away.)
+            && ((bd.cold && !(edges[b.index()] == 1 && by_jump[b.index()] == 1))
                 || (edges[b.index()] == 1
                     && by_brif[b.index()] == 1
                     && bd.insts.len() > 1

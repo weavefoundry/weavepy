@@ -97,6 +97,69 @@ const FLOAT_CCS: [FloatCC; 14] = [
     FloatCC::Unordered,
 ];
 
+/// Memory at a fixed address, which the code may address from itself.
+static FIXED: [u64; 4] = [0, 0x8000_0001_ffff_fff0, 7, 0xff00_0080_7fff_ffff];
+
+/// A run of guards joined by `|`, many of them on loaded values, as the
+/// frame JIT makes them.
+fn guards(rng: &mut Rng, b: &mut FunctionBuilder<'_>, ints: &[Value], mem: Value) -> Value {
+    let n = 1 + rng.below(5);
+    let either = rng.below(3) != 0;
+    let mut all: Option<Value> = None;
+    for _ in 0..n {
+        let (base, off) = if rng.below(4) == 0 {
+            let at = b.ins().iconst(types::I64, FIXED.as_ptr() as i64);
+            (at, 8 * rng.below(4) as i32)
+        } else {
+            (mem, 8 * rng.below(MEM / 8 - 1) as i32)
+        };
+        let v = match rng.below(8) {
+            0 | 1 => b.ins().load(types::I64, F, base, off),
+            2 => b
+                .ins()
+                .uload8(types::I64, F, base, off + rng.below(8) as i32),
+            3 => b.ins().uload8(types::I32, F, base, off),
+            4 => b.ins().uload32(F, base, off),
+            5 => b.ins().sload32(F, base, off + 4),
+            6 => b.ins().load(types::I32, F, base, off),
+            _ => rng.pick(ints),
+        };
+        let ty = b.func.dfg.value_type(v);
+        let cc = rng.pick(&INT_CCS);
+        let c = match rng.below(6) {
+            0 | 1 => b.ins().icmp_imm(cc, v, rng.next() as i64 >> rng.below(64)),
+            2 => b.ins().icmp_imm(cc, v, rng.below(300) as i64 - 20),
+            3 if ty == types::I64 => {
+                let x = rng.pick(ints);
+                if rng.below(2) == 0 {
+                    b.ins().icmp(cc, v, x)
+                } else {
+                    b.ins().icmp(cc, x, v)
+                }
+            }
+            4 => {
+                let k = b.ins().iconst(ty, rng.next() as i64 >> rng.below(64));
+                b.ins().icmp(cc, v, k)
+            }
+            5 if ty == types::I64 => {
+                let z = b.ins().load(types::I64, F, mem, 8);
+                let t = b.ins().bor(v, z);
+                b.ins().icmp_imm(IntCC::NotEqual, t, 0)
+            }
+            _ => b.ins().icmp_imm(IntCC::Equal, v, 0),
+        };
+        if rng.below(12) == 0 {
+            b.ins().store(F, ints[0], mem, 16);
+        }
+        all = Some(match all {
+            Some(x) if either => b.ins().bor(x, c),
+            Some(x) => b.ins().band(x, c),
+            None => c,
+        });
+    }
+    all.unwrap()
+}
+
 /// Generate a random function of `(a, b, mem) -> i64`.
 fn generate(seed: u64) -> Function {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
@@ -406,10 +469,10 @@ fn generate(seed: u64) -> Function {
                 _ => {
                     let x = rng.pick(&ints);
                     let y = rng.pick(&ints);
-                    let c = if rng.below(2) == 0 {
-                        b.ins().icmp(rng.pick(&INT_CCS), x, y)
-                    } else {
-                        x
+                    let c = match rng.below(4) {
+                        0 | 1 => guards(&mut rng, &mut b, &ints, mem),
+                        2 => b.ins().icmp(rng.pick(&INT_CCS), x, y),
+                        _ => x,
                     };
                     let (b1, a1) = edge(&mut rng, t1);
                     let (b2, a2) = edge(&mut rng, t2);
@@ -484,9 +547,17 @@ fn interpret(f: &Function, args: &[i64], mem: &mut [u8; MEM]) -> i64 {
                 Op::Iconst(i) => Some(*i),
                 Op::Fconst(b) => Some(*b as i64),
                 Op::Load { bytes, ext, off } => {
-                    let at = (arg(0) - mem.as_ptr() as i64 + i64::from(*off)) as usize;
+                    let from = arg(0).wrapping_add(i64::from(*off));
+                    let n = *bytes as usize;
                     let mut raw = [0u8; 8];
-                    raw[..*bytes as usize].copy_from_slice(&mem[at..at + *bytes as usize]);
+                    let fixed = from.wrapping_sub(FIXED.as_ptr() as i64) as usize;
+                    if fixed <= 32 - n {
+                        let all: Vec<u8> = FIXED.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        raw[..n].copy_from_slice(&all[fixed..fixed + n]);
+                    } else {
+                        let at = (from - mem.as_ptr() as i64) as usize;
+                        raw[..n].copy_from_slice(&mem[at..at + n]);
+                    }
                     let u = u64::from_le_bytes(raw);
                     let x = match (bytes, ext) {
                         (8, _) => u as i64,

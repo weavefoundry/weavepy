@@ -11567,6 +11567,38 @@ branch and pull request.
     a nested function that updates a cell 1,445 where it took 2,510 (1,551).
   - `types.FunctionType(code, globals, closure=cells)` keeps the tuple it's
     given and reports a wrong one as CPython does.
+  - Batch 144 (2026-12-23) is about making objects, and about not asking the
+    same question twice. Instructions are an iteration, in the container,
+    with CPython 3.14's in parentheses.
+  - A class whose `__init__` only stores its arguments, constants, and
+    defaults has its instances made by copying them into place: the first
+    call shows which field each goes to, and later ones run no `__init__`.
+    The checks around a construction are made once while nothing changes.
+    An instance that dies leaves its allocation, laid out, for the class's
+    next one.
+  - A loop's variable that a call assigns (`v = V(x, y)`) keeps one entry of
+    the activation's table of references, so the object it held goes at the
+    next assignment, as CPython lets it go, where up to 512 of them waited.
+    `v = V(1.0, 2.0, 3.0)` takes 518 where it took 1,362 (1,365), the same
+    with `__slots__` 523 where it took 1,367 (1,454), a method that returns
+    a new object 821 where it took 1,709 (2,160), and `a = a + b` over an
+    `__add__` that does 817 where it took 1,591 (2,415).
+  - Compiled code remembers what it has checked. A second read of a field,
+    or a second method call, through a variable that nothing has rebound
+    checks the object's class no more, and a run of guards is a compare and
+    a jump each, against memory. A method that reads several fields takes
+    1,097 where it took 1,331 (1,858), one that updates them 466 where it
+    took 677 (1,206), and one that searches a list 245 where it took 473
+    (1,021).
+  - More of a function's callees run in line, by how much code they come to
+    and not only how many there are.
+  - In the suite, `raytrace` takes 0.60 of the instructions it took, `go`
+    0.72, `chaos` 0.75, `mini_interpreter` 0.83, and `unpack_sequence` 0.89.
+    Compiling takes less time too, so a short run of the CI fixture `nbody`
+    takes 0.87 of the merge base's time.
+  - An old fault is fixed: a variable that a comprehension's own variable
+    hides, and that nothing had assigned yet, read as assigned after the
+    comprehension in compiled code, where it's an `UnboundLocalError`.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

@@ -658,6 +658,23 @@ pub(crate) fn pin_copy_helper_addr() -> usize {
     PIN_COPY_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
+static PIN_SETTLE_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide pin settling helper, of [`PinCopyHelper`]'s
+/// shape: `pin`, the result of the call just made, moves into the pin
+/// `into` that the local it's stored in keeps, when the call pinned it
+/// fresh, and what that held is let go of. Answers the pin that holds the
+/// value then: `into`, or `pin` when it stays. Without one, no local keeps
+/// a pin for the results of calls.
+pub fn register_pin_settle_helper(settle: PinCopyHelper) {
+    PIN_SETTLE_HELPER.store(settle as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn pin_settle_helper_addr() -> usize {
+    PIN_SETTLE_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// RFC 0071 WS6 — the embedder's pinned-`str` equality helper. Both
 /// operands are pin-table indices; identical pins and pointer-equal
 /// payloads answer before any content compare. Returns `0` (unequal),

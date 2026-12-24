@@ -79,6 +79,7 @@ mod leaf_plan;
 pub mod linejump;
 pub mod malloc_stats;
 pub mod object;
+mod park;
 pub mod proc_init;
 mod ptrmap;
 pub mod py_errno;
@@ -2949,7 +2950,16 @@ impl Interpreter {
                     drop(i);
                 }
             }
-            // Likewise a dead instance's (see `PyInstance::try_recycle`).
+            // Likewise a dead instance's (see `park::park` and
+            // `PyInstance::try_recycle`).
+            Object::Instance(i)
+                if Rc::strong_count(&i) == 1
+                    // SAFETY: `i` is the last reference, taken over on
+                    // `true`.
+                    && unsafe { crate::park::park(Rc::as_ptr(&i)) } =>
+            {
+                std::mem::forget(i);
+            }
             Object::Instance(i) if Rc::strong_count(&i) == 1 && i.dies_by_plain_drop() => {
                 PyInstance::try_recycle(i);
             }
@@ -25572,6 +25582,26 @@ impl Interpreter {
         depth_cell: *const std::cell::Cell<usize>,
     ) -> bool {
         let args = self_slot + 1;
+        if !prove {
+            // SAFETY: the operands are on the stack: an answer has taken
+            // the arguments, and what is left of the call is released once.
+            unsafe {
+                let base = frame.stack.as_mut_ptr();
+                if let Some(inst) = self.quick_construct(ty, base.add(args), argc, depth_cell) {
+                    frame.stack.set_len(callee_slot);
+                    for k in callee_slot..args {
+                        let o = base.add(k).read();
+                        if !matches!(o, Object::Unbound) {
+                            self.release(o);
+                        }
+                    }
+                    frame.stack.push(inst);
+                    return true;
+                }
+            }
+            // (Then the next call of the class is quick.)
+            Self::learn_quick_init(ty, plan, init, code, argc, missing);
+        }
         // An argument the stores leave that this release would free goes
         // by the general call: its finalizer (or weak reference callback)
         // runs at the `__init__` frame's exit there, a safe point this
@@ -25744,6 +25774,7 @@ impl Interpreter {
             return None;
         }
         let missing = Self::missing_defaults(init, init_code, argc + 1)?;
+        Self::learn_quick_init(ty, &plan, init, init_code, argc, missing);
         if let Some(shape) = code_store_init(init_code).filter(|s| s.straight && argc <= 8) {
             let mut args = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
             for (k, place) in args[..argc].iter_mut().enumerate() {
@@ -46120,7 +46151,7 @@ impl Interpreter {
     }
 
     #[inline]
-    fn plain_metaclass(cls: &TypeObject) -> bool {
+    pub(crate) fn plain_metaclass(cls: &TypeObject) -> bool {
         // SAFETY: GIL-serialized raw read (the burst is off in
         // free-threaded mode); the reference does not outlive the compare.
         unsafe { (*cls.metaclass.as_ptr()).as_ref() }
@@ -113815,6 +113846,65 @@ pub(crate) struct StoreInit {
     pub(crate) straight: bool,
     /// Whether they take them in the parameters' order, too.
     in_order: bool,
+}
+
+/// What a call of a class with `argc` arguments and `missing` defaults puts
+/// where in a new instance, as `plan` proved of its store-only `__init__`
+/// `init` (of code `code`): each argument's field, the fields left with
+/// their values, and the number of fields those cover (see
+/// [`park::ClassPark::learn`]). `None` for an `__init__` that stores an
+/// argument twice or not at all, or makes an object.
+#[allow(clippy::type_complexity)]
+pub(crate) fn quick_init_fields(
+    plan: &types::InstancePlan,
+    init: &object::PyFunction,
+    code: &CodeObject,
+    argc: usize,
+    missing: usize,
+) -> Option<(Vec<u8>, Vec<(u8, Object)>, usize)> {
+    let shape = code_store_init(code)?;
+    let n = shape.stores.len();
+    if plan.store_init.load(std::sync::atomic::Ordering::Relaxed) != 1
+        || n == 0
+        || code.kwonly_count != 0
+        || argc > park::FIELDS
+        || argc + missing + 1 != code.arg_count as usize
+        || missing > init.defaults.len()
+        || shape.uses[0] != 0
+        || shape.uses[1..=argc].iter().any(|&u| u != 1)
+    {
+        return None;
+    }
+    // (Proved for a class that lays its members out, the plan has their
+    // positions; any other instance's stores fill its values in order.)
+    let members = plan.slot_members.get();
+    if members.is_some_and(|m| m.len() != n) {
+        return None;
+    }
+    let defaults = &init.defaults[init.defaults.len() - missing..];
+    let consts = code_vm_ext(code).map_or(&[][..], |e| &e.objects[..]);
+    let mut dest = vec![0u8; argc];
+    let mut rest = Vec::new();
+    let mut fields = 0;
+    for (k, &(_, src)) in shape.stores.iter().enumerate() {
+        let at = members.map_or(k as u8, |m| m[k]);
+        fields = fields.max(usize::from(at) + 1);
+        let value = match src {
+            StoreSrc::Param(j) if (j as usize) <= argc => {
+                dest[j as usize - 1] = at;
+                continue;
+            }
+            StoreSrc::Param(j) => defaults[j as usize - argc - 1].clone(),
+            StoreSrc::Const(c) => consts.get(c as usize)?.clone(),
+            StoreSrc::Int(v) => Object::Int(v),
+            StoreSrc::NewList | StoreSrc::NewDict | StoreSrc::ParamOr { .. } => return None,
+        };
+        if !value.is_gc_atomic() {
+            return None;
+        }
+        rest.push((at, value));
+    }
+    Some((dest, rest, fields))
 }
 
 /// Whether `stores` take the parameters after `self` once each, by their
