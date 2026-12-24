@@ -11519,6 +11519,36 @@ branch and pull request.
     `resource.RLIM_INFINITY` was 2**63 - 1, where it's -1, and
     `setrlimit()` refused -1; `sys._get_cpu_count_config()` was missing.
     And the build without the `jit` feature didn't compile.
+  - Batch 142 (2026-12-23) is about loops over lists of objects, the
+    commonest loop in object-oriented programs. Instructions are an item, in
+    the container, with CPython 3.14's in parentheses.
+  - The optimizing compiler left such loops to the general one: each item
+    took one more entry of the activation's table of references, held until
+    the activation ended. Now a loop keeps one entry and refills it in line,
+    and what it knows of an item's class holds for the next item of that
+    class. A loop that calls a method that adds to a field takes 94
+    instructions an item where it took 233 (297), a method given an argument
+    115 where it took 351 (849), two method calls 181 where it took 550
+    (1,178), `for i, t in enumerate(xs)` 88 where it took 335 (539), and
+    `for p, q in zip(xs, ys)` 200 where it took 478 (570).
+  - `for p in self.items` is one of these loops too, and so is a store to
+    the item's field. `p.x += self.dt * p.v; self.t += p.x` takes 179
+    where it took 632 (785).
+  - A method in line may return through `and`, `or`, or a conditional
+    expression: `a.x < b.x and a.y > b.y` of two items takes 197 where it
+    took 383 (770).
+  - `if t.x > best.x: best = t` and `a is not b` run in line as well: the
+    largest of 50 items in random order takes 126 where it took 234 (249),
+    and a loop over every pair 146 where it took 294 (412). An item kept in
+    another variable has an entry of its own there, refilled the same way,
+    so `last = t` on each turn takes 150 where it took 201 (341).
+  - A small function that takes objects, reads or sets their fields, and
+    returns runs in the loop that calls it, as methods do: `scaled(p, 2.0)`
+    takes 139 where it took 325 (637).
+  - A field's, an item's, or a call's string compared with a constant or a
+    variable is read where it lies: `if t.name == "n3"` takes 170 where it
+    took 253 (219).
+  - The CI fixture `richards` takes half the time it took.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

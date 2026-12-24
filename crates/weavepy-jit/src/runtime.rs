@@ -288,6 +288,10 @@ pub struct ObjLayout {
     pub hot_gates: usize,
     pub recursion_limit: usize,
     pub ctx_depth_cell: i32,
+    /// An instance value's payload pointer → its strong count (a word).
+    pub inst_strong: i32,
+    /// The byte that is nonzero while counts need atomic updates.
+    pub counts_shared: usize,
     /// An instance value's payload pointer → its member slots' borrow
     /// counter (`i32`) and their storage word. While the slots are laid
     /// out over a class's names, the word's low three bits are clear and
@@ -612,8 +616,13 @@ pub(crate) fn cell_set_helper_addr() -> usize {
 /// - any other value — deopt at the header pc (element-shape
 ///   surprise, pin miss, or pin-cap pressure).
 ///
+/// `own` is the pin the loop keeps for its elements (see
+/// [`crate::lower::own_steps`]), which an object element is put in, or
+/// `-1` for a step without one, whose object gets a pin of its own.
+///
 /// Never runs Python code; same safety contract as [`ListGetHelper`].
-pub type ListNextHelper = unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, idx: i64) -> i64;
+pub type ListNextHelper =
+    unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, idx: i64, own: i64) -> i64;
 
 static LIST_NEXT_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -627,6 +636,26 @@ pub fn register_list_next_helper(next: ListNextHelper) {
 #[must_use]
 pub(crate) fn list_next_helper_addr() -> usize {
     LIST_NEXT_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The embedder's *pin copy* helper: another pin for what the pin `pin`
+/// holds, a loop's own (see [`crate::lower::own_steps`]) that its next
+/// step refills (`-1`, `None`, stays); `into`, one of a local's own, when
+/// it isn't negative. Never fails, and never runs Python
+/// code; same safety contract as [`ListGetHelper`].
+pub type PinCopyHelper = unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, into: i64) -> i64;
+
+static PIN_COPY_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide pin copy helper. Without one, no loop keeps
+/// a pin of its own.
+pub fn register_pin_copy_helper(copy: PinCopyHelper) {
+    PIN_COPY_HELPER.store(copy as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn pin_copy_helper_addr() -> usize {
+    PIN_COPY_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// RFC 0071 WS6 — the embedder's pinned-`str` equality helper. Both

@@ -264,12 +264,13 @@ pub struct Probes<'a> {
     /// an operation of the object lane counts as a dynamic Python call
     /// (see [`TFunc::py_dyn_calls`]).
     pub py_operator: &'a mut dyn FnMut(u32) -> bool,
-    /// The scalar lane a call of callee `token` returns when it's passed
-    /// scalars of these lanes and nothing else, for a callee whose body
-    /// runs in line at such a call (see
+    /// The lane a call of callee `token` at this pc returns when it's
+    /// passed these arguments, scalars and instances alone, for a callee
+    /// whose body runs in line at such a call (see
     /// [`crate::InlineMethod::of_function`]): the site types by what it
-    /// passes, not by what the callee was compiled for.
-    pub call_ret: &'a mut dyn FnMut(u32, &[JitType]) -> Option<JitType>,
+    /// passes, not by what the callee was compiled for. (A scalar lane, or
+    /// the object lane for `None`.)
+    pub call_ret: &'a mut dyn FnMut(u32, u32, &[CallArg]) -> Option<JitType>,
     /// The observed lane of local `slot` in the requesting activation,
     /// graded like [`Self::param`] (scalars, `str`, `bytes`, and the
     /// object lane; lists and dicts stay `None` for their use-site
@@ -695,7 +696,7 @@ pub fn analyze_with_probes(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
-        call_ret: &mut |_, _| None,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -733,7 +734,7 @@ pub fn analyze_for_ret(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
-        call_ret: &mut |_, _| None,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -2085,6 +2086,7 @@ fn analyze_once(
         .filter(|&s| local_types[s as usize].is_some() && !livein_vec.contains(&s))
         .collect();
     Ok(TFunc {
+        leaves_in_line: false,
         n_locals,
         local_types,
         livein_locals: livein_vec,
@@ -4099,11 +4101,13 @@ struct CtorState {
     /// slot-keyed live-value probes, which are equally insensitive to
     /// dataflow rebinding. Consulted only when the live probe finds
     /// no value; the exemplar fingerprint re-validates per access.
-    elems: HashMap<u32, u32>,
+    /// The list may be one an attribute chain off the local reaches
+    /// (`for p in self.parts`).
+    elems: HashMap<u32, (u32, Option<u32>)>,
     /// Synthetic seq slot → the source *local* its `GET_ITER`
     /// captured (when the iterable was a direct local load), so the
     /// loop header can bind the loop variable's element provenance.
-    iter_src: HashMap<u32, u32>,
+    iter_src: HashMap<u32, (u32, Option<u32>)>,
     /// Synthetic seq slot → the kind of container the loop steps, when it
     /// isn't a list (the slot then rides the object lane).
     buf_iter: HashMap<u32, BufKind>,
@@ -4137,7 +4141,7 @@ impl CtorState {
         // the `elems` field doc.
         if let Some(k) = v.elem_of {
             if k != slot {
-                self.elems.entry(slot).or_insert(k);
+                self.elems.entry(slot).or_insert((k, None));
             }
         }
     }
@@ -4145,8 +4149,11 @@ impl CtorState {
     /// RFC 0073 WS1 (element residue) — the list local an
     /// element-derived receiver slot roots at, for the exemplar-probe
     /// fallback.
-    fn elem_root(&self, slot: u32) -> Option<u32> {
-        self.elems.get(&slot).copied()
+    fn elem_root(&self, slot: u32, paths: &PathArena) -> Option<(u32, Vec<String>)> {
+        let &(root, path) = self.elems.get(&slot)?;
+        let mut names = paths.names(path);
+        names.push(ELEM_SENTINEL.to_owned());
+        Some((root, names))
     }
 
     /// The attribute-probe fallback (RFC 0073 WS1): resolve `name`
@@ -4386,19 +4393,49 @@ fn kw_call_names(code: &CodeObject, cidx: u32) -> Vec<&str> {
         .collect()
 }
 
-/// What a call of `mark`'s callee passing `lanes` returns, when its body
-/// runs in line there (see [`Probes::call_ret`]).
-fn in_line_ret(mark: &CalleeMark, lanes: &[JitType], probes: &mut Probes<'_>) -> Option<JitType> {
-    let scalar = |t: &JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
-    if mark.kind != MarkKind::Py
-        || mark.ctor
-        || mark.is_self
-        || lanes.is_empty()
-        || !lanes.iter().all(scalar)
-    {
+/// An argument of a call (see [`Probes::call_ret`]): its lane, and for an
+/// object the local it comes from and the attributes (or the item, see
+/// [`ELEM_SENTINEL`]) that lead to it.
+#[derive(Clone, Debug)]
+pub struct CallArg {
+    pub lane: JitType,
+    pub from: Option<(u32, Vec<String>)>,
+}
+
+/// What a call of `mark`'s callee at `pc` passing `args` (each its lane,
+/// source and path) returns, when its body runs in line there (see
+/// [`Probes::call_ret`]).
+fn in_line_ret(
+    mark: &CalleeMark,
+    pc: u32,
+    args: &[(JitType, Option<u32>, Option<u32>)],
+    ctor: &CtorState,
+    probes: &mut Probes<'_>,
+) -> Option<JitType> {
+    if mark.kind != MarkKind::Py || mark.ctor || mark.is_self || args.is_empty() {
         return None;
     }
-    (probes.call_ret)(mark.token, lanes)
+    let args: Vec<CallArg> = args
+        .iter()
+        .map(|&(lane, src, path)| {
+            let from = match lane {
+                JitType::Int | JitType::Float | JitType::Bool => None,
+                JitType::Obj => {
+                    let (slot, path) = obj_recv_ref(lane, src, path, probes.paths)?;
+                    // (A loop's variable stands for an item of its list,
+                    // which it may not be bound to yet.)
+                    let item = path
+                        .is_none()
+                        .then(|| ctor.elem_root(slot, probes.paths))
+                        .flatten();
+                    Some(item.unwrap_or_else(|| (slot, probes.paths.names(path))))
+                }
+                _ => return None,
+            };
+            Some(CallArg { lane, from })
+        })
+        .collect::<Option<_>>()?;
+    (probes.call_ret)(mark.token, pc, &args)
 }
 
 /// RFC 0073 WS5 — resolve a `CALL_KW` site's keyword permutation
@@ -4657,7 +4694,7 @@ fn infer_block(
                     let var = ad.var_slots[k as usize];
                     if elem == JitType::Obj {
                         if let Some(&src) = ctor.iter_src.get(&slot) {
-                            if src != var {
+                            if src.0 != var {
                                 ctor.elems.entry(var).or_insert(src);
                             }
                         }
@@ -4713,7 +4750,7 @@ fn infer_block(
                         // probe fallback.
                         if elem == JitType::Obj {
                             if let Some(&src) = ctor.iter_src.get(&seq_slot) {
-                                if src != var {
+                                if src.0 != var {
                                     ctor.elems.entry(var).or_insert(src);
                                 }
                             }
@@ -5121,7 +5158,7 @@ fn step_abstract(
                         };
                         JitType::list_of(elem).ok_or(other)?
                     };
-                    if let Some(src) = v.src {
+                    if let Some(src) = list_source(&v, probes.paths) {
                         ctor.iter_src.entry(slot).or_insert(src);
                     }
                     set_local(local_types, slot, lane, changed)?;
@@ -5320,7 +5357,7 @@ fn step_abstract(
             // RFC 0073 WS1 (element residue) — remember which local
             // the captured list came from, so the loop header can
             // bind the loop variable's element provenance.
-            if let Some(src) = v.src {
+            if let Some(src) = list_source(&v, probes.paths) {
                 ctor.iter_src.entry(seq_slot).or_insert(src);
             }
             set_local(local_types, seq_slot, lane, changed)?;
@@ -5808,8 +5845,8 @@ fn step_abstract(
                         if path.is_some() {
                             return None;
                         }
-                        let root = ctor.elem_root(slot)?;
-                        (probes.method)(root, &[ELEM_SENTINEL.to_owned()], name)
+                        let (root, names) = ctor.elem_root(slot, probes.paths)?;
+                        (probes.method)(root, &names, name)
                     });
                     if let Some(res) = res {
                         if path.is_none() {
@@ -6094,11 +6131,11 @@ fn step_abstract(
                 stack.push(SE::known(JitType::Int));
                 return Ok(());
             }
-            let lanes: Vec<JitType> = args.iter().rev().map(|a| a.ty).collect();
+            let passed: Vec<_> = args.iter().rev().map(|a| (a.ty, a.src, a.path)).collect();
             let ret = if mark.is_self {
                 ret_lane
             } else {
-                in_line_ret(&mark, &lanes, probes).or(mark.ret)
+                in_line_ret(&mark, i as u32, &passed, ctor, probes).or(mark.ret)
             };
             let mut res = SE::known(ret.unwrap_or(JitType::Unknown));
             // RFC 0073 WS1 — a burned-in class-constructor call:
@@ -7107,9 +7144,10 @@ fn infer_load_attr(
                         // an exemplar element instead. `Unknown`
                         // (store-only new-key) is no evidence for a
                         // load.
-                        let root = ctor.elem_root(slot)?;
-                        (probes.attr)(root, &[ELEM_SENTINEL.to_owned()], name, false)
+                        let (root, names) = ctor.elem_root(slot, probes.paths)?;
+                        (probes.attr)(root, &names, name, false)
                             .filter(|&l| l != JitType::Unknown)
+                            .map(|l| loaded_lane(code, i, l))
                     })
             } else {
                 None
@@ -7139,7 +7177,7 @@ fn infer_load_attr(
     // RFC 0071 WS3 — an object-lane result extends the provenance
     // chain, so a later access through it can be probed (a chain past
     // the depth cap simply carries no provenance).
-    let out_path = if lane == JitType::Obj {
+    let out_path = if matches!(lane, JitType::Obj | JitType::ListObj) {
         probes.paths.seg(path, slot, name)
     } else {
         None
@@ -7155,10 +7193,47 @@ fn infer_load_attr(
 /// `lane`: a list keeps its own only where a typed access is what uses it
 /// (see [`container_use`]), and is any object elsewhere.
 fn loaded_lane(code: &CodeObject, i: usize, lane: JitType) -> JitType {
-    if lane.is_list() && !container_use(code, i) {
-        JitType::Obj
-    } else {
+    let kept = match lane {
+        // (A list of objects, where a loop steps it: see `iterated`.)
+        JitType::ListObj => iterated(code, i),
+        _ => !lane.is_list() || container_use(code, i),
+    };
+    if kept {
         lane
+    } else {
+        JitType::Obj
+    }
+}
+
+/// Whether a loop steps what the instruction at `i` loads, itself or
+/// through `enumerate`.
+fn iterated(code: &CodeObject, i: usize) -> bool {
+    let ins = &code.instructions;
+    let op = |k: usize| ins.get(k).map(|x| x.op);
+    match op(i + 1) {
+        Some(OpCode::GetIter) => true,
+        Some(OpCode::Call) => {
+            ins[i + 1].arg == 1
+                && op(i + 2) == Some(OpCode::GetIter)
+                && i >= 3
+                && ins[i - 2].op == OpCode::PushNull
+                && ins[i - 3].op == OpCode::LoadGlobal
+                && code
+                    .names
+                    .get(ins[i - 3].arg as usize)
+                    .is_some_and(|n| n == "enumerate")
+        }
+        _ => false,
+    }
+}
+
+/// Where the list `v` that a loop steps comes from: a local, or the
+/// attribute chain off one that reaches it.
+fn list_source(v: &SE, paths: &PathArena) -> Option<(u32, Option<u32>)> {
+    match (v.path, v.src) {
+        (Some(p), _) => Some((paths.root(p), Some(p))),
+        (None, Some(src)) => Some((src, None)),
+        (None, None) => None,
     }
 }
 
@@ -8330,7 +8405,15 @@ fn emit_attr_lane(
     store: bool,
     probes: &mut Probes<'_>,
     ctor: &CtorState,
-) -> Result<(JitType, Option<(String, u32)>, Option<u32>, Option<u32>), JitVerdict> {
+) -> Result<
+    (
+        JitType,
+        Option<(String, u32)>,
+        Option<u32>,
+        Option<(u32, Vec<String>)>,
+    ),
+    JitVerdict,
+> {
     match (probes.attr)(slot, names, name, store) {
         Some(l) if l != JitType::Unknown => Ok((l, None, None, None)),
         _ => {
@@ -8354,11 +8437,11 @@ fn emit_attr_lane(
             // the sentinel path so the guard snapshot walks the same
             // way.
             if !store {
-                if let Some(root) = ctor.elem_root(slot) {
-                    if let Some(l) = (probes.attr)(root, &[ELEM_SENTINEL.to_owned()], name, false)
-                        .filter(|&l| l != JitType::Unknown)
+                if let Some((root, names)) = ctor.elem_root(slot, probes.paths) {
+                    if let Some(l) =
+                        (probes.attr)(root, &names, name, false).filter(|&l| l != JitType::Unknown)
                     {
-                        return Ok((l, None, None, Some(root)));
+                        return Ok((l, None, None, Some((root, names))));
                     }
                 }
             }
@@ -9290,13 +9373,12 @@ fn emit_instr(
             // site roots its probe path at the source *list* local
             // via the sentinel, so the guard snapshot walks the same
             // element the emission probe did.
-            let (site_slot, site_path) = match elem_site {
-                Some(root) => (root, vec![ELEM_SENTINEL.to_owned()]),
-                None => (slot, names),
-            };
+            let var = elem_site.is_some().then_some(slot);
+            let (site_slot, site_path) = elem_site.unwrap_or((slot, names));
             attr_sites.push(AttrSiteMeta {
                 slot: site_slot,
                 path: site_path,
+                var,
                 name: name.to_owned(),
                 lane,
                 store: false,
@@ -9435,7 +9517,7 @@ fn emit_instr(
                 && (probes.local)(slot).is_none()
                 && (probes.list)(slot).is_none()
                 && (probes.dict)(slot).is_none()
-                && ctor.elem_root(slot).is_none()
+                && ctor.elem_root(slot, probes.paths).is_none()
             {
                 return Err(JitVerdict::ProbeMiss(
                     "method of a local the entry hasn't bound",
@@ -9458,8 +9540,8 @@ fn emit_instr(
                     if path.is_some() {
                         return None;
                     }
-                    let root = ctor.elem_root(slot)?;
-                    let res = (probes.method)(root, &[ELEM_SENTINEL.to_owned()], name)?;
+                    let (root, names) = ctor.elem_root(slot, probes.paths)?;
+                    let res = (probes.method)(root, &names, name)?;
                     site_slot = root;
                     Some(res)
                 });
@@ -9534,13 +9616,12 @@ fn emit_instr(
             let site = attr_sites.len() as u32;
             // RFC 0073 WS1 (element residue) — see the `LOAD_ATTR`
             // arm: exemplar-resolved sites burn the sentinel path.
-            let (site_slot, site_path) = match elem_site {
-                Some(root) => (root, vec![ELEM_SENTINEL.to_owned()]),
-                None => (slot, names),
-            };
+            let var = elem_site.is_some().then_some(slot);
+            let (site_slot, site_path) = elem_site.unwrap_or((slot, names));
             attr_sites.push(AttrSiteMeta {
                 slot: site_slot,
                 path: site_path,
+                var,
                 name: name.to_owned(),
                 lane,
                 store: false,
@@ -9597,10 +9678,12 @@ fn emit_instr(
             // neither path has a stack effect the inference pass
             // could disagree on.
             let mut burned: Option<(u32, Vec<String>, JitType, Option<(String, u32)>, bool)> = None;
+            let mut var = None;
             if recv.ty == JitType::Obj {
                 if let Some((slot, path)) = obj_recv_ref(recv.ty, recv.src, recv.path, probes.paths)
                 {
-                    let names = probes.paths.names(path);
+                    let mut names = probes.paths.names(path);
+                    let mut slot = slot;
                     // A probe *miss* (no live value) falls back to the
                     // constructor-shape resolution; a probe returning
                     // `Unknown` is the distinct new-key shape below.
@@ -9617,6 +9700,17 @@ fn emit_instr(
                                     return Err(JitVerdict::TypeUnknown)
                                 }
                                 Some((cls, idx, l)) => Some((l, Some((cls, idx)))),
+                                // An item of a list, as for a load: a
+                                // field it has already.
+                                None if path.is_none() => {
+                                    ctor.elem_root(slot, probes.paths).and_then(|(root, elem)| {
+                                        let l = (probes.attr)(root, &elem, name, true)
+                                            .filter(|&l| l != JitType::Unknown)?;
+                                        var = Some(slot);
+                                        (slot, names) = (root, elem);
+                                        Some((l, None))
+                                    })
+                                }
                                 None => None,
                             }
                         }
@@ -9701,6 +9795,7 @@ fn emit_instr(
             attr_sites.push(AttrSiteMeta {
                 slot,
                 path: names,
+                var,
                 name: name.to_owned(),
                 lane,
                 store: true,
@@ -9727,6 +9822,10 @@ fn emit_instr(
                 return Err(JitVerdict::StackUnderflow);
             }
             let measured = stack.last().copied();
+            let passed: Vec<_> = stack[stack.len() - argc..]
+                .iter()
+                .map(|a| (a.ty, a.src, a.path))
+                .collect();
             let mut arg_tys: Vec<JitType> = Vec::with_capacity(argc);
             for _ in 0..argc {
                 arg_tys.push(pop_val(stack)?);
@@ -10132,8 +10231,10 @@ fn emit_instr(
                     return Err(JitVerdict::UnsupportedOpcode("CALL (pinned argument)"));
                 }
             }
-            let lanes: Vec<JitType> = arg_tys.iter().rev().copied().collect();
-            let in_line = in_line_ret(&mark, &lanes, probes);
+            let in_line = in_line_ret(&mark, pc, &passed, ctor, probes);
+            if in_line.is_some() && arg_tys.contains(&JitType::Obj) {
+                out.leaf_calls.push(pc);
+            }
             let ret = match if mark.is_self {
                 ret_lane
             } else {

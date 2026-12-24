@@ -1372,6 +1372,7 @@ impl JitState {
         weavepy_jit::register_list_extra_helpers(wpjit_list_len, wpjit_list_append);
         // RFC 0071 WS4 — the list-loop step helper.
         weavepy_jit::register_list_next_helper(wpjit_list_next);
+        weavepy_jit::register_pin_copy_helper(wpjit_pin_copy);
         // RFC 0071 WS4 — the opaque-iterator capture/step and the
         // list-construction helpers.
         weavepy_jit::register_iter_helpers(
@@ -1627,6 +1628,7 @@ impl JitState {
             stack_iter,
             pairs,
             buf,
+            walk,
         } = probes;
         // RFC 0071 WS1 — an already-compiled callee's *actual* return
         // lane, from the code cache. The static re-analysis in
@@ -1659,6 +1661,11 @@ impl JitState {
             std::cell::RefCell::new(&mut **resolve_obj);
         // What this activation's parameters hold now.
         let passed: Vec<Option<JitType>> = (0..code.arg_count).map(&mut *param).collect();
+        // Whether a callee of no known result may be a guarded call (see
+        // `in_line_shape`), and whether one was. Where that comes to
+        // nothing the compile starts over with such callees opaque.
+        let untyped_callees = Cell::new(true);
+        let saw_untyped = Cell::new(false);
         let mut run = |seed_params: bool| -> (
             Result<weavepy_jit::CompiledFrame, weavepy_jit::JitVerdict>,
             CalleeTable,
@@ -1688,8 +1695,13 @@ impl JitState {
                     } else {
                         compiled_ret(&fcode).or_else(|| ret_lane_of(f, &fcode))
                     };
+                    // (Its body may still run in line at each call, typed
+                    // by the objects that call passes.)
                     if !is_self && ret.is_none() {
-                        return ResolvedGlobal::Opaque;
+                        if !untyped_callees.get() || !in_line_shape(&fcode) {
+                            return ResolvedGlobal::Opaque;
+                        }
+                        saw_untyped.set(true);
                     }
                     let mut callees = callees.borrow_mut();
                     let token = callees.len() as u32;
@@ -1862,25 +1874,43 @@ impl JitState {
             // The body a call of callee `token` passing `lanes` runs in
             // line, its analysis remembered for the attempt: each pass over
             // the call asks what it returns, and the lowering for the body.
+            // (A call passing objects has a body for the classes that call
+            // passes.)
             let bodies = RefCell::new(Vec::<(
-                (u32, Vec<JitType>),
+                (u32, u32, Vec<JitType>),
                 Option<weavepy_jit::InlineMethod>,
             )>::new());
-            let in_line_callee = |token: u32, lanes: &[JitType]| {
-                if let Some((_, body)) = bodies
-                    .borrow()
-                    .iter()
-                    .find(|((t, l), _)| *t == token && l == lanes)
-                {
-                    return body.clone();
+            let body_key = |token: u32, pc: u32, lanes: Vec<JitType>| {
+                let pc = if lanes.contains(&JitType::Obj) { pc } else { 0 };
+                (token, pc, lanes)
+            };
+            let known_body = |key: &(u32, u32, Vec<JitType>)| {
+                let bodies = bodies.borrow();
+                bodies.iter().find(|(k, _)| k == key).map(|b| b.1.clone())
+            };
+            let mut in_line_callee = |token: u32, pc: u32, args: &[weavepy_jit::CallArg]| {
+                let lanes: Vec<JitType> = args.iter().map(|a| a.lane).collect();
+                let key = body_key(token, pc, lanes);
+                if let Some(body) = known_body(&key) {
+                    return body;
                 }
                 let body = match callees.borrow().get(token as usize) {
-                    Some((Object::Function(f), fcode)) => inline_function_body(f, fcode, lanes),
+                    Some((Object::Function(f), fcode)) => {
+                        let fields = |a: &weavepy_jit::CallArg| {
+                            let (slot, path) = a.from.as_ref()?;
+                            let v = walk(*slot, path)?;
+                            let Object::Instance(inst) = &v else {
+                                return None;
+                            };
+                            let ver = inst.cls().attr_version.get();
+                            Some((ver, inline_fields_of(&v, fcode, ver)))
+                        };
+                        let fields: Vec<_> = args.iter().map(fields).collect();
+                        inline_function_body(f, fcode, &key.2, &fields)
+                    }
                     _ => None,
                 };
-                bodies
-                    .borrow_mut()
-                    .push(((token, lanes.to_vec()), body.clone()));
+                bodies.borrow_mut().push((key, body.clone()));
                 body
             };
             let mut path_arena = weavepy_jit::PathArena::default();
@@ -1931,7 +1961,10 @@ impl JitState {
                             || crate::instance_site(ext, pc as usize)
                     })
                 },
-                call_ret: &mut |token, lanes| in_line_callee(token, lanes)?.ret(),
+                call_ret: &mut |token, pc, args| {
+                    let body = in_line_callee(token, pc, args)?;
+                    Some(body.ret().unwrap_or(JitType::Obj))
+                },
                 local: &mut probe_local,
                 stack_iter: &mut **stack_iter,
                 pairs: &mut **pairs,
@@ -2011,7 +2044,8 @@ impl JitState {
             // `inline_method_body`).
             let mut inline_method = |token: u32, lanes: &[JitType], pc: u32| {
                 if token & weavepy_jit::INLINE_CALLEE != 0 {
-                    return in_line_callee(token & !weavepy_jit::INLINE_CALLEE, lanes);
+                    let token = token & !weavepy_jit::INLINE_CALLEE;
+                    return known_body(&body_key(token, pc, lanes.to_vec()))?;
                 }
                 let methods = methods.borrow();
                 let entry = methods.get(token as usize)?;
@@ -2063,9 +2097,9 @@ impl JitState {
             (r, callees.into_inner(), methods.into_inner(), obj_names)
         };
         let ((res, callees, methods, obj_names), spent, short) =
-            weavepy_jit::with_work_budget(budget, || {
+            weavepy_jit::with_work_budget(budget, || loop {
                 let first = run(false);
-                if matches!(
+                let res = if matches!(
                     first.0,
                     Err(weavepy_jit::JitVerdict::TypeUnknown
                         | weavepy_jit::JitVerdict::ProbeMiss(_))
@@ -2086,7 +2120,11 @@ impl JitState {
                     }
                 } else {
                     first
+                };
+                if res.0.is_ok() || !saw_untyped.replace(false) {
+                    break res;
                 }
+                untyped_callees.set(false);
             });
         if crate::hot_gates::env_flags::jit_trace() {
             eprintln!(
@@ -2808,6 +2846,8 @@ struct VmProbes<'a> {
     /// How the object at an attribute path from a local holds its items
     /// (see [`probe_buf_kind`]).
     buf: &'a mut dyn FnMut(u32, &[String]) -> Option<weavepy_jit::BufKind>,
+    /// That object itself.
+    walk: &'a mut dyn FnMut(u32, &[String]) -> Option<Object>,
 }
 
 /// RFC 0071 WS2 — one constructible class's burned-in call shape: the
@@ -3273,7 +3313,7 @@ fn method_ret_info(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
-        call_ret: &mut |_, _| None,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -4385,6 +4425,10 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         + GilCell::<SplitValues>::DATA_OFFSET
         + SplitValues::BLOCK_OFFSET;
     let arc_p = arc as *const u8;
+    // The first count is the owners'.
+    if word(arc_p, 0) != Rc::strong_count(inst) {
+        return None;
+    }
     // The class pointer is its `Arc` allocation too.
     let cls = inst.cls();
     let cls_arc = word(arc_p, inst_class);
@@ -4597,6 +4641,14 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         hot_gates: crate::hot_gates::hot_ptr() as usize,
         recursion_limit: crate::recursion::recursion_limit_ptr() as usize,
         ctx_depth_cell: i32_of(std::mem::offset_of!(CallCtx, depth_cell))?,
+        inst_strong: 0,
+        // (A debug build's counts are always atomic: see `crate::rc`.)
+        counts_shared: if cfg!(debug_assertions) {
+            static ALWAYS: u8 = 1;
+            std::ptr::from_ref(&ALWAYS) as usize
+        } else {
+            crate::sync::rc_shared_flag().as_ptr() as usize
+        },
     })
 }
 
@@ -4973,15 +5025,46 @@ fn typed_otherwise(locals: &[Option<JitType>], passed: &[Option<JitType>]) -> bo
     })
 }
 
+/// Whether `code`, a function whose result has no known type by itself, may
+/// run in line where it's called with objects (see
+/// [`inline_function_body`]): short, reading or setting fields, with no
+/// loop, call or global.
+fn in_line_shape(code: &CodeObject) -> bool {
+    use weavepy_compiler::OpCode;
+    const MAX_INSTRS: usize = 64;
+    code.arg_count >= 1
+        && code.instructions.len() <= MAX_INSTRS
+        && code
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, OpCode::LoadAttr | OpCode::StoreAttr))
+        && !code.instructions.iter().any(|i| {
+            matches!(
+                i.op,
+                OpCode::LoadGlobal
+                    | OpCode::LoadName
+                    | OpCode::LoadMethodAttr
+                    | OpCode::Call
+                    | OpCode::CallKw
+                    | OpCode::GetIter
+                    | OpCode::ForIter
+                    | OpCode::JumpBackward
+                    | OpCode::RaiseVarargs
+            )
+        })
+}
+
 /// The in-line body of a plain call of `func` whose positional arguments
-/// have the scalar lanes `passed` (see
-/// [`weavepy_jit::InlineMethod::of_function`]): the function analyzed with
-/// those parameter lanes and nothing of the world, when the analysis takes
-/// the in-line shape.
+/// have the lanes `passed` (see
+/// [`weavepy_jit::InlineMethod::of_function`]), the instances among them of
+/// the classes and with the fields `objects` holds: the function analyzed
+/// with those and nothing else of the world, when the analysis takes the
+/// in-line shape.
 fn inline_function_body(
     func: &PyFunction,
     code: &CodeObject,
     passed: &[JitType],
+    objects: &[Option<(u64, Vec<InlineField>)>],
 ) -> Option<weavepy_jit::InlineMethod> {
     /// (Past this the body has more operations than one may hold.)
     const MAX_INSTRS: usize = 96;
@@ -5023,11 +5106,26 @@ fn inline_function_body(
     }
     let mut classify = |_: &str| ResolvedGlobal::Opaque;
     let mut param = |slot: u32| lanes.get(slot as usize).copied();
+    let object = |slot: u32| objects.get(slot as usize).and_then(Option::as_ref);
+    let mut attr = |slot: u32, path: &[String], name: &str, store: bool| -> Option<JitType> {
+        if !path.is_empty() {
+            return None;
+        }
+        let mut fields = object(slot)?.1.iter();
+        let f = fields.find(|f| f.name == name && (f.stores || !store))?;
+        Some(f.lane)
+    };
+    let mut buf = |slot: u32, path: &[String]| {
+        let [name] = path else {
+            return None;
+        };
+        object(slot)?.1.iter().find(|f| f.name == *name)?.buf
+    };
     let mut path_arena = weavepy_jit::PathArena::default();
     let mut probes = Probes {
         list: &mut |_| None,
         dict: &mut |_| None,
-        attr: &mut |_, _, _, _| None,
+        attr: &mut attr,
         method: &mut |_, _, _| None,
         math: &mut |_, _| false,
         ctor_field: &mut |_, _| None,
@@ -5038,11 +5136,11 @@ fn inline_function_body(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
-        call_ret: &mut |_, _| None,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
-        buf: &mut |_, _| None,
+        buf: &mut buf,
         entry_pc: None,
         carve_env: false,
         carved: None,
@@ -5050,6 +5148,9 @@ fn inline_function_body(
     };
     let tf = weavepy_jit::analyze_frame(code, &mut classify, &mut probes).ok()?;
     let body = weavepy_jit::InlineMethod::of_function(&tf, code.arg_count)?;
+    let body = resolve_fields(body, code.arg_count, |slot| {
+        object(slot).map(|(ver, fields)| (fields.as_slice(), *ver))
+    })?;
     Some(if values.is_empty() {
         body
     } else {
@@ -5122,7 +5223,7 @@ fn inline_method_body(
         obj: &mut |_| false,
         py_callee: &mut |_| false,
         py_operator: &mut |_| false,
-        call_ret: &mut |_, _| None,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
         stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
@@ -5134,6 +5235,22 @@ fn inline_method_body(
     };
     let tf = weavepy_jit::analyze_frame(code, &mut classify, &mut probes).ok()?;
     let body = weavepy_jit::InlineMethod::of(&tf, code.arg_count)?;
+    let body = resolve_fields(body, code.arg_count, receiver)?;
+    #[cfg(test)]
+    if body.field_stores().iter().any(|&store| store) {
+        crate::SCALAR_FIELD_UPDATE_IN_LINE.with(|hits| hits.set(hits.get() + 1));
+    }
+    Some(body)
+}
+
+/// `body` with the place of each field it uses, off the receiver in each
+/// parameter: `receiver` gives its fields and the version its class must
+/// have (`0` for a method's `self`).
+fn resolve_fields<'a>(
+    body: weavepy_jit::InlineMethod,
+    arg_count: u32,
+    receiver: impl Fn(u32) -> Option<(&'a [InlineField], u64)>,
+) -> Option<weavepy_jit::InlineMethod> {
     let at = body
         .field_names()
         .iter()
@@ -5150,15 +5267,10 @@ fn inline_method_body(
                 .map_or(weavepy_jit::FieldAt::Unknown, |f| f.at)
         })
         .collect();
-    let vers = (0..code.arg_count)
+    let vers = (0..arg_count)
         .map(|slot| receiver(slot).map_or(0, |(_, ver)| ver))
         .collect();
-    let body = body.with_fields(at, vers)?;
-    #[cfg(test)]
-    if body.field_stores().iter().any(|&store| store) {
-        crate::SCALAR_FIELD_UPDATE_IN_LINE.with(|hits| hits.set(hits.get() + 1));
-    }
-    Some(body)
+    body.with_fields(at, vers)
 }
 
 /// Arm what compiled code checks of `entry`'s guard in line before a
@@ -5283,11 +5395,10 @@ fn attr_fingerprint_obj(
         // common (`self.constraints`, `self.cache`). Without this the
         // site stayed fully dynamic.
         Object::Instance(_) | Object::None | Object::Dict(_) => JitType::Obj,
-        // (A load of a list of numbers, or of rows of them, keeps the
-        // list's own lane where a typed access follows.)
+        // (A load of a list of one kind keeps the list's own lane where a
+        // typed access, or a loop over it, follows.)
         Object::List(l) if !store => list_elem_lane(&l.borrow())
             .and_then(JitType::list_of)
-            .filter(|&lane| lane != JitType::ListObj)
             .unwrap_or(JitType::Obj),
         Object::List(_) => JitType::Obj,
         Object::ByteArray(_) | Object::MemoryView(_) | Object::Tuple(_) if !store => JitType::Obj,
@@ -5469,6 +5580,7 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
         let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
         let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         let _ = st.get_compiled(
             &frame.code,
             0,
@@ -5490,6 +5602,7 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
                 buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         );
     });
@@ -7448,8 +7561,9 @@ unsafe fn try_native_call(
     if !pins.is_empty() {
         pins.clear();
     }
+    reserve_own_pins(pins, &nc.cf);
     if let Some(r) = recv {
-        // The receiver slot carries pin index 0 (`take_u64` zeroed it).
+        locals_buf[0] = pins.len() as u64;
         pins.push(Pin::Obj(r.clone()));
     }
     for j in 0..argc_usize {
@@ -11153,13 +11267,14 @@ unsafe extern "C" fn wpjit_dict_len(frame: *mut JitFrame, pin: i64) -> i64 {
 /// and re-validates the element lane per step. Returns `0` with the
 /// element's lane bits in [`JitFrame::ret_bits`] (an instance element
 /// pins; `None` rides as `-1`), `1` on exhaustion, `2` to deopt at the
-/// header (element-shape surprise or pin-cap pressure). Never runs
-/// Python code.
+/// header (element-shape surprise or pin-cap pressure). An object goes in
+/// the pin `own` when the loop keeps one for its elements (see
+/// [`reserve_own_pins`]), `-1` otherwise. Never runs Python code.
 ///
 /// # Safety
 ///
 /// Same contract as [`wpjit_call_py`].
-unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -> i64 {
+unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64, own: i64) -> i64 {
     // SAFETY: see wpjit_call_py — same live-buffer contract.
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
@@ -11185,6 +11300,17 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
             (Object::Float(f), JitType::Float) => Ok(f.to_bits()),
             (Object::Bool(b), JitType::Bool) => Ok(u64::from(*b)),
             (Object::None, JitType::Obj) => Ok(u64::MAX),
+            (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj)
+                if own >= 0 =>
+            {
+                let v = v.clone();
+                return if refill_own_pin(&mut ctx.pins, own as usize, v) {
+                    jf.ret_bits = own as u64;
+                    0
+                } else {
+                    2
+                };
+            }
             // RFC 0073 WS3 — exact-`str` elements pin on the object
             // lane (a `split` result's `ForList` consumer).
             // A loop over the same few objects reuses their pins.
@@ -11235,6 +11361,87 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
         }
         None => 2,
     }
+}
+
+/// Put `v` in the pin `own` that a loop keeps for its elements. What the
+/// pin held is let go of, unless this was its last reference: that stays in
+/// a pin of its own until the activation leaves, as every element used to
+/// (its release may run code). `false`, with nothing changed, when that
+/// needs a pin and the table is full.
+fn refill_own_pin(pins: &mut PinTable, own: usize, v: Object) -> bool {
+    let last = match pins.get(own) {
+        Some(Pin::Obj(Object::Str(_))) => false,
+        Some(Pin::Obj(Object::Tuple(t))) => crate::shared_value::ThinArc::strong_count(t) <= 1,
+        Some(p) => !pin_is_shared(p),
+        None => return false,
+    };
+    if last && pins.len() >= RUNTIME_PIN_CAP {
+        return false;
+    }
+    let old = std::mem::replace(&mut pins[own], Pin::Obj(v));
+    if last {
+        pins.push(old);
+    }
+    true
+}
+
+/// Give the loops of `cf` that keep a pin for their elements theirs (see
+/// `weavepy_jit::CompiledFrame::own_pins`), the first of the activation's
+/// table, still empty; and one more that nothing fills, so that no value
+/// finds a loop's pin where it looks for the newest one to share.
+#[inline]
+fn reserve_own_pins(pins: &mut PinTable, cf: &CompiledFrame) {
+    if cf.own_pins != 0 {
+        debug_assert!(pins.is_empty());
+        for _ in 0..=cf.own_pins {
+            pins.push(Pin::Obj(Object::None));
+        }
+    }
+}
+
+/// The `wpjit_pin_copy` helper: another pin for what `pin` holds when it's
+/// one a loop refills (see [`reserve_own_pins`]), `pin` itself otherwise:
+/// `into`, a local's own, refilled with it, or a new one for `-1` (the
+/// loop's next poll bounds how many it makes). Never fails, and never runs
+/// Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_pin_copy(frame: *mut JitFrame, pin: i64, into: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // SAFETY: the compiled frame outlives its activations.
+    let own = unsafe { (*ctx.cf).own_pins };
+    if pin < 0 || pin >= i64::from(own) {
+        return pin;
+    }
+    let Some(Pin::Obj(v)) = ctx.pins.get(pin as usize) else {
+        return pin;
+    };
+    if into >= 0 {
+        let v = v.clone();
+        if refill_own_pin(&mut ctx.pins, into as usize, v) {
+            return into;
+        }
+    }
+    let Some(Pin::Obj(v)) = ctx.pins.get(pin as usize) else {
+        return pin;
+    };
+    if let Some(Pin::Obj(last)) = ctx.pins.last() {
+        if pin_reusable(last, v) {
+            return (ctx.pins.len() - 1) as i64;
+        }
+    }
+    if let Some(bits) = pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
+        return bits as i64;
+    }
+    let p = Pin::Obj(v.clone());
+    pin_memo_note(&p, ctx.pins.len(), &mut ctx.pin_memo);
+    ctx.pins.push(p);
+    (ctx.pins.len() - 1) as i64
 }
 
 /// The `wpjit_get_iter` helper (RFC 0071 WS4): admit a pinned object
@@ -16791,8 +16998,9 @@ pub(crate) fn try_call_native_direct(
     let mut u32_buf = take_u32(cap + call_cap);
     let (tags, call_tags) = u32_buf.split_at_mut(cap);
     let mut pins: PinTable = Vec::new();
+    reserve_own_pins(&mut pins, cf);
     if method_shape {
-        // The receiver slot carries pin index 0 (`take_u64` zeroed it).
+        locals_buf[0] = pins.len() as u64;
         pins.push(Pin::Obj(args[0].clone()));
     }
     for (j, a) in args.iter().enumerate().skip(offset) {
@@ -17006,6 +17214,7 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
         let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
         let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -17027,6 +17236,7 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
                 buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -17288,6 +17498,7 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
         let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
         let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -17309,6 +17520,7 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
                 buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -17724,6 +17936,7 @@ pub(crate) fn try_enter_resume(
         let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
         let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -17745,6 +17958,7 @@ pub(crate) fn try_enter_resume(
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
                 buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -17840,6 +18054,7 @@ fn enter_compiled(
     // keeps the object alive and reachable for the access helpers and
     // the deopt rebuild.
     let mut pins: PinTable = take_pins();
+    reserve_own_pins(&mut pins, cf);
     {
         let locals = frame.locals.borrow();
         for (slot, dst) in locals_buf.iter_mut().enumerate() {

@@ -38,6 +38,10 @@ pub struct CompiledFrame {
     pub max_stack: u32,
     /// Number of local slots, *including* synthetic range-loop slots.
     pub n_locals: u32,
+    /// How many pins the body's loops keep for their elements (see
+    /// [`crate::lower::own_steps`]): the first of the activation's table,
+    /// which the embedder reserves before any other.
+    pub own_pins: u32,
     /// Global resolutions burned into the code; the embedder must
     /// re-validate each before every native entry (RFC 0058 WS4).
     pub global_guards: Vec<GlobalGuard>,
@@ -209,6 +213,8 @@ pub struct InlineMethod {
 /// One block of an [`InlineMethod`]; its successors come after it.
 #[derive(Clone, Debug)]
 pub(crate) struct InlineBlock {
+    /// The lanes of the values it takes from the block before.
+    pub(crate) entry: Vec<JitType>,
     pub(crate) ops: Vec<TOp>,
     pub(crate) term: InlineTerm,
 }
@@ -329,9 +335,8 @@ impl InlineMethod {
     }
 
     /// [`Self::of`], of a function's analysis with its `arg_count`
-    /// parameters typed as one call site passes them: every one a scalar,
-    /// so its work is arithmetic, comparisons and branches alone, and
-    /// [`Self::params`] are all of them.
+    /// parameters typed as one call site passes them, scalars and
+    /// instances: [`Self::params`] are all of them.
     #[must_use]
     pub fn of_function(tfunc: &TFunc, arg_count: u32) -> Option<InlineMethod> {
         Self::body_of(tfunc, arg_count, true)
@@ -363,10 +368,10 @@ impl InlineMethod {
         };
         let n = arg_count as usize;
         // An object local: `self`, or a parameter typed as one.
-        let object = |s: usize| {
-            !function
-                && s < n
-                && matches!(tfunc.local_types.get(s), Some(None | Some(JitType::Obj)))
+        let object = |s: usize| match tfunc.local_types.get(s) {
+            Some(Some(JitType::Obj)) => s < n,
+            Some(None) => !function && s < n,
+            _ => false,
         };
         let field = |lane: JitType, buf: Option<BufKind>| {
             scalar(lane)
@@ -378,7 +383,11 @@ impl InlineMethod {
         };
         let shape_ok = tfunc.entry_block == 0
             && tfunc.blocks.len() <= Self::MAX_BLOCKS
-            && tfunc.blocks.iter().all(|b| b.entry_stack.is_empty())
+            && tfunc
+                .blocks
+                .iter()
+                .all(|b| b.entry_stack.iter().all(|&t| scalar(t)))
+            && tfunc.blocks[0].entry_stack.is_empty()
             && tfunc.blocks.iter().map(|b| b.stmts.len()).sum::<usize>() <= Self::MAX_OPS
             && n >= 1
             && tfunc.local_types.len() >= n
@@ -388,9 +397,7 @@ impl InlineMethod {
                 .iter()
                 .enumerate()
                 .skip(first)
-                .all(|(s, t)| {
-                    t.is_none_or(|t| scalar(t) || (!function && s < n && t == JitType::Obj))
-                })
+                .all(|(s, t)| t.is_none_or(|t| scalar(t) || (s < n && t == JitType::Obj)))
             && tfunc.livein_locals.iter().all(|&s| (s as usize) < n)
             && tfunc.global_guards.is_empty()
             && tfunc.math_guards.is_empty()
@@ -475,6 +482,7 @@ impl InlineMethod {
                 return None;
             }
             blocks.push(InlineBlock {
+                entry: block.entry_stack.clone(),
                 ops: block.stmts.iter().map(|st| st.op).collect(),
                 term,
             });
@@ -629,7 +637,8 @@ impl InlineMethod {
             return None;
         }
         for (k, &r) in self.field_recv.iter().enumerate() {
-            if r != 0 && recv_ver.get(r as usize).is_none_or(|&v| v == 0) {
+            let method_self = r == 0 && self.params.len() < self.recv_ver.len();
+            if !method_self && recv_ver.get(r as usize).is_none_or(|&v| v == 0) {
                 return None;
             }
             // One receiver's slots are laid out over one layout.
@@ -1152,8 +1161,9 @@ impl JitEngine {
         };
         // A scalar frame calls itself directly.
         let self_func = (runtime::self_call_helper_addrs().is_some()
-            && self_direct_eligible(tfunc))
-        .then(|| import(&mut self.func, FuncTarget::SelfFn));
+            && self_direct_eligible(tfunc)
+            && crate::lower::own_pin_count(tfunc) == 0)
+            .then(|| import(&mut self.func, FuncTarget::SelfFn));
         // Direct leaf targets, per call token whose sites agree with the
         // leaf's arity and result lane (the lowering checks the argument
         // lanes at each site).
@@ -1217,7 +1227,7 @@ impl JitEngine {
             }
         }
 
-        let sound = build_function(
+        let built = build_function(
             &mut self.func,
             tfunc,
             self.ptr_ty,
@@ -1236,9 +1246,13 @@ impl JitEngine {
                 .collect(),
             inline_method,
         );
-        if !sound {
+        if !built.sound {
             self.release();
             return Err(JitVerdict::NotConverged);
+        }
+        if built.called_leaf && tfunc.leaves_in_line {
+            self.release();
+            return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
         }
         if std::env::var_os("WEAVEPY_JIT_CLIF_DUMP").is_some() {
             eprintln!("jit ir {name}:\n{}", self.func.display());
@@ -1305,6 +1319,7 @@ impl JitEngine {
             livein: tfunc.livein_locals.clone(),
             local_types: tfunc.local_types.clone(),
             max_stack: tfunc.max_stack,
+            own_pins: crate::lower::own_pin_count(tfunc),
             n_locals: tfunc.n_locals,
             global_guards: tfunc.global_guards.clone(),
             range_loops: tfunc.range_loops.clone(),
@@ -1449,7 +1464,9 @@ fn analyze_admitted(
     if unpacks_pairs(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("tuple-target loop"));
     }
-    if steps_objects(&tfunc) || builds_containers(&tfunc) {
+    let steps = steps_objects(&tfunc);
+    tfunc.leaves_in_line = steps == ObjectSteps::LeavesInLine;
+    if steps == ObjectSteps::TooMany || builds_containers(&tfunc) {
         return Err(JitVerdict::UnsupportedOpcode("object-element loop"));
     }
     if chases_pointers(&tfunc) {
@@ -1614,12 +1631,19 @@ fn chases_pointers(tfunc: &TFunc) -> bool {
 /// nor does a call of a small pure leaf method, whose body the frame JIT
 /// puts in line where tier 2 runs it in the leaf evaluator (`for o in
 /// objs: t += o.pick()` ran at a third of tier 2's cost in the frame JIT).
-fn steps_objects(tfunc: &TFunc) -> bool {
+///
+/// A loop whose body is done in line, its steps included, is tier 2's
+/// whatever its typed work: `for t in tasks: t.n += 1` runs at 90 host
+/// instructions an element against the frame JIT's 234. When that takes
+/// the body of a small leaf method in line, the lowering has the last word
+/// (see [`TFunc::leaves_in_line`]).
+fn steps_objects(tfunc: &TFunc) -> ObjectSteps {
     use crate::ir::{TOp, TTerm};
     use crate::value::JitType;
     if GENERIC_LOOPS_ADMITTED.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+        return ObjectSteps::Few;
     }
+    let mut leaves = false;
     let typed_work = |blocks: &[crate::ir::TBlock]| -> usize {
         blocks
             .iter()
@@ -1636,16 +1660,66 @@ fn steps_objects(tfunc: &TFunc) -> bool {
             })
             .sum()
     };
+    // Whether everything a loop does is done in line, its steps included
+    // (see `lower::own_steps`): arithmetic, fields, methods and branches.
+    // An item kept in another variable (`best = t`) goes into that one's
+    // pin; any other object kept takes a new pin, which a turn may do now
+    // and then.
+    let kept = crate::lower::own_kept(tfunc);
+    let in_line = |blocks: std::ops::Range<usize>, first: usize| {
+        let header = blocks.start;
+        crate::runtime::pin_copy_helper_addr() != 0
+            && blocks
+                .flat_map(|b| tfunc.blocks[b].stmts.iter().map(move |s| (b, s)))
+                .all(|(b, s)| match s.op {
+                    TOp::AttrGet { site, .. } | TOp::AttrSet { site } => tfunc
+                        .attr_sites
+                        .get(site as usize)
+                        .is_some_and(|s| s.in_line || s.buf.is_some() || s.lane.is_list()),
+                    TOp::LoadLocal(_)
+                    | TOp::PushConstInt(_)
+                    | TOp::PushConstBool(_)
+                    | TOp::PushConstFloat(_)
+                    | TOp::IntToFloatTos { .. }
+                    | TOp::IntToFloatSecond { .. }
+                    | TOp::IntNot
+                    | TOp::Pop
+                    | TOp::Dup { .. }
+                    | TOp::Swap2
+                    | TOp::SwapN { .. }
+                    | TOp::GuardNotNone
+                    | TOp::PushNone
+                    | TOp::IsNone { .. }
+                    | TOp::IsObj { .. }
+                    | TOp::CallMethod { .. } => true,
+                    TOp::CallPy { .. } => tfunc.leaf_calls.binary_search(&s.pc).is_ok(),
+                    TOp::StoreLocal(slot) => {
+                        tfunc.local_types.get(slot as usize) != Some(&Some(JitType::Obj))
+                            || kept.iter().any(|k| k.slot == slot)
+                            || skippable(tfunc, header, first, b)
+                    }
+                    op => op.is_typed_work(),
+                })
+    };
     // (Blocks are in instruction order: a loop's run from its header to
     // its exit.)
-    tfunc.blocks.iter().enumerate().any(|(h, b)| match b.term {
+    let too_many = tfunc.blocks.iter().enumerate().any(|(h, b)| match b.term {
         TTerm::ForList {
             elem: JitType::Obj,
+            body: first,
             exit,
             ..
         } => {
             let end = if exit > h { exit } else { tfunc.blocks.len() };
-            typed_work(&tfunc.blocks[h..end]) < PAIR_LOOP_TYPED_WORK
+            let body = &tfunc.blocks[h..end];
+            if typed_work(body) >= PAIR_LOOP_TYPED_WORK {
+                return false;
+            }
+            leaves |= body
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .any(|s| tfunc.leaf_calls.binary_search(&s.pc).is_ok());
+            !in_line(h..end, first)
         }
         // An opaque iterator's step (a tuple's, a dict's, a view's) is a
         // helper call through the iterator object, half again the frame
@@ -1667,7 +1741,40 @@ fn steps_objects(tfunc: &TFunc) -> bool {
                     < OPAQUE_LOOP_TYPED_WORK
         }
         _ => false,
-    })
+    });
+    match (too_many, leaves) {
+        (true, _) => ObjectSteps::TooMany,
+        (false, true) => ObjectSteps::LeavesInLine,
+        (false, false) => ObjectSteps::Few,
+    }
+}
+
+/// Whether a turn of the loop with header `header` and first body block
+/// `first` can come back to the header without going through `block`.
+fn skippable(tfunc: &TFunc, header: usize, first: usize, block: usize) -> bool {
+    let mut seen = vec![false; tfunc.blocks.len()];
+    let mut next = vec![first];
+    while let Some(b) = next.pop() {
+        if b == header {
+            return true;
+        }
+        if b == block || std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        next.extend(tfunc.blocks[b].term.successors().into_iter().flatten());
+    }
+    false
+}
+
+/// What [`steps_objects`] finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectSteps {
+    /// Nothing against tier 2.
+    Few,
+    /// Nothing, as long as the loops' leaf methods go in line.
+    LeavesInLine,
+    /// Loops the frame JIT runs faster.
+    TooMany,
 }
 
 /// Whether `tfunc` has an innermost loop that makes a container each turn

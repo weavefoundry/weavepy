@@ -126057,6 +126057,8 @@ print("native pickle coverage: ok")
     #[cfg(feature = "jit")]
     #[test]
     fn jit_native_callee_deopt_materializes_exactly() {
+        // (A loop of such calls is otherwise the frame JIT's.)
+        weavepy_jit::admit_generic_loops();
         // The nested callee overflows i64 mid-multiplication: its
         // native activation deopts, is materialized into a real frame,
         // and the interpreter finishes with the exact bigint.
@@ -126079,6 +126081,8 @@ print("native pickle coverage: ok")
     #[cfg(feature = "jit")]
     #[test]
     fn jit_native_callee_raise_propagates() {
+        // (A loop of such calls is otherwise the frame JIT's.)
+        weavepy_jit::admit_generic_loops();
         // The nested native callee divides by zero on the last
         // iteration: the materialized frame raises, the exception
         // unwinds through the native caller, and the module-level

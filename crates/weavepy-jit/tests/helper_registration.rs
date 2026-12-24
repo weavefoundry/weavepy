@@ -5,6 +5,7 @@ use weavepy_jit::{JitEngine, JitType, JitVerdict, TBlock, TFunc, TOp, TStmt, TTe
 
 fn function(ops: &[TOp]) -> TFunc {
     TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Obj), Some(JitType::Int)],
         livein_locals: vec![0, 1],

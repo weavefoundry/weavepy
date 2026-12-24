@@ -12174,6 +12174,23 @@ unsafe extern "C" fn h_str_eq_ref(a: *const Object, b: *const Object) -> u32 {
     }
 }
 
+/// [`h_str_eq_ref`] of the stack's own `a` (a field's or an item's string,
+/// a method's result) and `b` read in place: `a` is released with the
+/// answer, and `2` leaves both as they were.
+unsafe extern "C" fn h_str_eq_top(a: *mut Object, b: *const Object) -> u32 {
+    // SAFETY: the code passes two initialized values, and `a`'s slot is
+    // free after an answer.
+    unsafe {
+        let (Object::Str(x), Object::Str(y)) = (&*a, &*b) else {
+            return 2;
+        };
+        let eq = crate::shared_value::SharedStr::ptr_eq(x, y)
+            || crate::dictmap::key_bytes_eq(x.as_bytes(), y.as_bytes());
+        crate::drop_hot_at(a);
+        u32::from(eq)
+    }
+}
+
 /// `BINARY_SUBSCR` (the `pc`th instruction `ins` of `code`) on a stack
 /// `len` deep whose top two slots are the container's and key's (each
 /// owned there, by the bits of `flags`, or a local's or constant's at
@@ -42512,16 +42529,26 @@ impl<'a> Lower<'a> {
         let kind = (arg & !COMPARE_OP_TO_BOOL_FLAG) as u8;
         let eq = kind == CompareKind::Eq as u8;
         let in_place = |i: &Item| matches!(i, Item::Local(_) | Item::Const(_));
-        if (eq || kind == CompareKind::NotEq as u8) && in_place(&ai) && in_place(&bi) && !dunder {
+        // (Or the stack's own string and such a one, whichever side each is
+        // on.)
+        let pair = match (&ai, &bi) {
+            _ if dunder || !(eq || kind == CompareKind::NotEq as u8) => None,
+            (a, b) if in_place(a) && in_place(b) => {
+                Some((ai, bi, h_str_eq_ref as *const () as usize))
+            }
+            (Item::Mem(_), b) if in_place(b) => Some((ai, bi, h_str_eq_top as *const () as usize)),
+            (a, Item::Mem(_)) if in_place(a) => Some((bi, ai, h_str_eq_top as *const () as usize)),
+            _ => None,
+        };
+        if let Some((x, y, helper)) = pair {
             let addr = |s: &mut Self, i: Item| match i {
                 Item::Local(l) => s.local_addr(l),
                 Item::Const(k) => s.const_addr(k),
+                Item::Mem(slot) => s.slot_addr(slot),
                 _ => unreachable!("in place"),
             };
-            let (pa, pb) = (addr(self, ai), addr(self, bi));
-            let r = self
-                .call(h_str_eq_ref as *const () as usize, &[pa, pb], true)
-                .expect("returns");
+            let (pa, pb) = (addr(self, x), addr(self, y));
+            let r = self.call(helper, &[pa, pb], true).expect("returns");
             let declined = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, r, 1);
             let ready = self.b.create_block();
             let generic = self.b.create_block();

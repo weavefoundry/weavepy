@@ -24,7 +24,7 @@ use crate::ir::{
 };
 use crate::runtime::{self, JitFrame, JitStatus, SlotTag};
 use crate::value::JitType;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const OFF_LOCALS: i32 = core::mem::offset_of!(JitFrame, locals) as i32;
 const OFF_ENTRY_PC: i32 = core::mem::offset_of!(JitFrame, entry_pc) as i32;
@@ -56,6 +56,113 @@ pub(crate) struct LeafTarget {
     /// `token` is a method token, local 0 the unread receiver, and
     /// `params` the parameters after it.
     pub receiver: bool,
+}
+
+/// A list step that keeps a pin of its own for the element (see
+/// [`own_steps`]).
+pub(crate) struct OwnStep {
+    block: usize,
+    /// Which of the loop's lists it steps, and the variable it sets.
+    list: usize,
+    var: u32,
+    /// Its pin's number, and whether the next is its as well.
+    pin: u32,
+    two: bool,
+}
+
+/// The list steps that keep a pin of their own for the element: each step
+/// of a `for` loop over a list of objects. Their pins are the first of the
+/// activation's, refilled at each step, where every element otherwise takes
+/// one more of the table and holds it until the activation leaves. What
+/// outlives the element's turn is given another pin (see
+/// `Lowerer::keep_pin`). A loop over several lists (`zip`) takes two in
+/// turn for each but the last: when a later one ends, or leaves compiled
+/// code, the variables still name the items of the turn before.
+pub(crate) fn own_steps(tfunc: &TFunc) -> Vec<OwnStep> {
+    let mut out = Vec::new();
+    if runtime::pin_copy_helper_addr() == 0 {
+        return out;
+    }
+    let mut pin = 0;
+    for (block, b) in tfunc.blocks.iter().enumerate() {
+        let mut step = |list: usize, var: u32, two: bool| {
+            out.push(OwnStep {
+                block,
+                list,
+                var,
+                pin,
+                two,
+            });
+            pin += 1 + u32::from(two);
+        };
+        match &b.term {
+            TTerm::ForList {
+                var_slot,
+                elem: JitType::Obj,
+                buf: None,
+                ..
+            } => step(0, *var_slot, false),
+            TTerm::ForLists {
+                n,
+                var_slots,
+                elems,
+                bufs,
+                ..
+            } => {
+                let n = usize::from(*n);
+                for k in (0..n).filter(|&k| elems[k] == JitType::Obj && bufs[k].is_none()) {
+                    step(k, var_slots[k], k + 1 < n);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A local that a loop's item is kept in (`best = t`, `last = t`).
+pub(crate) struct OwnKept {
+    pub(crate) slot: u32,
+    /// Its pin's number.
+    pin: u32,
+}
+
+/// The locals assigned straight from a variable a loop refills, or from
+/// another of these: each has a pin of its own as well, after the steps',
+/// refilled where it's assigned.
+pub(crate) fn own_kept(tfunc: &TFunc) -> Vec<OwnKept> {
+    let steps = own_steps(tfunc);
+    let Some(last) = steps.last() else {
+        return Vec::new();
+    };
+    let mut pin = last.pin + 1 + u32::from(last.two);
+    let mut kept: Vec<OwnKept> = Vec::new();
+    loop {
+        let before = kept.len();
+        for (from, to) in tfunc.blocks.iter().flat_map(|b| {
+            b.stmts.windows(2).filter_map(|w| match (w[0].op, w[1].op) {
+                (TOp::LoadLocal(from), TOp::StoreLocal(to)) => Some((from, to)),
+                _ => None,
+            })
+        }) {
+            let step = |slot: u32| steps.iter().any(|s| s.var == slot);
+            let has = |slot: u32| kept.iter().any(|k| k.slot == slot);
+            if (step(from) || has(from)) && !step(to) && !has(to) {
+                kept.push(OwnKept { slot: to, pin });
+                pin += 1;
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// How many pins the steps and those locals take.
+pub(crate) fn own_pin_count(tfunc: &TFunc) -> u32 {
+    let steps = own_steps(tfunc);
+    let steps = steps.last().map_or(0, |s| s.pin + 1 + u32::from(s.two));
+    steps + own_kept(tfunc).len() as u32
 }
 
 /// Where a direct leaf call takes one parameter from: the call's `j`th
@@ -104,9 +211,17 @@ struct SiteCall {
     gaps: u32,
 }
 
-/// Build the function body for `tfunc` into `func`; `false` when
-/// the body assigned a local the write-back plan missed (the build must be
-/// discarded).
+/// What [`build_function`] says of the body it built.
+pub(crate) struct Built {
+    /// Whether every local the body assigned is in the write-back plan (the
+    /// build must be discarded otherwise).
+    pub sound: bool,
+    /// Whether a call of a small leaf method (see
+    /// [`TFunc::leaf_calls`]) stayed a call.
+    pub called_leaf: bool,
+}
+
+/// Build the function body for `tfunc` into `func`.
 pub(crate) fn build_function(
     func: &mut Function,
     tfunc: &TFunc,
@@ -114,17 +229,20 @@ pub(crate) fn build_function(
     self_func: Option<FuncRef>,
     leaves: Vec<LeafTarget>,
     inline_method: &mut dyn FnMut(u32, &[JitType], u32) -> Option<InlineMethod>,
-) -> bool {
+) -> Built {
     let mut builder = FunctionBuilder::new(func);
     let mut lc = Lowerer::new(&mut builder, tfunc, ptr_ty);
     lc.self_func = self_func;
     lc.leaves = leaves;
     lc.inline_method = Some(inline_method);
     lc.build();
-    let sound = !lc.unlisted_assignment;
+    let built = Built {
+        sound: !lc.unlisted_assignment,
+        called_leaf: lc.called_leaf,
+    };
     builder.seal_all_blocks();
     builder.finalize();
-    sound
+    built
 }
 
 struct Lowerer<'a, 'b> {
@@ -203,6 +321,11 @@ struct Lowerer<'a, 'b> {
     /// next (see [`KeptFields`] and [`KeptReceiver`]).
     kept_fields: Vec<KeptFields>,
     kept_receivers: Vec<KeptReceiver>,
+    /// The loop variables that hold pins their loops refill.
+    own_vars: Vec<OwnVar>,
+    /// The values loaded from those (which name their pins whatever the
+    /// variables are assigned since).
+    own_pins: HashSet<Value>,
     /// Receivers validated on the way here, by the local that holds
     /// them: the instance's payload pointer and its split values' block
     /// (null on a path that didn't validate), as [`Self::split_field_addr`]
@@ -253,6 +376,8 @@ struct Lowerer<'a, 'b> {
     /// Set when the body assigned a local [`assigned_slots`] missed: the
     /// build is then unsound and `build_function` reports it.
     unlisted_assignment: bool,
+    /// See [`Built::called_leaf`].
+    called_leaf: bool,
 }
 
 /// Which local slots `tfunc`'s body assigns after the entry loads them:
@@ -415,7 +540,33 @@ struct ReceiverKey {
 enum ReceiverGuard {
     Method(u32),
     Class(u64),
+    /// A method entry, and whether the call's gates with it (see
+    /// [`OwnVar::facts`]).
+    Entry(u32, bool),
 }
+
+/// A loop variable whose pin the loop refills (see [`own_steps`]), or a
+/// local with a pin of its own that keeps such a one's item (see
+/// [`own_kept`]).
+struct OwnVar {
+    slot: u32,
+    /// The kept item's pin.
+    kept: Option<u32>,
+    /// The payload pointer of the instance it holds, null when unknown:
+    /// each step in line sets it, and whatever drops a kept receiver
+    /// drops it.
+    inst: Variable,
+    /// That instance's class (its payload pointer), null when unknown.
+    class: Variable,
+    /// What is known of the instance's class, a bit for each of `guards`
+    /// (and [`COUNTS_PLAIN`]). A step in line to another instance of the
+    /// class keeps it, so a loop asks once.
+    facts: Variable,
+    guards: Vec<ReceiverGuard>,
+}
+
+/// The bit of [`OwnVar::facts`] that says counts are updated plainly.
+const COUNTS_PLAIN: i64 = 1 << 62;
 
 /// The most of each a function keeps.
 const MAX_KEPT_FIELDS: usize = 4;
@@ -452,7 +603,7 @@ fn kept_container(site: &AttrSiteMeta) -> Option<HeadKind> {
 /// already.
 fn site_position(site: &AttrSiteMeta) -> Option<(u64, u32, FieldsAt)> {
     let (ver, idx, layout) = site.position?;
-    if !site.path.is_empty() || site.new_key {
+    if !(site.path.is_empty() || site.var.is_some()) || site.new_key {
         return None;
     }
     if site.slot_member {
@@ -514,9 +665,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .kept_receivers
             .iter()
             .filter(|k| slot.is_none_or(|s| k.key.is_none_or(|key| key.slot == s)));
+        let own = self
+            .own_vars
+            .iter()
+            .filter(|k| slot.is_none_or(|s| s == k.slot));
         let bases: Vec<Variable> = fields
             .map(|k| k.base)
             .chain(receivers.map(|k| k.base))
+            .chain(own.flat_map(|k| [k.inst, k.class, k.facts]))
             .collect();
         if bases.is_empty() {
             return;
@@ -537,7 +693,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .kept_fields
             .iter()
             .position(|k| (k.slot, k.ver, k.at) == (slot, ver, at))?;
-        (site.slot == slot).then_some((k, idx))
+        (site.var.unwrap_or(site.slot) == slot).then_some((k, idx))
     }
 
     /// The address of the `idx`th field of the `k`th kept fields, whose
@@ -562,7 +718,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let kept = self.b.use_var(base);
         let check = self.b.create_block();
         let have = self.b.create_block();
-        self.b.set_cold_block(check);
+        // (Each turn's instance is checked anew, by what its loop knows.)
+        if self.own_var(pin).is_none() {
+            self.b.set_cold_block(check);
+        }
         self.b.ins().brif(kept, have, &[], check, &[]);
         self.b.switch_to_block(check);
         let inst = self.inline_arg_guard(l, pin, ver, miss);
@@ -611,15 +770,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 vals
             }
             FieldsAt::Split | FieldsAt::Mixed => {
+                let given = block.is_some();
                 let block = match block {
                     Some(block) => {
                         let none = self.b.ins().icmp_imm(IntCC::Equal, block, 0);
                         self.miss_if(none, miss);
                         block
                     }
-                    None => self.inline_split_values(l, inst, miss),
+                    None => self.inline_split_values(l, inst, exclusive, miss),
                 };
-                if exclusive {
+                if exclusive && given {
                     let t = MemFlags::trusted();
                     let borrow = self.b.ins().sload32(t, inst, l.inst_split_borrow);
                     let busy = self.b.ins().icmp_imm(IntCC::NotEqual, borrow, 0);
@@ -930,13 +1090,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     if at != FieldsAt::Split && !slots_ok {
                         continue;
                     }
-                    let key = (site.slot, ver, at);
+                    let slot = site.var.unwrap_or(site.slot);
+                    let key = (slot, ver, at);
                     match uses.iter_mut().find(|u| (u.0, u.1, u.2) == key) {
                         Some(u) => {
                             u.3 = u.3.max(idx + 1);
                             u.4 += 1;
                         }
-                        None => uses.push((site.slot, ver, at, idx + 1, 1)),
+                        None => uses.push((slot, ver, at, idx + 1, 1)),
                     }
                 }
                 TOp::CallMethod { token, .. } if token & runtime::METHOD_NATIVE == 0 => {
@@ -950,6 +1111,30 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         uses.sort_by_key(|u| std::cmp::Reverse(u.4));
         uses.truncate(MAX_KEPT_FIELDS);
         let none = self.b.ins().iconst(self.ptr_ty, 0);
+        let mut own: Vec<u32> = own_steps(self.tfunc).iter().map(|s| s.var).collect();
+        own.sort_unstable();
+        own.dedup();
+        let kept = own_kept(self.tfunc);
+        let own = own
+            .into_iter()
+            .map(|slot| (slot, None))
+            .chain(kept.iter().map(|k| (k.slot, Some(k.pin))));
+        for (slot, kept) in own.collect::<Vec<_>>() {
+            let inst = self.b.declare_var(self.ptr_ty);
+            let class = self.b.declare_var(self.ptr_ty);
+            let facts = self.b.declare_var(types::I64);
+            self.b.def_var(inst, none);
+            self.b.def_var(class, none);
+            self.b.def_var(facts, none);
+            self.own_vars.push(OwnVar {
+                slot,
+                kept,
+                inst,
+                class,
+                facts,
+                guards: Vec::new(),
+            });
+        }
         for (slot, ver, at, need, _) in uses {
             let base = self.b.declare_var(self.ptr_ty);
             self.b.def_var(base, none);
@@ -1257,6 +1442,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             attr_of: HashMap::default(),
             kept_fields: Vec::new(),
             kept_receivers: Vec::new(),
+            own_vars: Vec::new(),
+            own_pins: HashSet::default(),
             recv_facts: Vec::new(),
             pending_facts: None,
             facts_kept: false,
@@ -1271,6 +1458,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             assignable: Vec::new(),
             var_slots: Vec::new(),
             unlisted_assignment: false,
+            called_leaf: false,
         }
     }
 
@@ -1710,6 +1898,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.emit_stmt(stmt);
             i += 1;
         }
+        // (What the next block takes from the stack may outlive the turn.)
+        for k in 0..self.vstack.len() {
+            let v = self.vstack[k].0;
+            self.vstack[k].0 = self.keep_pin(v);
+        }
         self.enter_loops();
         match block.term {
             TTerm::Return => self.emit_return(),
@@ -2148,6 +2341,162 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// The loop variable `pin` was loaded from, when its loop refills that
+    /// pin: its number.
+    fn own_var(&self, pin: Value) -> Option<usize> {
+        let slot = *self.local_of.get(&pin)?;
+        self.own_vars.iter().position(|o| o.slot == slot)
+    }
+
+    /// `v`, about to be kept past the turn of the loop it may have come
+    /// from: a pin the loop refills is copied to one that stays.
+    fn keep_pin(&mut self, v: Value) -> Value {
+        if !self.own_pins.contains(&v) {
+            return v;
+        }
+        let none = self.b.ins().iconst(types::I64, -1);
+        self.copy_pin(v, none)
+    }
+
+    /// Another pin for what the refilled pin `v` holds: `own` with that put
+    /// in it, or a new one for `-1`.
+    fn copy_pin(&mut self, v: Value, own: Value) -> Value {
+        let sig = self.list_helper_sig();
+        let helper = self
+            .b
+            .ins()
+            .iconst(self.ptr_ty, runtime::pin_copy_helper_addr() as i64);
+        let call = self.call_pure(sig, helper, &[self.frame_ptr, v, own]);
+        self.b.inst_results(call)[0]
+    }
+
+    /// `slot = v`, for a local with a pin of its own (see [`own_kept`]) and
+    /// the value of a variable that has one: the item goes into the
+    /// local's pin. `false`, with nothing done, for any other store.
+    fn store_kept(&mut self, slot: u32, v: Value) -> bool {
+        let to = self.own_vars.iter().position(|o| o.slot == slot);
+        let Some((to, pin)) = to.and_then(|k| Some((k, self.own_vars[k].kept?))) else {
+            return false;
+        };
+        let Some(from) = self.own_var(v).filter(|&from| from != to) else {
+            return false;
+        };
+        // (`a, last = last, t`: the item `last` had is still to be stored.)
+        if self.vstack.iter().any(|(v, _)| self.own_pins.contains(v)) {
+            return false;
+        }
+        let pin = self.b.ins().iconst(types::I64, i64::from(pin));
+        let done = self.b.create_block();
+        let new = self.b.append_block_param(done, types::I64);
+        let inst = self.b.append_block_param(done, self.ptr_ty);
+        let class = self.b.append_block_param(done, self.ptr_ty);
+        let facts = self.b.append_block_param(done, types::I64);
+        if let Some(l) = runtime::obj_layout() {
+            let l = *l;
+            let miss = self.b.create_block();
+            let i = self.own_inst(&l, from, v, miss);
+            let c = self.b.use_var(self.own_vars[from].class);
+            let at = self.own_pin_at(&l, pin);
+            let last = self
+                .b
+                .ins()
+                .uload8(types::I32, MemFlags::trusted(), at, l.pin_obj);
+            let want = i64::from(l.tag_instance);
+            let bad = self.b.ins().icmp_imm(IntCC::NotEqual, last, want);
+            self.miss_if(bad, miss);
+            let last = self
+                .b
+                .ins()
+                .load(self.ptr_ty, MemFlags::trusted(), at, l.pin_obj + 8);
+            let f = self.own_refill(&l, at, to, (i, c), last, miss);
+            self.b
+                .ins()
+                .jump(done, &[pin.into(), i.into(), c.into(), f.into()]);
+            self.b.switch_to_block(miss);
+        }
+        let got = self.copy_pin(v, pin);
+        let none = self.b.ins().iconst(self.ptr_ty, 0);
+        self.b
+            .ins()
+            .jump(done, &[got.into(), none.into(), none.into(), none.into()]);
+        self.b.switch_to_block(done);
+        let var = self.vars[slot as usize].expect("managed local");
+        self.def_local(var, new);
+        self.b.def_var(self.own_vars[to].inst, inst);
+        self.b.def_var(self.own_vars[to].class, class);
+        self.b.def_var(self.own_vars[to].facts, facts);
+        true
+    }
+
+    /// The payload pointer of the instance in `pin`, the `k`th own
+    /// variable's: known since the step that brought it, or read from the
+    /// pin (anything but an instance branches to `miss`).
+    fn own_inst(&mut self, l: &runtime::ObjLayout, k: usize, pin: Value, miss: Block) -> Value {
+        let var = self.own_vars[k].inst;
+        let have = self.b.create_block();
+        let look = self.b.create_block();
+        self.b.set_cold_block(look);
+        let known = self.b.use_var(var);
+        self.b.ins().brif(known, have, &[], look, &[]);
+        self.b.switch_to_block(look);
+        let t = MemFlags::trusted();
+        let ctx = self.b.ins().load(self.ptr_ty, t, self.frame_ptr, OFF_CTX);
+        let n = self.b.ins().load(types::I64, t, ctx, l.ctx_pins_len);
+        let out = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, pin, n);
+        self.miss_if(out, miss);
+        let inst = self.pinned_instance(l, ctx, pin, miss);
+        let cls = self.b.ins().load(self.ptr_ty, t, inst, l.inst_class);
+        self.b.def_var(var, inst);
+        self.b.def_var(self.own_vars[k].class, cls);
+        self.b.ins().jump(have, &[]);
+        self.b.switch_to_block(have);
+        self.b.use_var(var)
+    }
+
+    /// The payload pointer of the instance a pin operand names (`None`, or
+    /// anything but an instance, branches to `miss`).
+    fn instance_of(&mut self, l: &runtime::ObjLayout, pin: Value, miss: Block) -> Value {
+        if let Some(k) = self.own_var(pin) {
+            return self.own_inst(l, k, pin, miss);
+        }
+        let t = MemFlags::trusted();
+        let ctx = self.b.ins().load(self.ptr_ty, t, self.frame_ptr, OFF_CTX);
+        let n = self.b.ins().load(types::I64, t, ctx, l.ctx_pins_len);
+        let out = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, pin, n);
+        self.miss_if(out, miss);
+        self.pinned_instance(l, ctx, pin, miss)
+    }
+
+    /// Run `check` (which branches elsewhere when it fails) unless the
+    /// `k`th own variable's class is known to have passed `guard`.
+    fn own_fact(&mut self, k: usize, guard: ReceiverGuard, check: impl FnOnce(&mut Self)) {
+        let own = &mut self.own_vars[k];
+        let at = own.guards.iter().position(|g| *g == guard);
+        let bit = at.unwrap_or_else(|| {
+            own.guards.push(guard);
+            own.guards.len() - 1
+        });
+        let facts = own.facts;
+        if bit >= 62 {
+            check(self);
+            return;
+        }
+        let ask = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(ask);
+        let known = self.b.use_var(facts);
+        let has = self.b.ins().band_imm(known, 1 << bit);
+        self.b.ins().brif(has, done, &[], ask, &[]);
+        self.b.switch_to_block(ask);
+        check(self);
+        let known = self.b.use_var(facts);
+        let bit = self.b.ins().iconst(types::I64, 1 << bit);
+        let more = self.b.ins().bor(known, bit);
+        self.b.def_var(facts, more);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
     /// The validated receiver in local `slot`, if any.
     fn recv_fact(&self, slot: Option<u32>) -> Option<(Value, Value)> {
         let slot = slot?;
@@ -2230,10 +2579,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let var = self.vars[slot as usize].expect("managed local");
                 let v = self.b.use_var(var);
                 self.local_of.insert(v, slot);
+                if self.own_vars.iter().any(|o| o.slot == slot) {
+                    self.own_pins.insert(v);
+                }
                 self.vstack.push((v, ty));
             }
             TOp::StoreLocal(slot) => {
                 let (v, _) = self.pop();
+                if self.store_kept(slot, v) {
+                    return;
+                }
+                let v = self.keep_pin(v);
                 let var = self.vars[slot as usize].expect("managed local");
                 self.def_local(var, v);
             }
@@ -2318,9 +2674,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 if is_self && self.self_func.is_some() {
                     self.emit_call_self(token, argc, ret, stmt.pc);
-                } else if let Some((body, params)) = self.inline_callee_for(call, ret, stmt.pc) {
+                    return;
+                }
+                if let Some((body, params)) = self.inline_callee_for(call, ret, stmt.pc) {
                     self.emit_call_py_inline(&body, &params, call, ret, stmt.pc);
-                } else if let Some((ix, from)) = self.leaf_for(token, argc, 0, 0) {
+                    return;
+                }
+                self.called_leaf |= self.tfunc.leaf_calls.binary_search(&stmt.pc).is_ok();
+                if let Some((ix, from)) = self.leaf_for(token, argc, 0, 0) {
                     self.emit_call_leaf(ix, &from, call, ret, stmt.pc);
                 } else {
                     self.emit_call_py(token, argc, 0, 0, 0, ret, stmt.pc);
@@ -2454,7 +2815,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             TOp::CallMethod { token, argc, ret } => {
                 if let Some(body) = self.inline_body_for(token, argc, ret, stmt.pc) {
                     self.emit_call_method_inline(&body, token, argc, ret, stmt.pc);
-                } else if let Some(ix) = self.method_leaf_for(token, argc, ret) {
+                    return;
+                }
+                self.called_leaf |= self.tfunc.leaf_calls.binary_search(&stmt.pc).is_ok();
+                if let Some(ix) = self.method_leaf_for(token, argc, ret) {
                     self.emit_call_method_leaf(ix, token, argc, ret, stmt.pc);
                 } else {
                     self.facts_through_update = true;
@@ -3742,7 +4106,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let merge = self.b.create_block();
         self.b.append_block_param(merge, types::I64);
         let one = self.b.ins().iconst(types::I64, 1);
-        self.b.ins().brif(same, merge, &[one.into()], slow, &[]);
+        if let Some(l) = runtime::obj_layout() {
+            // Two instances: by their addresses.
+            let l = *l;
+            let other = self.b.create_block();
+            self.b.ins().brif(same, merge, &[one.into()], other, &[]);
+            self.b.switch_to_block(other);
+            let a = self.instance_of(&l, a_pin, slow);
+            let b = self.instance_of(&l, b_pin, slow);
+            let same = self.b.ins().icmp(IntCC::Equal, a, b);
+            let same = self.b.ins().uextend(types::I64, same);
+            self.b.ins().jump(merge, &[same.into()]);
+        } else {
+            self.b.ins().brif(same, merge, &[one.into()], slow, &[]);
+        }
         self.b.switch_to_block(slow);
         let sig = self.list_helper_sig();
         let helper = self
@@ -4054,7 +4431,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let args = self.block_args();
         let eb = self.cl_blocks[exit];
         let mut got = Vec::with_capacity(steps.len());
-        for &(seq_slot, _, elem, buf) in steps {
+        // The steps' own pins (see [`own_steps`]), and what is known of
+        // their instances after them.
+        let own_steps: Vec<OwnStep> = own_steps(self.tfunc)
+            .into_iter()
+            .filter(|s| s.block == self.block)
+            .collect();
+        let mut after: Vec<(usize, Value, Value, Value)> = Vec::new();
+        for (at, &(seq_slot, var_slot, elem, buf)) in steps.iter().enumerate() {
             let seq_var = self.vars[seq_slot as usize].expect("managed list seq");
             let seq = self.b.use_var(seq_var);
             if let Some(kind) = buf {
@@ -4105,12 +4489,48 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.ins().jump(got_b, &[BlockArg::from(v)]);
                 self.b.switch_to_block(miss);
             }
-            let sig = self.list_helper_sig();
+            let own = own_steps.iter().find(|s| s.list == at).map(|s| {
+                let k = self.own_vars.iter().position(|o| o.slot == var_slot);
+                let first = self.b.ins().iconst(types::I64, i64::from(s.pin));
+                let pin = if s.two {
+                    // (The one its variable doesn't hold.)
+                    let var = self.vars[var_slot as usize].expect("managed loop var");
+                    let held = self.b.use_var(var);
+                    let held = self.b.ins().icmp(IntCC::Equal, held, first);
+                    let held = self.b.ins().uextend(types::I64, held);
+                    self.b.ins().iadd(first, held)
+                } else {
+                    first
+                };
+                (k.expect("an own step's variable"), pin)
+            });
+            if let Some((k, _)) = own {
+                let inst = self.b.append_block_param(got_b, self.ptr_ty);
+                let class = self.b.append_block_param(got_b, self.ptr_ty);
+                let facts = self.b.append_block_param(got_b, types::I64);
+                after.push((k, inst, class, facts));
+            }
+            if let (Some(l), Some((k, pin))) = (runtime::obj_layout(), own) {
+                let l = *l;
+                let miss = self.b.create_block();
+                let (inst, class, facts) =
+                    self.own_step(&l, (seq, seq_slot, idx), pin, k, miss, (eb, &args));
+                self.b.ins().jump(
+                    got_b,
+                    &[pin.into(), inst.into(), class.into(), facts.into()],
+                );
+                self.b.switch_to_block(miss);
+            }
+            let sig = self.quad_helper_sig();
             let helper = self
                 .b
                 .ins()
                 .iconst(self.ptr_ty, runtime::list_next_helper_addr() as i64);
-            let call = self.call_pure(sig, helper, &[self.frame_ptr, seq, idx]);
+            let ownv = match own {
+                Some((_, pin)) => pin,
+                None => self.b.ins().iconst(types::I64, -1),
+            };
+            let call = self.call_pure(sig, helper, &[self.frame_ptr, seq, idx, ownv]);
             let status = self.b.inst_results(call)[0];
             let fetched = self.b.create_block();
             let rest_b = self.b.create_block();
@@ -4121,7 +4541,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 .b
                 .ins()
                 .load(Self::cl_ty(elem), trusted, self.frame_ptr, OFF_RET_BITS);
-            self.b.ins().jump(got_b, &[BlockArg::from(res)]);
+            let mut held = vec![BlockArg::from(res)];
+            if own.is_some() {
+                let none = self.b.ins().iconst(self.ptr_ty, 0);
+                held.extend([BlockArg::from(none); 3]);
+            }
+            self.b.ins().jump(got_b, &held);
             self.b.switch_to_block(rest_b);
             let deopt_b = self.b.create_block();
             let is_done = self.b.ins().icmp_imm(IntCC::Equal, status, 1);
@@ -4134,6 +4559,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         for (&(_, var_slot, ..), v) in steps.iter().zip(got) {
             let var = self.vars[var_slot as usize].expect("managed loop var");
             self.def_local(var, v);
+        }
+        for (k, inst, class, facts) in after {
+            self.b.def_var(self.own_vars[k].inst, inst);
+            self.b.def_var(self.own_vars[k].class, class);
+            self.b.def_var(self.own_vars[k].facts, facts);
         }
         if let Some((slot, start)) = count {
             let var = self.vars[slot as usize].expect("managed loop var");
@@ -4148,6 +4578,115 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.def_local(idx_var, next);
         let bb = self.cl_blocks[body];
         self.b.ins().jump(bb, &args);
+    }
+
+    /// One step in line of a loop over the list of objects in pin `seq`
+    /// (local `seq_slot`) at `idx`: the item, an instance of the class of
+    /// the one the loop's own pin `pin` holds, goes into that pin, which
+    /// lets go of that one. Returns the instance's payload pointer, its
+    /// class's, and the facts of the `k`th own variable that hold for it
+    /// too. The list's end goes to `end`; anything else branches to `miss`,
+    /// before the pin changes.
+    fn own_step(
+        &mut self,
+        l: &runtime::ObjLayout,
+        (seq, seq_slot, idx): (Value, u32, Value),
+        pin: Value,
+        k: usize,
+        miss: Block,
+        end: (Block, &[BlockArg]),
+    ) -> (Value, Value, Value) {
+        let t = MemFlags::trusted();
+        let ptr = self.ptr_ty;
+        let (items, len) =
+            self.list_items(l, seq, BufSrc::Local(seq_slot), JitType::Obj, miss, true);
+        let more = self.b.create_block();
+        let here = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        self.b.ins().brif(here, more, &[], end.0, end.1);
+        self.b.switch_to_block(more);
+        let off = self.b.ins().ishl_imm(idx, 4);
+        let e = self.b.ins().iadd(items, off);
+        let at = self.own_pin_at(l, pin);
+        let tag = self.b.ins().uload8(types::I32, t, e, 0);
+        let last = self.b.ins().uload8(types::I32, t, at, l.pin_obj);
+        // Both instances (a pin nothing has filled yet holds none).
+        let want = i64::from(l.tag_instance);
+        let bad = self.b.ins().icmp_imm(IntCC::NotEqual, tag, want);
+        self.miss_if(bad, miss);
+        let bad = self.b.ins().icmp_imm(IntCC::NotEqual, last, want);
+        self.miss_if(bad, miss);
+        let inst = self.b.ins().load(ptr, t, e, 8);
+        let last = self.b.ins().load(ptr, t, at, l.pin_obj + 8);
+        let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
+        let facts = self.own_refill(l, at, k, (inst, cls), last, miss);
+        (inst, cls, facts)
+    }
+
+    /// The address of the refilled pin `pin`.
+    fn own_pin_at(&mut self, l: &runtime::ObjLayout, pin: Value) -> Value {
+        let t = MemFlags::trusted();
+        let ctx = self.b.ins().load(self.ptr_ty, t, self.frame_ptr, OFF_CTX);
+        let pins = self.b.ins().load(self.ptr_ty, t, ctx, l.ctx_pins_ptr);
+        let off = self.b.ins().imul_imm(pin, i64::from(l.pin_size));
+        self.b.ins().iadd(pins, off)
+    }
+
+    /// Put the instance `inst`, of class `cls`, in the pin at `at`, the
+    /// `k`th own variable's, in place of the instance `last`, of that class
+    /// and with another owner left; what's known of the class by the
+    /// variable's facts, which hold for the new one too. Anything else
+    /// branches to `miss`, before the pin changes.
+    fn own_refill(
+        &mut self,
+        l: &runtime::ObjLayout,
+        at: Value,
+        k: usize,
+        (inst, cls): (Value, Value),
+        last: Value,
+        miss: Block,
+    ) -> Value {
+        let t = MemFlags::trusted();
+        let ptr = self.ptr_ty;
+        // Of one class, and the last one with an owner left.
+        let was = self.b.ins().load(ptr, t, last, l.inst_class);
+        let n = self.b.ins().load(types::I64, t, last, l.inst_strong);
+        let other = self.b.ins().icmp(IntCC::NotEqual, cls, was);
+        self.miss_if(other, miss);
+        let sole = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, n, 1);
+        self.miss_if(sole, miss);
+        // Counts updated plainly (asked once, as the class's facts are).
+        // (What is known is of the class of the instance the variable
+        // held.)
+        let known = self.b.use_var(self.own_vars[k].class);
+        let facts = self.b.use_var(self.own_vars[k].facts);
+        let none = self.b.ins().iconst(types::I64, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, known, cls);
+        let facts = self.b.ins().select(same, facts, none);
+        let plain = self.b.ins().iconst(types::I64, COUNTS_PLAIN);
+        let known = self.b.ins().band(facts, plain);
+        let ask = self.b.create_block();
+        let go = self.b.create_block();
+        let held = self.b.append_block_param(go, types::I64);
+        self.b.set_cold_block(ask);
+        self.b
+            .ins()
+            .brif(known, go, &[BlockArg::from(facts)], ask, &[]);
+        self.b.switch_to_block(ask);
+        let flag = self.b.ins().iconst(ptr, l.counts_shared as i64);
+        let shared = self.b.ins().uload8(types::I64, t, flag, 0);
+        self.miss_if(shared, miss);
+        let facts = self.b.ins().bor(facts, plain);
+        self.b.ins().jump(go, &[BlockArg::from(facts)]);
+        self.b.switch_to_block(go);
+        // (In this order they may be the same instance.)
+        let n = self.b.ins().load(types::I64, t, inst, l.inst_strong);
+        let n = self.b.ins().iadd_imm(n, 1);
+        self.b.ins().store(t, n, inst, l.inst_strong);
+        let n = self.b.ins().load(types::I64, t, last, l.inst_strong);
+        let n = self.b.ins().iadd_imm(n, -1);
+        self.b.ins().store(t, n, last, l.inst_strong);
+        self.b.ins().store(t, inst, at, l.pin_obj + 8);
+        held
     }
 
     /// `min`/`max` of the `n` operands on top, of one scalar lane: the
@@ -5174,10 +5713,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             );
             self.b.switch_to_block(full);
         }
-        let n = self.b.ins().load(types::I64, t, ctx, l.ctx_pins_len);
-        let out = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, pin, n);
-        self.miss_if(out, miss);
-        let inst = self.pinned_instance(l, ctx, pin, miss);
+        let inst = if let Some(k) = self.own_var(pin) {
+            self.own_inst(l, k, pin, miss)
+        } else {
+            let n = self.b.ins().load(types::I64, t, ctx, l.ctx_pins_len);
+            let out = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, pin, n);
+            self.miss_if(out, miss);
+            self.pinned_instance(l, ctx, pin, miss)
+        };
         let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
         let lazy = self.b.ins().load(ptr, t, inst, l.inst_dict_lazy);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
@@ -6328,7 +6871,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
         if let Some(l) = runtime::obj_layout().copied() {
             let slow_b = self.b.create_block();
-            self.inline_method_guard(&l, recv.0, token, slow_b);
+            self.inline_method_guard(&l, recv.0, token, false, slow_b);
             let (enter_addr, _, _) =
                 runtime::self_call_helper_addrs().expect("checked by the engine");
             let sig = self.self_sig();
@@ -6382,8 +6925,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         l: &runtime::ObjLayout,
         pin: Value,
         token: u32,
+        gates: bool,
         miss: Block,
     ) -> (Value, Value) {
+        if let Some(k) = self.own_var(pin) {
+            return self.own_method_guard(l, k, pin, token, gates, miss);
+        }
         let t = MemFlags::trusted();
         let ptr = self.ptr_ty;
         let ctx = self.b.ins().load(ptr, t, self.frame_ptr, OFF_CTX);
@@ -6461,7 +7008,91 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let bad = self.b.ins().bor(foreign, shadowed);
         self.b.ins().brif(bad, miss, &[], hit, &[]);
         self.b.switch_to_block(hit);
+        if gates {
+            self.inline_call_gates(l, miss);
+        }
         (block, inst)
+    }
+
+    /// [`Self::inline_method_guard`] on the `k`th own variable, whose class
+    /// is checked, and the entry and the call's gates with it, once a loop
+    /// (see [`OwnVar`]).
+    fn own_method_guard(
+        &mut self,
+        l: &runtime::ObjLayout,
+        k: usize,
+        pin: Value,
+        token: u32,
+        gates: bool,
+        miss: Block,
+    ) -> (Value, Value) {
+        let t = MemFlags::trusted();
+        let ptr = self.ptr_ty;
+        let inst = self.own_inst(l, k, pin, miss);
+        self.own_fact(k, ReceiverGuard::Entry(token, gates), |s| {
+            let ctx = s.b.ins().load(ptr, t, s.frame_ptr, OFF_CTX);
+            let methods = s.b.ins().load(ptr, t, ctx, l.ctx_methods);
+            let n = s.b.ins().load(types::I64, t, methods, l.methods_len);
+            let out =
+                s.b.ins()
+                    .icmp_imm(IntCC::UnsignedLessThanOrEqual, n, i64::from(token));
+            s.miss_if(out, miss);
+            let e = s.method_entry(l, token);
+            let code_at = s.b.ins().load(ptr, t, e, l.method_upd_code_at);
+            let unarmed = s.b.ins().icmp_imm(IntCC::Equal, code_at, 0);
+            s.miss_if(unarmed, miss);
+            let want = s.b.ins().load(ptr, t, e, l.method_upd_code);
+            let code = s.b.ins().load(ptr, t, code_at, 0);
+            let swapped = s.b.ins().icmp(IntCC::NotEqual, code, want);
+            let ver = s.b.ins().load(types::I64, t, e, l.method_ver);
+            let cls = s.b.ins().load(ptr, t, inst, l.inst_class);
+            let cver = s.b.ins().load(types::I64, t, cls, l.type_attr_version);
+            let stale = s.b.ins().icmp(IntCC::NotEqual, cver, ver);
+            let flag = s.b.ins().iconst(ptr, l.cells_unguarded as i64);
+            let shared = s.b.ins().uload8(types::I64, t, flag, 0);
+            let shared = s.b.ins().icmp_imm(IntCC::NotEqual, shared, 0);
+            let bad = s.b.ins().bor(swapped, stale);
+            let bad = s.b.ins().bor(bad, shared);
+            s.miss_if(bad, miss);
+            if gates {
+                s.inline_call_gates(l, miss);
+            }
+        });
+        // This instance's values, as `inline_method_guard` asks.
+        let lazy = self.b.ins().load(ptr, t, inst, l.inst_dict_lazy);
+        let borrow = self.b.ins().sload32(t, inst, l.inst_split_borrow);
+        let block = self.b.ins().load(ptr, t, inst, l.inst_split_block);
+        let busy = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
+        self.miss_if(busy, miss);
+        self.miss_if(lazy, miss);
+        let hit = self.b.create_block();
+        let values = self.b.create_block();
+        self.b.ins().brif(block, values, &[], hit, &[]);
+        self.b.switch_to_block(values);
+        let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
+        let keys = self.b.ins().load(ptr, t, block, l.split_keys);
+        let ckeys = self.b.ins().load(ptr, t, cls, l.type_shared_keys);
+        let len = self.b.ins().uload32(t, block, l.split_len);
+        let e = self.method_entry(l, token);
+        let shadow = self.b.ins().uload32(t, e, l.method_upd_shadow);
+        let foreign = self.b.ins().icmp(IntCC::NotEqual, keys, ckeys);
+        self.miss_if(foreign, miss);
+        let shadowed = self.b.ins().icmp(IntCC::UnsignedGreaterThan, len, shadow);
+        self.b.ins().brif(shadowed, miss, &[], hit, &[]);
+        self.b.switch_to_block(hit);
+        (block, inst)
+    }
+
+    /// The address of method token `token`'s entry (in range).
+    fn method_entry(&mut self, l: &runtime::ObjLayout, token: u32) -> Value {
+        let t = MemFlags::trusted();
+        let ptr = self.ptr_ty;
+        let ctx = self.b.ins().load(ptr, t, self.frame_ptr, OFF_CTX);
+        let methods = self.b.ins().load(ptr, t, ctx, l.ctx_methods);
+        let buf = self.b.ins().load(ptr, t, methods, l.methods_buf);
+        self.b
+            .ins()
+            .iadd_imm(buf, i64::from(token) * i64::from(l.method_size))
     }
 
     /// The in-line body of method token `token` (see
@@ -6541,80 +7172,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if let Some(lane) = body.ret {
             self.b.append_block_param(join_b, Self::cl_ty(lane));
         }
-        // Where each receiver keeps the fields the body reads: `self`'s
-        // once the method's guard has passed, an object argument's once
-        // its class is checked.
-        let mut bases: Vec<(Option<Value>, Option<Value>)> = vec![(None, None); n + 1];
-        for r in 0..=n {
-            let fields =
-                || (0..body.field_recv.len()).filter(|&k| body.field_recv[k] as usize == r);
-            let at = fields().fold(FieldsAt::Nowhere, |at, k| {
-                let here = match body.field_at[k] {
-                    FieldAt::Slot { layout, .. } => FieldsAt::Slots(layout),
-                    _ => FieldsAt::Split,
-                };
-                if at == FieldsAt::Nowhere || at == here {
-                    here
-                } else {
-                    FieldsAt::Mixed
-                }
-            });
-            if r > 0 && at == FieldsAt::Nowhere {
-                continue;
-            }
-            let stores = fields().any(|k| body.field_store[k]);
-            let (pin, guard) = if r == 0 {
-                (recv.0, ReceiverGuard::Method(token))
-            } else {
-                (args[r - 1].0, ReceiverGuard::Class(body.recv_ver[r]))
-            };
-            let kept = self
-                .local_of
-                .get(&pin)
-                .copied()
-                .filter(|_| at != FieldsAt::Mixed)
-                .and_then(|slot| self.kept_receiver(ReceiverKey { slot, guard, at }));
-            let have = kept.map(|base| {
-                let done = self.b.use_var(base);
-                let check = self.b.create_block();
-                let have = self.b.create_block();
-                self.b.set_cold_block(check);
-                self.b.ins().brif(done, have, &[], check, &[]);
-                self.b.switch_to_block(check);
-                have
-            });
-            let (inst, block) = match guard {
-                ReceiverGuard::Method(token) => {
-                    let (block, inst) = self.inline_method_guard(&l, pin, token, generic_b);
-                    self.inline_call_gates(&l, generic_b);
-                    (inst, Some(block))
-                }
-                ReceiverGuard::Class(ver) => (self.inline_arg_guard(&l, pin, ver, generic_b), None),
-            };
-            let exclusive = stores || kept.is_some();
-            let mut base = self.instance_fields(&l, inst, at, block, exclusive, generic_b);
-            if let (Some(var), Some(have)) = (kept, have) {
-                self.b.def_var(var, base);
-                self.b.ins().jump(have, &[]);
-                self.b.switch_to_block(have);
-                base = self.b.use_var(var);
-            }
-            bases[r] = match at {
-                FieldsAt::Nowhere => (None, None),
-                FieldsAt::Split => (Some(base), None),
-                FieldsAt::Slots(_) => (None, Some(base)),
-                FieldsAt::Mixed => {
-                    let layout = fields().find_map(|k| match body.field_at[k] {
-                        FieldAt::Slot { layout, .. } => Some(layout),
-                        _ => None,
-                    });
-                    let slots = FieldsAt::Slots(layout.expect("a mixed receiver's slots"));
-                    let slots = self.instance_fields(&l, inst, slots, None, stores, generic_b);
-                    (Some(base), Some(slots))
-                }
-            };
-        }
-
+        let mut locals = vec![recv];
+        locals.extend(args.iter().copied());
+        let bases = self.receiver_bases(body, &l, &locals, Some(token), generic_b);
         self.emit_inline_body(body, &l, recv, &args, &bases, generic_b, join_b, pc);
 
         // A miss: the method helper, from the start.
@@ -6634,11 +7194,102 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Where each object among `locals` (an in-line body's parameters, from
+    /// `self`) keeps the fields the body uses, once its class is checked:
+    /// `self`'s by the guard of method `token`, an argument's by its
+    /// version. A miss branches to `generic_b`.
+    fn receiver_bases(
+        &mut self,
+        body: &InlineMethod,
+        l: &runtime::ObjLayout,
+        locals: &[(Value, JitType)],
+        token: Option<u32>,
+        generic_b: Block,
+    ) -> Vec<(Option<Value>, Option<Value>)> {
+        // Where each receiver keeps the fields the body reads: `self`'s
+        // once the method's guard has passed, an object argument's once
+        // its class is checked.
+        let mut bases: Vec<(Option<Value>, Option<Value>)> = vec![(None, None); locals.len()];
+        for (r, &(pin, _)) in locals.iter().enumerate() {
+            let fields =
+                || (0..body.field_recv.len()).filter(|&k| body.field_recv[k] as usize == r);
+            let at = fields().fold(FieldsAt::Nowhere, |at, k| {
+                let here = match body.field_at[k] {
+                    FieldAt::Slot { layout, .. } => FieldsAt::Slots(layout),
+                    _ => FieldsAt::Split,
+                };
+                if at == FieldsAt::Nowhere || at == here {
+                    here
+                } else {
+                    FieldsAt::Mixed
+                }
+            });
+            let token = token.filter(|_| r == 0);
+            if token.is_none() && at == FieldsAt::Nowhere {
+                continue;
+            }
+            let stores = fields().any(|k| body.field_store[k]);
+            let guard = match token {
+                Some(token) => ReceiverGuard::Method(token),
+                None => ReceiverGuard::Class(body.recv_ver[r]),
+            };
+            let kept = self
+                .local_of
+                .get(&pin)
+                .copied()
+                .filter(|_| at != FieldsAt::Mixed)
+                .and_then(|slot| self.kept_receiver(ReceiverKey { slot, guard, at }));
+            let own = self.own_var(pin).is_some();
+            let have = kept.map(|base| {
+                let done = self.b.use_var(base);
+                let check = self.b.create_block();
+                let have = self.b.create_block();
+                if !own {
+                    self.b.set_cold_block(check);
+                }
+                self.b.ins().brif(done, have, &[], check, &[]);
+                self.b.switch_to_block(check);
+                have
+            });
+            let (inst, block) = match guard {
+                ReceiverGuard::Method(token) => {
+                    let (block, inst) = self.inline_method_guard(l, pin, token, true, generic_b);
+                    (inst, Some(block))
+                }
+                ReceiverGuard::Class(ver) => (self.inline_arg_guard(l, pin, ver, generic_b), None),
+                ReceiverGuard::Entry(..) => unreachable!("an own variable's alone"),
+            };
+            let exclusive = stores || kept.is_some();
+            let mut base = self.instance_fields(l, inst, at, block, exclusive, generic_b);
+            if let (Some(var), Some(have)) = (kept, have) {
+                self.b.def_var(var, base);
+                self.b.ins().jump(have, &[]);
+                self.b.switch_to_block(have);
+                base = self.b.use_var(var);
+            }
+            bases[r] = match at {
+                FieldsAt::Nowhere => (None, None),
+                FieldsAt::Split => (Some(base), None),
+                FieldsAt::Slots(_) => (None, Some(base)),
+                FieldsAt::Mixed => {
+                    let layout = fields().find_map(|k| match body.field_at[k] {
+                        FieldAt::Slot { layout, .. } => Some(layout),
+                        _ => None,
+                    });
+                    let slots = FieldsAt::Slots(layout.expect("a mixed receiver's slots"));
+                    let slots = self.instance_fields(l, inst, slots, None, stores, generic_b);
+                    (Some(base), Some(slots))
+                }
+            };
+        }
+        bases
+    }
+
     /// The in-line body of the function a plain call site calls (see
     /// `engine::InlineMethod::of_function`), and the value each of its
-    /// parameters takes, when the site passes a scalar for every one and
-    /// the embedder offers a body for their lanes whose result is the
-    /// scalar the site expects.
+    /// parameters takes, when the site passes a scalar or an object for
+    /// every one and the embedder offers a body for their lanes whose
+    /// result is what the site expects.
     fn inline_callee_for(
         &mut self,
         call: SiteCall,
@@ -6654,7 +7305,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 None => j,
                 Some(k) => ((call.perm >> (4 * k)) & 0xF) as usize,
             };
-            if !matches!(lane, JitType::Int | JitType::Float | JitType::Bool) {
+            if !matches!(
+                lane,
+                JitType::Int | JitType::Float | JitType::Bool | JitType::Obj
+            ) {
                 return None;
             }
             // (Two values for one slot leave another without.)
@@ -6667,7 +7321,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let lanes: Vec<JitType> = params.iter().map(|p| p.1).collect();
         let lookup = self.inline_method.as_mut()?;
         let body = lookup(call.token | runtime::INLINE_CALLEE, &lanes, pc)?;
-        if body.ret != Some(ret) || body.params.len() != n + body.defaults.len() {
+        if body.ret.unwrap_or(JitType::Obj) != ret || body.params.len() != n + body.defaults.len() {
             return None;
         }
         for (j, &bits) in body.defaults.iter().enumerate() {
@@ -6689,9 +7343,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// Lower a plain call whose body runs in line: the gates a call checks
     /// (once a loop, as a kept receiver's guard), then the body over the
     /// call's values. The function's identity and code are the frame's own
-    /// guards, as for any burned-in callee. The body only computes, so any
-    /// miss (an overflow, a zero divisor) makes the ordinary call, from the
-    /// start.
+    /// guards, as for any burned-in callee. The body's stores come last, so
+    /// any miss (an overflow, a zero divisor, an object of another class)
+    /// makes the ordinary call, from the start.
     fn emit_call_py_inline(
         &mut self,
         body: &InlineMethod,
@@ -6730,16 +7384,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         } else {
             self.inline_call_gates(&l, generic_b);
         }
+        let bases = self.receiver_bases(body, &l, params, None, generic_b);
+        let body_b = match body.ret {
+            Some(_) => join_b,
+            None => self.b.create_block(),
+        };
         self.emit_inline_body(
             body,
             &l,
             params[0],
             &params[1..],
-            &[],
+            &bases,
             generic_b,
-            join_b,
+            body_b,
             pc,
         );
+        if body.ret.is_none() {
+            self.b.switch_to_block(body_b);
+            let none = self.b.ins().iconst(types::I64, -1);
+            self.b.ins().jump(join_b, &[none.into()]);
+        }
 
         // A miss: the ordinary call, from the start.
         self.b.switch_to_block(generic_b);
@@ -6788,9 +7452,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             vars[s as usize] = Some(var);
         }
         let blocks: Vec<Block> = body.blocks.iter().map(|_| self.b.create_block()).collect();
+        for (ib, &cb) in body.blocks.iter().zip(&blocks) {
+            for &lane in &ib.entry {
+                self.b.append_block_param(cb, Self::cl_ty(lane));
+            }
+        }
         self.b.ins().jump(blocks[0], &[]);
         for (ib, &cb) in body.blocks.iter().zip(&blocks) {
             self.b.switch_to_block(cb);
+            let given = self.b.block_params(cb).to_vec();
+            self.vstack
+                .extend(given.into_iter().zip(ib.entry.iter().copied()));
             let mut writes: Vec<InlineWrite> = Vec::new();
             // The fields this block stored, by parameter and name.
             let mut stored: Vec<(u32, &str, Value, JitType)> = Vec::new();
@@ -6914,11 +7586,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.b.ins().jump(join_b, &[]);
                 }
                 InlineTerm::Jump(t) => {
-                    self.b.ins().jump(blocks[t], &[]);
+                    let rest = self.block_args();
+                    self.b.ins().jump(blocks[t], &rest);
                 }
                 InlineTerm::Branch { yes, no } => {
                     let cond = cond.expect("a branch's condition");
-                    self.b.ins().brif(cond, blocks[yes], &[], blocks[no], &[]);
+                    let rest = self.block_args();
+                    self.b
+                        .ins()
+                        .brif(cond, blocks[yes], &rest, blocks[no], &rest);
                 }
                 InlineTerm::Restart => {
                     self.b.ins().jump(generic_b, &[]);
@@ -7086,6 +7762,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         ver: u64,
         miss: Block,
     ) -> Value {
+        if let Some(k) = self.own_var(pin) {
+            let inst = self.own_inst(l, k, pin, miss);
+            self.own_fact(k, ReceiverGuard::Class(ver), |s| {
+                s.class_guard(l, inst, ver, miss);
+            });
+            return inst;
+        }
         let t = MemFlags::trusted();
         let ptr = self.ptr_ty;
         let ctx = self.b.ins().load(ptr, t, self.frame_ptr, OFF_CTX);
@@ -7108,6 +7791,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let bad = self.b.ins().bor(not_obj, not_inst);
         self.miss_if(bad, miss);
         let inst = self.b.ins().load(ptr, t, p, l.pin_obj + 8);
+        self.class_guard(l, inst, ver, miss);
+        inst
+    }
+
+    /// The instance `inst` (its payload pointer) is of the class whose
+    /// attribute version is `ver`, and cells aren't shared between
+    /// threads. Anything else branches to `miss`.
+    fn class_guard(&mut self, l: &runtime::ObjLayout, inst: Value, ver: u64, miss: Block) {
+        let t = MemFlags::trusted();
+        let ptr = self.ptr_ty;
         let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
         let cver = self.b.ins().load(types::I64, t, cls, l.type_attr_version);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
@@ -7117,25 +7810,34 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let shared = self.b.ins().icmp_imm(IntCC::NotEqual, shared, 0);
         let bad = self.b.ins().bor(stale, shared);
         self.miss_if(bad, miss);
-        inst
     }
 
     /// The split values of the instance at `inst` (its payload pointer,
     /// its class checked): unpublished, not being written, and over its
     /// class's names. Returns the block pointer; anything else (no values
     /// included) branches to `miss`.
-    fn inline_split_values(&mut self, l: &runtime::ObjLayout, inst: Value, miss: Block) -> Value {
+    fn inline_split_values(
+        &mut self,
+        l: &runtime::ObjLayout,
+        inst: Value,
+        exclusive: bool,
+        miss: Block,
+    ) -> Value {
         let t = MemFlags::trusted();
         let ptr = self.ptr_ty;
         let lazy = self.b.ins().load(ptr, t, inst, l.inst_dict_lazy);
+        self.miss_if(lazy, miss);
         let borrow = self.b.ins().sload32(t, inst, l.inst_split_borrow);
+        let held = if exclusive {
+            IntCC::NotEqual
+        } else {
+            IntCC::SignedLessThan
+        };
+        let busy = self.b.ins().icmp_imm(held, borrow, 0);
+        self.miss_if(busy, miss);
         let block = self.b.ins().load(ptr, t, inst, l.inst_split_block);
-        let busy = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
-        let other = self.b.ins().icmp_imm(IntCC::NotEqual, lazy, 0);
         let empty = self.b.ins().icmp_imm(IntCC::Equal, block, 0);
-        let bad = self.b.ins().bor(busy, other);
-        let bad = self.b.ins().bor(bad, empty);
-        self.miss_if(bad, miss);
+        self.miss_if(empty, miss);
         let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
         let keys = self.b.ins().load(ptr, t, block, l.split_keys);
         let ckeys = self.b.ins().load(ptr, t, cls, l.type_shared_keys);

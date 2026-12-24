@@ -1215,6 +1215,9 @@ pub struct AttrSiteMeta {
     /// runtime helper needs only the receiver's *pin*, so the path is
     /// compile-time metadata.
     pub path: Vec<String>,
+    /// The local that holds the receiver, when `slot` and `path` name an
+    /// item that stands for it (see [`crate::ELEM_SENTINEL`]).
+    pub var: Option<u32>,
     /// The attribute name.
     pub name: String,
     /// The value lane the site was typed with.
@@ -1833,9 +1836,14 @@ pub struct TFunc {
     /// JIT checks and enters the callee directly.
     pub py_dyn_calls: Vec<u32>,
     /// The pcs of `CallMethod`s whose callee was a small pure leaf when
-    /// the code compiled (see [`crate::analyze::MethodResolution::leaf`]):
+    /// the code compiled (see [`crate::analyze::MethodResolution::leaf`]),
+    /// and of calls passing objects to a function that runs in line:
     /// such a call doesn't repay a loop's element steps.
     pub leaf_calls: Vec<u32>,
+    /// Whether the code is worth having only with the bodies of those
+    /// methods in line (set by the admission rules: a loop over a list of
+    /// objects that is cheap because nothing in it is a call).
+    pub leaves_in_line: bool,
     /// OSR entry points (RFC 0059 WS3b): backward-jump target blocks
     /// enterable via `entry_pc`.
     pub osr_entries: Vec<OsrEntry>,

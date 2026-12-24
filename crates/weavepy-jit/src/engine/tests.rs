@@ -5,6 +5,7 @@ use crate::value::JitType;
 
 fn function(ops: &[TOp]) -> TFunc {
     TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
@@ -394,6 +395,7 @@ fn attribute_chains_keep_the_first_read_deopt_snapshot() {
                 slot_member: false,
                 in_line: false,
                 buf: None,
+                var: None,
                 position: None,
             })
             .collect();
@@ -720,6 +722,7 @@ fn cached_attribute_chains_keep_native_fallback_and_exact_exits() {
                 slot_member: false,
                 in_line: false,
                 buf: None,
+                var: None,
                 position: None,
             })
             .collect();
@@ -998,6 +1001,7 @@ fn adjacent_scalar_reads_share_only_a_guarded_value() {
                 slot_member: false,
                 in_line: false,
                 buf: None,
+                var: None,
                 position: None,
             };
             2

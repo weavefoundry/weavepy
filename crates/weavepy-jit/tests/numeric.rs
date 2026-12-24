@@ -62,6 +62,7 @@ fn st(pc: u32, op: TOp) -> TStmt {
 fn integer_binary(kind: ArithKind) -> TFunc {
     // def f(a, b): return a <operation> b
     TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
@@ -214,6 +215,7 @@ fn add_overflow_deopts_with_operands_spilled() {
     // a + b where a = i64::MAX, b = 1 must deopt at the BINARY_OP pc with
     // both operands on the spilled stack.
     let tfunc = TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
@@ -272,6 +274,7 @@ fn add_overflow_deopts_with_operands_spilled() {
 /// Build `def f(n): s=0; i=0; while i<n: s=s+i; i=i+1; return s`.
 fn sum_loop() -> TFunc {
     TFunc {
+        leaves_in_line: false,
         n_locals: 3, // 0=n, 1=s, 2=i
         local_types: vec![Some(JitType::Int), Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0],
@@ -379,6 +382,7 @@ fn while_loop_zero_iterations() {
 /// semantics that differ from Rust's truncating division on negatives.
 fn binop_fn(op: ArithKind) -> TFunc {
     TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
@@ -469,6 +473,7 @@ fn floordiv_by_zero_deopts() {
 fn int_truediv_returns_float() {
     // def f(a, b): return a / b  ->  float
     let tfunc = TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
