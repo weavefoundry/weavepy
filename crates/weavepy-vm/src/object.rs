@@ -15056,17 +15056,13 @@ impl Object {
                     let zero = BigInt::from(0);
                     if b.2 > zero {
                         b.0 < b.1
-                    } else if b.2 < zero {
-                        b.0 > b.1
                     } else {
-                        false
+                        b.2 < zero && b.0 > b.1
                     }
                 } else if r.step > 0 {
                     r.start < r.stop
-                } else if r.step < 0 {
-                    r.start > r.stop
                 } else {
-                    false
+                    r.step < 0 && r.start > r.stop
                 }
             }
             Object::Function(_)

@@ -2569,7 +2569,7 @@ impl<'c> Decoder<'c> {
             }
             // BINPUT, LONG_BINPUT and PUT: the next memo slot only, as
             // the pickler numbers them.
-            b'q' | b'r' | b'p' => {
+            b'p'..=b'r' => {
                 let slot = match opcode {
                     b'q' => usize::from(reader.byte()?),
                     b'r' => usize::try_from(reader.u32()?).ok()?,

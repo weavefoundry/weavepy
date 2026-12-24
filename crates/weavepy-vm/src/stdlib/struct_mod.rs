@@ -3377,10 +3377,8 @@ fn all_exact(args: &[Object]) -> Result<Object, RuntimeError> {
         items
             .iter()
             .all(|v| matches!(v, Object::Int(_) | Object::Long(_)))
-    } else if Rc::ptr_eq(cls, &bt.float_) {
-        items.iter().all(|v| matches!(v, Object::Float(_)))
     } else {
-        false
+        Rc::ptr_eq(cls, &bt.float_) && items.iter().all(|v| matches!(v, Object::Float(_)))
     };
     Ok(Object::Bool(all))
 }

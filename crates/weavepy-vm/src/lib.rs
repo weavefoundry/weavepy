@@ -38093,10 +38093,8 @@ impl Interpreter {
                     let (v, start, stop, step) = (i128::from(*v), r.start, r.stop, r.step);
                     Some(if step > 0 {
                         start <= v && v < stop && (v - start) % step == 0
-                    } else if step < 0 {
-                        stop < v && v <= start && (start - v) % -step == 0
                     } else {
-                        false
+                        step < 0 && stop < v && v <= start && (start - v) % -step == 0
                     })
                 }
                 _ => None,

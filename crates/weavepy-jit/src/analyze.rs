@@ -10791,10 +10791,9 @@ fn emit_instr(
             // WS6) — no real call, no deopt-able argument window
             // (only loads can produce a pinned value).
             if mark.kind == MarkKind::Len {
+                let sized = [JitType::Obj, JitType::Bytes, JitType::Str].contains(&arg_tys[0]);
                 let buf = measured
-                    .filter(|_| {
-                        matches!(arg_tys[0], JitType::Obj | JitType::Bytes | JitType::Str)
-                    })
+                    .filter(|_| sized)
                     .and_then(|top| buf_operand(code, plan, &top, probes))
                     // (A string without a header kept has its own helper.)
                     .filter(|(kind, src)| *kind != BufKind::Str || *src != BufSrc::Other);

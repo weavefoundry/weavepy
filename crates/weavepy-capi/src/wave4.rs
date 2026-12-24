@@ -1584,7 +1584,7 @@ pub unsafe extern "C" fn PyOS_double_to_string(
         }
         match code.to_ascii_lowercase() {
             b'r' => weavepy_vm::object::float_repr(val),
-            c @ (b'e' | b'f' | b'g') => {
+            c @ b'e'..=b'g' => {
                 let fmt = format!("%.{}{}", precision.max(0), c as char);
                 let cfmt = std::ffi::CString::new(fmt).expect("no NUL in float format");
                 let mut buf = [0u8; 128];
