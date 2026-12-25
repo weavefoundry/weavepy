@@ -9934,6 +9934,16 @@ const NATIVE_CALLS_PER_POLL: u32 = (weavepy_jit::JIT_POLL_STRIDE / 4) as u32;
 /// interpreter's inline-activation call path.
 const INTERP_CALLS_PER_POLL: u32 = (weavepy_jit::JIT_POLL_STRIDE / 4) as u32;
 
+/// Operators on complex numbers in a row that one code's activations may
+/// run before it's handed over (see [`wpjit_dyn_binop`]).
+const COMPLEX_OPS_RETIRE: u32 = 512;
+
+thread_local! {
+    /// The code whose compiled activation last ran an operator on complex
+    /// numbers, and how many it has run in a row.
+    static COMPLEX_OPS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn charge_roundtrip(ctx: &mut CallCtx) -> bool {
     ctx.interp_calls = ctx.interp_calls.saturating_add(1);
     // Measured (attr_access): a native loop that calls interpreted
@@ -14978,6 +14988,79 @@ unsafe extern "C" fn wpjit_call_dyn(
     kwc: u32,
     names: u32,
 ) -> i64 {
+    if kwc == 0 && matches!(argc, 2 | 3) {
+        // SAFETY: the wrapper preserves the live-buffer contract above.
+        if let Some(status) = unsafe { call_dyn_quick(frame, callee_pin, argc) } {
+            return status;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { call_dyn_general(frame, callee_pin, argc, kwc, names) }
+}
+
+/// `isinstance(x, C)`, `getattr(x, name[, default])`, `hasattr` and
+/// `setattr` where no Python code decides them, answered off the borrowed
+/// pins ahead of everything else [`wpjit_call_dyn`] does. `None` touches
+/// nothing.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_dyn`].
+#[inline(always)]
+unsafe fn call_dyn_quick(frame: *mut JitFrame, callee_pin: i64, argc: u32) -> Option<i64> {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // SAFETY: the interpreter that entered native code is dormant while
+    // the helper runs.
+    let interp = unsafe { &*ctx.interp };
+    let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) else {
+        return None;
+    };
+    let b = Rc::as_ptr(b);
+    let is = argc == 2 && interp.is_builtin_isinstance_fn(b);
+    let which = interp.attr_builtin_fn(b, argc as usize);
+    if (!is && which.is_none()) || ctx.bound.armed_call(jf.deopt_pc).is_some() {
+        return None;
+    }
+    // SAFETY: native code wrote `argc` entries.
+    let at = |j: usize| unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+    let (mut t1, mut t2, mut t3) = (None, None, None);
+    let ((ob, ot), (nb, nt)) = (at(0), at(1));
+    let obj = staged_ref(ob, ot, &ctx.pins, &mut t1)?;
+    let second = staged_ref(nb, nt, &ctx.pins, &mut t2)?;
+    let v = match which {
+        None => Object::Bool(crate::frame_jit::isinstance_no_code(obj, second)?),
+        Some(which) => {
+            let third = if argc == 3 {
+                let (vb, vt) = at(2);
+                Some(match staged_ref(vb, vt, &ctx.pins, &mut t3) {
+                    Some(v) => v,
+                    None => t3.insert(unpack_pins(vb, vt, &ctx.pins)),
+                })
+            } else {
+                None
+            };
+            crate::Interpreter::attr_builtin_quick(which, obj, second, third)?
+        }
+    };
+    Some(dyn_leaf_result(jf, ctx, v, false))
+}
+
+/// [`wpjit_call_dyn`] past its quick answers.
+///
+/// # Safety
+///
+/// As [`wpjit_call_dyn`]'s.
+#[inline(never)]
+unsafe fn call_dyn_general(
+    frame: *mut JitFrame,
+    callee_pin: i64,
+    argc: u32,
+    kwc: u32,
+    names: u32,
+) -> i64 {
     let epoch = crate::stdlib::weakref_real::weakref_epoch();
     // SAFETY: the wrapper preserves the live-buffer contract above.
     let status = unsafe { call_dyn_impl(frame, callee_pin, argc, kwc, names, false) };
@@ -15100,34 +15183,6 @@ unsafe fn call_dyn_impl(
                 if let Some(x) = staged_ref(bits, tag, &ctx.pins, &mut tmp) {
                     let v = Object::Type(crate::builtins::class_of(x));
                     return dyn_leaf_result(jf, ctx, v, int_result);
-                }
-            }
-        }
-    }
-    // `isinstance(x, C)`: answered off the borrowed pins when no Python
-    // code decides it, with no staged arguments or leaf lookup.
-    if deferred.is_none() && kwc == 0 && argc == 2 && !int_result {
-        if let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) {
-            if interp.is_builtin_isinstance_fn(Rc::as_ptr(b)) {
-                // SAFETY: native code wrote the two entries.
-                let (ob, ot, sb, st) = unsafe {
-                    (
-                        *jf.call_args,
-                        *jf.call_tags,
-                        *jf.call_args.add(1),
-                        *jf.call_tags.add(1),
-                    )
-                };
-                let (mut t1, mut t2) = (None, None);
-                let hit = match (
-                    staged_ref(ob, ot, &ctx.pins, &mut t1),
-                    staged_ref(sb, st, &ctx.pins, &mut t2),
-                ) {
-                    (Some(o), Some(sp)) => crate::frame_jit::isinstance_no_code(o, sp),
-                    _ => None,
-                };
-                if let Some(hit) = hit {
-                    return dyn_leaf_result(jf, ctx, Object::Bool(hit), false);
                 }
             }
         }
@@ -16679,6 +16734,22 @@ unsafe extern "C" fn wpjit_dyn_binop(frame: *mut JitFrame, arg: i64, _unused: i6
     }
     // SAFETY: native code staged both operands.
     let (a, b) = unsafe { dyn_operands(jf, ctx) };
+    // Complex arithmetic stays generic here, where the frame JIT does it in
+    // place (`z = z * z + c`: 3,169 instructions a turn against 878), so it
+    // counts toward handing the loop over (see `wpjit_poll`), a short
+    // loop's over its many entries.
+    if matches!(a, Object::Complex(_)) || matches!(b, Object::Complex(_)) {
+        let code = ctx.code_ptr as usize;
+        let n = COMPLEX_OPS.with(|c| {
+            let (at, n) = c.get();
+            let n = if at == code { n.saturating_add(1) } else { 1 };
+            c.set((code, n));
+            n
+        });
+        if n > COMPLEX_OPS_RETIRE {
+            ctx.dyn_py_calls = INTERP_CALLS_PER_POLL + 1;
+        }
+    }
     let globals = ctx.globals.clone();
     ctx.dirty = true;
     let r = if arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0 {

@@ -11469,7 +11469,8 @@ impl Interpreter {
 
     /// `obj.name = value` (the `STORE_ATTR` at `pc` of `frame`) for a
     /// `property` whose setter is a plain Python function of `(self,
-    /// value)`, as an inline activation of the setter (CPython calls it
+    /// value)`, or another descriptor whose `__set__` is one of `(self,
+    /// instance, value)`, as an inline activation of it (CPython calls it
     /// from `STORE_ATTR` alike): both operands leave the stack as its
     /// arguments, and its result is discarded.
     fn try_inline_setter(
@@ -11497,21 +11498,13 @@ impl Interpreter {
                 "__setattr__",
             )?)
         };
-        let f = match &hook {
-            Some(hook) => hook.clone(),
-            None => {
-                let LeafAttr::Property(prop) =
-                    Self::leaf_resolve_instance_attr(&frame.code, inst, ins.arg)?
-                else {
-                    return None;
-                };
-                // SAFETY: GIL-serialized raw read of the setter cell; the
-                // clone is taken before anything else runs.
-                let Object::Function(f) = (unsafe { &*prop.fset.as_ptr() }) else {
-                    return None;
-                };
-                f.clone()
-            }
+        let (f, descr) = match &hook {
+            Some(hook) => (hook.clone(), None),
+            None => match Self::store_attr_function(&frame.code, inst, ins.arg)? {
+                (f, StoreCall::Setter) => (f, None),
+                (f, StoreCall::Descriptor(d)) => (f, Some(d)),
+                (_, StoreCall::Hook) => return None,
+            },
         };
         let name = match &hook {
             Some(_) => Some(code_name_str(
@@ -11522,7 +11515,7 @@ impl Interpreter {
             None => None,
         };
         let code = f.code();
-        if code.arg_count != 2 + u32::from(name.is_some())
+        if code.arg_count != 2 + u32::from(name.is_some() || descr.is_some())
             || code.is_generator
             || code.is_coroutine
             || code.is_async_generator
@@ -11539,11 +11532,18 @@ impl Interpreter {
             return None;
         };
         // Committed.
+        #[cfg(feature = "jit")]
+        if let (Some(_), Some(ext)) = (&descr, code_vm_ext(&frame.code)) {
+            if !descr_site(ext, pc) {
+                descr_site_note(ext, frame.code.instructions.len(), pc, &inst.cls());
+            }
+        }
         let receiver = frame.stack.pop()?;
         let value = frame.stack.pop()?;
         let act = self.inline_slot();
         // SAFETY: a parked slot's locals storage is its own, and empty.
         let locals = unsafe { act.frame.locals.storage() };
+        locals.extend(descr);
         locals.push(receiver);
         if let Some(name) = name {
             locals.push(name);
@@ -12326,6 +12326,45 @@ impl Interpreter {
         }
         get.lean_cells_ref(gcode)?;
         Some((descr, get, data))
+    }
+
+    /// The data descriptor written in Python that reading
+    /// `co_names[name_idx]` of an instance of `cls` always calls, and its
+    /// `__get__` (see [`Self::descr_getter_kind`]).
+    #[cfg(feature = "jit")]
+    fn class_descr_getter(
+        code: &CodeObject,
+        cls: &TypeObject,
+        name_idx: u32,
+    ) -> Option<(Rc<PyInstance>, Rc<PyFunction>)> {
+        if !Self::default_getattribute(cls) || cls.dunder(crate::types::Dunder::GetAttr).present() {
+            return None;
+        }
+        let (descr, get, data) = Self::leaf_class_data_descr(code, cls, name_idx)?;
+        (data && get.code().arg_count == 3).then_some((descr, get))
+    }
+
+    /// The descriptor written in Python that storing to
+    /// `co_names[name_idx]` of an instance of `cls` calls, and its
+    /// `__set__` (see [`Self::store_attr_function`]).
+    #[cfg(feature = "jit")]
+    fn class_descr_setter(
+        code: &CodeObject,
+        cls: &TypeObject,
+        name_idx: u32,
+    ) -> Option<(Rc<PyInstance>, Rc<PyFunction>)> {
+        if !Self::default_setattr(cls) {
+            return None;
+        }
+        let Object::Instance(descr) = cls.lookup(code.names.get(name_idx as usize)?)? else {
+            return None;
+        };
+        let set = Self::instance_dunder_function(
+            &descr,
+            crate::types::AttrKey::vm(crate::types::vm_key::SET_FN),
+            "__set__",
+        )?;
+        (set.code().arg_count == 3).then_some((descr, set))
     }
 
     /// `LOAD_ATTR` at `pc` of `frame` (no method flag) on an instance whose
@@ -22111,8 +22150,11 @@ impl Interpreter {
             // `LOAD_ATTR` this was.
             let (frame, at) = unsafe { (&*sw.cur, pc) };
             if let Some(ext) = code_vm_ext(&frame.code) {
-                if !descr_site(ext, at) {
-                    descr_site_note(ext, frame.code.instructions.len(), at);
+                // SAFETY: the `__get__`'s own activation, its instance the
+                // second argument.
+                let recv = unsafe { act.frame.locals.storage().get(1) };
+                if let (Some(Object::Instance(i)), false) = (recv, descr_site(ext, at)) {
+                    descr_site_note(ext, frame.code.instructions.len(), at, &i.cls());
                 }
             }
         }
@@ -40981,6 +41023,7 @@ impl Interpreter {
             let mut isinstance_ptr = 0usize;
             let mut next_ptr = 0usize;
             let mut attr_ptrs = [0usize; 2];
+            let mut setattr_ptr = 0usize;
             let mut quick1 = Vec::new();
             {
                 let b = self.builtins.borrow();
@@ -41041,6 +41084,9 @@ impl Interpreter {
                         }
                         if name == "getattr" {
                             attr_ptrs[1] = Rc::as_ptr(f) as usize;
+                        }
+                        if name == "setattr" {
+                            setattr_ptr = Rc::as_ptr(f) as usize;
                         }
                     }
                 }
@@ -41646,6 +41692,7 @@ impl Interpreter {
                 str_preds,
                 next_ptr,
                 attr_ptrs,
+                setattr_ptr,
                 quick1,
                 methods,
                 method_names,
@@ -41896,6 +41943,121 @@ impl Interpreter {
     #[inline]
     pub(crate) fn is_builtin_isinstance_fn(&self, b: *const crate::object::BuiltinFn) -> bool {
         b as usize == self.leaf_fns().isinstance_ptr
+    }
+
+    /// Which of `getattr`, `hasattr` and `setattr` the builtin `b` is,
+    /// called with `argc` arguments that [`Self::attr_builtin_quick`]
+    /// takes.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn attr_builtin_fn(
+        &self,
+        b: *const crate::object::BuiltinFn,
+        argc: usize,
+    ) -> Option<AttrBuiltin> {
+        let (at, fns) = (b as usize, self.leaf_fns());
+        match argc {
+            2 | 3 if at == fns.attr_ptrs[1] => Some(AttrBuiltin::Get),
+            2 if at == fns.attr_ptrs[0] => Some(AttrBuiltin::Has),
+            3 if at == fns.setattr_ptr => Some(AttrBuiltin::Set),
+            _ => None,
+        }
+    }
+
+    /// `getattr(obj, name[, default])`, `hasattr(obj, name)` or
+    /// `setattr(obj, name, value)` of a plain instance whose class was
+    /// asked for the name before, at the place remembered then (see
+    /// `InstGetattrEntry::place`); of an instance too short to have the
+    /// name, the default (`value`) or `False`. `None`, having done nothing,
+    /// for anything else.
+    pub(crate) fn attr_builtin_quick(
+        which: AttrBuiltin,
+        obj: &Object,
+        name: &Object,
+        value: Option<&Object>,
+    ) -> Option<Object> {
+        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+            return None;
+        };
+        if inst.c_body.get() != 0
+            || inst.native.get().is_some()
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        let (kind, place, miss) = instance_getattr_found(cls, n)?;
+        if which == AttrBuiltin::Has && matches!(kind, InstGetattrClass::Shadowed) {
+            return Some(Object::Bool(true));
+        }
+        // An instance with no more values than the names that come before
+        // this one, of a class with nothing under it, lacks it.
+        let missing = |limit: usize| {
+            let answer = match which {
+                AttrBuiltin::Has => Object::Bool(false),
+                AttrBuiltin::Get => value?.clone(),
+                AttrBuiltin::Set => return None,
+            };
+            // SAFETY: a read that runs no code.
+            (matches!(kind, InstGetattrClass::Nothing)
+                && unsafe { inst.split_len() }.is_some_and(|len| len <= limit)
+                && !cls.dunder(crate::types::Dunder::GetAttr).present())
+            .then_some(answer)
+        };
+        if place == 0 || place == PLACE_NONE {
+            return missing((miss as usize).checked_sub(1)?);
+        }
+        let at = (place & !PLACE_STORES) as usize - 1;
+        let slot = matches!(kind, InstGetattrClass::Slot);
+        if which != AttrBuiltin::Set {
+            // SAFETY: a read that runs no code, its value cloned out.
+            let v = unsafe {
+                if slot {
+                    inst.laid_out_slot(at)
+                } else {
+                    inst.split_field(at)
+                }
+            };
+            let Some(v) = v else {
+                return missing(at);
+            };
+            return Some(match which {
+                AttrBuiltin::Has => Object::Bool(true),
+                _ => v.clone(),
+            });
+        }
+        let value = value?;
+        if place & PLACE_STORES == 0
+            || crate::capi_watchers::dicts_active()
+            // (An escaping bound method starts tracking: the full path's.)
+            || matches!(value, Object::BoundMethod(_))
+        {
+            return None;
+        }
+        // (A last reference's release may queue a finalizer, which the full
+        // path runs at once.)
+        let goes = |old: &Object| {
+            let shared = old.strong_word().is_none_or(|w| {
+                // SAFETY: a counted variant's word, live while the slot
+                // holds it.
+                unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+            });
+            shared && Self::core_droppable(old)
+        };
+        // SAFETY: a store between two instructions (see `peek_mut`), the
+        // barrier for the value's kind run first.
+        unsafe {
+            if slot {
+                let old = inst.laid_out_slot_mut(at, value.is_gc_atomic())?;
+                if !goes(old) {
+                    return None;
+                }
+                drop(std::mem::replace(old, value.clone()));
+            } else if inst.split_store_at(at, value.clone(), goes).is_err() {
+                return None;
+            }
+        }
+        Some(Object::None)
     }
 
     /// Whether `b` is `dict.get`.
@@ -43138,7 +43300,9 @@ impl Interpreter {
                 {
                     if place != 0 && place != PLACE_NONE {
                         // SAFETY: a read that runs no code, cloned out.
-                        if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
+                        if let Some(v) =
+                            unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) }
+                        {
                             return Some(v.clone());
                         }
                     }
@@ -43195,7 +43359,7 @@ impl Interpreter {
             Some((InstGetattrClass::Nothing | InstGetattrClass::Shadowed, place))
                 if place != 0 && place != PLACE_NONE =>
             {
-                Some(place as usize - 1)
+                Some((place & !PLACE_STORES) as usize - 1)
             }
             _ => None,
         }
@@ -43688,7 +43852,7 @@ impl Interpreter {
         if let Some((InstGetattrClass::Nothing | InstGetattrClass::Shadowed, place)) = entry {
             if place != 0 && place != PLACE_NONE {
                 // SAFETY: a read that runs no code, the value cloned out.
-                if let Some(v) = unsafe { inst.split_field(place as usize - 1) } {
+                if let Some(v) = unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) } {
                     return Some(v.clone());
                 }
             }
@@ -43769,6 +43933,9 @@ impl Interpreter {
                 .slot_get(name)
                 .filter(|v| !matches!(v, Object::Unbound))
             {
+                if let Some((InstGetattrClass::Slot, 0)) = entry {
+                    note_instance_getattr_place(cls, name, inst);
+                }
                 return Some(v);
             }
             return default
@@ -43803,6 +43970,9 @@ impl Interpreter {
             }
             Some(v) => v,
             None if default.is_some() && !cls.dunder(crate::types::Dunder::GetAttr).present() => {
+                if let Some((InstGetattrClass::Nothing, 0 | PLACE_NONE)) = entry {
+                    note_instance_getattr_miss(cls, name_obj);
+                }
                 default?.clone()
             }
             None => return None,
@@ -44278,6 +44448,11 @@ impl Interpreter {
         let [Object::Instance(inst), Object::Str(name), value] = args else {
             return None;
         };
+        // (Where an earlier store of the name went.)
+        if let Some(v) = Self::attr_builtin_quick(AttrBuiltin::Set, &args[0], &args[1], Some(value))
+        {
+            return Some(Ok(v));
+        }
         let cls = inst.cls_raw();
         if crate::object::exotic_str_keys_possible()
             || inst.c_body.get() != 0
@@ -44318,9 +44493,11 @@ impl Interpreter {
                 return None;
             }
             drop(std::mem::replace(slot, value.clone()));
+            note_instance_setattr_place(cls, name, inst);
             return Some(Ok(Object::None));
         }
         if let Some(i) = inst.attr_position_hashed(name, SharedStr::hash_cached(name)) {
+            note_instance_setattr_place(cls, name, inst);
             // SAFETY: the view ends before the store below.
             let (_, old) = unsafe { inst.attr_peek_index(i as usize) }?;
             // (A last reference's release may queue a finalizer, which the
@@ -44358,6 +44535,7 @@ impl Interpreter {
             }
         };
         drop(old);
+        note_instance_setattr_place(cls, name, inst);
         Some(Ok(Object::None))
     }
 
@@ -44365,6 +44543,9 @@ impl Interpreter {
         let [obj, name] = args else {
             return None;
         };
+        if let Some(v) = Self::attr_builtin_quick(AttrBuiltin::Has, obj, name, None) {
+            return Some(Ok(v));
+        }
         // (A method the class supplies, as `do_hasattr_call` notes it.)
         if let (Object::Instance(inst), Object::Str(n)) = (obj, name) {
             if method_present_known(inst, n) {
@@ -96403,6 +96584,8 @@ struct LeafFns {
     /// The builtins `hasattr` and `getattr`'s addresses (a compiled
     /// site's fused read by name, see [`Interpreter::site_getattr`]), or 0.
     attr_ptrs: [usize; 2],
+    /// The builtin `setattr`'s address, or 0.
+    setattr_ptr: usize,
     /// The one-argument builtins a compiled site fuses with their load
     /// (`callable`, `id`, `hash`, `abs`, `ord`, `chr`): each function's
     /// address and its body.
@@ -100368,11 +100551,11 @@ fn site_getattr_how(inst: &PyInstance, name_obj: &SharedStr, probe: bool, missed
                 && place != 0
                 && place != PLACE_NONE
                 // SAFETY: a read that runs no code.
-                && unsafe { inst.split_field(place as usize - 1) }.is_some() =>
+                && unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) }.is_some() =>
         {
             let else_missing = matches!(kind, InstGetattrClass::Nothing) && !hooked();
             SITE_PLACE << SITE_SHIFT
-                | u64::from(place - 1)
+                | u64::from((place & !PLACE_STORES) - 1)
                 | if else_missing { SITE_ELSE_MISSING } else { 0 }
         }
         Some((InstGetattrClass::Slot, _)) => match inst.laid_out_position(name) {
@@ -100434,10 +100617,27 @@ struct InstGetattrEntry {
     /// among the class's shared instance names, once a read found it
     /// there (`0` not looked for yet, [`PLACE_NONE`] not there).
     place: u32,
+    /// One past how many of those names came before this one when a read
+    /// missed it (all of them, for a name that isn't one), or `0`.
+    miss: u32,
 }
 
 /// An [`InstGetattrEntry`] place that was looked for and not found.
 const PLACE_NONE: u32 = u32::MAX;
+
+/// Set in an [`InstGetattrEntry`] place where `setattr` stores too: the
+/// class's `__setattr__` is the default, and a `__slots__` member there
+/// isn't read-only.
+const PLACE_STORES: u32 = 1 << 31;
+
+/// A builtin [`Interpreter::attr_builtin_quick`] answers.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrBuiltin {
+    Get,
+    Has,
+    Set,
+}
 
 thread_local! {
     /// [`InstGetattrClass`] answers by class version and name.
@@ -100454,6 +100654,7 @@ thread_local! {
                 len: 0,
                 kind: 0,
                 place: 0,
+                miss: 0,
             })
         }; INST_GETATTR_SLOTS]
     };
@@ -100506,6 +100707,12 @@ fn instance_getattr_memo(cls: &TypeObject, name: &str) -> Option<InstGetattrClas
 /// [`InstGetattrEntry::place`]).
 #[inline]
 fn instance_getattr_entry(cls: &TypeObject, name: &str) -> Option<(InstGetattrClass, u32)> {
+    instance_getattr_found(cls, name).map(|(kind, place, _)| (kind, place))
+}
+
+/// [`instance_getattr_entry`] with [`InstGetattrEntry::miss`].
+#[inline]
+fn instance_getattr_found(cls: &TypeObject, name: &str) -> Option<(InstGetattrClass, u32, u32)> {
     let ver = cls.attr_version.get();
     if ver == 0 || crate::capi_watchers::types_active() {
         return None;
@@ -100518,11 +100725,31 @@ fn instance_getattr_entry(cls: &TypeObject, name: &str) -> Option<(InstGetattrCl
         return None;
     }
     match e.kind {
-        1 => Some((InstGetattrClass::Nothing, e.place)),
-        2 => Some((InstGetattrClass::Slot, 0)),
-        3 => Some((InstGetattrClass::Shadowed, e.place)),
+        1 => Some((InstGetattrClass::Nothing, e.place, e.miss)),
+        2 => Some((InstGetattrClass::Slot, e.place, 0)),
+        3 => Some((InstGetattrClass::Shadowed, e.place, 0)),
         _ => None,
     }
+}
+
+/// A read missed `name` on an instance of `cls`, which supplies nothing for
+/// it: remember how many of the class's shared names, which never change
+/// their places, come before it (see [`InstGetattrEntry::miss`]).
+#[inline(never)]
+fn note_instance_getattr_miss(cls: &TypeObject, name: &SharedStr) {
+    let ver = cls.attr_version.get();
+    let (Some((words, len)), Some(keys)) = (inst_getattr_key(name), cls.shared_keys.get()) else {
+        return;
+    };
+    let before = keys.names_before(name, SharedStr::hash_cached(name));
+    let _ = INST_GETATTR_MEMO.try_with(|m| {
+        let slot = &m[inst_getattr_slot(ver, &words)];
+        let mut e = slot.get();
+        if e.ver == ver && e.len == len && e.words == words && e.kind == 1 {
+            e.miss = u32::try_from(before + 1).unwrap_or(0);
+            slot.set(e);
+        }
+    });
 }
 
 /// Remember where `inst` holds `name` among its class's shared names (a
@@ -100531,6 +100758,8 @@ fn instance_getattr_entry(cls: &TypeObject, name: &str) -> Option<(InstGetattrCl
 /// those names holds it there (see `PyInstance::split_field`). An
 /// instance laid out another way settles that the place isn't looked for
 /// again under this class version.
+///
+/// A `__slots__` member's place is its position among the class's slots.
 #[cold]
 #[inline(never)]
 fn note_instance_getattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) {
@@ -100538,16 +100767,67 @@ fn note_instance_getattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) 
     let Some((words, len)) = inst_getattr_key(name) else {
         return;
     };
-    let place = inst
-        .attr_position_str(name)
-        // SAFETY: a read that runs no code.
-        .filter(|&i| unsafe { inst.split_field(i as usize) }.is_some())
-        .map_or(PLACE_NONE, |i| i + 1);
+    // (Whether a store may go there too; the first stores settle that for a
+    // place found by a read: see `note_instance_setattr_place`.)
     let _ = INST_GETATTR_MEMO.try_with(|m| {
         let slot = &m[inst_getattr_slot(ver, &words)];
         let mut e = slot.get();
-        if e.ver == ver && e.len == len && e.words == words && matches!(e.kind, 1 | 3) {
-            e.place = place;
+        if e.ver == ver && e.len == len && e.words == words {
+            let at = match e.kind {
+                2 => inst.laid_out_position(name).map(|(i, _)| i),
+                _ => inst
+                    .attr_position_str(name)
+                    // SAFETY: a read that runs no code.
+                    .filter(|&i| unsafe { inst.split_field(i as usize) }.is_some()),
+            };
+            e.place = at
+                .filter(|&i| i < PLACE_STORES - 1)
+                .map_or(PLACE_NONE, |i| i + 1);
+            slot.set(e);
+        }
+    });
+}
+
+/// `setattr` stored `inst`'s `name` in place (see
+/// [`Interpreter::leaf_setattr`]), under the class's default `__setattr__`
+/// and past every check of the class: remember the place for its next
+/// stores (see [`PLACE_STORES`]).
+#[inline(never)]
+fn note_instance_setattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) {
+    // (A dunder may be one a read special-cases, and so may a built-in
+    // subclass's names.)
+    if name.starts_with("__") || inst.native.get().is_some() {
+        return;
+    }
+    let mut entry = instance_getattr_entry(cls, name);
+    if entry.is_none() && Interpreter::default_getattribute(cls) {
+        let kind = match cls.lookup(name) {
+            None => InstGetattrClass::Nothing,
+            Some(Object::SlotDescriptor(s)) if s.name == name && s.default.is_none() => {
+                InstGetattrClass::Slot
+            }
+            _ => return,
+        };
+        note_instance_getattr(cls, name, kind);
+        entry = instance_getattr_entry(cls, name);
+    }
+    if let Some((_, 0)) = entry {
+        note_instance_getattr_place(cls, name, inst);
+        entry = instance_getattr_entry(cls, name);
+    }
+    let Some((_, place)) = entry else { return };
+    if place == PLACE_NONE || place & PLACE_STORES != 0 {
+        return;
+    }
+    let ver = cls.attr_version.get();
+    let Some((words, len)) = inst_getattr_key(name) else {
+        return;
+    };
+    let _ = INST_GETATTR_MEMO.try_with(|m| {
+        let slot = &m[inst_getattr_slot(ver, &words)];
+        let mut e = slot.get();
+        if e.ver == ver && e.len == len && e.words == words && e.place == place {
+            e.place |= PLACE_STORES;
             slot.set(e);
         }
     });
@@ -100574,6 +100854,7 @@ fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
             len,
             kind,
             place: 0,
+            miss: 0,
         });
     });
 }
@@ -108310,6 +108591,11 @@ struct CodeConstObjects {
     /// site's `__get__` itself, which needs the whole stack on the
     /// frame's (see [`descr_site`]).
     descr_sites: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>>,
+    /// The receiver's class at the first run of each of those and of the
+    /// `STORE_ATTR`s through a Python descriptor's `__set__` (see
+    /// [`descr_seen`]).
+    descr_classes:
+        std::sync::OnceLock<std::sync::Mutex<Vec<(usize, crate::sync::Weak<TypeObject>)>>>,
     /// The `BINARY_OP` sites' Python operator methods (see
     /// [`DunderSeen`]), allocated on the first recorded one.
     dunders: std::sync::OnceLock<Box<DunderTable>>,
@@ -110776,10 +111062,21 @@ pub(crate) fn heap_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) 
     }
 }
 
-/// Record that the `LOAD_ATTR` at `pc` read through a Python descriptor's
-/// `__get__` (see [`CodeConstObjects::descr_sites`]).
+/// Record that the `LOAD_ATTR` or `STORE_ATTR` at `pc`, one of `ninstrs`
+/// instructions, went through a Python descriptor's `__get__` or `__set__`
+/// for an instance of `cls` (see [`CodeConstObjects::descr_sites`]).
 #[cold]
-pub(crate) fn descr_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize) {
+pub(crate) fn descr_site_note(
+    ext: &CodeConstObjects,
+    ninstrs: usize,
+    pc: usize,
+    cls: &Rc<TypeObject>,
+) {
+    let classes = ext.descr_classes.get_or_init(Default::default);
+    if let Ok(mut classes) = classes.lock() {
+        classes.retain(|(at, _)| *at != pc);
+        classes.push((pc, Rc::downgrade(cls)));
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     let sites = ext
         .descr_sites
@@ -110787,6 +111084,51 @@ pub(crate) fn descr_site_note(ext: &CodeConstObjects, ninstrs: usize, pc: usize)
     if let Some(site) = sites.get(pc) {
         site.store(true, Ordering::Relaxed);
     }
+}
+
+/// A Python descriptor's method that a site calls (see [`descr_seen`]).
+#[cfg(feature = "jit")]
+pub(crate) struct DescrSeen {
+    pub(crate) func: Rc<PyFunction>,
+    pub(crate) descr: Rc<PyInstance>,
+    /// The versions of the receiver's class and of the descriptor's that
+    /// the two stand under.
+    pub(crate) ver: u64,
+    pub(crate) dver: u64,
+    pub(crate) owner: Rc<TypeObject>,
+}
+
+/// The data descriptor written in Python that the `LOAD_ATTR` or
+/// `STORE_ATTR` at `pc` of `code` goes through for the class it was
+/// recorded with, and its `__get__` or `__set__`, of three parameters.
+#[cfg(feature = "jit")]
+pub(crate) fn descr_seen(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    pc: usize,
+) -> Option<DescrSeen> {
+    let ins = code.instructions.get(pc)?;
+    let owner = {
+        let classes = ext.descr_classes.get()?.lock().ok()?;
+        classes.iter().find(|(at, _)| *at == pc)?.1.upgrade()?
+    };
+    if crate::object::exotic_str_keys_possible() {
+        return None;
+    }
+    let ver = owner.attr_version.get();
+    let (descr, func) = match ins.op {
+        OpCode::LoadAttr => Interpreter::class_descr_getter(code, &owner, ins.arg)?,
+        OpCode::StoreAttr => Interpreter::class_descr_setter(code, &owner, ins.arg)?,
+        _ => return None,
+    };
+    let dver = descr.cls_raw().attr_version.get();
+    (ver != 0 && dver != 0).then_some(DescrSeen {
+        func,
+        descr,
+        ver,
+        dver,
+        owner,
+    })
 }
 
 /// Whether the `LOAD_ATTR` at `pc` has read through a Python descriptor's
@@ -112081,6 +112423,16 @@ pub(crate) fn inst_property_mega(
 /// `ver` or before (see [`AttrPoly::takes`]).
 pub(crate) fn attr_poly_outgrown(ext: &CodeConstObjects, pc: usize, ver: u64, tag: u32) -> bool {
     ext.attr_poly_slot(pc).is_some_and(|p| !p.takes(ver, tag))
+}
+
+/// The named tuple field the `LOAD_ATTR` at `pc` last read (see
+/// [`TUPLE_FIELD`]): its class's version and the item's index. The frame
+/// JIT reads such a field in line.
+pub(crate) fn tuple_field_site(ext: &CodeConstObjects, pc: usize) -> Option<(u64, u32)> {
+    let [ver, tag, bits] = ext.stamp_slot(pc)?.get();
+    (ver != 0 && tag == TUPLE_FIELD)
+        .then(|| Some((ver, u32::try_from(bits).ok()?)))
+        .flatten()
 }
 
 /// Whether the `LOAD_ATTR` at `pc` has read a class attribute no access
@@ -115135,6 +115487,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 object_compares: std::sync::OnceLock::new(),
                 heap_sites: std::sync::OnceLock::new(),
                 descr_sites: std::sync::OnceLock::new(),
+                descr_classes: std::sync::OnceLock::new(),
                 leaf_sites: SiteSlots::new(),
                 leaf_plan: std::sync::OnceLock::new(),
                 part_shape: std::sync::OnceLock::new(),

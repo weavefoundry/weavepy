@@ -501,6 +501,8 @@ pub(crate) struct Native {
 struct Caches {
     /// The `LOAD_GLOBAL` and `LOAD_ATTR` sites' caches.
     globals: Vec<Box<GlobalCache>>,
+    /// (Kept for the code, which holds their addresses.)
+    global_attrs: Vec<Box<GlobalAttr>>,
     slots: Vec<Box<SlotCache>>,
     /// The method-load sites' in-line caches.
     methods: Vec<Box<MethodCache>>,
@@ -672,28 +674,55 @@ pub(crate) fn loop_answered(code: &CodeObject, head: u32, ran: bool) {
 }
 
 impl Caches {
-    fn append(&mut self, mut other: Caches) {
-        self.globals.append(&mut other.globals);
-        self.slots.append(&mut other.slots);
-        self.methods.append(&mut other.methods);
-        self.direct.append(&mut other.direct);
-        self.builtin_sites.append(&mut other.builtin_sites);
-        self.type_sites.append(&mut other.type_sites);
-        self.attrs.append(&mut other.attrs);
-        self.method_sites.append(&mut other.method_sites);
-        self.copies.append(&mut other.copies);
-        self.truths.append(&mut other.truths);
-        self.binops.append(&mut other.binops);
-        self.calls.append(&mut other.calls);
-        self.supers.append(&mut other.supers);
-        self.held.append(&mut other.held);
-        self.mods.append(&mut other.mods);
-        self.inline_sites.append(&mut other.inline_sites);
-        self.inline_calls.append(&mut other.inline_calls);
-        self.method_notes.append(&mut other.method_notes);
-        self.held_codes.append(&mut other.held_codes);
-        self.inst_methods.append(&mut other.inst_methods);
-        self.loops.append(&mut other.loops);
+    /// Take over what `other`'s code addresses. (Every field by name: one left
+    /// out here is freed under a body compiled in chunks.)
+    fn append(&mut self, other: Caches) {
+        let Caches {
+            mut globals,
+            mut global_attrs,
+            mut slots,
+            mut methods,
+            mut direct,
+            mut builtin_sites,
+            mut type_sites,
+            mut supers,
+            mut held,
+            mut mods,
+            mut inline_sites,
+            mut inline_calls,
+            mut method_notes,
+            mut held_codes,
+            mut attrs,
+            mut method_sites,
+            mut copies,
+            mut truths,
+            mut binops,
+            mut calls,
+            mut inst_methods,
+            mut loops,
+        } = other;
+        self.globals.append(&mut globals);
+        self.global_attrs.append(&mut global_attrs);
+        self.slots.append(&mut slots);
+        self.methods.append(&mut methods);
+        self.direct.append(&mut direct);
+        self.builtin_sites.append(&mut builtin_sites);
+        self.type_sites.append(&mut type_sites);
+        self.supers.append(&mut supers);
+        self.held.append(&mut held);
+        self.mods.append(&mut mods);
+        self.inline_sites.append(&mut inline_sites);
+        self.inline_calls.append(&mut inline_calls);
+        self.method_notes.append(&mut method_notes);
+        self.held_codes.append(&mut held_codes);
+        self.attrs.append(&mut attrs);
+        self.method_sites.append(&mut method_sites);
+        self.copies.append(&mut copies);
+        self.truths.append(&mut truths);
+        self.binops.append(&mut binops);
+        self.calls.append(&mut calls);
+        self.inst_methods.append(&mut inst_methods);
+        self.loops.append(&mut loops);
     }
 }
 
@@ -3244,6 +3273,64 @@ unsafe extern "C" fn h_isinstance_quick(at: *mut Object) -> u32 {
         give_up(at.add(2), obj_shared);
         give_up(at, true);
         at.write(Object::Bool(hit));
+        0
+    }
+}
+
+/// `getattr(obj, name[, default])`, `hasattr(obj, name)` or
+/// `setattr(obj, name, value)` of a plain instance, its operands at `at`
+/// as [`h_isinstance_quick`] finds its own (`which` and the count of
+/// arguments in `how`): `0` with the answer in the callee's slot, anything
+/// else declined untouched.
+unsafe extern "C" fn h_attr_builtin_quick(at: *mut Object, how: u64) -> u32 {
+    use crate::AttrBuiltin as A;
+    // SAFETY: the code passes the callee's slot of a call with that many
+    // arguments on its stack; the read or store runs no code.
+    unsafe {
+        if crate::sync::release_gates() != 0 {
+            return 1;
+        }
+        let argc = (how & 0xff) as usize;
+        let which = match how >> 8 {
+            0 => A::Get,
+            1 => A::Has,
+            _ => A::Set,
+        };
+        let shared = |v: &Object| {
+            v.strong_word()
+                // (`v` owns a reference to the live allocation.)
+                .is_none_or(|w| (&*w).load(Ordering::Relaxed) > 1)
+        };
+        let (obj, name) = (&*at.add(2), &*at.add(3));
+        if !shared(&*at) || !shared(obj) {
+            return 1;
+        }
+        let third = (argc == 3).then(|| &*at.add(4));
+        // (A stored value has the field's reference as well by the end.)
+        if which == A::Get && !third.is_none_or(shared) {
+            return 1;
+        }
+        let Some(v) = Interpreter::attr_builtin_quick(which, obj, name, third) else {
+            return 1;
+        };
+        // (Each an initialized slot the caller forgets or overwrites.)
+        let give_up = |p: *mut Object| {
+            if let Some(w) = (*p).strong_word() {
+                let w = &*w;
+                w.store(w.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            }
+        };
+        if argc == 3 {
+            give_up(at.add(4));
+        }
+        if shared(name) {
+            give_up(at.add(3));
+        } else {
+            crate::drop_hot_at(at.add(3));
+        }
+        give_up(at.add(2));
+        give_up(at);
+        at.write(v);
         0
     }
 }
@@ -14063,7 +14150,15 @@ unsafe fn setter_call(
                 None => return 1,
             },
             crate::StoreCall::Setter => (None, None),
-            crate::StoreCall::Descriptor(d) => (Some(d), None),
+            crate::StoreCall::Descriptor(d) => {
+                if let Some(ext) = crate::code_vm_ext(code) {
+                    if !crate::descr_site(ext, pc) {
+                        let n = code.instructions.len();
+                        crate::descr_site_note(ext, n, pc, &inst.cls());
+                    }
+                }
+                (Some(d), None)
+            }
         };
         let slot = value.offset_from(st.stack) as usize;
         let at = value;
@@ -14529,7 +14624,7 @@ unsafe extern "C" fn h_load_global(
             }
             // `Cls.CONST`: a plain class's scalar attribute straight off
             // the `LOAD_ATTR` site's stamp.
-            Object::Type(cls) if op_at(pc + 1) == Some(OpCode::LoadAttr) => {
+            Object::Type(cls) if op_at(pc + 1) == Some(OpCode::LoadAttr) && !(*cache).plain => {
                 if let Some(r) = ext
                     .stamp_slot(pc + 1)
                     .and_then(|s| crate::class_attr_hit(s, cls))
@@ -14831,6 +14926,142 @@ unsafe extern "C" fn h_store_name(
     }
 }
 
+/// What compiled code reads a module global's attribute from in line
+/// (`Color.RED`, `math.pi`, `Config.LIMIT`), the global and the read in one
+/// step: the namespace's handle, the stamp the global was found under and its
+/// place there, as [`GlobalCache`] has them; the class or module it was, by
+/// tag and address (a stamp stands for a dict's places, not for what they
+/// hold: a store over a key leaves it); two words that stand while the
+/// attribute does (its class's version and the metaclass's, or its module's
+/// dict's stamp), with their addresses, which the global keeps alive; and
+/// where the value is: its place in the module's dict, or `held`, the words
+/// of a class's, which its version stands for. All of it copied from what
+/// the two sites' own caches proved (see [`h_note_global_attr`]); `globals`
+/// 0 until then.
+#[repr(C)]
+pub(crate) struct GlobalAttr {
+    globals: Cell<u64>,
+    gstamp: Cell<u64>,
+    gdata: Cell<u64>,
+    place: Cell<u64>,
+    tag: Cell<u8>,
+    object: Cell<u64>,
+    at: [Cell<u64>; 2],
+    want: [Cell<u64>; 2],
+    value: Cell<u64>,
+    held: Cell<[u64; 2]>,
+    /// How many times the slow path found nothing to note, up to
+    /// [`GLOBAL_ATTR_TRIES`].
+    misses: Cell<u32>,
+}
+
+/// The reads after which a site whose attribute can't be noted stops trying.
+const GLOBAL_ATTR_TRIES: u32 = 16;
+
+/// Fill `cell` with what `site` and `attr`, the global's and the attribute's
+/// sites, have just read (see [`GlobalAttr`]), if both reads were of the
+/// kinds it holds; else empty it. `callee`: the function whose body in line
+/// the read is in, or null for the frame's own code.
+///
+/// # Safety
+///
+/// The code passes its live state and its own sites, right after both reads
+/// succeeded.
+unsafe extern "C" fn h_note_global_attr(
+    st: *mut State,
+    callee: *const Object,
+    cell: *const GlobalAttr,
+    site: *const GlobalCache,
+    attr: *const AttrSite,
+) {
+    // SAFETY: the caller's contract. The global's value is read only under
+    // the stamps its cache was filled at, and the attribute's under what its
+    // own memo checks.
+    unsafe {
+        let (cell, c, s) = (&*cell, &*site, &*attr);
+        cell.globals.set(0);
+        if cell.misses.get() >= GLOBAL_ATTR_TRIES {
+            return;
+        }
+        cell.misses.set(cell.misses.get() + 1);
+        let globals = if callee.is_null() {
+            let frame = &*(*st).frame;
+            frame.rare.is_none().then_some(&frame.globals)
+        } else {
+            inline::body_namespaces(st, callee).map(|(g, _)| g)
+        };
+        let Some(globals) = globals else {
+            return;
+        };
+        let handle = std::ptr::from_ref(globals).cast::<u64>().read();
+        if c.builtins != 0
+            || c.len_of != 0
+            || c.cls_attr
+            || c.name
+            || c.globals != handle
+            || c.gdata != globals.as_ptr() as u64
+            || (*globals.as_ptr()).mutation_stamp() != c.gstamp
+        {
+            return;
+        }
+        let still = [std::ptr::from_ref(&cell.gstamp) as u64, c.gstamp];
+        let global = c.value as *const Object;
+        let (one, two, value) = match &*global {
+            Object::Type(cls) => {
+                let Ok(memo) = s.type_attr.try_borrow() else {
+                    return;
+                };
+                let ver = cls.attr_version.peek();
+                let Some(m) = memo.as_ref().filter(|m| {
+                    m.cls == Rc::as_ptr(cls) as usize
+                        && m.ver == ver
+                        && ver != 0
+                        && m.meta == meta_version(cls)
+                        && m.from_class == 0
+                        && m.val_ver == 0
+                }) else {
+                    return;
+                };
+                if matches!(
+                    &*m.val,
+                    Object::Unbound | Object::ClassMethod(_) | Object::Module(_)
+                ) {
+                    return;
+                }
+                let meta = (*cls.metaclass.as_ptr()).as_ref().map_or(still, |t| {
+                    [std::ptr::from_ref(&t.attr_version) as u64, m.meta]
+                });
+                let own = [std::ptr::from_ref(&cls.attr_version) as u64, m.ver];
+                let val = std::ptr::from_ref::<Object>(&*m.val);
+                cell.held.set(val.cast::<[u64; 2]>().read());
+                (own, meta, std::ptr::from_ref(&cell.held) as u64)
+            }
+            Object::Module(m) if !crate::object::module_classes_possible() => {
+                let (v, stamp) = (s.cache.mvalue.get(), s.cache.mstamp.get());
+                let dict = m.dict.as_ptr();
+                if v == 0 || (*dict).mutation_stamp() != stamp {
+                    return;
+                }
+                let own = [dict as u64 + DICT_STAMP as u64, stamp];
+                (own, still, v)
+            }
+            _ => return,
+        };
+        cell.at[0].set(one[0]);
+        cell.want[0].set(one[1]);
+        cell.at[1].set(two[0]);
+        cell.want[1].set(two[1]);
+        cell.value.set(value);
+        cell.place.set(c.value);
+        cell.tag.set(global.cast::<u8>().read());
+        cell.object.set(global.cast::<u64>().add(1).read());
+        cell.gstamp.set(c.gstamp);
+        cell.gdata.set(c.gdata);
+        cell.globals.set(handle);
+        cell.misses.set(cell.misses.get() - 1);
+    }
+}
+
 /// A `LOAD_GLOBAL` site's in-line cache: the frame's namespaces (their
 /// `Rc` handles' bits) and the dicts' stamps the value at `value` was
 /// found under (`builtins` 0 for a module global; `globals` 0 empty).
@@ -14861,6 +15092,9 @@ pub(crate) struct GlobalCache {
     cls_attr: bool,
     /// The site is a module scope's `LOAD_NAME` (see [`name_miss`]).
     name: bool,
+    /// The site pushes its global's value and nothing else: compiled code
+    /// reads the attribute after it (see [`GlobalAttr`]).
+    plain: bool,
     /// The stamp slot of the `LOAD_ATTR` an inlined body's `LOAD_GLOBAL`
     /// fuses (see `inline::h_inline_global_attr`), as an address; `0`
     /// elsewhere.
@@ -18593,6 +18827,10 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                         data,
                     ));
                     site.descr_live.set(true);
+                    if let (true, Some(ext)) = (data, crate::code_vm_ext(code)) {
+                        let n = code.instructions.len();
+                        crate::descr_site_note(ext, n, pc, &inst.cls());
+                    }
                 }
                 (descr, get)
             }
@@ -36437,6 +36675,7 @@ fn lower_range(
             inline_ir: lower.inline_ir,
             caches: Caches {
                 globals: std::mem::take(&mut lower.global_caches),
+                global_attrs: std::mem::take(&mut lower.global_attrs),
                 slots: std::mem::take(&mut lower.slot_caches),
                 methods: std::mem::take(&mut lower.method_caches),
                 direct: std::mem::take(&mut lower.direct_sites),
@@ -37161,6 +37400,8 @@ struct Lower<'a> {
     #[allow(clippy::vec_box)]
     global_caches: Vec<Box<GlobalCache>>,
     #[allow(clippy::vec_box)]
+    global_attrs: Vec<Box<GlobalAttr>>,
+    #[allow(clippy::vec_box)]
     slot_caches: Vec<Box<SlotCache>>,
     #[allow(clippy::vec_box)]
     method_caches: Vec<Box<MethodCache>>,
@@ -37600,6 +37841,7 @@ impl<'a> Lower<'a> {
             side_exits: Vec::new(),
             exit_tails: Vec::new(),
             global_caches: Vec::new(),
+            global_attrs: Vec::new(),
             slot_caches: Vec::new(),
             method_caches: Vec::new(),
             direct_sites: Vec::new(),
@@ -40640,13 +40882,11 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
-        // A property's setter lowered in line.
-        if !self.inlining() {
-            if let Some(plans) = self.plan_at(pc + 1) {
-                self.inline_setter(pc + 1, true, plans);
-                self.goto(pc + 2);
-                return false;
-            }
+        // A property's or a descriptor's setter lowered in line.
+        if let Some(plans) = self.plan_at(pc + 1) {
+            self.inline_setter(pc + 1, true, plans);
+            self.goto(pc + 2);
+            return false;
         }
         self.store_attr_plain(pc);
         self.goto(pc + 2);
@@ -44038,6 +44278,7 @@ impl<'a> Lower<'a> {
             .names
             .get(self.code.instructions[pc].arg as usize)
             .is_some_and(|name| name == "__class__");
+        let tuple_field = self.tuple_field(pc);
         let in_line_field = match (item, field.map(FieldSlot::get), self.layout) {
             // `x.__class__`: the instance's class where `object`'s
             // descriptor answers ([`h_class_read`]), anything else through
@@ -44060,6 +44301,23 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(helper_block);
                 Some(done)
             }
+            // A named tuple's field, off the tuple the instance is.
+            (Item::Local(i), _, Some(l)) if !in_line && tuple_field.is_some() => {
+                let l = *l;
+                let (ver, idx) = tuple_field.expect("checked by the guard");
+                let helper_block = self.b.create_block();
+                let done = self.b.create_block();
+                let at = self.local_addr(i);
+                let key = self.proof_key(i);
+                let memo = self.prove(&l, key, at, ver, inline::FieldKind::Tuple, helper_block);
+                let v = self.field_place(memo, idx, helper_block);
+                let dst = self.slot_addr(slot);
+                self.copy_value(dst, v);
+                self.b.ins().jump(done, &[]);
+                self.b.set_cold_block(helper_block);
+                self.b.switch_to_block(helper_block);
+                Some(done)
+            }
             (Item::Local(i), Some((ver, idx)), Some(l))
                 if !in_line
                     && ver != 0
@@ -44072,8 +44330,8 @@ impl<'a> Lower<'a> {
                 let done = self.b.create_block();
                 let at = self.local_addr(i);
                 let key = self.proof_key(i);
-                let slots = idx & crate::SLOT_FIELD != 0;
-                let memo = self.prove(&l, key, at, ver, slots, helper_block);
+                let kind = inline::FieldKind::of(idx);
+                let memo = self.prove(&l, key, at, ver, kind, helper_block);
                 let v = self.field_place(memo, idx, helper_block);
                 let dst = self.slot_addr(slot);
                 self.copy_value(dst, v);
@@ -44085,20 +44343,27 @@ impl<'a> Lower<'a> {
             // The receiver on the stack: the value takes its slot, the
             // receiver's reference going by a plain decrement (another
             // owner holds the instance).
-            (Item::Mem(s), Some((ver, idx)), Some(l))
+            (Item::Mem(s), field, Some(l))
                 if s == slot
                     && !cfg!(debug_assertions)
-                    && ver != 0
-                    && (idx & crate::SLOT_FIELD == 0 || l.slots_ok)
-                    && !crate::property_site(self.ext, pc)
-                    && self.monomorphic_field(pc, ver) =>
+                    && (tuple_field.is_some()
+                        || field.is_some_and(|(ver, idx)| {
+                            ver != 0
+                                && (idx & crate::SLOT_FIELD == 0 || l.slots_ok)
+                                && !crate::property_site(self.ext, pc)
+                                && self.monomorphic_field(pc, ver)
+                        })) =>
             {
                 let l = *l;
+                let (ver, idx, kind) = match (tuple_field, field) {
+                    (Some((ver, idx)), _) => (ver, idx, inline::FieldKind::Tuple),
+                    (None, Some((ver, idx))) => (ver, idx, inline::FieldKind::of(idx)),
+                    (None, None) => unreachable!("checked by the guard"),
+                };
                 let helper_block = self.b.create_block();
                 let done = self.b.create_block();
                 let at = self.slot_addr(slot);
-                let memo =
-                    self.field_guards(&l, at, ver, idx & crate::SLOT_FIELD != 0, helper_block);
+                let memo = self.field_guards(&l, at, ver, kind, helper_block);
                 let v = self.field_place(memo, idx, helper_block);
                 let inst = self.b.ins().load(self.ptr, FLAGS, at, 8);
                 let n = self.b.ins().load(types::I64, FLAGS, inst, 0);
@@ -44275,6 +44540,10 @@ impl<'a> Lower<'a> {
         if self.inlining() {
             return self.inline_load_global(pc);
         }
+        if self.global_attr_ahead(pc) {
+            self.load_global_attr(pc);
+            return true;
+        }
         let next = self.code.instructions.get(pc + 1).map(|i| i.op);
         let may_fuse = matches!(
             next,
@@ -44307,6 +44576,172 @@ impl<'a> Lower<'a> {
         self.push(Item::Mem(s));
         self.set_last(pc);
         true
+    }
+
+    /// Whether the `LOAD_GLOBAL` at `pc` starts an attribute read of a class
+    /// or a module that [`Self::load_global_attr`] does in one step: no
+    /// site that has read an instance's field or run a getter.
+    pub(super) fn global_attr_ahead(&self, pc: usize) -> bool {
+        let at = pc + 1;
+        self.code.instructions.get(at).map(|i| i.op) == Some(OpCode::LoadAttr)
+            && !cfg!(debug_assertions)
+            && !self.starts.get(at).copied().unwrap_or(true)
+            && self.plan_at(at).is_none()
+            && !crate::property_site(self.ext, at)
+            && !crate::descr_site(self.ext, at)
+            && self.field_slots.get(at).is_none_or(|f| f.get().0 == 0)
+            && self.tuple_field(at).is_none()
+            && !crate::class_attr_via_instance_site(self.ext, at)
+            && self.ext.stamp_slot(pc).is_some_and(|s| s.get()[2] == 0)
+    }
+
+    /// `LOAD_GLOBAL` at `pc` and the `LOAD_ATTR` after it, of a class or a
+    /// module: the value in line while what [`GlobalAttr`] holds stands,
+    /// else both instructions through their helpers, and what they found
+    /// noted there.
+    pub(super) fn load_global_attr(&mut self, pc: usize) {
+        let (ptr, slot, attr) = (self.ptr, self.depth, pc + 1);
+        let cell: Box<GlobalAttr> = Box::new(GlobalAttr {
+            globals: Cell::new(0),
+            gstamp: Cell::new(0),
+            gdata: Cell::new(0),
+            place: Cell::new(0),
+            tag: Cell::new(0),
+            object: Cell::new(0),
+            at: Default::default(),
+            want: Default::default(),
+            value: Cell::new(0),
+            held: Cell::new([0; 2]),
+            misses: Cell::new(0),
+        });
+        let cell_at = std::ptr::from_ref::<GlobalAttr>(&cell) as i64;
+        self.global_attrs.push(cell);
+        let field = |f: usize| f as i32;
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        let body = self.inlining() && !self.in_genexp();
+        // The namespace, and its stamp.
+        let callee = if body {
+            self.inline_callable()
+        } else {
+            self.b.ins().iconst(ptr, 0)
+        };
+        let handle = if body {
+            let tag = self.tag_at(callee);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, i64::from(self.tags.function));
+            self.branch_out(other, slow);
+            let globals_at = self.fn_globals();
+            let func = self.b.ins().load(ptr, FLAGS, callee, 8);
+            self.b.ins().load(ptr, FLAGS, func, globals_at)
+        } else {
+            let frame = self.b.ins().load(ptr, FLAGS, self.st, S_FRAME);
+            let rare = self.b.ins().load(types::I64, FLAGS, frame, F_RARE as i32);
+            let other = self.b.ins().icmp_imm(IntCC::NotEqual, rare, 0);
+            self.branch_out(other, slow);
+            self.b.ins().load(ptr, FLAGS, frame, F_GLOBALS as i32)
+        };
+        let c = self.b.ins().iconst(ptr, cell_at);
+        let word =
+            |this: &mut Self, off: usize| this.b.ins().load(types::I64, FLAGS, c, field(off));
+        let want = word(self, std::mem::offset_of!(GlobalAttr, globals));
+        let other = self.b.ins().icmp(IntCC::NotEqual, handle, want);
+        self.branch_out(other, slow);
+        let data = word(self, std::mem::offset_of!(GlobalAttr, gdata));
+        let stamp = self.b.ins().load(types::I64, FLAGS, data, DICT_STAMP);
+        let want = word(self, std::mem::offset_of!(GlobalAttr, gstamp));
+        let moved = self.b.ins().icmp(IntCC::NotEqual, stamp, want);
+        self.branch_out(moved, slow);
+        // The global is still the same class or module.
+        let place = word(self, std::mem::offset_of!(GlobalAttr, place));
+        let now = self.b.ins().load(types::I64, FLAGS, place, 8);
+        let want = word(self, std::mem::offset_of!(GlobalAttr, object));
+        let other = self.b.ins().icmp(IntCC::NotEqual, now, want);
+        self.branch_out(other, slow);
+        let tag = self.tag_at(place);
+        let want = self.b.ins().uload8(
+            types::I64,
+            FLAGS,
+            c,
+            field(std::mem::offset_of!(GlobalAttr, tag)),
+        );
+        let other = self.b.ins().icmp(IntCC::NotEqual, tag, want);
+        self.branch_out(other, slow);
+        // What the attribute stands on: the global holds it alive.
+        let mut moved = None;
+        for k in 0..2 {
+            let at = word(self, std::mem::offset_of!(GlobalAttr, at) + 8 * k);
+            let now = self.b.ins().load(types::I64, FLAGS, at, 0);
+            let want = word(self, std::mem::offset_of!(GlobalAttr, want) + 8 * k);
+            let other = self.b.ins().icmp(IntCC::NotEqual, now, want);
+            moved = Some(match moved {
+                Some(m) => self.b.ins().bor(m, other),
+                None => other,
+            });
+        }
+        self.branch_out(moved.expect("two words"), slow);
+        let src = word(self, std::mem::offset_of!(GlobalAttr, value));
+        let dst = self.slot_addr(slot);
+        self.copy_value(dst, src);
+        self.b.ins().jump(done, &[]);
+        // The two instructions, one after the other.
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let vs = self.vs.clone();
+        let cache: Box<GlobalCache> = Box::new(GlobalCache {
+            code: std::ptr::from_ref(self.code) as u64,
+            ext: std::ptr::from_ref(self.ext) as u64,
+            pc: pc as u32,
+            nlocals: self.nlocals as u32,
+            len: slot as u64,
+            last: self.last_pc.map_or(NO_LAST, |l| l as u32),
+            plain: true,
+            ..GlobalCache::default()
+        });
+        let g_at = std::ptr::from_ref::<GlobalCache>(&cache) as i64;
+        self.global_caches.push(cache);
+        let g = self.b.ins().iconst(ptr, g_at);
+        let r = if self.inlining() {
+            let callee = self.inline_callable();
+            self.call(
+                inline::h_inline_global as *const () as usize,
+                &[self.st, callee, g],
+                true,
+            )
+        } else {
+            self.call(h_global as *const () as usize, &[self.st, g], true)
+        }
+        .expect("returns");
+        self.after_helper(r);
+        self.push(Item::Mem(slot));
+        self.set_last(pc);
+        let item = self.pop();
+        self.load_attr_shared(attr, item);
+        let site: *const AttrSite = &raw const **self.attr_sites.last().expect("just pushed");
+        let (cell, g, site) = (
+            self.b.ins().iconst(ptr, cell_at),
+            self.b.ins().iconst(ptr, g_at),
+            self.b.ins().iconst(ptr, site as i64),
+        );
+        let callee = if body {
+            self.inline_callable()
+        } else {
+            self.b.ins().iconst(ptr, 0)
+        };
+        self.call(
+            h_note_global_attr as *const () as usize,
+            &[self.st, callee, cell, g, site],
+            false,
+        );
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.vs = vs;
+        self.vs.push(Item::Mem(slot));
+        self.depth = slot + 1;
+        self.set_last(attr);
+        self.skip_to = Some(attr);
     }
 
     /// A module scope's `LOAD_NAME` at `pc`: a global's load through
@@ -44679,12 +45114,10 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, pc);
             return false;
         }
-        // A property's setter lowered in line.
-        if !self.inlining() {
-            if let Some(plans) = self.plan_at(pc) {
-                self.inline_setter(pc, false, plans);
-                return true;
-            }
+        // A property's or a descriptor's setter lowered in line.
+        if let Some(plans) = self.plan_at(pc) {
+            self.inline_setter(pc, false, plans);
+            return true;
         }
         self.stack_store_attr_plain(pc);
         true
@@ -44826,7 +45259,7 @@ impl<'a> Lower<'a> {
         let ptr = self.ptr;
         let helper = self.b.create_block();
         let done = self.b.create_block();
-        let memo = self.prove(&l, key, recv, ver, slots, helper);
+        let memo = self.prove(&l, key, recv, ver, inline::FieldKind::of(idx), helper);
         let inst = self.b.ins().load(ptr, FLAGS, recv, 8);
         let borrow_at = if slots {
             l.inst_slots_borrow
@@ -45206,8 +45639,8 @@ impl<'a> Lower<'a> {
             Some(self.direct_native_call(pc, argc))
         } else if helper == h_site_leaf as *const () as usize && argc == 1 {
             self.len_in_line(pc)
-        } else if helper == h_site_leaf as *const () as usize && argc == 2 {
-            self.isinstance_in_line(pc)
+        } else if helper == h_site_leaf as *const () as usize && matches!(argc, 2 | 3) {
+            self.quick_in_line(pc, argc)
         } else if helper == h_site_kernel as *const () as usize {
             self.kernel_in_line(pc, argc, c)
         } else {
@@ -45377,21 +45810,30 @@ impl<'a> Lower<'a> {
         Some(joined)
     }
 
-    /// `isinstance(obj, spec)` at the `CALL` at `pc` (two arguments, its
-    /// site settled on the builtin `isinstance`): the callee checked in
-    /// line to be that builtin by its payload word with an empty self
-    /// slot, then [`h_isinstance_quick`] on the operands in place. The
+    /// `isinstance(obj, spec)` at the `CALL` at `pc` (`argc` arguments, its
+    /// site settled on the builtin `isinstance`), or `getattr`, `hasattr`
+    /// or `setattr`: the callee checked in line to be that builtin by its
+    /// payload word with an empty self slot, then [`h_isinstance_quick`]
+    /// (or [`h_attr_builtin_quick`]) on the operands in place. The
     /// block a status goes to, which takes it as a parameter (`0` here);
     /// lowering goes on, in the cold block, for anything else. `None`,
     /// emitting nothing, for another site.
-    fn isinstance_in_line(&mut self, pc: usize) -> Option<Block> {
+    fn quick_in_line(&mut self, pc: usize, argc: usize) -> Option<Block> {
         if cfg!(debug_assertions) {
             return None;
         }
-        let (f, kind, _) = crate::call_site_builtin(self.ext, pc)?;
-        if kind != Some(crate::LeafKind::Isinstance) || f.binds_instance || f.name != "isinstance" {
+        let (f, _, _) = crate::call_site_builtin(self.ext, pc)?;
+        if f.binds_instance {
             return None;
         }
+        // (What `h_attr_builtin_quick` takes, for one of its builtins.)
+        let how = match (f.name, argc) {
+            ("isinstance", 2) => None,
+            ("getattr", 2 | 3) => Some(argc as i64),
+            ("hasattr", 2) => Some(1 << 8 | argc as i64),
+            ("setattr", 3) => Some(2 << 8 | argc as i64),
+            _ => return None,
+        };
         let sample = Object::Builtin(f.clone());
         // SAFETY: an object is two words: its tag's byte first, its payload
         // the second word.
@@ -45401,7 +45843,7 @@ impl<'a> Lower<'a> {
         };
         drop(sample);
         self.held.push(f);
-        let start = self.depth - 4;
+        let start = self.depth - argc - 2;
         let joined = self.b.create_block();
         self.b.append_block_param(joined, types::I32);
         let helper = self.b.create_block();
@@ -45419,9 +45861,18 @@ impl<'a> Lower<'a> {
             .ins()
             .icmp_imm(IntCC::NotEqual, st, i64::from(self.tags.unbound));
         self.branch_out(bound, helper);
-        let r = self
-            .call(h_isinstance_quick as *const () as usize, &[callee], true)
-            .expect("returns");
+        let r = match how {
+            None => self.call(h_isinstance_quick as *const () as usize, &[callee], true),
+            Some(how) => {
+                let how = self.b.ins().iconst(types::I64, how);
+                self.call(
+                    h_attr_builtin_quick as *const () as usize,
+                    &[callee, how],
+                    true,
+                )
+            }
+        }
+        .expect("returns");
         self.branch_out(r, helper);
         let zero = self.b.ins().iconst(types::I32, 0);
         self.b.ins().jump(joined, &[zero.into()]);

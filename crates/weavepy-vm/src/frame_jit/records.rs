@@ -2236,8 +2236,9 @@ unsafe fn new_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
         // The class and the arguments, for the `__init__` a return that
         // doesn't finish cleanly goes on to: they stay in the parameters
         // where only a subclass's instance has one to run and the code
-        // never rebinds them (see `InlineAct::new_args`).
-        let ni = if plan.init_from_object && !cells && crate::code_keeps_params(ext, code) {
+        // never rebinds them (see `InlineAct::new_args`), nor keeps one in
+        // a cell.
+        let ni = if plan.init_from_object && crate::code_keeps_params(ext, code) {
             None
         } else {
             let mut ops = Vec::with_capacity(argc + 1);
@@ -2921,10 +2922,11 @@ unsafe fn ctor_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
     }
 }
 
-/// [`left_slowly`] for a function with cell variables that returned with
-/// nothing else to do: [`leave`]'s clean finish, the emptied cell vector
-/// kept for the next such call (see `Interpreter::spare_cells`). `None`
-/// touched nothing.
+/// [`left_slowly`] for a function with cell variables, or a class's
+/// `__new__` whose instance needs no `__init__`, that returned with nothing
+/// else to do: [`leave`]'s clean finish, the emptied cell vector kept for
+/// the next such call (see `Interpreter::spare_cells`). `None` touched
+/// nothing.
 ///
 /// # Safety
 ///
@@ -2938,7 +2940,7 @@ unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
             return None;
         }
         let act = &mut *rec.st.lazy;
-        if !act.owns_cells
+        if (!act.owns_cells && act.new_args == 0)
             || act.init_inst.is_some()
             || act.back_for.is_some()
             || act
@@ -2946,7 +2948,7 @@ unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
                 .as_ref()
                 .is_some_and(crate::object::PendingTb::is_held)
             || act.new_init.is_some()
-            || act.new_args != 0
+            || (act.new_args != 0 && !rec.made_as_is(interp, &*rec.st.stack))
             || act.lru.is_some()
             || (*rec.frame).locals.is_shared()
             || interp.countdown_out(2)
@@ -2958,10 +2960,13 @@ unsafe fn cells_left(s: &mut State, rec: &mut DirectRec) -> Option<u32> {
         let frame = &mut *rec.frame;
         frame.stack.set_len(0);
         crate::release_activation_locals(frame, true);
-        act.owns_cells = false;
-        interp
-            .spare_cells
-            .keep(std::ptr::read(&raw const frame.cells));
+        act.new_args = 0;
+        if act.owns_cells {
+            act.owns_cells = false;
+            interp
+                .spare_cells
+                .keep(std::ptr::read(&raw const frame.cells));
+        }
         let dc = &*s.depth_cell;
         dc.set(dc.get() - 1);
         rec.extra = false;

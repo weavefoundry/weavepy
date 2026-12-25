@@ -138,6 +138,11 @@ pub(crate) struct InlineSite {
     /// and a body changes no class (see [`h_inline_store_attr`]) but through
     /// a Python call, around which [`h_inline_call`] holds it.
     method: Option<(std::mem::ManuallyDrop<Object>, Option<u32>)>,
+    /// A Python descriptor's `__get__` or `__set__`: the descriptor, and
+    /// for a `__get__` the receiver's class. No counts taken, as with
+    /// `method`: the class at the site's version holds the descriptor, and
+    /// the receiver its class. The body gets references of its own.
+    descr: Option<[std::mem::ManuallyDrop<Object>; 2]>,
     /// Whether the operator's method is the reflected one, its operands
     /// swapped.
     reflected: bool,
@@ -240,6 +245,7 @@ impl InlineCall {
 pub(super) struct FnLayout {
     code: i32,
     closure: i32,
+    globals: i32,
     /// The flag that `__defaults__` or `__kwdefaults__` was rebound.
     rebound: i32,
 }
@@ -253,6 +259,7 @@ impl FnLayout {
         FnLayout {
             code: at(f.code.as_ptr() as usize),
             closure: at(std::ptr::from_ref(f.closure.object()) as usize),
+            globals: at(std::ptr::from_ref(&f.globals) as usize),
             rebound: at(std::ptr::from_ref(&f.defaults_override) as usize),
         }
     }
@@ -287,6 +294,8 @@ pub(super) struct Plan {
     /// A `LOAD_ATTR` site's `property` getter: the class version it was
     /// resolved under, and where the property holds it.
     getter: Option<(u64, i64)>,
+    /// The Python descriptor whose `__get__` or `__set__` it is.
+    descr: Option<Box<crate::DescrSeen>>,
     /// A `STORE_ATTR` site's `property` setter (its guards the getter's,
     /// over the property's setter cell): the body takes the receiver and
     /// the value, and its result is dropped.
@@ -399,6 +408,28 @@ fn setter_plan(
     }
     p.getter = Some((ver, cell as i64));
     p.store = true;
+    Ok(p)
+}
+
+/// The `__get__` or `__set__` of the Python descriptor that the
+/// `LOAD_ATTR` or `STORE_ATTR` at `pc` goes through, to lower in line.
+fn descr_plan(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    pc: usize,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Result<Plan, &'static str> {
+    let Some(d) = crate::descr_seen(code, ext, pc) else {
+        return Err("no descriptor known");
+    };
+    let callee = d.func.code();
+    let mut p = admit(&d.func, &callee, false, 3, None, false, path, budget)?;
+    if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
+        return Err("defaults");
+    }
+    p.store = code.instructions[pc].op == OpCode::StoreAttr;
+    p.descr = Some(Box::new(d));
     Ok(p)
 }
 
@@ -1040,11 +1071,12 @@ pub(super) fn plan(
                 || (plain
                     && i.op == OpCode::LoadAttr
                     && depths[pc] >= 1
-                    && crate::property_site(ext, pc))
+                    && (crate::property_site(ext, pc) || crate::descr_site(ext, pc)))
                 || (plain
                     && i.op == OpCode::StoreAttr
                     && depths[pc] >= 2
-                    && crate::property_site_setter(ext, pc).is_some())
+                    && (crate::property_site_setter(ext, pc).is_some()
+                        || crate::descr_site(ext, pc)))
                 || (i.op == OpCode::MakeFunction && i.arg == 0)
                 || (matches!(i.op, OpCode::Call | OpCode::CallKw)
                     && call_start(code, ext, pc, depths[pc]) >= 0
@@ -1080,7 +1112,12 @@ pub(super) fn plan(
             continue;
         }
         if i.op == OpCode::LoadAttr {
-            match getter_plan(ext, pc, &mut path, &mut left) {
+            let made = if crate::property_site(ext, pc) {
+                getter_plan(ext, pc, &mut path, &mut left)
+            } else {
+                descr_plan(code, ext, pc, &mut path, &mut left)
+            };
+            match made {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
                     plans.need = plans.need.max(depths[pc] as usize - 1 + p.need);
@@ -1091,7 +1128,12 @@ pub(super) fn plan(
             continue;
         }
         if i.op == OpCode::StoreAttr {
-            match setter_plan(ext, pc, &mut path, &mut left) {
+            let made = if crate::property_site_setter(ext, pc).is_some() {
+                setter_plan(ext, pc, &mut path, &mut left)
+            } else {
+                descr_plan(code, ext, pc, &mut path, &mut left)
+            };
+            match made {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
                     plans.need = plans.need.max(depths[pc] as usize - 2 + p.need);
@@ -1477,10 +1519,34 @@ fn admit_part(
                     *s = true;
                 }
             }
-            OpCode::LoadAttr if crate::property_site(ext, pc) => {
-                match getter_plan(ext, pc, path, budget) {
+            OpCode::LoadAttr if crate::property_site(ext, pc) || crate::descr_site(ext, pc) => {
+                let made = if crate::property_site(ext, pc) {
+                    getter_plan(ext, pc, path, budget)
+                } else {
+                    descr_plan(code, ext, pc, path, budget)
+                };
+                match made {
                     Ok(p) => {
                         let start = nlocals + depths[pc] as usize - 1;
+                        inner_need = inner_need.max(start + p.need);
+                        inner.push((pc, vec![p]));
+                    }
+                    Err(_) => leaves = true,
+                }
+            }
+            OpCode::StoreAttr
+                if depths[pc] >= 2
+                    && (crate::property_site_setter(ext, pc).is_some()
+                        || crate::descr_site(ext, pc)) =>
+            {
+                let made = if crate::property_site_setter(ext, pc).is_some() {
+                    setter_plan(ext, pc, path, budget)
+                } else {
+                    descr_plan(code, ext, pc, path, budget)
+                };
+                match made {
+                    Ok(p) => {
+                        let start = nlocals + depths[pc] as usize - 2;
                         inner_need = inner_need.max(start + p.need);
                         inner.push((pc, vec![p]));
                     }
@@ -1640,6 +1706,7 @@ fn admit_part(
         func: Some(f.clone()),
         dunder: None,
         getter: None,
+        descr: None,
         store: false,
         classes: 1,
         bound_to_receiver: false,
@@ -1692,7 +1759,7 @@ pub(super) enum ProofKey {
 pub(super) struct Proof {
     pub(super) key: ProofKey,
     ver: u64,
-    slots: bool,
+    kind: FieldKind,
     pub(super) var: weavepy_codegen::Variable,
 }
 
@@ -1728,6 +1795,28 @@ fn no_proofs() -> bool {
     *OFF.get_or_init(|| std::env::var_os("WEAVEPY_FRAME_JIT_NO_PROOFS").is_some())
 }
 
+/// Where a class keeps a field its instances' code reads or stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldKind {
+    /// Among the split values.
+    Split,
+    /// Among the laid-out `__slots__` members.
+    Slots,
+    /// In the tuple a named tuple's instance is.
+    Tuple,
+}
+
+impl FieldKind {
+    /// The kind of the field at a site's position `idx`.
+    pub(super) fn of(idx: u32) -> Self {
+        if idx & crate::SLOT_FIELD != 0 {
+            Self::Slots
+        } else {
+            Self::Split
+        }
+    }
+}
+
 /// What a field read proved about its receiver, for the next read of the
 /// same receiver up to the next operation that isn't [`pure_op`].
 #[derive(Clone, Copy)]
@@ -1736,6 +1825,8 @@ pub(super) enum FieldMemo {
     Split { block: Value },
     /// Its laid-out `__slots__` values.
     Slots { values: Value },
+    /// The tuple it is.
+    Tuple { tuple: Value },
 }
 
 /// The operations between which a field read's value can't move: they change
@@ -1911,12 +2002,16 @@ impl<'a> Lower<'a> {
         let &Item::Local(i) = self.vs.last()? else {
             return None;
         };
-        if crate::property_site(self.ext, pc) || self.ext.attr_poly_slot(pc).is_some() {
-            return None;
-        }
-        let (ver, idx) = self.field_slots.get(pc)?.get();
-        let slots = idx & crate::SLOT_FIELD != 0;
-        if ver == 0 || (slots && !l.slots_ok) {
+        let (ver, idx, kind) = if let Some((ver, idx)) = self.tuple_field(pc) {
+            (ver, idx, FieldKind::Tuple)
+        } else {
+            if crate::property_site(self.ext, pc) || self.ext.attr_poly_slot(pc).is_some() {
+                return None;
+            }
+            let (ver, idx) = self.field_slots.get(pc)?.get();
+            (ver, idx, FieldKind::of(idx))
+        };
+        if ver == 0 || (kind == FieldKind::Slots && !l.slots_ok) {
             return None;
         }
         let item = self.pop();
@@ -1926,7 +2021,7 @@ impl<'a> Lower<'a> {
             None => {
                 let at = self.local_addr(i);
                 let key = self.proof_key(i);
-                let m = self.prove(&l, key, at, ver, slots, out);
+                let m = self.prove(&l, key, at, ver, kind, out);
                 self.inl
                     .last_mut()
                     .expect("in an inlined body")
@@ -1942,6 +2037,31 @@ impl<'a> Lower<'a> {
         self.push(Item::Local(temp));
         self.set_last(pc);
         Some(true)
+    }
+
+    /// The field a `LOAD_ATTR` at `pc` reads of a named tuple's one class
+    /// (its version and the item's index), where it's read in line.
+    pub(super) fn tuple_field(&self, pc: usize) -> Option<(u64, u32)> {
+        self.tags.seq_layout?;
+        crate::tuple_field_site(self.ext, pc).filter(|&(ver, _)| {
+            !crate::property_site(self.ext, pc) && self.monomorphic_field(pc, ver)
+        })
+    }
+
+    /// Whether the body being lowered is a generator expression's, whose
+    /// callable isn't a function's own slot.
+    pub(super) fn in_genexp(&self) -> bool {
+        self.inl.last().is_some_and(|f| f.plan.genexp.is_some())
+    }
+
+    /// Where the function an inlined body is of keeps its globals' handle.
+    pub(super) fn fn_globals(&self) -> i32 {
+        self.inl
+            .last()
+            .expect("in an inlined body")
+            .plan
+            .layout
+            .globals
     }
 
     /// The local `i` of the code being lowered, as proofs name it: `None`
@@ -2013,7 +2133,7 @@ impl<'a> Lower<'a> {
         &mut self,
         key: ProofKey,
         ver: u64,
-        slots: bool,
+        kind: FieldKind,
         none: Value,
     ) -> weavepy_codegen::Variable {
         let var = self.b.declare_var(self.ptr);
@@ -2027,7 +2147,7 @@ impl<'a> Lower<'a> {
         self.proofs.push(Proof {
             key,
             ver,
-            slots,
+            kind,
             var,
         });
         var
@@ -2046,42 +2166,41 @@ impl<'a> Lower<'a> {
         key: Option<ProofKey>,
         at: Value,
         ver: u64,
-        slots: bool,
+        kind: FieldKind,
         out: Block,
     ) -> FieldMemo {
         /// The most locals (and classes of them) proofs are kept for: each
         /// may take a register or a stack slot throughout a loop.
         const MOST: usize = 12;
         let (Some(key), Some(none), false) = (key, self.nothing, no_proofs()) else {
-            return self.field_guards(l, at, ver, slots, out);
+            return self.field_guards(l, at, ver, kind, out);
         };
         let known = self
             .proofs
             .iter()
-            .find(|p| p.key == key && p.ver == ver && p.slots == slots)
+            .find(|p| p.key == key && p.ver == ver && p.kind == kind)
             .map(|p| p.var);
         let (var, fresh) = match known {
             Some(v) => (v, false),
             None if self.proofs.len() >= MOST => {
-                return self.field_guards(l, at, ver, slots, out);
+                return self.field_guards(l, at, ver, kind, out);
             }
-            None => (self.new_proof(key, ver, slots, none), true),
+            None => (self.new_proof(key, ver, kind, none), true),
         };
-        let memo = |v: Value| {
-            if slots {
-                FieldMemo::Slots { values: v }
-            } else {
-                FieldMemo::Split { block: v }
-            }
+        let memo = |v: Value| match kind {
+            FieldKind::Slots => FieldMemo::Slots { values: v },
+            FieldKind::Split => FieldMemo::Split { block: v },
+            FieldKind::Tuple => FieldMemo::Tuple { tuple: v },
         };
         let found = |m: FieldMemo| match m {
             FieldMemo::Slots { values } => values,
             FieldMemo::Split { block } => block,
+            FieldMemo::Tuple { tuple } => tuple,
         };
         // (The first read of a function's straight code has nothing before
         // it to go by.)
         if fresh && !self.hot && !self.inlining() {
-            let m = self.field_guards(l, at, ver, slots, out);
+            let m = self.field_guards(l, at, ver, kind, out);
             self.b.def_var(var, found(m));
             return m;
         }
@@ -2091,7 +2210,7 @@ impl<'a> Lower<'a> {
         self.b.ins().brif(p, ok, &[], check, &[]);
         self.b.set_cold_block(check);
         self.b.switch_to_block(check);
-        let m = self.field_guards(l, at, ver, slots, out);
+        let m = self.field_guards(l, at, ver, kind, out);
         self.b.def_var(var, found(m));
         self.b.ins().jump(ok, &[]);
         self.b.switch_to_block(ok);
@@ -2100,15 +2219,17 @@ impl<'a> Lower<'a> {
 
     /// The guards of a read of one field of the instance at `at` (a local's
     /// slot), as a site settled it: an instance of the class version `ver`
-    /// whose values (`slots`: its laid-out `__slots__` members) are laid out
-    /// over its class's, unborrowed, with no published `__dict__`, while
-    /// counts aren't shared between threads. Any failure goes to `out`.
+    /// whose values (or by `kind`, its laid-out `__slots__` members) are laid
+    /// out over its class's, unborrowed, with no published `__dict__`, while
+    /// counts aren't shared between threads; or one of a named tuple's, for
+    /// the tuple it is (set once, and never changed). Any failure goes to
+    /// `out`.
     pub(super) fn field_guards(
         &mut self,
         l: &weavepy_jit::ObjLayout,
         at: Value,
         ver: u64,
-        slots: bool,
+        kind: FieldKind,
         out: Block,
     ) -> FieldMemo {
         let ptr = self.ptr;
@@ -2128,7 +2249,23 @@ impl<'a> Lower<'a> {
         let stale = self.b.ins().icmp(IntCC::NotEqual, cver, want);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
         let shared = self.b.ins().uload8(types::I64, FLAGS, flag, 0);
-        if slots {
+        if let (FieldKind::Tuple, Some(seq)) = (kind, self.tags.seq_layout) {
+            let native = self.b.ins().load(ptr, FLAGS, inst, inst_native(l));
+            let shared = self.b.ins().icmp_imm(IntCC::NotEqual, shared, 0);
+            let none = self.b.ins().icmp_imm(IntCC::Equal, native, 0);
+            let bad = self.b.ins().bor(stale, shared);
+            let bad = self.b.ins().bor(bad, none);
+            self.branch_out(bad, out);
+            let t = self.tag_at(native);
+            let other = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::NotEqual, t, i64::from(seq.tuple_tag));
+            self.branch_out(other, out);
+            let tuple = self.b.ins().load(ptr, FLAGS, native, 8);
+            return FieldMemo::Tuple { tuple };
+        }
+        if kind == FieldKind::Slots {
             let clayout = self.b.ins().load(ptr, FLAGS, cls, type_slot_layout(l));
             let borrow = self.b.ins().sload32(FLAGS, inst, l.inst_slots_borrow);
             let word = self.b.ins().load(ptr, FLAGS, inst, l.inst_slots);
@@ -2180,6 +2317,17 @@ impl<'a> Lower<'a> {
                     .icmp_imm(IntCC::Equal, vt, i64::from(self.tags.unbound));
                 self.branch_out(none, out);
                 v
+            }
+            FieldMemo::Tuple { tuple } => {
+                let s = self.tags.seq_layout.expect("checked by `tuple_field`");
+                let len = self.b.ins().load(types::I64, FLAGS, tuple, s.tuple_len);
+                let absent =
+                    self.b
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(idx));
+                self.branch_out(absent, out);
+                let off = i64::from(idx) * 16 + i64::from(s.tuple_items);
+                self.b.ins().iadd_imm(tuple, off)
             }
             FieldMemo::Split { block } => {
                 let len = self.b.ins().uload32(FLAGS, block, l.split_len);
@@ -2607,7 +2755,7 @@ impl<'a> Lower<'a> {
         let vars: Vec<_> = self
             .proofs
             .iter()
-            .filter(|p| p.key == key && !p.slots)
+            .filter(|p| p.key == key && p.kind == FieldKind::Split)
             .map(|p| p.var)
             .collect();
         let mut at: Option<Value> = None;
@@ -2643,8 +2791,11 @@ impl<'a> Lower<'a> {
         let self_slot = usize::from(plan.has_self && method.is_none());
         // (A constructor's class leaves its slot as the instance is made,
         // in the self slot above it.)
-        let no_callable =
-            plan.dunder.is_some() || plan.getter.is_some() || method.is_some() || plan.ctor;
+        let no_callable = plan.dunder.is_some()
+            || plan.getter.is_some()
+            || plan.descr.is_some()
+            || method.is_some()
+            || plan.ctor;
         let first = match (no_callable, plan.has_self) {
             (true, _) => start + usize::from(plan.ctor),
             (false, true) => start + 1,
@@ -2661,6 +2812,7 @@ impl<'a> Lower<'a> {
                 plan.dunder
                     .map(|d| d.ver)
                     .or(plan.getter.map(|g| g.0))
+                    .or(plan.descr.as_ref().map(|d| d.ver))
                     .unwrap_or(handle),
             ),
             entries: Cell::new(0),
@@ -2689,6 +2841,12 @@ impl<'a> Lower<'a> {
                         .map(|d| d.arg),
                 )
             }),
+            descr: plan.descr.as_ref().map(|d| {
+                [
+                    borrowed_object(Object::Instance(d.descr.clone())),
+                    borrowed_object(Object::Type(d.owner.clone())),
+                ]
+            }),
             reflected: plan.dunder.is_some_and(|d| d.op == DunderOp::Reflected),
             store: plan.store,
             cmp: plan
@@ -2714,6 +2872,11 @@ impl<'a> Lower<'a> {
             .as_ref()
             .map(|(f, _)| std::ptr::from_ref::<Object>(f) as i64);
 
+        let descr_at = site
+            .descr
+            .as_ref()
+            .map(|d| [0, 1].map(|k| std::ptr::from_ref::<Object>(&d[k]) as i64));
+
         // The guards: nothing has happened yet when one fails.
         let ptr = self.ptr;
         let sv = self.b.ins().iconst(ptr, site_at);
@@ -2727,6 +2890,14 @@ impl<'a> Lower<'a> {
                 let (other, wrong) = self.getter_guards(plan, args[0], sv, slow);
                 let stale = self.b.ins().bor(other, wrong);
                 self.branch_out(stale, slow);
+                let swapped = self.code_swapped(plan, handle);
+                let no = self.b.ins().iconst(types::I8, 0);
+                (no, swapped)
+            }
+            _ if plan.descr.is_some() => {
+                let d = plan.descr.as_ref().expect("checked above");
+                let [descr, _] = descr_at.expect("a descriptor's site");
+                self.descr_guards(args[1], d, descr, sv, slow);
                 let swapped = self.code_swapped(plan, handle);
                 let no = self.b.ins().iconst(types::I8, 0);
                 (no, swapped)
@@ -2877,6 +3048,14 @@ impl<'a> Lower<'a> {
             self.branch_out(r, slow);
         }
         // Committed.
+        if let Some([descr, owner]) = descr_at {
+            let (dst, src) = (self.slot_addr(first), self.b.ins().iconst(ptr, descr));
+            self.copy_value(dst, src);
+            if !plan.store {
+                let (dst, src) = (self.slot_addr(first + 2), self.b.ins().iconst(ptr, owner));
+                self.copy_value(dst, src);
+            }
+        }
         if !nested {
             let e = self.b.ins().load(types::I64, FLAGS, sv, IS_ENTRIES);
             let e = self.b.ins().iadd_imm(e, 1);
@@ -3027,7 +3206,7 @@ impl<'a> Lower<'a> {
             return;
         };
         let fresh = known.is_none();
-        let var = known.unwrap_or_else(|| self.new_proof(ProofKey::Run, 0, false, none));
+        let var = known.unwrap_or_else(|| self.new_proof(ProofKey::Run, 0, FieldKind::Split, none));
         let ok = self.b.create_block();
         if !fresh || self.hot || self.inlining() {
             let p = self.b.use_var(var);
@@ -3380,6 +3559,35 @@ impl<'a> Lower<'a> {
         (no, wrong)
     }
 
+    /// The guards of a Python descriptor's method: the receiver an instance
+    /// of the class at the site's version, which holds the descriptor (at
+    /// `descr`), itself an instance of a class still at its own.
+    fn descr_guards(
+        &mut self,
+        recv: Item,
+        d: &crate::DescrSeen,
+        descr: i64,
+        sv: Value,
+        slow: Block,
+    ) {
+        let l = *self.layout.expect("checked by the caller");
+        let ptr = self.ptr;
+        let at = self
+            .operand_addr(recv)
+            .expect("checked by the caller: a local or on the stack");
+        self.class_guard(&l, recv, at, d.ver, sv, slow);
+        let at = self.b.ins().iconst(ptr, descr);
+        let inst = self.b.ins().load(ptr, FLAGS, at, 8);
+        let cls = self.b.ins().load(ptr, FLAGS, inst, l.inst_class);
+        let now = self
+            .b
+            .ins()
+            .load(types::I64, FLAGS, cls, l.type_attr_version);
+        let want = self.b.ins().iconst(types::I64, d.dver as i64);
+        let other = self.b.ins().icmp(IntCC::NotEqual, now, want);
+        self.branch_out(other, slow);
+    }
+
     /// `LOAD_ATTR` at `pc` of the `property` getter `plans` lowers in line:
     /// its guards and body, with the instruction's other shapes for anything
     /// the guards don't take. The result on the stack where the receiver was.
@@ -3400,9 +3608,23 @@ impl<'a> Lower<'a> {
         let call_last = self.last_pc;
         let join = self.b.create_block();
         let slow = self.b.create_block();
-        self.inline_body(pc, &plans[0], &[recv], start, slow, join, None);
+        // (A descriptor's `__get__` takes the descriptor before the receiver
+        // and the class after it: see `Self::inline_body`.)
+        let descr = plans[0].descr.is_some();
+        let moves: &[(usize, usize)] = match recv {
+            Item::Mem(at) if descr => &[(at, start + 1)],
+            _ => &[],
+        };
+        self.move_slots(moves, false);
+        let args = match recv {
+            Item::Mem(_) if descr => [start, start + 1, start + 2].map(Item::Mem),
+            _ => [Item::Mem(start), recv, Item::Mem(start + 2)],
+        };
+        let args = if descr { &args[..] } else { &[recv] };
+        self.inline_body(pc, &plans[0], args, start, slow, join, None);
         self.b.switch_to_block(slow);
         self.b.set_cold_block(slow);
+        self.move_slots(moves, true);
         self.vs = vec![recv];
         self.depth = start + 1;
         self.last_pc = call_last;
@@ -3457,6 +3679,7 @@ impl<'a> Lower<'a> {
     /// anything the guards don't take. Nothing is left on the stack.
     pub(super) fn inline_setter(&mut self, pc: usize, fused: bool, plans: &'a [Plan]) {
         let before = self.b.func.dfg.num_insts();
+        let nested = self.inlining();
         let recv = if fused {
             Item::Local(self.code.instructions[pc - 1].arg)
         } else {
@@ -3466,35 +3689,73 @@ impl<'a> Lower<'a> {
         self.flush();
         let start = self.depth;
         let call_last = self.last_pc;
-        self.setter_slots(start, recv, value, false);
         let at_home = |item: Item, home: usize| match item {
             Item::Mem(_) => Item::Mem(home),
             other => other,
         };
-        let args = [at_home(recv, start), at_home(value, start + 1)];
+        // (A descriptor's `__set__` takes the descriptor first: see
+        // `Self::inline_body`.)
+        let descr = plans[0].descr.is_some();
+        let mut moves = Vec::new();
+        if descr {
+            for (item, home) in [(recv, start + 1), (value, start + 2)] {
+                match item {
+                    Item::Mem(at) if at != home => moves.push((at, home)),
+                    _ => {}
+                }
+            }
+            self.move_slots(&moves, false);
+        } else {
+            self.setter_slots(start, recv, value, false);
+        }
+        let args = if descr {
+            vec![
+                Item::Mem(start),
+                at_home(recv, start + 1),
+                at_home(value, start + 2),
+            ]
+        } else {
+            vec![at_home(recv, start), at_home(value, start + 1)]
+        };
         let join = self.b.create_block();
         let slow = self.b.create_block();
         self.inline_body(pc, &plans[0], &args, start, slow, join, None);
         self.b.switch_to_block(slow);
         self.b.set_cold_block(slow);
-        self.setter_slots(start, recv, value, true);
+        if descr {
+            self.move_slots(&moves, true);
+        } else {
+            self.setter_slots(start, recv, value, true);
+        }
         self.last_pc = call_last;
         if fused {
             self.vs = vec![value];
             self.depth = start + 1;
-            self.store_attr_plain(pc - 1);
+            if nested {
+                self.exit(INTERP, pc - 1);
+            } else {
+                self.store_attr_plain(pc - 1);
+            }
         } else {
             self.vs = vec![value, recv];
             self.depth = start + 2;
-            self.stack_store_attr_plain(pc);
+            if nested {
+                self.exit(INTERP, pc);
+            } else {
+                self.stack_store_attr_plain(pc);
+            }
         }
-        self.flush();
-        self.b.ins().jump(join, &[]);
+        if !nested {
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
         self.b.switch_to_block(join);
         self.vs.clear();
         self.depth = start;
         self.set_last(pc);
-        self.inline_ir += self.b.func.dfg.num_insts() - before;
+        if !nested {
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+        }
     }
 
     /// The guards of a `BINARY_OP`'s method: the left operand an instance of
@@ -3788,7 +4049,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The address of the running inlined body's function's `Object`.
-    fn inline_callable(&mut self) -> Value {
+    pub(super) fn inline_callable(&mut self) -> Value {
         let f = self.inl.last().expect("in an inlined body");
         match (f.method_at, f.start) {
             (Some(at), _) => self.b.ins().iconst(self.ptr, at),
@@ -3929,6 +4190,10 @@ impl<'a> Lower<'a> {
     /// namespaces the callee's function holds (no frame carries them), and
     /// no fused shapes.
     pub(super) fn inline_load_global(&mut self, pc: usize) -> bool {
+        if self.global_attr_ahead(pc) {
+            self.load_global_attr(pc);
+            return true;
+        }
         let slot = self.depth;
         let cache: Box<GlobalCache> = Box::new(GlobalCache {
             code: std::ptr::from_ref(self.code) as u64,
@@ -4159,6 +4424,10 @@ impl<'a> Lower<'a> {
             .ins()
             .iconst(self.ptr, std::ptr::from_ref::<BuiltinSite>(&site) as i64);
         self.builtin_sites.push(site);
+        let quick = match argc {
+            2 | 3 if kernel.is_none() => self.quick_in_line(pc, argc),
+            _ => None,
+        };
         let pcv = self.b.ins().iconst(types::I64, pc as i64);
         let len = self.b.ins().iconst(types::I64, self.depth as i64);
         let r = self
@@ -4187,6 +4456,11 @@ impl<'a> Lower<'a> {
         self.last_pc = last;
         self.b.switch_to_block(declined);
         self.exit(INTERP, pc);
+        if let Some(joined) = quick {
+            // (Its parameter is always `0`: the answer is in place.)
+            self.b.switch_to_block(joined);
+            self.b.ins().jump(ran, &[]);
+        }
         self.b.switch_to_block(ran);
         self.depth -= argc + 1;
         self.set_last(pc);
@@ -4205,6 +4479,15 @@ pub(super) fn type_bind_version(l: &weavepy_jit::ObjLayout) -> i32 {
     (base + std::mem::offset_of!(TypeObject, bind_version) as isize) as i32
 }
 
+/// Where an instance keeps [`crate::types::PyInstance::native`]'s pointer,
+/// from its payload pointer (measured as `layout`'s `inst_c_body` is).
+fn inst_native(l: &weavepy_jit::ObjLayout) -> i32 {
+    use crate::types::PyInstance;
+    const { assert!(std::mem::size_of::<crate::sync::OnceBox<Object>>() == 8) };
+    let base = l.inst_c_body as isize - std::mem::offset_of!(PyInstance, c_body) as isize;
+    (base + std::mem::offset_of!(PyInstance, native) as isize) as i32
+}
+
 /// Where a class keeps [`crate::types::TypeObject::slot_layout_word`],
 /// from its pointer (measured as `layout`'s `type_attr_version` is).
 fn type_slot_layout(l: &weavepy_jit::ObjLayout) -> i32 {
@@ -4216,7 +4499,12 @@ fn type_slot_layout(l: &weavepy_jit::ObjLayout) -> i32 {
 
 /// `f`'s `Object`, as a copy of its bits that holds no count.
 fn borrowed_function(f: &Rc<crate::object::PyFunction>) -> std::mem::ManuallyDrop<Object> {
-    let held = Object::Function(f.clone());
+    borrowed_object(Object::Function(f.clone()))
+}
+
+/// A copy of `held`'s bits that holds no count, for a value something else
+/// keeps alive.
+fn borrowed_object(held: Object) -> std::mem::ManuallyDrop<Object> {
     // SAFETY: a bitwise copy, which is never dropped, of a live value.
     let bits = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&raw const held) });
     drop(held);
@@ -4939,7 +5227,7 @@ unsafe extern "C" fn h_release(at: *const Object) {
 /// or for a generator expression's, whose code or list lies there, the
 /// running frame's (none where a class body's own is in the way).
 #[inline(always)]
-unsafe fn body_namespaces<'s>(
+pub(super) unsafe fn body_namespaces<'s>(
     st: *const State,
     callee: *const Object,
 ) -> Option<(
@@ -4962,7 +5250,7 @@ unsafe fn body_namespaces<'s>(
 /// `LOAD_GLOBAL` at `site` of the body of the function at `callee`: `0` the
 /// value in the site's slot, or a status (see `LEFT_INTERP`).
 #[allow(clippy::cast_ptr_alignment)] // (Word fields, at their offsets.)
-unsafe extern "C" fn h_inline_global(
+pub(super) unsafe extern "C" fn h_inline_global(
     st: *mut State,
     callee: *const Object,
     site: *mut GlobalCache,

@@ -11721,6 +11721,34 @@ branch and pull request.
   - Rust 1.101, which CI took up on December 22, lays some expressions out
     differently and has a new lint. The places CI listed are written so that
     the old formatter and the new one agree.
+  - Batch 149 (2026-12-24) is about attributes that go through something:
+    descriptors, setters, names, fields of named tuples, and modules.
+    Figures are instructions an operation in the container, with CPython
+    3.14's in parentheses.
+  - A descriptor written in Python has its `__get__` and `__set__` run in
+    line, as a property's getter and setter are. A read goes from 1,356 to
+    480 (1,283), a store from 2,736 to 745 (1,547), and a validated class
+    with such fields is made in 2,192, from 7,227 (4,962). A property's
+    setter called from an inlined `__init__` runs in line there too: 2,176
+    to 584 (2,673).
+  - `getattr`, `hasattr`, and `setattr` with a name in a variable find the
+    attribute by the class and the name in one step: `getattr(o, n)` goes
+    from 699 to 407 (537), `hasattr(o, n)` from 837 to 410 (527), and
+    `setattr(o, n, v)` from 879 to 427 (521).
+  - A field of a named tuple is read in line, as an instance's attribute is:
+    1,033 to 99 for two (854), and 406 to 94 for a method that reads them
+    (844).
+  - A read through a global name (`Color.RED`, `math.pi`, `os.sep`) is one
+    step that checks the class's or the module's version and copies the
+    value: an enum member goes from 567 to 316 for two (932), a constant of
+    a class from 235 to 112 (426), `os.sep` from 177 to 100 (264), and a
+    call of a class's plain function from 418 to 275 (700).
+  - Tier 2 gives a loop over complex numbers back to the frame JIT, which
+    runs their arithmetic in place: a Mandelbrot step goes from 3,168 to 874
+    (1,199).
+  - Making a named tuple still trails (3,885 against 2,898), as do a
+    singleton's `__new__` (1,669 against 1,342) and iterating over an enum
+    (1,790 against 1,396).
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
