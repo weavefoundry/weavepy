@@ -11793,6 +11793,45 @@ branch and pull request.
     the general path: 525 instructions against 135 before (229). C's
     `hasattr(p, "__class__")` got slower, 3,191 to 3,923 (635), for asking
     `__getattribute__` first.
+  - Batch 151 (2026-12-24) makes the cycle collector cheaper and removes
+    the cost of passing an object to C. Figures are instructions an
+    operation in the container, with CPython 3.14's in parentheses.
+  - The collector used to find a list's or a dictionary's record through a
+    hash table by address. The record's number now sits in the unused top
+    half of the object's weak count, so finding it is one load. The table,
+    and the filter in front of it, are gone.
+  - A collection copied its candidates and took a reference to each. It now
+    counts references in one array beside the generation lists, follows
+    edges between array positions, skips containers of numbers and strings,
+    and looks for garbage only when the counts say that there is some.
+    Survivors move up a generation as one list.
+  - An empty list that stays alive goes from 2,430 to 1,176 (1,313), an
+    empty dictionary from 2,525 to 1,250 (1,409), `[i, i]` from 2,638 to
+    1,373 (1,829), and `{'a': i, 'b': i}` from 3,164 to 1,848 (2,409). A
+    record of nested lists and dictionaries, as `json.loads` returns, goes
+    from 16,530 to 9,940 (11,338). Collecting a program's 2,000 such
+    records takes half as long, 6.8 million to 3.2 million instructions
+    (3.5 million).
+  - A million empty lists take 112 MB instead of 177 (77), and a million
+    empty dictionaries 158 MB instead of 214 (77).
+  - A cycle through a `map`, `zip`, or `filter` object or an `itertools`
+    iterator was never freed. It is now. An iterator over a tuple that the
+    program also holds counted the tuple's items as its own; it counts the
+    tuple.
+  - A Python object that has been passed to a C extension kept a mark that
+    sent its attribute stores to the general path. The mark now tells an
+    object with a C struct of its own from one that C has only looked at:
+    a store goes from 525 to 126 (229), and a store on a class from 1,011
+    to 246 (257). `obj.__dict__ = d` on such an object keeps `d` itself, as
+    CPython does, where it copied it.
+  - The benchmark gate in CI runs a flagged case again with fresh copies of
+    both binaries. Where the system places a file's code in memory lasts as
+    long as the file stays cached, and on Apple's processors it can slow one
+    copy down in every run, where another copy of the same file is not. It
+    tries up to three times and compares each binary's best time.
+  - Garbage cycles still cost more than CPython's: 1,895 (1,292) for a list
+    that holds itself and 2,529 (2,091) for an instance. An empty container
+    takes 1.5 to 2 times the memory.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

@@ -4503,7 +4503,7 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         if std::mem::size_of::<crate::types::CBody>() != 1
             || set != 1
             || flag(std::ptr::from_ref(&sample).cast::<u8>(), 0) != 0
-            || flag(arc as *const u8, inst_c_body) != u8::from(inst.c_body.get() != 0)
+            || flag(arc as *const u8, inst_c_body) != u8::from(inst.c_body.is_set())
         {
             return None;
         }

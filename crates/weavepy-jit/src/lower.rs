@@ -6380,7 +6380,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
         let cver = self.b.ins().load(types::I64, t, cls, l.type_attr_version);
         let lazy = self.b.ins().load(ptr, t, inst, l.inst_dict_lazy);
+        // (The bit of a body that is a C struct.)
         let body = self.b.ins().uload8(ptr, t, inst, l.inst_c_body);
+        let body = self.b.ins().band_imm(body, 1);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
         let shared = self.b.ins().uload8(types::I64, t, flag, 0);
         let watchers = self.b.ins().iconst(ptr, l.dict_watchers as i64);

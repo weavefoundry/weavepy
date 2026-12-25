@@ -4973,7 +4973,7 @@ unsafe extern "C" fn h_for_iter_inst(
     unsafe {
         if let Object::Instance(inst) = &*it {
             // (An extension type's iterator is none of these.)
-            if inst.c_body.is_set() && inst.native.get().is_none() && !(*st).sw.is_null() {
+            if inst.c_body.is_struct() && inst.native.get().is_none() && !(*st).sw.is_null() {
                 return for_iter_lane(&mut *st, it, pc);
             }
             // (Nor is one over an extension type's array.)
@@ -16558,7 +16558,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // the receiver released (see `instance_class_read`).
         if let Object::Instance(inst) = &*top {
             let code = &*s.code;
-            if inst.c_body.get() == 0
+            if !inst.c_body.is_struct()
                 && droppable(&*top)
                 && code
                     .instructions
@@ -19302,7 +19302,7 @@ unsafe fn miss_known(
         // is settled by its version: no full lookup.
         let known = slot_unset_known(site, inst)
             || (site.miss_dict.get()
-                && inst.c_body.get() == 0
+                && !inst.c_body.is_struct()
                 && inst.native.get().is_none()
                 && site_name(site).is_some_and(|n| crate::inst_dict_misses(inst, n)));
         attr_miss_raise(st, site, at, local, known)
@@ -20823,7 +20823,7 @@ fn instance_class_read(site: &AttrSite, inst: &Rc<crate::types::PyInstance>) -> 
         return None;
     }
     let cls = inst.cls_raw();
-    (inst.c_body.get() == 0 && cls.class_read_is_plain()).then(|| Object::Type(inst.cls()))
+    (!inst.c_body.is_struct() && cls.class_read_is_plain()).then(|| Object::Type(inst.cls()))
 }
 
 /// Whether `a.__class__ is b.__class__` for the values at `a` and `b`,
@@ -20835,7 +20835,7 @@ unsafe extern "C" fn h_same_class(a: *const Object, b: *const Object) -> u32 {
         match v {
             Object::Instance(inst) => {
                 let cls = inst.cls_raw();
-                (inst.c_body.get() == 0 && cls.class_read_is_plain())
+                (!inst.c_body.is_struct() && cls.class_read_is_plain())
                     .then_some(std::ptr::from_ref(cls))
             }
             Object::None
@@ -20870,7 +20870,7 @@ unsafe extern "C" fn h_class_read(dst: *mut Object, src: *const Object) -> u32 {
             return 1;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.get() != 0 || !cls.class_read_is_plain() {
+        if inst.c_body.is_struct() || !cls.class_read_is_plain() {
             return 1;
         }
         let ty = Object::Type(inst.cls());
@@ -24105,7 +24105,7 @@ unsafe extern "C" fn h_unary_dunder(
         };
         let Some(f) = Interpreter::unary_dunder_function(inst, kind) else {
             // An extension type's C slot, called here.
-            if inst.c_body.is_set() && Interpreter::has_ext_unary(&*st.stack.add(slot), kind) {
+            if inst.c_body.is_struct() && Interpreter::has_ext_unary(&*st.stack.add(slot), kind) {
                 return ext_here(st, pc, slot, 1, ExtOp::Unary(kind));
             }
             return CALL_DECLINED;
@@ -25713,7 +25713,7 @@ unsafe fn property_resolved(
         if ver == 0
             || site.no_prop[0].get() == ver
             || site.no_prop[1].get() == ver
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
         {
@@ -30223,7 +30223,7 @@ unsafe fn len_call(
             return None;
         }
         let ext = match &*at.add(2) {
-            Object::Instance(inst) => inst.c_body.is_set(),
+            Object::Instance(inst) => inst.c_body.is_struct(),
             Object::Foreign(_) => true,
             _ => return None,
         };
@@ -31439,7 +31439,7 @@ unsafe fn setattr_direct(
             return None;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.get() != 0
+        if inst.c_body.is_struct()
             || cls.is_super_proxy_type()
             || crate::object::exotic_str_keys_possible()
             || crate::trace::any_observers_active()
@@ -45533,7 +45533,9 @@ impl<'a> Lower<'a> {
                     self.b
                         .ins()
                         .icmp_imm(IntCC::UnsignedLessThanOrEqual, cap, i64::from(idx));
-                let native = self.b.ins().icmp_imm(IntCC::NotEqual, body, 0);
+                // (A C struct's bit: see `CBody::is_struct`.)
+                let native = self.b.ins().band_imm(body, 1);
+                let native = self.b.ins().icmp_imm(IntCC::NotEqual, native, 0);
                 let bad = self.b.ins().bor(next, full);
                 let bad = self.b.ins().bor(bad, native);
                 self.branch_out(bad, helper);

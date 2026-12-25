@@ -431,7 +431,7 @@ pub fn getattr(s: &PyForeignSoul, name: &str) -> Result<Object, RuntimeError> {
 pub(crate) fn ext_class(obj: &Object) -> Option<&TypeObject> {
     match obj {
         Object::Foreign(s) => class(s).map(|c| &**c),
-        Object::Instance(inst) if inst.c_body.is_set() && inst.native.get().is_none() => {
+        Object::Instance(inst) if inst.c_body.is_struct() && inst.native.get().is_none() => {
             Some(inst.cls_raw())
                 .filter(|c| c.c_ext_ptr.get() != 0 && crate::Interpreter::default_getattribute(c))
         }

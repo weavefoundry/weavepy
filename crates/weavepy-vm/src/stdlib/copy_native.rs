@@ -117,7 +117,7 @@ fn registered(tables: &[Object], cls: &Rc<TypeObject>) -> Option<bool> {
 /// An instance whose attributes are all in a `__dict__` that is its alone
 /// and whose names no hook is looked up by: whether it's one.
 fn own_attributes_only(inst: &PyInstance) -> bool {
-    if inst.native.get().is_some() || inst.c_body.get() != 0 || inst.dict.strong_count() > 1 {
+    if inst.native.get().is_some() || inst.c_body.is_struct() || inst.dict.strong_count() > 1 {
         return false;
     }
     let plain = |key: &DictKey| matches!(&key.0, Object::Str(name) if !name.starts_with("__"));

@@ -330,6 +330,10 @@ pub(crate) enum Verdict {
     /// The class's instances are an enumeration's members, their own
     /// copies (see `stdlib::copy_native`); `name` unused.
     EnumCopy = 40,
+    /// A C extension shapes the class's instances: one of the classes it
+    /// comes from is an extension's (see [`TypeObject::shaped_by_c`]);
+    /// `name` unused.
+    ShapedByC = 41,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -1900,6 +1904,8 @@ pub struct TypeObject {
     /// so the drift is adopted the moment Python asks for the class of
     /// the class.
     pub c_ext_ptr: Cell<usize>,
+    /// Whether C made this class from a `PyType_Spec`.
+    pub from_c_spec: Cell<bool>,
     /// The `PyTypeObject*` the C bridge resolved this class to, else 0.
     /// The bridge fills it in; a class's C type never changes.
     pub c_type_ptr: Cell<usize>,
@@ -2371,6 +2377,7 @@ impl TypeObject {
             immutable: Cell::new(false),
             frozen_heap_type: Cell::new(false),
             c_ext_ptr: Cell::new(0),
+            from_c_spec: Cell::new(false),
             c_type_ptr: Cell::new(0),
             exc_families: Cell::new(0),
         });
@@ -3482,6 +3489,19 @@ impl TypeObject {
             && self.dunder(Dunder::GetAttribute).object_owner()
     }
 
+    /// Whether an extension's class is among the classes this one comes
+    /// from, or it is an exception's, whose fields C reads.
+    pub fn shaped_by_c(&self) -> bool {
+        self.memo_verdict(Verdict::ShapedByC, "", || {
+            self.flags.is_exception
+                || self
+                    .mro
+                    .borrow()
+                    .iter()
+                    .any(|t| !t.flags.is_builtin && (t.c_ext_ptr.get() != 0 || t.from_c_spec.get()))
+        })
+    }
+
     /// Whether `x.__class__` of an instance (with no native body) of this
     /// class is just the class: [`Self::class_attr_is_plain`], of a class
     /// that isn't builtin (a builtin's instances, weak proxies among them,
@@ -3882,7 +3902,10 @@ fn compute_c3(
 /// process-wide table keyed by the cell's address (which is stable while
 /// the instance lives), since every instance would otherwise carry a word
 /// that pure-Python code never uses. The flag answers the common "has no
-/// body" question without a lookup.
+/// body" question without a lookup, and says which kind of body it is: a C
+/// struct, whose fields and slots an extension reads and writes, or the
+/// identity box of an ordinary object that C was only ever given a pointer
+/// to, which changes nothing about the object ([`Self::is_struct`]).
 ///
 /// **Excluded from the structural clone of [`PyInstance`].** A cloned
 /// instance is a *distinct* object that owns no body — most importantly
@@ -3892,7 +3915,7 @@ fn compute_c3(
 /// freshly-cloned instance lazily mints its own body if it ever crosses
 /// into C again.
 #[derive(Debug, Default)]
-pub struct CBody(Cell<bool>);
+pub struct CBody(Cell<u8>);
 
 /// The body pointers of the instances whose [`CBody`] flag is set, by the
 /// flag's address.
@@ -3909,38 +3932,59 @@ impl CBody {
     /// The body pointer (`0` when the instance has no faithful body).
     #[inline]
     pub fn get(&self) -> usize {
-        if self.0.get() {
+        if self.0.get() != 0 {
             C_BODIES.get(std::ptr::from_ref(self) as usize)
         } else {
             0
         }
     }
 
-    /// Whether the instance has a body.
+    /// Whether the instance has a body of either kind, which its death has
+    /// to see to.
     #[inline]
     pub fn is_set(&self) -> bool {
-        self.0.get()
+        self.0.get() != 0
     }
 
+    /// Whether the instance has a C struct for a body: the extension's type
+    /// may have a say in anything that is done with it. (The flag's lowest
+    /// bit, which compiled code tests.)
+    #[inline]
+    pub fn is_struct(&self) -> bool {
+        self.0.get() & Self::STRUCT != 0
+    }
+
+    const STRUCT: u8 = 1;
+    const BOX: u8 = 2;
+
     /// Record the body pointer this instance now owns (`0` forgets it).
-    #[inline(never)]
     pub fn set(&self, p: usize) {
+        self.record(p, Self::STRUCT);
+    }
+
+    /// Record the identity box this instance now owns.
+    pub fn set_box(&self, p: usize) {
+        self.record(p, Self::BOX);
+    }
+
+    #[inline(never)]
+    fn record(&self, p: usize, kind: u8) {
         let key = std::ptr::from_ref(self) as usize;
         if p == 0 {
-            if self.0.get() {
+            if self.is_set() {
                 C_BODIES.set(key, 0);
-                self.0.set(false);
+                self.0.set(0);
             }
         } else {
             C_BODIES.set(key, p);
-            self.0.set(true);
+            self.0.set(kind);
         }
     }
 }
 
 impl Clone for CBody {
     fn clone(&self) -> Self {
-        CBody(Cell::new(false))
+        CBody(Cell::new(0))
     }
 }
 

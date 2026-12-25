@@ -82,10 +82,6 @@ use crate::weakref_registry::{id_of, ObjectId};
 /// A set of object ids (addresses), hashed with the address mixer.
 type IdSet = std::collections::HashSet<ObjectId, BuildHasherDefault<ObjectIdHasher>>;
 
-/// The registry's id index: a tracked object's slot by its payload
-/// address, for the kinds that don't record their slot themselves.
-type GcIndex = std::collections::HashMap<ObjectId, u32, BuildHasherDefault<ObjectIdHasher>>;
-
 /// The standard CPython generation count (3) and default
 /// thresholds (CPython 3.14's): gen 0 collects when 2000 net tracked allocations
 /// have happened; gen 1 every 10 gen 0 collections; gen 2
@@ -194,20 +190,101 @@ const F_FINALIZED: u8 = 1;
 /// finalizer (drained after `gc.collect()` returns) may resurrect it, and
 /// CPython only counts objects that are actually reclaimed.
 const F_QUEUED: u8 = 2;
-/// The object is a candidate of the collection in progress; the
-/// collection's [`Nodes`] hold its marking count.
+/// The object is a candidate of the collection in progress, which found
+/// garbage and is about to release it. (Until then a candidate is any member
+/// of the collected generations: see [`Nodes::holds`].)
 const F_CAND: u8 = 4;
 /// The collection in progress found the candidate reachable from outside
 /// the candidates (its marking color is grey or black).
 const F_REACHED: u8 = 8;
+
+/// The collector's mark on an object's header: the top half of its weak
+/// count, which no count of handles reaches. `0` is no mark; otherwise the
+/// rest names what the collector holds the object as, plus one:
+///
+/// - its registry slot, for the kinds with no [`GcSlot`] of their own
+///   (lists, dicts, sets, cells, ...), from its registration until its entry
+///   goes. The entry's weak handle is one of the count's all that time, so
+///   the count isn't 1 to anyone who asks whether the object is weakly
+///   referenced, marked or not;
+/// - a temporary's position, tagged [`TEMP_BIT`], while a collection's mark
+///   walk runs (the collection holds a reference to it, and no code runs).
+///
+/// It costs an object no memory, and finding a child's registry entry in the
+/// mark walk is a load, as it is for CPython, whose objects carry a header
+/// for the collector.
+mod mark {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SHIFT: u32 = 32;
+    const _: () = assert!(usize::BITS == 64);
+
+    /// What the object whose weak count is `word` is marked as, if it is.
+    ///
+    /// # Safety
+    ///
+    /// `word` is the weak count of an allocation that exists.
+    #[inline(always)]
+    pub(super) unsafe fn get(word: *const AtomicUsize) -> Option<u32> {
+        // SAFETY: per the caller.
+        let m = unsafe { &*word }.load(Ordering::Relaxed) >> SHIFT;
+        (m as u32).checked_sub(1)
+    }
+
+    /// Mark the unmarked object as `v` (below `2 * TEMP_BIT`, so the count
+    /// stays below `isize::MAX`, which `Arc` checks for).
+    ///
+    /// # Safety
+    ///
+    /// As [`get`], and a weak handle or a strong one keeps the object until
+    /// [`clear`].
+    #[inline(always)]
+    pub(super) unsafe fn set(word: *const AtomicUsize, v: u32) {
+        debug_assert!(v < 2 * super::TEMP_BIT);
+        // SAFETY: per the caller.
+        unsafe {
+            debug_assert_eq!(get(word), None);
+            add(word, (v as usize + 1) << SHIFT);
+        }
+    }
+
+    /// Take the object's mark off, if it has one.
+    ///
+    /// # Safety
+    ///
+    /// As [`get`].
+    #[inline(always)]
+    pub(super) unsafe fn clear(word: *const AtomicUsize) {
+        // SAFETY: per the caller.
+        unsafe {
+            if let Some(v) = get(word) {
+                add(word, ((v as usize + 1) << SHIFT).wrapping_neg());
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add(word: *const AtomicUsize, n: usize) {
+        // SAFETY: per the caller; while the bias holds, this thread alone
+        // updates the counts.
+        let count = unsafe { &*word };
+        if crate::rc::refcounts_biased() {
+            count.store(
+                count.load(Ordering::Relaxed).wrapping_add(n),
+                Ordering::Relaxed,
+            );
+        } else {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
 
 /// One registered object: a non-owning handle on it plus the bookkeeping
 /// that outlives a collection. The collector never keeps an object alive.
 /// An entry whose object died stays in its generation until its removal
 /// (an instance removes its own from its `Drop`) or the next prune or
 /// collection of that generation; its weak handle keeps the allocation
-/// reserved until then, so the address the index keys it by can't be
-/// reused by another object meanwhile.
+/// reserved until then, with the object's [`mark`].
 struct Entry {
     /// The object's weak handle, packed with [`Self::kind`] (see
     /// [`WeakObject::into_parts`]), or `0` for a free slot: as a
@@ -228,6 +305,20 @@ struct Entry {
 // rather than in every entry: see [`Nodes`].)
 const _: () = assert!(std::mem::size_of::<Entry>() == 16);
 
+/// The two counts of an allocation, which come right before its payload.
+const COUNTS_BYTES: usize = 2 * std::mem::size_of::<usize>();
+
+/// The weak count of `obj`'s allocation, if it's of a kind that the
+/// collector may hold.
+#[inline(always)]
+fn weak_count_word(obj: &Object) -> Option<*const AtomicUsize> {
+    if obj.never_gc_candidate() {
+        return None;
+    }
+    obj.payload_addr()
+        .map(|a| (a - std::mem::size_of::<usize>()) as *const AtomicUsize)
+}
+
 /// An [`Entry`]'s weak handle, borrowed (it releases nothing).
 struct WeakView<'a>(
     std::mem::ManuallyDrop<WeakObject>,
@@ -245,6 +336,10 @@ impl std::ops::Deref for WeakView<'_> {
 
 impl Drop for Entry {
     fn drop(&mut self) {
+        if self.weak != 0 {
+            // SAFETY: the handle keeps the allocation.
+            unsafe { mark::clear(self.weak_count_word()) };
+        }
         drop(self.take_obj());
     }
 }
@@ -263,6 +358,38 @@ impl Entry {
         }
     }
 
+    /// The object's strong count, its weak count in the word after it. (A
+    /// [`WeakObject`]'s own answer goes through a branch per kind.)
+    ///
+    /// Only for a slot in use.
+    #[inline(always)]
+    fn counts(&self) -> *const AtomicUsize {
+        // (`std`'s handles point at the counts, a tuple's thin one past
+        // them.)
+        let p = self.weak - usize::from(self.kind == WeakObject::TUPLE) * COUNTS_BYTES;
+        debug_assert_eq!(
+            Some(p + COUNTS_BYTES),
+            self.obj().map(|w| w.addr()),
+            "the counts come right before the payload"
+        );
+        p as *const AtomicUsize
+    }
+
+    #[inline(always)]
+    fn weak_count_word(&self) -> *const AtomicUsize {
+        self.counts().wrapping_add(1)
+    }
+
+    /// The object's strong count; `0` for a free slot.
+    #[inline(always)]
+    fn strong_count(&self) -> usize {
+        if self.weak == 0 {
+            return 0;
+        }
+        // SAFETY: the handle keeps the allocation.
+        unsafe { &*self.counts() }.load(Ordering::Relaxed)
+    }
+
     /// The object's handle; `None` for a free slot.
     #[inline(always)]
     fn obj(&self) -> Option<WeakView<'_>> {
@@ -276,6 +403,12 @@ impl Entry {
                 std::marker::PhantomData,
             )
         })
+    }
+
+    /// Whether the object is of a kind that [`has_finalizer`] can accept.
+    #[inline(always)]
+    fn may_have_finalizer(&self) -> bool {
+        self.obj().is_some_and(|w| slot_is_intrusive(&w))
     }
 
     /// Take the handle out, leaving a free slot's.
@@ -301,7 +434,7 @@ impl Entry {
 
 /// Whether the registry finds `w`'s object through the object's own
 /// [`GcSlot`] (instances, classes, functions and the generator family)
-/// rather than the id index.
+/// rather than its [`mark`].
 #[inline]
 fn slot_is_intrusive(w: &WeakObject) -> bool {
     matches!(
@@ -442,15 +575,14 @@ impl<T: YoungKind> YoungSet<T> {
     }
 }
 
-/// The registry of tracked objects: a slab of entries addressed by slot,
-/// one list of slots per generation (and one for the frozen set), and an
-/// id index for the kinds that don't record their own slot.
+/// The registry of tracked objects: a slab of entries addressed by slot, and
+/// one list of slots per generation (and one for the frozen set).
 ///
 /// Every list keeps each member's position in its entry, so a removal is
 /// a swap with the list's last member, and a collection walks a
 /// generation without hashing. An instance records its slot itself
-/// ([`crate::types::PyInstance::gc_slot`]), so registering one, finding
-/// it from an edge, and its death's removal never touch the index.
+/// ([`crate::types::PyInstance::gc_slot`]), as the other kinds with a
+/// [`GcSlot`] do, and any other object's is its [`mark`].
 /// [`Registry`]'s entries, in chunks of [`SLAB_CHUNK`] that never move:
 /// growing appends a chunk instead of copying every entry into a buffer
 /// twice the size (whose copy, alongside the old one, set the peak of a
@@ -536,8 +668,6 @@ struct Registry {
     free: u32,
     gens: [Vec<u32>; N_GENERATIONS],
     frozen: Vec<u32>,
-    /// Payload address -> slot, for the kinds without an intrusive slot.
-    index: GcIndex,
 }
 
 impl Registry {
@@ -547,7 +677,6 @@ impl Registry {
             free: NO_SLOT,
             gens: Default::default(),
             frozen: Vec::new(),
-            index: GcIndex::default(),
         }
     }
 
@@ -574,19 +703,16 @@ impl Registry {
         }
     }
 
-    /// The slot of the registered object `obj`, if any. `filter` is the
-    /// index's miss-filter.
+    /// The slot of the registered object `obj`, if any.
     #[inline]
-    fn slot_of(&self, obj: &Object, filter: &crate::hot_filter::RebuildableBloom) -> Option<u32> {
+    fn slot_of(&self, obj: &Object) -> Option<u32> {
         if let Some(cell) = intrusive_slot(obj) {
             let s = cell.get();
             return (s < YOUNG_BIT).then_some(s);
         }
-        let key = obj.payload_addr()? as ObjectId;
-        if !filter.may_contain(key) {
-            return None;
-        }
-        self.index.get(&key).copied()
+        // SAFETY: `obj` keeps its allocation.
+        let v = unsafe { mark::get(weak_count_word(obj)?) }?;
+        (v & TEMP_BIT == 0).then_some(v)
     }
 
     /// Add `obj` to list `gen` in a fresh slot.
@@ -601,7 +727,7 @@ impl Registry {
             slot
         } else {
             let slot = u32::try_from(self.slab.len()).expect("collector registry overflow");
-            // (A collection's grey stack tags temporaries with the top bit.)
+            // (A collection's grey stack tags temporaries with this bit.)
             assert!(slot < TEMP_BIT, "collector registry overflow");
             self.slab.push(entry);
             slot
@@ -637,25 +763,27 @@ impl Registry {
         w
     }
 
-    /// Drop `slot`'s entry altogether: from its list, the index, and a live
-    /// instance's own record.
+    /// Drop `slot`'s entry altogether: from its list, and the object's own
+    /// record.
     fn remove(&mut self, slot: u32) -> Option<WeakObject> {
         self.unlink(slot);
         self.forget_key(slot);
         self.release(slot)
     }
 
-    /// Drop the index entry (or a live instance's record) naming `slot`.
+    /// Drop the object's record that names `slot`.
     fn forget_key(&mut self, slot: u32) {
-        let Some(w) = self.slab[slot as usize].obj() else {
+        let e = &self.slab[slot as usize];
+        let Some(w) = e.obj() else {
             return;
         };
         if slot_is_intrusive(&w) {
             clear_intrusive_slot(&w);
         } else {
-            let key = w.addr() as ObjectId;
-            if self.index.get(&key) == Some(&slot) {
-                self.index.remove(&key);
+            // SAFETY: the entry's handle keeps the allocation.
+            unsafe {
+                debug_assert_eq!(mark::get(e.weak_count_word()), Some(slot));
+                mark::clear(e.weak_count_word());
             }
         }
     }
@@ -673,9 +801,9 @@ pub struct GcStats {
     pub uncollectable: u64,
 }
 
-/// The top bit of a grey-stack item: the rest is a temporary candidate's
-/// position rather than a registry slot.
-const TEMP_BIT: u32 = 1 << 31;
+/// The tag bit of a grey-stack item: the rest is a temporary candidate's
+/// position rather than a registry slot. (Both fit a [`mark`] with it.)
+const TEMP_BIT: u32 = 1 << 30;
 
 /// A temporary candidate: an untracked object a collection found a cycle
 /// could route through (see `collect_generation`'s phase 2), held for the
@@ -684,15 +812,6 @@ struct Temp {
     obj: Object,
     gc_refs: std::cell::Cell<i64>,
     reached: std::cell::Cell<bool>,
-}
-
-/// A collection's view of one candidate (see [`Finder::find`]).
-#[derive(Clone, Copy)]
-enum Hit {
-    /// A registered candidate, by slot.
-    Real(u32),
-    /// A temporary, by position.
-    Temp(u32),
 }
 
 /// How many doublings of the young collection's wait a run of collections
@@ -723,11 +842,6 @@ const OLD_PRUNE_BUDGET: usize = 512;
 pub struct GcState {
     /// Every tracked object, by generation (see [`Registry`]).
     reg: RefCell<Registry>,
-    /// Insert-only miss-filter over the registry's id index, maintained at
-    /// [`Self::register`] and consulted by the usually-miss lookups.
-    /// Rebuilt from the index once most of its bits name objects long
-    /// gone.
-    tracked_filter: crate::hot_filter::RebuildableBloom,
     /// Re-entrancy guard: a nested collection would see torn generation
     /// lists. Atomic so the whole `GcState` is `Sync`.
     collecting: AtomicBool,
@@ -810,6 +924,8 @@ pub struct GcState {
     pub tracked_count: AtomicUsize,
     /// Where the next prune of the older generations resumes.
     old_prune_cursor: AtomicUsize,
+    /// Where the next partial prune of the young generation does.
+    young_prune_cursor: AtomicUsize,
 }
 
 impl Default for GcState {
@@ -822,7 +938,6 @@ impl GcState {
     pub fn new() -> Self {
         Self {
             reg: RefCell::new(Registry::new()),
-            tracked_filter: crate::hot_filter::RebuildableBloom::new(),
             collecting: AtomicBool::new(false),
             observed_span: AtomicBool::new(false),
             thresholds: RefCell::new(DEFAULT_THRESHOLDS),
@@ -846,6 +961,7 @@ impl GcState {
             tracked_version: AtomicUsize::new(0),
             tracked_count: AtomicUsize::new(0),
             old_prune_cursor: AtomicUsize::new(0),
+            young_prune_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -893,7 +1009,7 @@ impl GcState {
     /// (and a resurrected one is never re-finalized).
     pub fn complete_finalizer(&self, obj: &Object) {
         let reg = self.reg.borrow();
-        if let Some(slot) = reg.slot_of(obj, &self.tracked_filter) {
+        if let Some(slot) = reg.slot_of(obj) {
             let e = reg.entry(slot);
             e.set(F_FINALIZED, true);
             e.set(F_QUEUED, false);
@@ -904,7 +1020,7 @@ impl GcState {
     /// whether it had been claimed before (`None`: `obj` isn't tracked).
     pub fn claim_finalizer(&self, obj: &Object) -> Option<bool> {
         let reg = self.reg.borrow();
-        let slot = reg.slot_of(obj, &self.tracked_filter)?;
+        let slot = reg.slot_of(obj)?;
         let e = reg.entry(slot);
         let was = e.has(F_FINALIZED);
         e.set(F_FINALIZED, true);
@@ -1331,12 +1447,14 @@ impl GcState {
                     continue;
                 }
                 // (None of these kinds records its own slot.)
-                let key = weak.addr() as ObjectId;
-                if self.tracked_filter.may_contain(key) && reg.index.contains_key(&key) {
+                // SAFETY: the handle keeps the allocation.
+                if unsafe { mark::get(weak.weak_count_word()) }.is_some() {
                     continue;
                 }
-                // SAFETY: alive (checked above, and nothing has run since).
-                unsafe { self.enter(&mut reg, weak) };
+                let word = weak.weak_count_word();
+                let slot = reg.insert(weak, 0, 0);
+                // SAFETY: as above.
+                unsafe { mark::set(word, slot) };
                 added += 1;
             }
         }
@@ -1369,10 +1487,7 @@ impl GcState {
         self.leave_young_set(obj);
         {
             let mut reg = self.reg.borrow_mut();
-            // An entry whose object died can't sit at this address: its
-            // weak handle keeps the allocation reserved until the entry is
-            // pruned.
-            if reg.slot_of(obj, &self.tracked_filter).is_some() {
+            if reg.slot_of(obj).is_some() {
                 return false;
             }
             let Some(weak) = WeakObject::new(obj) else {
@@ -1393,11 +1508,11 @@ impl GcState {
     ///
     /// The object must be alive.
     unsafe fn enter(&self, reg: &mut Registry, weak: WeakObject) -> u32 {
-        let key = weak.addr() as ObjectId;
-        // (A pointer: the field lives in the object, not the handle, which
+        // (Pointers: the field lives in the object, not the handle, which
         // moves into the registry below.)
         // SAFETY: alive, per the caller.
         let own = unsafe { weak_intrusive_slot(&weak) }.map(std::ptr::from_ref);
+        let word = weak.weak_count_word();
         // An object whose `__del__` has already run (one its finalizer
         // resurrected) says so itself, as CPython's header bit does.
         let mut flags = 0;
@@ -1420,21 +1535,14 @@ impl GcState {
                     flags = F_FINALIZED;
                 }
             }
-            _ => {
-                // Publish to the miss-filter *before* the insert becomes
-                // observable (the caller holds the registry borrow).
-                if own.is_none() {
-                    self.tracked_filter.insert(key);
-                }
-            }
+            _ => {}
         }
         let slot = reg.insert(weak, 0, flags);
         match own {
             // SAFETY: the object is alive, per the caller.
             Some(cell) => unsafe { (*cell).set(slot) },
-            None => {
-                reg.index.insert(key, slot);
-            }
+            // SAFETY: the entry's handle keeps the allocation.
+            None => unsafe { mark::set(word, slot) },
         }
         slot
     }
@@ -1461,8 +1569,8 @@ impl GcState {
                     continue;
                 }
                 let weak = wrap(w);
-                let key = weak.addr() as ObjectId;
-                if !(self.tracked_filter.may_contain(key) && reg.index.contains_key(&key)) {
+                // SAFETY: the handle keeps the allocation.
+                if unsafe { mark::get(weak.weak_count_word()) }.is_none() {
                     // SAFETY: the object is alive (counted above, and nothing
                     // has run since).
                     unsafe { self.enter(&mut reg, weak) };
@@ -1534,57 +1642,20 @@ impl GcState {
             self.leave_young_set(obj);
             return;
         }
-        let slot = self.reg.borrow().slot_of(obj, &self.tracked_filter);
+        let slot = self.reg.borrow().slot_of(obj);
         match slot {
-            Some(slot) => self.untrack_slot(slot, id_of(obj), true),
+            Some(slot) => self.untrack_slot(slot),
             None => self.untrack_young(id_of(obj)),
         }
     }
 
-    /// [`Self::untrack`] by id, for an object that isn't an instance.
-    pub fn untrack_id(&self, id: ObjectId) {
-        self.untrack_id_in(id, true);
-    }
-
-    /// Stop tracking the object of id `id`, which isn't an instance;
-    /// with `young` false, an object in a young set is left there (see
-    /// [`untrack_registered_id`]).
-    fn untrack_id_in(&self, id: ObjectId, young: bool) {
-        // A registered object is never in a young set, so the index (a
-        // hash probe) answers first; the young sets are scanned only for
-        // an object it doesn't hold. (Finished coroutines are untracked
-        // here by the thousand, and the young sets hold up to
-        // `YOUNG_CAP` entries.) An index entry left by a dead object
-        // whose address a young one now reuses is dropped, and the young
-        // sets still searched.
-        let slot = if self.tracked_filter.may_contain(id) {
-            self.reg.borrow().index.get(&id).copied()
-        } else {
-            None
-        };
-        match slot {
-            Some(slot) => self.untrack_slot(slot, id, young),
-            None if young => self.untrack_young(id),
-            None => {}
-        }
-    }
-
-    /// Remove the entry at `slot` (an object of id `id`), accounting it as
-    /// a deallocation; with `young`, a dead entry's id is also searched in
-    /// the young sets.
-    fn untrack_slot(&self, slot: u32, id: ObjectId, young: bool) {
-        let remove = |reg: &mut Registry| {
-            let dead = reg.entry(slot).obj().is_none_or(|w| w.is_dead());
-            (reg.remove(slot), dead)
-        };
+    /// Remove the entry at `slot`, accounting it as a deallocation.
+    fn untrack_slot(&self, slot: u32) {
         // SAFETY (both views): nothing runs code while they live.
-        let (weak, dead) = match unsafe { self.reg.peek_mut() } {
-            Some(reg) => remove(reg),
-            None => remove(&mut self.reg.borrow_mut()),
+        let weak = match unsafe { self.reg.peek_mut() } {
+            Some(reg) => reg.remove(slot),
+            None => self.reg.borrow_mut().remove(slot),
         };
-        if young && dead {
-            self.untrack_young(id);
-        }
         let uncount = |counts: &mut [usize; N_GENERATIONS]| {
             counts[0] = counts[0].saturating_sub(1);
             self.sync_gen0_gauge(counts[0], None);
@@ -1598,7 +1669,7 @@ impl GcState {
         serial_add(&self.tracked_version, 1);
     }
 
-    /// [`Self::untrack_id`] for an object in a young set (searched from
+    /// [`Self::untrack`] for an object in a young set (searched from
     /// the newest: an untrack usually follows its birth closely).
     fn untrack_young(&self, id: ObjectId) {
         fn remove<T: 'static>(set: &RefCell<Vec<crate::sync::Weak<T>>>, id: ObjectId) -> bool {
@@ -1659,7 +1730,7 @@ impl GcState {
         while examined < budget && i < reg.gens[gen].len() {
             examined += 1;
             let slot = reg.gens[gen][i];
-            if reg.list_entry(slot).obj().is_none_or(|w| w.is_dead()) {
+            if reg.list_entry(slot).strong_count() == 0 {
                 // (The swap brings the list's last member to `i`.)
                 drop(reg.remove(slot));
                 removed += 1;
@@ -1670,13 +1741,25 @@ impl GcState {
         (removed, i)
     }
 
-    /// Drop the dead young entries, plus a slice of `old_budget` entries
-    /// of the older generations' (whose dead are added to `old_deaths`).
-    /// Returns the young generation's live population.
-    fn prune(&self, old_budget: usize) -> usize {
+    /// Drop the dead young entries, plus a slice of `budget` entries of the
+    /// older generations' (whose dead are added to `old_deaths`). Returns
+    /// the young generation's population, which is its live one when it's
+    /// `wanted` or more. (Below that no collection is due, whatever died: a
+    /// slice of the young generation, going around it, is examined then.
+    /// All of it each time would examine every survivor again and again
+    /// while a program that finds no garbage waits for more of them.)
+    fn prune(&self, wanted: usize, budget: usize) -> usize {
         let (removed, live) = {
             let mut reg = self.reg.borrow_mut();
-            let (mut removed, _) = Self::prune_dead_in(&mut reg, 0, 0, usize::MAX);
+            let mut removed = 0;
+            if reg.gens[0].len() < wanted {
+                let from = self.young_prune_cursor.load(Ordering::Relaxed);
+                let (r, stop) = Self::prune_dead_in(&mut reg, 0, from, budget);
+                self.young_prune_cursor.store(stop, Ordering::Relaxed);
+                removed += r;
+            } else {
+                removed += Self::prune_dead_in(&mut reg, 0, 0, usize::MAX).0;
+            }
             // The older generations, a slice at a time: the cursor runs
             // over gen 1 then gen 2 as one sequence.
             let cursor = self.old_prune_cursor.load(Ordering::Relaxed);
@@ -1686,7 +1769,7 @@ impl GcState {
             } else {
                 (2, cursor - n1)
             };
-            let (r, stop) = Self::prune_dead_in(&mut reg, g, start, old_budget);
+            let (r, stop) = Self::prune_dead_in(&mut reg, g, start, budget);
             removed += r;
             self.old_deaths.fetch_add(r, Ordering::Relaxed);
             let next = if stop >= reg.gens[g].len() {
@@ -1713,23 +1796,9 @@ impl GcState {
         live
     }
 
-    /// Whether the object of id `id` is registered. Only for a kind the id
-    /// index holds (not an instance: see [`Self::is_tracked_obj`]).
-    pub fn is_tracked(&self, id: ObjectId) -> bool {
-        // Usually-miss probe: two relaxed loads instead of the registry
-        // borrow. A stale filter bit just takes the precise path.
-        if !self.tracked_filter.may_contain(id) {
-            return false;
-        }
-        self.reg.borrow().index.contains_key(&id)
-    }
-
     /// Whether `obj` is registered.
     pub fn is_tracked_obj(&self, obj: &Object) -> bool {
-        self.reg
-            .borrow()
-            .slot_of(obj, &self.tracked_filter)
-            .is_some()
+        self.reg.borrow().slot_of(obj).is_some()
     }
 
     /// [`Self::is_tracked_obj`] for an object that may be young (an
@@ -1752,6 +1821,9 @@ impl GcState {
             let e = reg.entry(slot);
             // A finalizer already queued by a collection (but not yet
             // drained) must not be listed again.
+            if !e.may_have_finalizer() {
+                continue;
+            }
             if e.has(F_FINALIZED) || e.has(F_QUEUED) {
                 continue;
             }
@@ -1921,28 +1993,30 @@ impl GcState {
             return false;
         }
         crate::memory_tick();
-        // The older objects found dead (a slice of the older generations
-        // sized to the threshold, so a program that frees what it
-        // allocates is seen to) offset the young survivors. Deaths beyond
-        // the survivors are dropped, as CPython's count never goes below
-        // zero.
-        let young = self.prune(OLD_PRUNE_BUDGET.max(threshold0.saturating_mul(2)));
-        let survivors = young + self.young_live();
-        let deaths = self.old_deaths.load(Ordering::Relaxed).min(survivors);
-        self.old_deaths.store(deaths, Ordering::Relaxed);
-        let live = survivors - deaths;
         // A program whose young collections keep finding no cycles (its
         // objects die by reference count, or live on) collects less often:
         // each idle one doubles the survivors the next waits for, up to
         // [`MAX_IDLE`] doublings, and any that reclaims something resets the
-        // pace, as does an explicit collection. (A young collection costs
-        // far more per object than CPython's, whose candidates sit on
-        // intrusive lists.)
+        // pace, as does an explicit collection.
         let wanted = if eligible == 0 {
             (threshold0 / 2) << idle
         } else {
             threshold0 / 2
         };
+        // The older objects found dead (a slice of the older generations
+        // sized to the threshold, so a program that frees what it
+        // allocates is seen to) offset the young survivors. Deaths beyond
+        // the survivors are dropped, as CPython's count never goes below
+        // zero.
+        let young_sets = self.young_live();
+        let young = self.prune(
+            wanted.saturating_sub(young_sets),
+            OLD_PRUNE_BUDGET.max(threshold0.saturating_mul(2)),
+        );
+        let survivors = young + young_sets;
+        let deaths = self.old_deaths.load(Ordering::Relaxed).min(survivors);
+        self.old_deaths.store(deaths, Ordering::Relaxed);
+        let live = survivors - deaths;
         if live < wanted {
             // The count trips again once the survivors could reach `wanted`
             // (it must restart below the threshold to trip at all).
@@ -2158,32 +2232,12 @@ impl GcState {
             }
             self.sync_gen0_gauge(counts[0], None);
         }
-        // The tracked-id filter only ever gains bits; once most of them
-        // name objects long gone, rebuild it from the live index (sooner
-        // after a full collection, which finds the most dead).
-        let live = self.reg.borrow().index.len();
-        let stale = self.tracked_filter.inserts_since_rebuild();
-        let bound = if gen == N_GENERATIONS - 1 {
-            live
-        } else {
-            live.saturating_mul(4)
-        };
-        if stale > 4096.max(bound) {
-            self.rebuild_tracked_filter();
-        }
         self.collecting.store(false, Ordering::Release);
         // Referents without a death hook (see `weakref_registry`) are
         // noticed here.
         crate::weakref_registry::sweep_dead_targets();
         crate::weakref_registry::maybe_rebuild_filters();
         collected
-    }
-
-    /// Rebuild the tracked-id miss filter from the live index. Holding the
-    /// index borrow serializes it against every `track`.
-    pub fn rebuild_tracked_filter(&self) {
-        let reg = self.reg.borrow();
-        self.tracked_filter.rebuild(reg.index.keys().copied());
     }
 
     /// Collect a specific generation. Used by [`Self::collect`].
@@ -2197,13 +2251,14 @@ impl GcState {
     /// (RFC 0040: `test_shutdown`).
     fn collect_generation(&self, gen: usize, weakref_only: bool) -> usize {
         let gen = gen.min(N_GENERATIONS - 1);
-        // Phase 1: mark the live entries of this generation and the
-        // younger ones as candidates. Entries whose object died are dropped
-        // on the way. The candidates are the generation lists themselves,
-        // and each one's marking state lives in its entry (as CPython's
-        // lives in the object's header): the collection takes no reference
-        // and makes no copy per candidate.
-        if self.mark_candidates(gen) == 0 {
+        // Phase 1: the live entries of this generation and the younger ones
+        // are the candidates. Entries whose object died are dropped on the
+        // way. The candidates are the generation lists themselves, and
+        // their marking state is an array beside them (CPython's lives in
+        // the object's header): the collection takes no reference and makes
+        // no copy per candidate.
+        let nodes = self.candidates(gen);
+        if nodes.refs.is_empty() {
             return 0;
         }
         // Temporary candidates, and their positions by id.
@@ -2212,7 +2267,7 @@ impl GcState {
         // The registry can't change while the mark phase reads it: no code
         // runs, and a dying object's own removal finds it busy.
         let reg = self.reg.borrow();
-        let finder = Finder::new(&reg, &self.tracked_filter);
+        let finder = Finder::new(&reg, &nodes);
         let lists = &reg.gens[..=gen];
 
         // Phase 2: one walk over the candidates promotes the untracked nodes
@@ -2231,7 +2286,7 @@ impl GcState {
         // temporary), so marking what is reachable follows those instead of
         // walking every object a second time.
         let n_cands: usize = lists.iter().map(Vec::len).sum();
-        let nodes = Nodes::new(lists);
+        debug_assert_eq!(nodes.refs.len(), n_cands);
         let mut found: Vec<Object> = Vec::new();
         let mut edges: Vec<u32> = Vec::with_capacity(n_cands * 4);
         let mut starts: Vec<u32> = Vec::with_capacity(n_cands + n_cands / 2 + 1);
@@ -2255,11 +2310,12 @@ impl GcState {
                 // tallied twice.)
                 for child in found.drain(..) {
                     let i = match finder.find(&child) {
-                        Some(Hit::Temp(i)) => i as usize,
-                        Some(Hit::Real(s)) => {
-                            let r = nodes.refs(reg.entry(s));
+                        Some(i) if i & TEMP_BIT != 0 => (i & !TEMP_BIT) as usize,
+                        Some(s) => {
+                            let k = nodes.node(reg.entry(s));
+                            let r = nodes.refs_at(k);
                             r.set(r.get().wrapping_sub(1));
-                            edges.push(s);
+                            edges.push(k as u32);
                             continue;
                         }
                         None => {
@@ -2283,15 +2339,14 @@ impl GcState {
             debug_assert_eq!(nodes.node(e), k);
             starts.push(edges.len() as u32);
             let Some(w) = e.obj() else { continue };
-            // Phase 3's outer refcount, read here while the entry is at hand:
-            // the walk takes no reference to a candidate that outlives the
-            // visit, so the count is the one it will be after the walk.
-            let strong = w.strong_count();
-            if strong == 0 {
+            // (Without the GIL one may have died since.)
+            if e.strong_count() == 0 {
                 continue;
             }
-            let r = nodes.refs_at(k);
-            r.set(r.get().wrapping_add(strong.min(i32::MAX as usize) as i32));
+            // (A list or dict of numbers and strings has no edges.)
+            if holds_only_scalars(&w) {
+                continue;
+            }
             // SAFETY: the object is alive (counted above), and the mark walk
             // runs no code that could release it (see `traverse_collected`).
             unsafe {
@@ -2312,8 +2367,10 @@ impl GcState {
             scanned += 1;
         }
         starts.push(edges.len() as u32);
+        // (Every edge is recorded: no code may find a mark that isn't a
+        // registry slot.)
+        finder.finish(&temps);
         let graph = Graph {
-            reg: &reg,
             nodes: &nodes,
             temps: &temps,
             edges: &edges,
@@ -2321,19 +2378,20 @@ impl GcState {
             n_real,
         };
 
-        // Phase 3: a candidate's outer refcount was added in its walk. A
+        // Phase 3: a candidate's outer refcount was there before the walk. A
         // temporary's is read after the walk (an iterator synthesises a
         // fresh wrapper for its buffer on each traverse, alive only during
         // the visit), less the one reference it holds of its own.
         // (Each node is pushed at most once, as it is marked.)
         let mut grey: Vec<u32> = Vec::with_capacity(n_real + temps.len());
-        for (k, &slot) in lists.iter().flatten().enumerate() {
-            let e = reg.list_entry(slot);
-            // Phase 4: anything referenced from outside is reachable; mark
-            // it and propagate.
+        // Phase 4: anything referenced from outside is reachable: its count
+        // above zero says so. One with no edges has nothing to pass on.
+        for k in 0..n_real {
             if nodes.refs_at(k).get() > 0 {
-                e.set(F_REACHED, true);
-                grey.push(slot);
+                nodes.count_reached();
+                if graph.has_edges(k) {
+                    grey.push(k as u32);
+                }
             }
         }
         for (i, t) in temps.iter().enumerate() {
@@ -2347,12 +2405,10 @@ impl GcState {
         if root_debug() {
             for &g in &grey {
                 if g & TEMP_BIT == 0 {
-                    let e = reg.entry(g);
                     eprintln!(
-                        "[root] slot={} gc_refs={} sc={}",
+                        "[root] node={} gc_refs={}",
                         g,
-                        nodes.refs(e).get(),
-                        e.obj().map_or(0, |w| w.strong_count())
+                        nodes.refs_at(g as usize).get(),
                     );
                 } else {
                     let t = &temps[(g & !TEMP_BIT) as usize];
@@ -2380,12 +2436,28 @@ impl GcState {
         }
         graph.propagate(&mut grey);
 
+        // Everything is reachable, as most often: no temporary is garbage
+        // either (each was reached from a candidate), so nothing is to be
+        // released and no code runs.
+        if nodes.reached.get() == n_real {
+            drop(reg);
+            if !weakref_only {
+                self.promote_all_candidates(gen);
+                self.tracked_version.fetch_add(1, Ordering::AcqRel);
+            }
+            return 0;
+        }
+
         // Phase 5: the candidates still unreached are unreachable cyclic
-        // garbage; hold each for the rest of the collection.
+        // garbage; hold each for the rest of the collection. The entries take
+        // the marks over, whose positions the releases below can change.
         let mut unreachable: Vec<(u32, Object)> = Vec::new();
-        for &slot in lists.iter().flatten() {
+        for (k, &slot) in lists.iter().flatten().enumerate() {
             let e = reg.list_entry(slot);
-            if !e.has(F_REACHED) {
+            let reached = nodes.refs_at(k).get() > 0;
+            e.set(F_REACHED, reached);
+            e.set(F_CAND, true);
+            if !reached {
                 if let Some(obj) = e.obj().and_then(|w| w.upgrade()) {
                     unreachable.push((slot, obj));
                 }
@@ -2438,8 +2510,7 @@ impl GcState {
                 }
             }
             for &slot in lists.iter().flatten() {
-                let e = reg.entry(slot);
-                e.set(F_CAND | F_REACHED, false);
+                reg.entry(slot).set(F_CAND | F_REACHED, false);
             }
             drop(reg);
             queue_weakref_callbacks(weakref_callbacks, |_| false);
@@ -2478,11 +2549,18 @@ impl GcState {
                     e.set(F_QUEUED, true);
                     run_finalizer(obj);
                 }
-                e.set(F_REACHED, true);
-                protect.push(*slot);
+                let k = nodes.node(e);
+                nodes.refs_at(k).set(1);
+                protect.push(k as u32);
             }
         }
-        graph.propagate(&mut protect);
+        if !protect.is_empty() {
+            graph.propagate(&mut protect);
+            for (slot, _) in &unreachable {
+                let e = reg.entry(*slot);
+                e.set(F_REACHED, nodes.refs_at(nodes.node(e)).get() > 0);
+            }
+        }
 
         let dead: Vec<Object> = unreachable
             .iter()
@@ -2502,7 +2580,10 @@ impl GcState {
                     !t.reached.get()
                         && matches!(
                             t.obj,
-                            Object::Iter(_) | Object::Tuple(_) | Object::FrozenSet(_)
+                            Object::Iter(_)
+                                | Object::LazyIter(_)
+                                | Object::Tuple(_)
+                                | Object::FrozenSet(_)
                         )
                 })
                 .count();
@@ -2553,27 +2634,34 @@ impl GcState {
         reported
     }
 
-    /// Mark the live entries of generations `0..=upto` as candidates of a
-    /// collection, dropping the entries whose object died. Returns how
-    /// many there are.
-    fn mark_candidates(&self, upto: usize) -> usize {
+    /// The live entries of generations `0..=upto`, each with its strong
+    /// count, as a collection's candidates. The entries whose object died are
+    /// dropped.
+    fn candidates(&self, upto: usize) -> Nodes {
         let mut reg = self.reg.borrow_mut();
         let mut dead = Vec::new();
-        let mut n = 0;
+        let n: usize = reg.gens[..=upto].iter().map(Vec::len).sum();
+        let mut nodes = Nodes {
+            bases: [0; N_GENERATIONS],
+            upto: upto as u8,
+            refs: Vec::with_capacity(n),
+            reached: std::cell::Cell::new(0),
+        };
         for g in 0..=upto {
+            nodes.bases[g] = nodes.refs.len() as u32;
             let mut i = 0;
-            while i < reg.gens[g].len() {
-                let slot = reg.gens[g][i];
-                let e = reg.list_entry(slot);
-                if e.obj().is_none_or(|w| w.is_dead()) {
+            while let Some(&slot) = reg.gens[g].get(i) {
+                let strong = reg.list_entry(slot).strong_count();
+                if strong == 0 {
                     // (The swap brings the list's last member to `i`.)
                     dead.push(reg.remove(slot));
                     continue;
                 }
-                e.flags.set((e.flags.get() & !F_REACHED) | F_CAND);
+                nodes
+                    .refs
+                    .push(std::cell::Cell::new(strong.min(i32::MAX as usize) as i32));
                 i += 1;
             }
-            n += reg.gens[g].len();
         }
         drop(reg);
         if !dead.is_empty() {
@@ -2582,7 +2670,30 @@ impl GcState {
                 Ordering::AcqRel,
             );
         }
-        n
+        nodes
+    }
+
+    /// Move every member of generations `0..=upto` up a generation, a
+    /// collection having found no garbage in them.
+    fn promote_all_candidates(&self, upto: usize) {
+        let mut reg = self.reg.borrow_mut();
+        let reg = &mut *reg;
+        // (The oldest first: each list moves once, into an empty list or the
+        // one after the last.)
+        for g in (0..=upto.min(N_GENERATIONS - 2)).rev() {
+            let list = std::mem::take(&mut reg.gens[g]);
+            let start = reg.gens[g + 1].len();
+            for (i, &slot) in list.iter().enumerate() {
+                let e = &mut reg.slab[slot as usize];
+                e.gen = g as u8 + 1;
+                e.pos = (start + i) as u32;
+            }
+            if start == 0 {
+                reg.gens[g + 1] = list;
+            } else {
+                reg.gens[g + 1].extend(list);
+            }
+        }
     }
 
     /// Move the surviving candidates of generations `0..=upto` up a
@@ -2627,28 +2738,52 @@ impl GcState {
     }
 }
 
+/// Whether a list or dict holds nothing but numbers, strings and the like,
+/// as far as a look that takes no guard can tell (`false` for any other
+/// kind). `w`'s object is alive.
+#[inline(always)]
+fn holds_only_scalars(w: &WeakObject) -> bool {
+    // SAFETY: alive, per the caller, and the looks run no code.
+    unsafe {
+        match w {
+            WeakObject::List(l) => (*l.as_ptr())
+                .peek()
+                .is_some_and(|v| v.iter().all(Object::never_gc_candidate)),
+            WeakObject::Dict(d) => (*d.as_ptr()).peek().is_some_and(|m| {
+                m.iter()
+                    .all(|(k, v)| k.0.never_gc_candidate() && v.never_gc_candidate())
+            }),
+            _ => false,
+        }
+    }
+}
+
 /// A collection's registered candidates as nodes: generation `g`'s list
 /// starts at node `bases[g]`, so a candidate's node is its generation's base
 /// plus its position in the list, and `refs[node]` counts its references
-/// from outside the candidates (CPython's `gc_refs`). Kept here for the
-/// collection only, rather than in every registry entry.
+/// from outside the candidates (CPython's `gc_refs`): once they are tallied,
+/// a node whose count is above zero is reached. Kept here for the collection
+/// only, rather than in every registry entry.
 struct Nodes {
     bases: [u32; N_GENERATIONS],
+    /// The oldest generation collected.
+    upto: u8,
     refs: Vec<std::cell::Cell<i32>>,
+    /// How many nodes are reached.
+    reached: std::cell::Cell<usize>,
 }
 
 impl Nodes {
-    fn new(lists: &[Vec<u32>]) -> Self {
-        let mut bases = [0; N_GENERATIONS];
-        let mut n = 0u32;
-        for (base, list) in bases.iter_mut().zip(lists) {
-            *base = n;
-            n += list.len() as u32;
-        }
-        Nodes {
-            bases,
-            refs: (0..n).map(|_| std::cell::Cell::new(0)).collect(),
-        }
+    /// Whether `e` is a candidate's entry.
+    #[inline(always)]
+    fn holds(&self, e: &Entry) -> bool {
+        // (The frozen generation's number is past any.)
+        e.gen <= self.upto
+    }
+
+    #[inline(always)]
+    fn count_reached(&self) {
+        self.reached.set(self.reached.get() + 1);
     }
 
     /// The node of `e`, a candidate's entry.
@@ -2657,12 +2792,6 @@ impl Nodes {
         debug_assert!((e.gen as usize) < N_GENERATIONS);
         // SAFETY: a candidate is in one of the collected generations.
         (unsafe { *self.bases.get_unchecked(e.gen as usize) } + e.pos) as usize
-    }
-
-    /// The outside-reference count of `e`, a candidate's entry.
-    #[inline(always)]
-    fn refs(&self, e: &Entry) -> &std::cell::Cell<i32> {
-        self.refs_at(self.node(e))
     }
 
     /// The outside-reference count of node `k`.
@@ -2676,11 +2805,9 @@ impl Nodes {
 
 /// A collection's candidates and their edges to one another, as the mark
 /// walk recorded them: node `k`'s edges are `edges[starts[k]..starts[k +
-/// 1]]`, each a registered candidate's slot or a temporary's position
-/// tagged [`TEMP_BIT`]; a registered candidate's node is in [`Nodes`],
-/// and temporary `i`'s is `n_real + i`.
+/// 1]]`, each a registered candidate's node in [`Nodes`], or a temporary's
+/// position tagged [`TEMP_BIT`], whose own node is `n_real` plus it.
 struct Graph<'a> {
-    reg: &'a Registry,
     nodes: &'a Nodes,
     temps: &'a [Temp],
     edges: &'a [u32],
@@ -2689,23 +2816,31 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    #[inline(always)]
+    fn has_edges(&self, node: usize) -> bool {
+        self.starts[node] != self.starts[node + 1]
+    }
+
     /// Mark everything reachable from the candidates on the `grey` stack
-    /// (registry slots, or temporaries tagged [`TEMP_BIT`]), which are
-    /// marked already.
+    /// (nodes, or temporaries tagged [`TEMP_BIT`]), which are marked
+    /// already.
     fn propagate(&self, grey: &mut Vec<u32>) {
         while let Some(item) = grey.pop() {
             let node = if item & TEMP_BIT == 0 {
-                self.nodes.node(self.reg.list_entry(item))
+                item as usize
             } else {
                 self.n_real + (item & !TEMP_BIT) as usize
             };
             let range = self.starts[node] as usize..self.starts[node + 1] as usize;
             for &edge in &self.edges[range] {
                 if edge & TEMP_BIT == 0 {
-                    let e = self.reg.list_entry(edge);
-                    if !e.has(F_REACHED) {
-                        e.set(F_REACHED, true);
-                        grey.push(edge);
+                    let r = self.nodes.refs_at(edge as usize);
+                    if r.get() <= 0 {
+                        r.set(1);
+                        self.nodes.count_reached();
+                        if self.has_edges(edge as usize) {
+                            grey.push(edge);
+                        }
                     }
                 } else {
                     let t = &self.temps[(edge & !TEMP_BIT) as usize];
@@ -2747,41 +2882,38 @@ impl Visit for Tally<'_> {
         if let Some(cell) = intrusive_slot(child) {
             let s = cell.get();
             if s < YOUNG_BIT {
-                if self.reg.entry(s).has(F_CAND) {
+                if self.nodes.holds(self.reg.entry(s)) {
                     self.tally(s);
                     return;
                 }
                 // A registered object outside the candidates: a temporary
-                // only while some temporary is registered, or as an
-                // instance `promotes_temporarily` accepts.
-                if !self.finder.registered_temp.get() {
-                    match child {
-                        Object::Instance(i) if instance_may_promote(i) => {}
-                        _ => return,
-                    }
+                // only as an instance `promotes_temporarily` accepts.
+                match child {
+                    Object::Instance(i) if instance_may_promote(i) => {}
+                    _ => return,
                 }
             }
             // (Of these kinds, only an instance can be a temporary.)
             if !matches!(child, Object::Instance(_)) {
                 return;
             }
-        } else if let Some(key) = child.payload_addr() {
-            // Any other kind: the finder's cache answers for a child seen
-            // before (a module's namespace from every frame, ...).
-            if let Some(v) = self.finder.cached(key as ObjectId) {
-                if v != NO_SLOT {
+        } else {
+            // Any other kind: its mark answers.
+            if let Some(v) = marked_as(child) {
+                if v & TEMP_BIT != 0 || self.nodes.holds(self.reg.entry(v)) {
                     self.tally(v);
                     return;
                 }
-                // Not a candidate: settled unless it may become a temporary.
-                let may_promote = match child {
-                    Object::Dict(_) => self.parent_is_frame,
-                    Object::List(_) => self.parent_is_iter,
-                    _ => may_be_temporary(child),
-                };
-                if !may_promote {
-                    return;
-                }
+            }
+            // Not a candidate: settled unless it is, or may become, a
+            // temporary.
+            let may_promote = match child {
+                Object::Dict(_) => self.parent_is_frame,
+                Object::List(_) => self.parent_is_iter,
+                _ => may_be_temporary(child),
+            };
+            if !may_promote && !self.finder.registered_temp.get() {
+                return;
             }
         }
         self.edge(child);
@@ -2790,25 +2922,27 @@ impl Visit for Tally<'_> {
 
 impl Tally<'_> {
     /// Tally an edge to the candidate `v`, a registered candidate's slot or
-    /// a temporary's position tagged [`TEMP_BIT`] (as [`Finder::encode`]
-    /// and the recorded edges have it).
+    /// a temporary's position tagged [`TEMP_BIT`] (as the recorded edges
+    /// have it).
     #[inline(always)]
     fn tally(&mut self, v: u32) {
         if v & TEMP_BIT == 0 {
-            let r = self.nodes.refs(self.reg.entry(v));
+            let k = self.nodes.node(self.reg.entry(v));
+            let r = self.nodes.refs_at(k);
             r.set(r.get().wrapping_sub(1));
+            self.edges.push(k as u32);
         } else {
             let t = &self.temps[(v & !TEMP_BIT) as usize];
             t.gc_refs.set(t.gc_refs.get() - 1);
+            self.edges.push(v);
         }
-        self.edges.push(v);
     }
 
     /// [`Visit::visit`] of a child its fast path leaves open.
     #[inline(never)]
     fn edge(&mut self, child: &Object) {
         match self.finder.find(child) {
-            Some(hit) => self.tally(Finder::encode(Some(hit))),
+            Some(v) => self.tally(v),
             None => {
                 if may_be_temporary(child)
                     && promotes_temporarily(child, self.parent_is_iter, self.parent_is_frame)
@@ -2858,170 +2992,93 @@ impl Tally<'_> {
     }
 }
 
-/// How a collection's mark walk finds a child's candidate: through the
-/// child's own registry slot, or else a cache of answers by address in
-/// front of the registry's id index and the temporaries (a child is
-/// usually reached many times: a module's namespace from every frame, a
-/// class's method from every bound method). The registry can't change
-/// while the walk runs, and a new temporary updates its own cache line.
-struct Finder<'a> {
-    reg: &'a Registry,
-    filter: &'a crate::hot_filter::RebuildableBloom,
-    /// Temporaries' positions by id.
-    temp_ids: std::cell::RefCell<GcIdMap>,
-    /// Some temporary is also a registered object (outside the
-    /// candidates): a registered child may then still be a temporary.
-    registered_temp: std::cell::Cell<bool>,
-    /// Payload address -> answer (see [`Finder::encode`]), two-way set
-    /// associative (see [`Finder::set_of`]): direct-mapped, two objects
-    /// every candidate refers to (a frame's module and builtins
-    /// dictionaries) could share a line and evict each other at every
-    /// visit, depending only on where they were allocated.
-    cache_keys: [std::cell::Cell<ObjectId>; FINDER_CACHE],
-    cache_vals: [std::cell::Cell<u32>; FINDER_CACHE],
+/// What `child`, of a kind with no [`GcSlot`] or an instance, is marked as
+/// (see [`mark`]).
+#[inline(always)]
+fn marked_as(child: &Object) -> Option<u32> {
+    // SAFETY: `child` keeps its allocation.
+    unsafe { mark::get(weak_count_word(child)?) }
 }
 
-/// [`Finder`]'s cache size.
-const FINDER_CACHE: usize = 512;
+/// How a collection's mark walk finds a child's candidate: through the
+/// child's own registry slot or its [`mark`], which is a temporary's too
+/// while the walk runs. The registry can't change meanwhile.
+struct Finder<'a> {
+    reg: &'a Registry,
+    nodes: &'a Nodes,
+    /// The positions, by id, of the temporaries that are registered objects
+    /// outside the candidates too: their marks are their registry slots.
+    registered: std::cell::RefCell<GcIdMap>,
+    /// There is such a temporary.
+    registered_temp: std::cell::Cell<bool>,
+}
 
 impl<'a> Finder<'a> {
-    fn new(reg: &'a Registry, filter: &'a crate::hot_filter::RebuildableBloom) -> Self {
+    fn new(reg: &'a Registry, nodes: &'a Nodes) -> Self {
         Self {
             reg,
-            filter,
-            temp_ids: std::cell::RefCell::new(GcIdMap::default()),
+            nodes,
+            registered: std::cell::RefCell::new(GcIdMap::default()),
             registered_temp: std::cell::Cell::new(false),
-            cache_keys: std::array::from_fn(|_| std::cell::Cell::new(0)),
-            cache_vals: std::array::from_fn(|_| std::cell::Cell::new(NO_SLOT)),
         }
     }
 
-    /// The first of the two cache lines `key` may occupy.
+    /// `child`'s candidate, if it is one: a registered candidate's slot, or
+    /// a temporary's position tagged [`TEMP_BIT`].
     #[inline(always)]
-    fn set_of(key: ObjectId) -> usize {
-        (((key >> 4) ^ (key >> 13)) as usize & (FINDER_CACHE / 2 - 1)) * 2
-    }
-
-    /// The cached answer for `key`, if any.
-    #[inline(always)]
-    fn cached(&self, key: ObjectId) -> Option<u32> {
-        let at = Self::set_of(key);
-        if self.cache_keys[at].get() == key {
-            Some(self.cache_vals[at].get())
-        } else if self.cache_keys[at + 1].get() == key {
-            Some(self.cache_vals[at + 1].get())
-        } else {
-            None
-        }
-    }
-
-    /// Cache `v` as the answer for `key`: its own line if it has one, else
-    /// the set's first, the previous first moving to the second.
-    #[inline]
-    fn cache(&self, key: ObjectId, v: u32) {
-        let at = Self::set_of(key);
-        if self.cache_keys[at].get() == key {
-            self.cache_vals[at].set(v);
-        } else if self.cache_keys[at + 1].get() == key {
-            self.cache_vals[at + 1].set(v);
-        } else {
-            self.cache_keys[at + 1].set(self.cache_keys[at].get());
-            self.cache_vals[at + 1].set(self.cache_vals[at].get());
-            self.cache_keys[at].set(key);
-            self.cache_vals[at].set(v);
-        }
-    }
-
-    /// An answer as a cache value: [`NO_SLOT`] for none, a registered
-    /// candidate's slot, or a temporary's position tagged [`TEMP_BIT`].
-    #[inline]
-    fn encode(hit: Option<Hit>) -> u32 {
-        match hit {
-            None => NO_SLOT,
-            Some(Hit::Real(s)) => s,
-            Some(Hit::Temp(i)) => i | TEMP_BIT,
-        }
-    }
-
-    #[inline]
-    fn decode(v: u32) -> Option<Hit> {
-        if v == NO_SLOT {
-            None
-        } else if v & TEMP_BIT != 0 {
-            Some(Hit::Temp(v & !TEMP_BIT))
-        } else {
-            Some(Hit::Real(v))
-        }
-    }
-
-    /// `child`'s candidate, if it is one.
-    #[inline(always)]
-    fn find(&self, child: &Object) -> Option<Hit> {
+    fn find(&self, child: &Object) -> Option<u32> {
         if let Some(cell) = intrusive_slot(child) {
             let s = cell.get();
-            if s < YOUNG_BIT {
-                if self.reg.entry(s).has(F_CAND) {
-                    return Some(Hit::Real(s));
-                }
-                if !self.registered_temp.get() {
-                    return None;
-                }
+            if s < YOUNG_BIT && self.nodes.holds(self.reg.entry(s)) {
+                return Some(s);
             }
-            // (Of these kinds, only an instance can be a temporary.)
+            // (Of these kinds, only an instance can be a temporary, and its
+            // mark is never a registry slot.)
             if !matches!(child, Object::Instance(_)) {
                 return None;
             }
+            return marked_as(child);
         }
-        let key = child.payload_addr()? as ObjectId;
-        if let Some(v) = self.cached(key) {
-            return Self::decode(v);
+        let v = marked_as(child)?;
+        if v & TEMP_BIT != 0 || self.nodes.holds(self.reg.entry(v)) {
+            return Some(v);
         }
-        let hit = self.find_uncached(child, key);
-        self.cache(key, Self::encode(hit));
-        hit
-    }
-
-    /// [`Self::find`] past the intrusive slot and the cache.
-    #[inline(never)]
-    fn find_uncached(&self, child: &Object, key: ObjectId) -> Option<Hit> {
-        if intrusive_slot(child).is_none() && self.filter.may_contain(key) {
-            if let Some(&s) = self.reg.index.get(&key) {
-                if self.reg.entry(s).has(F_CAND) {
-                    return Some(Hit::Real(s));
-                }
-                if !self.registered_temp.get() {
-                    return None;
-                }
-            }
-        }
-        if !may_be_temporary(child) {
+        if !self.registered_temp.get() {
             return None;
         }
-        let ids = self.temp_ids.borrow();
-        if ids.is_empty() {
-            return None;
-        }
-        ids.get(&id_of(child)).map(|&i| Hit::Temp(i as u32))
-    }
-
-    /// Whether `obj` has a registry entry.
-    fn registered(&self, obj: &Object) -> bool {
-        self.reg.slot_of(obj, self.filter).is_some()
+        let i = self.registered.borrow().get(&id_of(child)).copied()?;
+        Some(i as u32 | TEMP_BIT)
     }
 
     /// Record `child` as the temporary at position `i`.
     fn add_temp(&self, child: &Object, i: usize) {
-        if !self.registered_temp.get() && self.registered(child) {
-            // The cached "not a candidate" answers for registered
-            // objects no longer hold.
-            self.registered_temp.set(true);
-            for k in &self.cache_keys {
-                k.set(0);
+        let Some(word) = weak_count_word(child) else {
+            return;
+        };
+        assert!(i < TEMP_BIT as usize, "collector registry overflow");
+        // SAFETY: `child` keeps its allocation, and the temporaries do until
+        // `finish` takes the mark off.
+        unsafe {
+            if mark::get(word).is_none() {
+                mark::set(word, i as u32 | TEMP_BIT);
+                return;
             }
         }
-        self.temp_ids.borrow_mut().insert(id_of(child), i);
-        if let Some(key) = child.payload_addr() {
-            self.cache(key as ObjectId, Self::encode(Some(Hit::Temp(i as u32))));
+        self.registered_temp.set(true);
+        self.registered.borrow_mut().insert(id_of(child), i);
+    }
+
+    /// Take the temporaries' marks off, the walk having ended.
+    fn finish(&self, temps: &[Temp]) {
+        for t in temps {
+            if let Some(word) = weak_count_word(&t.obj) {
+                // SAFETY: the temporary keeps its allocation.
+                unsafe {
+                    if mark::get(word).is_some_and(|v| v & TEMP_BIT != 0) {
+                        mark::clear(word);
+                    }
+                }
+            }
         }
     }
 }
@@ -3032,6 +3089,7 @@ fn may_be_temporary(child: &Object) -> bool {
     matches!(
         child,
         Object::Iter(_)
+            | Object::LazyIter(_)
             | Object::Tuple(_)
             | Object::FrozenSet(_)
             | Object::DictView(_)
@@ -3063,6 +3121,7 @@ fn promotes_temporarily(child: &Object, parent_is_iter: bool, parent_is_frame: b
         // l.append(t)`, a recursive closure's `function -> cell ->
         // function`, an exception's `__traceback__ -> frame -> f_locals`).
         Object::Iter(_)
+        | Object::LazyIter(_)
         | Object::FrozenSet(_)
         | Object::DictView(_)
         | Object::Slice(_)
@@ -3976,14 +4035,6 @@ fn has_finalizer(obj: &Object) -> bool {
 /// finalizes survivors via [`GcState::finalization_candidates`].
 static GC_STATE: std::sync::LazyLock<GcState> = std::sync::LazyLock::new(GcState::new);
 
-/// The process-wide state's miss filter (see [`GcState::tracked_filter`]),
-/// for the drop-path probes that must not take the state's borrows.
-#[inline]
-fn process_tracked_filter() -> &'static crate::hot_filter::RebuildableBloom {
-    &GC_STATE.tracked_filter
-}
-
-/// Run a closure with the shared, process-global GC state.
 pub fn with_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
     f(&GC_STATE)
 }
@@ -4305,8 +4356,7 @@ pub(crate) fn forget_dying_generator(g: &crate::object::PyGenerator) {
 pub fn untrack_generator(g: &crate::Rc<crate::object::PyGenerator>) {
     let slot = g.gc_slot.get();
     if slot < YOUNG_BIT {
-        let id = crate::Rc::as_ptr(g) as usize as ObjectId;
-        with_state(|s| s.untrack_slot(slot, id, false));
+        with_state(|s| s.untrack_slot(slot));
     }
 }
 
@@ -4545,14 +4595,6 @@ pub fn track_if_cyclic(obj: &Object) -> bool {
     }
 }
 
-/// Whether `id` may be tracked: the miss-filter probe (no false
-/// negatives — every tracked object's bits are set at track time; a bit
-/// left by an untracked object is a harmless false positive).
-#[inline]
-pub fn maybe_tracked(id: ObjectId) -> bool {
-    process_tracked_filter().may_contain(id)
-}
-
 /// See [`GcState::auto_collect_due`].
 #[inline]
 pub fn auto_collect_due() -> bool {
@@ -4609,12 +4651,6 @@ pub fn complete_finalizer(obj: &Object) {
 /// [`GcState::finalization_candidates`]).
 pub fn finalization_candidates() -> Vec<Object> {
     with_state(|s| s.finalization_candidates())
-}
-
-/// Rebuild the tracked-id miss filter from the live tracked set (see
-/// [`GcState::rebuild_tracked_filter`]).
-pub fn rebuild_tracked_filter() {
-    with_state(GcState::rebuild_tracked_filter);
 }
 
 thread_local! {
@@ -4691,13 +4727,13 @@ mod tests {
             state.track_now(root);
         }
         let slab_len = state.reg.borrow().slab.len();
-        state.untrack_id(id_of(&roots[1]));
-        assert!(!state.is_tracked(id_of(&roots[1])));
+        state.untrack(&roots[1]);
+        assert!(!state.is_tracked_obj(&roots[1]));
         let extra = Object::Dict(Rc::new(RefCell::new(DictData::default())));
         state.track_now(&extra);
         // The freed slot is the new entry's.
         assert_eq!(state.reg.borrow().slab.len(), slab_len);
-        assert!(state.is_tracked(id_of(&extra)));
+        assert!(state.is_tracked_obj(&extra));
         for obj in [&roots[0], &roots[2], &extra] {
             assert_eq!(placement(&state, obj).map(|p| p.0), Some(0));
         }
@@ -4707,7 +4743,7 @@ mod tests {
     /// checking that the list holds it there.
     fn placement(state: &GcState, obj: &Object) -> Option<(u8, u32)> {
         let reg = state.reg.borrow();
-        let slot = reg.slot_of(obj, &state.tracked_filter)?;
+        let slot = reg.slot_of(obj)?;
         let e = reg.entry(slot);
         let list = if e.gen == GEN_FROZEN {
             &reg.frozen
@@ -4732,18 +4768,18 @@ mod tests {
             if frozen {
                 state.freeze_all();
             }
-            state.untrack_id(id_of(&roots[0]));
-            assert!(!state.is_tracked(id_of(&roots[0])));
+            state.untrack(&roots[0]);
+            assert!(!state.is_tracked_obj(&roots[0]));
             // The last member moved into the vacated position.
             assert_eq!(placement(&state, &roots[3]).unwrap().1, 0);
-            state.untrack_id(id_of(&roots[2]));
+            state.untrack(&roots[2]);
             for root in [&roots[1], &roots[3]] {
                 let (gen, _) = placement(&state, root).unwrap();
                 assert_eq!(gen == GEN_FROZEN, frozen);
             }
             assert_eq!(state.freeze_count(), if frozen { 2 } else { 0 });
-            state.untrack_id(id_of(&roots[1]));
-            state.untrack_id(id_of(&roots[3]));
+            state.untrack(&roots[1]);
+            state.untrack(&roots[3]);
             assert_eq!(state.freeze_count(), 0);
             assert_eq!(state.population(), 0);
         }
@@ -4790,8 +4826,8 @@ mod tests {
         for root in &roots {
             assert_eq!(placement(&state, root).unwrap().0, GEN_FROZEN);
         }
-        state.untrack_id(id_of(&roots[1]));
-        assert!(!state.is_tracked(id_of(&roots[1])));
+        state.untrack(&roots[1]);
+        assert!(!state.is_tracked_obj(&roots[1]));
         assert_eq!(state.freeze_count(), 3);
         assert_eq!(placement(&state, &roots[3]).unwrap().1, 1);
         state.unfreeze_all();
@@ -4799,8 +4835,8 @@ mod tests {
         for (slot, index) in [0, 3, 2].into_iter().enumerate() {
             assert_eq!(placement(&state, &roots[index]), Some((0, slot as u32)));
         }
-        state.untrack_id(id_of(&roots[3]));
-        assert!(!state.is_tracked(id_of(&roots[3])));
+        state.untrack(&roots[3]);
+        assert!(!state.is_tracked_obj(&roots[3]));
         assert_eq!(placement(&state, &roots[2]).unwrap().1, 1);
     }
 
@@ -4813,9 +4849,9 @@ mod tests {
         // close a cycle, so `track` would defer it (see `defer_container`).
         // This test is about the index's bookkeeping, not that policy.
         s.track_now(&d);
-        assert!(s.is_tracked(id_of(&d)));
-        s.untrack_id(id_of(&d));
-        assert!(!s.is_tracked(id_of(&d)));
+        assert!(s.is_tracked_obj(&d));
+        s.untrack(&d);
+        assert!(!s.is_tracked_obj(&d));
     }
 
     #[test]

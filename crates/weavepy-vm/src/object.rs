@@ -12636,19 +12636,15 @@ impl PyLazyIter {
                 opt(initial, visit);
             }
             LazyIterKind::Product { pools, .. } => {
+                // (The tuples, which may be the program's own: their items
+                // are theirs, not the adapter's.)
                 for p in pools {
-                    for v in p.iter() {
-                        visit(v);
-                    }
+                    visit(&Object::Tuple(p.clone()));
                 }
             }
             LazyIterKind::Permutations { pool, .. }
             | LazyIterKind::Combinations { pool, .. }
-            | LazyIterKind::Cwr { pool, .. } => {
-                for v in pool.iter() {
-                    visit(v);
-                }
-            }
+            | LazyIterKind::Cwr { pool, .. } => visit(&Object::Tuple(pool.clone())),
             LazyIterKind::Batched { source, .. } => opt(source, visit),
             LazyIterKind::Map { func, iters, .. } => {
                 visit(func);
@@ -12667,9 +12663,7 @@ impl PyLazyIter {
                     visit(it);
                 }
                 for t in result.iter().chain(spare.iter()) {
-                    for v in t.iter() {
-                        visit(v);
-                    }
+                    visit(&Object::Tuple(t.clone()));
                 }
             }
             LazyIterKind::Enumerate {

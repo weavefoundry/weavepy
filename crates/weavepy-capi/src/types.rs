@@ -3566,6 +3566,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             return ptr::null_mut();
         }
     };
+    ty.from_c_spec.set(true);
     // CPython's `tp_name`-based error text prints the spec's full dotted
     // name; remember it on the bridge for `type_name_owned`.
     if qualified != bare {

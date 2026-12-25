@@ -2212,9 +2212,6 @@ impl Interpreter {
     pub fn note_startup_finished(&self) {
         #[cfg(feature = "jit")]
         crate::tier2::note_startup_finished();
-        // Start-up registers and drops thousands of short-lived tracked
-        // objects; drop their stale bits from the miss filter.
-        gc_trace::rebuild_tracked_filter();
     }
 
     /// Import `site` during startup. The module calls `main()` itself unless
@@ -12895,7 +12892,7 @@ impl Interpreter {
         inst.native
             .get()
             .is_none_or(|p| payload_class_misses(p, name))
-            && inst.c_body.get() == 0
+            && !inst.c_body.is_struct()
             && cls.native_kind.get() == 0
             && !cls.flags.is_builtin
             && !name.starts_with("__")
@@ -26142,7 +26139,7 @@ impl Interpreter {
                 let inst = PyInstance::new_deferred(ty.clone());
                 // (A recycled instance may carry a published `__dict__`,
                 // which then holds its attributes: the general path's.)
-                if inst.c_body.get() != 0 {
+                if inst.c_body.is_struct() {
                     return None;
                 }
                 if let Some(split) = inst.dict.split_cell().peek_mut() {
@@ -26470,7 +26467,7 @@ impl Interpreter {
             // (A recycled instance may carry a published, empty `__dict__`,
             // which then holds its attributes instead.)
             // SAFETY: the instance is fresh and unshared.
-            let filled = i.c_body.get() == 0
+            let filled = !i.c_body.is_struct()
                 && !crate::gil::free_threading_enabled()
                 && unsafe { i.dict.split_peek_mut() }.is_some_and(|split| {
                     let at = vals.as_ptr();
@@ -30584,9 +30581,9 @@ impl Interpreter {
                         if values[index] == 0 {
                             if let Object::Instance(instance) = operand {
                                 let id = Rc::as_ptr(instance) as usize as u64;
-                                eprintln!("First predicate instance drop miss: owners={}, deferred={}, maybe_tracked={}, tracked={}, weakrefs={}",
+                                eprintln!("First predicate instance drop miss: owners={}, deferred={}, tracked={}, weakrefs={}",
                                     Rc::strong_count(instance), instance.is_gc_deferred(),
-                                    gc_trace::maybe_tracked(id), gc_trace::is_tracked(operand),
+                                    gc_trace::is_tracked(operand),
                                     crate::weakref_registry::may_have_weakrefs(id));
                             }
                         }
@@ -35678,7 +35675,7 @@ impl Interpreter {
         };
         let cls = inst.cls_raw();
         !crate::object::exotic_str_keys_possible()
-            && inst.c_body.get() == 0
+            && !inst.c_body.is_struct()
             && cls.native_kind.get() == 0
             && !crate::capi_watchers::dicts_active()
             && Self::plain_store_verdict(cls, name)
@@ -35814,7 +35811,7 @@ impl Interpreter {
             .iter()
             .position(|k| matches!(&k.0, Object::Str(s) if &**s == name))?;
         if crate::object::exotic_str_keys_possible()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::capi_watchers::dicts_active()
             || !cls.memo_verdict(crate::types::Verdict::SlotStore, name, || {
@@ -39658,7 +39655,7 @@ impl Interpreter {
     /// struct), whose operators are that type's slots.
     #[inline(always)]
     pub(crate) fn is_ext(o: &Object) -> bool {
-        matches!(o, Object::Instance(i) if i.c_body.is_set())
+        matches!(o, Object::Instance(i) if i.c_body.is_struct())
     }
 
     /// Whether `o` is an object that an extension made for itself, which a
@@ -39836,7 +39833,7 @@ impl Interpreter {
     fn ext_slot(o: &Object, key: u32, name: &str) -> Option<Rc<crate::object::BuiltinFn>> {
         use crate::types::LeafAttrKind as K;
         let cls: &TypeObject = match o {
-            Object::Instance(inst) if inst.c_body.is_set() && inst.native.get().is_none() => {
+            Object::Instance(inst) if inst.c_body.is_struct() && inst.native.get().is_none() => {
                 inst.cls_raw()
             }
             Object::Foreign(soul) => crate::foreign::class(soul)?,
@@ -42099,7 +42096,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -42163,7 +42160,7 @@ impl Interpreter {
         let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
             return None;
         };
-        if inst.c_body.get() != 0
+        if inst.c_body.is_struct()
             || inst.native.get().is_some()
             || crate::object::exotic_str_keys_possible()
         {
@@ -43593,7 +43590,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -43625,7 +43622,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -43706,7 +43703,7 @@ impl Interpreter {
         // instance `object`'s descriptor answers for.
         if name == "__class__" {
             let cls = match recv {
-                Object::Instance(inst) => (inst.c_body.get() == 0
+                Object::Instance(inst) => (!inst.c_body.is_struct()
                     && inst.cls_raw().class_read_is_plain())
                 .then(|| inst.cls()),
                 Object::Type(_) => None,
@@ -43755,7 +43752,7 @@ impl Interpreter {
         }
         // (An extension's own type may answer for all its instances, as for
         // the values of the last arm below.)
-        if matches!(recv, Object::Instance(inst) if inst.c_body.is_set()) {
+        if matches!(recv, Object::Instance(inst) if inst.c_body.is_struct()) {
             if let Some(c) = crate::foreign::plain_class(recv) {
                 match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) {
                     Some(true) if default.is_some() => return default.cloned(),
@@ -43943,7 +43940,7 @@ impl Interpreter {
             if probe {
                 let cls = inst.cls_raw();
                 if cls.native_kind.get() == 0
-                    && inst.c_body.get() == 0
+                    && !inst.c_body.is_struct()
                     && Self::default_getattribute(cls)
                     && !cls.is_super_proxy_type()
                     && matches!(cls.lookup(name), Some(Object::Function(_)))
@@ -44013,7 +44010,7 @@ impl Interpreter {
                     // as `attr_certainly_missing` finds it after asking
                     // both again.
                     let certain = if held == Some(false)
-                        && inst.c_body.get() == 0
+                        && !inst.c_body.is_struct()
                         && !cls.dunder(crate::types::Dunder::GetAttr).present()
                     {
                         payload_class_misses(payload, name)
@@ -44570,7 +44567,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
             || cls.is_super_proxy_type()
         {
@@ -44602,7 +44599,7 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
             || cls.dunder(crate::types::Dunder::GetAttr).present()
             || cls.is_super_proxy_type()
@@ -44651,7 +44648,7 @@ impl Interpreter {
         }
         let cls = inst.cls_raw();
         if crate::object::exotic_str_keys_possible()
-            || inst.c_body.get() != 0
+            || inst.c_body.is_struct()
             || crate::capi_watchers::dicts_active()
             || cls.native_kind.get() != 0
             // (An escaping bound method starts tracking: the full path's.)
@@ -45563,7 +45560,7 @@ impl Interpreter {
             .names
             .get(name_idx as usize)
             .is_some_and(|n| n.as_str() == "__class__")
-            && inst.c_body.get() == 0
+            && !inst.c_body.is_struct()
             && inst.cls_raw().class_read_is_plain()
         {
             return Some(Object::Type(inst.cls()));
@@ -45768,7 +45765,7 @@ impl Interpreter {
             // `inst.__class__`, as `load_attr_instance` answers it: `object`'s
             // descriptor, which the instance dict can't shadow, when nothing
             // on the MRO overrides it.
-            if name == "__class__" && inst.c_body.get() == 0 && cls.class_read_is_plain() {
+            if name == "__class__" && !inst.c_body.is_struct() && cls.class_read_is_plain() {
                 return Some((LeafAttr::Value(Object::Type(inst.cls())), None));
             }
             // A native method the class itself supplies under a dunder name
@@ -45779,7 +45776,7 @@ impl Interpreter {
             // own dunders would answer first.
             let native_method = !cls.is_super_proxy_type()
                 && inst.native.get().is_none()
-                && inst.c_body.get() == 0
+                && !inst.c_body.is_struct()
                 && matches!(
                     Self::leaf_class_attr(code, cls, name_idx),
                     Some(LeafAttr::BuiltinMethod(_))
@@ -47138,7 +47135,7 @@ impl Interpreter {
                     _ => {
                         let cls = inst.cls_raw();
                         if crate::object::exotic_str_keys_possible()
-                            || inst.c_body.get() != 0
+                            || inst.c_body.is_struct()
                             || crate::capi_watchers::dicts_active()
                             // (The class's part, settled per class version.)
                             || !Self::plain_store_verdict(cls, name)
@@ -55285,7 +55282,7 @@ impl Interpreter {
         // on the MRO overrides `__class__` or `__getattribute__` (a
         // builtin class's instances, weak proxies among them, keep the
         // full lookup).
-        if name == "__class__" && inst.c_body.get() == 0 {
+        if name == "__class__" && !inst.c_body.is_struct() {
             let cls = inst.cls();
             if cls.class_read_is_plain() {
                 return Ok(Object::Type(cls));
@@ -62833,6 +62830,27 @@ impl Interpreter {
         }
     }
 
+    /// Whether `obj` has the attribute `name`, as far as
+    /// [`Self::optional_attr_quick`] can say, without making its value.
+    pub fn has_attr_quick(obj: &Object, name: &Object) -> Option<bool> {
+        if let (Object::Instance(inst), Object::Str(n)) = (obj, name) {
+            if method_present_known(inst, n) {
+                return Some(true);
+            }
+        }
+        Some(!matches!(
+            Self::leaf_getattr_parts(obj, name, Some(&Object::Unbound), true)?,
+            Object::Unbound
+        ))
+    }
+
+    /// `hasattr(obj, name)`.
+    pub fn has_attr(&mut self, obj: &Object, name: &Object) -> Result<bool, RuntimeError> {
+        let globals = self.builtins.clone();
+        let r = self.do_hasattr_call(&[obj.clone(), name.clone()], &globals)?;
+        Ok(matches!(r, Object::Bool(true)))
+    }
+
     /// `obj.name`, or `None` where that raises an `AttributeError`.
     fn load_attr_if_any(
         &mut self,
@@ -66107,7 +66125,7 @@ impl Interpreter {
             // ``__await__`` returns the coroutine itself, so driving it via
             // ``next()`` must advance it with ``send(None)`` like a generator.
             Object::Coroutine(_) => self.gen_method_send(iter, Object::None).map(Some),
-            Object::Instance(inst) if inst.c_body.is_set() => match Self::ext_next(iter) {
+            Object::Instance(inst) if inst.c_body.is_struct() => match Self::ext_next(iter) {
                 Some(r) => r,
                 None => self.instance_step(iter, inst, globals),
             },
@@ -69747,7 +69765,7 @@ impl Interpreter {
                 if !r.is_same(&crate::vm_singletons::not_implemented()) {
                     return Ok(r);
                 }
-            } else if !(inst.c_body.is_set()
+            } else if !(inst.c_body.is_struct()
                 && Self::class_lacks(
                     inst.cls_raw(),
                     crate::types::AttrKey::vm(crate::types::vm_key::IBINOP + k),
@@ -71221,7 +71239,7 @@ impl Interpreter {
         // the probes below. A `NotImplemented` answer goes on past the
         // forward call, as the lane further down does.
         if let Object::Instance(ia) = a {
-            if ia.c_body.is_set() {
+            if ia.c_body.is_struct() {
                 if let Some(r) = self.ext_compare(&[a.clone(), b.clone()], op, globals) {
                     return r;
                 }
@@ -73147,7 +73165,7 @@ impl Interpreter {
             return None;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.get() != 0
+        if inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
             || !cls.dunder(crate::types::Dunder::GetAttr).present()
@@ -75832,7 +75850,6 @@ impl Interpreter {
             let exact = matches!(&value, Object::Dict(_));
             let own_payload = matches!(&value, Object::Instance(i) if Rc::ptr_eq(i, inst));
             if (exact || own_payload)
-                && inst.c_body.get() == 0
                 && !crate::gil::free_threading_enabled()
                 && !crate::capi_watchers::dicts_active()
             {
@@ -76028,7 +76045,7 @@ impl Interpreter {
                 // `object.__delattr__`, the class's (the memo kept by its
                 // attribute version): the generic delete, as that method
                 // runs it, without its lookup and call.
-                if inst.c_body.get() == 0
+                if !inst.c_body.is_struct()
                     && inst
                         .cls_raw()
                         .dunder(crate::types::Dunder::DelAttr)
@@ -76379,8 +76396,7 @@ impl Interpreter {
             let own_payload = inst.dict_is_own_payload();
             if inst.dict.strong_count() > 1 + usize::from(own_payload) || own_payload {
                 inst.ensure_gc_tracked();
-                if inst.c_body.get() == 0
-                    && !crate::gil::free_threading_enabled()
+                if !crate::gil::free_threading_enabled()
                     && inst.adopt_dict(Rc::new(RefCell::new(DictData::default())))
                 {
                     inst.inline_values.set(false);
@@ -77613,7 +77629,7 @@ impl Interpreter {
             return false;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.get() != 0
+        if inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
             || !Self::default_setattr(cls)
@@ -97937,7 +97953,7 @@ fn fold_heap_truth(v: &Object) -> Option<bool> {
 fn instance_always_true(inst: &PyInstance) -> bool {
     let cls = inst.cls_raw();
     inst.native.get().is_none()
-        && inst.c_body.get() == 0
+        && !inst.c_body.is_struct()
         && cls.memo_verdict(crate::types::Verdict::AlwaysTrue, "", || {
             cls.native_kind.get() == 0
                 && cls.c_ext_ptr.get() == 0
@@ -100377,7 +100393,7 @@ fn probed_miss_class<'a>(obj: &'a Object, name: &str) -> Option<&'a TypeObject> 
         return None;
     };
     if !name.starts_with("__")
-        || inst.c_body.get() != 0
+        || inst.c_body.is_struct()
         || inst
             .native
             .get()
@@ -100472,7 +100488,7 @@ fn payload_class_misses(payload: &Object, name: &str) -> bool {
 /// its current version.
 #[inline]
 fn method_present_known(inst: &crate::types::PyInstance, name: &str) -> bool {
-    inst.c_body.get() == 0
+    !inst.c_body.is_struct()
         && inst
             .cls()
             .verdict_cached(crate::types::Verdict::MethodPresent, name)
@@ -100481,7 +100497,7 @@ fn method_present_known(inst: &crate::types::PyInstance, name: &str) -> bool {
 
 fn note_method_present(inst: &crate::types::PyInstance, name: &str) {
     let cls = inst.cls();
-    if inst.c_body.get() != 0 || !Interpreter::default_getattribute(&cls) {
+    if inst.c_body.is_struct() || !Interpreter::default_getattribute(&cls) {
         return;
     }
     match cls.lookup(name) {
@@ -100650,7 +100666,7 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
         return false;
     };
     let dunder = name.starts_with("__");
-    if inst.c_body.get() != 0 {
+    if inst.c_body.is_struct() {
         return false;
     }
     // A dunder an earlier full read found the class's instances to lack
@@ -100830,7 +100846,7 @@ const SITE_PTR: u64 = (1 << SITE_PTR_BITS) - 1;
 fn site_getattr_how(inst: &PyInstance, name_obj: &SharedStr, probe: bool, missed: bool) -> u64 {
     let name: &str = name_obj;
     let cls = inst.cls_raw();
-    if cls.native_kind.get() != 0 || inst.c_body.get() != 0 || cls.flags.is_exception {
+    if cls.native_kind.get() != 0 || inst.c_body.is_struct() || cls.flags.is_exception {
         return 0;
     }
     // How many of the class's leading shared names aren't the name: an
@@ -108194,7 +108210,7 @@ fn native_init_call(b: &crate::object::BuiltinFn, recv: &Object) -> bool {
     // `socket.socket`'s own, runs its positional body as the call would.)
     b.name == "__init__"
         && matches!(recv, Object::Instance(i) if i.native.get().is_none()
-            && i.c_body.get() == 0
+            && !i.c_body.is_struct()
             && !i.cls_raw().flags.is_exception)
 }
 
@@ -112256,7 +112272,7 @@ fn inst_dict_attr(
 /// [`inst_dict_attr`] once the name is `__dict__`.
 #[inline(never)]
 fn inst_dict_attr_named(code: &CodeObject, inst: &PyInstance, pc: usize) -> Option<Object> {
-    if inst.native.get().is_some() || inst.c_body.get() != 0 {
+    if inst.native.get().is_some() || inst.c_body.is_struct() {
         return None;
     }
     let cls = inst.cls_raw();
@@ -121289,11 +121305,9 @@ assert loop(2000) == 1999000
                 panic!("missing {name} for coverage diagnostics");
             };
             let code = function.code();
-            let id = Rc::as_ptr(function) as usize as u64;
             eprintln!(
-                "  function owners={}, maybe_tracked={}, tracked={}",
+                "  function owners={}, tracked={}",
                 Rc::strong_count(function),
-                gc_trace::maybe_tracked(id),
                 gc_trace::is_tracked(&Object::Function(function.clone()))
             );
             if *name == "default_predicate" {

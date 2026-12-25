@@ -387,8 +387,9 @@ pub(crate) enum Probe {
 }
 
 /// The attribute `name` of `o`, for the C API's probes: that `o` has none is
-/// an answer, for which no exception is made.
-fn probe_attr(o: *mut PyObject, name: &Object) -> Probe {
+/// an answer, for which no exception is made. For one that only asks
+/// `whether` there is one, what is found is null.
+fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
     let Object::Str(key) = name else {
         return Probe::Unknown;
     };
@@ -403,19 +404,34 @@ fn probe_attr(o: *mut PyObject, name: &Object) -> Probe {
     if matches!(obj, Object::Foreign(_)) && own_getattro(o).is_some() {
         return Probe::Unknown;
     }
-    if let Some(found) = weavepy_vm::Interpreter::optional_attr_quick(&obj, name) {
-        return match found {
-            Some(v) => Probe::Found(crate::object::into_owned(v)),
-            None => Probe::Missing,
-        };
+    let hand = |v: Object| {
+        Probe::Found(if whether {
+            ptr::null_mut()
+        } else {
+            crate::object::into_owned(v)
+        })
+    };
+    if whether {
+        match weavepy_vm::Interpreter::has_attr_quick(&obj, name) {
+            Some(true) => return Probe::Found(ptr::null_mut()),
+            Some(false) => return Probe::Missing,
+            None => {}
+        }
+    } else if let Some(found) = weavepy_vm::Interpreter::optional_attr_quick(&obj, name) {
+        return found.map_or(Probe::Missing, hand);
     }
     if let Some(v) = attr_of_namespace(&obj, key) {
-        return Probe::Found(crate::object::into_owned(v));
+        return hand(v);
     }
     match crate::interp::ensure_active(|| {
-        crate::interp::with_interp_mut(|interp| interp.optional_attr(&obj, key))
+        crate::interp::with_interp_mut(|interp| {
+            if whether {
+                return Ok(interp.has_attr(&obj, name)?.then_some(Object::None));
+            }
+            interp.optional_attr(&obj, key)
+        })
     }) {
-        Some(Ok(Some(v))) => Probe::Found(crate::object::into_owned(v)),
+        Some(Ok(Some(v))) => hand(v),
         Some(Ok(None)) => Probe::Missing,
         Some(Err(e)) => {
             crate::errors::set_pending_from_runtime(e);
@@ -433,7 +449,7 @@ pub(crate) unsafe fn probe_attr_named(o: *mut PyObject, name: *mut PyObject) -> 
     if name.is_null() {
         return Probe::Unknown;
     }
-    probe_attr(o, &unsafe { crate::object::clone_object(name) })
+    probe_attr(o, &unsafe { crate::object::clone_object(name) }, false)
 }
 
 /// [`probe_attr`] of a name that C holds as text.
@@ -445,9 +461,29 @@ pub(crate) unsafe fn probe_attr_text(o: *mut PyObject, name: *const c_char) -> P
         return Probe::Unknown;
     }
     match unsafe { CStr::from_ptr(name) }.to_str() {
-        Ok(name) => probe_attr(o, &Object::from_str(name)),
+        Ok(name) => probe_attr(o, &Object::from_str(name), false),
         Err(_) => Probe::Unknown,
     }
+}
+
+/// Whether `o` has the attribute `name`: `Err` where that has to be read off
+/// the attribute itself, `Ok(-1)` with an exception set.
+fn has_attr(o: *mut PyObject, name: Object) -> Result<c_int, ()> {
+    match probe_attr(o, &name, true) {
+        Probe::Found(_) => Ok(1),
+        Probe::Missing => Ok(0),
+        Probe::Raised => Ok(-1),
+        Probe::Unknown => Err(()),
+    }
+}
+
+/// [`has_attr`] for the functions that swallow the exception.
+fn has_attr_quietly(o: *mut PyObject, name: Object) -> Option<c_int> {
+    let r = has_attr(o, name).ok()?;
+    if r < 0 {
+        crate::errors::clear_thread_local();
+    }
+    Some(r.max(0))
 }
 
 type GetAttrO = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
@@ -892,17 +928,11 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject) -> c_int {
-    match unsafe { probe_attr_named(o, attr) } {
-        Probe::Found(v) => {
-            unsafe { crate::object::Py_DecRef(v) };
-            return 1;
+    if !attr.is_null() {
+        let name = unsafe { crate::object::clone_object(attr) };
+        if let Some(r) = has_attr_quietly(o, name) {
+            return r;
         }
-        Probe::Missing => return 0,
-        Probe::Raised => {
-            crate::errors::clear_thread_local();
-            return 0;
-        }
-        Probe::Unknown => {}
     }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if p.is_null() {
@@ -922,14 +952,10 @@ pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject)
 /// for the names in a `from … import …`.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut PyObject) -> c_int {
-    match unsafe { probe_attr_named(o, attr) } {
-        Probe::Found(v) => {
-            unsafe { crate::object::Py_DecRef(v) };
-            return 1;
+    if !attr.is_null() {
+        if let Ok(r) = has_attr(o, unsafe { crate::object::clone_object(attr) }) {
+            return r;
         }
-        Probe::Missing => return 0,
-        Probe::Raised => return -1,
-        Probe::Unknown => {}
     }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if !p.is_null() {
@@ -949,17 +975,12 @@ pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrString(o: *mut PyObject, attr: *const c_char) -> c_int {
-    match unsafe { probe_attr_text(o, attr) } {
-        Probe::Found(v) => {
-            unsafe { crate::object::Py_DecRef(v) };
-            return 1;
+    if !attr.is_null() {
+        if let Ok(name) = unsafe { CStr::from_ptr(attr) }.to_str() {
+            if let Some(r) = has_attr_quietly(o, Object::from_str(name)) {
+                return r;
+            }
         }
-        Probe::Missing => return 0,
-        Probe::Raised => {
-            crate::errors::clear_thread_local();
-            return 0;
-        }
-        Probe::Unknown => {}
     }
     let p = unsafe { PyObject_GetAttrString(o, attr) };
     if p.is_null() {

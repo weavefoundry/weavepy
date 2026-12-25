@@ -708,6 +708,189 @@ for i in range(200):
     assert a == [True, True, False, True, False, True] and b[1:4] == [-1, 0, -2.5] and b[0].item() == -1.5
 ";
 
+/// An object of a Python class that C was given stays what it was: its
+/// attributes, its slots, its class and its end are as before.
+const OBJECTS_THAT_C_HAS_SEEN: &str = "
+import copy, gc, weakref
+log = []
+class Plain:
+    shared = 'class'
+    def __init__(self, a=1):
+        self.a = a
+    def method(self): return self.a
+    @property
+    def twice(self): return self.a * 2
+    @twice.setter
+    def twice(self, v): self.a = v / 2
+class Slots:
+    __slots__ = ('x', 'y')
+    def __init__(self): self.x = 1
+class Drop:
+    def __init__(self, n): self.n = n
+    def __del__(self): log.append(self.n)
+class Hooked:
+    def __getattr__(self, name):
+        if name.startswith('_'): raise AttributeError(name)
+        return name.upper()
+    def __setattr__(self, name, value): self.__dict__[name] = [value]
+class Lists(list): pass
+class Dicts(dict): pass
+class Ints(int): pass
+class Fault(ValueError):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.extra = 1
+class Truthy:
+    def __init__(self): self.n = 0
+    def __bool__(self): return self.n > 0
+    def __eq__(self, o): return isinstance(o, Truthy) and o.n == self.n
+    def __hash__(self): return self.n
+def cross(o):
+    m.same(o)
+    return o
+def everything(make, crossed):
+    '''What a run of ordinary operations finds, of an object C has seen or not.'''
+    see = cross if crossed else (lambda o: o)
+    out = []
+    o = see(make())
+    for i in range(3):
+        o.a = i
+        out.append(o.a)
+        o.b = [i]
+        o.c = o.b
+        out.append(sorted(vars(o)))
+        del o.b
+        out.append((hasattr(o, 'b'), getattr(o, 'b', None), o.__class__ is type(o), 'c' in o.__dict__))
+        see(o)
+    setattr(o, 'z', 5)
+    out.append((o.z, getattr(o, 'z'), len(o.__dict__)))
+    d = {'a': 7, 'k': 8}
+    o.__dict__ = d
+    o.new = 1
+    out.append((d.get('new'), o.k, o.__dict__ is d))
+    see(o)
+    o.__dict__['late'] = 2
+    out.append(o.late)
+    twin = copy.copy(o)
+    see(twin).late = 3
+    out.append((o.late, twin.late, twin.__class__ is type(o)))
+    return repr(out)
+def pairs():
+    for make in (Plain, Hooked, lambda: Lists([1]), lambda: Dicts(q=1), lambda: Ints(4), lambda: Fault('f', 2)):
+        for i in range(60):
+            assert everything(make, True) == everything(make, False), make
+def stores(o, n):
+    for i in range(n):
+        o.a = i
+        o.a += 1
+        o.twice = o.a * 2
+        if o.a != i + 1 or o.method() != i + 1 or o.twice != 2 * i + 2 or o.shared != 'class' or o.__class__ is not Plain:
+            return i
+    return n
+def grows(make, crossed):
+    '''Attributes added one after another, in the class's order and out of it.'''
+    out = []
+    for i in range(300):
+        o = make()
+        if crossed: m.same(o)
+        o.p = i
+        o.q = [i]
+        if i % 3: o.r = o.q
+        o.s = i
+        out.append((o.a, o.p, o.q, o.s, getattr(o, 'r', None) is o.q, list(o.__dict__)))
+    return out
+class Grown(Plain): pass
+def slots():
+    for i in range(300):
+        o = cross(Slots())
+        o.y = [i]
+        assert o.x == 1 and o.y == [i] and not hasattr(o, '__dict__')
+        del o.x
+        try: o.x
+        except AttributeError: pass
+        else: assert 0
+        o.x = o
+        assert o.x is o
+        o.x = None
+def truths():
+    o, p = cross(Truthy()), Truthy()
+    for i in range(300):
+        o.n = i % 2
+        p.n = 1
+        assert bool(o) == (i % 2 == 1) and (o == p) == (i % 2 == 1) and hash(o) == i % 2 and (not o) == (i % 2 == 0)
+def dies():
+    for i in range(300):
+        o = cross(Drop(i))
+        w = weakref.ref(o)
+        o.n = i
+        assert w() is o
+        o = None
+        assert log == [i] and w() is None, (i, log)
+        del log[:]
+        o = Drop([i])
+        m.keep(o)
+        o.n = -i
+        o = None
+        assert log == []
+        m.keep()
+        assert log == [-i], (i, log)
+        del log[:]
+def cycles():
+    refs = []
+    for i in range(50):
+        o = cross(Plain())
+        o.me = o
+        refs.append(weakref.ref(o))
+    del o
+    gc.collect()
+    assert [r() for r in refs] == [None] * 50
+def faults():
+    for i in range(300):
+        e = cross(Fault('a', i))
+        e.extra = [i]
+        e.args = (i,)
+        assert e.args == (i,) and m.same(e)[0].args == (i,) and e.extra == [i]
+        try: raise e from KeyError(i)
+        except Fault as f: assert f is e and f.__cause__.args == (i,) and m.same(f)[0].__traceback__ is not None
+class OfBase(m.Base):
+    def __init__(self, v): self.v = v
+class OfBare(m.Bare):
+    def __init__(self, v): self.v = v
+class OfSub(OfBase): pass
+def of_c():
+    for i in range(300):
+        for make in (OfBase, OfBare, OfSub):
+            o = make(2.0)
+            if i % 3: m.same(o)
+            o.v = i
+            o.w = [i]
+            assert o.v == i and o.w == [i] and o.__class__ is make and isinstance(o, make.__mro__[-2])
+            if make is OfBare: assert o.three() == 3
+            else:
+                o.n = i
+                cross(o).n += 1
+                assert o.n == i + 1 and o.double() == 2 * i + 2 and sorted(vars(o)) == ['v', 'w']
+            del o.w
+            assert not hasattr(cross(o), 'w') and list(vars(o)) == ['v']
+def reclassed():
+    class A(Plain):
+        who = 'a'
+    class B(Plain):
+        who = 'b'
+    for i in range(300):
+        o = cross(A())
+        o.__class__ = B
+        o.t = i
+        assert o.who == 'b' and o.t == i and m.same(o)[0].__class__ is B and type(o) is B
+pairs()
+for i in range(3):
+    o = cross(Plain())
+    assert stores(o, 700) == 700 and stores(Plain(), 700) == 700
+    assert m.same(o)[0].a == 700
+assert grows(Grown, True) == grows(Grown, False)
+for f in (slots, truths, dies, cycles, faults, of_c, reclassed): f()
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -744,6 +927,7 @@ fn values_that_an_extension_builds_and_keeps() {
             CALLABLES_OF_THE_EXTENSIONS_OWN,
         ),
         ("probes_and_conversions", PROBES_AND_CONVERSIONS),
+        ("objects_that_c_has_seen", OBJECTS_THAT_C_HAS_SEEN),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

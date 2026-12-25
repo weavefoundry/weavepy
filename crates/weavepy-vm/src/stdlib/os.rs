@@ -4135,7 +4135,7 @@ pub(crate) fn fill_fresh_attrs(
     items: &mut [(&DictKey, Option<Object>)],
 ) {
     let mut filled = 0;
-    if inst.c_body.get() == 0 && !crate::gil::free_threading_enabled() {
+    if !inst.c_body.is_struct() && !crate::gil::free_threading_enabled() {
         if let Some(keys) = cls.shared_keys.get() {
             let same = |k: &DictKey, want: &DictKey| match (&k.0, &want.0) {
                 (Object::Str(a), Object::Str(b)) => {

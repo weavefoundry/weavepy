@@ -524,7 +524,7 @@ impl General<'_, '_> {
         value: &Object,
         instance: &Rc<PyInstance>,
     ) -> Result<bool, RuntimeError> {
-        if instance.native.get().is_some() || instance.c_body.get() != 0 {
+        if instance.native.get().is_some() || instance.c_body.is_struct() {
             return Ok(false);
         }
         let class = instance.cls();

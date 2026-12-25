@@ -934,7 +934,13 @@ fn mint_instance_box(
     });
     let raw = Box::into_raw(boxed) as *mut PyObject;
     register_minted(raw);
-    inst.c_body.set(raw as usize);
+    // (An ordinary object stays one: the box is only the pointer C knows it
+    // by.)
+    if inst.cls().shaped_by_c() {
+        inst.c_body.set(raw as usize);
+    } else {
+        inst.c_body.set_box(raw as usize);
+    }
     fill_exception_tail(raw, inst);
     if crate::mirror::arg_pin_active() {
         give_box_to_instance(raw, inst);

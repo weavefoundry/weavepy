@@ -209,7 +209,7 @@ pub(super) fn resolve_global(
         Object::Instance(instance)
             if Rc::ptr_eq(&instance.cls(), &builtin_types().module_)
                 && instance.native.get().is_none()
-                && instance.c_body.get() == 0 =>
+                && !instance.c_body.is_struct() =>
         {
             instance.dict.get_shared()?
         }
@@ -253,7 +253,7 @@ pub(super) fn resolve_value(
         Object::Instance(instance)
             if Rc::ptr_eq(&instance.cls(), &builtin_types().module_)
                 && instance.native.get().is_none()
-                && instance.c_body.get() == 0 =>
+                && !instance.c_body.is_struct() =>
         {
             instance.dict.get_shared()?
         }

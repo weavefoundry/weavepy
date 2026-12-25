@@ -1842,7 +1842,7 @@ impl Interpreter {
                             if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
                                 && cls.attr_version.peek() == *ver
                                 && i.native.get().is_none()
-                                && i.c_body.get() == 0
+                                && !i.c_body.is_struct()
                                 && i.attr_get_str(&name).is_none() =>
                         {
                             Some(f.clone())
@@ -10280,7 +10280,7 @@ pub(crate) fn vars_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
     if cls.forbids_dict
         || cls.flags.is_builtin
         || inst.native.get().is_some()
-        || inst.c_body.get() != 0
+        || inst.c_body.is_struct()
         || cls.native_kind.get() != 0
         || cls.is_super_proxy_type()
         || !Interpreter::default_getattribute(cls)

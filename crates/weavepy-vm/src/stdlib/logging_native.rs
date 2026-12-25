@@ -507,7 +507,7 @@ impl State {
     fn put(&self, rec: &PyInstance, values: [Object; 21]) {
         let cls = rec.cls_raw();
         let mut values = values.map(Some);
-        let filled = rec.c_body.get() == 0
+        let filled = !rec.c_body.is_struct()
             && !crate::gil::free_threading_enabled()
             && cls
                 .shared_keys

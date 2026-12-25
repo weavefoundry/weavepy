@@ -399,7 +399,7 @@ fn tee_native(args: &[Object]) -> Result<Object, RuntimeError> {
 fn tee_attrs_fresh(inst: &crate::types::PyInstance, items: &mut [(&DictKey, Option<Object>)]) {
     let cls = inst.cls_raw();
     let mut filled = 0;
-    if inst.c_body.get() == 0 && !inst.deferred.get() && !crate::gil::free_threading_enabled() {
+    if !inst.c_body.is_struct() && !inst.deferred.get() && !crate::gil::free_threading_enabled() {
         if let Some(keys) = cls.shared_keys.get() {
             let same = |k: &DictKey, want: &DictKey| match (&k.0, &want.0) {
                 (Object::Str(a), Object::Str(b)) => {

@@ -545,6 +545,63 @@ static PyTypeObject Link_Type = {
     .tp_methods = link_methods,
 };
 
+/* ---- Types that Python subclasses ---- */
+
+typedef struct {
+    PyObject_HEAD
+    int n;
+} Base;
+
+static PyMemberDef base_members[] = {
+    {"n", Py_T_INT, offsetof(Base, n), 0, NULL},
+    {NULL},
+};
+
+static PyObject *
+base_double(PyObject *self, PyObject *unused)
+{
+    return PyLong_FromLong(2L * ((Base *)self)->n);
+}
+
+static PyMethodDef base_methods[] = {
+    {"double", base_double, METH_NOARGS, NULL},
+    {NULL},
+};
+
+static PyTypeObject Base_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Base",
+    .tp_basicsize = sizeof(Base),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_members = base_members,
+    .tp_methods = base_methods,
+};
+
+/* One made from a spec, with nothing in its instances. */
+static PyObject *
+bare_len(PyObject *self, PyObject *unused)
+{
+    return PyLong_FromLong(3);
+}
+
+static PyMethodDef bare_methods[] = {
+    {"three", bare_len, METH_NOARGS, NULL},
+    {NULL},
+};
+
+static PyType_Slot bare_slots[] = {
+    {Py_tp_methods, bare_methods},
+    {0, NULL},
+};
+
+static PyType_Spec bare_spec = {
+    .name = "_values.Bare",
+    .basicsize = sizeof(PyObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .slots = bare_slots,
+};
+
 /* ---- Containers ---- */
 
 static PyObject *
@@ -1027,7 +1084,8 @@ PyInit__values(void)
 {
     if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
-        PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0) {
+        PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
+        PyType_Ready(&Base_Type) < 0) {
         return NULL;
     }
     num_kind_object = PyObject_CallOneArg((PyObject *)&Kind_Type, (PyObject *)&Num_Type);
@@ -1040,7 +1098,9 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Kind", (PyObject *)&Kind_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||
-                      PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0)) {
+                      PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
+                      PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);
     }
     return m;

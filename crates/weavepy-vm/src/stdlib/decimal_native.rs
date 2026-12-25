@@ -2484,7 +2484,7 @@ impl State {
     /// instance, with nothing watching its dictionary.
     fn ctx_storable(ctx: &PyInstance) -> bool {
         ctx.native.get().is_none()
-            && ctx.c_body.get() == 0
+            && !ctx.c_body.is_struct()
             && !crate::object::exotic_str_keys_possible()
             && !crate::capi_watchers::dicts_active()
     }

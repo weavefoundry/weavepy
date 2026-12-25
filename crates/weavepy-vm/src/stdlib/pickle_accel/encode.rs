@@ -1110,7 +1110,7 @@ impl Encoder<'_> {
         instance: &Rc<PyInstance>,
         depth: usize,
     ) -> Option<()> {
-        if instance.native.get().is_some() || instance.c_body.get() != 0 {
+        if instance.native.get().is_some() || instance.c_body.is_struct() {
             return None;
         }
         let class = instance.cls();
