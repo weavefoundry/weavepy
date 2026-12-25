@@ -96,13 +96,13 @@ pub(crate) unsafe fn index_to_builtin_int(o: *mut PyObject) -> Option<Object> {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromLong(v: i64) -> *mut PyObject {
-    crate::object::into_owned(Object::Int(v))
+    crate::mirror::int_out(v)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: u64) -> *mut PyObject {
     if v <= i64::MAX as u64 {
-        crate::object::into_owned(Object::Int(v as i64))
+        crate::mirror::int_out(v as i64)
     } else {
         crate::object::into_owned(Object::Long(Rc::new(BigInt::from(v))))
     }
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: u64) -> *mut PyObject {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> *mut PyObject {
-    crate::object::into_owned(Object::Int(v))
+    crate::mirror::int_out(v)
 }
 
 #[no_mangle]
@@ -120,13 +120,13 @@ pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> *mut PyObject {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromSsize_t(v: isize) -> *mut PyObject {
-    crate::object::into_owned(Object::Int(v as i64))
+    crate::mirror::int_out(v as i64)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromSize_t(v: usize) -> *mut PyObject {
     if v <= i64::MAX as usize {
-        crate::object::into_owned(Object::Int(v as i64))
+        crate::mirror::int_out(v as i64)
     } else {
         crate::object::into_owned(Object::Long(Rc::new(BigInt::from(v as u64))))
     }
@@ -161,7 +161,7 @@ pub(crate) fn float_to_int_object(v: f64) -> *mut PyObject {
     // power of two to avoid an out-of-range `as i64` cast.
     const TWO63: f64 = 9_223_372_036_854_775_808.0; // 2^63
     if (-TWO63..TWO63).contains(&t) {
-        crate::object::into_owned(Object::Int(t as i64))
+        crate::mirror::int_out(t as i64)
     } else {
         use num_traits::FromPrimitive;
         match BigInt::from_f64(t) {
@@ -335,7 +335,7 @@ pub unsafe extern "C" fn PyLong_FromString(
                 big = -big;
             }
             if let Some(small) = big.to_i64() {
-                crate::object::into_owned(Object::Int(small))
+                crate::mirror::int_out(small)
             } else {
                 crate::object::into_owned(Object::Long(Rc::new(big)))
             }
@@ -675,7 +675,7 @@ pub unsafe extern "C" fn _PyLong_FromByteArray(
         BigInt::from_bytes_le(num_bigint::Sign::Plus, &slice)
     };
     match big.to_i64() {
-        Some(small) => crate::object::into_owned(Object::Int(small)),
+        Some(small) => crate::mirror::int_out(small),
         None => crate::object::into_owned(Object::Long(Rc::new(big))),
     }
 }
@@ -692,7 +692,7 @@ pub unsafe extern "C" fn PyLong_AsVoidPtr(o: *mut PyObject) -> *mut std::ffi::c_
 /// of the pointer.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromVoidPtr(p: *const std::ffi::c_void) -> *mut PyObject {
-    crate::object::into_owned(Object::Int(p as usize as i64))
+    crate::mirror::int_out(p as usize as i64)
 }
 
 /// `PyLong_GetInfo` — opaque "structseq" describing the int

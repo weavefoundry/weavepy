@@ -8,7 +8,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use weavepy_vm::shared_value::{SharedSlice, SharedStr, ThinArc, WeakSlice, WeakStr};
+use weavepy_vm::shared_value::{SharedSlice, SharedStr, ThinArc, WeakSlice};
 use weavepy_vm::sync::Rc;
 
 use weavepy_vm::object::Object;
@@ -24,9 +24,7 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> *mut PyObject
     if s.is_null() {
         return ptr::null_mut();
     }
-    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
-    let str_val = std::str::from_utf8(bytes).unwrap_or("");
-    crate::object::into_owned(Object::from_str(str_val))
+    text_of(unsafe { CStr::from_ptr(s) }.to_bytes())
 }
 
 #[no_mangle]
@@ -43,12 +41,16 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(
     } else {
         unsafe { std::slice::from_raw_parts(s as *const u8, len) }
     };
-    match std::str::from_utf8(slice) {
-        Ok(str_val) => crate::object::into_owned(Object::from_str(str_val)),
-        // CPython decodes strictly (`PyUnicode_DecodeUTF8Stateful(u, size,
-        // NULL, NULL)`) and raises `UnicodeDecodeError` on malformed input —
-        // don't silently swallow it into an empty string.
-        Err(_) => decode_capi(slice, "utf-8", "strict"),
+    text_of(slice)
+}
+
+/// The string of the UTF-8 `text`. CPython decodes strictly
+/// (`PyUnicode_DecodeUTF8Stateful(u, size, NULL, NULL)`) and raises
+/// `UnicodeDecodeError` on malformed input.
+fn text_of(text: &[u8]) -> *mut PyObject {
+    match crate::texts::utf8(text) {
+        Some(text) => crate::texts::make(text),
+        None => decode_capi(text, "utf-8", "strict"),
     }
 }
 
@@ -75,49 +77,28 @@ unsafe fn cstr_or(p: *const c_char, default: &str) -> std::borrow::Cow<'_, str> 
     }
 }
 
-// Cache of NUL-terminated copies so that `PyUnicode_AsUTF8` (and
-// `PyBytes_AsString` on a value-crossed bytes) returns a stable pointer.
-// CPython caches the UTF-8 representation on the str object itself and
-// frees it with the object; we approximate with a process-global table
+// Cache of NUL-terminated copies so that `PyBytes_AsString` on a
+// value-crossed bytes returns a stable pointer: a process-global table
 // keyed by the VM `Rc`'s data pointer, holding a `Weak` liveness handle.
+// (A string's own text ends with a NUL: `SharedStr::as_c_text`.)
 //
 // Process-global (RFC 0047, wave 5): C extensions retain the returned
-// `char*` beyond the calling thread's lifetime (numpy stashes dtype/field
-// names in statics), so a per-thread pin list would dangle every pointer
-// minted on a `threading.Thread` when that thread exits. The extension's
-// C reference keeps the box prefix's `Rc` clone — and so the entry —
-// alive, exactly CPython's "valid while the object lives" contract.
+// `char*` beyond the calling thread's lifetime, so a per-thread pin list
+// would dangle every pointer minted on a `threading.Thread` when that
+// thread exits.
 //
-// Bounded (RFC 0076 WS3): the previous design pinned a *fresh copy per
-// call* forever — Pillow's default-font leak test marshals the same
-// ~10 KB text through `PyArg_ParseTuple("s#")` every `draw.text` call
-// and grew ~60 KB/iteration, blowing its 1 MB RSS ceiling. Entries now
-// dedupe by `Rc` identity, and once the table holds more than
-// [`UTF8_CACHE_BYTE_HWM`] payload bytes an insert first sweeps entries
-// whose string has died (CPython would have freed those buffers with
-// the object).
-static UTF8_CACHE: std::sync::Mutex<Option<CStrCache>> = std::sync::Mutex::new(None);
+// Bounded (RFC 0076 WS3): entries dedupe by `Rc` identity, and once the
+// table holds more than [`CSTR_CACHE_BYTE_HWM`] payload bytes an insert
+// first sweeps entries whose value has died (CPython would have freed
+// those buffers with the object).
+static CSTR_CACHE: std::sync::Mutex<Option<CStrCache>> = std::sync::Mutex::new(None);
 
-/// Sweep threshold for [`UTF8_CACHE`] payload bytes.
-const UTF8_CACHE_BYTE_HWM: usize = 512 * 1024;
-
-/// Liveness handle for one cached buffer: the owning VM allocation.
-enum CStrOwner {
-    Str(WeakStr),
-    Bytes(WeakSlice<u8>),
-}
-
-impl CStrOwner {
-    fn alive(&self) -> bool {
-        match self {
-            CStrOwner::Str(w) => w.strong_count() > 0,
-            CStrOwner::Bytes(w) => w.strong_count() > 0,
-        }
-    }
-}
+/// Sweep threshold for [`CSTR_CACHE`] payload bytes.
+const CSTR_CACHE_BYTE_HWM: usize = 512 * 1024;
 
 struct CStrEntry {
-    owner: CStrOwner,
+    /// Liveness handle: the owning VM allocation.
+    owner: WeakSlice<u8>,
     buf: Box<[u8]>,
 }
 
@@ -135,7 +116,7 @@ impl CStrCache {
     fn sweep(&mut self) {
         let bytes = &mut self.bytes;
         self.map.retain(|_, e| {
-            if e.owner.alive() {
+            if e.owner.strong_count() > 0 {
                 true
             } else {
                 *bytes -= e.buf.len();
@@ -144,29 +125,15 @@ impl CStrCache {
         });
     }
 
-    fn get_or_insert(&mut self, key: usize, data: &[u8], owner: CStrOwner) -> *const c_char {
+    fn get_or_insert(&mut self, key: usize, data: &[u8], owner: WeakSlice<u8>) -> *const c_char {
         if let Some(e) = self.map.get(&key) {
-            if e.owner.alive() {
+            if e.owner.strong_count() > 0 {
                 return e.buf.as_ptr() as *const c_char;
             }
         }
         let nbytes = data.len() + 1;
-        if crate::mirror::pin_trace_enabled() && nbytes > 4096 {
-            eprintln!(
-                "[utf8] insert {nbytes}B total={} entries={}",
-                self.bytes,
-                self.map.len()
-            );
-        }
-        if self.bytes + nbytes > UTF8_CACHE_BYTE_HWM {
+        if self.bytes + nbytes > CSTR_CACHE_BYTE_HWM {
             self.sweep();
-            if crate::mirror::pin_trace_enabled() {
-                eprintln!(
-                    "[utf8] post-sweep total={} entries={}",
-                    self.bytes,
-                    self.map.len()
-                );
-            }
         }
         let mut bytes: Vec<u8> = data.to_vec();
         bytes.push(0);
@@ -180,35 +147,16 @@ impl CStrCache {
     }
 }
 
-/// The canonical NUL-terminated UTF-8 buffer for `s`, valid while the
-/// string is alive. On a poisoned lock, leak a copy instead — never hand
-/// back a pointer that dies with `s` at the end of the caller's scope.
-fn cache_cstr(s: &SharedStr) -> *const c_char {
-    let key = SharedStr::as_ptr(s) as *const u8 as usize;
-    match UTF8_CACHE.lock() {
-        Ok(mut g) => g.get_or_insert_with(CStrCache::default).get_or_insert(
-            key,
-            s.as_bytes(),
-            CStrOwner::Str(SharedStr::downgrade(s)),
-        ),
-        Err(_) => {
-            let mut bytes: Vec<u8> = s.as_bytes().to_vec();
-            bytes.push(0);
-            Box::leak(bytes.into_boxed_slice()).as_ptr() as *const c_char
-        }
-    }
-}
-
-/// [`cache_cstr`]'s bytes twin (the `PyBytes_AsString` value-crossing
-/// path).
+/// The canonical NUL-terminated copy of `b`, valid while `b` is alive. On a
+/// poisoned lock, leak a copy instead: never hand back a pointer that dies
+/// with `b` at the end of the caller's scope.
 fn cache_bytes_cstr(b: &SharedSlice<u8>) -> *const c_char {
     let key = ThinArc::as_ptr(b) as *const u8 as usize;
-    match UTF8_CACHE.lock() {
-        Ok(mut g) => g.get_or_insert_with(CStrCache::default).get_or_insert(
-            key,
-            b,
-            CStrOwner::Bytes(ThinArc::downgrade(b)),
-        ),
+    match CSTR_CACHE.lock() {
+        Ok(mut g) => {
+            g.get_or_insert_with(CStrCache::default)
+                .get_or_insert(key, b, ThinArc::downgrade(b))
+        }
         Err(_) => {
             let mut bytes: Vec<u8> = b.to_vec();
             bytes.push(0);
@@ -239,11 +187,34 @@ fn set_wstr_surrogate_error(cps: &[u32]) {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_AsUTF8(o: *mut PyObject) -> *const c_char {
+    unsafe { PyUnicode_AsUTF8AndSize(o, ptr::null_mut()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
+    o: *mut PyObject,
+    size: *mut PySsizeT,
+) -> *const c_char {
+    // (The length is the text's own: a str with embedded NULs isn't cut at
+    // the first of them.)
+    let give = |s: &SharedStr| {
+        if !size.is_null() {
+            unsafe { *size = s.len() as PySsizeT };
+        }
+        SharedStr::as_c_text(s)
+    };
+    if let Some(Object::Str(s)) = unsafe { crate::peek::value_of(o) } {
+        return give(s);
+    }
     if o.is_null() {
         return ptr::null();
     }
     match unsafe { crate::object::clone_object_value(o) } {
-        Object::Str(s) => cache_cstr(&s),
+        Object::Str(s) => {
+            let p = give(&s);
+            keep_text(s);
+            p
+        }
         Object::WStr(cps) => {
             set_wstr_surrogate_error(&cps);
             ptr::null()
@@ -255,34 +226,26 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8(o: *mut PyObject) -> *const c_char {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
-    o: *mut PyObject,
-    size: *mut PySsizeT,
-) -> *const c_char {
-    if o.is_null() {
-        return ptr::null();
+/// Texts read out of a C body for `PyUnicode_AsUTF8`, which nothing else
+/// has: the newest ones, oldest first, and their size.
+static KEPT_TEXTS: std::sync::Mutex<(std::collections::VecDeque<SharedStr>, usize)> =
+    std::sync::Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// Keep `s`, whose text C has been given, if this is its last owner.
+fn keep_text(s: SharedStr) {
+    if SharedStr::strong_count(&s) > 1 {
+        return;
     }
-    // Resolve the VM string directly (not via `PyUnicode_AsUTF8` +
-    // `strlen`): CPython reports the *true* UTF-8 byte length, and a str
-    // with embedded NULs ("31337 \x00 1337" through pandas' ujson `s#`
-    // argument parsing) must not be silently truncated at the first NUL.
-    match unsafe { crate::object::clone_object_value(o) } {
-        Object::Str(s) => {
-            let n = s.len();
-            let p = cache_cstr(&s);
-            if !size.is_null() {
-                unsafe { *size = n as PySsizeT };
-            }
-            p
-        }
-        Object::WStr(cps) => {
-            set_wstr_surrogate_error(&cps);
-            ptr::null()
-        }
-        _ => {
-            crate::errors::set_type_error("expected str");
-            ptr::null()
+    let Ok(mut g) = KEPT_TEXTS.lock() else {
+        std::mem::forget(s);
+        return;
+    };
+    let (texts, bytes) = &mut *g;
+    *bytes += s.len();
+    texts.push_back(s);
+    while *bytes > CSTR_CACHE_BYTE_HWM && texts.len() > 1 {
+        if let Some(old) = texts.pop_front() {
+            *bytes -= old.len();
         }
     }
 }
@@ -308,7 +271,7 @@ pub unsafe extern "C" fn PyUnicode_GetLength(o: *mut PyObject) -> PySsizeT {
     }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::Str(s) => {
-            let n = s.chars().count() as PySsizeT;
+            let n = SharedStr::char_count(&s) as PySsizeT;
             if env_flag!("WEAVEPY_TRACE_UCS4") {
                 eprintln!("[UCS4] GetLength({o:p}) = {n} value={s:?}");
             }
@@ -329,6 +292,18 @@ pub unsafe extern "C" fn PyUnicode_Concat(a: *mut PyObject, b: *mut PyObject) ->
     if a.is_null() || b.is_null() {
         return ptr::null_mut();
     }
+    if let (Some(Object::Str(sa)), Some(Object::Str(sb))) =
+        unsafe { (crate::peek::value_of(a), crate::peek::value_of(b)) }
+    {
+        let mut room = [0u8; 48];
+        let (n, len) = (sa.len(), sa.len() + sb.len());
+        if len <= room.len() {
+            room[..n].copy_from_slice(sa.as_bytes());
+            room[n..len].copy_from_slice(sb.as_bytes());
+            // SAFETY: two strings' bytes, one after the other.
+            return crate::texts::make(unsafe { std::str::from_utf8_unchecked(&room[..len]) });
+        }
+    }
     let (sa, sb) = match (unsafe { crate::object::clone_object_value(a) }, unsafe {
         crate::object::clone_object_value(b)
     }) {
@@ -341,7 +316,7 @@ pub unsafe extern "C" fn PyUnicode_Concat(a: *mut PyObject, b: *mut PyObject) ->
     let mut combined = String::with_capacity(sa.len() + sb.len());
     combined.push_str(&sa);
     combined.push_str(&sb);
-    crate::object::into_owned(Object::from_str(combined))
+    crate::texts::make(&combined)
 }
 
 #[no_mangle]
@@ -639,7 +614,7 @@ pub unsafe extern "C" fn PyUnicode_FromOrdinal(ord: c_int) -> *mut PyObject {
         Some(c) => {
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            crate::object::into_owned(Object::from_str(s))
+            crate::texts::make(s)
         }
         None => {
             crate::errors::set_value_error("ordinal out of range for chr()");
@@ -723,7 +698,7 @@ pub unsafe extern "C" fn PyUnicode_DecodeLatin1(
     for &b in slice {
         out.push(b as char);
     }
-    crate::object::into_owned(Object::from_str(out))
+    crate::texts::make(&out)
 }
 
 /// `(s, size)` as a byte slice (`None`: a NULL pointer with a nonzero
@@ -931,7 +906,7 @@ pub extern "C" fn PyUnicode_GetDefaultEncoding() -> *const c_char {
 /// `wchar_t` is 16 bits), or NULL-and-`TypeError` for anything else.
 unsafe fn wide_units(o: *mut PyObject) -> Option<Vec<libc::wchar_t>> {
     if o.is_null() {
-        crate::errors::set_type_error("bad argument to internal function");
+        unsafe { crate::errors::PyErr_BadInternalCall() };
         return None;
     }
     let obj = unsafe { crate::object::clone_object_value(o) };
@@ -1195,11 +1170,15 @@ pub unsafe extern "C" fn PyUnicode_Substring(
         Object::Str(s) => {
             let start = start.max(0) as usize;
             let end = end.max(0) as usize;
+            if s.is_ascii() {
+                let end = end.min(s.len());
+                return crate::texts::make(&s[start.min(end)..end]);
+            }
             let total = s.chars().count();
             let end = end.min(total);
             let start = start.min(end);
             let collected: String = s.chars().skip(start).take(end - start).collect();
-            crate::object::into_owned(Object::from_str(collected))
+            crate::texts::make(&collected)
         }
         _ => {
             crate::errors::set_type_error("PyUnicode_Substring: expected str");
@@ -1542,7 +1521,7 @@ pub unsafe extern "C" fn PyUnicode_FindChar(
         Some(c) => c.to_string(),
         None => return -1,
     };
-    let needle_o = crate::object::into_owned(Object::from_str(needle));
+    let needle_o = crate::texts::make(&needle);
     let r = unsafe { PyUnicode_Find(haystack, needle_o, start, end, direction) };
     unsafe { crate::object::Py_DecRef(needle_o) };
     r
@@ -1723,7 +1702,7 @@ pub unsafe extern "C" fn PyUnicode_Join(
             }
         }
     }
-    crate::object::into_owned(Object::from_str(items.join(&sep_str)))
+    crate::texts::make(&items.join(&sep_str))
 }
 
 #[no_mangle]
@@ -1754,7 +1733,7 @@ pub unsafe extern "C" fn PyUnicode_Replace(
     } else {
         max_count as usize
     };
-    crate::object::into_owned(Object::from_str(s_str.replacen(&n_str, &r_str, count)))
+    crate::texts::make(&s_str.replacen(&n_str, &r_str, count))
 }
 
 #[no_mangle]
@@ -1781,7 +1760,7 @@ pub unsafe extern "C" fn PyUnicode_FromKindAndData(
     // honoring `kind` is required to avoid truncating multi-char strings.
     let len = size.max(0) as usize;
     if buffer.is_null() || len == 0 {
-        return crate::object::into_owned(Object::from_str(String::new()));
+        return crate::texts::make("");
     }
     let mut s = String::with_capacity(len);
     match kind {
@@ -1809,7 +1788,7 @@ pub unsafe extern "C" fn PyUnicode_FromKindAndData(
             }
         }
     }
-    crate::object::into_owned(Object::from_str(s))
+    crate::texts::make(&s)
 }
 
 /// `PyUnicode_DecodeFSDefault` / `PyUnicode_EncodeFSDefault` —
@@ -2047,52 +2026,42 @@ mod cache_ownership_tests {
     use super::*;
 
     #[test]
+    fn a_text_is_followed_by_a_nul() {
+        for n in 0..40 {
+            let mut text = SharedStr::from("x".repeat(n).as_str());
+            for _ in 0..2 {
+                // SAFETY: the string lives, and its text ends with a NUL.
+                let c = unsafe { CStr::from_ptr(SharedStr::as_c_text(&text)) };
+                assert_eq!(c.to_bytes(), text.as_bytes());
+                assert!(SharedStr::try_append(&mut text, "日本") || n == 0 || n == 1);
+            }
+        }
+    }
+
+    #[test]
     fn exported_buffers_survive_shared_owners_without_retaining_values() {
         let mut cache = CStrCache::default();
-        let text = SharedStr::from("retained 日本語 🧶");
         let bytes = SharedSlice::from(&[0_u8, 1, 127, 255]);
-        let text_key = text.as_ptr() as usize;
-        let bytes_key = bytes.as_ptr() as usize;
-        let text_ptr = cache.get_or_insert(
-            text_key,
-            text.as_bytes(),
-            CStrOwner::Str(SharedStr::downgrade(&text)),
-        );
-        let bytes_ptr = cache.get_or_insert(
-            bytes_key,
-            &bytes,
-            CStrOwner::Bytes(ThinArc::downgrade(&bytes)),
-        );
-        assert_eq!(SharedStr::strong_count(&text), 1);
+        let key = bytes.as_ptr() as usize;
+        let p = cache.get_or_insert(key, &bytes, ThinArc::downgrade(&bytes));
         assert_eq!(ThinArc::strong_count(&bytes), 1);
-        let text_clone = text.clone();
-        let bytes_clone = bytes.clone();
-        drop(text);
+        let other = bytes.clone();
         drop(bytes);
         cache.sweep();
-        assert_eq!(cache.map.len(), 2);
-        // SAFETY: both values remain strongly owned. Sweeping preserves their
-        // buffers, which contain the original bytes followed by a NUL byte.
+        assert_eq!(cache.map.len(), 1);
+        // SAFETY: the value remains strongly owned. Sweeping preserves its
+        // buffer, which holds the original bytes followed by a NUL byte.
         unsafe {
-            assert_eq!(CStr::from_ptr(text_ptr).to_bytes(), text_clone.as_bytes());
             assert_eq!(
-                std::slice::from_raw_parts(bytes_ptr.cast::<u8>(), bytes_clone.len() + 1),
+                std::slice::from_raw_parts(p.cast::<u8>(), other.len() + 1),
                 &[0, 1, 127, 255, 0],
             );
         }
         assert_eq!(
-            cache.get_or_insert(
-                text_key,
-                text_clone.as_bytes(),
-                CStrOwner::Str(SharedStr::downgrade(&text_clone)),
-            ),
-            text_ptr,
+            cache.get_or_insert(key, &other, ThinArc::downgrade(&other)),
+            p
         );
-        drop(text_clone);
-        cache.sweep();
-        assert_eq!(cache.map.len(), 1);
-        assert_eq!(cache.bytes, 5);
-        drop(bytes_clone);
+        drop(other);
         cache.sweep();
         assert!(cache.map.is_empty());
         assert_eq!(cache.bytes, 0);

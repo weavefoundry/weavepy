@@ -229,6 +229,9 @@ pub struct MirrorPrefix {
     /// A small magic so debugging tools (and assertions) can recognise
     /// a mirror prefix.
     pub magic: u64,
+    /// Where a **list** mirror stands in [`crate::kept`]'s row; zero for one
+    /// that doesn't.
+    pub(crate) row: u32,
     /// True iff this mirror is a faithful, **buffer-authoritative** unicode
     /// string built by [`new_unicode_mirror`] (the target of
     /// `PyUnicode_New`/`PyUnicode_Resize`, RFC 0047, wave 5). A stock
@@ -473,6 +476,10 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
     if matches!(obj, Object::Int(_) | Object::Float(_)) {
         return number_out(obj);
     }
+    let obj = match obj {
+        Object::Str(s) if !keeps_strings() => return crate::texts::mint(s),
+        other => other,
+    };
     let ty = types::type_for_object(&obj);
     if let Some(key) = crate::constants::key_of(&obj) {
         if let Some(p) = crate::constants::find(key) {
@@ -496,6 +503,15 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
         return p;
     }
     mirror_out_with_type(obj, ty)
+}
+
+/// The mirror of an `Int`.
+#[inline]
+pub(crate) fn int_out(v: i64) -> *mut PyObject {
+    if (SMALL_INT_MIN..SMALL_INT_END).contains(&v) {
+        return small_int_mirror(v);
+    }
+    number_out(Object::Int(v))
 }
 
 /// The mirror of an `Int` or a `Float`: a pinned one for an argument.
@@ -601,7 +617,12 @@ pub fn mirror_out_with_type(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject
                 // The cached box's `ob_item` may lag the shared `Rc` (a VM
                 // mutation since the last VM→C flush); re-publish so a
                 // stock macro read sees the live contents.
-                unsafe { sync_list_ob_item(p) };
+                // (It may never have been read back, with C keeping it since
+                // an earlier crossing.)
+                unsafe {
+                    seed_list_as_made(p);
+                    sync_list_ob_item(p);
+                }
                 return p;
             }
             if let Some(p) = crate::parked::unpark_list(key, &obj) {
@@ -618,6 +639,9 @@ pub fn mirror_out_with_type(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject
     if std::ptr::eq(ty, types::PyDict_Type.as_ptr()) {
         if let Some(p) = crate::parked::unpark_dict(&obj) {
             return p;
+        }
+        if !watch_enabled() {
+            return crate::dicts::mint(obj);
         }
         return mirror_out_fresh(obj, ty);
     }
@@ -744,6 +768,7 @@ pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObje
                 str_buffer: false,
                 bytes_buffer: false,
                 list_synced: false,
+                row: 0,
                 scalar_pinned: false,
                 list_mint: None,
                 shared: false,
@@ -843,6 +868,7 @@ fn mirror_out_fresh_inner(
                 str_buffer: false,
                 bytes_buffer: false,
                 list_synced: false,
+                row: 0,
                 scalar_pinned: false,
                 list_mint: None,
                 shared,
@@ -862,6 +888,9 @@ fn mirror_out_fresh_inner(
         unsafe { (*pre).list_mint = Some((c, fp)) };
     }
     crate::object::register_minted(body);
+    if list_precache_key.is_some() {
+        crate::kept::note(body);
+    }
     body
 }
 
@@ -915,6 +944,7 @@ pub fn alloc_instance_body(
                 str_buffer: false,
                 bytes_buffer: false,
                 list_synced: false,
+                row: 0,
                 scalar_pinned: false,
                 list_mint: None,
                 shared: false,
@@ -1270,9 +1300,10 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
                 (*pre).list_synced = true;
             }
             unsafe { own_vm_list(p) };
-            // The mirror of a VM's list that C hasn't written to still
-            // agrees with it: there's nothing to read back.
-            if let Some(agreed) = unsafe { untouched_list(p) } {
+            // C hasn't written to the mirror of a VM's list: there's nothing
+            // to read back, and what the VM did to the list since is the
+            // next flush's to publish.
+            if let Some(agreed) = unsafe { unwritten_list(p) } {
                 note_seeded_list(p, agreed);
                 unsafe { reconcile_nested_lists(p, 0) };
                 return unsafe { (*pre).obj.clone() };
@@ -1311,7 +1342,7 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
     // str mirror (`str_buffer == false`) is never mutated in place, so its
     // prefix object stays authoritative (and avoids a per-crossing rebuild).
     if unsafe { (*pre).str_buffer } {
-        return unsafe { read_str(p) };
+        return unsafe { read_str_again(p) };
     }
     // A buffer-authoritative bytes mirror (`PyBytes_FromStringAndSize(NULL,
     // n)`) was filled through the inlined `PyBytes_AS_STRING` macro after
@@ -1851,132 +1882,22 @@ use crate::lock::GilMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use weavepy_vm::fasthash::FxHashMap;
 
-/// Per-seeded-list coherence state, keyed by `PyObject*`.
-///
-/// A faithful list has *two* authorities that must be reconciled: the VM's
-/// shared prefix `Rc` and the C `ob_item` buffer. `rc_fp` lets the VM→C
-/// flush ([`sync_list_ob_item`]) skip an unmutated list; `c_ptrs` lets the
-/// C→VM read-back ([`native_of`] → [`reconcile_list_from_c`]) detect a
-/// *direct* C-side macro write — `PyList_SET_ITEM` + `__Pyx_SET_SIZE`, taken
-/// by Cython's `__Pyx_ListComp_Append` fast path (e.g. building
-/// `memoryview.shape`) and numpy's list builders — that never passed through
-/// a WeavePy mutator, so the buffer must be adopted back into the `Rc`.
-/// Both sides are stored as a *combined* `(hash, length)`
-/// digest rather than per-slot vectors: the flush runs at **every**
-/// outermost VM→C transition over **every** seeded list, so the per-list
-/// state must be comparable and replaceable without allocating. (Per-slot
-/// vectors allocated two `Vec`s per list per C call and dominated whole
-/// pandas test files.) The hash is a sum of a term for each slot and its
-/// place (see [`digest_term`]); a collision — one in 2⁶⁴ — costs a missed
-/// republish, the same failure mode the fingerprint scheme already
-/// accepted per-slot.
-#[derive(Default)]
-struct ListSync {
-    /// Digest of the prefix `Rc` elements last published to `ob_item`
-    /// (`None` until the first flush — forces the initial sync). See
-    /// [`sync_list_ob_item`].
-    rc_fp: Option<(u64, usize)>,
-    /// Digest of the raw `ob_item` pointers at the last agreement point
-    /// (seed, publish, write-through, or adopt). A later read that finds a
-    /// different buffer knows C wrote it directly. See
-    /// [`reconcile_list_from_c`].
-    c_ptrs: (u64, usize),
-    /// Both sides word for word, once a flush has found that they agree with
-    /// the digests above; gone when either digest is replaced. A program
-    /// that uses an array library calls into C all the time while the
-    /// library keeps a few short lists for good, and comparing words is a
-    /// small part of what digesting the elements costs.
-    seen: Option<Box<[u64]>>,
-}
+use crate::seeded::Seeded;
 
-/// The longest list whose words [`ListSync::seen`] keeps.
-const SEEN_LIST_MAX: usize = 256;
+// A faithful list has *two* authorities that must be reconciled: the VM's
+// shared prefix `Rc` and the C `ob_item` buffer. What each was at the last
+// agreement ([`crate::seeded::ListSync`]) lets the VM→C flush
+// ([`sync_list_ob_item`]) skip an unmutated list, and the C→VM read-back
+// ([`native_of`] → [`reconcile_list_from_c`]) detect a *direct* C-side macro
+// write — `PyList_SET_ITEM` + `__Pyx_SET_SIZE`, taken by Cython's
+// `__Pyx_ListComp_Append` fast path (e.g. building `memoryview.shape`) and
+// numpy's list builders — that never passed through a WeavePy mutator, so the
+// buffer must be adopted back into the `Rc`. Both sides are a combined
+// `(hash, length)` digest: the hash is a sum of a term for each slot and its
+// place (see [`digest_term`]), and a collision, one in 2⁶⁴, costs a missed
+// republish.
 
-/// The words a VM value takes in a list.
-const VALUE_WORDS: usize = std::mem::size_of::<Object>() / std::mem::size_of::<u64>();
-const _: () = assert!(std::mem::size_of::<Object>().is_multiple_of(std::mem::size_of::<u64>()));
-
-/// Whether the `n` words from `at` are `words`.
-///
-/// # Safety
-/// `at` must be readable for `words.len()` words.
-#[inline]
-unsafe fn same_words(at: *const u64, words: &[u64]) -> bool {
-    // (Read one by one, and not as a slice of numbers: what isn't used of a
-    // value's words may hold anything, which only makes them differ.)
-    words
-        .iter()
-        .enumerate()
-        .all(|(i, &w)| unsafe { std::ptr::read_volatile(at.add(i)) } == w)
-}
-
-impl ListSync {
-    /// The digests of both sides, which have just been made to agree.
-    fn agree(&mut self, vm: Option<(u64, usize)>, c: (u64, usize)) {
-        self.rc_fp = vm;
-        self.c_ptrs = c;
-        self.seen = None;
-    }
-
-    /// Whether the buffer of the list `p` is what [`Self::seen`] has.
-    ///
-    /// # Safety
-    /// `p` must satisfy [`is_faithful_list`].
-    #[inline]
-    unsafe fn buffer_seen(&self, p: *mut PyObject) -> bool {
-        let Some(seen) = &self.seen else {
-            return false;
-        };
-        let n = seen.len() / (1 + VALUE_WORDS);
-        let base = unsafe { (*(p as *const layout::PyListObject)).ob_item };
-        let len = unsafe { list_size(p) };
-        len == n as PySsizeT
-            && (n == 0 || !base.is_null() && unsafe { same_words(base.cast(), &seen[..n]) })
-    }
-
-    /// Whether both sides of the list `p` are what [`Self::seen`] has.
-    ///
-    /// # Safety
-    /// `p` must satisfy [`is_faithful_list`], with its prefix intact.
-    #[inline]
-    unsafe fn both_seen(&self, p: *mut PyObject) -> bool {
-        let Some(seen) = &self.seen else {
-            return false;
-        };
-        let Object::List(rc) = (unsafe { &(*prefix_of(p)).obj }) else {
-            return false;
-        };
-        let n = seen.len() / (1 + VALUE_WORDS);
-        if !unsafe { self.buffer_seen(p) } {
-            return false;
-        }
-        rc.try_borrow().is_ok_and(|items| {
-            items.len() == n && unsafe { same_words(items.as_ptr().cast(), &seen[n..]) }
-        })
-    }
-
-    /// Keep both sides of the list `p`, `items` and its buffer, which agree
-    /// with the digests.
-    ///
-    /// # Safety
-    /// `p` must satisfy [`is_faithful_list`].
-    unsafe fn keep_seen(&mut self, p: *mut PyObject, items: &[Object]) {
-        let n = items.len();
-        let base = unsafe { (*(p as *const layout::PyListObject)).ob_item };
-        if n > SEEN_LIST_MAX || n > 0 && base.is_null() || self.c_ptrs.1 != n {
-            return;
-        }
-        let vm = items.as_ptr().cast::<u64>();
-        self.seen = Some(
-            (0..n)
-                .map(|i| unsafe { *base.add(i) } as usize as u64)
-                .chain((0..n * VALUE_WORDS).map(|i| unsafe { std::ptr::read_volatile(vm.add(i)) }))
-                .collect(),
-        );
-    }
-}
-
-/// What the element `v` at `i` adds to a digest in [`ListSync`]: the digest
+/// What the element `v` at `i` adds to a digest in [`crate::seeded::ListSync`]: the digest
 /// is the sum of these, which tells an order from another, and which a store
 /// or an append brings up to date without reading the other elements.
 #[inline]
@@ -1988,7 +1909,7 @@ fn digest_term(i: usize, v: u64) -> u64 {
 }
 
 /// Seeded faithful list mirrors keyed by `PyObject*`.
-static SEEDED_LISTS: GilMutex<Option<FxHashMap<usize, ListSync>>> = GilMutex::new(None);
+static SEEDED_LISTS: GilMutex<Option<Seeded>> = GilMutex::new(None);
 static SEEDED_LIST_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Canonical faithful `set`/`frozenset` boxes keyed by native `Rc`
@@ -2254,6 +2175,7 @@ pub(crate) fn register_list_box(key: usize, p: *mut PyObject) {
 /// # Safety
 /// `p` must be a faithful list mirror whose prefix is still intact.
 pub unsafe fn unregister_list_box(p: *mut PyObject) {
+    unsafe { crate::kept::forget(p) };
     if LIST_BOX_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -2433,6 +2355,9 @@ const SCALAR_PIN_HWM: usize = 1 << 16;
 static SCALAR_PIN_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Byte-accounted sweep threshold.
 const SCALAR_PIN_BYTE_HWM: usize = 512 * 1024;
+/// How many entries, and how many bytes, the next sweep waits for.
+static SWEEP_AT: AtomicUsize = AtomicUsize::new(SCALAR_PIN_HWM);
+static SWEEP_AT_BYTES: AtomicUsize = AtomicUsize::new(SCALAR_PIN_BYTE_HWM);
 
 /// Approximate payload bytes a pinned mirror of `obj` retains (the C-side
 /// data copy; prefix/box overhead is ignored — it is bounded by the entry
@@ -2473,6 +2398,11 @@ pub fn enter_arg_pin() -> ArgPinGuard {
     ArgPinGuard(())
 }
 
+pub(crate) fn keeps_strings() -> bool {
+    arg_pin_active() || intern_scope_active()
+}
+
+/// Whether arguments of a call cross now.
 pub(crate) fn arg_pin_active() -> bool {
     ARG_PIN_DEPTH.try_with(|c| c.get() > 0).unwrap_or(false)
 }
@@ -2621,10 +2551,24 @@ fn register_scalar_pin(key: ScalarPinKey, p: *mut PyObject) {
             Err(_) => return,
         };
         let map = g.get_or_insert_with(FxHashMap::default);
-        if map.len() >= SCALAR_PIN_HWM
-            || SCALAR_PIN_BYTES.load(Ordering::Relaxed) + nbytes > SCALAR_PIN_BYTE_HWM
+        if map.len() >= SWEEP_AT.load(Ordering::Relaxed)
+            || SCALAR_PIN_BYTES.load(Ordering::Relaxed) + nbytes
+                > SWEEP_AT_BYTES.load(Ordering::Relaxed)
         {
             sweep_scalar_pins_locked(map);
+            // (What is left is C's, and will be here at the next sweep too:
+            // one is due when there is about as much to find again as there
+            // is to walk.)
+            let left = map.len();
+            let bytes = SCALAR_PIN_BYTES.load(Ordering::Relaxed);
+            SWEEP_AT.store(
+                SCALAR_PIN_HWM.max(left + SCALAR_PIN_HWM / 2),
+                Ordering::Relaxed,
+            );
+            SWEEP_AT_BYTES.store(
+                bytes + SCALAR_PIN_BYTE_HWM.max(left * 64),
+                Ordering::Relaxed,
+            );
         }
         SCALAR_PIN_BYTES.fetch_add(nbytes, Ordering::Relaxed);
         map.insert(key, p as usize)
@@ -2803,22 +2747,14 @@ pub fn args_tuple_out(args: &[Object]) -> *mut PyObject {
 /// and the VM's list.
 type ListAgreement = ((u64, usize), (u64, usize));
 
-/// The agreement of the list mirror `p` at its birth, if neither side has
-/// changed since.
+/// The agreement of the list mirror `p` at its birth, if C hasn't written to
+/// it since.
 ///
 /// # Safety
 /// `p` must satisfy [`is_faithful_list`].
-unsafe fn untouched_list(p: *mut PyObject) -> Option<ListAgreement> {
-    let pre = unsafe { prefix_of(p) };
-    let agreed @ (c, vm) = unsafe { (*pre).list_mint }?;
-    let Object::List(rc) = (unsafe { &(*pre).obj }) else {
-        return None;
-    };
-    let same = unsafe { list_ptr_snapshot(p) } == c
-        && rc
-            .try_borrow()
-            .is_ok_and(|items| digest_objects(items.iter()) == vm);
-    same.then_some(agreed)
+unsafe fn unwritten_list(p: *mut PyObject) -> Option<ListAgreement> {
+    let agreed = unsafe { (*prefix_of(p)).list_mint }?;
+    (unsafe { list_ptr_snapshot(p) } == agreed.0).then_some(agreed)
 }
 
 /// Digest a faithful list mirror's raw `ob_item` pointers. Cheap — no
@@ -2864,8 +2800,8 @@ unsafe fn note_c_agreement(p: *mut PyObject) {
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
         if let Ok(mut g) = SEEDED_LISTS.lock() {
             if let Some(map) = g.as_mut() {
-                if let Some(slot) = map.get_mut(&(p as usize)) {
-                    slot.agree(fp.or(slot.rc_fp), cur);
+                if let Some(noted) = map.get(p as usize).map(|st| st.rc_fp) {
+                    map.agree(p as usize, fp.or(noted), cur);
                 }
             }
         }
@@ -2879,12 +2815,47 @@ unsafe fn note_c_agreement(p: *mut PyObject) {
     }
 }
 
+/// [`agreed_length`] and [`amend_agreement`] in one: item `i` of the list
+/// `p`, which has `n`, becomes another on both sides, `c` and `vm` being what
+/// that adds to the digest of each. False, with nothing done, if the sides
+/// don't agree that there are `n`.
+unsafe fn amend_item(p: *mut PyObject, n: usize, c: u64, vm: u64) -> bool {
+    if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
+        let Ok(mut g) = SEEDED_LISTS.lock() else {
+            return false;
+        };
+        if let Some(st) = g.as_mut().and_then(|m| m.changing(p as usize)) {
+            if st.c_ptrs.1 != n || st.rc_fp.is_some_and(|fp| fp.1 != n) {
+                return false;
+            }
+            st.c_ptrs.0 = st.c_ptrs.0.wrapping_add(c);
+            if let Some(fp) = &mut st.rc_fp {
+                fp.0 = fp.0.wrapping_add(vm);
+            }
+            if let Some((c_mint, vm_mint)) = unsafe { &mut (*prefix_of(p)).list_mint } {
+                c_mint.0 = c_mint.0.wrapping_add(c);
+                vm_mint.0 = vm_mint.0.wrapping_add(vm);
+            }
+            return true;
+        }
+    }
+    let Some((c_mint, vm_mint)) = (unsafe { &mut (*prefix_of(p)).list_mint }) else {
+        return false;
+    };
+    if c_mint.1 != n || vm_mint.1 != n {
+        return false;
+    }
+    c_mint.0 = c_mint.0.wrapping_add(c);
+    vm_mint.0 = vm_mint.0.wrapping_add(vm);
+    true
+}
+
 /// How long the list `p` was when its two sides last agreed, if they agreed
 /// on that.
 unsafe fn agreed_length(p: *mut PyObject) -> Option<usize> {
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
         let g = SEEDED_LISTS.lock().ok()?;
-        if let Some(st) = g.as_ref().and_then(|m| m.get(&(p as usize))) {
+        if let Some(st) = g.as_ref().and_then(|m| m.get(p as usize)) {
             return st
                 .rc_fp
                 .is_none_or(|fp| fp.1 == st.c_ptrs.1)
@@ -2904,8 +2875,7 @@ unsafe fn amend_agreement(p: *mut PyObject, longer: usize, c_adds: u64, vm_adds:
     };
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
         if let Ok(mut g) = SEEDED_LISTS.lock() {
-            if let Some(st) = g.as_mut().and_then(|m| m.get_mut(&(p as usize))) {
-                st.seen = None;
+            if let Some(st) = g.as_mut().and_then(|m| m.changing(p as usize)) {
                 amend(&mut st.c_ptrs, c_adds);
                 if let Some(fp) = &mut st.rc_fp {
                     amend(fp, vm_adds);
@@ -2929,6 +2899,7 @@ unsafe fn own_vm_list(p: *mut PyObject) {
         unsafe { (*prefix_of(p)).obj = list };
         if let Some(key) = key {
             register_list_box(key, p);
+            crate::kept::note(p);
         }
     }
 }
@@ -2988,7 +2959,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
     // (possibly ahead with un-flushed VM mutations) stays authoritative.
     // A missing entry ⇒ leave the `Rc` alone (never clobber VM state).
     let (present, changed) = match SEEDED_LISTS.lock() {
-        Ok(g) => match g.as_ref().and_then(|m| m.get(&(p as usize))) {
+        Ok(g) => match g.as_ref().and_then(|m| m.get(p as usize)) {
             Some(st) => (true, st.c_ptrs != cur),
             None => (false, false),
         },
@@ -3049,9 +3020,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
     *rc.borrow_mut() = adopted;
     if let Ok(mut g) = SEEDED_LISTS.lock() {
         if let Some(map) = g.as_mut() {
-            if let Some(slot) = map.get_mut(&(p as usize)) {
-                slot.agree(Some(fp), cur);
-            }
+            map.agree(p as usize, Some(fp), cur);
         }
     }
     if listsync_trace_enabled() {
@@ -3192,33 +3161,18 @@ pub fn register_seeded_list(p: *mut PyObject) {
     // the buffer snapshot now; a later read only adopts a *genuine* C write.
     let c_ptrs = unsafe { list_ptr_snapshot(p) };
     // `rc_fp: None` forces the first flush to do a real sync.
-    add_seeded_list(
-        p,
-        ListSync {
-            rc_fp: None,
-            c_ptrs,
-            seen: None,
-        },
-    );
+    add_seeded_list(p, None, c_ptrs);
 }
 
 /// [`register_seeded_list`] for a mirror whose two sides are known to agree.
 fn note_seeded_list(p: *mut PyObject, (c_ptrs, vm): ListAgreement) {
-    add_seeded_list(
-        p,
-        ListSync {
-            rc_fp: Some(vm),
-            c_ptrs,
-            seen: None,
-        },
-    );
+    add_seeded_list(p, Some(vm), c_ptrs);
 }
 
-fn add_seeded_list(p: *mut PyObject, sync: ListSync) {
+fn add_seeded_list(p: *mut PyObject, vm: Option<(u64, usize)>, c_ptrs: (u64, usize)) {
     if let Ok(mut g) = SEEDED_LISTS.lock() {
-        if g.get_or_insert_with(FxHashMap::default)
-            .insert(p as usize, sync)
-            .is_none()
+        if g.get_or_insert_with(Seeded::default)
+            .insert(p as usize, vm, c_ptrs)
         {
             SEEDED_LIST_COUNT.fetch_add(1, Ordering::Relaxed);
             if listsync_trace_enabled() {
@@ -3245,23 +3199,38 @@ fn add_seeded_list(p: *mut PyObject, sync: ListSync) {
 /// are unregistered on free, so every recorded pointer is live.
 #[inline]
 pub unsafe fn reconcile_seeded_lists() {
+    crate::kept::call_returned();
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
         unsafe { reconcile_lists() };
     }
 }
 
-#[inline(never)]
 unsafe fn reconcile_lists() {
+    {
+        let Ok(g) = SEEDED_LISTS.lock() else {
+            return;
+        };
+        if g.as_ref()
+            .is_none_or(|lists| unsafe { lists.buffers_agree() })
+        {
+            return;
+        }
+    }
+    unsafe { reconcile_changed_lists() };
+}
+
+#[inline(never)]
+unsafe fn reconcile_changed_lists() {
     // Pick them out first: `reconcile_list_from_c` takes the same lock.
     let written: Vec<usize> = match SEEDED_LISTS.lock() {
-        Ok(g) => g.as_ref().map_or_else(Vec::new, |m| {
-            m.iter()
-                .filter(|(&p, st)| {
-                    let p = p as *mut PyObject;
-                    !unsafe { st.buffer_seen(p) } && unsafe { list_ptr_snapshot(p) } != st.c_ptrs
-                })
-                .map(|(&p, _)| p)
-                .collect()
+        Ok(g) => g.as_ref().map_or_else(Vec::new, |lists| {
+            let mut some = unsafe { lists.to_compare(true) };
+            some.retain(|&p| {
+                lists
+                    .get(p)
+                    .is_some_and(|st| st.c_ptrs != unsafe { list_ptr_snapshot(p as *mut PyObject) })
+            });
+            some
         }),
         Err(()) => return,
     };
@@ -3278,7 +3247,7 @@ pub fn unregister_seeded_list(p: *mut PyObject) {
     }
     if let Ok(mut g) = SEEDED_LISTS.lock() {
         if let Some(map) = g.as_mut() {
-            if map.remove(&(p as usize)).is_some() {
+            if map.remove(p as usize) {
                 SEEDED_LIST_COUNT.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -3372,7 +3341,7 @@ unsafe fn sync_held_list(p: *mut PyObject) {
     let fp = digest_objects(rc.borrow().iter());
     if let Ok(g) = SEEDED_LISTS.lock() {
         if let Some(map) = g.as_ref() {
-            if let Some(st) = map.get(&(p as usize)) {
+            if let Some(st) = map.get(p as usize) {
                 if st.rc_fp == Some(fp) {
                     return;
                 }
@@ -3442,9 +3411,7 @@ unsafe fn sync_held_list(p: *mut PyObject) {
     let c_ptrs = unsafe { list_ptr_snapshot(p) };
     if let Ok(mut g) = SEEDED_LISTS.lock() {
         if let Some(map) = g.as_mut() {
-            if let Some(slot) = map.get_mut(&(p as usize)) {
-                slot.agree(Some(fp), c_ptrs);
-            }
+            map.agree(p as usize, Some(fp), c_ptrs);
         }
     }
     // Advance the mint-time agreement too: a never-registered mirror
@@ -3528,7 +3495,52 @@ pub(crate) unsafe fn republish_list(p: *mut PyObject) {
 /// `ob_item` (i.e. at a VM→C transition).
 #[inline]
 pub(crate) fn any_seeded_lists() -> bool {
-    SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0
+    seeded_lists() != 0
+}
+
+/// How many lists are seeded.
+#[inline]
+pub(crate) fn seeded_lists() -> usize {
+    SEEDED_LIST_COUNT.load(Ordering::Relaxed)
+}
+
+/// Whether `p` is a VM's list, as it was made, that has another length by now
+/// than its struct says.
+///
+/// # Safety
+/// `p` must be a mirror.
+pub(crate) unsafe fn list_grew(p: *mut PyObject) -> bool {
+    let pre = unsafe { &*prefix_of(p) };
+    let Object::List(rc) = &pre.obj else {
+        return false;
+    };
+    pre.list_mint.is_some()
+        && unsafe { is_faithful_list(p) }
+        // SAFETY: a read that runs no code.
+        && unsafe { rc.peek() }.is_some_and(|l| l.len() as PySsizeT != unsafe { list_size(p) })
+}
+
+/// Publish the seeded lists that have another length by now than C was told.
+///
+/// # Safety
+/// As [`flush_seeded_lists`]'s, but for lists of the same length.
+pub(crate) unsafe fn flush_other_lengths() {
+    let grown: Vec<usize> = match SEEDED_LISTS.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(lists) if !unsafe { lists.lengths_agree() } => unsafe { lists.other_lengths() },
+            _ => return,
+        },
+        Err(()) => return,
+    };
+    for p in grown {
+        // (Publishing one list can have ended another.)
+        if SEEDED_LISTS
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|lists| lists.get(p).is_some()))
+        {
+            unsafe { sync_list_ob_item(p as *mut PyObject) };
+        }
+    }
 }
 
 /// Bring every seeded list's buffer up to date with its list.
@@ -3537,14 +3549,29 @@ pub(crate) fn any_seeded_lists() -> bool {
 /// No C code is in the middle of reading one.
 #[inline]
 pub unsafe fn flush_seeded_lists() {
+    unsafe { crate::kept::before_call() };
     let c = SEEDED_LIST_COUNT.load(Ordering::Relaxed);
     if c != 0 {
         unsafe { flush_lists(c) };
     }
 }
 
-#[inline(never)]
 unsafe fn flush_lists(c: usize) {
+    {
+        let Ok(g) = SEEDED_LISTS.lock() else {
+            return;
+        };
+        if g.as_ref()
+            .is_none_or(|lists| unsafe { lists.items_agree() })
+        {
+            return;
+        }
+    }
+    unsafe { flush_changed_lists(c) };
+}
+
+#[inline(never)]
+unsafe fn flush_changed_lists(c: usize) {
     if listsync_disabled() {
         return;
     }
@@ -3557,45 +3584,20 @@ unsafe fn flush_lists(c: usize) {
     if listsync_trace_enabled() {
         eprintln!("[LISTSYNC] flush count={c}");
     }
-    // One pass under a single lock acquisition classifies every seeded
-    // list as clean (the overwhelmingly common case — both digests match)
-    // or dirty. Only dirty lists take the full per-list sync afterwards,
-    // *outside* the lock (a slot decref may free an object and re-enter
-    // this module). The classification is read-only — raw `ob_item` reads
-    // plus a shared borrow of the prefix `Rc` — so holding the map lock
-    // across it is safe (no `Py_DecRef`, no minting, no VM re-entry).
+    // One pass under a single lock acquisition tells which of the lists that
+    // may have changed did (either digest moved). Only those take the full
+    // per-list sync afterwards, *outside* the lock (a slot decref may free
+    // an object and re-enter this module). The pass is read-only — raw
+    // `ob_item` reads plus a shared borrow of the prefix `Rc` — so holding
+    // the lock across it is safe (no `Py_DecRef`, no minting, no VM
+    // re-entry).
     let dirty: Vec<usize> = match SEEDED_LISTS.lock() {
         Ok(mut g) => match g.as_mut() {
-            Some(m) => m
-                .iter_mut()
-                .filter_map(|(&pu, st)| {
-                    let p = pu as *mut PyObject;
-                    if !unsafe { is_faithful_list(p) } || unsafe { st.both_seen(p) } {
-                        return None;
-                    }
-                    let pre = unsafe { prefix_of(p) };
-                    if !unsafe { (*pre).list_synced } {
-                        return None;
-                    }
-                    // Dirty when C wrote the buffer directly (`c_ptrs`
-                    // digest moved) or the VM mutated the prefix `Rc`
-                    // (`rc_fp` digest moved).
-                    if st.c_ptrs != unsafe { list_ptr_snapshot(p) } {
-                        return Some(pu);
-                    }
-                    let rc = unsafe { list_rc_of(p) }?;
-                    // Mid-mutation borrow: treat as dirty, the full sync
-                    // re-checks outside the lock.
-                    let Ok(items) = rc.try_borrow() else {
-                        return Some(pu);
-                    };
-                    if st.rc_fp != Some(digest_objects(items.iter())) {
-                        return Some(pu);
-                    }
-                    unsafe { st.keep_seen(p, &items) };
-                    None
-                })
-                .collect(),
+            Some(lists) => {
+                let mut some = unsafe { lists.to_compare(false) };
+                some.retain(|&pu| unsafe { list_changed(lists, pu as *mut PyObject) });
+                some
+            }
             None => return,
         },
         Err(_) => return,
@@ -3612,6 +3614,34 @@ unsafe fn flush_lists(c: usize) {
             crate::object::Py_DecRef(p);
         }
     }
+}
+
+/// Whether C wrote in the buffer of `p`, one of `lists`, or the VM changed
+/// its list, since the two were last made to agree. One that they still
+/// agree on is settled.
+unsafe fn list_changed(lists: &mut Seeded, p: *mut PyObject) -> bool {
+    if !unsafe { is_faithful_list(p) } || !unsafe { (*prefix_of(p)).list_synced } {
+        return false;
+    }
+    let Some((c_ptrs, rc_fp)) = lists.get(p as usize).map(|st| (st.c_ptrs, st.rc_fp)) else {
+        return false;
+    };
+    if c_ptrs != unsafe { list_ptr_snapshot(p) } {
+        return true;
+    }
+    let Some(rc) = (unsafe { list_rc_of(p) }) else {
+        return false;
+    };
+    // Mid-mutation borrow: treat as changed, the full sync looks again
+    // outside the lock.
+    let Ok(items) = rc.try_borrow() else {
+        return true;
+    };
+    if rc_fp != Some(digest_objects(items.iter())) {
+        return true;
+    }
+    unsafe { lists.settle(p, &items) };
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3729,7 +3759,7 @@ pub fn watch_list_for_macro_reads(p: *mut PyObject) {
 
 /// Watch the list `p` for [`watch_list_for_macro_reads`]'s sake, if it
 /// needs no more than that: one that is seeded already, or one that is as it
-/// was made or last read back, which [`seed_watched_list`] seeds when there
+/// was made or last read back, which [`seed_list_as_made`] seeds when there
 /// is a first reason to.
 ///
 /// # Safety
@@ -3748,7 +3778,7 @@ pub(crate) unsafe fn watch_list_if_agreed(p: *mut PyObject) -> bool {
 
 /// Seed the watched list `p`, if that was put off: what C wrote in it since
 /// is adopted, and what the VM did to it is the next sync's to publish.
-unsafe fn seed_watched_list(p: *mut PyObject) {
+pub(crate) unsafe fn seed_list_as_made(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
     if unsafe { (*pre).list_synced } {
         return;
@@ -3757,6 +3787,7 @@ unsafe fn seed_watched_list(p: *mut PyObject) {
     if let Some(agreed) = unsafe { (*pre).list_mint } {
         unsafe { (*pre).list_synced = true };
         note_seeded_list(p, agreed);
+        unsafe { crate::kept::forget(p) };
     }
 }
 
@@ -3810,7 +3841,7 @@ pub unsafe fn sync_watched_lists() {
             continue;
         }
         unsafe {
-            seed_watched_list(p);
+            seed_list_as_made(p);
             sync_list_ob_item(p);
         }
         let _ = MACRO_WATCHED_LISTS.try_with(|w| {
@@ -3842,7 +3873,7 @@ fn end_watches() {
         // crossing. The call's own reference is one.)
         unsafe {
             if (*p).ob_refcnt > 1 && is_faithful_list(p) {
-                seed_watched_list(p);
+                seed_list_as_made(p);
             }
         }
     }
@@ -3930,7 +3961,7 @@ pub(crate) unsafe fn reconcile_nested_lists(p: *mut PyObject, depth: u32) {
 /// where the inlined `PyUnicode_DATA` macro looks: just past
 /// `PyASCIIObject` for a compact-ASCII string, else past
 /// `PyCompactUnicodeObject` (which carries the UTF-8 cache fields).
-fn unicode_form(maxchar: u32) -> (u32, bool, usize, usize) {
+pub(crate) fn unicode_form(maxchar: u32) -> (u32, bool, usize, usize) {
     let ascii_head = std::mem::size_of::<layout::PyASCIIObject>();
     let compact_head = std::mem::size_of::<layout::PyCompactUnicodeObject>();
     if maxchar < 0x80 {
@@ -4064,10 +4095,34 @@ unsafe fn mirror_str_maxchar(p: *mut PyObject) -> Option<u32> {
     Some(kind_maxchar(kind, ascii))
 }
 
-/// Reconstruct an [`Object::Str`] from a unicode mirror's faithful PEP 393
-/// buffer (length, `kind`, and character data). Used by [`native_of`] for a
-/// buffer-authoritative string so a direct `PyUnicode_WRITE` /
-/// `PyUnicode_CopyCharacters` mutation is visible on read-back.
+/// [`read_str`] of a string that C may still be writing to: the value that
+/// was read the last time, for as long as the characters are the same.
+///
+/// # Safety
+/// As for [`read_str`], and the mirror is one of ours.
+unsafe fn read_str_again(p: *mut PyObject) -> Object {
+    let pre = unsafe { prefix_of(p) };
+    let (kind, ascii, len, data) = unsafe { str_buffer_info(p) };
+    if let Object::Str(s) = unsafe { &(*pre).obj } {
+        let same = ascii
+            && kind == 1
+            && s.len() == len
+            // SAFETY: the body has `len` one-byte characters.
+            && s.as_bytes() == unsafe { std::slice::from_raw_parts(data, len) };
+        if same {
+            return unsafe { (*pre).obj.clone() };
+        }
+    }
+    let now = unsafe { read_str(p) };
+    if ascii && matches!(now, Object::Str(_)) {
+        // (The old one goes after the new one is in its place.)
+        let old = std::mem::replace(unsafe { &mut (*pre).obj }, now.clone());
+        drop(old);
+    }
+    now
+}
+
+/// The value of a buffer-authoritative string, read from its characters.
 ///
 /// # Safety
 /// `p` must be a unicode mirror with a faithful body
@@ -4229,6 +4284,7 @@ pub fn new_unicode_mirror(len: usize, maxchar: u32) -> *mut PyObject {
                 str_buffer: true,
                 bytes_buffer: false,
                 list_synced: false,
+                row: 0,
                 scalar_pinned: false,
                 list_mint: None,
                 shared: false,
@@ -4472,6 +4528,47 @@ pub(crate) unsafe fn list_item_now(p: *mut PyObject, i: usize) -> Option<*mut Py
     same.then_some(q)
 }
 
+/// Item `i`, counted from the end if negative, of `p`, an exact `list`:
+/// [`list_len_now`] and [`list_item_now`] in one.
+#[inline]
+pub(crate) unsafe fn list_at(p: *mut PyObject, i: PySsizeT) -> Option<*mut PyObject> {
+    if !crate::object::is_weavepy_owned(p) {
+        return None;
+    }
+    let n = unsafe { list_size(p) }.max(0);
+    let i = if i < 0 { i + n } else { i };
+    if i < 0 || i >= n {
+        return None;
+    }
+    let q = unsafe {
+        *(*(p as *const layout::PyListObject))
+            .ob_item
+            .add(i as usize)
+    };
+    if q.is_null() {
+        return None;
+    }
+    let pre = unsafe { &*prefix_of(p) };
+    let Object::List(rc) = &pre.obj else {
+        return unsafe { crate::bare::is_bare_list(p) }.then_some(q);
+    };
+    let items = rc.try_borrow().ok()?;
+    if items.len() != n as usize {
+        return None;
+    }
+    let value = &items[i as usize];
+    // The usual item: a number or a string that crossed as this very box.
+    let ty = unsafe { (*q).ob_type };
+    if let (Object::Int(a), true) = (value, std::ptr::eq(ty, types::PyLong_Type.as_ptr())) {
+        if crate::object::is_weavepy_owned(q) {
+            let same = matches!(unsafe { &(*prefix_of(q)).obj }, Object::Int(b) if a == b);
+            return same.then_some(q);
+        }
+    }
+    drop(items);
+    unsafe { list_item_now(p, i as usize) }
+}
+
 /// How many characters `p` has, an exact `str` of ours.
 #[inline]
 pub(crate) unsafe fn unicode_len(p: *mut PyObject) -> Option<usize> {
@@ -4702,6 +4799,13 @@ pub(crate) unsafe fn list_prefix_seed_once(p: *mut PyObject) {
         Some(rc) => rc,
         None => return,
     };
+    if let Some(agreed) = unsafe { unwritten_list(p) } {
+        // (What the VM did to its list since goes to the buffer first.)
+        unsafe { (*pre).list_synced = true };
+        note_seeded_list(p, agreed);
+        unsafe { sync_list_ob_item(p) };
+        return;
+    }
     let cur = unsafe { read_list_vec(p) };
     *rc.borrow_mut() = cur;
     unsafe { (*pre).list_synced = true };
@@ -4852,24 +4956,23 @@ pub unsafe fn list_store(p: *mut PyObject, pos: PySsizeT, item: *mut PyObject) -
     unsafe { list_prefix_seed_once(p) };
     if let Some(rc) = unsafe { list_rc_of(p) } {
         let i = pos as usize;
-        if rc.borrow().len() == n as usize && unsafe { agreed_length(p) } == Some(n as usize) {
-            // (A change that was still to be passed on at this place leaves
-            // an agreement that matches neither side, and is passed on.)
-            let value = unsafe { crate::object::clone_object(item) };
-            let (prev, was) = unsafe {
-                let slot = (*(p as *mut layout::PyListObject)).ob_item.add(i);
-                let prev = *slot;
-                let old = fingerprint(&rc.borrow()[i]);
-                amend_agreement(
-                    p,
-                    0,
-                    digest_term(i, item as usize as u64)
-                        .wrapping_sub(digest_term(i, prev as usize as u64)),
-                    digest_term(i, fingerprint(&value)).wrapping_sub(digest_term(i, old)),
-                );
-                *slot = item;
-                (prev, std::mem::replace(&mut rc.borrow_mut()[i], value))
-            };
+        let slot = unsafe { (*(p as *mut layout::PyListObject)).ob_item.add(i) };
+        let prev = unsafe { *slot };
+        let old = {
+            let items = rc.borrow();
+            (items.len() == n as usize).then(|| fingerprint(&items[i]))
+        };
+        // (A change that was still to be passed on at this place leaves an
+        // agreement that matches neither side, and is passed on.)
+        let value = unsafe { crate::object::clone_object(item) };
+        if old.is_some_and(|old| {
+            let c = digest_term(i, item as usize as u64)
+                .wrapping_sub(digest_term(i, prev as usize as u64));
+            let vm = digest_term(i, fingerprint(&value)).wrapping_sub(digest_term(i, old));
+            unsafe { amend_item(p, n as usize, c, vm) }
+        }) {
+            unsafe { *slot = item };
+            let was = std::mem::replace(&mut rc.borrow_mut()[i], value);
             drop(was);
             if !prev.is_null() {
                 unsafe { crate::object::Py_DecRef(prev) };
@@ -4907,6 +5010,7 @@ pub unsafe fn list_store(p: *mut PyObject, pos: PySsizeT, item: *mut PyObject) -
 /// # Safety
 /// `p` must satisfy [`is_faithful_list`].
 pub unsafe fn list_ptrs(p: *mut PyObject) -> Vec<*mut PyObject> {
+    unsafe { settle_list(p) };
     let n = unsafe { list_size(p) } as usize;
     let lo = p as *const layout::PyListObject;
     let base = unsafe { (*lo).ob_item };
@@ -4917,6 +5021,27 @@ pub unsafe fn list_ptrs(p: *mut PyObject) -> Vec<*mut PyObject> {
         }
     }
     out
+}
+
+/// Make both sides of the list `p` agree, before one of them is read whole
+/// and changed.
+unsafe fn settle_list(p: *mut PyObject) {
+    unsafe {
+        list_prefix_seed_once(p);
+        sync_list_ob_item(p);
+    }
+}
+
+/// The VM's list behind `p`, with what C wrote in it, for the VM to change:
+/// [`sync_list_ob_item`] tells C.
+///
+/// # Safety
+/// `p` must satisfy [`is_faithful_list`].
+pub(crate) unsafe fn list_for_vm(p: *mut PyObject) -> Option<Object> {
+    unsafe {
+        settle_list(p);
+        list_rc_of(p).map(Object::List)
+    }
 }
 
 /// Write back a permutation of the list's own pointers (same multiset,
@@ -5021,6 +5146,30 @@ pub unsafe fn free_mirror(p: *mut PyObject) {
 /// # Safety
 /// As [`free_mirror`]'s.
 unsafe fn release_container_mirror(p: *mut PyObject) {
+    // These have no part in anything below but their own fields.
+    let ty = unsafe { (*p).ob_type };
+    let fields = if std::ptr::eq(ty, types::PyDict_Type.as_ptr()) {
+        Some([ptr::null_mut(); 3])
+    } else if std::ptr::eq(ty, types::PySlice_Type.as_ptr()) {
+        let so = p.cast::<layout::PySliceObject>();
+        Some(unsafe { [(*so).start, (*so).stop, (*so).step] })
+    } else if std::ptr::eq(ty, types::PyMethod_Type.as_ptr()) {
+        let mo = p.cast::<layout::PyMethodObject>();
+        Some(unsafe { [(*mo).im_func, (*mo).im_self, ptr::null_mut()] })
+    } else {
+        None
+    };
+    if let Some(fields) = fields {
+        if let Some(d) = unsafe { (*prefix_of(p)).destructor } {
+            unsafe { d(p) };
+        }
+        for field in fields {
+            if !field.is_null() {
+                unsafe { crate::object::Py_DecRef(field) };
+            }
+        }
+        return;
+    }
     // Drop a seeded list mirror from the write-through set.
     if unsafe { is_faithful_list(p) } {
         // RFC 0076 WS3: adopt any pending *direct* C write first — Cython's
@@ -5703,11 +5852,13 @@ unsafe fn fill_body(
             // Lay a faithful `PyMemoryViewObject` over the body and populate
             // its inline `Py_buffer view`, so a stock `PyMemoryView_GET_BUFFER`
             // macro (`&mv->view`) and the `__Pyx_PyMemoryView_Get_*` reads it
-            // feeds hit real `ndim`/`itemsize`/`format`/`shape`/`strides`. The
-            // window bytes, NUL-terminated format and the `shape`/`strides`
+            // feeds hit real `ndim`/`itemsize`/`format`/`shape`/`strides`.
+            // `view.buf` is the exporter's own storage, which the prefix's
+            // `Object::MemoryView` keeps: the strides are that storage's, and
+            // what C writes must reach it. The NUL-terminated format and the
             // `Py_ssize_t` arrays are packed into one out-of-line aux block
-            // (`view` points into it); the prefix's staged `Object::MemoryView`
-            // stays authoritative on read-back ([`native_of`]). The aux block
+            // (`view` points into it); the staged value stays authoritative
+            // on read-back ([`native_of`]). The aux block
             // is freed in [`free_mirror`] (gated off the list path, so its
             // bytes are never mistaken for `PyObject*` slots).
             if let Object::MemoryView(mv) = obj {
@@ -5717,21 +5868,23 @@ unsafe fn fill_body(
                 let shape = mv.shape_dims();
                 let strides = mv.stride_bytes();
                 let ndim = shape.len();
-                let data = if mv.released.get() {
-                    Vec::new()
+                let suboffsets = mv.suboffsets.borrow();
+                let buf = if mv.released.get() {
+                    ptr::null_mut()
                 } else {
-                    mv.to_bytes()
+                    let base = crate::buffer::memoryview_backing_ptr(&mv.buffer);
+                    unsafe { base.add(mv.start.get()) }
                 };
                 let fmt = mv.format.borrow();
                 let fmt_bytes = fmt.as_bytes();
 
-                // Pack: [shape: ndim·8][strides: ndim·8][data][format+NUL],
+                // Pack: [shape: ndim·8][strides: ndim·8][suboffsets][format+NUL],
                 // 8-aligned arrays first so `view.shape`/`strides` are aligned.
                 let ssz = std::mem::size_of::<PySsizeT>();
                 let shape_off = 0usize;
                 let strides_off = shape_off + ndim * ssz;
-                let data_off = strides_off + ndim * ssz;
-                let fmt_off = data_off + data.len();
+                let sub_off = strides_off + ndim * ssz;
+                let fmt_off = sub_off + suboffsets.len() * ssz;
                 let total_aux = round_up(fmt_off + fmt_bytes.len() + 1, 8).max(8);
                 let aux_layout =
                     Layout::from_size_align(total_aux, BODY_ALIGN).expect("mv aux layout");
@@ -5741,7 +5894,7 @@ unsafe fn fill_body(
 
                 let shape_ptr = unsafe { aux.add(shape_off) } as *mut PySsizeT;
                 let strides_ptr = unsafe { aux.add(strides_off) } as *mut PySsizeT;
-                let data_ptr = unsafe { aux.add(data_off) };
+                let sub_ptr = unsafe { aux.add(sub_off) } as *mut PySsizeT;
                 let fmt_ptr = unsafe { aux.add(fmt_off) } as *mut core::ffi::c_char;
                 for i in 0..ndim {
                     unsafe {
@@ -5749,10 +5902,8 @@ unsafe fn fill_body(
                         *strides_ptr.add(i) = strides[i] as PySsizeT;
                     }
                 }
-                if !data.is_empty() {
-                    unsafe {
-                        ptr::copy_nonoverlapping(data.as_ptr(), data_ptr, data.len());
-                    }
+                for (i, &s) in suboffsets.iter().enumerate() {
+                    unsafe { *sub_ptr.add(i) = s as PySsizeT };
                 }
                 unsafe {
                     ptr::copy_nonoverlapping(fmt_bytes.as_ptr(), aux.add(fmt_off), fmt_bytes.len());
@@ -5764,9 +5915,11 @@ unsafe fn fill_body(
                 let mut flags: core::ffi::c_int = 0;
                 if mv.released.get() {
                     flags |= 0x10;
-                } else if mv.is_c_contiguous() {
-                    flags |= 0x1;
-                    if ndim <= 1 {
+                } else {
+                    if mv.is_c_contiguous() {
+                        flags |= 0x1;
+                    }
+                    if mv.is_f_contiguous() {
                         flags |= 0x2;
                     }
                 }
@@ -5786,7 +5939,7 @@ unsafe fn fill_body(
                     // the memoryview). The real buffer protocol path
                     // (`PyObject_GetBuffer(mv, …)`) is serviced separately by
                     // `fill_native_buffer`'s `MemoryView` branch.
-                    (*mo).view.buf = data_ptr as *mut std::ffi::c_void;
+                    (*mo).view.buf = buf.cast();
                     (*mo).view.obj = ptr::null_mut();
                     (*mo).view.len = nbytes as PySsizeT;
                     (*mo).view.itemsize = itemsize as PySsizeT;
@@ -5799,7 +5952,11 @@ unsafe fn fill_body(
                     } else {
                         ptr::null_mut()
                     };
-                    (*mo).view.suboffsets = ptr::null_mut();
+                    (*mo).view.suboffsets = if suboffsets.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        sub_ptr
+                    };
                     (*mo).view.internal = ptr::null_mut();
                 }
                 *aux_ptr = aux;

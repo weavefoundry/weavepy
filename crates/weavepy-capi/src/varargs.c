@@ -1278,6 +1278,24 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
     }
 }
 
+/* How many top-level units `fmt` has. A unit at depth 0 is either an alpha
+ * format code (`i`, `s`, `O`, ...) or an opening bracket that begins a nested
+ * tuple, list, or dict. */
+static int weavepy_top_units(const char *fmt) {
+    int top_units = 0;
+    int depth = 0;
+    for (const char *q = fmt; *q; q++) {
+        if (*q == '(' || *q == '[' || *q == '{') {
+            if (depth++ == 0) top_units++;
+        } else if (*q == ')' || *q == ']' || *q == '}') {
+            depth--;
+        } else if (depth == 0 && isalpha((unsigned char)*q)) {
+            top_units++;
+        }
+    }
+    return top_units;
+}
+
 /* Shared core for Py_BuildValue / Py_VaBuildValue.
  *
  * CPython's `va_build_value` semantics: a format string with a single
@@ -1289,23 +1307,7 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
  * past the first and called `c` with a 1-tuple. */
 static PyObject *build_value_impl(const char *fmt, va_list *ap) {
     const char *p = fmt;
-    /* Count top-level units. A unit at depth 0 is either an alpha
-     * format code (`i`, `s`, `O`, …) or an opening bracket that begins
-     * a nested tuple/list/dict. */
-    int top_units = 0;
-    int depth = 0;
-    for (const char *q = fmt; *q; q++) {
-        if (depth == 0 && (*q == '(' || *q == '[' || *q == '{')) {
-            top_units++;
-            depth++;
-        } else if (depth == 0 && isalpha((unsigned char)*q)) {
-            top_units++;
-        } else if (*q == '(' || *q == '[' || *q == '{') {
-            depth++;
-        } else if (*q == ')' || *q == ']' || *q == '}') {
-            depth--;
-        }
-    }
+    int top_units = weavepy_top_units(fmt);
     if (top_units == 1) {
         return build_one(&p, ap);
     }
@@ -2343,58 +2345,103 @@ int PySys_Audit(const char *event, const char *format, ...) {
  * Variadic convenience callers.
  * -------------------------------------------------------------- */
 
-PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    PyObject *args;
-    if (!fmt || !*fmt) {
-        args = _WeavePy_Build_TupleFromArray(0, NULL);
-    } else {
-        args = Py_VaBuildValue(fmt, ap);
-        /* Wrap a single value as a 1-tuple. */
-        if (args && !PyTuple_Check(args)) {
-            PyObject *one[1] = { args };
-            PyObject *tup = _WeavePy_TuplePackFromArray(1, one);
-            Py_DECREF(args);
-            args = tup;
+#define WEAVEPY_FEW_ARGS 12
+
+/* The arguments that `fmt` describes, each with a reference of the caller's,
+ * from `few[1]` on, or in a block of their own if they don't fit there, where
+ * the first place is left free as well. A lone tuple is the whole of the
+ * arguments, as in CPython, and comes back in `*whole`. Returns their number,
+ * or -1 with the exception set. */
+static Py_ssize_t weavepy_format_args(const char *fmt, va_list *ap, PyObject **few,
+                                      PyObject ***items, PyObject **whole) {
+    *items = few;
+    *whole = NULL;
+    if (!fmt || !*fmt) return 0;
+    int units = weavepy_top_units(fmt);
+    PyObject **into = few;
+    if (units > WEAVEPY_FEW_ARGS) {
+        into = (PyObject **)malloc((size_t)(units + 1) * sizeof(PyObject *));
+        if (!into) {
+            PyErr_NoMemory();
+            return -1;
         }
     }
+    const char *p = fmt;
+    Py_ssize_t n = 0;
+    while (n < units && *p) {
+        PyObject *one = build_one(&p, ap);
+        if (!one) {
+            while (n > 0) Py_DECREF(into[n--]);
+            if (into != few) free(into);
+            return -1;
+        }
+        into[++n] = one;
+    }
+    if (n == 1 && units == 1 && PyTuple_Check(into[1])) {
+        *whole = into[1];
+        return 0;
+    }
+    *items = into;
+    return n;
+}
+
+static void weavepy_drop_args(PyObject **items, Py_ssize_t n, PyObject **few) {
+    for (Py_ssize_t i = 1; i <= n; i++) Py_DECREF(items[i]);
+    if (items != few) free(items);
+}
+
+PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
+    PyObject *few[WEAVEPY_FEW_ARGS + 1], **items, *whole;
+    va_list ap;
+    va_start(ap, fmt);
+    Py_ssize_t n = weavepy_format_args(fmt, &ap, few, &items, &whole);
     va_end(ap);
-    PyObject *result = PyObject_Call(callable, args, NULL);
-    Py_XDECREF(args);
+    if (n < 0) return NULL;
+    PyObject *result;
+    if (whole) {
+        result = PyObject_Call(callable, whole, NULL);
+        Py_DECREF(whole);
+        return result;
+    }
+    result = PyObject_Vectorcall(callable, items + 1, (size_t)n, NULL);
+    weavepy_drop_args(items, n, few);
     return result;
 }
+
+extern PyObject *_WeavePy_CallMethodNamed(const char *name, PyObject *const *args,
+                                          size_t nargs);
 
 PyObject *PyObject_CallMethod(PyObject *target, const char *name, const char *fmt, ...) {
+    if (!target || !name) return NULL;
+    PyObject *few[WEAVEPY_FEW_ARGS + 1], **items, *whole;
     va_list ap;
     va_start(ap, fmt);
-    PyObject *callable = PyObject_GetAttrString(target, name);
-    if (!callable) { va_end(ap); return NULL; }
-    PyObject *args;
-    if (!fmt || !*fmt) {
-        args = _WeavePy_Build_TupleFromArray(0, NULL);
-    } else {
-        args = Py_VaBuildValue(fmt, ap);
-        if (args && !PyTuple_Check(args)) {
-            PyObject *one[1] = { args };
-            PyObject *tup = _WeavePy_TuplePackFromArray(1, one);
-            Py_DECREF(args);
-            args = tup;
-        }
-    }
+    Py_ssize_t n = weavepy_format_args(fmt, &ap, few, &items, &whole);
     va_end(ap);
-    PyObject *result = PyObject_Call(callable, args, NULL);
-    Py_DECREF(callable);
-    Py_XDECREF(args);
+    if (n < 0) return NULL;
+    PyObject *result = NULL;
+    if (whole) {
+        PyObject *callable = PyObject_GetAttrString(target, name);
+        if (callable) {
+            result = PyObject_Call(callable, whole, NULL);
+            Py_DECREF(callable);
+        }
+        Py_DECREF(whole);
+        return result;
+    }
+    items[0] = target;
+    result = _WeavePy_CallMethodNamed(name, items, (size_t)n + 1);
+    weavepy_drop_args(items, n, few);
     return result;
 }
 
-/* The arguments up to the NULL, in `few` if they fit there and in a block of
+/* The arguments up to the NULL, after the `set` first ones that `few` has
+ * already, in `few` if they fit there and in a block of
  * their own if not. */
-#define WEAVEPY_FEW_ARGS 12
-static PyObject **weavepy_object_args(va_list ap, PyObject **few, Py_ssize_t *count) {
+static PyObject **weavepy_object_args(va_list ap, PyObject **few, Py_ssize_t set,
+                                      Py_ssize_t *count) {
     PyObject **items = few;
-    Py_ssize_t cap = WEAVEPY_FEW_ARGS, n = 0;
+    Py_ssize_t cap = WEAVEPY_FEW_ARGS, n = set;
     while (1) {
         PyObject *p = va_arg(ap, PyObject *);
         if (!p) break;
@@ -2414,17 +2461,15 @@ static PyObject **weavepy_object_args(va_list ap, PyObject **few, Py_ssize_t *co
 
 PyObject *PyObject_CallMethodObjArgs(PyObject *target, PyObject *name, ...) {
     if (!target || !name) return NULL;
-    PyObject *callable = PyObject_GetAttr(target, name);
-    if (!callable) return NULL;
     PyObject *few[WEAVEPY_FEW_ARGS];
+    few[0] = target;
     Py_ssize_t n;
     va_list ap;
     va_start(ap, name);
-    PyObject **items = weavepy_object_args(ap, few, &n);
+    PyObject **items = weavepy_object_args(ap, few, 1, &n);
     va_end(ap);
-    PyObject *result = PyObject_Vectorcall(callable, items, (size_t)n, NULL);
+    PyObject *result = PyObject_VectorcallMethod(name, items, (size_t)n, NULL);
     if (items != few) free(items);
-    Py_DECREF(callable);
     return result;
 }
 
@@ -2434,7 +2479,7 @@ PyObject *PyObject_CallFunctionObjArgs(PyObject *callable, ...) {
     Py_ssize_t n;
     va_list ap;
     va_start(ap, callable);
-    PyObject **items = weavepy_object_args(ap, few, &n);
+    PyObject **items = weavepy_object_args(ap, few, 0, &n);
     va_end(ap);
     PyObject *result = PyObject_Vectorcall(callable, items, (size_t)n, NULL);
     if (items != few) free(items);

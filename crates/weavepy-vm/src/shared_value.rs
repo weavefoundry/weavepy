@@ -523,6 +523,9 @@ const CHARS_UNKNOWN: usize = usize::MAX;
 /// bounds, and every ASCII fast path the same O(1) answer, and lets a
 /// string derived from ASCII text (a split field, a case mapping, a join
 /// of ASCII parts) be born knowing it.
+///
+/// A NUL byte that isn't part of the text follows it, so that C can be
+/// handed the text where it is ([`SharedStr::as_c_text`]).
 #[repr(C)]
 #[derive(Debug)]
 pub struct StrStorage {
@@ -533,16 +536,18 @@ pub struct StrStorage {
 }
 impl sealed::Sealed for StrStorage {}
 // SAFETY: repr(C) places the immutable usize first; the byte tail carries
-// len. The constructors below initialize the header and exactly len bytes.
+// len + 1. The constructors below initialize the header and those bytes.
 unsafe impl ThinPayload for StrStorage {
     type View = [u8];
     // `data` is the word-aligned header the byte view was cast from.
     #[allow(clippy::cast_ptr_alignment)]
     fn pointer(data: *const usize, len: usize) -> *const Self {
-        ptr::slice_from_raw_parts(data.cast::<u8>(), len) as *const Self
+        ptr::slice_from_raw_parts(data.cast::<u8>(), len + 1) as *const Self
     }
+    #[inline]
     fn view(&self) -> &[u8] {
-        &self.bytes
+        // SAFETY: the tail is `len` bytes of text and the NUL after it.
+        unsafe { self.bytes.get_unchecked(..self.len) }
     }
 }
 
@@ -703,10 +708,10 @@ unsafe fn copy_text(src: *const u8, dst: *mut u8, len: usize) {
 
 impl StrStorage {
     /// The padded payload layout for `len` bytes of text: three header
-    /// words, then the bytes, rounded up to whole words.
+    /// words, then the bytes and a NUL, rounded up to whole words.
     fn layout(len: usize) -> Layout {
         Layout::new::<[usize; 3]>()
-            .extend(Layout::array::<u8>(len).expect("string exceeds layout limit"))
+            .extend(Layout::array::<u8>(len + 1).expect("string exceeds layout limit"))
             .expect("string exceeds layout limit")
             .0
             .pad_to_align()
@@ -728,7 +733,7 @@ impl StrStorage {
         let words = Self::layout(len).size() / size_of::<usize>();
         let storage = Arc::<[usize]>::new_uninit_slice(words);
         let data = Arc::into_raw(storage).cast::<u8>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut Self;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + 1) as *mut Self;
         // SAFETY: the word slice and the payload have identical padded
         // size and alignment. The header is written here and the bytes by
         // `init` (the caller's contract) before any reader can exist.
@@ -736,7 +741,9 @@ impl StrStorage {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             ptr::addr_of_mut!((*raw).chars).write(AtomicUsize::new(chars));
-            init(ptr::addr_of_mut!((*raw).bytes).cast::<u8>());
+            let bytes = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
+            bytes.add(len).write(0);
+            init(bytes);
             ThinArc::from_arc(Arc::from_raw(raw))
         }
     }
@@ -796,12 +803,14 @@ impl ThinArc<StrStorage> {
                 return false;
             }
             let data = grown.add(offset).cast::<usize>();
-            let raw = ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len) as *mut StrStorage;
+            let raw =
+                ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len + 1) as *mut StrStorage;
             ptr::addr_of_mut!((*raw).len).write(new_len);
             (*raw).hash.store(-1, Ordering::Relaxed);
             (*raw).chars.store(new_chars, Ordering::Relaxed);
             let dst = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
             ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old_len), extra.len());
+            dst.add(new_len).write(0);
             this.data = NonNull::new_unchecked(grown.cast::<usize>());
         }
         true
@@ -826,6 +835,12 @@ impl SharedStr {
     }
     pub fn as_ptr(this: &Self) -> *const str {
         ptr::from_ref(&**this)
+    }
+    /// The text with a NUL after it, for C: valid while the string is.
+    #[inline]
+    pub fn as_c_text(this: &Self) -> *const std::ffi::c_char {
+        // SAFETY: (the pointer covers the NUL, which `as_bytes` doesn't)
+        unsafe { ptr::addr_of!((*this.0.raw()).bytes) }.cast()
     }
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         ThinArc::ptr_eq(&this.0, &other.0)

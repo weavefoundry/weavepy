@@ -1855,6 +1855,41 @@ pub(crate) fn construct(
     })
 }
 
+/// Whether `ty`, a type that an extension readied, is built by its own
+/// `tp_new` and `tp_init`, as far as the class's `__new__` and `__init__`
+/// say: C can then call the two itself. (Neither changes: `ty` is static.)
+pub(crate) unsafe fn builds_itself(ty: *mut crate::types::PyTypeObject) -> bool {
+    let Object::Type(cls) = (unsafe { crate::object::clone_object(ty.cast()) }) else {
+        return false;
+    };
+    let Some(Object::Builtin(new)) = cls.lookup("__new__") else {
+        return false;
+    };
+    let Some(captured) = slot_of(&new, "__new__") else {
+        return false;
+    };
+    if captured.0.is_null()
+        || !std::ptr::eq(effective_new_slot(ty, captured).0, unsafe { (*ty).tp_new })
+    {
+        return false;
+    }
+    let slot = unsafe { (*ty).tp_init };
+    match cls.lookup("__init__") {
+        Some(Object::Builtin(init)) => match slot_of(&init, "__init__") {
+            Some(own) => std::ptr::eq(own.0, slot),
+            None => {
+                crate::types::is_no_init(slot)
+                    && matches!(
+                        weavepy_vm::builtin_types::builtin_types().object_.lookup("__init__"),
+                        Some(Object::Builtin(o)) if Rc::ptr_eq(&o, &init)
+                    )
+            }
+        },
+        None => crate::types::is_no_init(slot),
+        _ => false,
+    }
+}
+
 /// `cls`'s *canonical* C `PyTypeObject*`: the registered static, heap or
 /// readied pointer, exactly as `crate::object::into_owned(Object::Type)`
 /// resolves it. A bare `install_user_type` would mint a fresh generic mirror

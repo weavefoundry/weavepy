@@ -6743,7 +6743,7 @@ impl PyInstance {
         ))
     }
 
-    /// The message of an exception that has only that, and at most a
+    /// The message (`None` without one) of an exception that has only that, and at most a
     /// traceback, which it loses: an instance to raise again as if it were
     /// new. `None`, with nothing done, for any other.
     pub fn exception_renewed(&self) -> Option<Object> {
@@ -6753,13 +6753,17 @@ impl PyInstance {
         let mut slots = self.slots.try_borrow_mut().ok()?;
         for (k, v) in slots.iter() {
             let known = matches!(&k.0, Object::Str(s) if matches!(&**s, "args" | "__traceback__"));
-            if !known && !matches!(v, Object::Unbound) {
+            // (A `StopIteration()` has a `value` of `None`.)
+            let empty =
+                matches!(v, Object::None) && matches!(&k.0, Object::Str(s) if &**s == "value");
+            if !known && !empty && !matches!(v, Object::Unbound) {
                 return None;
             }
         }
         let text = match slots.exc_args_get() {
             Some(Object::Tuple(args)) => match &args[..] {
                 [text @ Object::Str(_)] => text.clone(),
+                [] => Object::None,
                 _ => return None,
             },
             _ => return None,

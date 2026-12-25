@@ -1569,7 +1569,7 @@ unsafe fn build_module_spec(full_name: &str) -> *mut PyObject {
         crate::errors::clear_thread_local();
         return ptr::null_mut();
     }
-    let name_obj = crate::object::into_owned(Object::from_str(full_name));
+    let name_obj = crate::texts::make(full_name);
     let args = unsafe { crate::containers::PyTuple_New(2) };
     unsafe {
         crate::containers::PyTuple_SetItem(args, 0, name_obj);
@@ -1623,7 +1623,7 @@ pub unsafe extern "C" fn PyModule_AddObject(
     // for the module's lifetime, exactly like `PyDict_SetItemString` does
     // for plain dicts; the retain is released when the slot is overwritten
     // or the module box is freed (`invalidate_borrowed_cache`).
-    crate::containers::dict_retain_value(m, crate::containers::dict_key_id(&key_obj), value, v);
+    crate::containers::dict_retain_value(m, &key_obj, value, v);
     unsafe { crate::object::Py_DecRef(value) };
     0
 }
@@ -1658,7 +1658,7 @@ pub unsafe extern "C" fn PyModule_AddStringConstant(
             .to_string_lossy()
             .into_owned()
     };
-    let p = crate::object::into_owned(Object::from_str(v));
+    let p = crate::texts::make(&v);
     unsafe { PyModule_AddObject(m, name, p) }
 }
 

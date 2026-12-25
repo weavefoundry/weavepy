@@ -914,10 +914,12 @@ fn run_row(
     match run_with_deadline(&mut cmd, deadline) {
         Ok(o) if o.success => {}
         Ok(o) => {
-            return RowOutcome::fail(
-                FailStage::Probe,
-                trim_front(&format!("probe failed ({}): ", o.ending()), &o.tail(), 2000),
-            )
+            let mut reason =
+                trim_front(&format!("probe failed ({}): ", o.ending()), &o.tail(), 2000);
+            if o.code.is_none() {
+                reason.push_str(&crash_report(cmd, deadline));
+            }
+            return RowOutcome::fail(FailStage::Probe, reason);
         }
         Err(TimedOut(tail)) => {
             return RowOutcome::fail(
@@ -945,6 +947,23 @@ fn run_row(
         selftest,
         selftest_reason,
     }
+}
+
+/// Where a probe that a signal killed was: it runs once more, and prints its
+/// Python and its native stack as it dies. (Nothing of that run counts but
+/// the stacks.)
+fn crash_report(mut cmd: Command, deadline: Instant) -> String {
+    cmd.env("PYTHONFAULTHANDLER", "1")
+        .env("WEAVEPY_NATIVE_TRACE", "1");
+    let again = match run_with_deadline(&mut cmd, deadline) {
+        Ok(o) => o,
+        Err(TimedOut(tail)) => return format!("\n[run again: timed out]\n{tail}"),
+    };
+    let stacks = match again.combined.find("Fatal Python error") {
+        Some(at) => trim_reason_to(&again.combined[at..], 12_000),
+        None => again.tail(),
+    };
+    format!("\n[run again: {}]\n{stacks}", again.ending())
 }
 
 /// Force `spec` (an exact-pinned requirement) through pip's sdist install

@@ -817,7 +817,7 @@ pub unsafe extern "C" fn _PyUnicodeWriter_Finish(w: *mut UnicodeWriter) -> *mut 
             .collect()
     };
     unsafe { _PyUnicodeWriter_Dealloc(w) };
-    crate::object::into_owned(Object::from_str(out))
+    crate::texts::make(&out)
 }
 
 #[no_mangle]

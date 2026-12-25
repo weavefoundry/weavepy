@@ -17,6 +17,7 @@ use weavepy_vm::sync::RefCell;
 use crate::layout;
 use crate::mirror::{self, prefix_of};
 use crate::object::PyObject;
+use crate::stock::Stock;
 use crate::types;
 
 /// The body of every number's mirror: room for the three digits of the
@@ -89,15 +90,15 @@ impl Pins {
     }
 }
 
+/// Blocks that no one refers to.
+static SPARES: Stock = Stock::new(SPARES_KEPT);
+
 struct Numbers {
-    /// Blocks that no one refers to.
-    spares: Vec<usize>,
     ints: Pins,
     floats: Pins,
 }
 
 static NUMBERS: RefCell<Numbers> = RefCell::new(Numbers {
-    spares: Vec::new(),
     ints: Pins::new(),
     floats: Pins::new(),
 });
@@ -121,7 +122,24 @@ unsafe fn renew(p: *mut PyObject, value: Object, pinned: bool) {
             }
             _ => {
                 (*p).ob_type = types::PyLong_Type.as_ptr();
-                mirror::fill_long(p, &value);
+                match value {
+                    // One digit, as most have.
+                    Object::Int(v) if v.unsigned_abs() >> layout::PYLONG_SHIFT == 0 => {
+                        let long = p.cast::<layout::PyLongObject>();
+                        (*long).long_value.lv_tag = match v.cmp(&0) {
+                            std::cmp::Ordering::Equal => layout::PYLONG_SIGN_ZERO,
+                            std::cmp::Ordering::Greater => {
+                                (1 << layout::PYLONG_NON_SIZE_BITS) | layout::PYLONG_SIGN_POSITIVE
+                            }
+                            std::cmp::Ordering::Less => {
+                                (1 << layout::PYLONG_NON_SIZE_BITS) | layout::PYLONG_SIGN_NEGATIVE
+                            }
+                        };
+                        *(&raw mut (*long).long_value.ob_digit).cast::<layout::digit>() =
+                            v.unsigned_abs() as layout::digit;
+                    }
+                    _ => mirror::fill_long(p, &value),
+                }
             }
         }
         (*p).ob_refcnt = 1;
@@ -136,13 +154,8 @@ unsafe fn renew(p: *mut PyObject, value: Object, pinned: bool) {
 /// caller.
 #[inline]
 pub(crate) fn mint(value: Object) -> *mut PyObject {
-    let spare = NUMBERS
-        .try_borrow_mut()
-        .ok()
-        .and_then(|mut n| n.spares.pop());
-    match spare {
+    match SPARES.pop() {
         Some(p) => {
-            let p = p as *mut PyObject;
             unsafe { renew(p, value, false) };
             p
         }
@@ -173,15 +186,9 @@ pub(crate) fn lend(value: Object) -> *mut PyObject {
         unsafe { crate::object::Py_IncRef(p) };
         return p;
     }
-    if !dead.is_empty() {
-        let kept = dead
-            .len()
-            .min(SPARES_KEPT - n.spares.len().min(SPARES_KEPT));
-        n.spares.extend(dead.drain(..kept));
-    }
-    let p = match n.spares.pop() {
+    dead.retain(|&p| !SPARES.push(p as *mut PyObject));
+    let p = match SPARES.pop() {
         Some(p) => {
-            let p = p as *mut PyObject;
             unsafe { renew(p, value, true) };
             p
         }
@@ -254,12 +261,26 @@ pub(crate) unsafe fn keep(p: *mut PyObject) -> bool {
     {
         return false;
     }
-    let Ok(mut n) = NUMBERS.try_borrow_mut() else {
-        return false;
-    };
-    if n.spares.len() >= SPARES_KEPT {
+    SPARES.push(p)
+}
+
+/// Let go of `p`, which C has no reference to, if it's the mirror of a
+/// number: false, with nothing done, for anything else. A pinned one stays.
+///
+/// # Safety
+/// `p` must be an object whose count has reached zero, and not be used
+/// afterwards if this returns true.
+#[inline]
+pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
+    if !is_number_type(unsafe { (*p).ob_type })
+        || !crate::object::is_weavepy_owned(p)
+        || mirror::watch_enabled()
+    {
         return false;
     }
-    n.spares.push(p as usize);
+    crate::argparse::drop_tethered(p);
+    if !unsafe { (*prefix_of(p)).scalar_pinned } && !unsafe { keep(p) } {
+        unsafe { mirror::free_mirror(p) };
+    }
     true
 }

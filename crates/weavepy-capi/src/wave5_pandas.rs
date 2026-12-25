@@ -393,7 +393,7 @@ pub unsafe extern "C" fn PyUnicode_FromWideChar(w: *const i32, size: PySsizeT) -
         let cp = unsafe { *w.add(i) } as u32;
         s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
     }
-    crate::object::into_owned(Object::from_str(s))
+    crate::texts::make(&s)
 }
 
 /// `PyUnicode_DecodeLocale(str, errors)` — decode a NUL-terminated C string

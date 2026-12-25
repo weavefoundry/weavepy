@@ -7694,7 +7694,7 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
 /// whitespace is stripped, `inf`/`nan` spellings are accepted, and PEP 515
 /// underscores are honoured only *between* digits. Returns `None` on any
 /// malformed input (the caller renders the `could not convert` ValueError).
-pub(crate) fn parse_float_text(raw: &str) -> Option<f64> {
+pub fn parse_float_text(raw: &str) -> Option<f64> {
     let transformed = transform_decimal_and_space(raw);
     let s = transformed.trim();
     if s.is_empty() || !valid_float_underscores(s) {
@@ -17990,12 +17990,29 @@ fn set_iter_items(obj: &Object) -> Result<Vec<DictKey>, RuntimeError> {
     }
 }
 
+/// The receiver of a set method, a set that no operation holds and none
+/// waits to be replayed on: one element is added or removed without holding
+/// it either, whatever comparisons do.
+fn set_at_rest(args: &[Object]) -> Option<Rc<RefCell<crate::object::SetData>>> {
+    if set_ops_pending() {
+        return None;
+    }
+    match set_self(args) {
+        Ok(Object::Set(s)) if s.try_borrow_mut().is_ok() => Some(s),
+        _ => None,
+    }
+}
+
 pub(crate) fn set_add(args: &[Object]) -> Result<Object, RuntimeError> {
     let v = args
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("add() expected 1 arg"))?;
     // `set.add` *inserts*: an unhashable element (incl. a `set`) raises.
+    if let Some(s) = set_at_rest(args) {
+        crate::keyed::set_store(&s, &v)?;
+        return Ok(Object::None);
+    }
     set_apply_inplace(args, SetInplaceOp::Add(set_insert_key(&v)?))
 }
 
@@ -18006,7 +18023,13 @@ fn set_discard(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("discard() expected 1 arg"))?;
     // `set.discard` is a membership op: a `set` operand looks up its
     // frozenset equivalent; a `list`/etc. still raises TypeError.
-    set_apply_inplace(args, SetInplaceOp::Discard(set_membership_key(&v)?))
+    let key = set_membership_key(&v)?;
+    if let Some(s) = set_at_rest(args) {
+        // (What was removed goes with no borrow held.)
+        drop(crate::keyed::set_take(&s, &key.0)?);
+        return Ok(Object::None);
+    }
+    set_apply_inplace(args, SetInplaceOp::Discard(key))
 }
 
 fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -18020,8 +18043,8 @@ fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
     let key = set_membership_key(&v)?;
     match set_self(args)? {
         Object::Set(s) => {
-            let removed = crate::object::key_cmp_scope(|| s.borrow_mut().swap_remove(&key))?;
-            if removed {
+            let removed = crate::keyed::set_take(&s, &key.0)?;
+            if removed.is_some() {
                 Ok(Object::None)
             } else {
                 // CPython's `set.remove` raises `KeyError(key)` carrying the
@@ -18182,7 +18205,13 @@ fn set_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     // SAFETY: an insert that hashes and compares natively (checked above),
     // the view ending with it.
-    unsafe { s.peek_mut() }?.insert(DictKey(v.clone()));
+    let probe = crate::object::LeafProbe::new(v)?;
+    // (A stored key of another kind may have to compare in Python.)
+    unsafe { s.peek_mut() }?.insert_probe_if(
+        &probe,
+        crate::object::LeafProbe::miss_is_exact,
+        || DictKey(v.clone()),
+    )?;
     Some(Ok(Object::None))
 }
 

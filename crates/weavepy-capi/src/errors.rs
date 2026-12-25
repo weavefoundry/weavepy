@@ -90,10 +90,19 @@ fn exception_instance(ty: Option<Rc<TypeObject>>, value: Object) -> Object {
     // 'ufunc'`. Construction runs before we publish the slot below, so it may
     // freely use the (still-old) pending cell.
     if matches!(&value, Object::Tuple(_)) {
-        if let Some(Ok(inst @ Object::Instance(_))) = crate::interp::with_interp_mut(|interp| {
-            interp.construct_exception_from_capi(class.clone(), value.clone())
-        }) {
+        if let Some(inst) = constructed(&class, value.clone()) {
             return inst;
+        }
+    } else {
+        let arg = (!matches!(value, Object::None)).then_some(&value);
+        if let Some(inst) = weavepy_vm::plain_exception(&class, arg) {
+            return inst;
+        }
+        // A class with a constructor of its own is called, message or not.
+        if weavepy_vm::exception_has_constructor(&class) {
+            if let Some(inst) = constructed(&class, value.clone()) {
+                return inst;
+            }
         }
     }
     // Any other non-None value is a *single* constructor argument:
@@ -106,14 +115,27 @@ fn exception_instance(ty: Option<Rc<TypeObject>>, value: Object) -> Object {
     // WS3). Strings keep the message path below, which builds the same
     // `args=(str,)` shape without an interpreter round-trip.
     if !matches!(&value, Object::Str(_) | Object::None) {
-        let args = Object::new_tuple(vec![value.clone()]);
-        if let Some(Ok(inst @ Object::Instance(_))) = crate::interp::with_interp_mut(|interp| {
-            interp.construct_exception_from_capi(class.clone(), args)
-        }) {
+        if let Some(inst) = constructed(&class, Object::new_tuple(vec![value.clone()])) {
             return inst;
         }
     }
     make_exception_with_class(class, message_for(&value))
+}
+
+/// What `class(*args)` makes, or the exception that this raises; `None`
+/// where there is no interpreter to call it.
+fn constructed(class: &Rc<TypeObject>, args: Object) -> Option<Object> {
+    let made = crate::interp::with_interp_mut(|interp| {
+        interp.construct_exception_from_capi(class.clone(), args)
+    })?;
+    match made {
+        Ok(inst @ Object::Instance(_)) => Some(inst),
+        Ok(_) => None,
+        Err(e) => match e {
+            RuntimeError::PyException(pe) => Some(pe.instance),
+            _ => None,
+        },
+    }
 }
 
 /// Clear the per-thread pending error cell. Called at the start of
@@ -124,7 +146,9 @@ pub fn clear_thread_local() {
         let old = *slot;
         if !old.is_null() {
             *slot = ptr::null_mut();
-            crate::object::Py_DecRef(old);
+            if !keep_cleared(old) {
+                crate::object::Py_DecRef(old);
+            }
         }
     }
 }
@@ -259,7 +283,7 @@ pub(crate) fn clear_end_of_sequence() -> bool {
         // SAFETY: the slot's own reference, which leaves with it.
         unsafe {
             *slot = ptr::null_mut();
-            if !keep_ended(p) {
+            if !keep_cleared(p) {
                 crate::object::Py_DecRef(p);
             }
         }
@@ -267,84 +291,111 @@ pub(crate) fn clear_end_of_sequence() -> bool {
     ends
 }
 
-/// An `IndexError` that ended a loop, with C's one reference to it, for the
-/// end of the next loop, which most often has the same message: making one
-/// costs more than ten items do.
-struct Ended {
+/// Exceptions of the built-in classes that were raised and cleared with
+/// nothing else referring to them, each with C's one reference, to be raised
+/// again: a loop that tries something and clears the error (a missing key, or
+/// the end of a sequence) mostly has the same message each time, and making
+/// an exception costs more than the rest of such a turn does. There is one a
+/// class. (Read and written under the GIL, and left alone where there is
+/// none.)
+struct Kept {
     /// Null while it's raised.
     exc: *mut PyObject,
     ty: *mut PyObject,
-    text: Vec<u8>,
+    /// Its message, or `None` for one that was made with no arguments.
+    text: Option<Vec<u8>>,
 }
 
-/// The one kept, made once and never freed. (Read and written under the
-/// GIL, and left alone where there is none.)
-static ENDED: std::sync::atomic::AtomicPtr<Ended> =
-    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+const KEPT: usize = 16;
+
+struct KeptTable(std::cell::UnsafeCell<[Kept; KEPT]>);
+
+// SAFETY: see `Kept`.
+unsafe impl Sync for KeptTable {}
+
+static KEPT_TABLE: KeptTable = KeptTable(std::cell::UnsafeCell::new(
+    [const {
+        Kept {
+            exc: ptr::null_mut(),
+            ty: ptr::null_mut(),
+            text: None,
+        }
+    }; KEPT],
+));
+
+fn kept_slot(ty: *mut PyObject) -> *mut Kept {
+    let at = (ty as usize >> 4 ^ ty as usize >> 11) % KEPT;
+    // SAFETY: in bounds.
+    unsafe { KEPT_TABLE.0.get().cast::<Kept>().add(at) }
+}
 
 /// Keep the exception at `p`, which nothing pends on any more, for
-/// [`raise_ended`], and with it the caller's reference: `false`, with
-/// nothing done, if it isn't a plain `IndexError` that nothing else has.
+/// [`raise_kept`], and with it the caller's reference: `false`, with
+/// nothing done, if it isn't a plain one of a built-in class that nothing
+/// else has.
 ///
 /// # Safety
 /// `p` is a live exception.
-unsafe fn keep_ended(p: *mut PyObject) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if weavepy_vm::gil::free_threading_enabled() || unsafe { (*p).ob_refcnt } != 1 {
-        return false;
-    }
-    let kept = ENDED.load(Relaxed);
-    // SAFETY: see `ENDED`.
-    if unsafe { kept.as_ref() }.is_some_and(|e| !e.exc.is_null()) {
+unsafe fn keep_cleared(p: *mut PyObject) -> bool {
+    if unsafe { (*p).ob_refcnt } != 1 || weavepy_vm::gil::free_threading_enabled() {
         return false;
     }
     let Object::Instance(inst) = (unsafe { crate::object::clone_object(p) }) else {
         return false;
     };
     // (C's reference pins the instance, and this is another.)
-    if !Rc::ptr_eq(&inst.cls(), &builtin_types().index_error)
+    if !inst.cls().flags.is_builtin
         || Rc::strong_count(&inst) != 2
         || !unsafe { crate::object::exception_links_unset(p) }
     {
         return false;
     }
-    let Some(Object::Str(text)) = inst.exception_renewed() else {
-        return false;
+    let text = match inst.exception_renewed() {
+        Some(Object::Str(text)) if text.len() <= 256 => Some(text),
+        Some(Object::None) => None,
+        _ => return false,
     };
     let ty = unsafe { (*p).ob_type }.cast::<PyObject>();
-    // SAFETY: see `ENDED`.
-    if let Some(e) = unsafe { kept.as_mut() } {
-        if e.text != text.as_bytes() {
-            e.text.clear();
-            e.text.extend_from_slice(text.as_bytes());
+    // SAFETY: see `Kept`; nothing runs while the entry is borrowed.
+    let old = unsafe {
+        let e = &mut *kept_slot(ty);
+        match (&mut e.text, &text) {
+            (Some(old), Some(new)) => {
+                if old != new.as_bytes() {
+                    old.clear();
+                    old.extend_from_slice(new.as_bytes());
+                }
+            }
+            (old, new) => *old = new.as_ref().map(|t| t.as_bytes().to_vec()),
         }
-        (e.exc, e.ty) = (p, ty);
-    } else {
-        let text = text.as_bytes().to_vec();
-        ENDED.store(Box::into_raw(Box::new(Ended { exc: p, ty, text })), Relaxed);
+        e.ty = ty;
+        std::mem::replace(&mut e.exc, p)
+    };
+    if !old.is_null() {
+        unsafe { crate::object::Py_DecRef(old) };
     }
     true
 }
 
-/// Raise the exception [`keep_ended`] kept, if it's what `ty(text)` makes:
-/// `false`, with nothing done, if it isn't.
+/// Raise the exception that [`keep_cleared`] kept, if it's what `ty(text)`
+/// makes, or `ty()` for no text: `false`, with nothing done, if it isn't.
 ///
 /// # Safety
 /// Called from C code that runs under the GIL.
-pub(crate) unsafe fn raise_ended(ty: *mut PyObject, text: &[u8]) -> bool {
-    let kept = ENDED.load(std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: see `ENDED`.
-    let Some(kept) = (unsafe { kept.as_mut() }) else {
-        return false;
-    };
+pub(crate) unsafe fn raise_kept(ty: *mut PyObject, text: Option<&[u8]>) -> bool {
+    // SAFETY: see `Kept`.
+    let kept = unsafe { &mut *kept_slot(ty) };
     if kept.exc.is_null()
         || kept.ty != ty
-        || kept.text != text
+        || kept.text.as_deref() != text
         || weavepy_vm::gil::free_threading_enabled()
     {
         return false;
     }
     let p = std::mem::replace(&mut kept.exc, ptr::null_mut());
+    if let Some(note) = unsafe { crate::object::raised_note(p) } {
+        *note = 1;
+    }
     let slot = crate::pystate::current_exception_slot();
     // SAFETY: the thread's own slot, which takes the reference.
     let old = unsafe { slot.replace(p) };
@@ -584,6 +635,18 @@ pub fn set_index_error(msg: impl Into<String>) {
         Some(builtin_types().index_error.clone()),
         Object::from_str(msg.into()),
     );
+}
+
+/// A `KeyError` about `key`.
+pub(crate) fn set_key_error(key: Object) {
+    // (A key that is a tuple is the one argument, not the arguments.)
+    let ty = builtin_types().key_error.clone();
+    match crate::interp::with_interp_mut(|i| {
+        i.call_object(Object::Type(ty.clone()), &[key.clone()], &[])
+    }) {
+        Some(Ok(exc)) => set_pending(Some(ty), exc),
+        _ => set_pending(Some(ty), key),
+    }
 }
 
 /// Helper used by stop-iteration paths.
@@ -924,10 +987,12 @@ pub fn init_static_exceptions() {
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetString(ty: *mut PyObject, msg: *const c_char) {
     crate::interp::ensure_initialised();
-    if !msg.is_null() && unsafe { raise_ended(ty, CStr::from_ptr(msg).to_bytes()) } {
+    if !msg.is_null() && unsafe { raise_kept(ty, Some(CStr::from_ptr(msg).to_bytes())) } {
         return;
     }
-    let cls = type_object_for(ty);
+    let Some(cls) = class_to_raise(ty) else {
+        return;
+    };
     let s = if msg.is_null() {
         String::new()
     } else {
@@ -944,7 +1009,9 @@ pub unsafe extern "C" fn PyErr_SetString(ty: *mut PyObject, msg: *const c_char) 
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject) {
     crate::interp::ensure_initialised();
-    let cls = type_object_for(ty);
+    let Some(cls) = class_to_raise(ty) else {
+        return;
+    };
     let v = if value.is_null() {
         Object::None
     } else {
@@ -957,7 +1024,12 @@ pub unsafe extern "C" fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetNone(ty: *mut PyObject) {
     crate::interp::ensure_initialised();
-    set_pending(type_object_for(ty), Object::None);
+    if unsafe { raise_kept(ty, None) } {
+        return;
+    }
+    if let Some(cls) = class_to_raise(ty) {
+        set_pending(cls, Object::None);
+    }
 }
 
 /// `PyErr_Occurred()` returns the pending exception's *type*
@@ -965,13 +1037,12 @@ pub unsafe extern "C" fn PyErr_SetNone(ty: *mut PyObject) {
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Occurred() -> *mut PyObject {
     crate::interp::ensure_initialised();
-    let Some(p) = pending() else {
+    let p = unsafe { *crate::pystate::current_exception_slot() };
+    if p.is_null() {
         return ptr::null_mut();
-    };
-    let Some(ty) = p.ty else {
-        return ptr::null_mut();
-    };
-    crate::object::into_owned(Object::Type(ty))
+    }
+    // (A borrowed reference, as the exception holds its class.)
+    unsafe { (*p).ob_type.cast() }
 }
 
 /// `PyErr_Clear()` — drop the pending exception.
@@ -1137,17 +1208,17 @@ fn matches_type(given: &Rc<TypeObject>, exc: &Object) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_ExceptionMatches(exc: *mut PyObject) -> c_int {
-    let Some(p) = pending() else {
+    let raised = unsafe { *crate::pystate::current_exception_slot() };
+    if raised.is_null() || exc.is_null() {
+        return 0;
+    }
+    if std::ptr::eq(unsafe { (*raised).ob_type }.cast(), exc) {
+        return 1;
+    }
+    let Some(ty) = pending().and_then(|p| p.ty) else {
         return 0;
     };
-    let Some(ty) = p.ty else {
-        return 0;
-    };
-    let exc_obj = if exc.is_null() {
-        return 0;
-    } else {
-        unsafe { crate::object::clone_object(exc) }
-    };
+    let exc_obj = unsafe { crate::object::clone_object(exc) };
     matches_type(&ty, &exc_obj).into()
 }
 
@@ -1182,7 +1253,7 @@ pub unsafe extern "C" fn PyErr_BadArgument() -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_BadInternalCall() {
     set_pending(
-        Some(builtin_types().runtime_error.clone()),
+        Some(builtin_types().system_error.clone()),
         Object::from_static("bad argument to internal function"),
     );
 }
@@ -1330,6 +1401,24 @@ pub unsafe extern "C" fn PyErr_NewExceptionWithDoc(
     dict: *mut PyObject,
 ) -> *mut PyObject {
     unsafe { PyErr_NewException(name, base, dict) }
+}
+
+/// The class to raise that `p` names; `None`, with a `SystemError` set, for
+/// an object that names none, and `Some(None)` for a null pointer.
+#[allow(clippy::option_option)]
+fn class_to_raise(p: *mut PyObject) -> Option<Option<Rc<TypeObject>>> {
+    let class = type_object_for(p);
+    if class.is_some() || p.is_null() {
+        return Some(class);
+    }
+    let shown = unsafe { crate::object::clone_object(p) }.repr();
+    set_pending(
+        Some(builtin_types().system_error.clone()),
+        Object::from_str(format!(
+            "_PyErr_SetObject: exception {shown} is not a BaseException subclass"
+        )),
+    );
+    None
 }
 
 fn type_object_for(p: *mut PyObject) -> Option<Rc<TypeObject>> {

@@ -1117,7 +1117,7 @@ pub unsafe extern "C" fn PyType_GetFullyQualifiedName(ty: *mut PyTypeObject) -> 
     } else {
         format!("{modname}.{qualname}")
     };
-    into_owned(Object::from_str(full))
+    crate::texts::make(&full)
 }
 
 // ---------------------------------------------------------------------------

@@ -472,6 +472,10 @@ extern "C" fn fatal_signal_handler(sig: libc::c_int) {
     // Diagnostic escape hatch: a native backtrace of the faulting thread
     // (not async-signal-safe — allocates — so it is strictly opt-in).
     if std::env::var("WEAVEPY_NATIVE_TRACE").is_ok() {
+        // (What there is so far goes first: unwinding a broken stack may
+        // well end in a second fault.)
+        write_fd(fd, out.as_bytes());
+        out.clear();
         out.push_str(&format!(
             "\nNative backtrace:\n{}\n",
             std::backtrace::Backtrace::force_capture()

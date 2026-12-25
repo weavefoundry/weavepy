@@ -721,7 +721,7 @@ pub unsafe extern "C" fn _WeavePy_Format_Set(ty: *mut PyObject, msg: *const c_ch
         String::new()
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(msg as *const u8, len.max(0) as usize) };
-        if unsafe { crate::errors::raise_ended(ty, bytes) } {
+        if unsafe { crate::errors::raise_kept(ty, Some(bytes)) } {
             return;
         }
         String::from_utf8_lossy(bytes).into_owned()

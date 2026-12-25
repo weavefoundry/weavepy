@@ -88,6 +88,12 @@ pub(crate) fn lasts(obj: &Object, more_than: usize) -> bool {
 pub(crate) fn result_out(obj: Object) -> *mut PyObject {
     // (The result itself is one reference.)
     let Some(key) = key_of(&obj).filter(|_| lasts(&obj, 1)) else {
+        // (A list that the function made and let go of.)
+        if matches!(obj, Object::List(_)) {
+            if let Some(p) = crate::bare::of_alone(&obj) {
+                return p;
+            }
+        }
         return crate::object::into_owned(obj);
     };
     find(key).unwrap_or_else(|| {

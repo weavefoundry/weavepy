@@ -1094,8 +1094,12 @@ pub(crate) mod tyflag {
     pub const CONTAINER_BASE: usize = 512;
     /// `PyType_GenericAlloc` has found that an instance is an inline body.
     pub const ALLOC_INLINE: usize = 1024;
+    /// [`super::builds_itself`] has been asked, and
+    pub const BUILDS_KNOWN: usize = 2048;
+    /// said yes.
+    pub const BUILDS: usize = 4096;
 }
-const _: () = assert!(tyflag::ALLOC_INLINE < 1 << 16);
+const _: () = assert!(tyflag::BUILDS < 1 << 16);
 
 /// Where a type keeps its [`tyflag`] bits for [`known_flags`]: the four
 /// bytes of padding after `tp_version_tag`, which no header names.
@@ -1293,6 +1297,9 @@ unsafe extern "C" fn type_tp_call(
     args: *mut PyObject,
     kwds: *mut PyObject,
 ) -> *mut PyObject {
+    if !args.is_null() && unsafe { builds_itself(ty.cast()) } {
+        return unsafe { build(ty, args, kwds) };
+    }
     crate::interp::ensure_active(|| {
         let cls = unsafe { crate::object::clone_object(ty) };
         let Object::Type(cls) = cls else {
@@ -1395,6 +1402,128 @@ unsafe extern "C" fn synth_tp_str(o: *mut PyObject) -> *mut PyObject {
 /// synth bridge → PyObject_Repr → foreign tp_repr` cycle.
 pub(crate) fn is_synth_repr_str_slot(slot: *mut c_void) -> bool {
     slot == synth_tp_repr as *mut c_void || slot == synth_tp_str as *mut c_void
+}
+
+/// Whether a `tp_init` slot does nothing.
+pub(crate) fn is_no_init(slot: *mut c_void) -> bool {
+    slot.is_null() || slot == object_tp_init as *mut c_void
+}
+
+/// Whether C can make an instance of `ty` with the type's own `tp_new` and
+/// `tp_init`, and no class of the VM's to ask (see
+/// [`crate::dunder_shim::builds_itself`]).
+#[inline]
+unsafe fn builds_itself(ty: *mut PyTypeObject) -> bool {
+    let flags = known_flags(ty);
+    if flags & tyflag::BUILDS_KNOWN != 0 {
+        return flags & tyflag::BUILDS != 0;
+    }
+    if flags & tyflag::READIED == 0 {
+        return false;
+    }
+    const HEAPTYPE: u64 = 1 << 9;
+    const NO_INSTANCES: u64 = 1 << 7 | 1 << 20;
+    let tp_flags = unsafe { (*ty).tp_flags } as u64;
+    let yes = tp_flags & (HEAPTYPE | NO_INSTANCES) == 0
+        && !unsafe { (*ty).tp_new }.is_null()
+        && unsafe { crate::dunder_shim::builds_itself(ty) };
+    let known = if yes {
+        tyflag::BUILDS_KNOWN | tyflag::BUILDS
+    } else {
+        tyflag::BUILDS_KNOWN
+    };
+    add_type_flags(ty, known, None);
+    yes
+}
+
+/// `ty(*args, **kwds)` for a type that [`builds_itself`], as CPython's
+/// `type_call` does it.
+unsafe fn build(ty: *mut PyObject, args: *mut PyObject, kwds: *mut PyObject) -> *mut PyObject {
+    type NewFunc =
+        unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject;
+    type InitProc = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int;
+    let cls = ty.cast::<PyTypeObject>();
+    let new: NewFunc = unsafe { std::mem::transmute((*cls).tp_new) };
+    let made = unsafe { new(cls, args, kwds) };
+    if made.is_null() {
+        return made;
+    }
+    let of = unsafe { (*made).ob_type };
+    let failed = if std::ptr::eq(of, cls) {
+        let init = unsafe { (*cls).tp_init };
+        !is_no_init(init) && {
+            let init: InitProc = unsafe { std::mem::transmute(init) };
+            unsafe { init(made, args, kwds) < 0 }
+        }
+    } else if unsafe { PyType_IsSubtype(of, cls) } != 0 {
+        // (Its `__init__` may be a Python function.)
+        let init = unsafe { crate::abstract_::PyObject_GetAttrString(made, c"__init__".as_ptr()) };
+        let done = if init.is_null() {
+            init
+        } else {
+            unsafe { crate::abstract_::PyObject_Call(init, args, kwds) }
+        };
+        unsafe {
+            crate::object::Py_DecRef(init);
+            crate::object::Py_DecRef(done);
+        }
+        done.is_null()
+    } else {
+        false
+    };
+    if failed {
+        unsafe { crate::object::Py_DecRef(made) };
+        return ptr::null_mut();
+    }
+    made
+}
+
+/// `callable(args…)` for a class whose call is [`type_tp_call`], which needs
+/// a tuple of them only to take it apart: `None`, with nothing done, for
+/// anything else.
+///
+/// # Safety
+/// `callable` must be live, and `args` point at `n` live pointers.
+pub(crate) unsafe fn call_class(
+    callable: *mut PyObject,
+    args: *const *mut PyObject,
+    n: usize,
+) -> Option<*mut PyObject> {
+    let meta = unsafe { (*callable).ob_type };
+    if !std::ptr::eq(meta, PyType_Type.as_ptr())
+        || unsafe { (*meta).tp_call } != type_tp_call as *mut c_void
+    {
+        return None;
+    }
+    if unsafe { builds_itself(callable.cast()) } {
+        let tuple = unsafe {
+            crate::containers::_WeavePy_TuplePackFromArray(n as crate::object::PySsizeT, args)
+        };
+        let made = unsafe { build(callable, tuple, ptr::null_mut()) };
+        unsafe { crate::object::Py_DecRef(tuple) };
+        return Some(made);
+    }
+    let Object::Type(cls) = (unsafe { crate::object::clone_object(callable) }) else {
+        return None;
+    };
+    let args = crate::vectorcall::Args::collect(n, |k| unsafe {
+        let p = *args.add(k);
+        if p.is_null() {
+            Object::None
+        } else {
+            crate::object::clone_object(p)
+        }
+    });
+    let result = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.instantiate(cls, &args, &[]))
+    })?;
+    Some(match result {
+        Ok(v) => crate::object::into_owned(v),
+        Err(err) => {
+            crate::errors::set_pending_from_runtime(err);
+            ptr::null_mut()
+        }
+    })
 }
 
 /// True when `slot` is the VM-forwarding call bridge. `PyObject_Call`'s
@@ -4024,7 +4153,7 @@ pub unsafe extern "C" fn PyType_GetQualName(ty: *mut PyTypeObject) -> *mut PyObj
     }
     let s = unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned();
     let bare = s.rsplit('.').next().unwrap_or(&s).to_owned();
-    crate::object::into_owned(Object::from_str(bare))
+    crate::texts::make(&bare)
 }
 
 #[no_mangle]
@@ -4707,6 +4836,13 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     0
 }
 
+/// Whether `ty` is `list` or `tuple` itself, which its items don't have to be
+/// looked at for.
+#[inline]
+pub(crate) fn is_list_or_tuple(ty: *mut PyTypeObject) -> bool {
+    std::ptr::eq(ty, PyList_Type.as_ptr()) || std::ptr::eq(ty, PyTuple_Type.as_ptr())
+}
+
 /// Whether `ty` is `float` or `int` itself: neither a sequence nor a buffer,
 /// and a subtype of itself and `object` alone.
 #[inline]
@@ -4827,7 +4963,7 @@ pub unsafe extern "C" fn PyType_GetName(ty: *mut PyTypeObject) -> *mut PyObject 
         return ptr::null_mut();
     }
     if let Some(cls) = unsafe { bridge_type(ty) } {
-        return crate::object::into_owned(Object::from_str(cls.name.clone()));
+        return crate::texts::make(&cls.name);
     }
     let np = unsafe { (*ty).tp_name };
     if np.is_null() {
@@ -4835,5 +4971,5 @@ pub unsafe extern "C" fn PyType_GetName(ty: *mut PyTypeObject) -> *mut PyObject 
     }
     let full = unsafe { std::ffi::CStr::from_ptr(np) }.to_string_lossy();
     let bare = full.rsplit('.').next().unwrap_or(&full);
-    crate::object::into_owned(Object::from_str(bare))
+    crate::texts::make(bare)
 }

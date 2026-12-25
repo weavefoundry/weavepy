@@ -1304,6 +1304,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(strings::PyUnicode_Find),
     addr!(strings::PyBytes_FromObject),
     // Called from `varargs.c` alone.
+    addr!(crate::vectorcall::_WeavePy_CallMethodNamed),
     addr!(argparse::_WeavePy_Arg_Tether),
     addr!(argparse::_WeavePy_Kwargs_Pop),
     addr!(argparse::_WeavePy_Kwargs_Len),

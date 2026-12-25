@@ -140,6 +140,10 @@ pub unsafe extern "C" fn PyMemoryView_FromObject(exporter: *mut PyObject) -> *mu
     let mv = match &obj {
         Object::Bytes(b) => PyMemoryView::from_bytes(b.clone()),
         Object::ByteArray(b) => PyMemoryView::from_bytearray(b.clone()),
+        Object::MemoryView(other) if other.released.get() => {
+            crate::errors::set_value_error("operation forbidden on released memoryview object");
+            return ptr::null_mut();
+        }
         Object::MemoryView(other) => clone_memoryview(other),
         _ => {
             // Generic path: drive the buffer protocol on the exporter and

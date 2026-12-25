@@ -133,6 +133,7 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     if !crate::mirror::no_watched_lists() {
         unsafe { crate::mirror::sync_watched_lists() };
     }
+    unsafe { crate::kept::after_python() };
     Some(r)
 }
 
@@ -204,12 +205,12 @@ pub(crate) fn call_released<R>(body: impl Fn() -> R) -> R {
     if !outermost
         || top.is_null()
         || top != LAST_INTERPRETER.load(Ordering::Relaxed)
-        || crate::mirror::any_seeded_lists()
         || !crate::types::static_hierarchy_published()
     {
         return ensure_active_released(body);
     }
     let _guard = weavepy_vm::vm_singletons::enter_released_cext_call();
+    unsafe { crate::mirror::flush_seeded_lists() };
     let _scope = InterpScope(ACTIVE_INTERP.with(|c| c.replace(top)));
     let r = body();
     unsafe { crate::mirror::reconcile_seeded_lists() };
@@ -235,6 +236,7 @@ fn run_active<R>(
         // Context is already live here — a safe point to publish the static
         // builtins' `tp_bases`/`tp_mro` (run-once; needs the allocator).
         crate::types::publish_static_type_hierarchy();
+        unsafe { crate::kept::after_python() };
         let r = body();
         // A `PySequence_Fast` result is read through raw macros between the
         // extension's nested VM callbacks; republish just those watched

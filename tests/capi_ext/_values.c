@@ -1170,6 +1170,328 @@ values_own(PyObject *m, PyObject *const *a, Py_ssize_t n)
     return t;
 }
 
+/* api(name, ...): one C API function on the arguments, as an extension would
+ * use it. */
+static PyObject *
+api_next(PyObject *dict, PyObject *each)
+{
+    /* What PyDict_Next lends; `each` may be NULL, or is called between two
+     * steps, when the loop sets the entry to what it returns. */
+    PyObject *out = PyList_New(0), *k, *v;
+    Py_ssize_t at = 0;
+    while (out != NULL && PyDict_Next(dict, &at, &k, &v)) {
+        PyObject *pair = PyTuple_Pack(2, k, v);
+        int r = pair == NULL ? -1 : PyList_Append(out, pair);
+        Py_XDECREF(pair);
+        if (r == 0 && each != NULL) {
+            PyObject *w = PyObject_CallFunctionObjArgs(each, k, v, NULL);
+            r = w == NULL ? -1 : PyDict_SetItem(dict, k, w);
+            /* (The key is the dictionary's own still.) */
+            if (r == 0 && PyDict_GetItemWithError(dict, k) != w) {
+                PyErr_SetString(PyExc_AssertionError, "another object");
+                r = -1;
+            }
+            Py_XDECREF(w);
+        }
+        if (r < 0) {
+            Py_CLEAR(out);
+        }
+    }
+    return out;
+}
+
+static PyObject *
+api_view(PyObject *o, PyObject *add)
+{
+    /* The items that C reads (and, with `add`, changes) through the fields
+     * of a memory view of doubles or bytes. */
+    PyObject *mv = PyMemoryView_FromObject(o);
+    if (mv == NULL) {
+        return NULL;
+    }
+    Py_buffer *b = PyMemoryView_GET_BUFFER(mv);
+    PyObject *out = PyList_New(0);
+    Py_ssize_t at[4] = {0};
+    Py_ssize_t n = b->len / b->itemsize;
+    for (Py_ssize_t i = 0; out != NULL && i < n; i++) {
+        char *p = b->buf;
+        for (int d = 0; d < b->ndim; d++) {
+            p += at[d] * b->strides[d];
+        }
+        if (add != NULL) {
+            *(unsigned char *)p += (unsigned char)PyLong_AsLong(add);
+        }
+        PyObject *x = PyLong_FromLong(*(unsigned char *)p);
+        if (x == NULL || PyList_Append(out, x) < 0) {
+            Py_CLEAR(out);
+        }
+        Py_XDECREF(x);
+        for (int d = b->ndim - 1; d >= 0 && ++at[d] == b->shape[d]; d--) {
+            at[d] = 0;
+        }
+    }
+    Py_DECREF(mv);
+    return out;
+}
+
+static PyObject *
+api_buffer(PyObject *o, int flags)
+{
+    Py_buffer b;
+    if (PyObject_GetBuffer(o, &b, flags) < 0) {
+        return NULL;
+    }
+    PyObject *r = Py_BuildValue("(y#niniNNNO)", (char *)b.buf, b.len, b.len, b.readonly,
+                                b.itemsize, b.ndim,
+                                b.format ? PyUnicode_FromString(b.format) : Py_NewRef(Py_None),
+                                b.shape ? PyLong_FromSsize_t(b.shape[0]) : Py_NewRef(Py_None),
+                                b.strides ? PyLong_FromSsize_t(b.strides[0]) : Py_NewRef(Py_None),
+                                b.obj);
+    PyBuffer_Release(&b);
+    if (b.obj != NULL) {
+        PyErr_SetString(PyExc_AssertionError, "a released buffer has no object");
+        Py_CLEAR(r);
+    }
+    return r;
+}
+
+/* A list's items, or how many a dictionary or a set has, by the macros. */
+static PyObject *
+api_struct(PyObject *o)
+{
+    if (PyList_CheckExact(o)) {
+        PyObject *v = PyTuple_New(PyList_GET_SIZE(o));
+        for (Py_ssize_t j = 0; v != NULL && j < PyList_GET_SIZE(o); j++) {
+            PyTuple_SET_ITEM(v, j, Py_NewRef(PyList_GET_ITEM(o, j)));
+        }
+        return v;
+    }
+    return PyLong_FromSsize_t(PyDict_CheckExact(o) ? PyDict_GET_SIZE(o)
+                              : PyAnySet_CheckExact(o) ? PySet_GET_SIZE(o) : -1);
+}
+
+static PyObject *
+values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
+{
+    const char *name = PyUnicode_AsUTF8(args[0]);
+    PyObject *a = n > 1 ? args[1] : NULL, *b = n > 2 ? args[2] : NULL, *c = n > 3 ? args[3] : NULL;
+    PyObject *r = NULL;
+    int i = 0;
+#define IS(s) (strcmp(name, s) == 0)
+#define DONE(e) do { i = (e); return i < 0 ? NULL : PyLong_FromLong(i); } while (0)
+#define LENT(e) do { r = (e); if (r != NULL) return Py_NewRef(r); if (PyErr_Occurred()) return NULL; \
+                     return PyUnicode_FromString("nothing"); } while (0)
+    if (IS("dict_get")) LENT(PyDict_GetItem(a, b));
+    if (IS("dict_getwe")) LENT(PyDict_GetItemWithError(a, b));
+    if (IS("dict_getstr")) LENT(PyDict_GetItemString(a, PyUnicode_AsUTF8(b)));
+    if (IS("dict_getref")) {
+        i = PyDict_GetItemRef(a, b, &r);
+        return i < 0 ? NULL : Py_BuildValue("(iN)", i, r ? r : Py_NewRef(Py_None));
+    }
+    if (IS("dict_set")) DONE(PyDict_SetItem(a, b, c));
+    if (IS("dict_setstr")) DONE(PyDict_SetItemString(a, PyUnicode_AsUTF8(b), c));
+    if (IS("dict_del")) DONE(PyDict_DelItem(a, b));
+    if (IS("dict_has")) DONE(PyDict_Contains(a, b));
+    if (IS("dict_default")) LENT(PyDict_SetDefault(a, b, c));
+    if (IS("dict_pop")) {
+        i = PyDict_Pop(a, b, &r);
+        return i < 0 ? NULL : Py_BuildValue("(iN)", i, r ? r : Py_NewRef(Py_None));
+    }
+    if (IS("dict_next")) return api_next(a, b);
+    if (IS("dict_same")) {
+        /* The same key twice gives the same pointer, with no reference held. */
+        r = PyDict_GetItemWithError(a, b);
+        return PyBool_FromLong(r != NULL && r == PyDict_GetItemWithError(a, b));
+    }
+    if (IS("dict_parts")) {
+        return Py_BuildValue("(NNN)", PyDict_Keys(a), PyDict_Values(a), PyDict_Items(a));
+    }
+    if (IS("mapping_parts")) {
+        return Py_BuildValue("(NNN)", PyMapping_Keys(a), PyMapping_Values(a), PyMapping_Items(a));
+    }
+    if (IS("dict_new")) {
+        r = PyDict_New();
+        for (Py_ssize_t k = 1; k + 1 < n; k += 2) {
+            if (PyDict_SetItem(r, args[k], args[k + 1]) < 0) {
+                Py_DECREF(r);
+                return NULL;
+            }
+        }
+        return PyDict_GET_SIZE(r) == PyDict_Size(r) ? r : NULL;
+    }
+    if (IS("set_has")) DONE(PySet_Contains(a, b));
+    if (IS("set_add")) DONE(PySet_Add(a, b));
+    if (IS("set_discard")) DONE(PySet_Discard(a, b));
+    if (IS("get")) return PyObject_GetItem(a, b);
+    if (IS("set")) DONE(PyObject_SetItem(a, b, c));
+    if (IS("del")) DONE(PyObject_DelItem(a, b));
+    if (IS("hash")) {
+        Py_hash_t h = PyObject_Hash(a);
+        return h == -1 ? NULL : PyLong_FromSsize_t(h);
+    }
+    if (IS("size")) {
+        Py_ssize_t k = PyObject_Size(a);
+        return k < 0 ? NULL : PyLong_FromSsize_t(k);
+    }
+    if (IS("list")) return PySequence_List(a);
+    if (IS("tuple")) return PySequence_Tuple(a);
+    if (IS("astuple")) return PyList_AsTuple(a);
+    if (IS("sort")) DONE(PyList_Sort(a));
+    if (IS("reverse")) DONE(PyList_Reverse(a));
+    if (IS("insert")) DONE(PyList_Insert(a, PyLong_AsSsize_t(b), c));
+    if (IS("append")) DONE(PyList_Append(a, b));
+    if (IS("kept")) {
+        /* What `keep` was given, as the macros have it. */
+        PyObject *out = PyList_New(0);
+        for (Py_ssize_t k = 0; out != NULL && kept != NULL && k < PyTuple_GET_SIZE(kept); k++) {
+            PyObject *v = api_struct(PyTuple_GET_ITEM(kept, k));
+            if (v == NULL || PyList_Append(out, v) < 0) {
+                Py_CLEAR(out);
+            }
+            Py_XDECREF(v);
+        }
+        return out;
+    }
+    if (IS("after")) {
+        /* `b()`, and what the macros have of `a` then. */
+        r = PyObject_CallNoArgs(b);
+        if (r == NULL) {
+            return NULL;
+        }
+        Py_DECREF(r);
+        return api_struct(a);
+    }
+    if (IS("checks")) {
+        return Py_BuildValue("(iiiiii)", PySequence_Check(a), PyMapping_Check(a), PyNumber_Check(a),
+                             PyObject_CheckBuffer(a), PyIndex_Check(a), PyCallable_Check(a));
+    }
+    if (IS("number")) {
+        /* `int(a)` and `float(a)`, and whether each is `a` itself. */
+        PyObject *l = PyNumber_Long(a), *f = l == NULL ? NULL : PyNumber_Float(a);
+        if (f == NULL) {
+            Py_XDECREF(l);
+            return NULL;
+        }
+        return Py_BuildValue("(NNii)", l, f, l == a, f == a);
+    }
+    if (IS("float")) return PyNumber_Float(a);
+    if (IS("deep")) {
+        /* Dictionaries, lists, and sets that C makes, in each other. */
+        PyObject *top = PyList_New(0), *last = top;
+        for (long k = PyLong_AsLong(a); top != NULL && k > 0; k--) {
+            PyObject *d = PyDict_New(), *l = PyList_New(0), *t = PySet_New(NULL);
+            if (PyList_Append(last, d) < 0 || PyList_Append(last, t) < 0 || PyDict_SetItemString(d, "l", l) < 0) {
+                Py_CLEAR(top);
+            }
+            Py_DECREF(d);
+            Py_DECREF(t);
+            Py_DECREF(l);
+            last = l;
+        }
+        return top;
+    }
+    if (IS("each")) {
+        /* `for x in a: out.append(b(x))` */
+        PyObject *out = PyList_New(0), *x, *it = PyObject_GetIter(a);
+        while (it != NULL && (x = PyIter_Next(it)) != NULL) {
+            r = b == NULL ? Py_NewRef(x) : PyObject_CallOneArg(b, x);
+            Py_DECREF(x);
+            if (r == NULL || PyList_Append(out, r) < 0) {
+                Py_CLEAR(it);
+            }
+            Py_XDECREF(r);
+        }
+        Py_XDECREF(it);
+        if (PyErr_Occurred()) {
+            Py_CLEAR(out);
+        }
+        return out;
+    }
+    if (IS("method")) return PyObject_CallMethod(a, PyUnicode_AsUTF8(b), NULL);
+    if (IS("method_o")) return PyObject_CallMethod(a, PyUnicode_AsUTF8(b), "O", c);
+    if (IS("method_oi")) return PyObject_CallMethod(a, PyUnicode_AsUTF8(b), "Oi", c, 7);
+    if (IS("method_t")) return PyObject_CallMethod(a, PyUnicode_AsUTF8(b), "(Oi)", c, 7);
+    if (IS("method_args")) return PyObject_CallMethodObjArgs(a, b, c, n > 4 ? args[4] : NULL, NULL);
+    if (IS("function")) return PyObject_CallFunction(a, NULL);
+    if (IS("function_o")) return PyObject_CallFunction(a, "O", b);
+    if (IS("function_sid")) return PyObject_CallFunction(a, "sid", "text", 5, 2.5);
+    if (IS("call")) return PyObject_Call(a, b, c);
+    if (IS("call0")) return PyObject_CallNoArgs(a);
+    if (IS("call1")) return PyObject_CallOneArg(a, b);
+    if (IS("getattr")) return PyObject_GetAttr(a, b);
+    if (IS("getattrs")) return PyObject_GetAttrString(a, PyUnicode_AsUTF8(b));
+    if (IS("setattr")) DONE(PyObject_SetAttr(a, b, c));
+    if (IS("setattrs")) DONE(PyObject_SetAttrString(a, PyUnicode_AsUTF8(b), c));
+    if (IS("raise")) {
+        if (b == NULL) {
+            PyErr_SetNone(a);
+        }
+        else {
+            PyErr_SetString(a, PyUnicode_AsUTF8(b));
+        }
+        return NULL;
+    }
+    if (IS("dropped")) {
+        /* Raised and cleared, `c` times, and then raised. */
+        for (long k = PyLong_AsLong(c); k >= 0; k--) {
+            PyErr_SetString(a, PyUnicode_AsUTF8(b));
+            if (!PyErr_Occurred() || !PyErr_ExceptionMatches(a) || !PyErr_ExceptionMatches(PyExc_Exception)) {
+                return PyUnicode_FromString("no match");
+            }
+            if (k > 0) {
+                PyErr_Clear();
+            }
+        }
+        return NULL;
+    }
+    if (IS("caught")) {
+        /* What calling `a` raises, handed over and cleared. */
+        r = PyObject_CallNoArgs(a);
+        if (r != NULL) {
+            return r;
+        }
+        return PyErr_GetRaisedException();
+    }
+    if (IS("text")) return PyUnicode_FromStringAndSize(PyBytes_AS_STRING(a), PyBytes_GET_SIZE(a));
+    if (IS("texts")) return PyUnicode_FromString(PyBytes_AS_STRING(a));
+    if (IS("utf8")) {
+        Py_ssize_t k, m;
+        const char *p = PyUnicode_AsUTF8AndSize(a, &k), *q;
+        if (p == NULL) {
+            return NULL;
+        }
+        q = PyUnicode_AsUTF8AndSize(a, &m);
+        if (p != q || k != m || p[k] != 0) {
+            PyErr_SetString(PyExc_AssertionError, "the text moved");
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(p, k);
+    }
+    if (IS("concat")) return PyUnicode_Concat(a, b);
+    if (IS("buffer")) return api_buffer(a, (int)PyLong_AsLong(b));
+    if (IS("view")) return api_view(a, b);
+    if (IS("numbers")) {
+        /* Numbers made and let go of between two that stay. */
+        long v = PyLong_AsLong(a);
+        PyObject *x = PyLong_FromLong(v);
+        for (int k = 0; k < 5; k++) {
+            Py_DECREF(PyLong_FromLong(v * k + 70000));
+            Py_DECREF(PyFloat_FromDouble(v + k * 0.5));
+        }
+        PyObject *y = PyLong_FromLong(-v), *z = PyFloat_FromDouble(v + 0.25);
+        if (PyLong_AsLong(x) != v || PyLong_AsLong(y) != -v || PyFloat_AS_DOUBLE(z) != v + 0.25) {
+            PyErr_SetString(PyExc_AssertionError, "a number changed");
+            return NULL;
+        }
+        return Py_BuildValue("(NNN)", x, y, z);
+    }
+#undef IS
+#undef DONE
+#undef LENT
+    PyErr_SetString(PyExc_LookupError, name);
+    return NULL;
+}
+
 static PyMethodDef values_methods[] = {
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
     {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},
@@ -1201,6 +1523,7 @@ static PyMethodDef values_methods[] = {
     {"parsed", FAST(values_parsed), METH_VARARGS | METH_KEYWORDS, NULL},
     {"follow", FAST(values_follow), METH_FASTCALL, NULL},
     {"hold", values_hold, METH_O, NULL},
+    {"api", FAST(values_api), METH_FASTCALL, NULL},
     {NULL},
 };
 

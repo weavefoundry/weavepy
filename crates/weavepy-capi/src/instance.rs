@@ -664,8 +664,17 @@ pub(crate) fn park_dead(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc
     if !inst.c_body.is_struct() {
         return Err(inst);
     }
+    const KNOWN: usize = tyflag::VALUE_BASE_KNOWN | tyflag::CONTAINER_BASE_KNOWN;
     let ty = unsafe { (*p).ob_type };
-    if crate::types::known_flags(ty) & KIND != PLAIN {
+    let mut kind = crate::types::known_flags(ty) & KIND;
+    if kind & KNOWN != KNOWN {
+        // (A type whose instances C makes and drops by itself hasn't been
+        // asked about yet.)
+        crate::types::has_native_value_base(ty);
+        crate::types::has_container_base(ty, &inst.class.borrow());
+        kind = crate::types::known_flags(ty) & KIND;
+    }
+    if kind != PLAIN {
         return Err(inst);
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };

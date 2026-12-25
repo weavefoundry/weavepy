@@ -726,7 +726,7 @@ pub unsafe extern "C" fn PyUnicode_Append(pleft: *mut *mut PyObject, right: *mut
         }
         return;
     };
-    let joined = into_owned(Object::from_str(format!("{a}{b}")));
+    let joined = crate::texts::make(&format!("{a}{b}"));
     unsafe {
         Py_DecRef(left);
         *pleft = joined;

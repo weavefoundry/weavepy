@@ -617,7 +617,7 @@ fn getset_descr_box(
     let name_c = std::ffi::CString::new(meta.name.as_str())
         .unwrap_or_default()
         .into_raw();
-    let d_name = crate::object::into_owned(Object::from_str(meta.name.clone()));
+    let d_name = crate::texts::make(&meta.name);
     let mut bx = Box::new(GetSetDescrBox {
         head: PyObject {
             ob_refcnt: IMMORTAL_REFCNT,
@@ -1251,12 +1251,14 @@ pub(crate) unsafe fn inline_prefix<'a>(
     (pre.magic == crate::mirror::MIRROR_MAGIC && pre.inst.is_some()).then_some(pre)
 }
 
-/// The next item of one of the VM's own iterators over a list, tuple or
-/// range, when it has one ready: a step that runs no code.
+/// The next step of one of the VM's own iterators over a built-in container,
+/// a string, or a range, where that runs no code.
 ///
 /// # Safety
 /// `p` must be a valid `PyObject*`.
-pub(crate) unsafe fn own_iterator_step(p: *mut PyObject) -> Option<Object> {
+pub(crate) unsafe fn own_iterator_step(
+    p: *mut PyObject,
+) -> Option<Result<Option<Object>, weavepy_vm::error::RuntimeError>> {
     let ty = unsafe { (*p).ob_type };
     if !std::ptr::eq(ty, crate::types::PySeqIter_Type.as_ptr()) || !is_weavepy_owned(p) {
         return None;
@@ -1266,7 +1268,17 @@ pub(crate) unsafe fn own_iterator_step(p: *mut PyObject) -> Option<Object> {
         return None;
     };
     // SAFETY: the view ends with a step that runs no code.
-    unsafe { c.peek_mut() }.and_then(weavepy_vm::object::PyIterator::pure_next)
+    let it = unsafe { c.peek_mut() }?;
+    if let Some(v) = it.pure_next() {
+        return Some(Ok(Some(v)));
+    }
+    // (Any other cursor past its first step, with an item left.)
+    if let Some(v) = it.pure_peek() {
+        if it.pure_skip() {
+            return Some(Ok(Some(v)));
+        }
+    }
+    it.steps_quietly().then(|| it.next_value_checked())
 }
 
 /// The value of `p`, whose reference the caller gives up: what C returned.
@@ -1362,6 +1374,11 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
         return Object::None;
     }
     let head = unsafe { &*(p as *const PyObject) };
+    if std::ptr::eq(head.ob_type, crate::types::PyUnicode_Type.as_ptr()) {
+        if let Some(o) = unsafe { crate::peek::value_of(p) } {
+            return o.clone();
+        }
+    }
     // An `int` or a `float`: the value it was made for.
     if (std::ptr::eq(head.ob_type, crate::types::PyLong_Type.as_ptr())
         || std::ptr::eq(head.ob_type, crate::types::PyFloat_Type.as_ptr()))
@@ -1665,6 +1682,9 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
     if op.is_null() {
         return;
     }
+    if unsafe { crate::scalars::release(op) || crate::texts::release(op) } {
+        return;
+    }
     // RFC 0046 (wave 4): a faithful *instance body*'s lifetime is owned by
     // its native `PyInstance`, not by C's refcount (RFC 0045). A stock
     // extension compiles CPython's *inlined* `Py_DECREF`, which on
@@ -1688,6 +1708,13 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
     // A foreign object is never one of our bodies; let its own `tp_dealloc`
     // (below) run.
     let owned = is_weavepy_owned(op);
+    // (A built-in type's own `tp_dealloc` is `free_box`.)
+    if owned
+        && crate::types::known_flags(unsafe { (*op).ob_type }) & crate::types::tyflag::FAITHFUL != 0
+    {
+        unsafe { free_box(op) };
+        return;
+    }
     if owned && unsafe { crate::mirror::is_instance_body(op) } {
         unsafe { free_box(op) };
         return;
@@ -1753,7 +1780,13 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             }
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
-            if !(crate::scalars::is_number_type(ty) && unsafe { crate::scalars::keep(p) }) {
+            let kept = if crate::scalars::is_number_type(ty) {
+                unsafe { crate::scalars::keep(p) }
+            } else {
+                std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
+                    && unsafe { crate::texts::keep(p) }
+            };
+            if !kept {
                 unsafe { crate::mirror::free_mirror(p) };
             }
             return;
@@ -1778,6 +1811,11 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             crate::argparse::drop_tethered(p);
             if std::ptr::eq(ty, crate::types::PyList_Type.as_ptr())
                 && unsafe { crate::bare::release_list(p) || crate::parked::park_list(p) }
+            {
+                return;
+            }
+            if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr())
+                && unsafe { crate::dicts::release(p) }
             {
                 return;
             }
@@ -2052,7 +2090,7 @@ pub unsafe extern "C" fn Py_DecRef(op: *mut PyObject) {
             std::backtrace::Backtrace::force_capture()
         );
     }
-    if head.ob_refcnt == 0 {
+    if head.ob_refcnt == 0 && !unsafe { crate::scalars::release(op) || crate::texts::release(op) } {
         unsafe { free_box(op) };
     }
 }

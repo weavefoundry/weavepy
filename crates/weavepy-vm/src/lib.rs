@@ -74,6 +74,7 @@ pub mod hot_gates;
 pub mod import;
 pub mod import_time;
 pub mod inst_dict;
+pub mod keyed;
 mod lazy_arc;
 mod leaf_plan;
 pub mod linejump;
@@ -1562,6 +1563,46 @@ impl Default for Interpreter {
     }
 }
 
+/// What C calls: a Python function, and the object that goes ahead of the
+/// arguments if it's called as a method.
+#[derive(Clone, Copy)]
+#[allow(missing_debug_implementations)]
+pub struct VectorCallee<'a> {
+    f: &'a Rc<PyFunction>,
+    recv: Option<&'a Object>,
+}
+
+impl<'a> VectorCallee<'a> {
+    /// `callable`, a function or a method bound to its object; `None` for
+    /// anything else.
+    #[must_use]
+    pub fn of(callable: &'a Object) -> Option<Self> {
+        match callable {
+            Object::Function(f) => Some(Self { f, recv: None }),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => Some(Self {
+                    f,
+                    recv: Some(&bm.receiver),
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The function `f` as a method of `recv`.
+    #[must_use]
+    pub fn method(f: &'a Object, recv: &'a Object) -> Option<Self> {
+        match f {
+            Object::Function(f) => Some(Self {
+                f,
+                recv: Some(recv),
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl Interpreter {
     pub fn new() -> Self {
         Self::default()
@@ -2275,6 +2316,15 @@ impl Interpreter {
         self.builtins.clone()
     }
 
+    /// Whether this interpreter is the one that runs, with its own handles:
+    /// a function it called has called back.
+    #[inline]
+    fn is_running_here(&self) -> bool {
+        crate::vm_singletons::current_interpreter_ptr()
+            == Some(std::ptr::from_ref::<Self>(self).cast_mut())
+            && crate::vm_singletons::thread_handles_are(&self.frame_stack)
+    }
+
     /// Public dispatch entry point used by the C-API
     /// (RFC 0022). Equivalent to invoking `callable(*args, **kwargs)`
     /// in source, but reachable from outside the VM dispatch loop.
@@ -2586,6 +2636,16 @@ impl Interpreter {
     /// Public iterator-construction entry point. Mirrors `iter(o)`.
     /// Used by `PyObject_GetIter` in the C-API.
     pub fn iter_object(&mut self, value: Object) -> Result<Object, RuntimeError> {
+        // (A built-in's own cursor is made by no code at all.)
+        if self.is_running_here()
+            || matches!(
+                value,
+                Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Str(_)
+            )
+        {
+            let globals = self.builtins.clone();
+            return self.make_iter(&value, &globals);
+        }
         let _interp_guard =
             crate::vm_singletons::publish_interpreter_ptr(std::ptr::from_mut::<Self>(self));
         let _handles = self.activate_thread_handles();
@@ -2631,6 +2691,10 @@ impl Interpreter {
             {
                 return Ok(Some(v));
             }
+        }
+        if self.is_running_here() {
+            let globals = self.builtins.clone();
+            return self.iter_next(&iter, &globals);
         }
         let _interp_guard =
             crate::vm_singletons::publish_interpreter_ptr(std::ptr::from_mut::<Self>(self));
@@ -85839,25 +85903,58 @@ impl Interpreter {
         Some(result)
     }
 
+    /// The method that `obj.name(...)` calls with `obj` ahead of the
+    /// arguments, where that is a Python function of `obj`'s class which
+    /// nothing of `obj`'s own hides: what reading `obj.name` would bind.
+    /// `None` leaves it to the read, which remembers what it finds for the
+    /// next call.
+    pub fn method_quick(obj: &Object, name: &Object) -> Option<Object> {
+        let (Object::Instance(inst), Object::Str(name)) = (obj, name) else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if crate::object::exotic_str_keys_possible()
+            || name.starts_with("__")
+            || cls.native_kind.get() != 0
+            || inst.native.get().is_some()
+        {
+            return None;
+        }
+        let (InstGetattrClass::Shadowed, _) = instance_getattr_entry(cls, name)? else {
+            return None;
+        };
+        // SAFETY: a read that runs no code.
+        if unsafe { inst.attr_peek_has(name, SharedStr::hash_cached(name)) } != Some(false) {
+            return None;
+        }
+        cls.lookup(name)
+            .filter(|f| matches!(f, Object::Function(_)))
+    }
+
+    /// `obj.name = value` where that is a store in a plain instance, or one
+    /// that a setter which only stores makes, and runs nothing else. `false`,
+    /// with nothing done, for any other.
+    pub fn store_attr_quick(&self, obj: &Object, name: &Object, value: &Object) -> bool {
+        let (Object::Instance(_), Object::Str(key)) = (obj, name) else {
+            return false;
+        };
+        let args = [obj.clone(), name.clone(), value.clone()];
+        matches!(Self::leaf_setattr(&args), Some(Ok(_)))
+            || self.setattr_leaf_setter(obj, key, value)
+    }
+
     /// A call from C of `callable`, as [`Self::call_vector_kept`] has it,
     /// when that is a warm pure leaf's: evaluated in place, with no
     /// activation. `None`, nothing having happened, for anything else.
     pub fn call_vector_leaf(
         &mut self,
-        callable: &Object,
+        callable: VectorCallee<'_>,
         nargs: usize,
         names: &[Object],
         arg: impl Fn(usize) -> Object,
     ) -> Option<Object> {
         const MOST: usize = Interpreter::NATIVE_LEAF_ARGS;
-        let (f, recv) = match callable {
-            Object::Function(f) => (f, None),
-            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
-                Object::Function(f) => (f, Some(&bm.receiver)),
-                _ => return None,
-            },
-            _ => return None,
-        };
+        let VectorCallee { f, recv } = callable;
         // SAFETY: GIL-serialized raw read of the function's code cell; the
         // callable holds the function, and nothing here replaces it.
         let code = unsafe { &*f.code.as_ptr() };
@@ -85930,7 +86027,7 @@ impl Interpreter {
     #[cfg(not(feature = "jit"))]
     pub fn call_vector_kept(
         &mut self,
-        _callable: &Object,
+        _callable: VectorCallee<'_>,
         _nargs: usize,
         _names: &[Object],
         _arg: impl Fn(usize) -> Object,
@@ -85946,19 +86043,12 @@ impl Interpreter {
     #[cfg(feature = "jit")]
     pub fn call_vector_kept(
         &mut self,
-        callable: &Object,
+        callable: VectorCallee<'_>,
         nargs: usize,
         names: &[Object],
         arg: impl Fn(usize) -> Object,
     ) -> Option<Result<Object, RuntimeError>> {
-        let (f, recv) = match callable {
-            Object::Function(f) => (f, None),
-            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
-                Object::Function(f) => (f, Some(&bm.receiver)),
-                _ => return None,
-            },
-            _ => return None,
-        };
+        let VectorCallee { f, recv } = callable;
         // (See `call_object`.)
         if crate::vm_singletons::current_interpreter_ptr() != Some(std::ptr::from_mut::<Self>(self))
             || !crate::vm_singletons::thread_handles_are(&self.frame_stack)
@@ -116945,6 +117035,27 @@ fn exc_family_bit(name: &str) -> u16 {
         Some(i) => 1 << i,
         None => 0,
     }
+}
+
+/// `class(arg)`, or `class()` for no `arg`, of a built-in exception class
+/// that does no more than keep its arguments; `None` for any other.
+pub fn plain_exception(
+    class: &Rc<crate::types::TypeObject>,
+    arg: Option<&Object>,
+) -> Option<Object> {
+    (class.flags.is_builtin && exc_family_flags(class) == 0)
+        .then(|| crate::builtin_types::exception_from_parts(class.clone(), arg.cloned()))
+}
+
+/// Whether the exception class `class` is a program's own and has an
+/// `__init__` or a `__new__` that has to run.
+pub fn exception_has_constructor(class: &crate::types::TypeObject) -> bool {
+    !class.flags.is_builtin
+        && (exc_family_flags(class) & EXC_CUSTOM_INIT != 0
+            || matches!(
+                class.lookup("__new__"),
+                Some(Object::Function(_) | Object::StaticMethod(_))
+            ))
 }
 
 /// Which exception families `cls` inherits from, memoised on the type

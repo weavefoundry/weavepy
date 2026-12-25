@@ -11940,6 +11940,66 @@ branch and pull request.
     to date after every callback that changed it. Up to now a change made in
     some callbacks wasn't seen. A constant tuple returned by C had a count of
     one, by which C may write in it. It now has the count CPython gives it.
+  - Batch 155 (2026-12-25) is about the C API functions that extensions
+    call most. A sweep of 107 of them counts instructions a call in the
+    container, with CPython 3.14's in parentheses.
+  - A dictionary, set, or string function reads its arguments where they
+    stand. `PyObject_Hash` of a string goes from 527 to 73 (25),
+    `PyDict_GetItem` from 528 to 331 (112), `PyDict_Next` over a small
+    dictionary from 2,438 to 1,117 (171), and `PyObject_GetItem` from 812
+    to 318 (130). `PyUnicode_AsUTF8` returns the string's own bytes, 471
+    to 65 (22).
+  - `PyObject_CallMethod` finds the method and calls it with no bound
+    method and no tuple, 3,866 to 1,348 (572). A call by format goes from
+    3,902 to 1,655 (565), and by name with a string's bytes from 6,325 to
+    2,011 (1,472).
+  - `PyErr_SetString` of a built-in class takes up an exception that C has
+    cleared before: raised and cleared, 5,526 to 878 (606), and with a
+    match, 5,977 to 1,367 (663).
+  - The blocks of small dictionaries, strings, and numbers that C lets go of
+    are used again. `PyFloat_FromDouble` goes from 356 to 186 (89),
+    `PyLong_FromLong` from 448 to 201 (112), a string from bytes from 1,161
+    to 477 (262), and `PyDict_New` from 1,267 to 720 (148).
+  - A static type that an extension readied is called by its own `tp_new`
+    and `tp_init`, with no class of the VM's asked, 6,182 to 1,710 (388).
+    An instance of a Python class costs 3,929 (1,121).
+  - Faults are fixed. The dictionary and set functions of the C API took
+    an unhashable key without an error. An exception class with an
+    `__init__` of its own didn't have it run by `PyErr_SetString`. A memory
+    view with steps other than one item, such as `memoryview(b)[::2]`, gave
+    C a packed copy under the original's strides, so that C read the wrong
+    items, or past the end, and lost what it wrote. The view now points at
+    the exporter's own storage. A set kept a key whose `__eq__` raised while
+    it was added, and one whose `__eq__` used the set itself could stop the
+    interpreter; both now behave as a dictionary's keys do.
+  - NumPy keeps four short lists for as long as a program runs, and each
+    was looked up in a table, and its digests worked out, before and after
+    every call of C. All that both sides hold stands beside the list's
+    address in one row now, and is compared word by word. In the container,
+    with four such lists, `len(array)` goes from 1,933 to about 1,295
+    (348), and `array[3]` from 2,544 to about 1,971 (527).
+  - Making an array of a list asks whether each float is a float, which
+    made a new one, and whether the list is a sequence, which read all of
+    its items. Both answer from the type now.
+  - The values that C has been given are swept when there may be as many to
+    find again as there are to look through. `numpy.linalg.solve` spent 6%
+    of its time on sweeps that found next to nothing.
+  - A dictionary with classes as its keys finds an extension's class by its
+    address, from C and from compiled code.
+  - More faults are fixed. A list that C kept from one call to the next,
+    and that Python code changed in between, could lose the change when it
+    came back from C; that came with batch 153. C's list macros didn't see
+    such a change either, which is older. `PyList_Sort` ignored `__lt__`
+    and its errors. `PyErr_BadInternalCall` raised a RuntimeError, where
+    CPython raises a SystemError. `PyMapping_Check` said no to sequences,
+    `PyIndex_Check` said yes to `int` itself, and `PyNumber_Long` refused
+    an instance of a subclass of `str`. `PyFloat_FromString` refused
+    underscores.
+  - When an ecosystem check in CI is killed by a signal, it runs once more
+    and prints its Python stack and its native one.
+  - Still behind: iterating from C, 3,401 for a list of five (387), a call
+    with keywords, 6,602 (1,441), and lending a list's items after a store,
+    477 (31).
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

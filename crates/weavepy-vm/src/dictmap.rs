@@ -979,7 +979,7 @@ impl<V> Table<V> {
 
     /// The position of the key in entry `p`.
     #[inline(always)]
-    fn position_of(&self, p: usize) -> usize {
+    pub fn position_of(&self, p: usize) -> usize {
         if self.dead == 0 {
             p
         } else {
@@ -1809,6 +1809,28 @@ impl<V> Table<V> {
                 (self.position_of(p), Some(old))
             }
             Err(pos) => (self.push_last(pos, hash, key, value), None),
+        }
+    }
+
+    /// `self[key] = value` for a key that [`Self::find_object_native`]
+    /// settles: the entry's position, and the value it had. `Err(value)`,
+    /// changing nothing, for any other key.
+    ///
+    /// # Errors
+    /// `value`, if no lookup without Python code can tell.
+    #[inline]
+    pub fn store_native(&mut self, key: &Object, value: V) -> Result<(usize, Option<V>), V> {
+        match self.find_object_hashing(key) {
+            Some((_, Ok(p))) => {
+                // SAFETY: a found entry is in bounds.
+                let slot = unsafe { &mut self.entries.get_unchecked_mut(p).value };
+                let old = std::mem::replace(slot, value);
+                Ok((self.position_of(p), Some(old)))
+            }
+            Some((hash, Err(pos))) => {
+                Ok((self.push_last(pos, hash, DictKey(key.clone()), value), None))
+            }
+            None => Err(value),
         }
     }
 
@@ -2995,6 +3017,22 @@ impl SetMap {
             }
             ProbeEntry::Vacant(_) => None,
         }
+    }
+
+    /// [`Table::stamp`] of the set's.
+    pub fn stamp(&self) -> (usize, usize, u32, i64) {
+        self.0.stamp()
+    }
+
+    /// [`Table::key_is_at`] of the set's.
+    pub fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool {
+        self.0.key_is_at(place, key)
+    }
+
+    /// The position of the key equal to `key`, whose Python hash is `hash`.
+    pub fn index_hashed_by<Q: Probe + ?Sized>(&self, hash: i64, key: &Q) -> Option<usize> {
+        let p = self.0.find_hashed(hash, key).ok()?;
+        Some(self.0.position_of(p))
     }
 
     /// The position of the key equal to `key`. The probe is hashed even

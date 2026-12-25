@@ -132,6 +132,8 @@ pub unsafe extern "C" fn PyIndex_Check(o: *mut PyObject) -> c_int {
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(_) | Object::Long(_) | Object::Bool(_) => 1,
+        // (`int` has an attribute of the name, and isn't an index.)
+        Object::Type(_) => 0,
         _ => unsafe {
             crate::abstract_::PyObject_HasAttrString(o, b"__index__\0".as_ptr() as *const c_char)
         },
@@ -328,7 +330,7 @@ pub unsafe extern "C" fn PyDict_GetItemWithError(
     d: *mut PyObject,
     key: *mut PyObject,
 ) -> *mut PyObject {
-    unsafe { crate::containers::PyDict_GetItem(d, key) }
+    unsafe { crate::containers::dict_item(d, key) }.unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -337,17 +339,18 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
     key: *mut PyObject,
     result: *mut *mut PyObject,
 ) -> c_int {
-    let v = unsafe { crate::containers::PyDict_GetItem(d, key) };
-    if v.is_null() {
-        if !result.is_null() {
-            unsafe { *result = ptr::null_mut() };
-        }
-        return 0;
+    let found = unsafe { crate::containers::dict_item(d, key) };
+    let v = found.unwrap_or(ptr::null_mut());
+    if !v.is_null() {
+        unsafe { crate::object::Py_IncRef(v) };
     }
     if !result.is_null() {
-        unsafe { *result = new_ref(v) };
+        unsafe { *result = v };
     }
-    1
+    match found {
+        Some(v) => c_int::from(!v.is_null()),
+        None => -1,
+    }
 }
 
 #[no_mangle]
@@ -388,7 +391,12 @@ pub unsafe extern "C" fn PyDict_SetDefaultRef(
     // treats a `1` as "loop already registered", so the polarity is load-
     // bearing — returning it inverted made every fresh ufunc loop look like
     // a duplicate ("A loop/promoter has already been registered…").
-    let existing = unsafe { crate::containers::PyDict_GetItem(d, key) };
+    let Some(existing) = (unsafe { crate::containers::dict_item(d, key) }) else {
+        if !result.is_null() {
+            unsafe { *result = ptr::null_mut() };
+        }
+        return -1;
+    };
     if !existing.is_null() {
         if !result.is_null() {
             unsafe { *result = new_ref(existing) };
@@ -535,19 +543,24 @@ pub unsafe extern "C" fn PyLong_FromUnicodeObject(u: *mut PyObject, base: c_int)
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_FromString(s: *mut PyObject) -> *mut PyObject {
-    let text = match unsafe { crate::object::clone_object_value(s) } {
+    let value = unsafe { crate::object::clone_object_value(s) };
+    let text = match &value {
         Object::Str(t) => t.to_string(),
-        Object::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+        Object::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Object::ByteArray(b) => String::from_utf8_lossy(&b.borrow()).into_owned(),
         _ => {
             crate::errors::set_type_error("PyFloat_FromString: argument must be string");
             return ptr::null_mut();
         }
     };
-    match text.trim().parse::<f64>() {
+    match weavepy_vm::builtins::parse_float_text(&text) {
         // `PyFloat_FromDouble` gives a NaN a fresh identity tag.
-        Ok(v) => unsafe { crate::numbers::PyFloat_FromDouble(v) },
-        Err(_) => {
-            crate::errors::set_value_error(format!("could not convert string to float: '{text}'"));
+        Some(v) => unsafe { crate::numbers::PyFloat_FromDouble(v) },
+        None => {
+            crate::errors::set_value_error(format!(
+                "could not convert string to float: {}",
+                value.repr()
+            ));
             ptr::null_mut()
         }
     }

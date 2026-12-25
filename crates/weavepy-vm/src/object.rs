@@ -4463,7 +4463,30 @@ pub fn module_class(m: &Rc<PyModule>) -> Option<Rc<crate::types::TypeObject>> {
 /// dict's [`crate::dictmap::DictMap`] and a set's
 /// [`crate::dictmap::SetMap`].
 #[derive(Clone, Debug)]
+#[repr(transparent)]
 pub struct DictKey(pub Object);
+
+impl DictKey {
+    /// `key` as a key, where it is.
+    #[inline]
+    pub fn of(key: &Object) -> &Self {
+        // SAFETY: a transparent wrapper.
+        unsafe { &*std::ptr::from_ref(key).cast::<Self>() }
+    }
+}
+
+/// The hash a dict or set files `key` under, for the C API; `None` for a key
+/// that has none. Its `__hash__` may raise: see [`with_key_errors`].
+#[inline]
+pub fn key_hash(key: &Object) -> Option<i64> {
+    py_hash_value(key)
+}
+
+/// Run `f`, which hashes or compares keys, for the C API: the first error
+/// that a `__hash__` or an `__eq__` it called raised.
+pub fn with_key_errors<T>(f: impl FnOnce() -> T) -> Result<T, RuntimeError> {
+    key_cmp_scope(f)
+}
 
 /// Zero-allocation probe key for `str`-keyed [`DictData`] lookups.
 ///
@@ -4980,13 +5003,19 @@ fn int_like(o: &Object) -> Option<i64> {
 /// Whether class `t` hashes and compares by identity: its metaclass
 /// keeps `type`'s `__hash__` and `__eq__` (no Python runs for either).
 #[inline]
-pub(crate) fn type_hash_is_identity(t: &crate::types::TypeObject) -> bool {
-    if t.c_ext_ptr.get() != 0 {
-        return false;
-    }
+pub fn type_hash_is_identity(t: &crate::types::TypeObject) -> bool {
     // SAFETY: a GIL-serialized read of the metaclass cell, ended before
     // anything runs.
-    let Some(meta) = (unsafe { t.metaclass.peek() }) else {
+    let meta = unsafe { t.metaclass.peek() };
+    if t.c_ext_ptr.get() != 0 {
+        // (An extension's class: a metaclass of the extension's own may hash
+        // in C.)
+        return meta.is_some_and(|m| {
+            m.as_ref()
+                .is_none_or(|m| crate::Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_))
+        });
+    }
+    let Some(meta) = meta else {
         return t
             .metaclass
             .borrow()
@@ -5753,8 +5782,55 @@ pub(crate) fn dict_key_is_reentrant(key: &Object) -> bool {
 /// Probe result of [`dict_reentrant_probe`]: the key's Python hash plus
 /// the equal *stored* key, if any.
 pub(crate) struct ReentrantProbe {
-    hash: i64,
-    stored: Option<Object>,
+    pub(crate) hash: i64,
+    pub(crate) stored: Option<Object>,
+}
+
+/// What a table of keys, a dictionary's or a set's, tells the borrow-free
+/// probe.
+pub(crate) trait KeyTable {
+    fn find_by_hash(&self, hash: i64, eq: impl FnMut(&DictKey) -> bool) -> Option<usize>;
+    fn stamp(&self) -> (usize, usize, u32, i64);
+    fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool;
+}
+
+impl KeyTable for DictData {
+    #[inline]
+    fn find_by_hash(&self, hash: i64, eq: impl FnMut(&DictKey) -> bool) -> Option<usize> {
+        (**self).find_by_hash(hash, eq)
+    }
+    #[inline]
+    fn stamp(&self) -> (usize, usize, u32, i64) {
+        (**self).stamp()
+    }
+    #[inline]
+    fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool {
+        (**self).key_is_at(place, key)
+    }
+}
+
+impl KeyTable for SetData {
+    fn find_by_hash(&self, hash: i64, eq: impl FnMut(&DictKey) -> bool) -> Option<usize> {
+        self.find_by_hash(hash, eq)
+    }
+    fn stamp(&self) -> (usize, usize, u32, i64) {
+        self.stamp()
+    }
+    fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool {
+        self.key_is_at(place, key)
+    }
+}
+
+/// The hash of `key`, computed once with no borrow held.
+pub(crate) fn reentrant_hash(key: &Object) -> Result<i64, RuntimeError> {
+    if let Some(hash) = current_kept_hash(key) {
+        let hash = hash?;
+        if let Object::Instance(inst) = key {
+            inst.hash_cache.store(hash);
+        }
+        return Ok(hash);
+    }
+    Ok(key_cmp_scope(|| py_hash_value(key))?.unwrap_or_else(|| identity_hash(key)))
 }
 
 /// Borrow-free dict lookup for a key whose `__hash__`/`__eq__` can run user
@@ -5799,8 +5875,18 @@ pub(crate) fn dict_reentrant_probe(
 }
 
 /// [`dict_reentrant_probe`] of a key whose hash is known: `kh`.
+#[inline]
 pub(crate) fn dict_reentrant_probe_hashed(
     d: &RefCell<DictData>,
+    key: &Object,
+    kh: i64,
+) -> Result<ReentrantProbe, RuntimeError> {
+    reentrant_probe_hashed(d, key, kh)
+}
+
+/// [`dict_reentrant_probe_hashed`] of a dictionary or a set.
+pub(crate) fn reentrant_probe_hashed<T: KeyTable>(
+    d: &RefCell<T>,
     key: &Object,
     kh: i64,
 ) -> Result<ReentrantProbe, RuntimeError> {
@@ -13281,6 +13367,26 @@ fn enumerate_index(count: &mut i64, count_big: &mut Option<Box<BigInt>>) -> Obje
 }
 
 impl PyIterator {
+    /// Whether the next step runs no code, whatever it finds: one of a
+    /// built-in container's own cursors, whose end lets go of no container
+    /// that nothing else holds.
+    #[must_use]
+    pub fn steps_quietly(&self) -> bool {
+        match self {
+            PyIterator::List {
+                items, owner: None, ..
+            } => Rc::strong_count(items) > 1,
+            PyIterator::DictKeys {
+                dict: Some(d),
+                owner: None,
+                odict: None,
+                ..
+            } => Rc::strong_count(d) > 1,
+            PyIterator::Tuple { .. } | PyIterator::Range { .. } | PyIterator::Str { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Pull the next value out of the iterator, or `None` if exhausted.
     pub fn next_value(&mut self) -> Option<Object> {
         // A plain cursor with an item left (a list's, a tuple's, a
@@ -15768,8 +15874,9 @@ impl Object {
             Object::Set(s) => {
                 let key = crate::builtins::set_membership_key(item)?;
                 // A custom `__eq__` raising during a hash collision aborts the
-                // lookup in CPython (test_badcmp `s.__contains__(BadCmp())`).
-                key_cmp_scope(|| s.borrow().contains(&key))
+                // lookup in CPython (test_badcmp `s.__contains__(BadCmp())`),
+                // and one may change the set.
+                crate::keyed::set_has(s, &key.0)
             }
             Object::FrozenSet(s) => {
                 let key = crate::builtins::set_membership_key(item)?;

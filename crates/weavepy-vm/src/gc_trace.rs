@@ -1638,8 +1638,13 @@ impl GcState {
     /// Stop tracking `obj`. Backs the explicit `gc._untrack(obj)` extension
     /// and the C-API `PyObject_GC_UnTrack`.
     pub fn untrack(&self, obj: &Object) {
-        if intrusive_slot(obj).is_some_and(GcSlot::is_young) {
-            self.leave_young_set(obj);
+        if let Some(place) = intrusive_slot(obj) {
+            // (One that records no place is held nowhere.)
+            if place.is_young() {
+                self.leave_young_set(obj);
+            } else if place.is_registered() {
+                self.untrack_slot(place.get());
+            }
             return;
         }
         let slot = self.reg.borrow().slot_of(obj);
@@ -1669,8 +1674,9 @@ impl GcState {
         serial_add(&self.tracked_version, 1);
     }
 
-    /// [`Self::untrack`] for an object in a young set (searched from
-    /// the newest: an untrack usually follows its birth closely).
+    /// [`Self::untrack`] for a list or a dict in a young set, which doesn't
+    /// record its place there (searched from the newest: an untrack usually
+    /// follows its birth closely).
     fn untrack_young(&self, id: ObjectId) {
         fn remove<T: 'static>(set: &RefCell<Vec<crate::sync::Weak<T>>>, id: ObjectId) -> bool {
             let Ok(mut young) = set.try_borrow_mut() else {
@@ -1687,25 +1693,7 @@ impl GcState {
                 None => false,
             }
         }
-        fn remove_own<T: YoungKind>(set: &RefCell<YoungSet<T>>, id: ObjectId) -> bool {
-            let Ok(mut young) = set.try_borrow_mut() else {
-                return false;
-            };
-            match young.0.iter().rposition(|&p| p as usize as ObjectId == id) {
-                Some(i) => {
-                    // SAFETY: `i` holds a member, under the cell.
-                    unsafe { young.remove_at(i) };
-                    true
-                }
-                None => false,
-            }
-        }
-        if remove_own(&self.young_fns, id)
-            || remove_own(&self.young, id)
-            || remove_own(&self.young_gens, id)
-            || remove(&self.young_lists, id)
-            || remove(&self.young_dicts, id)
-        {
+        if remove(&self.young_lists, id) || remove(&self.young_dicts, id) {
             self.uncount_young();
         }
     }
