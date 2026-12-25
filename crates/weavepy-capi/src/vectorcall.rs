@@ -463,9 +463,11 @@ unsafe fn call_own(
         _ => &[],
     };
     let kept = crate::interp::with_interp_mut(|interp| {
-        interp.call_vector_kept(&target, nargs, names, |k| unsafe {
-            crate::object::clone_object(*args.add(k))
-        })
+        let arg = |k| unsafe { crate::object::clone_object(*args.add(k)) };
+        if let Some(v) = interp.call_vector_leaf(&target, nargs, names, arg) {
+            return Some(Ok(v));
+        }
+        interp.call_vector_kept(&target, nargs, names, arg)
     });
     if let Some(Some(result)) = kept {
         return crate::abstract_::hand_result(result);

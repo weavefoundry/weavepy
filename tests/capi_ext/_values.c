@@ -1042,6 +1042,134 @@ values_truth(PyObject *m, PyObject *o)
     return r < 0 ? NULL : PyLong_FromLong(r);
 }
 
+/* `[f(x) for x in seq]`, `seq` read as the macros of `PySequence_Fast` read
+ * it: a list that `f` changes is seen changed. */
+static PyObject *
+values_follow(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    PyObject *seq = PySequence_Fast(a[0], "a sequence");
+    PyObject *out = seq == NULL ? NULL : PyList_New(0);
+    for (Py_ssize_t i = 0; out != NULL && i < PySequence_Fast_GET_SIZE(seq); i++) {
+        PyObject *x = Py_NewRef(PySequence_Fast_GET_ITEM(seq, i));
+        PyObject *y = PyObject_CallOneArg(a[1], x);
+        Py_DECREF(x);
+        if (y == NULL || PyList_Append(out, y) < 0) {
+            Py_CLEAR(out);
+        }
+        Py_XDECREF(y);
+    }
+    Py_XDECREF(seq);
+    return out;
+}
+
+/* Keep the list for `peek`, `poke`, and `grow`. */
+static PyObject *
+values_hold(PyObject *m, PyObject *list)
+{
+    PyObject *seq = PySequence_Fast(list, "a sequence");
+    if (seq == NULL) {
+        return NULL;
+    }
+    Py_XSETREF(growing, seq);
+    return PyLong_FromSsize_t(PySequence_Fast_GET_SIZE(seq));
+}
+
+/* parsed(first, second=None, size=0.5, *, last=None): `first` is called with
+ * `second` if it can be, before the others are looked at. */
+static PyObject *
+values_parsed(PyObject *m, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"first", "second", "size", "last", NULL};
+    PyObject *first, *second = Py_None, *last = Py_None;
+    double size = 0.5;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|Od$O:parsed", names,
+                                     &first, &second, &size, &last)) {
+        return NULL;
+    }
+    PyObject *got = PyCallable_Check(first) ? PyObject_CallOneArg(first, second)
+                                            : Py_NewRef(first);
+    return got == NULL ? NULL : Py_BuildValue("(NOdO)", got, second, size, last);
+}
+
+/* ---- Echo ---- */
+
+/* A mapping that answers a key with the key itself, and keeps the last key
+ * and value stored in it: `last`. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *key;
+    PyObject *value;
+} Echo;
+
+static PyObject *
+echo_item(PyObject *e, PyObject *key)
+{
+    return Py_NewRef(key);
+}
+
+static int
+echo_store(PyObject *e, PyObject *key, PyObject *value)
+{
+    if (value != NULL && PyLong_Check(value) && PyLong_AsLong(value) == 13) {
+        PyErr_SetString(PyExc_ValueError, "unlucky");
+        return -1;
+    }
+    Py_XSETREF(((Echo *)e)->key, Py_NewRef(key));
+    Py_XSETREF(((Echo *)e)->value, Py_NewRef(value == NULL ? Py_Ellipsis : value));
+    return 0;
+}
+
+static PyObject *
+echo_last(PyObject *e, void *closure)
+{
+    PyObject *k = ((Echo *)e)->key, *v = ((Echo *)e)->value;
+    return k == NULL ? Py_NewRef(Py_None) : PyTuple_Pack(2, k, v);
+}
+
+static void
+echo_dealloc(PyObject *e)
+{
+    Py_XDECREF(((Echo *)e)->key);
+    Py_XDECREF(((Echo *)e)->value);
+    Py_TYPE(e)->tp_free(e);
+}
+
+static PyMappingMethods echo_mapping = {
+    .mp_subscript = echo_item,
+    .mp_ass_subscript = echo_store,
+};
+
+static PyGetSetDef echo_getset[] = {
+    {"last", echo_last, NULL, NULL, NULL},
+    {NULL},
+};
+
+static PyTypeObject Echo_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Echo",
+    .tp_basicsize = sizeof(Echo),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = PyType_GenericNew,
+    .tp_dealloc = echo_dealloc,
+    .tp_as_mapping = &echo_mapping,
+    .tp_getset = echo_getset,
+};
+
+/* `f(*args)`; a tuple that C has the only reference to gets 'mine' for its
+ * first item. */
+static PyObject *
+values_own(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    PyObject *t = PyObject_Vectorcall(a[0], a + 1, n - 1, NULL);
+    if (t != NULL && PyTuple_CheckExact(t) && PyTuple_GET_SIZE(t) > 0 && Py_REFCNT(t) == 1) {
+        if (PyTuple_SetItem(t, 0, PyUnicode_FromString("mine")) < 0) {
+            Py_DECREF(t);
+            return NULL;
+        }
+    }
+    return t;
+}
+
 static PyMethodDef values_methods[] = {
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
     {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},
@@ -1069,6 +1197,10 @@ static PyMethodDef values_methods[] = {
     {"probe", FAST(values_probe), METH_FASTCALL, NULL},
     {"haskey", FAST(values_haskey), METH_FASTCALL, NULL},
     {"truth", values_truth, METH_O, NULL},
+    {"own", FAST(values_own), METH_FASTCALL, NULL},
+    {"parsed", FAST(values_parsed), METH_VARARGS | METH_KEYWORDS, NULL},
+    {"follow", FAST(values_follow), METH_FASTCALL, NULL},
+    {"hold", values_hold, METH_O, NULL},
     {NULL},
 };
 
@@ -1082,7 +1214,7 @@ static struct PyModuleDef values_module = {
 PyMODINIT_FUNC
 PyInit__values(void)
 {
-    if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 ||
+    if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
         PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
         PyType_Ready(&Base_Type) < 0) {
@@ -1095,6 +1227,7 @@ PyInit__values(void)
     PyObject *m = PyModule_Create(&values_module);
     if (m != NULL && (PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Echo", (PyObject *)&Echo_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Kind", (PyObject *)&Kind_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||

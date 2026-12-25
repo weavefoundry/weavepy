@@ -198,7 +198,7 @@ type Getter = (
 
 /// The [`Getter`] at `slot` of `args[0]`, for the VM to call in place of
 /// [`make_getter`]'s function.
-fn run_getter(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_getter(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     // SAFETY: leaked by `make_getter`.
     let (get, closure) = unsafe { *(slot as *const Getter) };
     let [slf] = args else {

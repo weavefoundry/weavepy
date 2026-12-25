@@ -474,6 +474,27 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
         return number_out(obj);
     }
     let ty = types::type_for_object(&obj);
+    if let Some(key) = crate::constants::key_of(&obj) {
+        if let Some(p) = crate::constants::find(key) {
+            return p;
+        }
+        // (A tuple that nothing else holds is its pointers alone.)
+        if let Object::Tuple(t) = &obj {
+            if weavepy_vm::object::SharedTuple::strong_count(t) == 1 {
+                let p = crate::bare::of_args(t);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+        }
+        // (The operand it was made from and this one are two.)
+        let lasts = crate::constants::lasts(&obj, 2);
+        let p = mirror_out_with_type(obj, ty);
+        if lasts {
+            crate::constants::keep(key, p);
+        }
+        return p;
+    }
     mirror_out_with_type(obj, ty)
 }
 
@@ -3616,77 +3637,215 @@ unsafe fn flush_lists(c: usize) {
 // and cleared at the outermost C→VM return, so steady-state VM code pays
 // one empty-TLS check per bridged call.
 
+/// A list that C reads through macros.
+struct WatchedList {
+    mirror: usize,
+    /// The VM's list as it was when `ob_item` was last brought up to date
+    /// with it, item by item as they lie in memory. (An item can't have been
+    /// replaced by another at the same address: its copy in `ob_item` keeps
+    /// it.)
+    last: Option<Vec<std::mem::MaybeUninit<Object>>>,
+}
+
+impl WatchedList {
+    /// Whether the VM's list has the items that it had.
+    fn unchanged(&self) -> bool {
+        let Some(last) = &self.last else {
+            return false;
+        };
+        // SAFETY: a watched list is a live mirror (see `unwatch_list`).
+        let Some(rc) = (unsafe { list_rc_of(self.mirror as *mut PyObject) }) else {
+            return false;
+        };
+        let Ok(items) = rc.try_borrow() else {
+            return false;
+        };
+        let n = items.len();
+        // SAFETY: both are `n` values long. (What an item leaves unset can
+        // only make two equal ones look different.)
+        n == last.len()
+            && unsafe {
+                libc::memcmp(
+                    items.as_ptr().cast(),
+                    last.as_ptr().cast(),
+                    n * std::mem::size_of::<Object>(),
+                ) == 0
+            }
+    }
+
+    fn note(&mut self) {
+        self.last = None;
+        // SAFETY: as in `unchanged`.
+        if let Some(rc) = unsafe { list_rc_of(self.mirror as *mut PyObject) } {
+            if let Ok(items) = rc.try_borrow() {
+                let n = items.len();
+                let mut last = Vec::with_capacity(n);
+                // SAFETY: `n` values, copied as bytes that nothing reads as
+                // values again.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(items.as_ptr().cast(), last.as_mut_ptr(), n);
+                    last.set_len(n);
+                }
+                self.last = Some(last);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static MACRO_WATCHED_LISTS: std::cell::RefCell<Vec<usize>> =
+    static MACRO_WATCHED_LISTS: std::cell::RefCell<Vec<WatchedList>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 const MACRO_WATCH_CAP: usize = 8;
 
+/// How many lists all the threads watch.
+static WATCHES: AtomicUsize = AtomicUsize::new(0);
+
 /// Whether [`watch_list_for_macro_reads`] has `p`.
 pub(crate) fn list_watched(p: *mut PyObject) -> bool {
-    MACRO_WATCHED_LISTS
-        .try_with(|w| w.borrow().contains(&(p as usize)))
-        .unwrap_or(false)
+    WATCHES.load(Ordering::Relaxed) != 0
+        && MACRO_WATCHED_LISTS
+            .try_with(|w| w.borrow().iter().any(|w| w.mirror == p as usize))
+            .unwrap_or(false)
 }
 
-/// Watch `p` (a seeded faithful list mirror) for macro reads: nested
-/// VM→C boundary exits will republish its prefix `Rc` into `ob_item`.
+/// Watch `p` (a faithful list mirror) for macro reads: whenever the VM has
+/// run and C goes on, its prefix `Rc` is republished into `ob_item`.
 pub fn watch_list_for_macro_reads(p: *mut PyObject) {
     let _ = MACRO_WATCHED_LISTS.try_with(|w| {
         let mut v = w.borrow_mut();
-        let k = p as usize;
-        if v.contains(&k) {
+        let mirror = p as usize;
+        if v.iter().any(|w| w.mirror == mirror) {
             return;
         }
         if v.len() >= MACRO_WATCH_CAP {
             v.remove(0);
+        } else {
+            WATCHES.fetch_add(1, Ordering::Relaxed);
         }
-        v.push(k);
+        v.push(WatchedList { mirror, last: None });
     });
+}
+
+/// Watch the list `p` for [`watch_list_for_macro_reads`]'s sake, if it
+/// needs no more than that: one that is seeded already, or one that is as it
+/// was made or last read back, which [`seed_watched_list`] seeds when there
+/// is a first reason to.
+///
+/// # Safety
+/// `p` must satisfy [`is_faithful_list`].
+pub(crate) unsafe fn watch_list_if_agreed(p: *mut PyObject) -> bool {
+    let pre = unsafe { prefix_of(p) };
+    if unsafe { (*pre).list_synced } {
+        return list_watched(p);
+    }
+    if unsafe { (*pre).list_mint.is_none() } {
+        return false;
+    }
+    watch_list_for_macro_reads(p);
+    true
+}
+
+/// Seed the watched list `p`, if that was put off: what C wrote in it since
+/// is adopted, and what the VM did to it is the next sync's to publish.
+unsafe fn seed_watched_list(p: *mut PyObject) {
+    let pre = unsafe { prefix_of(p) };
+    if unsafe { (*pre).list_synced } {
+        return;
+    }
+    unsafe { reconcile_list_from_c(p) };
+    if let Some(agreed) = unsafe { (*pre).list_mint } {
+        unsafe { (*pre).list_synced = true };
+        note_seeded_list(p, agreed);
+    }
 }
 
 /// Drop `p` from the watch set — called from [`free_mirror`] so a nested
 /// sync can never touch freed storage.
 fn unwatch_list(p: *mut PyObject) {
+    if no_watched_lists() {
+        return;
+    }
     let _ = MACRO_WATCHED_LISTS.try_with(|w| {
         let mut v = w.borrow_mut();
-        if !v.is_empty() {
-            v.retain(|&k| k != p as usize);
+        if let Some(i) = v.iter().position(|w| w.mirror == p as usize) {
+            v.remove(i);
+            WATCHES.fetch_sub(1, Ordering::Relaxed);
         }
     });
 }
 
-/// True iff the watch set is empty (the common steady state) — lets the
-/// nested-boundary caller skip the sync without cloning the TLS vec.
+/// True iff no thread watches a list (the common steady state).
+#[inline]
 pub fn no_watched_lists() -> bool {
-    MACRO_WATCHED_LISTS
-        .try_with(|w| w.borrow().is_empty())
-        .unwrap_or(true)
+    WATCHES.load(Ordering::Relaxed) == 0
 }
 
 /// Republish every watched list's prefix `Rc` into its `ob_item` buffer.
-/// Called at *nested* VM→C boundary exits (see module comment above).
+/// Called when C goes on after the VM ran (see module comment above).
 ///
 /// # Safety
 /// May only be called at a VM→C transition (no C code mid-read of a
 /// watched list's `ob_item`).
 pub unsafe fn sync_watched_lists() {
-    let snapshot: Vec<usize> = match MACRO_WATCHED_LISTS.try_with(|w| w.borrow().clone()) {
+    let changed: Vec<usize> = match MACRO_WATCHED_LISTS.try_with(|w| {
+        // (Busy: this very thing is under way.)
+        w.try_borrow().map_or_else(
+            |_| Vec::new(),
+            |w| {
+                w.iter()
+                    .filter(|w| !w.unchanged())
+                    .map(|w| w.mirror)
+                    .collect()
+            },
+        )
+    }) {
         Ok(v) => v,
         Err(_) => return,
     };
-    for k in snapshot {
-        let p = k as *mut PyObject;
-        if unsafe { is_faithful_list(p) } {
-            unsafe { sync_list_ob_item(p) };
+    for mirror in changed {
+        // (Publishing one list can have ended another.)
+        let p = mirror as *mut PyObject;
+        if !list_watched(p) || !unsafe { is_faithful_list(p) } {
+            continue;
         }
+        unsafe {
+            seed_watched_list(p);
+            sync_list_ob_item(p);
+        }
+        let _ = MACRO_WATCHED_LISTS.try_with(|w| {
+            if let Some(w) = w.borrow_mut().iter_mut().find(|w| w.mirror == mirror) {
+                w.note();
+            }
+        });
     }
 }
 
 /// Clear the watch set — called at the outermost C→VM return, scoping the
 /// watches to a single extension-call window.
+#[inline]
 pub fn clear_watched_lists() {
-    let _ = MACRO_WATCHED_LISTS.try_with(|w| w.borrow_mut().clear());
+    if !no_watched_lists() {
+        end_watches();
+    }
+}
+
+#[cold]
+fn end_watches() {
+    let Ok(lists) = MACRO_WATCHED_LISTS.try_with(|w| std::mem::take(&mut *w.borrow_mut())) else {
+        return;
+    };
+    WATCHES.fetch_sub(lists.len(), Ordering::Relaxed);
+    for w in lists {
+        let p = w.mirror as *mut PyObject;
+        // (A list that C goes on holding is brought up to date at every
+        // crossing. The call's own reference is one.)
+        unsafe {
+            if (*p).ob_refcnt > 1 && is_faithful_list(p) {
+                seed_watched_list(p);
+            }
+        }
+    }
 }
 
 /// Adopt direct `PyList_SET_ITEM`-macro writes made to the **nested** seeded

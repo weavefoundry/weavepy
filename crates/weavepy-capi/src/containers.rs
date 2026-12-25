@@ -2060,14 +2060,9 @@ pub unsafe extern "C" fn PySequence_Fast(o: *mut PyObject, msg: *const c_char) -
     if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr())
         || (std::ptr::eq(ty, crate::types::PyList_Type.as_ptr())
             && crate::object::is_weavepy_owned(o)
-            && unsafe {
-                crate::bare::is_bare_list(o)
-                    || ((*crate::mirror::prefix_of(o)).list_synced
-                        && crate::mirror::list_watched(o))
-            })
+            && unsafe { crate::bare::is_bare_list(o) || crate::mirror::watch_list_if_agreed(o) })
     {
-        // (A list of C's own has nothing to be kept in agreement with, and
-        // one that was passed here before is being watched already.)
+        // (A list of C's own has nothing to be kept in agreement with.)
         unsafe { crate::object::Py_IncRef(o) };
         return o;
     }

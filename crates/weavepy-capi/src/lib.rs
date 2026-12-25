@@ -106,6 +106,7 @@ pub mod builtin_new;
 pub mod builtin_slots;
 pub mod capsule;
 pub mod code_obj;
+mod constants;
 pub mod containers;
 pub mod datetime_api;
 pub mod dunder_shim;

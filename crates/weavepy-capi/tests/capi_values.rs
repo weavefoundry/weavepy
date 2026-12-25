@@ -1126,6 +1126,184 @@ rec_c = Caller(None, rec)
 for i in range(3): assert raised(rec, 0)[0] == 'RecursionError' and cw(i, 2) == (i, 2)
 ";
 
+const CONSTANTS_AND_STORES: &str = "
+e = m.Echo()
+def keys(n):
+    for i in range(n):
+        k = e[1, 2]
+        assert k == (1, 2) and type(k) is tuple and e[()] == ()
+        assert e[2:5] == slice(2, 5) and e[:, 0] == (slice(None), 0)
+        assert e[..., None, True, 5] == (..., None, True, 5)
+        assert e[i, 1] == (i, 1) and e[i:i + 1] == slice(i, i + 1)
+        t = (i % 7, i % 3)
+        s = slice(i % 5, None)
+        assert e[t] is t and e[t] is t and e[s] is s and e[s] is s
+        big = (i % 7, 'text', 2.5, 10 ** 20)
+        assert e[big] is big and e[big, 1] == (big, 1)
+def stores(n):
+    for i in range(n):
+        e[1, 2] = i + 20
+        assert e.last == ((1, 2), i + 20)
+        e[i] = 'v'
+        assert e.last == (i, 'v')
+        e[2:5] = v = [i]
+        assert e.last[1] is v
+        assert raised(put, 0, 13) == ('ValueError', 'unlucky') and e.last[1] is v
+        del e[i, 0]
+        assert e.last == ((i, 0), ...)
+        e[0] = Noted()
+        dead = Noted.dead
+        e[0] = None
+        assert Noted.dead == dead + 1
+def put(k, v): e[k] = v
+keys(400)
+stores(400)
+def pair(a, b): return a, b
+def fixed(a=0): return 1, 2
+def held(a, out=(3, 4)): return out
+def nest(a): return (a, (a, 1)), 2
+def owns(n):
+    for i in range(n):
+        assert m.own(pair, i, 2) == ('mine', 2) and m.own(nest, i) == ('mine', 2)
+        assert m.own(fixed) == fixed() == (1, 2) and m.own(held, i) is held.__defaults__[0]
+        o = Noted()
+        dead = Noted.dead
+        got = m.own(pair, 0, o)
+        del o
+        assert Noted.dead == dead and type(got[1]) is Noted
+        del got
+        assert Noted.dead == dead + 1
+owns(400)
+def leaf(a, b=1): return a - b
+def only(a, *, k=3, j=4): return a + k * j
+def quot(a, b): return a / b
+class C:
+    def __init__(self, v): self.v = v
+    def get(self, d=0, e=0): return self.v + d - e
+c = C(5)
+def named(n):
+    for i in range(n):
+        assert m.call(leaf, i, b=2) == i - 2 and m.call(leaf, b=i, a=1) == 1 - i and m.call(leaf, i) == i - 1
+        assert m.call(only, i) == i + 12 and m.call(only, i, j=1) == i + 3 and m.call(only, j=0, k=9, a=i) == i
+        assert m.call(c.get, e=i) == 5 - i and m.call(c.get, i, e=1) == i + 4 and m.call(C.get, c, d=i) == 5 + i
+        assert m.call(quot, i, b=2) == i / 2 and raised(lambda: m.call(quot, i, b=0))[0] == 'ZeroDivisionError'
+        for bad in (lambda: m.call(leaf, i, z=1), lambda: m.call(leaf, i, a=1), lambda: m.call(leaf, b=1),
+                    lambda: m.call(only, 1, 2), lambda: m.call(leaf, 1, 2, 3)):
+            assert raised(bad)[0] == 'TypeError'
+        x = m.call(pair, Num(i), b=Num(2))
+        assert float(x[0]) == i and float(x[1]) == 2.0
+named(400)
+leaf.__defaults__ = (7,)
+assert m.call(leaf, a=10) == m.call(leaf, 10) == 3
+def lacks(n):
+    a, r = Num(3), Row(2)
+    for i in range(n):
+        assert m.probe(a, 'nothing') == m.probe(r, 'nothing') == [0, 0, 0, 0]
+        assert float(m.probe(a, 'half')[2][1]) == 1.5 and m.probe(Num(-1), 'half') == [0, 0, 0, 0]
+        assert m.probe(Num(13), 'kind') == [ValueError] * 4 and m.probe(r, '__class__')[2] == (1, Row)
+lacks(400)
+";
+
+const LISTS_THAT_C_READS_BY_MACROS: &str = "
+def twice(x): return x * 2
+def grows(l):
+    def f(x):
+        if x == 1: l.append(70)
+        if x == 2: l[2] = 'new'
+        if x == 70: del l[0]
+        return x
+    return f
+def follows(n):
+    for i in range(n):
+        assert m.follow([i, 2.5, 'a'], twice) == [2 * i, 5.0, 'aa'] and m.follow((i, i), twice) == [2 * i] * 2
+        assert m.follow([], twice) == m.follow((), twice) == [] and m.follow([[i]], twice) == [[i, i]]
+        l = [i + 500, 1, 2, 3]
+        assert m.follow(l, grows(l)) == [i + 500, 1, 2, 3, 70] and l == [1, 'new', 3, 70]
+        l = [i + 500, 1, 2, 3]
+        assert m.follow(l, twice) == m.follow(l, twice) == [2 * i + 1000, 2, 4, 6] and l[0] == i + 500
+        l[0] = 'b'
+        assert m.follow(l, twice)[0] == 'bb'
+        dead = Noted.dead
+        got = m.follow([Noted(), 1], id)
+        assert Noted.dead == dead + 1 and got[1] == id(1)
+        assert raised(m.follow, 5, twice)[0] == 'TypeError'
+follows(400)
+def holds(n):
+    for i in range(n):
+        l = [i, 'x', None]
+        assert m.hold(l) == 3 and m.peek() == (i, 'x', None)
+        l[1] = 'y'
+        assert m.peek() == (i, 'y', None)
+        l.append(i)
+        assert m.peek() == (i, 'y', None, i)
+        m.poke(0, 'c')
+        assert l == ['c', 'y', None, i] and m.grow(9) == 5 and l[4] == 9
+        l.clear()
+        assert m.peek() == ()
+        assert m.hold([i, Noted()]) == 2 and m.peek()[0] == i
+        m.poke(0, 'c')
+        assert m.grow(l) == 3 and m.peek()[0] == 'c' and m.peek()[2] is l
+        dead = Noted.dead
+        assert m.hold((i, i, i)) == 3 and Noted.dead == dead + 1
+        m.start()
+holds(400)
+def stays(l, n):
+    for i in range(n):
+        l[0] = i
+        assert m.hold(l) == 2 and m.peek() == (i, 'x')
+        l[0] = -i
+        assert m.peek() == (-i, 'x') and m.follow(l, str) == [str(-i), 'x']
+stays([0, 'x'], 400)
+m.start()
+";
+
+const BOUND_METHODS_AND_PARSED_KEYWORDS: &str = "
+plus = Num(1.5).plus
+item = Num(2.5).item
+def bound(n):
+    global plus
+    own = Num(4.0).plus
+    for i in range(n):
+        assert plus(i, 2.0).item() == i + 3.5 and plus().item() == 1.5 and item() == 2.5
+        assert own(1, 2, 3, 4, 5, 6, 7, 8).item() == 40.0
+        assert own(1, 2, 3, 4, 5, 6, 7, 8, 9).item() == 49.0
+        assert raised(plus, 'x') == ('TypeError', 'plus() of numbers')
+        assert raised(item, 1)[0] == 'TypeError'
+        try: own(None)
+        except TypeError as e: assert str(e) == 'plus() of numbers'
+        else: assert False
+        if i % 100 == 99:
+            plus = Num(0.5 + i).plus
+            assert plus(1).item() == i + 1.5
+            plus = Num(1.5).plus
+bound(500)
+def parses(n):
+    for i in range(n):
+        a = i + 2000
+        assert m.parsed(a) == (a, None, 0.5, None)
+        assert m.parsed(a, a + 1, 2.0, last='z') == (a, a + 1, 2.0, 'z')
+        assert m.parsed(first=a, size=3, second=[i]) == (a, [i], 3.0, None)
+        assert m.parsed(a, last=(a, i)) == (a, None, 0.5, (a, i))
+        dead = Noted.dead
+        got = m.parsed(Noted(), size=1.0, last=Noted())
+        assert Noted.dead == dead
+        got = None
+        assert Noted.dead == dead + 2
+        assert m.parsed(lambda x: m.parsed(x, last=i + 0.25), str(i), last=a + 0.5) == (
+            (str(i), None, 0.5, i + 0.25), str(i), 0.5, a + 0.5)
+        assert raised(m.parsed)[0] == raised(m.parsed, a, i, 'x')[0] == 'TypeError'
+        assert raised(m.parsed, a, i, 1.0, 5)[0] == raised(lambda: m.parsed(a, first=i))[0] == 'TypeError'
+        assert raised(lambda: m.parsed(a, thing=i))[0] == raised(m.parsed, lambda x: x.y)[0].replace(
+            'AttributeError', 'TypeError') == 'TypeError'
+parses(400)
+deep = lambda n: m.parsed(lambda x: deep(x), n - 1, last=n) if n else 0
+def depth(got):
+    n = 0
+    while got: got, n = got[0], n + 1
+    return n
+for i in range(20): assert depth(deep(40)) == 40
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -1167,6 +1345,12 @@ fn values_that_an_extension_builds_and_keeps() {
         ("one_after_another", ONE_AFTER_ANOTHER),
         ("slots_from_compiled_code", SLOTS_FROM_COMPILED_CODE),
         ("kept_between_calls", KEPT_BETWEEN_CALLS),
+        ("constants_and_stores", CONSTANTS_AND_STORES),
+        ("lists_that_c_reads_by_macros", LISTS_THAT_C_READS_BY_MACROS),
+        (
+            "bound_methods_and_parsed_keywords",
+            BOUND_METHODS_AND_PARSED_KEYWORDS,
+        ),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

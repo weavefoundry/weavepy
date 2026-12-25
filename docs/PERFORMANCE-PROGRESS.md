@@ -11874,6 +11874,72 @@ branch and pull request.
   - `tools/memcheck.sh` runs scripts under Valgrind's Memcheck, on an
     interpreter that uses the system allocator and keeps no dead instances.
     It found both of those, where every test passed.
+  - Batch 153 (2026-12-25) is about the slowest of a third set of whole
+    programs: classes with `__getattr__`, dictionaries whose keys hash in
+    Python, `OrderedDict`, and unpacking. Figures are instructions an
+    operation in the container, with CPython 3.14's in parentheses.
+  - A class with `__getattr__` keeps its properties and descriptors in
+    compiled code. The getter runs in place, and if it raises
+    `AttributeError`, the hook is called right there. An object with one
+    lazy attribute, made and read, goes from 21,985 to 7,739 (8,900).
+    `vars(o)` and `hasattr(o, name)` on such objects are read in place too:
+    `len(vars(o))` goes from 3,546 to 902 (1,108).
+  - A dictionary or set whose keys have a Python `__hash__` and `__eq__`
+    calls both on activations kept ready, without leaving compiled code.
+    `k in d` goes from 9,362 to 6,648 (4,495), and a literal with one such
+    key from 6,533 to 4,567 (3,341).
+  - Merging dictionaries uses the hashes that they already hold, as CPython
+    does, where it called `__hash__` a second time for each key. A merge
+    goes from 15,263 to 9,090 (5,974).
+  - `a == b` of two ordered dictionaries goes from 5,682 to 1,130 (769). A
+    missing key of a dictionary's subclass raises its `KeyError` in place,
+    6,129 to 1,526 (1,638), and a subclass's own `__getitem__` is called
+    directly. An LRU cache written that way takes 2,305 a hit, from 5,927
+    (1,972).
+  - `a, b = it` runs in place when the iterator's steps run Python code: a
+    `map`, a generator expression, or an object with `__next__`. It left
+    compiled code on every pass. `a, b = map(f, xs)` goes from 6,665 to
+    4,471 (2,712), and the same over a class from 10,221 to 6,403 (3,738),
+    since a class called by `map` keeps an activation for its `__init__`.
+  - A `TypeError` raised inside the callback of `a, b = map(f, xs)` was
+    replaced by one saying that a map object can't be unpacked. It now
+    comes through, and the errors for values that can't be unpacked name
+    their class and read as CPython's do.
+  - A function whose loops rarely run is compiled after 16 rounds of
+    warming up, where it waited 128. `argparse` calls one such function
+    for every argument, and parsing a command line of six words goes from
+    178,221 to 138,748 (133,163) after a thousand of them.
+  - An attribute read through a weak proxy is its referent's from the
+    first step, 1,869 to 808 (452).
+  - Still behind: a hook that raises another exception `from None`, 10,363
+    (5,684), and a store through a Python `__setattr__`, 1,485 (1,005).
+  - Batch 154 (2026-12-25) is about what crosses between Python and C in a
+    call. Figures are instructions an operation in the container, on the
+    NumPy-shaped test extension, with CPython 3.14's in parentheses.
+  - A list or tuple that nothing else holds crosses as a bare block of
+    pointers, and the VM's half of it is written only if C keeps it.
+    `array([1.0, 2.0, 3.0])` goes from 7,021 to 3,793 (1,378), and
+    `array(xs)` of a list of 1,000 numbers from 146,700 to 67,500 (28,200).
+  - The constant tuples and slices of a program cross as copies that C keeps
+    for good, so `a[1, 2]` goes from 2,714 to 1,451 (561) and `a[2:5]` from
+    3,172 to 2,272 (682). `a[3] = 1.5` calls the C slot from compiled code,
+    1,809 to 1,302 (354).
+  - A Python function that C calls back and that only computes a value is
+    evaluated in place, with no activation. A dispatcher like NumPy's goes
+    from 6,740 to 5,757 (1,735), and one called with two of the extension's
+    scalars from 10,112 to 7,042 (1,789).
+  - A number that C makes and gives away is read and its block kept in one
+    step: `a.tolist()` of ten numbers goes from 5,621 to 3,845 (1,403) and
+    `a.item()` from 1,253 to 1,068 (543). A keyword that
+    `PyArg_ParseTupleAndKeywords` looks for is found without making a string
+    of its name, and the arguments a call borrows are noted in a short list:
+    `zeros(10, dtype=None)` goes from 7,081 to 6,412 (2,429).
+  - A bound C method held in a variable, as in `reduce = np.add.reduce`, is
+    called where its arguments are, 3,000 to 2,445 (808).
+  - A list that C reads through the macros of `PySequence_Fast` is brought up
+    to date after every callback that changed it. Up to now a change made in
+    some callbacks wasn't seen. A constant tuple returned by C had a count of
+    one, by which C may write in it. It now has the count CPython gives it.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

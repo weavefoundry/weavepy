@@ -715,7 +715,7 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> *mut PyObject {
     // re-tagging it would destroy genuine bits an extension put there
     // (pandas' `test_first_nan_kept` round-trips 0xfff8…0001 through
     // `np.float64` and asserts the payload survives `pd.unique`).
-    crate::object::into_owned(Object::Float(weavepy_vm::object::tag_unpacked_nan(v)))
+    crate::scalars::float_out(weavepy_vm::object::tag_unpacked_nan(v))
 }
 
 /// Outcome of running CPython's float number-protocol on an object.

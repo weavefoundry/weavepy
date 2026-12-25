@@ -131,8 +131,57 @@ pub fn soul_trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_FOREIGN_TRACE").is_some())
 }
 
+/// Whether any of the switches is on that log or count the references of
+/// extensions' objects: each is then taken and released by the functions
+/// that do, and in line otherwise.
+#[inline]
+pub fn debugging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        [
+            "WEAVEPY_FOREIGN_TRACE",
+            "WEAVEPY_TRACK_SOULS",
+            "WEAVEPY_FREEBOX_TRACE",
+            "WEAVEPY_IBOX_TRACE",
+            "WEAVEPY_IBOX_BT",
+            "WEAVEPY_WATCH_BLOCKS",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    })
+}
+
 impl Drop for PyForeignSoul {
+    #[inline]
     fn drop(&mut self) {
+        // One of several references goes with nothing else to do.
+        if self.ptr != 0 && !debugging() {
+            let count = self.ptr as *mut isize;
+            // SAFETY: the soul has a reference to the object, whose first
+            // word is its count; an immortal one's low half is negative.
+            unsafe {
+                if (*count as i32) < 0 {
+                    return;
+                }
+                if *count > 1 {
+                    *count -= 1;
+                    return;
+                }
+            }
+            if let Ok(h) = hooks() {
+                (h.decref)(self.ptr);
+                return;
+            }
+        }
+        self.last();
+    }
+}
+
+impl PyForeignSoul {
+    /// Release the soul's reference through the bridge.
+    #[cold]
+    #[inline(never)]
+    fn last(&self) {
         if soul_trace_enabled() {
             eprintln!("[SOUL-DROP] ptr=0x{:x} type={}", self.ptr, self.tp_name);
         }
@@ -320,10 +369,26 @@ pub fn wrap(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
     Rc::new(PyForeignSoul { ptr, class })
 }
 
+/// Whether the instances of the extension type `class` are known to lack the
+/// attribute `name`: their type reads attributes the generic way, and an
+/// earlier read found the class without it.
+pub fn instances_lack(class: &ForeignClass, name: &Object) -> bool {
+    let Object::Str(name) = name else {
+        return false;
+    };
+    if crate::object::exotic_str_keys_possible() || &**name == "__class__" {
+        return false;
+    }
+    class.known.get().is_some_and(|c| {
+        reads_plainly(c)
+            && c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) == Some(true)
+    })
+}
+
 /// [`wrap`] of a reference that the soul takes over.
-#[inline]
+#[inline(always)]
 pub fn adopt(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
-    if soul_trace_enabled() {
+    if debugging() && soul_trace_enabled() {
         eprintln!("[SOUL-ADOPT] ptr=0x{ptr:x} type={}", class.tp_name);
     }
     Rc::new(PyForeignSoul { ptr, class })
@@ -444,10 +509,15 @@ pub(crate) fn ext_class(obj: &Object) -> Option<&TypeObject> {
 /// `__getattr__` waits behind it, and `obj` has no dictionary.
 pub(crate) fn plain_class(obj: &Object) -> Option<&TypeObject> {
     let cls = ext_class(obj)?;
-    (hooks().is_ok_and(|h| (h.plain_getattr)(cls.c_ext_ptr.get()))
+    reads_plainly(cls).then_some(cls)
+}
+
+/// Whether the extension type `cls` alone decides what an attribute read of
+/// its instances finds (see [`plain_class`]).
+fn reads_plainly(cls: &TypeObject) -> bool {
+    hooks().is_ok_and(|h| (h.plain_getattr)(cls.c_ext_ptr.get()))
         && crate::Interpreter::default_getattribute(cls)
-        && !cls.dunder(crate::types::Dunder::GetAttr).present())
-    .then_some(cls)
+        && !cls.dunder(crate::types::Dunder::GetAttr).present()
 }
 
 pub fn setattr(s: &PyForeignSoul, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {

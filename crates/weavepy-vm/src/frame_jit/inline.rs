@@ -5543,6 +5543,14 @@ pub(super) unsafe extern "C" fn h_inline_attr_local(
                 (*st).stack.add(slot).write(crate::clone_hot(v));
                 return 0;
             }
+            // `inst.__dict__`, as the site answered it before, ahead of the
+            // lanes that can't (some 1,000 instructions a read).
+            if s.dict_name {
+                if let Some(v) = super::inst_dict_known(s, inst) {
+                    (*st).stack.add(slot).write(v);
+                    return 0;
+                }
+            }
             // A site past its entries' classes (a walk reading `_fields`
             // over a dozen node classes), ahead of the lanes keyed by one
             // class, as `h_attr_local` takes it: each such read took the

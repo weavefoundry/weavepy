@@ -1327,7 +1327,8 @@ pub(crate) fn live_proxy_target(obj: &Object) -> Option<Object> {
 #[inline(never)]
 fn live_target_of(inst: &crate::types::PyInstance) -> Option<Object> {
     let d = inst.dict_cell().borrow();
-    match d.get(&WrapperKey::Get.owned()) {
+    // (A proxy's dictionary is made with its `__call__` first.)
+    match reg::dict_entry(&d, WrapperKey::Get, 1) {
         Some(Object::Builtin(b)) => (b.call)(&[]).ok().filter(|t| !matches!(t, Object::None)),
         _ => None,
     }

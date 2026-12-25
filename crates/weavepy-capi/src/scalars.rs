@@ -204,6 +204,40 @@ pub(crate) fn lend(value: Object) -> *mut PyObject {
     p
 }
 
+/// The value of `p`, a mirror of a number that only the caller refers to, who
+/// gives it up: the block is kept as [`keep`] keeps one. `None` leaves `p` as
+/// it was.
+///
+/// # Safety
+/// As [`keep`]'s, but for the one reference.
+#[inline]
+pub(crate) unsafe fn take(p: *mut PyObject) -> Option<Object> {
+    let pre = unsafe { &*prefix_of(p) };
+    if pre.scalar_pinned {
+        return None;
+    }
+    let value = match &pre.obj {
+        Object::Int(i) => Object::Int(*i),
+        Object::Float(f) => Object::Float(*f),
+        _ => return None,
+    };
+    if !unsafe { keep(p) } {
+        return None;
+    }
+    unsafe { (*p).ob_refcnt = 0 };
+    Some(value)
+}
+
+/// A number for C to own, as [`crate::object::into_owned`] makes it.
+#[inline]
+pub(crate) fn float_out(value: f64) -> *mut PyObject {
+    if mirror::arg_pin_active() {
+        lend(Object::Float(value))
+    } else {
+        mint(Object::Float(value))
+    }
+}
+
 /// Keep `p`, the unpinned mirror of a number that C has let go of, for
 /// another number. False if it has to be freed.
 ///

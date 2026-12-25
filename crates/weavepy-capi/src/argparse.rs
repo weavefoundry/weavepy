@@ -302,8 +302,51 @@ static TETHER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 /// owner pointer → references owned *by* that owner's C lifetime.
 /// See [`_WeavePy_Arg_Tether`].
-static TETHERED: GilMutex<Option<weavepy_vm::fasthash::FxHashMap<usize, Vec<usize>>>> =
-    GilMutex::new(None);
+static TETHERED: GilMutex<Tethers> = GilMutex::new(Tethers {
+    few: Vec::new(),
+    many: None,
+});
+
+/// How many references [`Tethers::few`] has at most.
+const FEW: usize = 24;
+
+struct Tethers {
+    /// The owner and the reference, in order: what the calls under way have.
+    few: Vec<(usize, usize)>,
+    /// Those that came when there was no more room.
+    many: Option<weavepy_vm::fasthash::FxHashMap<usize, Vec<usize>>>,
+}
+
+impl Tethers {
+    fn add(&mut self, owner: usize, arg: usize) {
+        if self.few.len() < FEW {
+            self.few.push((owner, arg));
+            return;
+        }
+        self.many
+            .get_or_insert_with(Default::default)
+            .entry(owner)
+            .or_default()
+            .push(arg);
+    }
+
+    /// The next reference to release for `owner`.
+    fn take(&mut self, owner: usize) -> Option<usize> {
+        if let Some(i) = self.few.iter().position(|&(of, _)| of == owner) {
+            return Some(self.few.remove(i).1);
+        }
+        let many = self.many.as_mut()?;
+        let rest = many.get_mut(&owner)?;
+        let arg = rest.pop();
+        if rest.is_empty() {
+            many.remove(&owner);
+            if many.is_empty() {
+                self.many = None;
+            }
+        }
+        arg
+    }
+}
 
 /// Transfer ownership of one reference on `arg` to `owner`'s C lifetime
 /// (RFC 0047, wave 5). The parse loop fetches each argument with a new
@@ -336,18 +379,14 @@ pub unsafe extern "C" fn _WeavePy_Arg_Tether(owner: *mut PyObject, arg: *mut PyO
     let Ok(mut guard) = TETHERED.lock() else {
         return;
     };
-    guard
-        .get_or_insert_with(Default::default)
-        .entry(owner as usize)
-        .or_default()
-        .push(arg as usize);
+    guard.add(owner as usize, arg as usize);
     TETHER_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Release every reference tethered to `owner` (called by the box and
 /// mirror free paths). The entries are moved out before any decref runs
 /// — a decref can recurse into a free path, which would otherwise
-/// deadlock on the map's mutex.
+/// deadlock on the mutex.
 #[inline]
 pub(crate) fn drop_tethered(owner: *mut PyObject) {
     if TETHER_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -356,20 +395,16 @@ pub(crate) fn drop_tethered(owner: *mut PyObject) {
 }
 
 fn drop_tethered_slow(owner: *mut PyObject) {
-    let taken = {
-        let Ok(mut guard) = TETHERED.lock() else {
+    loop {
+        let taken = match TETHERED.lock() {
+            Ok(mut t) => t.take(owner as usize),
+            Err(_) => None,
+        };
+        let Some(p) = taken else {
             return;
         };
-        guard
-            .as_mut()
-            .and_then(|m| m.remove(&(owner as usize)))
-            .unwrap_or_default()
-    };
-    if !taken.is_empty() {
-        TETHER_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::AcqRel);
-        for p in taken {
-            unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
-        }
+        TETHER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
     }
 }
 
@@ -397,14 +432,9 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Pop(
     if kwargs.is_null() || key.is_null() {
         return ptr::null_mut();
     }
-    let key_obj = unsafe { std::ffi::CStr::from_ptr(key) }
-        .to_string_lossy()
-        .into_owned();
+    let key = unsafe { std::ffi::CStr::from_ptr(key) }.to_string_lossy();
     let result = match unsafe { crate::object::clone_object(kwargs) } {
-        Object::Dict(d) => {
-            let k = weavepy_vm::object::DictKey(Object::from_str(key_obj));
-            d.borrow().get(&k).cloned()
-        }
+        Object::Dict(d) => d.borrow().get(&weavepy_vm::object::StrKey(&key)).cloned(),
         _ => None,
     };
     result.map_or(ptr::null_mut(), crate::object::into_owned)

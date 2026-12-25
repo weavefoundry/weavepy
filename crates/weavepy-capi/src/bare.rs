@@ -72,6 +72,30 @@ pub(crate) fn of_args(args: &[Object]) -> *mut PyObject {
     p
 }
 
+/// C's copy of `value`, a list or a tuple, if it has no other reference
+/// than `value`, which ends with the call: whatever C does to the copy,
+/// nothing can compare the two, so it is its pointers alone.
+pub(crate) fn of_alone(value: &Object) -> Option<*mut PyObject> {
+    match value {
+        Object::Tuple(t) if weavepy_vm::object::SharedTuple::strong_count(t) == 1 => {
+            let p = of_args(t);
+            (!p.is_null()).then_some(p)
+        }
+        Object::List(l) if weavepy_vm::sync::Rc::strong_count(l) == 1 => {
+            let items = l.try_borrow().ok()?;
+            let n = items.len();
+            let p = new_list(n);
+            for (i, item) in items.iter().enumerate() {
+                let item = crate::object::into_owned(item.clone());
+                // (Its slots have `None` until then, which needs no release.)
+                unsafe { *(*(p as *mut layout::PyListObject)).ob_item.add(i) = item };
+            }
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
 /// Whether the tuple `p` is one of these and no one has asked for the VM's
 /// tuple of it.
 #[inline]

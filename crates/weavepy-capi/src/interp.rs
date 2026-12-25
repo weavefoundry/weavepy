@@ -127,7 +127,13 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     if p.is_null() {
         return None;
     }
-    Some(f(unsafe { &mut *p }))
+    let r = f(unsafe { &mut *p });
+    // The code that ran may have changed a list that C is reading through
+    // macros (`PySequence_Fast`'s result).
+    if !crate::mirror::no_watched_lists() {
+        unsafe { crate::mirror::sync_watched_lists() };
+    }
+    Some(r)
 }
 
 /// "Last known" interpreter pointer. Updated whenever an

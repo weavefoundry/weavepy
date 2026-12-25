@@ -863,6 +863,50 @@ fn od_method_exact(op: i64, a: &[Object]) -> Option<Result<Object, RuntimeError>
     }
 }
 
+/// Whether two orders hold equal keys in the same sequence, when each pair
+/// of keys is of ints, of strings or of one object (no comparison runs
+/// code): one pass through views. `None` when some other pair decides.
+fn keys_eq_plain(oa: &Rc<RefCell<DictData>>, ob: &Rc<RefCell<DictData>>) -> Option<bool> {
+    // SAFETY: views that run no code, ending with the function.
+    let (da, db) = unsafe { (oa.peek()?, ob.peek()?) };
+    for i in 0..da.len().min(db.len()) {
+        let ((ka, _), (kb, _)) = (da.get_index(i)?, db.get_index(i)?);
+        let same = match (&ka.0, &kb.0) {
+            (Object::Str(x), Object::Str(y)) => x == y,
+            (Object::Int(x), Object::Int(y)) => x == y,
+            (Object::Str(_), Object::Int(_)) | (Object::Int(_), Object::Str(_)) => false,
+            (x, y) if x.is_same(y) => true,
+            _ => return None,
+        };
+        if !same {
+            return Some(false);
+        }
+    }
+    Some(da.len() == db.len())
+}
+
+/// The dict payloads of `a` and `b` when both are `OrderedDict`s (of the
+/// class itself, whose `__eq__` no subclass replaces).
+#[inline]
+pub(crate) fn two_odicts<'a>(a: &'a Object, b: &'a Object) -> Option<(&'a Object, &'a Object)> {
+    let payload = |o: &'a Object| match o {
+        Object::Instance(i) if i.cls_raw().collections_kind.get() == KIND_ODICT => {
+            i.native.get().filter(|d| matches!(d, Object::Dict(_)))
+        }
+        _ => None,
+    };
+    Some((payload(a)?, payload(b)?))
+}
+
+/// [`keys_eq_plain`] of the orders of two `OrderedDict`s (see
+/// [`two_odicts`]).
+pub(crate) fn orders_eq_plain(a: &Object, b: &Object) -> Option<bool> {
+    let (Object::Instance(ia), Object::Instance(ib)) = (a, b) else {
+        return None;
+    };
+    keys_eq_plain(&order_of(ia), &order_of(ib))
+}
+
 /// `keys_equal(a, b)`: CPython's `_odict_keys_equal` for two
 /// `OrderedDict`s whose dict comparison already succeeded: the orders
 /// hold equal keys in the same sequence. A key comparison that changes
@@ -871,35 +915,8 @@ fn od_keys_equal(args: &[Object]) -> Result<Object, RuntimeError> {
     let (a, _) = receiver(args, "__eq__")?;
     let (b, _) = receiver(args.get(1..).unwrap_or_default(), "__eq__")?;
     let (oa, ob) = (order_of(&a), order_of(&b));
-    // Both orders' keys as ints, strings or the same objects, compared in
-    // one pass through views (no comparison runs code); any other key
-    // takes the walk below.
-    // SAFETY: views that run no code, ending with the block.
-    if let (Some(da), Some(db)) = (unsafe { oa.peek() }, unsafe { ob.peek() }) {
-        let mut verdict = Some(da.len() == db.len());
-        for i in 0..da.len().min(db.len()) {
-            let (Some((ka, _)), Some((kb, _))) = (da.get_index(i), db.get_index(i)) else {
-                verdict = None;
-                break;
-            };
-            let same = match (&ka.0, &kb.0) {
-                (Object::Str(x), Object::Str(y)) => x == y,
-                (Object::Int(x), Object::Int(y)) => x == y,
-                (Object::Str(_), Object::Int(_)) | (Object::Int(_), Object::Str(_)) => false,
-                (x, y) if x.is_same(y) => true,
-                _ => {
-                    verdict = None;
-                    break;
-                }
-            };
-            if !same {
-                verdict = Some(false);
-                break;
-            }
-        }
-        if let Some(eq) = verdict {
-            return Ok(Object::Bool(eq));
-        }
+    if let Some(eq) = keys_eq_plain(&oa, &ob) {
+        return Ok(Object::Bool(eq));
     }
     let wa = crate::object::DictWatch::new(&oa);
     let wb = crate::object::DictWatch::new(&ob);

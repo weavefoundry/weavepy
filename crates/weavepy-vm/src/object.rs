@@ -5149,6 +5149,9 @@ pub(crate) fn exotic_str_keys_flag() -> *const usize {
 /// interpreter is active (e.g. a dict built from pure-Rust setup), so the
 /// caller falls back to the native structural behaviour.
 fn current_interp_hash(obj: &Object) -> Option<i64> {
+    if let Some(h) = current_kept_hash(obj) {
+        return h.map_err(stash_key_cmp_error).ok();
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: the pointer is published by the bytecode dispatch loop for the
     // running thread and used only to re-enter the interpreter synchronously,
@@ -5162,6 +5165,37 @@ fn current_interp_hash(obj: &Object) -> Option<i64> {
     interp.reentrant_py_hash(obj)
 }
 
+/// `hash(obj)` of a plain instance whose class's `__hash__` is a Python
+/// function with a kept activation waiting (see
+/// `Interpreter::kept_key_hash`), which it runs in, ahead of the native
+/// kinds and the leaf evaluation: none of them has one. `None`, nothing
+/// run, for any other.
+#[inline]
+fn current_kept_hash(obj: &Object) -> Option<Result<i64, RuntimeError>> {
+    let Object::Instance(inst) = obj else {
+        return None;
+    };
+    if inst.native.get().is_some() {
+        return None;
+    }
+    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: see `current_interp_hash`.
+    unsafe { &mut *ptr }.kept_key_hash(inst, obj)
+}
+
+/// `a == b` (its truth) of two plain instances by `a`'s class's Python
+/// `__eq__`, when that has a kept activation waiting (see
+/// `Interpreter::kept_key_eq`). `None`, nothing run, for any other pair.
+#[inline]
+fn current_kept_eq(a: &Object, b: &Object) -> Option<Result<bool, RuntimeError>> {
+    if !matches!((a, b), (Object::Instance(_), Object::Instance(_))) {
+        return None;
+    }
+    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: see `current_interp_hash`.
+    unsafe { &mut *ptr }.kept_key_eq(a, b)
+}
+
 /// [`current_interp_hash`] for an instance whose `__hash__` evaluates as a
 /// pure leaf (see `Interpreter::leaf_instance_hash`): no reentrant call,
 /// and no code run. `None` when it doesn't apply.
@@ -5173,6 +5207,9 @@ fn current_interp_pure_hash(obj: &Object) -> Option<i64> {
 
 /// Companion to [`current_interp_hash`] for `a == b` via Python `__eq__`.
 fn current_interp_eq(a: &Object, b: &Object) -> Option<bool> {
+    if let Some(eq) = current_kept_eq(a, b) {
+        return eq.map_err(stash_key_cmp_error).ok();
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: see `current_interp_hash`.
     let interp = unsafe { &mut *ptr };
@@ -5737,16 +5774,80 @@ pub(crate) fn dict_reentrant_probe(
     d: &RefCell<DictData>,
     key: &Object,
 ) -> Result<ReentrantProbe, RuntimeError> {
-    let kh = match leaf_instance_probe(d, key) {
-        Ok((hash, i)) => {
-            let stored = i.and_then(|i| d.borrow().get_index(i).map(|(k, _)| k.0.clone()));
-            return Ok(ReentrantProbe { hash, stored });
+    let kh = match current_kept_hash(key) {
+        // (Recorded, as `py_hash_value` records it.)
+        Some(hash) => {
+            let hash = hash?;
+            if let Object::Instance(inst) = key {
+                inst.hash_cache.store(hash);
+            }
+            hash
         }
-        // (A pure `__hash__`'s answer, as the full call would give it.)
-        Err(Some(hash)) => hash,
-        Err(None) => key_cmp_scope(|| py_hash_value(key))?.unwrap_or_else(|| identity_hash(key)),
+        None => match leaf_instance_probe(d, key) {
+            Ok((hash, i)) => {
+                let stored = i.and_then(|i| d.borrow().get_index(i).map(|(k, _)| k.0.clone()));
+                return Ok(ReentrantProbe { hash, stored });
+            }
+            // (A pure `__hash__`'s answer, as the full call would give it.)
+            Err(Some(hash)) => hash,
+            Err(None) => {
+                key_cmp_scope(|| py_hash_value(key))?.unwrap_or_else(|| identity_hash(key))
+            }
+        },
     };
+    dict_reentrant_probe_hashed(d, key, kh)
+}
+
+/// [`dict_reentrant_probe`] of a key whose hash is known: `kh`.
+pub(crate) fn dict_reentrant_probe_hashed(
+    d: &RefCell<DictData>,
+    key: &Object,
+    kh: i64,
+) -> Result<ReentrantProbe, RuntimeError> {
     let mut memo: Vec<(Object, bool)> = Vec::new();
+    // No stored key of that hash, the key itself, or one other instance
+    // compared by a method with a kept activation, the commonest probes:
+    // settled here, with nothing collected.
+    {
+        let (mut first, mut more) = (None, false);
+        let (at, stamp) = {
+            let m = d.borrow();
+            let at = m.find_by_hash(kh, |k| {
+                if k.0.is_same(key) {
+                    return true;
+                }
+                more = first.is_some();
+                if !more {
+                    first = Some((k.0.clone(), std::ptr::from_ref(k)));
+                }
+                more
+            });
+            (at, m.stamp())
+        };
+        let Some((stored, place)) = first else {
+            return Ok(ReentrantProbe {
+                hash: kh,
+                stored: at.map(|_| key.clone()),
+            });
+        };
+        if !more && at.is_none() {
+            if let Some(eq) = current_kept_eq(&stored, key) {
+                let eq = eq?;
+                let m = d.borrow();
+                if m.stamp() == stamp && m.key_is_at(place, &stored) {
+                    drop(m);
+                    return Ok(ReentrantProbe {
+                        hash: kh,
+                        stored: eq.then_some(stored),
+                    });
+                }
+                drop(m);
+                // (The table changed meanwhile: the walk starts over, with
+                // this answer.)
+                memo.push((stored, eq));
+            }
+        }
+    }
     loop {
         // Same-hash candidates, collected under a short borrow with a
         // never-matching predicate (no user code runs inside it).
@@ -5839,6 +5940,28 @@ pub(crate) fn dict_reentrant_insert(
     value: Object,
 ) -> Result<Option<Object>, RuntimeError> {
     let probe = dict_reentrant_probe(d, &key)?;
+    Ok(dict_insert_probed(d, key, value, &probe))
+}
+
+/// [`dict_reentrant_insert`] of a key whose hash is known: `hash` (a merge's,
+/// from the table the key comes from, which CPython doesn't hash again).
+pub(crate) fn dict_reentrant_insert_hashed(
+    d: &RefCell<DictData>,
+    key: Object,
+    hash: i64,
+    value: Object,
+) -> Result<Option<Object>, RuntimeError> {
+    let probe = dict_reentrant_probe_hashed(d, &key, hash)?;
+    Ok(dict_insert_probed(d, key, value, &probe))
+}
+
+/// Store `value` under `key` where `probe` found it.
+fn dict_insert_probed(
+    d: &RefCell<DictData>,
+    key: Object,
+    value: Object,
+    probe: &ReentrantProbe,
+) -> Option<Object> {
     let target = probe.stored.as_ref().unwrap_or(&key);
     let mut m = d.borrow_mut();
     match m.find_by_hash(probe.hash, |k| k.0.is_same(target)) {
@@ -5850,14 +5973,14 @@ pub(crate) fn dict_reentrant_insert(
             if !same {
                 dict_mutation_event(d);
             }
-            Ok(Some(old))
+            Some(old)
         }
         None => {
             m.insert_unique_hashed(probe.hash, DictKey(key), value);
             drop(m);
             dict_watch_bump(d);
             dict_mutation_event(d);
-            Ok(None)
+            None
         }
     }
 }
@@ -18559,6 +18682,20 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             // referent's hash, remembered.
             if let Some(h) = crate::stdlib::weakref_real::ref_cached_hash(inst) {
                 return Some(h);
+            }
+            // A plain instance whose Python `__hash__` has an activation
+            // waiting: none of the kinds below has one.
+            if let Some(h) = current_kept_hash(obj) {
+                return match h {
+                    Ok(h) => {
+                        inst.hash_cache.store(h);
+                        Some(h)
+                    }
+                    Err(e) => {
+                        stash_key_cmp_error(e);
+                        None
+                    }
+                };
             }
             // An immutable value's subclass instance (a named tuple, a
             // `str` or `int` subclass) hashed before: the same hash (its

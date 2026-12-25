@@ -141,7 +141,7 @@ fn call_bound_unanalyzed(code: &CodeObject, at: Heat) -> bool {
 /// How many times calls make code hot, after tier 2 missed its call entry
 /// and with none of its loops run, before the frame JIT takes it (see
 /// `Slot::try_compile`).
-const CALL_WAITS: u32 = 128;
+const CALL_WAITS: u32 = 16;
 
 /// [`CALL_WAITS`] for code that enters a `with` block before its first
 /// loop (see `crate::tier2::with_before_loops`).
@@ -4349,7 +4349,7 @@ unsafe fn ext_run<const BELOW: usize>(
             pending = interp.core_pending_enter_fast(sw, frame, pc);
         }
         let args = std::slice::from_raw_parts(at, n);
-        let mut r = d.call(args);
+        let mut r = d.call_own(args);
         if !matches!(&r, Ok(v) if after.takes(v)) || crate::stdlib::signal_mod::signals_pending() {
             r = interp.ext_rest(args, r, after, lazy);
         }
@@ -11393,10 +11393,11 @@ fn subscr_may_raise(c: &Object) -> bool {
         | Object::Int(_)
         | Object::Float(_)
         | Object::Bool(_) => true,
-        Object::Instance(inst) => !inst
-            .cls_raw()
-            .dunder(crate::types::Dunder::GetItem)
-            .present(),
+        // (No `__getitem__`, or a dict subclass's that is `dict`'s own.)
+        Object::Instance(inst) => {
+            let getitem = inst.cls_raw().dunder(crate::types::Dunder::GetItem);
+            !getitem.present() || getitem.dict_owner()
+        }
         _ => false,
     }
 }
@@ -11438,8 +11439,8 @@ fn unsubscriptable(c: &Object, k: &Object) -> Option<String> {
 }
 
 /// `d[key]` with the dict and key in the top two of the `len` slots of
-/// `st`'s stack: an exact dict missing a key that compares natively
-/// raises its `KeyError` here (see `h_catch`), the operands released;
+/// `st`'s stack: an exact dict (or an instance of a subclass that reads as
+/// one) missing a key that compares natively raises its `KeyError` here (see `h_catch`), the operands released;
 /// `None` for anything else, untouched.
 ///
 /// # Safety
@@ -11498,13 +11499,30 @@ unsafe fn subscr_raise_missing(st: &mut State, pc: u64, len: usize) -> Option<u6
             st.err = Some(crate::error::type_error(what));
             return Some(CONTAINER_RAISED);
         }
-        let (
-            Object::Dict(d),
-            Object::Str(_) | Object::Int(_) | Object::Tuple(_) | Object::Bytes(_),
-        ) = (c, k)
-        else {
-            return None;
+        let d = match c {
+            Object::Dict(d) => d,
+            // An instance of a dict subclass that keeps `dict`'s own
+            // `__getitem__` and has no `__missing__` (an `OrderedDict`).
+            Object::Instance(inst) => match inst.native.get() {
+                Some(Object::Dict(d))
+                    if !inst
+                        .cls_raw()
+                        .dunder(crate::types::Dunder::Missing)
+                        .present()
+                        && Interpreter::native_payload_getitem(inst) =>
+                {
+                    d
+                }
+                _ => return None,
+            },
+            _ => return None,
         };
+        if !matches!(
+            k,
+            Object::Str(_) | Object::Int(_) | Object::Tuple(_) | Object::Bytes(_)
+        ) {
+            return None;
+        }
         let probe = crate::object::LeafProbe::new(k)?;
         if !droppable(c) {
             return None;
@@ -12788,6 +12806,13 @@ unsafe extern "C" fn h_subscr_ref(
             return len - 1;
         }
         own_operands(at, &[cont, key], owned);
+        // A dict's missing key, and a sequence's index out of range, raise
+        // without the generic subscript.
+        if flags >> 8 != 0 && subscr_may_raise(&*at) {
+            if let Some(n) = subscr_raise_missing(&mut *st, pc, len as usize) {
+                return n;
+            }
+        }
         // An instance whose class's `__getitem__` is a native fast
         // subscript the site cached (a regex match's `m[1]`): answered
         // here, past the container helper's import, exception and
@@ -12801,13 +12826,6 @@ unsafe extern "C" fn h_subscr_ref(
                     at.write(v);
                     return len - 1;
                 }
-            }
-        }
-        // A dict's missing key, and a sequence's index out of range, raise
-        // without the generic subscript.
-        if flags >> 8 != 0 && subscr_may_raise(&*at) {
-            if let Some(n) = subscr_raise_missing(&mut *st, pc, len as usize) {
-                return n;
             }
         }
         h_container(st, ins, code, pc, len, flags >> 8)
@@ -13073,6 +13091,10 @@ unsafe extern "C" fn h_store_subscr_ref(
             return len - 3;
         }
         own_operands(at, &[val, cont, key], owned);
+        // (An extension type's instance is `h_setitem_dunder`'s.)
+        if Interpreter::is_ext(&*at.add(1)) {
+            return u64::MAX;
+        }
         // An instance whose `__setitem__` only stores into a dict attribute
         // (`self.data[key] = value`): that store, in place.
         if Interpreter::setitem_delegate(&*at.add(1), &*at.add(2), &*at) {
@@ -18640,22 +18662,6 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // time: raised at once if the instance lacks it too (the lanes
         // below answer only names that exist).
         if let Object::Instance(inst) = &*at {
-            // A weak proxy's attribute is its referent's, read from here as
-            // the site's own receiver's is.
-            if inst.cls_raw().weak_proxy.get() && (local || droppable(&*at)) {
-                if let Some(t) = crate::stdlib::weakref_real::live_proxy_target(&*at) {
-                    let v = attr_miss_quick(site, &t, true, None);
-                    (*(*st).interp).release(t);
-                    if let Some(v) = v {
-                        if local {
-                            (*st).stack.add(site.slot as usize).write(v);
-                        } else {
-                            crate::drop_hot(std::mem::replace(&mut *at, v));
-                        }
-                        return 0;
-                    }
-                }
-            }
             if let Some(r) = miss_known(st, site, at, local, inst) {
                 return r;
             }
@@ -19261,11 +19267,19 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // The descriptor and `__get__` the site resolved for the class
         // at its version (the two lookups and the function's checks came
         // to 330 instructions a read), or resolved now.
+        let hooked = inst
+            .cls_raw()
+            .dunder(crate::types::Dunder::GetAttr)
+            .present();
         let (descr, get) = match descr_known(site, inst, code, name_idx) {
             Some(known) => known,
             None => {
-                let Some((descr, get, data)) = Interpreter::descr_getter_kind(code, inst, name_idx)
-                else {
+                let found = if hooked {
+                    Interpreter::hooked_descr(code, inst, name_idx)
+                } else {
+                    Interpreter::descr_getter_kind(code, inst, name_idx)
+                };
+                let Some((descr, get, data)) = found else {
                     site.no_descr.set(inst.cls_raw().attr_version.stamp());
                     return CALL_DECLINED;
                 };
@@ -19294,7 +19308,7 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                         data,
                     ));
                     site.descr_live.set(true);
-                    if let (true, Some(ext)) = (data, crate::code_vm_ext(code)) {
+                    if let (true, Some(ext)) = (data && !hooked, crate::code_vm_ext(code)) {
                         let n = code.instructions.len();
                         crate::descr_site_note(ext, n, pc, &inst.cls());
                     }
@@ -19302,6 +19316,11 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 (descr, get)
             }
         };
+        // (A `__getattr__` behind it answers the getter's `AttributeError`,
+        // which an activation of its own would raise past it.)
+        if hooked {
+            return hooked_here(st, site, at, local, &get, Some(Object::Instance(descr)));
+        }
         let owner = Object::Type(inst.cls());
         // The call's operands from the site's slot: the descriptor, the
         // receiver (a local's copied, the stack's moved up) and its class.
@@ -19328,6 +19347,37 @@ unsafe fn descr_get(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             return left_marked(st, site.pc, slot + 1);
         }
         r
+    }
+}
+
+/// `Interpreter::hooked_get` of the receiver at `at` for `site`, the
+/// activation waiting: the result at the site's slot, as [`descr_get`]
+/// leaves it.
+///
+/// # Safety
+///
+/// As [`descr_get`]'s, the state's switch live and the site its own frame's.
+unsafe fn hooked_here(
+    st: &mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+    f: &Rc<crate::object::PyFunction>,
+    descr: Option<Object>,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        let code = &*site.code;
+        let Some(name) = code.names.get(code.instructions[pc].arg as usize) else {
+            return CALL_DECLINED;
+        };
+        if local {
+            st.stack.add(slot).write(crate::clone_hot(&*at));
+        }
+        operator_here(st, pc, (slot, slot), slot + 1, |interp, a| {
+            interp.hooked_get(&a[0], name, f, descr)
+        })
     }
 }
 
@@ -19439,7 +19489,11 @@ fn enum_field_read(
 unsafe fn enum_field_first(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<Object> {
     let cls = inst.cls_raw();
     let ver = cls.attr_version.stamp();
-    if ver == 0 || site.enum_memo.get().0 == ver || site.no_descr.get() == ver {
+    if ver == 0
+        || site.enum_memo.get().0 == ver
+        || site.no_descr.get() == ver
+        || cls.dunder(crate::types::Dunder::GetAttr).present()
+    {
         return None;
     }
     // SAFETY: the caller's contract.
@@ -20293,6 +20347,37 @@ pub(super) unsafe fn tuple_stamp_hit(
         .and_then(|x| crate::tuple_field_hit(x, inst))
 }
 
+/// An attribute read of a live weak proxy at `at`: its referent's, read as
+/// the site's own receiver's is and written to the site's slot. `false`,
+/// nothing changed, where no lane here reads it.
+///
+/// # Safety
+///
+/// As [`attr_miss`]'s.
+#[inline(never)]
+unsafe fn proxy_attr_read(st: *mut State, site: &AttrSite, at: *mut Object, local: bool) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !(local || droppable(&*at)) {
+            return false;
+        }
+        let Some(t) = crate::stdlib::weakref_real::live_proxy_target(&*at) else {
+            return false;
+        };
+        let v = attr_miss_quick(site, &t, true, None);
+        (*(*st).interp).release(t);
+        let Some(v) = v else {
+            return false;
+        };
+        if local {
+            (*st).stack.add(site.slot as usize).write(v);
+        } else {
+            crate::drop_hot(std::mem::replace(&mut *at, v));
+        }
+        true
+    }
+}
+
 /// [`h_attr_local`] past its commonest shape.
 unsafe extern "C" fn attr_local_slow(st: *mut State, site: *const AttrSite) -> u32 {
     // SAFETY: as `h_attr_local`'s.
@@ -20329,6 +20414,11 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // A weak proxy's: no lane below but `attr_miss`'s last
+                // ones answers for one.
+                if inst.cls_raw().weak_proxy.get() && proxy_attr_read(st, site, at, true) {
+                    return 0;
+                }
                 // A property over an `lru_cache` wrapper the site read
                 // before (`ip.is_private`).
                 if site.lru_prop.get() {
@@ -21927,6 +22017,10 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
             // (A class attribute the site has read before.)
             Object::Instance(inst) => {
+                // (A weak proxy's: see `attr_local_slow_in`.)
+                if inst.cls_raw().weak_proxy.get() && proxy_attr_read(st, site, at, false) {
+                    return read_done(st, site, slot);
+                }
                 // A read the class's Python `__getattr__` answered before,
                 // for this class version, as `attr_local_slow` takes it
                 // first (the hook checks the default lookup still misses:
@@ -22627,13 +22721,19 @@ unsafe extern "C" fn h_stack_store_attr(code: *const CodeObject, pc: u64, at: *m
         if Interpreter::setter_site_known(code, pc, inst) {
             return 1;
         }
-        // A `threading.local`'s entry, through its native hook (the value
-        // cloned in: both operands leave).
-        if droppable(recv) && droppable(val) && Interpreter::local_store_fast(code, recv, name, val)
-        {
-            crate::drop_hot_at(at.add(1));
-            crate::drop_hot_at(at);
-            return 0;
+        // A class with a `__setattr__` of its own: a `threading.local`'s
+        // entry, through its native hook (the value cloned in: both operands
+        // leave); a Python hook is the setter store's to call.
+        if !Interpreter::default_setattr(inst.cls_raw()) {
+            if droppable(recv)
+                && droppable(val)
+                && Interpreter::local_store_fast(code, recv, name, val)
+            {
+                crate::drop_hot_at(at.add(1));
+                crate::drop_hot_at(at);
+                return 0;
+            }
+            return 1;
         }
         if !droppable(recv)
             || !(Interpreter::core_store_attr(code, inst, pc, name, val)
@@ -24541,7 +24641,13 @@ unsafe extern "C" fn h_subscr_dunder(
         // once ran its `__missing__`): its payload's item in place, with
         // no method looked up (see `subscr_fast`).
         if let Object::Instance(inst) = &*st.stack.add(slot) {
-            if matches!(inst.native.get(), Some(Object::Dict(_))) {
+            // (With `dict`'s own `__getitem__`: a class's own is called
+            // below.)
+            if matches!(inst.native.get(), Some(Object::Dict(_)))
+                && inst
+                    .class_dunder(crate::types::Dunder::GetItem)
+                    .dict_owner()
+            {
                 let at = st.stack.add(slot);
                 // (One whose factory does, `defaultdict(int)`: the item or
                 // the new value here.)
@@ -24573,6 +24679,21 @@ unsafe extern "C" fn h_subscr_dunder(
                 }
                 if subscr_fast(at, at, at.add(1), 3) == 0 {
                     return 0;
+                }
+                // Its payload lacks the key: the `KeyError`, raised here.
+                if subscr_raise_missing(st, pc as u64, slot + 2).is_some() {
+                    return RAISED;
+                }
+            }
+            // A subclass of a built-in container with a Python
+            // `__getitem__` of its own.
+            if inst.native.get().is_some() && inst.cls_raw().c_ext_ptr.get() == 0 {
+                if let Some(f) = Interpreter::binary_dunder_function(
+                    inst,
+                    crate::types::vm_key::GETITEM,
+                    "__getitem__",
+                ) {
+                    return dunder_call(st, pc, slot, 2, f, site, None);
                 }
             }
         }
@@ -24705,7 +24826,15 @@ unsafe extern "C" fn h_setitem_dunder(
                 // `[value, d, key]` becomes the call `[_, d, key, value]`.
                 at.add(3).write(at.read());
                 at.write(Object::None);
-                let r = if ext {
+                let direct = ext
+                    .then(|| {
+                        let key = crate::types::vm_key::EXT_SETITEM;
+                        Interpreter::ext_direct(&*at.add(1), key, "__setitem__")
+                    })
+                    .flatten();
+                let r = if let Some(d) = direct {
+                    ext_run::<1>(st, pc, slot + 1, 3, d, ExtAfter::Plain)
+                } else if ext {
                     operator_here(st, pc, (slot, slot + 1), slot + 4, |interp, a| {
                         match Interpreter::ext_setitem(a) {
                             Some(r) => r,
@@ -24870,6 +24999,14 @@ unsafe extern "C" fn h_contains_dunder(
         if matches!(&*at.add(1), Object::List(_) | Object::Tuple(_)) {
             return contains_seq(st, pc, slot, invert != 0, None);
         }
+        // Likewise a dict or a set of a key that takes Python code to hash
+        // or compare.
+        if matches!(
+            &*at.add(1),
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
+        ) {
+            return contains_here(st, pc, slot, invert != 0);
+        }
         if matches!(&*at.add(1), Object::Generator(_)) {
             return contains_gen(st, pc, slot, invert != 0);
         }
@@ -24963,6 +25100,9 @@ unsafe fn contains_seq(
                 }
             }
         }
+        if first.is_none() {
+            return contains_here(st, pc, slot, invert);
+        }
         let interp = &mut *st.interp.cast_mut();
         let frame = &mut *st.frame;
         frame.stack.set_len(slot + 2);
@@ -25016,6 +25156,136 @@ unsafe fn contains_seq(
         }
         st.len = slot;
         u32::from(b)
+    }
+}
+
+/// `item in cont` of the two operands from `slot` up through the
+/// interpreter's full test ([`Interpreter::contains_full`]), which may run
+/// Python code, this activation waiting on it as on a builtin's call (see
+/// [`operator_here`]). `0` or `1` as [`h_contains_dunder`]'s (before
+/// `invert`), the operands gone; `RAISED`, or `RELOAD` with the operator's
+/// `bool` on the frame's stack.
+#[inline(never)]
+unsafe fn contains_here(st: &mut State, pc: usize, slot: usize, invert: bool) -> u32 {
+    // SAFETY: as `h_contains_dunder`'s, the operands in the two slots.
+    unsafe {
+        let globals = (*st.frame).globals.clone();
+        match operator_here(st, pc, (slot, slot), slot + 2, |interp, a| {
+            interp
+                .contains_full(&a[1], &a[0], &globals)
+                .map(|found| Object::Bool(found != invert))
+        }) {
+            0 => {
+                st.len = slot;
+                u32::from(matches!(&*st.stack.add(slot), Object::Bool(b) if *b != invert))
+            }
+            r => r,
+        }
+    }
+}
+
+/// `UNPACK_SEQUENCE` or `UNPACK_EX` (at `pc` of `code`) of the value at
+/// `slot`, which the in-place helpers declined, an iterator that runs Python
+/// code among them (`a, b = map(f, xs)`, `x, y = (g(v) for v in p)`):
+/// unpacked here, this activation waiting on that code as on a builtin's
+/// call (see [`operator_here`]). `0` the items from `slot` up;
+/// `CALL_DECLINED` declined untouched; `RAISED` or `RELOAD` as [`h_call`]'s.
+unsafe extern "C" fn h_unpack_here(
+    st: *mut State,
+    code: *const CodeObject,
+    pc: u64,
+    slot: u64,
+    _site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: the code passes its live state, its own code and one of its
+    // unpacking instructions, and the operand's slot, nothing virtual below
+    // it and room for the items from there up.
+    unsafe {
+        let st = &mut *st;
+        let (pc, slot) = (pc as usize, slot as usize);
+        if st.sw.is_null() {
+            return CALL_DECLINED;
+        }
+        let ins = (&*code).instructions[pc];
+        let globals = (*st.frame).globals.clone();
+        let mut items = Vec::new();
+        let r = operator_here(st, pc, (slot, slot), slot + 1, |interp, a| {
+            items = if ins.op == OpCode::UnpackEx {
+                let (before, after) = ((ins.arg >> 8) & 0xff, ins.arg & 0xff);
+                interp.unpack_ex_items(&a[0], before as usize, after as usize, &globals)?
+            } else {
+                interp.unpack_items(&a[0], ins.arg as usize, &globals)?
+            };
+            Ok(Object::None)
+        });
+        if r == 0 {
+            // (Over the `None` the operator left.)
+            st.len = slot + items.len();
+            for (k, v) in items.into_iter().enumerate() {
+                st.stack.add(slot + k).write(v);
+            }
+        } else if r == RELOAD && (*st.frame).stack.len() == slot + 1 {
+            // (Done, and the core loop goes on past it.)
+            let stack = &mut (*st.frame).stack;
+            stack.pop();
+            for v in items {
+                stack.push(v);
+            }
+        }
+        r
+    }
+}
+
+/// `BUILD_MAP` (at `pc`) of the `n` pairs from `slot` up, which
+/// [`h_build_map`] declined, a key taking Python code to hash or compare:
+/// built here, this activation waiting on that code as on a builtin's call
+/// (see [`operator_here`]). With `merge`, the `DICT_UPDATE` after it too,
+/// into the dict below the pairs, which stays (see [`h_map_into`]). `0`
+/// the dict at `slot` (or below it); `CALL_DECLINED` declined untouched;
+/// `RAISED` or `RELOAD` as [`h_call`]'s.
+unsafe extern "C" fn h_build_map_here(
+    st: *mut State,
+    pc: u64,
+    slot: u64,
+    n: u64,
+    merge: u64,
+) -> u32 {
+    // SAFETY: the code passes its live state, one of its `BUILD_MAP`s and
+    // the pairs' slots, nothing virtual below them.
+    unsafe {
+        let st = &mut *st;
+        let (pc, slot, n) = (pc as usize, slot as usize, n as usize);
+        let at = st.stack.add(slot);
+        if st.sw.is_null()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::gc_trace::auto_collect_due()
+            || !(0..n).any(|j| matches!(&*at.add(2 * j), Object::Instance(_)))
+        {
+            return CALL_DECLINED;
+        }
+        let r = operator_here(st, pc, (slot, slot), slot + 2 * n, |_, a| {
+            let mut d = crate::object::DictData::with_capacity_and_hasher(
+                n,
+                crate::fasthash::FxBuildHasher,
+            );
+            for j in 0..n {
+                let k = crate::object::DictKey(a[2 * j].clone());
+                let v = a[2 * j + 1].clone();
+                crate::builtins::ensure_dict_key(&k.0)?;
+                crate::object::key_cmp_scope(|| d.insert(k, v))?;
+            }
+            Ok(crate::gc_trace::built_dict(d))
+        });
+        if r != 0 || merge == 0 {
+            return r;
+        }
+        let into = slot - 1;
+        operator_here(st, pc + 1, (into, into), slot + 1, |interp, a| {
+            let globals = interp.builtins.clone();
+            interp.dict_merge_from(&a[0], &a[1], &globals)?;
+            Ok(a[0].clone())
+        })
     }
 }
 
@@ -26010,7 +26280,8 @@ fn site_property_keep(site: &AttrSite, tag: u32, new: (u64, usize, usize, usize)
 /// finishes without raising or does nothing), and remembered for the site
 /// ([`site_property_leaf`]); any other getter of a hooked class is called
 /// by the full handler's arm for one, reached at once
-/// (`Interpreter::core_hooked_property`). Such a read took the whole miss
+/// (`Interpreter::core_hooked_property`), as is a Python descriptor's
+/// `__get__` for an instance of such a class. Such a read took the whole miss
 /// chain, some 7,000 instructions. `None` touched nothing.
 ///
 /// # Safety
@@ -26050,6 +26321,21 @@ unsafe fn property_resolved(
             _ => None,
         };
         let Some((f, cell)) = getter else {
+            // (A Python descriptor of a hooked class goes the same way.)
+            if !site.direct.is_null()
+                && !(*st).sw.is_null()
+                && Interpreter::hooked_descr(code, inst, name_idx).is_some()
+            {
+                let r = descr_get(st, site, at, local);
+                if r != CALL_DECLINED {
+                    site.descr.set(true);
+                    return Some(r);
+                }
+                return match attr_lane(&mut *st, pc, slot, at, u64::from(local)) {
+                    CALL_DECLINED => None,
+                    r => Some(r),
+                };
+            }
             site.no_prop[1].set(site.no_prop[0].replace(cls.attr_version.stamp()));
             return None;
         };
@@ -26080,6 +26366,11 @@ unsafe fn property_resolved(
             || !cls.dunder(crate::types::Dunder::GetAttr).present()
         {
             return None;
+        }
+        if std::ptr::eq(Rc::as_ptr(&(*(*st).frame).code), site.code) {
+            Rc::increment_strong_count(f);
+            let f = Rc::from_raw(f);
+            return Some(hooked_here(&mut *st, site, at, local, &f, None));
         }
         match attr_lane(&mut *st, pc, slot, at, u64::from(local)) {
             CALL_DECLINED => None,
@@ -32019,6 +32310,11 @@ unsafe fn native_body_here(
 ) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
+        // An extension's function goes straight to its C function (see
+        // `h_site_fn`).
+        if let Some(r) = ext_fn_here(s, pcu, start, lenu, f) {
+            return r;
+        }
         // The frame synced, as the core loop's arm syncs it.
         let frame = &mut *s.frame;
         frame.stack.set_len(lenu);
@@ -32049,6 +32345,54 @@ unsafe fn native_body_here(
             },
         );
         native_body_done(s, pcu, start, r)
+    }
+}
+
+/// [`native_body_here`] of an extension's function whose C function can be
+/// called where the operands are.
+///
+/// # Safety
+///
+/// As [`native_body_here`]'s.
+#[inline(always)]
+unsafe fn ext_fn_here(
+    s: &mut State,
+    pc: usize,
+    start: usize,
+    len: usize,
+    f: *const crate::object::BuiltinFn,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        // (A call whose callee is no builtin's names none.)
+        let d = crate::extension_fn_direct(f.as_ref()?)?;
+        let at = s.stack.add(start);
+        let after = ExtAfter::Plain;
+        match &*at {
+            Object::Builtin(g) if std::ptr::eq(Rc::as_ptr(g), f) => {}
+            // (A bound method of its own, `add_reduce = np.add.reduce`: the
+            // receiver goes to the empty slot, as in
+            // `core_builtin_kw_in_place`.)
+            Object::BoundMethod(bm)
+                if matches!(&bm.function, Object::Builtin(g) if std::ptr::eq(Rc::as_ptr(g), f))
+                    && matches!(&*at.add(1), Object::Unbound)
+                    && crate::lane_recv_ok(&*f, &bm.receiver, false) =>
+            {
+                at.add(1).write(bm.receiver.clone());
+                return Some(ext_run::<1>(s, pc, start + 1, len - start - 1, d, after));
+            }
+            _ => return None,
+        }
+        match &*at.add(1) {
+            Object::Unbound if !(*f).binds_instance => {
+                Some(ext_run::<2>(s, pc, start + 2, len - start - 2, d, after))
+            }
+            Object::Unbound => None,
+            recv if crate::lane_recv_ok(&*f, recv, false) => {
+                Some(ext_run::<1>(s, pc, start + 1, len - start - 1, d, after))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -42432,6 +42776,7 @@ impl<'a> Lower<'a> {
             // A deletion from an instance whose class's `__delitem__` is a
             // Python function (see `h_delitem_dunder`).
             OpCode::DeleteSubscr => Some((h_delitem_dunder as *const () as usize, 2)),
+            OpCode::UnpackEx => Some((h_unpack_here as *const () as usize, 1)),
             _ => None,
         }
         .filter(|&(_, nops)| self.depth >= nops);
@@ -42573,9 +42918,19 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(leave);
             self.leave(d);
             self.b.switch_to_block(ok);
-        } else if raisable && self.code.instructions[pc].op == OpCode::StoreSubscr {
+        } else if raisable
+            && matches!(
+                self.code.instructions[pc].op,
+                OpCode::StoreSubscr | OpCode::UnpackSequence
+            )
+        {
             // A store into an instance whose class's `__setitem__` is a
-            // Python function: the method, called directly, as above.
+            // Python function: the method, called directly, as above. An
+            // unpacking of an iterator that runs Python code: in place.
+            let helper = match self.code.instructions[pc].op {
+                OpCode::StoreSubscr => h_setitem_dunder as *const () as usize,
+                _ => h_unpack_here as *const () as usize,
+            };
             let dunder = self.b.create_block();
             let ok = self.b.create_block();
             self.b.ins().brif(declined, dunder, &[], ok, &[]);
@@ -42589,11 +42944,7 @@ impl<'a> Lower<'a> {
             self.direct_sites.push(site);
             let slotv = self.b.ins().iconst(types::I64, slot as i64);
             let d = self
-                .call(
-                    h_setitem_dunder as *const () as usize,
-                    &[self.st, code, pcv, slotv, site_at],
-                    true,
-                )
+                .call(helper, &[self.st, code, pcv, slotv, site_at], true)
                 .expect("returns");
             let other = self.b.create_block();
             self.b.ins().brif(d, other, &[], ok, &[]);
@@ -47421,24 +47772,76 @@ impl<'a> Lower<'a> {
             let r = self
                 .call(h_map_into as *const () as usize, &[at, nv], true)
                 .expect("returns");
-            let out = self.exit_with(pc, &[], INTERP);
-            self.branch_out(r, out);
+            let slot = self.depth - 2 * n;
+            self.build_map_rest(pc, r, slot, n, true);
             self.depth -= 2 * n;
             self.set_last(pc + 1);
             self.goto(pc + 2);
             return false;
         }
+        // (A display whose keys are all constants never hashes with Python
+        // code.)
+        let depth = self.depth;
+        let known = (0..n).all(|j| {
+            let k = self.vs.len() + 2 * j;
+            k >= 2 * n
+                && matches!(
+                    self.vs[k - 2 * n],
+                    Item::Const(_) | Item::Int(_) | Item::Float(_) | Item::Bool(_)
+                )
+        });
         self.flush();
-        let at = self.slot_addr(self.depth - 2 * n);
+        let at = self.slot_addr(depth - 2 * n);
         let nv = self.b.ins().iconst(types::I64, n as i64);
         let r = self
             .call(h_build_map as *const () as usize, &[self.st, at, nv], true)
             .expect("returns");
-        let out = self.exit_with(pc, &[], INTERP);
-        self.branch_out(r, out);
-        self.depth = self.depth - 2 * n + 1;
+        if known || self.inlining() {
+            let out = self.exit_with(pc, &[], INTERP);
+            self.branch_out(r, out);
+        } else {
+            self.build_map_rest(pc, r, depth - 2 * n, n, false);
+        }
+        self.depth = depth - 2 * n + 1;
         self.set_last(pc);
         true
+    }
+
+    /// After a map helper answered `r` for the `n` pairs from `slot` up:
+    /// on `0` go on; otherwise through [`h_build_map_here`] (whose
+    /// refusal, or any in an inlined body, leaves for the core loop).
+    fn build_map_rest(&mut self, pc: usize, r: Value, slot: usize, n: usize, merge: bool) {
+        let out = self.exit_with(pc, &[], INTERP);
+        if self.inlining() {
+            self.branch_out(r, out);
+            return;
+        }
+        let (rest, done) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(r, rest, &[], done, &[]);
+        self.b.set_cold_block(rest);
+        self.b.switch_to_block(rest);
+        let args =
+            [pc, slot, n, usize::from(merge)].map(|v| self.b.ins().iconst(types::I64, v as i64));
+        let r = self
+            .call(
+                h_build_map_here as *const () as usize,
+                &[self.st, args[0], args[1], args[2], args[3]],
+                true,
+            )
+            .expect("returns");
+        let other = self.b.create_block();
+        self.b.ins().brif(r, other, &[], done, &[]);
+        self.b.set_cold_block(other);
+        self.b.switch_to_block(other);
+        let no = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, r, i64::from(CALL_DECLINED));
+        let leave = self.b.create_block();
+        self.b.ins().brif(no, out, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.leave(r);
+        self.b.switch_to_block(done);
     }
 
     /// [`Self::unary`] at a site that has run on instances, through

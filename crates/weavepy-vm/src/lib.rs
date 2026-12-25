@@ -12325,6 +12325,71 @@ impl Interpreter {
         Some((descr, get, data))
     }
 
+    /// The descriptor written in Python that reading `co_names[name_idx]`
+    /// of `inst` calls, its `__get__`, and whether it's a data descriptor,
+    /// where the class has a `__getattr__` hook, which answers an
+    /// `AttributeError` it raises (so [`Self::descr_getter_kind`] declines
+    /// the class): see [`Self::hooked_get`].
+    #[cfg(feature = "jit")]
+    pub(crate) fn hooked_descr(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name_idx: u32,
+    ) -> Option<(Rc<PyInstance>, Rc<PyFunction>, bool)> {
+        let cls = inst.cls_raw();
+        if !cls.dunder(crate::types::Dunder::GetAttr).present()
+            || !Self::default_getattribute(cls)
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        let (descr, get, data) = Self::leaf_class_data_descr(code, cls, name_idx)?;
+        (data || !inst_may_shadow(inst, code, name_idx)).then_some((descr, get, data))
+    }
+
+    /// The value of `recv.name` from the Python getter `f` of the class's
+    /// property of that name, or from the `__get__` `f` of its descriptor
+    /// `descr`, where the class has a `__getattr__` hook: the hook answers
+    /// the getter's `AttributeError`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn hooked_get(
+        &mut self,
+        recv: &Object,
+        name: &str,
+        f: &Rc<PyFunction>,
+        descr: Option<Object>,
+    ) -> Result<Object, RuntimeError> {
+        let r = match descr {
+            None => match self.call_pure_leaf_with(f, Some(recv), &[]) {
+                Some(v) => Ok(v),
+                None => match self.lean_callback(f, [recv.clone()]) {
+                    Ok(r) => r,
+                    Err(args) => self.call_python(f, &args, &[]),
+                },
+            },
+            Some(descr) => {
+                let owner = Object::Type(crate::builtins::class_of(recv));
+                match self.lean_callback(f, [descr, recv.clone(), owner]) {
+                    Ok(r) => r,
+                    Err(args) => self.call_python(f, &args, &[]),
+                }
+            }
+        };
+        match r {
+            Err(e) if self.is_attribute_error(&e) => {
+                let hook = match recv {
+                    Object::Instance(inst) => inst.cls().lookup("__getattr__"),
+                    _ => None,
+                };
+                match hook {
+                    Some(hook) => self.call_getattr_hook(recv, hook, name),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+
     /// The data descriptor written in Python that reading
     /// `co_names[name_idx]` of an instance of `cls` always calls, and its
     /// `__get__` (see [`Self::descr_getter_kind`]).
@@ -13774,7 +13839,7 @@ impl Interpreter {
         Some(items)
     }
 
-    fn instantiate_plain_lean(
+    pub(crate) fn instantiate_plain_lean(
         &mut self,
         cls: &Rc<TypeObject>,
         args: &[Object],
@@ -13806,6 +13871,22 @@ impl Interpreter {
         if tracked && gc_trace::maybe_auto_collect() {
             self.run_pending_finalizers();
         }
+        // (`map(Point, xs)`, `max(xs, key=Version)`: an `__init__` called
+        // item after item keeps its activation.)
+        #[cfg(feature = "jit")]
+        {
+            let kept = match args {
+                [] => self.lean_callback(init, [inst.clone()]).ok(),
+                [a] => self.lean_callback(init, [inst.clone(), a.clone()]).ok(),
+                [a, b] => self
+                    .lean_callback(init, [inst.clone(), a.clone(), b.clone()])
+                    .ok(),
+                _ => None,
+            };
+            if let Some(result) = kept {
+                return Some(Self::init_result(result, inst));
+            }
+        }
         let nlocals = code.varnames.len();
         let locals = {
             let rc = match self.frame_locals_pool.borrow_mut().pop() {
@@ -13826,14 +13907,22 @@ impl Interpreter {
         let mut frame = unsafe { self.lean_frame(init, code, locals, cells) };
         let result = self.run_frame_lean(&mut frame, snap_gen);
         self.retire_lean_frame(frame);
-        Some(match result {
-            Ok(Object::None) => Ok(inst),
-            Ok(other) => Err(type_error(format!(
+        Some(Self::init_result(result, inst))
+    }
+
+    /// The instance `inst` that an `__init__` ending with `result` made, or
+    /// its error.
+    fn init_result(
+        result: Result<Object, RuntimeError>,
+        inst: Object,
+    ) -> Result<Object, RuntimeError> {
+        match result? {
+            Object::None => Ok(inst),
+            other => Err(type_error(format!(
                 "__init__() should return None, not '{}'",
                 other.type_name()
             ))),
-            Err(e) => Err(e),
-        })
+        }
     }
 
     /// The loop generation under which the dispatch loop is quiet right
@@ -33759,19 +33848,17 @@ impl Interpreter {
 
     /// Whether `inst.__dict__` of a `cls` instance (one with no native
     /// value) is its own managed dict: the class keeps one, reads
-    /// attributes as `object` does with no `__getattr__`, and its
-    /// `__dict__` is the default member. Valid while the class's attribute
-    /// version holds.
+    /// attributes as `object` does (a `__getattr__` isn't asked: the
+    /// default lookup finds the dict), and its `__dict__` is the default
+    /// member. Valid while the class's attribute version holds.
     pub(crate) fn managed_dict_attr(cls: &TypeObject) -> bool {
         // (The two lookups by name memoized: the interpreter asks at every
         // `x.__dict__` read, 280 instructions a read otherwise.)
         cls.has_managed_dict()
             && Self::default_getattribute(cls)
             && cls.memo_verdict(crate::types::Verdict::ManagedDict, "", || {
-                cls.lookup("__getattr__").is_none()
-                    && cls
-                        .lookup("__dict__")
-                        .is_some_and(|m| crate::builtins::class_of(&m).name == "member_descriptor")
+                cls.lookup("__dict__")
+                    .is_some_and(|m| crate::builtins::class_of(&m).name == "member_descriptor")
             })
     }
 
@@ -42380,6 +42467,11 @@ impl Interpreter {
         if which == AttrBuiltin::Has && matches!(kind, InstGetattrClass::Shadowed) {
             return Some(Object::Bool(true));
         }
+        // An instance whose attributes are a dictionary of their own (`vars`
+        // was taken of it, `self.__dict__.update(...)`): asked for the name.
+        if let Some(d) = inst.dict.published() {
+            return Self::attr_builtin_published(which, cls, kind, d, n, value);
+        }
         // An instance with no more values than the names that come before
         // this one, of a class with nothing under it, lacks it.
         let missing = |limit: usize| {
@@ -42448,6 +42540,40 @@ impl Interpreter {
             }
         }
         Some(Object::None)
+    }
+
+    /// [`Self::attr_builtin_quick`]'s read of an instance of `cls`, which
+    /// has `kind` for the name `n`, with the real dictionary `d`.
+    fn attr_builtin_published(
+        which: AttrBuiltin,
+        cls: &TypeObject,
+        kind: InstGetattrClass,
+        d: &RefCell<DictData>,
+        n: &SharedStr,
+        value: Option<&Object>,
+    ) -> Option<Object> {
+        if which == AttrBuiltin::Set || matches!(kind, InstGetattrClass::Slot) {
+            return None;
+        }
+        let d = d.try_borrow().ok()?;
+        let hash = SharedStr::hash_cached(n);
+        let probe = crate::object::LeafNameProbe::new(n, hash);
+        if let Some(v) = d.get(&probe) {
+            return Some(match which {
+                AttrBuiltin::Has => Object::Bool(true),
+                _ => v.clone(),
+            });
+        }
+        if probe.saw_exotic()
+            || !matches!(kind, InstGetattrClass::Nothing)
+            || cls.dunder(crate::types::Dunder::GetAttr).present()
+        {
+            return None;
+        }
+        match which {
+            AttrBuiltin::Has => Some(Object::Bool(false)),
+            _ => value.cloned(),
+        }
     }
 
     /// Whether `b` is `dict.get`.
@@ -50065,105 +50191,10 @@ impl Interpreter {
                     return Ok(StepOutcome::Continue);
                 }
                 let v = frame.pop()?;
-                // CPython's `unpack_iterable` names the actual size only
-                // for exact `list`/`tuple` and dicts ("expected 2, got 3");
-                // every other iterable is pulled lazily and abandoned at
-                // the first surplus item, so the message carries no count
-                // and the iterator keeps its remaining items
-                // (`test_unpack`: `x, y, z = it; next(it) == 4`, and an
-                // unbounded `__getitem__` sequence must not spin forever).
-                let mut exact_len: Option<usize> = None;
-                let items: Vec<Object> = match v {
-                    Object::Tuple(items) => {
-                        exact_len = Some(items.len());
-                        items.iter().cloned().collect()
-                    }
-                    Object::List(items) => {
-                        let items = items.borrow().clone();
-                        exact_len = Some(items.len());
-                        items
-                    }
-                    Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
-                    Object::Range(r) => range_unpack_items(&r),
-                    Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
-                    Object::ByteArray(b) => b
-                        .borrow()
-                        .iter()
-                        .map(|x| Object::Int(i64::from(*x)))
-                        .collect(),
-                    Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
-                    Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
-                    Object::Dict(ref d) => {
-                        exact_len = Some(d.borrow().len());
-                        let globals = frame.globals.clone();
-                        self.pull_for_unpack(&v, n, &globals)?
-                    }
-                    Object::Generator(_) | Object::Instance(_) | Object::Iter(_) => {
-                        let globals = frame.globals.clone();
-                        match self.pull_for_unpack(&v, n, &globals) {
-                            Ok(items) => items,
-                            // A genuinely non-iterable instance reports
-                            // CPython's unpack-specific wording; TypeErrors
-                            // raised *inside* user `__iter__` pass through.
-                            Err(e)
-                                if is_type_error(&e)
-                                    && matches!(
-                                        &e,
-                                        RuntimeError::PyException(pe)
-                                            if pe.message().ends_with("object is not iterable")
-                                    ) =>
-                            {
-                                return Err(type_error(format!(
-                                    "cannot unpack non-iterable {} object",
-                                    v.type_name()
-                                )))
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    // Any other value: defer to the general iterator
-                    // protocol (covers `dict_keys`/`dict_values`/`dict_items`
-                    // views, `map`/`filter`/`zip`, etc.). Only a genuine
-                    // non-iterable becomes the unpack TypeError.
-                    _ => {
-                        let globals = frame.globals.clone();
-                        match self.pull_for_unpack(&v, n, &globals) {
-                            Ok(items) => items,
-                            Err(e) if is_type_error(&e) => {
-                                return Err(type_error(format!(
-                                    "cannot unpack non-iterable {} object",
-                                    v.type_name()
-                                )))
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                };
-                // CPython distinguishes the two arity errors: it stops
-                // pulling once it has one too many (so the "too many"
-                // message omits the actual count unless the source is an
-                // exact list/tuple or a dict), but reports the shortfall
-                // exactly when there are too few.
-                if items.len() > n {
-                    return Err(value_error(match exact_len {
-                        Some(got) => {
-                            format!("too many values to unpack (expected {n}, got {got})")
-                        }
-                        None => format!("too many values to unpack (expected {n})"),
-                    }));
-                }
-                if items.len() < n {
-                    return Err(value_error(format!(
-                        "not enough values to unpack (expected {}, got {})",
-                        n,
-                        items.len()
-                    )));
-                }
-                // Push in reverse so the first element ends up
-                // at the lowest stack position — matches the
-                // grouped STORE_FAST sequence emitted by the
-                // compiler.
-                for x in items.into_iter().rev() {
+                let globals = frame.globals.clone();
+                let items = self.unpack_items(&v, n, &globals)?;
+                drop(v);
+                for x in items {
                     frame.push(x);
                 }
             }
@@ -50172,64 +50203,11 @@ impl Interpreter {
                 let before = ((ins.arg >> 8) & 0xFF) as usize;
                 let after = (ins.arg & 0xFF) as usize;
                 let v = frame.pop()?;
-                let items: Vec<Object> = match v {
-                    Object::Tuple(items) => items.iter().cloned().collect(),
-                    Object::List(items) => crate::object::cloned_vec(&items.borrow()),
-                    Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
-                    Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
-                    Object::ByteArray(b) => b
-                        .borrow()
-                        .iter()
-                        .map(|x| Object::Int(i64::from(*x)))
-                        .collect(),
-                    Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
-                    Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
-                    Object::Range(r) => range_unpack_items(&r),
-                    Object::Generator(g) => {
-                        let gen_obj = Object::Generator(g);
-                        let globals = frame.globals.clone();
-                        self.collect_iterable(&gen_obj, &globals)?
-                    }
-                    Object::Instance(_) | Object::Dict(_) | Object::Iter(_) => {
-                        let globals = frame.globals.clone();
-                        self.collect_iterable(&v, &globals)?
-                    }
-                    // Defer any other value to the general iterator protocol
-                    // (dict views, map/filter/zip, …); only a genuine
-                    // non-iterable becomes the unpack TypeError.
-                    _ => {
-                        let globals = frame.globals.clone();
-                        match self.collect_iterable(&v, &globals) {
-                            Ok(items) => items,
-                            Err(e) if is_type_error(&e) => {
-                                return Err(type_error(format!(
-                                    "cannot unpack non-iterable {} object",
-                                    v.type_name()
-                                )))
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                };
-                if items.len() < before + after {
-                    return Err(value_error(format!(
-                        "not enough values to unpack (expected at least {}, got {})",
-                        before + after,
-                        items.len()
-                    )));
-                }
-                // Pushed top-down so the next STOREs pop in source order.
-                // Stack layout after: [..., tail_last, ..., tail_first, middle_list, head_last, ..., head_first]
-                let mid_end = items.len() - after;
-                let middle: Vec<Object> = crate::object::cloned_vec(&items[before..mid_end]);
-                // Tail: push reversed so STORE_FAST pops in source order.
-                for x in items[mid_end..].iter().rev() {
-                    frame.push(x.clone());
-                }
-                frame.push(Object::new_list(middle));
-                // Head: reversed.
-                for x in items[..before].iter().rev() {
-                    frame.push(x.clone());
+                let globals = frame.globals.clone();
+                let items = self.unpack_ex_items(&v, before, after, &globals)?;
+                drop(v);
+                for x in items {
+                    frame.push(x);
                 }
             }
             OpCode::SetupAnnotations => {
@@ -50333,15 +50311,18 @@ impl Interpreter {
                     // (A key's `__eq__` that raises makes the merge raise.)
                     Object::Dict(src) => crate::object::key_cmp_scope(|| {
                         let mut t = target.borrow_mut();
-                        for (k, v) in src.borrow().iter() {
-                            if is_kw_merge && t.contains_key(k) {
+                        // (By the hashes the source holds: no key is hashed
+                        // again.)
+                        let src = src.borrow();
+                        for ((hash, k), v) in src.hashed_keys().zip(src.values()) {
+                            if is_kw_merge && t.contains_hashed(hash, k) {
                                 return Err(type_error(format!(
                                     "{}got multiple values for keyword argument '{}'",
                                     kw_error_prefix(),
                                     k.0.to_str()
                                 )));
                             }
-                            t.insert(k.clone(), v.clone());
+                            t.insert_hashed(hash, k.clone(), v.clone());
                         }
                         Ok(())
                     })??,
@@ -61478,7 +61459,140 @@ impl Interpreter {
         }
     }
 
-    /// Pull at most `n + 1` items from `v` for `UNPACK_SEQUENCE`.    /// Pull at most `n + 1` items from `v` for `UNPACK_SEQUENCE`. CPython's
+    /// The items `UNPACK_SEQUENCE n` pushes for `v`, in the order it pushes
+    /// them (the last first), or its error.
+    pub(crate) fn unpack_items(
+        &mut self,
+        v: &Object,
+        n: usize,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        // CPython's `unpack_iterable` names the actual size only
+        // for exact `list`/`tuple` and dicts ("expected 2, got 3");
+        // every other iterable is pulled lazily and abandoned at
+        // the first surplus item, so the message carries no count
+        // and the iterator keeps its remaining items
+        // (`test_unpack`: `x, y, z = it; next(it) == 4`, and an
+        // unbounded `__getitem__` sequence must not spin forever).
+        let mut exact_len: Option<usize> = None;
+        let mut items: Vec<Object> = match v {
+            Object::Tuple(items) => {
+                exact_len = Some(items.len());
+                items.iter().cloned().collect()
+            }
+            Object::List(items) => {
+                let items = items.borrow().clone();
+                exact_len = Some(items.len());
+                items
+            }
+            Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
+            Object::Range(r) => range_unpack_items(r),
+            Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
+            Object::ByteArray(b) => b
+                .borrow()
+                .iter()
+                .map(|x| Object::Int(i64::from(*x)))
+                .collect(),
+            Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
+            Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
+            Object::Dict(d) => {
+                exact_len = Some(d.borrow().len());
+                self.pull_for_unpack(v, n, globals)?
+            }
+            // Any other value: the general iterator protocol (a generator,
+            // an instance, `dict_keys` and the other views, `map`, `zip`).
+            _ => self.pull_for_unpack(v, n, globals)?,
+        };
+        // CPython distinguishes the two arity errors: it stops
+        // pulling once it has one too many (so the "too many"
+        // message omits the actual count unless the source is an
+        // exact list/tuple or a dict), but reports the shortfall
+        // exactly when there are too few.
+        if items.len() > n {
+            return Err(value_error(match exact_len {
+                Some(got) => {
+                    format!("too many values to unpack (expected {n}, got {got})")
+                }
+                None => format!("too many values to unpack (expected {n})"),
+            }));
+        }
+        if items.len() < n {
+            return Err(value_error(format!(
+                "not enough values to unpack (expected {}, got {})",
+                n,
+                items.len()
+            )));
+        }
+        items.reverse();
+        Ok(items)
+    }
+
+    /// The items `UNPACK_EX` pushes for `v` with `before` targets ahead of
+    /// the starred one and `after` behind it, in the order it pushes them:
+    /// the tail's last first, the list, the head's last first.
+    pub(crate) fn unpack_ex_items(
+        &mut self,
+        v: &Object,
+        before: usize,
+        after: usize,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        let mut items: Vec<Object> = match v {
+            Object::Tuple(items) => items.iter().cloned().collect(),
+            Object::List(items) => crate::object::cloned_vec(&items.borrow()),
+            Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
+            Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
+            Object::ByteArray(b) => b
+                .borrow()
+                .iter()
+                .map(|x| Object::Int(i64::from(*x)))
+                .collect(),
+            Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
+            Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
+            Object::Range(r) => range_unpack_items(r),
+            // Any other value: the general iterator protocol.
+            _ => {
+                let it = self.unpack_iter(v, globals)?;
+                self.collect_iterable(&it, globals)?
+            }
+        };
+        if items.len() < before + after {
+            return Err(value_error(format!(
+                "not enough values to unpack (expected at least {}, got {})",
+                before + after,
+                items.len()
+            )));
+        }
+        let tail = items.split_off(items.len() - after);
+        let middle = items.split_off(before);
+        let mut out = Vec::with_capacity(before + 1 + after);
+        out.extend(tail.into_iter().rev());
+        out.push(Object::new_list(middle));
+        out.extend(items.into_iter().rev());
+        Ok(out)
+    }
+
+    /// `iter(v)` for an unpacking: a value whose type can't be iterated has
+    /// an error worded for it, as CPython's `unpack_iterable` has. (A
+    /// `TypeError` that `__iter__` or a step raises goes as it is.)
+    fn unpack_iter(
+        &mut self,
+        v: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Object, RuntimeError> {
+        self.make_iter(v, globals).map_err(|e| {
+            if !is_type_error(&e) {
+                return e;
+            }
+            let cls = crate::builtins::class_of(v);
+            if cls.lookup("__iter__").is_some() || cls.lookup("__getitem__").is_some() {
+                return e;
+            }
+            type_error(format!("cannot unpack non-iterable {} object", cls.name))
+        })
+    }
+
+    /// Pull at most `n + 1` items from `v` for `UNPACK_SEQUENCE`. CPython's
     /// `unpack_iterable` walks the iterator protocol directly (no `__len__`
     /// or `__length_hint__` probe) and stops at the first surplus item, so
     /// a too-long iterator keeps its remaining items and an unbounded
@@ -61489,13 +61603,18 @@ impl Interpreter {
         n: usize,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
-        let it = self.make_iter(v, globals)?;
+        let it = self.unpack_iter(v, globals)?;
         // (The items compiled code's own unpacking of this iterator took
         // before it left the rest to this one: see `unpack_prefix`.)
         let mut out = match self.unpack_prefix.take() {
             Some((of, items)) if of.payload_addr() == v.payload_addr() => items,
             _ => Vec::with_capacity(n + 1),
         };
+        if let Object::LazyIter(l) = &it {
+            if self.seq_take(l, &mut out, n + 1, globals)? {
+                return Ok(out);
+            }
+        }
         while out.len() <= n {
             match self.iter_next(&it, globals)? {
                 Some(x) => out.push(x),
@@ -63718,14 +63837,16 @@ impl Interpreter {
         let native_entries = match other {
             Object::Dict(o) => Some(
                 o.borrow()
-                    .iter()
-                    .map(|(k, v)| (k.0.clone(), v.clone()))
+                    .hashed_keys()
+                    .zip(o.borrow().values())
+                    .map(|((hash, k), v)| (hash, k.0.clone(), v.clone()))
                     .collect::<Vec<_>>(),
             ),
             Object::MappingProxy(o) => Some(
                 o.borrow()
-                    .iter()
-                    .map(|(k, v)| (k.0.clone(), v.clone()))
+                    .hashed_keys()
+                    .zip(o.borrow().values())
+                    .map(|((hash, k), v)| (hash, k.0.clone(), v.clone()))
                     .collect::<Vec<_>>(),
             ),
             // dict subclass instance without custom `keys`/`__getitem__`
@@ -63746,8 +63867,21 @@ impl Interpreter {
         };
         if let Some(entries) = native_entries {
             let src_len = entries.len();
-            for (k, v) in entries {
-                self.store_subscr(dst, &k, v, globals)?;
+            for (hash, k, v) in entries {
+                match dst {
+                    // (A key only Python compares: by the hash the source
+                    // holds, which CPython doesn't ask for again.)
+                    Object::Dict(d)
+                        if crate::object::dict_key_is_reentrant(&k)
+                            && !crate::capi_watchers::dicts_active() =>
+                    {
+                        let old = crate::object::dict_reentrant_insert_hashed(d, k, hash, v)?;
+                        if let Some(old) = old {
+                            self.release(old);
+                        }
+                    }
+                    _ => self.store_subscr(dst, &k, v, globals)?,
+                }
                 // CPython's `PyDict_Merge` re-checks the source size after
                 // every insert: a key `__eq__` that mutates the source
                 // mid-merge aborts — including on the final entry
@@ -65307,6 +65441,12 @@ impl Interpreter {
         } else {
             container.clone()
         };
+        if matches!(
+            &container,
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
+        ) {
+            return container.contains(item);
+        }
         if let Object::Instance(inst) = &container {
             if let Some(f) = Self::instance_dunder_function(
                 inst,
@@ -73354,8 +73494,10 @@ impl Interpreter {
     }
 
     /// The `LOAD_ATTR` at `pc` of `sw`'s synced running activation when it
-    /// reads a `property` with a Python getter off an instance whose class
-    /// has a `__getattr__` hook: the getter is called here, and the hook
+    /// reads a `property` with a Python getter, or a descriptor with a
+    /// Python `__get__` (a cached property a library wrote for itself), off
+    /// an instance whose class has a `__getattr__` hook: the getter is
+    /// called here, and the hook
     /// answers its `AttributeError` (which is why it can't run as an
     /// inline activation), where the read went through every lane of the
     /// full handler to reach the same call. `None` touched nothing.
@@ -73381,43 +73523,26 @@ impl Interpreter {
         {
             return None;
         }
-        let LeafAttr::Property(prop) =
-            Self::leaf_resolve_instance_attr(&frame.code, inst, name_idx)?
-        else {
-            return None;
+        let (f, descr) = match Self::leaf_resolve_instance_attr(&frame.code, inst, name_idx) {
+            Some(LeafAttr::Property(prop)) => {
+                // SAFETY: GIL-serialized raw read of the getter cell; the
+                // clone is taken before anything else runs.
+                match unsafe { &*prop.fget.as_ptr() } {
+                    Object::Function(f) => (f.clone(), None),
+                    _ => return None,
+                }
+            }
+            _ => {
+                let (descr, get, _) = Self::hooked_descr(&frame.code, inst, name_idx)?;
+                (get, Some(Object::Instance(descr)))
+            }
         };
-        // SAFETY: GIL-serialized raw read of the getter cell; the clone is
-        // taken before anything else runs.
-        let Object::Function(f) = (unsafe { &*prop.fget.as_ptr() }) else {
-            return None;
-        };
-        let f = f.clone();
+        let name = frame.code.names.get(name_idx as usize)?.clone();
         // Committed.
         let recv = frame.stack.pop()?;
         frame.pc = pc as u32 + 1;
         let pending = self.core_pending_enter(sw, frame, pc);
-        let r = match self.call_pure_leaf_with(&f, Some(&recv), &[]) {
-            Some(v) => Ok(v),
-            None => self.call_python(&f, std::slice::from_ref(&recv), &[]),
-        };
-        let r = match r {
-            Err(e) if self.is_attribute_error(&e) => {
-                // SAFETY: as above (the frame stays put while it waits).
-                let frame = unsafe { &*sw.cur };
-                let hook = match &recv {
-                    Object::Instance(inst) => inst.cls().lookup("__getattr__"),
-                    _ => None,
-                };
-                match (hook, frame.code.names.get(name_idx as usize)) {
-                    (Some(hook), Some(name)) => {
-                        let name = name.clone();
-                        self.call_getattr_hook(&recv, hook, &name)
-                    }
-                    _ => Err(e),
-                }
-            }
-            other => other,
-        };
+        let r = self.hooked_get(&recv, &name, &f, descr);
         self.core_pending_exit(sw, pending);
         self.release(recv);
         Some(r.map(|v| {
@@ -85714,6 +85839,93 @@ impl Interpreter {
         Some(result)
     }
 
+    /// A call from C of `callable`, as [`Self::call_vector_kept`] has it,
+    /// when that is a warm pure leaf's: evaluated in place, with no
+    /// activation. `None`, nothing having happened, for anything else.
+    pub fn call_vector_leaf(
+        &mut self,
+        callable: &Object,
+        nargs: usize,
+        names: &[Object],
+        arg: impl Fn(usize) -> Object,
+    ) -> Option<Object> {
+        const MOST: usize = Interpreter::NATIVE_LEAF_ARGS;
+        let (f, recv) = match callable {
+            Object::Function(f) => (f, None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, Some(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell; the
+        // callable holds the function, and nothing here replaces it.
+        let code = unsafe { &*f.code.as_ptr() };
+        let given = nargs + names.len();
+        // (A cold function's evaluations wait for its first compile: turning
+        // those calls down says nothing about the later ones.)
+        if code.jit_hint.pure_leaf() != Some(true)
+            || given > MOST
+            || leaf_gave_up(code)
+            || !pure_leaf_warm(code)
+            || crate::vm_singletons::current_interpreter_ptr()
+                != Some(std::ptr::from_mut::<Self>(self))
+            || !crate::vm_singletons::thread_handles_are(&self.frame_stack)
+        {
+            return None;
+        }
+        // (One that keeps turning C's calls down, for what it does or for how
+        // it is called, isn't asked again.)
+        const ENOUGH: u8 = 8;
+        let ext = code_vm_ext_existing(code)?;
+        let misses = ext.vector_misses.load(std::sync::atomic::Ordering::Relaxed);
+        if misses >= ENOUGH {
+            return None;
+        }
+        let mut few = [const { Object::None }; MOST];
+        for (k, v) in few[..given].iter_mut().enumerate() {
+            *v = arg(k);
+        }
+        let r = self.vector_leaf_here(f, code, recv, nargs, names, &few[..given]);
+        let misses = if r.is_some() { 0 } else { misses + 1 };
+        ext.vector_misses
+            .store(misses, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    /// [`Self::call_vector_leaf`]'s evaluation of `f` on `few`, the
+    /// arguments and then the keywords' values.
+    fn vector_leaf_here(
+        &mut self,
+        f: &PyFunction,
+        code: &CodeObject,
+        recv: Option<&Object>,
+        nargs: usize,
+        names: &[Object],
+        few: &[Object],
+    ) -> Option<Object> {
+        // (C holds each argument through the call, so that what goes here
+        // is never the last of one.)
+        if names.is_empty() {
+            return self.call_pure_leaf_with(f, recv, few);
+        }
+        let depth = crate::recursion::current_depth();
+        if !code_is_pure_leaf(code)
+            || !pure_leaf_warm(code)
+            || crate::trace::any_observers_active()
+            || !self.inline_calls_ok()
+            || depth >= crate::recursion::recursion_limit()
+        {
+            return None;
+        }
+        let mut ptrs = [std::ptr::null::<Object>(); 8];
+        let head = recv.map_or(&[][..], std::slice::from_ref);
+        let (rest, vals) = few.split_at(nargs);
+        let kws = names.iter().zip(vals);
+        let arity = Self::leaf_bind_keywords(f, code, head, rest, kws, &mut ptrs)?;
+        self.pure_leaf_call(code, f, &ptrs[..arity], false, depth)
+    }
+
     /// There is no compiled code to keep an activation for.
     #[cfg(not(feature = "jit"))]
     pub fn call_vector_kept(
@@ -85997,6 +86209,79 @@ impl Interpreter {
             [a] => self.kept_call(keep, f, [a.clone()]).ok(),
             [a, b] => self.kept_call(keep, f, [a.clone(), b.clone()]).ok(),
             _ => None,
+        }
+    }
+
+    /// `hash(v)` of the plain instance `v` (`inst`, no native payload)
+    /// whose class's `__hash__` is a Python function with a kept
+    /// activation waiting, run in it (see [`Self::kept_function_call`]).
+    /// `None`, nothing run, for any other.
+    pub(crate) fn kept_key_hash(
+        &mut self,
+        inst: &PyInstance,
+        v: &Object,
+    ) -> Option<Result<i64, RuntimeError>> {
+        #[cfg(feature = "jit")]
+        {
+            let f = Self::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::HASH),
+                "__hash__",
+            )?;
+            let keep = self.kept_take(&f)?;
+            // (What runs may hold a container's cell locked: see
+            // `crate::object::current_interp_hash`.)
+            let _no_yield = crate::gil::no_gil_handoff();
+            let r = self.kept_call(keep, &f, [v.clone()]).ok()?;
+            Some(match r {
+                Ok(Object::Int(h)) => Ok(if h == -1 { -2 } else { h }),
+                Ok(r) => self.normalize_hash_result(r).map(|r| match r {
+                    Object::Int(h) => h,
+                    _ => unreachable!("a hash is normalized to an int"),
+                }),
+                Err(e) => Err(e),
+            })
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (inst, v);
+            None
+        }
+    }
+
+    /// The truth of `a == b` for two plain instances when `a`'s class's
+    /// `__eq__` runs first and has a kept activation waiting, run in it:
+    /// a `NotImplemented` goes on with the rest of the comparison. `None`,
+    /// nothing run, for any other pair.
+    pub(crate) fn kept_key_eq(
+        &mut self,
+        a: &Object,
+        b: &Object,
+    ) -> Option<Result<bool, RuntimeError>> {
+        #[cfg(feature = "jit")]
+        {
+            let f = Self::compare_instance_dunder(a, b, CompareKind::Eq)?;
+            let keep = self.kept_take(&f)?;
+            let _no_yield = crate::gil::no_gil_handoff();
+            let r = self.kept_call(keep, &f, [a.clone(), b.clone()]).ok()?;
+            Some(match r {
+                Ok(Object::Bool(r)) => Ok(r),
+                Ok(r) => {
+                    let globals = self.builtins.clone();
+                    let r = if r.is_same(&crate::vm_singletons::not_implemented()) {
+                        self.rich_compare_rest(a, b, CompareKind::Eq, &globals, true)
+                    } else {
+                        Ok(r)
+                    };
+                    r.and_then(|r| self.obj_truthy(&r, &globals))
+                }
+                Err(e) => Err(e),
+            })
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (a, b);
+            None
         }
     }
 
@@ -109227,6 +109512,9 @@ struct CodeConstObjects {
     /// whose leaf shape its calls rarely take, a recursion) stops being
     /// tried, as each attempt costs about what the call does.
     leaf_tries: std::sync::atomic::AtomicU64,
+    /// How many of C's last calls [`Interpreter::call_vector_leaf`] couldn't
+    /// answer.
+    vector_misses: std::sync::atomic::AtomicU8,
     /// The evaluations of this code's pure path that left it, less four
     /// for each that finished (see `Interpreter::part_leaf_call`).
     part_misses: std::sync::atomic::AtomicU32,
@@ -116234,6 +116522,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 ctor_slots: SiteSlots::new(),
                 pure_leaf: std::sync::atomic::AtomicU8::new(0),
                 leaf_tries: std::sync::atomic::AtomicU64::new(0),
+                vector_misses: std::sync::atomic::AtomicU8::new(0),
                 part_misses: std::sync::atomic::AtomicU32::new(0),
                 keeps_params: std::sync::atomic::AtomicU8::new(0),
                 dunders: std::sync::OnceLock::new(),
@@ -120396,6 +120685,14 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
         return None;
+    }
+    // Two `OrderedDict`s: as dicts, then by their orders.
+    if let Some((x, y)) = crate::stdlib::collections_odict::two_odicts(a, b) {
+        let mut eq = native_dict_eq(x, y, depth)?;
+        if eq {
+            eq = crate::stdlib::collections_odict::orders_eq_plain(a, b)?;
+        }
+        return Some(eq == matches!(op, CompareKind::Eq));
     }
     // Two members of one `IntEnum` or `StrEnum` (`param.kind ==
     // _VAR_POSITIONAL` in `Signature.bind`): their values, the class's

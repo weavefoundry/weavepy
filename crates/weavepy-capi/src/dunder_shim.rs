@@ -1162,7 +1162,7 @@ pub(crate) fn item(seq: &Object, known: bool) -> Option<weavepy_vm::types::ExtDi
 }
 
 /// The `sq_item` `slot` on a sequence and an index, `Unbound` past the end.
-fn run_item(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_item(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let [seq, Object::Int(index)] = args else {
         return Err(wrong_operands(args, 1));
     };
@@ -2181,7 +2181,7 @@ pub(crate) fn made(raw: *mut PyObject) -> Result<Object, RuntimeError> {
     Ok(obj)
 }
 
-fn run_unary(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_unary(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let [a] = args else {
         return Err(wrong_operands(args, 0));
     };
@@ -2190,29 +2190,33 @@ fn run_unary(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
     made(crate::interp::call_released(|| unsafe { func(a.ptr()) }))
 }
 
-fn run_binary(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_binary(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
     let [a, b] = args else {
         return Err(wrong_operands(args, 1));
     };
     let func: BinaryFunc = unsafe { slot_fn(slot) };
-    let (a, b) = (Lent::of(a), Lent::of(b));
+    let (a, b) = (Lent::given(a, own), Lent::given(b, own));
     made(crate::interp::call_released(|| unsafe {
         func(a.ptr(), b.ptr())
     }))
 }
 
-fn run_compare<const OP: c_int>(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_compare<const OP: c_int>(
+    slot: usize,
+    args: &[Object],
+    own: bool,
+) -> Result<Object, RuntimeError> {
     let [a, b] = args else {
         return Err(wrong_operands(args, 1));
     };
     let func: RichCmpFunc = unsafe { slot_fn(slot) };
-    let (a, b) = (Lent::of(a), Lent::of(b));
+    let (a, b) = (Lent::given(a, own), Lent::given(b, own));
     made(crate::interp::call_released(|| unsafe {
         func(a.ptr(), b.ptr(), OP)
     }))
 }
 
-fn run_inquiry(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_inquiry(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let [a] = args else {
         return Err(wrong_operands(args, 0));
     };
@@ -2222,7 +2226,7 @@ fn run_inquiry(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
     settled(r < 0, Object::Bool(r != 0))
 }
 
-fn run_length(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_length(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let [a] = args else {
         return Err(wrong_operands(args, 0));
     };
@@ -2232,7 +2236,7 @@ fn run_length(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
     settled(n < 0, Object::Int(n as i64))
 }
 
-fn run_hash(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_hash(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let [a] = args else {
         return Err(wrong_operands(args, 0));
     };
@@ -2242,20 +2246,20 @@ fn run_hash(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
     settled(h == -1, Object::Int(h as i64))
 }
 
-fn run_store(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_store(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
     let [a, key, value] = args else {
         return Err(wrong_operands(args, 2));
     };
     let func: ObjObjArgProc = unsafe { slot_fn(slot) };
     let a = Lent::of(a);
-    let (key, value) = (Lent::new(key), Lent::new(value));
+    let (key, value) = (Lent::given(key, own), Lent::new(value));
     let r = crate::interp::call_released(|| unsafe { func(a.ptr(), key.ptr(), value.ptr()) });
     drop((key, value));
     settled(r < 0, Object::None)
 }
 
 /// `args[0](*args[1..])`.
-fn run_call(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+fn run_call(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
     let Some((callee, args)) = args.split_first() else {
         return Err(wrong_operands(args, 0));
     };

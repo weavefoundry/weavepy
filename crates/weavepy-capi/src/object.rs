@@ -1290,7 +1290,14 @@ pub(crate) unsafe fn take_object(p: *mut PyObject) -> Object {
     }
     if owned && count == 1 {
         let ty = unsafe { (*p).ob_type };
-        if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+        if crate::scalars::is_number_type(ty) {
+            crate::argparse::drop_tethered(p);
+            if !crate::mirror::watch_enabled() {
+                if let Some(v) = unsafe { crate::scalars::take(p) } {
+                    return v;
+                }
+            }
+        } else if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
             if let Some(v) = unsafe { crate::bare::take(p) } {
@@ -1722,6 +1729,18 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
     // straight to its own path.
     // (An instance's body or box is unpinned: it belongs to the instance.)
     let owned = is_weavepy_owned(p);
+    // An extension's own object goes to its type's `tp_dealloc`.
+    if !owned && !weavepy_vm::foreign::debugging() {
+        let ty = unsafe { (*p).ob_type };
+        if unsafe { is_plain_instance(ty) } {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
+                unsafe { crate::memory::dealloc_own(p, dealloc) };
+            }
+            return;
+        }
+    }
     let watching = crate::mirror::watch_enabled();
     if owned && !watching {
         use crate::types::tyflag;
@@ -1782,20 +1801,6 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
                 return;
             }
         }
-    }
-    // An extension's own object goes to its type's `tp_dealloc`.
-    if !owned
-        && !watching
-        && !freebox_trace_enabled()
-        && !track_souls_enabled()
-        && unsafe { is_plain_instance((*p).ob_type) }
-    {
-        crate::containers::invalidate_borrowed_cache(p);
-        crate::argparse::drop_tethered(p);
-        if let Some(dealloc) = unsafe { (*(*p).ob_type).tp_dealloc } {
-            unsafe { crate::memory::dealloc_own(p, dealloc) };
-        }
-        return;
     }
     if crate::mirror::is_watched(p as usize) {
         eprintln!("[WATCH] FREE-BOX 0x{:x} type={}", p as usize, unsafe {

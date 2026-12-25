@@ -47,7 +47,28 @@ pub unsafe fn wrap_foreign(p: *mut PyObject) -> Object {
             unsafe { (*p).ob_refcnt }
         );
     }
-    Object::Foreign(foreign::wrap(p as usize, class))
+    if foreign::debugging() {
+        return Object::Foreign(foreign::wrap(p as usize, class));
+    }
+    let head = unsafe { &mut *p };
+    if !crate::object::is_immortal_refcnt(head.ob_refcnt) {
+        head.ob_refcnt += 1;
+    }
+    Object::Foreign(foreign::adopt(p as usize, class))
+}
+
+/// Whether the extension's object `p` is known to lack the attribute `name`
+/// (see [`foreign::instances_lack`]), asked with no value made of it.
+///
+/// # Safety
+/// `p` must be a live object of an extension's own.
+pub(crate) unsafe fn known_to_lack(p: *mut PyObject, name: &Object) -> bool {
+    let ty = unsafe { (*p).ob_type };
+    let slot = (ty as usize >> 4) % CLASSES_KEPT;
+    let kept = LASTING[slot].load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: a published entry is never freed.
+    unsafe { kept.as_ref() }
+        .is_some_and(|(of, class)| *of == ty as usize && foreign::instances_lack(class, name))
 }
 
 /// [`wrap_foreign`] of a reference that goes with it.
@@ -56,7 +77,9 @@ pub unsafe fn wrap_foreign(p: *mut PyObject) -> Object {
 /// As [`wrap_foreign`]'s, `p` a reference of the caller's.
 pub(crate) unsafe fn adopt_foreign(p: *mut PyObject) -> Object {
     let class = unsafe { class_of(p) };
-    crate::object::soul_inc(p as usize);
+    if foreign::debugging() {
+        crate::object::soul_inc(p as usize);
+    }
     Object::Foreign(foreign::adopt(p as usize, class))
 }
 
@@ -181,6 +204,9 @@ fn fwd_incref(p: usize) {
 }
 
 fn fwd_decref(p: usize) {
+    if !foreign::debugging() {
+        return unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+    }
     if weavepy_vm::foreign::soul_trace_enabled() {
         eprintln!("[SOUL-DECREF] ptr=0x{p:x} refcnt_before={}", unsafe {
             (*(p as *mut PyObject)).ob_refcnt

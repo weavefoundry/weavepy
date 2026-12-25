@@ -4096,8 +4096,9 @@ type ExtItem = fn(&Object, bool) -> Option<ExtDirect>;
 static EXT_DIRECT: std::sync::OnceLock<ExtDirectOf> = std::sync::OnceLock::new();
 
 /// How the C-API layer calls a C slot on its operands, in the order that C
-/// takes them.
-pub type ExtRun = fn(usize, &[Object]) -> Result<Object, crate::error::RuntimeError>;
+/// takes them; and whether each reference among them is the call's own, so
+/// that a list with no other is one that nothing else can see.
+pub type ExtRun = fn(usize, &[Object], bool) -> Result<Object, crate::error::RuntimeError>;
 
 /// A C slot behind a special method of an extension's type, for the VM to
 /// call without going through the method.
@@ -4110,7 +4111,14 @@ pub struct ExtDirect {
 impl ExtDirect {
     #[inline(always)]
     pub(crate) fn call(self, args: &[Object]) -> Result<Object, crate::error::RuntimeError> {
-        (self.run)(self.slot, args)
+        (self.run)(self.slot, args, false)
+    }
+
+    /// [`Self::call`] on operands that the caller owns, and releases once
+    /// the call is over.
+    #[inline(always)]
+    pub(crate) fn call_own(self, args: &[Object]) -> Result<Object, crate::error::RuntimeError> {
+        (self.run)(self.slot, args, true)
     }
 }
 

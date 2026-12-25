@@ -790,6 +790,12 @@ pub fn run_all(
             Some(s) => format!(", selftest {}", s.as_str()),
             None => String::new(),
         };
+        if unexpected {
+            // (The table has room for the start of it only.)
+            if let Some(reason) = &outcome.reason {
+                eprintln!("{reason}");
+            }
+        }
         eprintln!(
             "[ecosystem] {} → {}{}{} ({:.1}s)",
             row.name,
@@ -910,7 +916,7 @@ fn run_row(
         Ok(o) => {
             return RowOutcome::fail(
                 FailStage::Probe,
-                trim_reason(&format!("probe failed: {}", o.tail())),
+                trim_front(&format!("probe failed ({}): ", o.ending()), &o.tail(), 2000),
             )
         }
         Err(TimedOut(tail)) => {
@@ -1372,6 +1378,14 @@ struct CmdOutput {
 }
 
 impl CmdOutput {
+    /// How the child ended.
+    fn ending(&self) -> String {
+        match self.code {
+            Some(code) => format!("exit code {code}"),
+            None => "killed by a signal".to_owned(),
+        }
+    }
+
     /// Last ~12 lines of output — enough to state a reason without
     /// pasting an install log into the baseline.
     fn tail(&self) -> String {
@@ -1544,6 +1558,20 @@ fn join_within(t: std::thread::JoinHandle<String>, wait: Duration) -> String {
         std::thread::sleep(Duration::from_millis(50));
     }
     t.join().unwrap_or_default()
+}
+
+/// `head` and as much of the end of `text` as `max` bytes leave room for:
+/// what went wrong is said last.
+fn trim_front(head: &str, text: &str, max: usize) -> String {
+    let room = max.saturating_sub(head.len());
+    if text.len() <= room {
+        return format!("{head}{text}");
+    }
+    let mut cut = text.len() - room;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("{head}…{}", &text[cut..])
 }
 
 fn trim_reason(s: &str) -> String {
@@ -1986,6 +2014,13 @@ mod simple_tables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_failure_keeps_its_end() {
+        assert_eq!(trim_front("h: ", "short", 100), "h: short");
+        let t = trim_front("h: ", &format!("{}é the cause", "x".repeat(300)), 20);
+        assert!(t.starts_with("h: …") && t.ends_with(" the cause"), "{t}");
+    }
 
     #[test]
     fn tail_keeps_a_panic_line_above_it() {

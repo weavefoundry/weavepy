@@ -400,6 +400,9 @@ fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
             Probe::Raised
         };
     }
+    if !crate::object::is_weavepy_owned(o) && unsafe { crate::foreign::known_to_lack(o, name) } {
+        return Probe::Missing;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if matches!(obj, Object::Foreign(_)) && own_getattro(o).is_some() {
         return Probe::Unknown;
@@ -1325,7 +1328,7 @@ pub(crate) fn hand_result(result: Result<Object, RuntimeError>) -> *mut PyObject
     // buffer); re-publish the struct fields before C code resumes.
     crate::mirror::sync_bytearray_boxes();
     match result {
-        Ok(v) => crate::object::into_owned(v),
+        Ok(v) => crate::constants::result_out(v),
         Err(err) => {
             install_runtime_error(err);
             ptr::null_mut()

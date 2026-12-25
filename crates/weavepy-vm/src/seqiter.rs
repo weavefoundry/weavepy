@@ -382,6 +382,21 @@ impl Interpreter {
             Ok(r) => return r,
             Err(v) => v,
         };
+        // (A plain class: its instance, `__init__` in a kept activation.)
+        if let Object::Type(cls) = func {
+            if !cls.flags.is_builtin
+                && cls.metaclass_is_type()
+                && cls.c_ext_ptr.get() == 0
+                && cls.native_kind.get() == 0
+                && cls.lazy_ctor.get() == 0
+                && cls.native_ext.get().is_none()
+            {
+                if let Some(r) = self.instantiate_plain_lean(cls, std::slice::from_ref(&v)) {
+                    self.release(v);
+                    return r;
+                }
+            }
+        }
         if pure_callback_maybe(func) {
             if let Some(r) = self.pure_callback(func, std::slice::from_ref(&v), true) {
                 self.release(v);
@@ -652,6 +667,10 @@ impl Interpreter {
                 iters,
                 strict,
             } if iters.len() == 1 && matches!(iters[0], Object::Iter(_)) => {
+                // (A Python function that isn't a pure leaf runs code.)
+                if !pure_callback_maybe(func) {
+                    return None;
+                }
                 let (func, strict) = (func.clone(), *strict);
                 let Object::Iter(c) = iters[0].clone() else {
                     return None;
@@ -1084,6 +1103,51 @@ impl Interpreter {
                 }?
                 .ok()
             }
+        }
+    }
+
+    /// Items of the `map` or `filter` `l` over one source into `out` until
+    /// it holds `upto` of them or the adapter ends, its callback and source
+    /// read once (see [`Self::seq_drain`]). `Ok(false)` when `l` is another
+    /// kind, nothing consumed.
+    pub(crate) fn seq_take(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        out: &mut Vec<Object>,
+        upto: usize,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<bool, RuntimeError> {
+        // SAFETY: a read that runs no code, ending with the match.
+        let (func, source, filter) = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Map {
+                func,
+                iters,
+                strict: false,
+            }) if iters.len() == 1 => (func.clone(), iters[0].clone(), false),
+            Some(LazyIterKind::Filter { func, source }) => (func.clone(), source.clone(), true),
+            _ => return Ok(false),
+        };
+        let mut take = || -> Result<(), RuntimeError> {
+            while out.len() < upto {
+                let v = if filter {
+                    self.filter_next(&func, &source, globals)?
+                } else {
+                    match self.seq_step_source(&source, globals)? {
+                        Some(v) => Some(self.seq_call1(&func, v, globals)?),
+                        None => None,
+                    }
+                };
+                match v {
+                    Some(v) => out.push(v),
+                    None => break,
+                }
+            }
+            Ok(())
+        };
+        match take() {
+            // (Raised by the callback, it ends the adapter's consumer.)
+            Err(e) if is_stop_iteration(&e) => Ok(true),
+            r => r.map(|()| true),
         }
     }
 
@@ -10270,8 +10334,8 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
 
 /// `vars(obj)` of a plain instance whose `__dict__` nothing but the
 /// default lookup answers: its attribute dictionary. (A class with a
-/// `__dict__` of its own, attribute hooks, or `__slots__` alone takes the
-/// attribute protocol, as the full call does.)
+/// `__dict__` of its own, a `__getattribute__`, or `__slots__` alone takes
+/// the attribute protocol, as the full call does.)
 pub(crate) fn vars_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Instance(inst)] = args else {
         return None;
@@ -10284,8 +10348,8 @@ pub(crate) fn vars_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         || cls.native_kind.get() != 0
         || cls.is_super_proxy_type()
         || !Interpreter::default_getattribute(cls)
-        || cls.dunder(crate::types::Dunder::GetAttr).present()
-        // (Every class with instance dictionaries holds the `__dict__`
+        // (A `__getattr__` is asked for what the lookup doesn't find, and
+        // it finds this. Every class with instance dictionaries holds the `__dict__`
         // member descriptor; anything else under that name is the class's
         // own.)
         || !matches!(cls.lookup("__dict__"), Some(Object::SlotDescriptor(d)) if d.name == "__dict__")

@@ -348,6 +348,21 @@ impl<'a> Lent<'a> {
         }
     }
 
+    /// [`Self::of`], with less to do for a list or a tuple that only the
+    /// call has (`own`: a reference in `value` is the call's).
+    #[inline(always)]
+    pub(crate) fn given(value: &'a Object, own: bool) -> Self {
+        if own && matches!(value, Object::List(_) | Object::Tuple(_)) {
+            if let Some(ptr) = crate::bare::of_alone(value) {
+                return Self {
+                    ptr,
+                    held: Held::Owned,
+                };
+            }
+        }
+        Self::of(value)
+    }
+
     #[inline]
     pub(crate) fn ptr(&self) -> *mut PyObject {
         self.ptr

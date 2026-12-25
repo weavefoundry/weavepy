@@ -153,11 +153,28 @@ pub(crate) fn wrapper_value(inst: &crate::types::PyInstance, key: WrapperKey) ->
             }
         }
     }
-    inst.dict
-        .get()?
-        .borrow()
-        .get(&StrKey(WRAPPER_NAMES[key as usize]))
-        .cloned()
+    // (Where a subclass's wrapper is made to hold it.)
+    let at = match key {
+        WrapperKey::Get => 0,
+        WrapperKey::Callback => 1,
+        _ => 2,
+    };
+    dict_entry(&inst.dict.get()?.borrow(), key, at).cloned()
+}
+
+/// `key`'s value in the dictionary `d` of a wrapper: read at its entry
+/// `at`, where the wrapper was made with it, else looked up.
+#[inline]
+pub(crate) fn dict_entry(
+    d: &crate::object::DictData,
+    key: WrapperKey,
+    at: usize,
+) -> Option<&Object> {
+    let name = WRAPPER_NAMES[key as usize];
+    match d.get_index(at) {
+        Some((DictKey(Object::Str(k)), v)) if **k == *name => Some(v),
+        _ => d.get(&StrKey(name)),
+    }
 }
 
 /// Whether the exact native wrapper `inst` (its slots laid out as

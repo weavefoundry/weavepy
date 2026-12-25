@@ -366,9 +366,10 @@ struct FewArgs<'a> {
 impl<'a> FewArgs<'a> {
     const MOST: usize = 8;
 
-    /// `args`, at most [`Self::MOST`], as C reads them.
+    /// `args`, at most [`Self::MOST`], as C reads them (`own` as in
+    /// [`weavepy_vm::types::ExtRun`]).
     #[inline(always)]
-    fn of(args: &'a [Object]) -> Self {
+    fn of(args: &'a [Object], own: bool) -> Self {
         let mut v = FewArgs {
             args: &[],
             held: 0,
@@ -399,7 +400,7 @@ impl<'a> FewArgs<'a> {
                     // (See `ArgVector::new`.)
                     let _pin = crate::mirror::enter_arg_pin();
                     v.held |= 1 << i;
-                    crate::object::into_owned(value.clone())
+                    Lent::given(value, own).into_raw().0
                 }
             });
         }
@@ -670,7 +671,7 @@ impl ExtensionFn {
     }
 
     /// [`Self::call`] of the function at `slot`.
-    fn run_any(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    fn run_any(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
         // SAFETY: see `direct`: the caller holds the function's object, and
         // with it this.
         let this = unsafe { &*(slot as *const Self) };
@@ -678,7 +679,11 @@ impl ExtensionFn {
     }
 
     /// [`Self::run_any`] of a function of the convention `KIND`.
-    fn run<const KIND: c_int>(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    fn run<const KIND: c_int>(
+        slot: usize,
+        args: &[Object],
+        own: bool,
+    ) -> Result<Object, RuntimeError> {
         // SAFETY: as `run_any`'s.
         let this = unsafe { &*(slot as *const Self) };
         let mut lent = None;
@@ -706,11 +711,11 @@ impl ExtensionFn {
                 crate::interp::call_released(|| unsafe { func(slf, ptr::null_mut()) })
             }
             METH_O if rest.len() == 1 => {
-                let arg = FewArgs::of(rest);
+                let arg = FewArgs::of(rest, own);
                 crate::interp::call_released(|| unsafe { func(slf, arg.first()) })
             }
             METH_FASTCALL if rest.len() <= FewArgs::MOST => {
-                let argv = FewArgs::of(rest);
+                let argv = FewArgs::of(rest, own);
                 let n = rest.len() as crate::object::PySsizeT;
                 // (A function that takes no keywords doesn't look at its
                 // fourth argument.)
